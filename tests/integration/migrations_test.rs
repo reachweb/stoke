@@ -1,0 +1,564 @@
+//! Integration tests for T0.4 operational database migrations, models, RBAC, and SQLite FTS5.
+
+use app::models::{AuditLog, EditorialReview, McpToken, Revision, Role, User};
+use laravel::Application;
+use laravel::db;
+use laravel::model::{create, update};
+use laravel::testing::prelude::*;
+use laravel::time::ToSpan;
+
+/// Build an isolated test application with all Stoke migrations and SQLite in-memory database.
+fn db_test_app() -> Application {
+    app::testing::create()
+}
+
+// ---------------------------------------------------------------------------
+// 1. Migrations verification
+// ---------------------------------------------------------------------------
+
+#[laravel::test(app = db_test_app)]
+async fn all_migrations_execute_cleanly_on_sqlite(_app: Application) -> laravel::Result<()> {
+    let conn = db::default_connection()?;
+
+    let expected_tables = [
+        "sessions",
+        "workflow_runs",
+        "workflow_steps",
+        "workflow_waits",
+        "workflow_resumes",
+        "workflow_attributes",
+        "users",
+        "roles",
+        "user_roles",
+        "mcp_tokens",
+        "audit_logs",
+        "editorial_reviews",
+        "revisions",
+        "content_fts",
+    ];
+
+    for table in expected_tables {
+        assert!(
+            conn.schema().has_table(table).await?,
+            "expected migration table `{table}` to exist"
+        );
+    }
+
+    // Confirm `content_fts` was created as a SQLite FTS5 virtual table with Porter stemmer.
+    let fts_sql: Option<String> = db::query!(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'content_fts'"
+    )
+    .scalar()
+    .await?;
+    let fts_sql = fts_sql.expect("content_fts definition in sqlite_master");
+    assert!(
+        fts_sql.to_ascii_lowercase().contains("using fts5"),
+        "expected FTS5 virtual table, got: {fts_sql}"
+    );
+    assert!(
+        fts_sql.contains("porter unicode61"),
+        "expected porter unicode61 tokenizer, got: {fts_sql}"
+    );
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 2. CRUD on User, Role, user_roles attachment & serialization safety
+// ---------------------------------------------------------------------------
+
+#[laravel::test(app = db_test_app)]
+async fn user_role_crud_attachment_and_cascade_delete(_app: Application) -> laravel::Result<()> {
+    let mut user = create!(User {
+        name: "Ada Lovelace",
+        email: "ada@stoke.test",
+        password: "super-secret-password",
+    })
+    .await?;
+
+    assert!(!user.is_super_admin);
+    assert_eq!(user.email, "ada@stoke.test");
+
+    // Secrets must never appear in serialized JSON/Inertia responses.
+    let serialized = serde_json::to_value(&user)?;
+    assert!(serialized.get("password").is_none());
+    assert!(serialized.get("remember_token").is_none());
+    assert_eq!(serialized["email"], "ada@stoke.test");
+
+    update!(user {
+        name: "Ada King",
+        email_verified_at: laravel::now(),
+    })
+    .await?;
+    assert_eq!(user.name, "Ada King");
+    assert!(user.email_verified_at.is_some());
+
+    let mut role = create!(Role {
+        handle: "editor",
+        title: "Content Editor",
+        permissions: json!(["entries.view", "entries.edit:articles"]),
+    })
+    .await?;
+    assert_eq!(
+        role.permission_list(),
+        vec!["entries.view".to_owned(), "entries.edit:articles".to_owned()]
+    );
+
+    update!(role {
+        title: "Senior Content Editor",
+    })
+    .await?;
+    assert_eq!(role.title, "Senior Content Editor");
+
+    // Attach and eager-load via `user_roles`.
+    user.roles().attach(&role).await?;
+
+    let hydrated = User::query()
+        .with(User::roles)
+        .find_or_fail(user.id)
+        .await?;
+    assert_eq!(hydrated.roles.len(), 1);
+    assert_eq!(hydrated.roles[0].handle, "editor");
+
+    // Verify cascade delete removes pivot rows when user is deleted.
+    let user_id = user.id;
+    user.delete().await?;
+    assert!(User::find(user_id).await?.is_none());
+
+    let pivot_count: i64 = db::query!(
+        "SELECT COUNT(*) FROM user_roles WHERE user_id = {user_id}"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(pivot_count, 0);
+
+    // Role itself still exists and can be deleted independently.
+    let role_id = role.id;
+    role.delete().await?;
+    assert!(Role::find(role_id).await?.is_none());
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 3. CRUD on McpToken, scope matching & revocation/expiration checks
+// ---------------------------------------------------------------------------
+
+#[laravel::test(app = db_test_app)]
+async fn mcp_token_crud_scopes_expiration_and_revocation(app: Application) -> laravel::Result<()> {
+    let owner = create!(User {
+        name: "Agent Owner",
+        email: "owner@stoke.test",
+        password: "secret-password",
+    })
+    .await?;
+
+    let mut token = create!(McpToken {
+        user_id: Some(owner.id),
+        name: "CI Content Bot",
+        token_hash: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        token_prefix: "stk_live_ab12",
+        scopes: json!(["content:read", "entries.*", "media:*"]),
+        expires_at: laravel::now().plus(2.hours()).timestamp(),
+    })
+    .await?;
+
+    // Check schema defaults and JSON serialization safety.
+    assert!(!token.draft_only);
+    assert_eq!(token.rate_limit_rpm, 120);
+    assert!(token.is_active());
+
+    let serialized = serde_json::to_value(&token)?;
+    assert!(
+        serialized.get("token_hash").is_none(),
+        "token_hash must be skipped during serialization"
+    );
+
+    // Scope checks: exact, dot wildcard, colon wildcard, negative.
+    assert!(token.has_scope("content:read"));
+    assert!(!token.has_scope("content:write"));
+    assert!(token.has_scope("entries.publish"));
+    assert!(token.has_scope("media:upload"));
+    assert!(!token.has_scope("users:delete"));
+
+    // Time-travel past `expires_at` -> token becomes inactive.
+    app.travel(3.hours());
+    assert!(!token.is_active());
+
+    // Extend expiration, then explicitly revoke.
+    update!(token {
+        expires_at: laravel::now().plus(1.days()).timestamp(),
+        draft_only: true,
+    })
+    .await?;
+    assert!(token.draft_only);
+    assert!(token.is_active());
+
+    update!(token {
+        revoked_at: laravel::now().timestamp(),
+    })
+    .await?;
+    assert!(!token.is_active());
+
+    // Deleting owner sets `user_id` to NULL (FK `null_on_delete`).
+    let token_id = token.id;
+    owner.delete().await?;
+    let reloaded = McpToken::find_or_fail(token_id).await?;
+    assert!(reloaded.user_id.is_none());
+
+    reloaded.delete().await?;
+    assert!(McpToken::find(token_id).await?.is_none());
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 4. CRUD on EditorialReview, Revision, and AuditLog
+// ---------------------------------------------------------------------------
+
+#[laravel::test(app = db_test_app)]
+async fn editorial_review_revision_and_audit_log_crud(_app: Application) -> laravel::Result<()> {
+    let author = create!(User {
+        name: "Author One",
+        email: "author@stoke.test",
+        password: "secret-password",
+    })
+    .await?;
+
+    let reviewer = create!(User {
+        name: "Reviewer One",
+        email: "reviewer@stoke.test",
+        password: "secret-password",
+    })
+    .await?;
+
+    // EditorialReview CRUD
+    let mut review = create!(EditorialReview {
+        entry_id: "01JFM202600000000000000001",
+        collection: "articles",
+        site: "en",
+        workflow_run_id: "wf-run-001",
+        author_id: Some(author.id),
+        reviewer_id: Some(reviewer.id),
+        notes: "Initial draft ready for review.",
+    })
+    .await?;
+    assert_eq!(review.status, "pending");
+    assert!(review.decided_at.is_none());
+
+    update!(review {
+        status: "approved",
+        notes: "Looks great, approved to publish.",
+        decided_at: laravel::now().timestamp(),
+    })
+    .await?;
+
+    let loaded_review = EditorialReview::query()
+        .with((EditorialReview::author, EditorialReview::reviewer))
+        .find_or_fail(review.id)
+        .await?;
+    assert_eq!(loaded_review.status, "approved");
+    assert!(loaded_review.decided_at.is_some());
+    assert_eq!(
+        loaded_review.author.as_ref().map(|u| u.email.as_str()),
+        Some("author@stoke.test")
+    );
+    assert_eq!(
+        loaded_review.reviewer.as_ref().map(|u| u.email.as_str()),
+        Some("reviewer@stoke.test")
+    );
+
+    // Revision CRUD
+    let revision = create!(Revision {
+        entry_id: "01JFM202600000000000000001",
+        collection: "articles",
+        site: "en",
+        content_hash: "blake3:abcdef1234567890",
+        yaml_snapshot: "---\ntitle: Hello Stoke\nslug: hello-stoke\n---\nBody content.",
+        author_id: Some(author.id),
+        message: "Initial publish",
+    })
+    .await?;
+
+    let revisions = Revision::query()
+        .filter(Revision::entry_id.eq("01JFM202600000000000000001"))
+        .with(Revision::author)
+        .get()
+        .await?;
+    assert_eq!(revisions.len(), 1);
+    assert_eq!(revisions[0].id, revision.id);
+    assert_eq!(
+        revisions[0].author.as_ref().map(|u| u.name.as_str()),
+        Some("Author One")
+    );
+
+    // AuditLog CRUD
+    let audit = create!(AuditLog {
+        actor_type: "mcp",
+        actor_id: "token:1",
+        transport: "streamable_http",
+        action: "entries.update",
+        target_path: "content/collections/articles/hello-stoke.md",
+        diff_summary: "Updated title and hero_image",
+        before_hash: "hash-before",
+        after_hash: "hash-after",
+        outcome: "ok",
+        duration_ms: 18_i64,
+    })
+    .await?;
+
+    let found_audit = AuditLog::query()
+        .filter(AuditLog::actor_type.eq("mcp") & AuditLog::action.eq("entries.update"))
+        .first_or_fail()
+        .await?;
+    assert_eq!(found_audit.id, audit.id);
+    assert_eq!(found_audit.duration_ms, Some(18));
+
+    // Clean delete verification
+    review.delete().await?;
+    revision.delete().await?;
+    audit.delete().await?;
+    assert_eq!(EditorialReview::query().count().await?, 0);
+    assert_eq!(Revision::query().count().await?, 0);
+    assert_eq!(AuditLog::query().count().await?, 0);
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 5. RBAC Permission Matching (Unit + DB-backed `User::can` / `has_role`)
+// ---------------------------------------------------------------------------
+
+#[laravel::test]
+fn rbac_permission_matcher_handles_exact_scoped_and_wildcards() {
+    // Exact unscoped match
+    assert!(User::permission_matches("entries.publish", "entries.publish", None));
+    assert!(User::permission_matches(
+        "entries.publish",
+        "entries.publish",
+        Some("articles")
+    ));
+    assert!(!User::permission_matches("entries.edit", "entries.publish", None));
+
+    // Exact scoped match
+    assert!(User::permission_matches(
+        "entries.publish:articles",
+        "entries.publish",
+        Some("articles")
+    ));
+    assert!(!User::permission_matches(
+        "entries.publish:articles",
+        "entries.publish",
+        Some("pages")
+    ));
+    assert!(!User::permission_matches(
+        "entries.publish:articles",
+        "entries.publish",
+        None
+    ));
+
+    // Global wildcard
+    assert!(User::permission_matches("*", "entries.publish", Some("articles")));
+    assert!(User::permission_matches("*", "users.delete", None));
+
+    // Namespace wildcard
+    assert!(User::permission_matches("entries.*", "entries.publish", Some("articles")));
+    assert!(User::permission_matches("entries.*", "entries.view", None));
+    assert!(!User::permission_matches("entries.*", "assets.view", None));
+    assert!(!User::permission_matches("entries.*", "entries_archive.view", None));
+
+    // Scoped namespace wildcard
+    assert!(User::permission_matches(
+        "entries.*:articles",
+        "entries.publish",
+        Some("articles")
+    ));
+    assert!(User::permission_matches(
+        "entries.*:articles",
+        "entries.edit",
+        Some("articles")
+    ));
+    assert!(!User::permission_matches(
+        "entries.*:articles",
+        "entries.publish",
+        Some("pages")
+    ));
+    assert!(!User::permission_matches(
+        "entries.*:articles",
+        "entries.publish",
+        None
+    ));
+    assert!(!User::permission_matches(
+        "entries.*:articles",
+        "assets.upload",
+        Some("articles")
+    ));
+
+    // Empty inputs never match
+    assert!(!User::permission_matches("", "entries.view", None));
+    assert!(!User::permission_matches("entries.view", "", None));
+}
+
+#[laravel::test(app = db_test_app)]
+async fn user_rbac_checks_scoped_wildcard_and_super_admin(_app: Application) -> laravel::Result<()> {
+    let articles_editor = create!(Role {
+        handle: "articles_editor",
+        title: "Articles Editor",
+        permissions: json!(["entries.view", "entries.publish:articles", "entries.*:news"]),
+    })
+    .await?;
+
+    let global_entries_role = create!(Role {
+        handle: "entries_manager",
+        title: "Entries Manager",
+        permissions: json!(["entries.*"]),
+    })
+    .await?;
+
+    let editor = create!(User {
+        name: "Sam Editor",
+        email: "sam@stoke.test",
+        password: "secret-password",
+    })
+    .await?;
+    editor.roles().attach(&articles_editor).await?;
+
+    // Unloaded roles (queries DB)
+    assert!(editor.has_role("articles_editor").await?);
+    assert!(!editor.has_role("entries_manager").await?);
+    assert!(editor.can("entries.publish", Some("articles")).await?);
+    assert!(!editor.can("entries.publish", Some("pages")).await?);
+    assert!(editor.can("entries.delete", Some("news")).await?);
+    assert!(!editor.can("entries.delete", Some("articles")).await?);
+    assert!(editor.can("entries.view", None).await?);
+    assert!(editor.can("entries.view", Some("pages")).await?);
+    assert!(!editor.can("users.manage", None).await?);
+
+    // Eager-loaded roles (uses in-memory roles without panicking)
+    let eager_editor = User::query()
+        .with(User::roles)
+        .find_or_fail(editor.id)
+        .await?;
+    assert!(eager_editor.has_role("articles_editor").await?);
+    assert!(!eager_editor.has_role("admin").await?);
+    assert!(eager_editor.can("entries.publish", Some("articles")).await?);
+    assert!(!eager_editor.can("entries.publish", Some("pages")).await?);
+
+    // Wildcard `"entries.*"` role grants across collections but not other namespaces.
+    let manager = create!(User {
+        name: "Pat Manager",
+        email: "pat@stoke.test",
+        password: "secret-password",
+    })
+    .await?;
+    manager.roles().attach(&global_entries_role).await?;
+    assert!(manager.can("entries.publish", Some("pages")).await?);
+    assert!(manager.can("entries.delete", Some("articles")).await?);
+    assert!(!manager.can("roles.delete", None).await?);
+
+    // Super-admin bypasses all permission checks even with zero roles attached.
+    let super_admin = create!(User {
+        name: "Root Admin",
+        email: "root@stoke.test",
+        password: "secret-password",
+        is_super_admin: true,
+    })
+    .await?;
+    assert!(super_admin.is_super_admin);
+    assert!(super_admin.can("entries.publish", Some("articles")).await?);
+    assert!(super_admin.can("system.nuke", None).await?);
+    assert!(!super_admin.has_role("articles_editor").await?);
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 6. SQLite FTS5 Insert, MATCH, Porter Stemming & BM25 Ranking
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, db::FromRow)]
+struct FtsMatch {
+    entry_id: String,
+    collection: String,
+    site: String,
+    title: String,
+    rank: f64,
+}
+
+#[laravel::test(app = db_test_app)]
+async fn sqlite_fts5_insert_match_and_bm25_query(_app: Application) -> laravel::Result<()> {
+    let docs = [
+        (
+            "01JFM000000000000000000001",
+            "articles",
+            "en",
+            "Building Flat-File CMS Engines in Rust",
+            "building-flat-file-cms-rust",
+            "Stoke builds blazing fast Rust sites with MiniJinja templates and SQLite FTS5 search.",
+        ),
+        (
+            "01JFM000000000000000000002",
+            "articles",
+            "en",
+            "Design Systems Guide",
+            "design-systems-guide",
+            "A practical overview of typography and color tokens, plus a brief mention of Rust.",
+        ),
+        (
+            "01JFM000000000000000000003",
+            "pages",
+            "en",
+            "About Our Studio",
+            "about",
+            "We craft editorial experiences for independent publishers.",
+        ),
+    ];
+
+    for (entry_id, collection, site, title, slug, body_text) in docs {
+        db::query!(
+            "INSERT INTO content_fts (entry_id, collection, site, title, slug, body_text) \
+             VALUES ({entry_id}, {collection}, {site}, {title}, {slug}, {body_text})"
+        )
+        .insert()
+        .await?;
+    }
+
+    // BM25 ranking: entry #1 mentions Rust in title, slug, and body so it must outrank entry #2.
+    let q = "rust";
+    let results: Vec<FtsMatch> = db::query!(
+        "SELECT entry_id, collection, site, title, bm25(content_fts) AS rank \
+         FROM content_fts \
+         WHERE content_fts MATCH {q} \
+         ORDER BY bm25(content_fts)"
+    )
+    .select_as()
+    .await?;
+
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].entry_id, "01JFM000000000000000000001");
+    assert_eq!(results[0].collection, "articles");
+    assert_eq!(results[0].site, "en");
+    assert_eq!(results[1].entry_id, "01JFM000000000000000000002");
+    assert!(
+        results[0].rank < results[1].rank,
+        "SQLite bm25() returns more negative scores for better matches: {} vs {}",
+        results[0].rank,
+        results[1].rank
+    );
+
+    // Porter stemmer verification: querying "build" matches "Building" / "builds".
+    let stemmed_query = "build";
+    let stemmed: Vec<FtsMatch> = db::query!(
+        "SELECT entry_id, collection, site, title, bm25(content_fts) AS rank \
+         FROM content_fts \
+         WHERE content_fts MATCH {stemmed_query} \
+         ORDER BY bm25(content_fts)"
+    )
+    .select_as()
+    .await?;
+    assert_eq!(stemmed.len(), 1);
+    assert_eq!(stemmed[0].title, "Building Flat-File CMS Engines in Rust");
+
+    Ok(())
+}

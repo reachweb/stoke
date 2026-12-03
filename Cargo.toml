@@ -64,6 +64,10 @@ path = "src/main.rs"
 name = "framework_smoke"
 path = "tests/integration/framework_smoke.rs"
 
+[[test]]
+name = "migrations_test"
+path = "tests/integration/migrations_test.rs"
+
 [dependencies]
 chrono.workspace = true
 laravel-rust.workspace = true
