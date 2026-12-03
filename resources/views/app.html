@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <script nonce="{{ csp_nonce() }}">
+            (function () {
+                try {
+                    var stored = localStorage.getItem("stoke-theme");
+                    var theme =
+                        stored === "light" || stored === "dark" || stored === "system"
+                            ? stored
+                            : "system";
+                    var prefersDark =
+                        window.matchMedia &&
+                        window.matchMedia("(prefers-color-scheme: dark)").matches;
+                    var isDark = theme === "dark" || (theme === "system" && prefersDark);
+                    document.documentElement.classList.toggle("dark", isDark);
+                    document.documentElement.style.colorScheme = isDark ? "dark" : "light";
+                } catch (_) {}
+            })();
+        </script>
+        {{ vite_react_refresh() }}
+        {{ vite("resources/css/app.css", "resources/js/app.tsx") }}
+        {{ inertia_head }}
+    </head>
+    <body class="bg-canvas text-ink font-sans antialiased">
+        {{ inertia }}
+    </body>
+</html>

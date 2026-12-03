@@ -13,3 +13,28 @@ async fn api_version_injects_app_state(app: Application) {
         .assert_ok()
         .assert_json_path("brand", "Stoke");
 }
+
+#[laravel::test]
+async fn cp_route_serves_inertia_html_and_json(app: Application) {
+    let initial = app.get("/cp").await;
+    initial.assert_ok();
+    let page = initial.assert_inertia();
+    page.component("Dashboard");
+    page.equals("brand.name", "Stoke");
+
+    let version = page.page().version.clone();
+    assert!(
+        !version.is_empty(),
+        "Inertia manifest version should be populated"
+    );
+
+    let xhr = app
+        .get("/cp")
+        .header("X-Inertia", "true")
+        .header("X-Inertia-Version", &version)
+        .await;
+    xhr.assert_ok()
+        .assert_header("X-Inertia", "true")
+        .assert_json_path("component", "Dashboard")
+        .assert_json_path("props.brand.name", "Stoke");
+}

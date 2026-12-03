@@ -68,6 +68,10 @@ path = "tests/integration/framework_smoke.rs"
 name = "migrations_test"
 path = "tests/integration/migrations_test.rs"
 
+[[test]]
+name = "cp_inertia_smoke"
+path = "tests/integration/cp_inertia_smoke.rs"
+
 [dependencies]
 chrono.workspace = true
 laravel-rust.workspace = true
