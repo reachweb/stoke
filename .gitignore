@@ -1,0 +1,31 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+
+# Environment & Local Secrets
+.env
+.env.local
+.env.*.local
+
+# Node / Vite / Frontend
+/node_modules/
+/public/build/
+/public/hot
+/bootstrap/ssr/
+
+# Operational Runtime Storage
+/storage/stoke.sqlite
+/storage/stoke.sqlite-shm
+/storage/stoke.sqlite-wal
+/storage/cache/
+/storage/logs/*
+!/storage/logs/.gitkeep
+/storage/app/private/*
+!/storage/app/private/.gitkeep
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
