@@ -10,23 +10,24 @@
 //!    strict path-traversal checks and zero framework context dependency so `stoke-media`,
 //!    `stoke mcp`, and unit tests work identically outside HTTP requests.
 
+use std::fmt::Write as _;
 use std::fs;
 use std::future::Future;
-use std::io;
+use std::io::{self, Read as _};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use laravel::storage::{self, Bytes, Disk, NotFound};
 use laravel::stream::TryStreamExt;
+use stoke_core::fs::{SafePath, SafePathError, atomic_write_bytes};
 
 /// Boxed `Send` future alias used by object-safe [`StokeDisk`] methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 const LARAVEL_TEMP_PREFIX: &str = ".laravel-storage-";
 const STOKE_TEMP_PREFIX: &str = ".stoke-tmp-";
-
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+const ATOMIC_TEMP_PREFIX: &str = ".tmp.";
+const MAX_DIR_DEPTH: usize = 64;
 
 /// Stored object metadata returned by [`StokeDisk::metadata`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,7 +144,9 @@ impl StokeDisk for LaravelStorageDisk {
             } else {
                 disk.files(dir)
             };
-            stream.try_collect().await
+            let mut files: Vec<String> = stream.try_collect().await?;
+            files.sort();
+            Ok(files)
         })
     }
 
@@ -202,74 +205,32 @@ impl LocalFsDisk {
     pub fn root(&self) -> &Path {
         &self.root
     }
+}
 
-    /// Validate and normalize a relative storage path, returning a `/`-joined clean string and
-    /// resolved host [`PathBuf`] inside `self.root`.
-    fn resolve_path(&self, raw: &str, allow_empty: bool) -> laravel::Result<(String, PathBuf)> {
-        let normalized = normalize_relative_path(raw, allow_empty)?;
-        let full_path = if normalized.is_empty() {
-            self.root.clone()
-        } else {
-            self.root.join(&normalized)
-        };
-
-        self.ensure_within_root(&full_path, raw)?;
-        Ok((normalized, full_path))
-    }
-
-    /// Reject symlink escapes if `self.root` and any existing prefix of `target` can be
-    /// canonicalized.
-    fn ensure_within_root(&self, target: &Path, raw: &str) -> laravel::Result<()> {
-        let Ok(canonical_root) = fs::canonicalize(&self.root) else {
-            return Ok(());
-        };
-
-        let mut probe = target.to_path_buf();
-        while !probe.exists() {
-            if !probe.pop() {
-                break;
-            }
-        }
-
-        if probe.exists() {
-            let canonical_probe = fs::canonicalize(&probe)?;
-            if !canonical_probe.starts_with(&canonical_root) {
-                return Err(laravel::Error::msg(format!(
-                    "storage path `{}` escapes disk root",
-                    raw.escape_debug()
-                )));
-            }
-        }
-
-        Ok(())
-    }
+async fn run_blocking<T, F>(op: F) -> laravel::Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> laravel::Result<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(op)
+        .await
+        .map_err(|err| laravel::Error::msg(format!("storage blocking task failed: {err}")))?
 }
 
 impl StokeDisk for LocalFsDisk {
     fn put<'a>(&'a self, path: &'a str, bytes: Vec<u8>) -> BoxFuture<'a, laravel::Result<()>> {
+        let root = self.root.clone();
+        let path = path.to_owned();
         Box::pin(async move {
-            let (_, target) = self.resolve_path(path, false)?;
-            let parent = target
-                .parent()
-                .ok_or_else(|| laravel::Error::msg("invalid target path without parent"))?;
-            fs::create_dir_all(parent)?;
-            self.ensure_within_root(parent, path)?;
-
-            let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let tmp_name = format!("{STOKE_TEMP_PREFIX}{}-{seq}", std::process::id());
-            let tmp_path = parent.join(tmp_name);
-
-            if let Err(err) = fs::write(&tmp_path, &bytes) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(err.into());
-            }
-
-            if let Err(err) = fs::rename(&tmp_path, &target) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(err.into());
-            }
-
-            Ok(())
+            run_blocking(move || {
+                validate_storage_segments(&path)?;
+                fs::create_dir_all(&root)?;
+                let safe = SafePath::resolve(&root, &path).map_err(laravel::Error::from)?;
+                ensure_no_reserved_temp_segments(safe.relative(), &path)?;
+                atomic_write_bytes(safe.as_path(), &bytes).map_err(laravel::Error::from)?;
+                Ok(())
+            })
+            .await
         })
     }
 
@@ -278,60 +239,84 @@ impl StokeDisk for LocalFsDisk {
         path: &'a str,
         max_bytes: u64,
     ) -> BoxFuture<'a, laravel::Result<Option<Bytes>>> {
+        let root = self.root.clone();
+        let path = path.to_owned();
         Box::pin(async move {
-            let (_, target) = self.resolve_path(path, false)?;
-            let meta = match fs::metadata(&target) {
-                Ok(meta) if meta.is_file() => meta,
-                Ok(_) => return Ok(None),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(err) => return Err(err.into()),
-            };
+            run_blocking(move || {
+                let Some(safe) = resolve_if_root_exists(&root, &path)? else {
+                    return Ok(None);
+                };
 
-            if meta.len() > max_bytes {
-                return Err(laravel::Error::msg(format!(
-                    "stored file `{}` ({} bytes) exceeds read limit of {max_bytes} bytes",
-                    path.escape_debug(),
-                    meta.len()
-                )));
-            }
+                let file = match fs::File::open(safe.as_path()) {
+                    Ok(file) => file,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                    Err(err) => return Err(err.into()),
+                };
 
-            let data = match fs::read(&target) {
-                Ok(data) => data,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(err) => return Err(err.into()),
-            };
+                let meta = file.metadata()?;
+                if !meta.is_file() {
+                    return Ok(None);
+                }
 
-            if data.len() as u64 > max_bytes {
-                return Err(laravel::Error::msg(format!(
-                    "stored file `{}` ({} bytes) exceeds read limit of {max_bytes} bytes",
-                    path.escape_debug(),
-                    data.len()
-                )));
-            }
+                if meta.len() > max_bytes {
+                    return Err(laravel::Error::msg(format!(
+                        "stored file `{}` ({} bytes) exceeds read limit of {max_bytes} bytes",
+                        path.escape_debug(),
+                        meta.len()
+                    )));
+                }
 
-            Ok(Some(Bytes::from(data)))
+                let initial_cap = usize::try_from(meta.len()).unwrap_or(0).min(1024 * 1024);
+                let mut data = Vec::with_capacity(initial_cap);
+                file.take(max_bytes.saturating_add(1))
+                    .read_to_end(&mut data)?;
+
+                if data.len() as u64 > max_bytes {
+                    return Err(laravel::Error::msg(format!(
+                        "stored file `{}` exceeds read limit of {max_bytes} bytes",
+                        path.escape_debug(),
+                    )));
+                }
+
+                Ok(Some(Bytes::from(data)))
+            })
+            .await
         })
     }
 
     fn exists<'a>(&'a self, path: &'a str) -> BoxFuture<'a, laravel::Result<bool>> {
+        let root = self.root.clone();
+        let path = path.to_owned();
         Box::pin(async move {
-            let (_, target) = self.resolve_path(path, false)?;
-            match fs::metadata(&target) {
-                Ok(meta) => Ok(meta.is_file()),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-                Err(err) => Err(err.into()),
-            }
+            run_blocking(move || {
+                let Some(safe) = resolve_if_root_exists(&root, &path)? else {
+                    return Ok(false);
+                };
+                match fs::metadata(safe.as_path()) {
+                    Ok(meta) => Ok(meta.is_file()),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+                    Err(err) => Err(err.into()),
+                }
+            })
+            .await
         })
     }
 
     fn delete<'a>(&'a self, path: &'a str) -> BoxFuture<'a, laravel::Result<()>> {
+        let root = self.root.clone();
+        let path = path.to_owned();
         Box::pin(async move {
-            let (_, target) = self.resolve_path(path, false)?;
-            match fs::remove_file(&target) {
-                Ok(()) => Ok(()),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(err) => Err(err.into()),
-            }
+            run_blocking(move || {
+                let Some(safe) = resolve_if_root_exists(&root, &path)? else {
+                    return Ok(());
+                };
+                match fs::remove_file(safe.as_path()) {
+                    Ok(()) => Ok(()),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                    Err(err) => Err(err.into()),
+                }
+            })
+            .await
         })
     }
 
@@ -340,12 +325,39 @@ impl StokeDisk for LocalFsDisk {
         dir: &'a str,
         recursive: bool,
     ) -> BoxFuture<'a, laravel::Result<Vec<String>>> {
+        let root = self.root.clone();
+        let dir = dir.to_owned();
         Box::pin(async move {
-            let (prefix, start_dir) = self.resolve_path(dir, true)?;
-            let mut results = Vec::new();
-            collect_files(&start_dir, &prefix, recursive, &mut results)?;
-            results.sort();
-            Ok(results)
+            run_blocking(move || {
+                let (prefix, start_dir) = if dir.is_empty() {
+                    let canonical_root = match fs::canonicalize(&root) {
+                        Ok(canon) => canon,
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                            return Ok(Vec::new());
+                        }
+                        Err(err) => return Err(err.into()),
+                    };
+                    if !canonical_root.is_dir() {
+                        return Err(laravel::Error::msg(format!(
+                            "storage root `{}` is not a directory",
+                            canonical_root.display()
+                        )));
+                    }
+                    (String::new(), canonical_root)
+                } else {
+                    let Some(safe) = resolve_if_root_exists(&root, &dir)? else {
+                        return Ok(Vec::new());
+                    };
+                    let prefix = relative_slash_path(safe.relative())?;
+                    (prefix, safe.into_path_buf())
+                };
+
+                let mut results = Vec::new();
+                collect_files(&start_dir, &prefix, recursive, 0, &mut results)?;
+                results.sort();
+                Ok(results)
+            })
+            .await
         })
     }
 
@@ -353,86 +365,154 @@ impl StokeDisk for LocalFsDisk {
         &'a self,
         path: &'a str,
     ) -> BoxFuture<'a, laravel::Result<Option<StoredObjectMeta>>> {
+        let root = self.root.clone();
+        let path = path.to_owned();
         Box::pin(async move {
-            let (normalized, target) = self.resolve_path(path, false)?;
-            let meta = match fs::metadata(&target) {
-                Ok(meta) if meta.is_file() => meta,
-                Ok(_) => return Ok(None),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(err) => return Err(err.into()),
-            };
+            run_blocking(move || {
+                let Some(safe) = resolve_if_root_exists(&root, &path)? else {
+                    return Ok(None);
+                };
+                let normalized = relative_slash_path(safe.relative())?;
+                let meta = match fs::metadata(safe.as_path()) {
+                    Ok(meta) if meta.is_file() => meta,
+                    Ok(_) => return Ok(None),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                    Err(err) => return Err(err.into()),
+                };
 
-            Ok(Some(StoredObjectMeta {
-                size: meta.len(),
-                content_type: guess_content_type(&normalized).map(str::to_owned),
-            }))
+                Ok(Some(StoredObjectMeta {
+                    size: meta.len(),
+                    content_type: guess_content_type(&normalized).map(str::to_owned),
+                }))
+            })
+            .await
         })
     }
 
     fn public_url<'a>(&'a self, path: &'a str) -> BoxFuture<'a, laravel::Result<String>> {
+        let root = self.root.clone();
+        let url_prefix = self.url_prefix.clone();
+        let path = path.to_owned();
         Box::pin(async move {
-            let (normalized, _) = self.resolve_path(path, false)?;
-            Ok(format!("{}/{normalized}", self.url_prefix))
+            run_blocking(move || {
+                let normalized = match resolve_if_root_exists(&root, &path)? {
+                    Some(safe) => relative_slash_path(safe.relative())?,
+                    // `SafePath::resolve` already validated the path syntax before checking `root`.
+                    None => relative_slash_path(Path::new(&path))?,
+                };
+                let encoded = encode_url_path(&normalized);
+                Ok(format!("{url_prefix}/{encoded}"))
+            })
+            .await
         })
     }
 }
 
-fn normalize_relative_path(raw: &str, allow_empty: bool) -> laravel::Result<String> {
-    if raw.starts_with('/')
-        || raw.contains('\\')
-        || raw.chars().any(char::is_control)
-        || Path::new(raw).is_absolute()
-    {
+fn is_reserved_temp_name(name: &str) -> bool {
+    name.starts_with(LARAVEL_TEMP_PREFIX)
+        || name.starts_with(STOKE_TEMP_PREFIX)
+        || name.starts_with(ATOMIC_TEMP_PREFIX)
+}
+
+fn validate_storage_segments(raw: &str) -> laravel::Result<()> {
+    if raw.chars().any(char::is_control) {
         return Err(laravel::Error::msg(format!(
-            "invalid storage path `{}`: must be a relative forward-slash path without control characters",
+            "invalid storage path `{}`: control characters are forbidden",
             raw.escape_debug()
         )));
     }
 
-    let mut parts = Vec::new();
-    for component in Path::new(raw).components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+    ensure_no_reserved_temp_segments(Path::new(raw), raw)
+}
+
+fn ensure_no_reserved_temp_segments(path: &Path, raw: &str) -> laravel::Result<()> {
+    for component in path.components() {
+        if let Component::Normal(segment) = component {
+            let seg = segment.to_str().ok_or_else(|| {
+                laravel::Error::msg(format!(
+                    "invalid storage path `{}`: path must be valid UTF-8",
+                    raw.escape_debug()
+                ))
+            })?;
+            if is_reserved_temp_name(seg) {
                 return Err(laravel::Error::msg(format!(
-                    "invalid storage path `{}`: parent traversal or root prefix is forbidden",
+                    "invalid storage path `{}`: reserved temporary file prefix",
                     raw.escape_debug()
                 )));
             }
-            Component::Normal(segment) => {
-                let seg = segment.to_str().ok_or_else(|| {
-                    laravel::Error::msg(format!(
-                        "invalid storage path `{}`: path must be valid UTF-8",
-                        raw.escape_debug()
-                    ))
-                })?;
-                if seg.starts_with(LARAVEL_TEMP_PREFIX) || seg.starts_with(STOKE_TEMP_PREFIX) {
-                    return Err(laravel::Error::msg(format!(
-                        "invalid storage path `{}`: reserved temporary file prefix",
-                        raw.escape_debug()
-                    )));
-                }
-                parts.push(seg);
+        }
+    }
+    Ok(())
+}
+
+/// Resolve `raw` inside `root` using [`SafePath::resolve`].
+///
+/// Returns `Ok(None)` when `raw` passes syntax validation but `root` does not exist yet on disk.
+/// All non-`NotFound` root errors and all path/symlink violations propagate as `Err`.
+fn resolve_if_root_exists(root: &Path, raw: &str) -> laravel::Result<Option<SafePath>> {
+    validate_storage_segments(raw)?;
+    match SafePath::resolve(root, raw) {
+        Ok(safe) => {
+            ensure_no_reserved_temp_segments(safe.relative(), raw)?;
+            Ok(Some(safe))
+        }
+        Err(SafePathError::InvalidRoot { source, .. })
+            if source.kind() == io::ErrorKind::NotFound =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn relative_slash_path(rel: &Path) -> laravel::Result<String> {
+    let mut parts = Vec::new();
+    for component in rel.components() {
+        if let Component::Normal(segment) = component {
+            let seg = segment.to_str().ok_or_else(|| {
+                laravel::Error::msg(format!(
+                    "non-UTF-8 path segment in storage path: `{}`",
+                    rel.display()
+                ))
+            })?;
+            parts.push(seg);
+        }
+    }
+    Ok(parts.join("/"))
+}
+
+/// Percent-encode each `/`-separated path segment per RFC 3986 unreserved characters
+/// (`A-Za-z0-9-._~`).
+fn encode_url_path(relative_path: &str) -> String {
+    let mut encoded = String::with_capacity(relative_path.len());
+    for (idx, segment) in relative_path.split('/').enumerate() {
+        if idx > 0 {
+            encoded.push('/');
+        }
+        for &byte in segment.as_bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+                encoded.push(byte as char);
+            } else {
+                let _ = write!(&mut encoded, "%{byte:02X}");
             }
         }
     }
-
-    if parts.is_empty() && !allow_empty {
-        return Err(laravel::Error::msg(format!(
-            "invalid storage path `{}`: an object path is required",
-            raw.escape_debug()
-        )));
-    }
-
-    Ok(parts.join("/"))
+    encoded
 }
 
 fn collect_files(
     dir: &Path,
     prefix: &str,
     recursive: bool,
+    depth: usize,
     out: &mut Vec<String>,
 ) -> laravel::Result<()> {
+    if depth > MAX_DIR_DEPTH {
+        return Err(laravel::Error::msg(format!(
+            "storage directory depth exceeds maximum of {MAX_DIR_DEPTH}"
+        )));
+    }
+
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -440,8 +520,16 @@ fn collect_files(
     };
 
     for entry in entries {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
         if file_type.is_symlink() {
             continue;
         }
@@ -451,7 +539,7 @@ fn collect_files(
                 raw.to_string_lossy()
             ))
         })?;
-        if name.starts_with(LARAVEL_TEMP_PREFIX) || name.starts_with(STOKE_TEMP_PREFIX) {
+        if is_reserved_temp_name(&name) {
             continue;
         }
 
@@ -463,7 +551,7 @@ fn collect_files(
 
         if file_type.is_dir() {
             if recursive {
-                collect_files(&entry.path(), &relative, true, out)?;
+                collect_files(&entry.path(), &relative, true, depth + 1, out)?;
             }
         } else if file_type.is_file() {
             out.push(relative);

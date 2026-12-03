@@ -39,8 +39,9 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             table.big_integer("duration_ms").nullable();
             table.timestamp("created_at").use_current();
 
-            table.index("actor_type");
+            table.index(["actor_type", "actor_id"]);
             table.index("action");
+            table.index("target_path");
             table.index("created_at");
         })
         .await?;

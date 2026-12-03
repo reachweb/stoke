@@ -9,7 +9,7 @@ pub mod user;
 
 pub use audit_log::AuditLog;
 pub use editorial_review::EditorialReview;
-pub use mcp_token::McpToken;
+pub use mcp_token::{McpToken, TokenHash};
 pub use revision::Revision;
 pub use role::Role;
 pub use user::User;

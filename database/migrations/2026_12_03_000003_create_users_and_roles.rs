@@ -29,7 +29,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             table.foreign_id("user_id").constrained().cascade_on_delete();
             table.foreign_id("role_id").constrained().cascade_on_delete();
 
-            table.unique(["user_id", "role_id"]);
+            table.primary(["user_id", "role_id"]);
             table.index("role_id");
         })
         .await?;

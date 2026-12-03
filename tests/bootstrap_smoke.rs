@@ -15,6 +15,21 @@ async fn api_version_injects_app_state(app: Application) {
 }
 
 #[laravel::test]
+async fn public_root_is_stateless_and_excludes_inertia(app: Application) {
+    let response = app.get("/").header("X-Inertia", "true").await;
+    response.assert_ok();
+    assert!(
+        response.header("X-Inertia").is_none(),
+        "public `/` must never run Inertia middleware"
+    );
+    assert!(
+        response.header("set-cookie").is_none(),
+        "public `/` must stay stateless with no session cookies"
+    );
+    assert_eq!(response.text(), "Stoke CMS");
+}
+
+#[laravel::test]
 async fn cp_route_serves_inertia_html_and_json(app: Application) {
     let initial = app.get("/cp").await;
     initial.assert_ok();
@@ -25,7 +40,7 @@ async fn cp_route_serves_inertia_html_and_json(app: Application) {
     let version = page.page().version.clone();
     assert!(
         !version.is_empty(),
-        "Inertia manifest version should be populated"
+        "Inertia manifest version should be populated (run `npm run build` before `cargo test`)"
     );
 
     let xhr = app

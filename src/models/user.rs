@@ -30,9 +30,13 @@ impl User {
     /// Check whether this user is authorized for `permission` within an optional `scope`
     /// (such as a collection handle like `Some("articles")`).
     ///
-    /// Super-admins unconditionally pass all permission checks. If `self.roles` was already
+    /// Super-admins unconditionally pass all valid permission checks. If `self.roles` was already
     /// eager-loaded, checks the in-memory roles without executing an extra query.
     pub async fn can(&self, permission: &str, scope: Option<&str>) -> laravel::Result<bool> {
+        if parse_requested_permission(permission, scope).is_none() {
+            return Ok(false);
+        }
+
         if self.is_super_admin {
             return Ok(true);
         }
@@ -61,28 +65,22 @@ impl User {
     /// Pure RBAC permission pattern matcher.
     ///
     /// Supported `granted` patterns:
-    /// - `"*"` — matches any permission in any scope
-    /// - `"*:articles"` — matches any permission scoped to `"articles"`
+    /// - `"*"` — matches any valid permission in any scope
+    /// - `"*:articles"` — matches any valid permission scoped to `"articles"`
     /// - `"entries.publish"` — unscoped exact match (grants across any scope)
     /// - `"entries.publish:articles"` — scoped exact match (grants only for `Some("articles")`)
     /// - `"entries.*"` — unscoped namespace wildcard (grants `"entries.view"`, `"entries.publish"`, etc. across any scope)
     /// - `"entries.*:articles"` — scoped namespace wildcard (grants `"entries.*"` only for `Some("articles")`)
     #[must_use]
     pub fn permission_matches(granted: &str, requested: &str, scope: Option<&str>) -> bool {
-        let granted = granted.trim();
-        let requested = requested.trim();
-        if granted.is_empty() || requested.is_empty() {
+        let Some((req_action, req_scope)) = parse_requested_permission(requested, scope) else {
             return false;
-        }
-
-        // Allow callers to pass either `("entries.publish", Some("articles"))`
-        // or `("entries.publish:articles", None)`.
-        let (req_action, req_scope) = match scope {
-            Some(explicit_scope) => (requested, Some(explicit_scope)),
-            None => split_permission_scope(requested),
         };
 
-        let (granted_action, granted_scope) = split_permission_scope(granted);
+        let granted = granted.trim();
+        let Some((granted_action, granted_scope)) = split_permission_scope(granted) else {
+            return false;
+        };
 
         if !action_matches(granted_action, req_action) {
             return false;
@@ -101,33 +99,87 @@ impl User {
 
 fn roles_grant(roles: &[Role], permission: &str, scope: Option<&str>) -> bool {
     roles.iter().any(|role| {
-        role.permission_list()
-            .iter()
+        role.permissions_iter()
             .any(|granted| User::permission_matches(granted, permission, scope))
     })
 }
 
-fn split_permission_scope(pattern: &str) -> (&str, Option<&str>) {
+fn parse_requested_permission<'a>(
+    requested: &'a str,
+    scope: Option<&'a str>,
+) -> Option<(&'a str, Option<&'a str>)> {
+    let requested = requested.trim();
+    if requested.is_empty() {
+        return None;
+    }
+
+    let (req_action, req_scope) = match scope {
+        Some(explicit_scope) => {
+            let explicit_scope = explicit_scope.trim();
+            if explicit_scope.is_empty()
+                || explicit_scope.contains(':')
+                || explicit_scope.chars().any(char::is_whitespace)
+                || requested.contains(':')
+            {
+                return None;
+            }
+            (requested, Some(explicit_scope))
+        }
+        None => split_permission_scope(requested)?,
+    };
+
+    if !is_valid_action(req_action) {
+        return None;
+    }
+
+    Some((req_action, req_scope))
+}
+
+fn split_permission_scope(pattern: &str) -> Option<(&str, Option<&str>)> {
+    if pattern.is_empty() {
+        return None;
+    }
+
     match pattern.split_once(':') {
-        Some((action, scope)) if !scope.is_empty() => (action, Some(scope)),
-        _ => (pattern, None),
+        Some((action, scope)) => {
+            if action.is_empty()
+                || scope.is_empty()
+                || scope.contains(':')
+                || scope.chars().any(char::is_whitespace)
+            {
+                return None;
+            }
+            Some((action, Some(scope)))
+        }
+        None => Some((pattern, None)),
     }
 }
 
+fn is_valid_action(action: &str) -> bool {
+    !action.is_empty()
+        && !action.contains(':')
+        && !action.chars().any(char::is_whitespace)
+        && action.split('.').all(|segment| !segment.is_empty())
+}
+
 fn action_matches(granted_action: &str, requested_action: &str) -> bool {
-    if granted_action.is_empty() || requested_action.is_empty() {
+    if !is_valid_action(requested_action) {
         return false;
     }
 
-    if granted_action == "*" || granted_action == requested_action {
+    if granted_action == "*" {
         return true;
     }
 
     if let Some(prefix) = granted_action.strip_suffix(".*") {
+        if prefix.is_empty() || !is_valid_action(prefix) {
+            return false;
+        }
         return requested_action
             .strip_prefix(prefix)
-            .is_some_and(|rest| rest.starts_with('.') && rest.len() > 1);
+            .and_then(|rest| rest.strip_prefix('.'))
+            .is_some_and(is_valid_action);
     }
 
-    false
+    is_valid_action(granted_action) && granted_action == requested_action
 }

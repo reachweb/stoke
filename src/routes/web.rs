@@ -6,14 +6,17 @@ use crate::compat::inertia::render_cp;
 use crate::http::middleware::inertia::HandleInertiaRequests;
 use crate::state::AppState;
 
-/// Register web routes (Control Panel under `/cp/*` with scoped Inertia v3 middleware).
-pub fn routes(route: &mut Router) {
+/// Register stateless public site routes (zero session, zero CSRF, zero Inertia JS).
+pub fn public_routes(route: &mut Router) {
     route.get("/", async |state: Inject<AppState>| {
         format!("{} CMS", state.brand_name)
     });
+}
 
+/// Register Control Panel routes under `cp_prefix` with CP-scoped Inertia v3 middleware.
+pub fn cp_routes(route: &mut Router, cp_prefix: &str) {
     route
-        .prefix("/cp")
+        .prefix(cp_prefix)
         .middleware(inertia::middleware(HandleInertiaRequests))
         .group(|route| {
             route.get("/", async || -> Page {
@@ -26,4 +29,9 @@ pub fn routes(route: &mut Router) {
                 )
             });
         });
+}
+
+/// Convenience wrapper mounting default `/cp` Control Panel routes (kept for compatibility).
+pub fn routes(route: &mut Router) {
+    cp_routes(route, "/cp");
 }

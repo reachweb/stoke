@@ -119,9 +119,9 @@ impl WorkflowController {
         token: Token<T>,
         payload: T,
     ) -> laravel::Result<bool> {
-        Ok(!matches!(
+        Ok(matches!(
             workflow::resume(token, payload).await?,
-            Resumed::NotFound
+            Resumed::Delivered | Resumed::Pending
         ))
     }
 

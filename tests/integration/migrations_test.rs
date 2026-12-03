@@ -60,6 +60,60 @@ async fn all_migrations_execute_cleanly_on_sqlite(_app: Application) -> laravel:
         "expected porter unicode61 tokenizer, got: {fts_sql}"
     );
 
+    // Verify `user_roles` uses a composite PRIMARY KEY (user_id, role_id).
+    let user_roles_sql: Option<String> = db::query!(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'user_roles'"
+    )
+    .scalar()
+    .await?;
+    let user_roles_sql = user_roles_sql.expect("user_roles definition in sqlite_master");
+    assert!(
+        user_roles_sql
+            .to_ascii_lowercase()
+            .contains("primary key"),
+        "expected composite primary key on user_roles, got: {user_roles_sql}"
+    );
+
+    // Verify expected secondary indexes exist and redundant `revisions_entry_id_index` was removed.
+    #[derive(laravel::db::FromRow)]
+    struct IndexRow {
+        name: String,
+    }
+
+    let index_names: Vec<String> = db::query!(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND name IS NOT NULL"
+    )
+    .select_as::<IndexRow>()
+    .await?
+    .into_iter()
+    .map(|row| row.name)
+    .collect();
+
+    for expected_index in [
+        "user_roles_role_id_index",
+        "mcp_tokens_user_id_index",
+        "audit_logs_actor_type_actor_id_index",
+        "audit_logs_target_path_index",
+        "audit_logs_action_index",
+        "audit_logs_created_at_index",
+        "editorial_reviews_workflow_run_id_index",
+        "editorial_reviews_author_id_index",
+        "editorial_reviews_reviewer_id_index",
+        "revisions_entry_id_created_at_index",
+        "revisions_entry_id_content_hash_index",
+        "revisions_author_id_index",
+    ] {
+        assert!(
+            index_names.iter().any(|name| name == expected_index),
+            "expected index `{expected_index}` to exist; found: {index_names:?}"
+        );
+    }
+
+    assert!(
+        !index_names.iter().any(|name| name == "revisions_entry_id_index"),
+        "redundant standalone `revisions_entry_id_index` should be removed"
+    );
+
     Ok(())
 }
 
@@ -154,20 +208,39 @@ async fn mcp_token_crud_scopes_expiration_and_revocation(app: Application) -> la
     })
     .await?;
 
+    let secret_hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
     let mut token = create!(McpToken {
         user_id: Some(owner.id),
         name: "CI Content Bot",
-        token_hash: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        token_hash: secret_hash,
         token_prefix: "stk_live_ab12",
-        scopes: json!(["content:read", "entries.*", "media:*"]),
+        scopes: json!(["content:read", "entries.*", "media:*", ":*", ".*"]),
         expires_at: laravel::now().plus(2.hours()).timestamp(),
     })
     .await?;
 
-    // Check schema defaults and JSON serialization safety.
+    // Check schema defaults, Debug redaction, and JSON serialization safety.
     assert!(!token.draft_only);
     assert_eq!(token.rate_limit_rpm, 120);
     assert!(token.is_active());
+    assert_eq!(token.token_hash.as_str(), secret_hash);
+
+    let debug_output = format!("{token:?}");
+    assert!(
+        !debug_output.contains(secret_hash),
+        "token_hash must be redacted in Debug output: {debug_output}"
+    );
+    assert!(
+        debug_output.contains("TokenHash([redacted])"),
+        "expected TokenHash([redacted]) in Debug output: {debug_output}"
+    );
+
+    // Lookup by `token_hash` works seamlessly with `&str`.
+    let by_hash = McpToken::query()
+        .filter(McpToken::token_hash.eq(secret_hash))
+        .first_or_fail()
+        .await?;
+    assert_eq!(by_hash.id, token.id);
 
     let serialized = serde_json::to_value(&token)?;
     assert!(
@@ -175,12 +248,22 @@ async fn mcp_token_crud_scopes_expiration_and_revocation(app: Application) -> la
         "token_hash must be skipped during serialization"
     );
 
-    // Scope checks: exact, dot wildcard, colon wildcard, negative.
+    // Scope checks: exact, dot wildcard, colon wildcard, negative, and malformed wildcard rejection.
     assert!(token.has_scope("content:read"));
     assert!(!token.has_scope("content:write"));
     assert!(token.has_scope("entries.publish"));
     assert!(token.has_scope("media:upload"));
     assert!(!token.has_scope("users:delete"));
+    assert!(!token.has_scope(":*"));
+    assert!(!token.has_scope(".*"));
+    assert!(!token.has_scope(":read"));
+    assert!(!token.has_scope(".publish"));
+    assert!(!token.has_scope("media::"));
+    assert!(!token.has_scope("media: "));
+    assert!(!token.has_scope("entries.."));
+    assert!(!token.has_scope("entries. publish"));
+    assert!(!token.has_scope(""));
+    assert!(!token.has_scope("   "));
 
     // Time-travel past `expires_at` -> token becomes inactive.
     app.travel(3.hours());
@@ -395,9 +478,28 @@ fn rbac_permission_matcher_handles_exact_scoped_and_wildcards() {
         Some("articles")
     ));
 
-    // Empty inputs never match
+    // Empty, whitespace, colon-injection, and malformed dot-segment inputs never match.
     assert!(!User::permission_matches("", "entries.view", None));
+    assert!(!User::permission_matches("   ", "entries.view", None));
     assert!(!User::permission_matches("entries.view", "", None));
+    assert!(!User::permission_matches("entries.view", "   ", None));
+    assert!(!User::permission_matches(
+        "entries.*:pages",
+        "entries.publish:articles",
+        Some("pages")
+    ));
+    assert!(!User::permission_matches(
+        "entries.*",
+        "entries.publish",
+        Some("   ")
+    ));
+    assert!(!User::permission_matches(".*", ".foo", None));
+    assert!(!User::permission_matches(".*", "foo", None));
+    assert!(!User::permission_matches("entries.*", "entries..", None));
+    assert!(!User::permission_matches("entries.*", "entries. ", None));
+    assert!(!User::permission_matches("*", ".foo", None));
+    assert!(!User::permission_matches("*", "entries..", None));
+    assert!(!User::permission_matches("entries.publish:", "entries.publish", None));
 }
 
 #[laravel::test(app = db_test_app)]
@@ -468,6 +570,11 @@ async fn user_rbac_checks_scoped_wildcard_and_super_admin(_app: Application) -> 
     assert!(super_admin.is_super_admin);
     assert!(super_admin.can("entries.publish", Some("articles")).await?);
     assert!(super_admin.can("system.nuke", None).await?);
+    assert!(!super_admin.can("", None).await?);
+    assert!(!super_admin.can("   ", None).await?);
+    assert!(!super_admin.can("entries.publish", Some("")).await?);
+    assert!(!super_admin.can("entries.publish", Some("   ")).await?);
+    assert!(!super_admin.can("entries.publish:articles", Some("pages")).await?);
     assert!(!super_admin.has_role("articles_editor").await?);
 
     Ok(())

@@ -32,39 +32,60 @@ impl FieldError {
     }
 }
 
-/// Normalize bracketed array indices in a field path into dot notation for Inertia error bags.
+/// Normalize bracketed array indices and keys in a field path into dot notation for Inertia error
+/// bags.
 ///
 /// Examples:
 /// - `data.blocks[1].cta_url` -> `data.blocks.1.cta_url`
 /// - `blocks[0][2].label` -> `blocks.0.2.label`
+/// - `blocks[0]label` -> `blocks.0.label`
+/// - `blocks['cta']` -> `blocks.cta`
 /// - `[0].title` -> `0.title`
 /// - `slug` -> `slug`
 #[must_use]
 pub fn normalize_field_path(path: &str) -> String {
-    let mut normalized = String::with_capacity(path.len());
-    let mut prev_dot = true;
+    let mut segments: Vec<&str> = Vec::new();
+    let mut rest = path.trim();
 
-    for ch in path.chars() {
-        match ch {
-            '[' | '.' => {
-                if !prev_dot {
-                    normalized.push('.');
-                    prev_dot = true;
-                }
+    while !rest.is_empty() {
+        rest = rest.trim_start_matches(['.', ']']);
+        if rest.is_empty() {
+            break;
+        }
+
+        if let Some(after_open) = rest.strip_prefix('[') {
+            let (inner, remaining) = match after_open.find(']') {
+                Some(end) => (&after_open[..end], &after_open[end + 1..]),
+                None => (after_open, ""),
+            };
+            let inner = strip_surrounding_quotes(inner.trim()).trim();
+            if !inner.is_empty() {
+                segments.push(inner);
             }
-            ']' => {}
-            _ => {
-                normalized.push(ch);
-                prev_dot = false;
+            rest = remaining;
+        } else {
+            let end = rest.find(['.', '[', ']']).unwrap_or(rest.len());
+            let seg = rest[..end].trim();
+            if !seg.is_empty() {
+                segments.push(seg);
             }
+            rest = &rest[end..];
         }
     }
 
-    if normalized.ends_with('.') {
-        normalized.pop();
-    }
+    segments.join(".")
+}
 
-    normalized
+fn strip_surrounding_quotes(segment: &str) -> &str {
+    segment
+        .strip_prefix('\'')
+        .and_then(|inner| inner.strip_suffix('\''))
+        .or_else(|| {
+            segment
+                .strip_prefix('"')
+                .and_then(|inner| inner.strip_suffix('"'))
+        })
+        .unwrap_or(segment)
 }
 
 /// Convert CMS validation diagnostics into Inertia's [`ValidationErrors`] using dot-notation keys.
@@ -73,6 +94,9 @@ pub fn to_inertia_errors(diagnostics: &[FieldError]) -> ValidationErrors {
     let mut errors = ValidationErrors::new();
     for diagnostic in diagnostics {
         let dot_path = normalize_field_path(&diagnostic.field_path);
+        if dot_path.is_empty() {
+            continue;
+        }
         errors.add(dot_path, &diagnostic.message);
     }
     errors
@@ -88,6 +112,9 @@ pub fn to_invalid_input(diagnostics: &[FieldError], form: Option<&str>) -> Inval
     let mut errors = InvalidInput::new();
     for diagnostic in diagnostics {
         let dot_path = normalize_field_path(&diagnostic.field_path);
+        if dot_path.is_empty() {
+            continue;
+        }
         errors.add(dot_path, &diagnostic.message);
     }
     match form {

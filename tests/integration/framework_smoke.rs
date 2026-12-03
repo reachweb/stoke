@@ -426,11 +426,22 @@ fn inertia_compat_normalizes_bracketed_paths_and_builds_error_bags() {
         "data.blocks.1.cta_url"
     );
     assert_eq!(normalize_field_path("slug"), "slug");
+    assert_eq!(normalize_field_path("blocks[0]label"), "blocks.0.label");
+    assert_eq!(normalize_field_path("blocks['cta']"), "blocks.cta");
+    assert_eq!(
+        normalize_field_path("blocks[\"cta\"].title"),
+        "blocks.cta.title"
+    );
+    assert_eq!(normalize_field_path("blocks['cta']label"), "blocks.cta.label");
+    assert_eq!(normalize_field_path("   "), "");
+    assert_eq!(normalize_field_path("[]"), "");
 
     let diagnostics = vec![
         FieldError::new("data.blocks[1].cta_url", "Must be a valid URL."),
         FieldError::new("data.blocks[1].cta_url", "Must use HTTPS."),
         FieldError::new("slug", "Already taken."),
+        FieldError::new("   ", "Should be skipped."),
+        FieldError::new("[]", "Also skipped."),
     ];
 
     let inertia_errors = to_inertia_errors(&diagnostics);
@@ -440,14 +451,17 @@ fn inertia_compat_normalizes_bracketed_paths_and_builds_error_bags() {
     );
     assert_eq!(inertia_errors.get("data.blocks.1.cta_url").len(), 2);
     assert_eq!(inertia_errors.first("slug"), Some("Already taken."));
+    assert!(inertia_errors.first("").is_none());
 
     let invalid = to_invalid_input(&diagnostics, Some("entryForm"));
     assert_eq!(invalid.form(), "entryForm");
+    assert_eq!(invalid.errors().len(), 2);
     assert_eq!(
         invalid.errors()["data.blocks.1.cta_url"],
         ["Must be a valid URL.", "Must use HTTPS."]
     );
     assert_eq!(invalid.errors()["slug"], ["Already taken."]);
+    assert!(!invalid.errors().contains_key(""));
 }
 
 #[laravel::test(app = smoke_app)]
@@ -706,8 +720,7 @@ async fn laravel_storage_disk_adapter_and_large_file_limit(_app: Application) ->
     let direct_files = disk.list_files("media", false).await?;
     assert_eq!(direct_files, vec!["media/hello.txt".to_owned()]);
 
-    let mut all_files = disk.list_files("media", true).await?;
-    all_files.sort();
+    let all_files = disk.list_files("media", true).await?;
     assert_eq!(
         all_files,
         vec![
@@ -825,6 +838,8 @@ async fn local_fs_disk_works_without_application_context_and_blocks_traversal()
         r"docs\win.txt",
         "",
         ".laravel-storage-temp",
+        ".stoke-tmp-1",
+        ".tmp.01JFM000000000000000000001",
     ] {
         assert!(
             disk.put(bad, b"nope".to_vec()).await.is_err(),
@@ -833,6 +848,73 @@ async fn local_fs_disk_works_without_application_context_and_blocks_traversal()
         assert!(
             disk.get_bytes(bad, 1024).await.is_err(),
             "get_bytes should reject invalid path `{bad}`"
+        );
+    }
+
+    // Root listing (`""`) works and returns sorted relative paths.
+    assert_eq!(
+        disk.list_files("", true).await?,
+        vec![
+            "docs/readme.md".to_owned(),
+            "docs/sub/hero.webp".to_owned(),
+        ]
+    );
+
+    // Percent-encoding for special characters in `public_url`.
+    assert_eq!(
+        disk.public_url("docs/hero #1 (final).png").await?,
+        "/media/docs/hero%20%231%20%28final%29.png"
+    );
+    assert_eq!(
+        disk.public_url("docs/100% done?v=2.png").await?,
+        "/media/docs/100%25%20done%3Fv%3D2.png"
+    );
+
+    // Oversized file rejected by `get_bytes` capped reader; exact boundary succeeds.
+    let payload = vec![b'a'; 4096];
+    disk.put("docs/big.bin", payload.clone()).await?;
+    assert!(disk.get_bytes("docs/big.bin", 4095).await.is_err());
+    let exact = disk
+        .get_bytes("docs/big.bin", 4096)
+        .await?
+        .expect("exact max_bytes read should succeed");
+    assert_eq!(exact.len(), 4096);
+
+    // Nonexistent root returns empty/missing cleanly on reads and creates root on `put`.
+    let missing_root = temp.0.join("not-created-yet");
+    let lazy_disk = LocalFsDisk::new(&missing_root).with_url_prefix("/assets");
+    assert!(!lazy_disk.exists("hello.txt").await?);
+    assert!(lazy_disk.get_bytes("hello.txt", 1024).await?.is_none());
+    assert!(lazy_disk.metadata("hello.txt").await?.is_none());
+    assert!(lazy_disk.list_files("", true).await?.is_empty());
+    lazy_disk.delete("hello.txt").await?;
+    assert_eq!(
+        lazy_disk.public_url("hero #1 (final).png").await?,
+        "/assets/hero%20%231%20%28final%29.png"
+    );
+    lazy_disk.put("hello.txt", b"created".to_vec()).await?;
+    assert!(lazy_disk.exists("hello.txt").await?);
+
+    // Reject dangling symlinks escaping the disk root (via `stoke_core::fs::SafePath`).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside = TempDirGuard::new("local-fs-outside");
+        let dangling_target = outside.0.join("never-created-secret.txt");
+        let dangling_link = temp.0.join("dangling.txt");
+        symlink(&dangling_target, &dangling_link)?;
+
+        assert!(
+            disk.put("dangling.txt", b"escape".to_vec()).await.is_err(),
+            "put must reject dangling symlink escaping root"
+        );
+        assert!(
+            disk.get_bytes("dangling.txt", 1024).await.is_err(),
+            "get_bytes must reject dangling symlink escaping root"
+        );
+        assert!(
+            !dangling_target.exists(),
+            "dangling symlink target outside root must never be created"
         );
     }
 
