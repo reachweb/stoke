@@ -30,7 +30,9 @@ laravel-rust = { version = "0.1.5", default-features = false, features = [
     "s3",
 ] }
 serde = { version = "1", features = ["derive"] }
+serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize", "serialize"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+tempfile = "3.27"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
@@ -58,8 +60,14 @@ path = "src/lib.rs"
 name = "stoke"
 path = "src/main.rs"
 
+[[test]]
+name = "framework_smoke"
+path = "tests/integration/framework_smoke.rs"
+
 [dependencies]
+chrono.workspace = true
 laravel-rust.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 
 stoke-core.workspace = true
