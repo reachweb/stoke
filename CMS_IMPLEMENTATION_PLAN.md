@@ -12,14 +12,14 @@ Update counts and statuses as tasks are completed. Pick the first unchecked task
 
 | Phase | Milestone | Research / Build | Total Tasks | Completed | Status |
 | :--- | :--- | :---: | :---: | :---: | :--- |
-| **Phase 0** | Project Setup, Workspace Architecture & Laravel Rust Beta Validation | `2R + 6T` | 8 | `0 / 8` | `Not Started` |
+| **Phase 0** | Project Setup, Workspace Architecture & Laravel Rust Beta Validation | `2R + 6T` | 8 | `8 / 8` | `Complete` |
 | **Phase 1** | Core Flat-File Content Engine, Blueprints, Validator & Query Builder | `1R + 10T` | 11 | `0 / 11` | `Not Started` |
 | **Phase 2** | Templating, Public Routing, Media Pipeline & SEO | `2R + 9T` | 11 | `0 / 11` | `Not Started` |
 | **Phase 3** | Embedded Rust MCP Server (`stdio` + Streamable HTTP) & Agent Skills | `1R + 8T` | 9 | `0 / 9` | `Not Started` |
 | **Phase 4** | Control Panel Design System & Authoring MVP | `1R + 11T` | 12 | `0 / 12` | `Not Started` |
 | **Phase 5** | Split-Screen Live Preview (Reverb), Durable Workflows, Git & Polish | `1R + 8T` | 9 | `0 / 9` | `Not Started` |
 | **Phase 6** | End-to-End Agent Benchmark, Security Hardening & Production Readiness | `1R + 5T` | 6 | `0 / 6` | `Not Started` |
-| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`0 / 66`** | **`Not Started`** |
+| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`8 / 66`** | **`In Progress`** |
 
 ---
 
@@ -1084,7 +1084,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
 
 ### Phase 0: Project Setup, Workspace Architecture & Laravel Rust Beta Validation (8 Tasks: 2 Research + 6 Build)
 
-- [ ] **T0.1 — Bootstrap Laravel Rust Application & Cargo Workspace Structure**
+- [x] **T0.1 — Bootstrap Laravel Rust Application & Cargo Workspace Structure**
   - **Depends on:** None
   - **Files:** `Cargo.toml`, `src/main.rs`, `src/app.rs`, `src/state.rs`, `crates/stoke-core/Cargo.toml`, `crates/stoke-core/src/lib.rs`, `crates/stoke-templates/Cargo.toml`, `crates/stoke-media/Cargo.toml`, `crates/stoke-mcp/Cargo.toml`, `crates/stoke-git/Cargo.toml`, `.env.example`, `.gitignore`
   - **Steps:**
@@ -1094,7 +1094,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     4. Scaffold `src/state.rs` with `AppState` injected via Axum/Laravel shared state.
   - **Verification:** `cargo check --workspace` succeeds with zero errors, and `cargo test --workspace` compiles and passes smoke tests.
 
-- [ ] **R0.1 — [Research] Inspect Installed `laravel-rust` Crate Source, Docs & Built-In `.agents/skills/`**
+- [x] **R0.1 — [Research] Inspect Installed `laravel-rust` Crate Source, Docs & Built-In `.agents/skills/`**
   - **Depends on:** T0.1
   - **Files:** `docs/research/R0.1_laravel_rust_api_audit.md`
   - **Steps:**
@@ -1103,7 +1103,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Explicitly list every beta gap, undocumented quirk, or breaking-change risk that must be insulated behind `src/compat/` adapters in `T0.2`.
   - **Verification:** `docs/research/R0.1_laravel_rust_api_audit.md` exists with exact verified `laravel-rust` version, code signatures tested against `cargo doc`, and zero unverified assumptions.
 
-- [ ] **R0.2 — [Research] Audit YAML 1.2 Safety (`serde-saphyr` vs `serde_yaml_ng`) & Workspace Dependency Matrix**
+- [x] **R0.2 — [Research] Audit YAML 1.2 Safety (`serde-saphyr` vs `serde_yaml_ng`) & Workspace Dependency Matrix**
   - **Depends on:** T0.1
   - **Files:** `docs/research/R0.2_yaml_and_dependency_matrix.md`
   - **Steps:**
@@ -1112,7 +1112,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Lock compatible Node/Frontend package versions (`react@19`, `@inertiajs/react@3`, `tailwindcss@4`, `@tiptap/react@3`, `shadcn/ui` Radix primitives, `@dnd-kit`, `@tanstack/react-table`, `idiomorph`).
   - **Verification:** `docs/research/R0.2_yaml_and_dependency_matrix.md` exists and `cargo tree -d` confirms zero conflicting `axum`, `tokio`, or `minijinja` duplicate major versions.
 
-- [ ] **T0.2 — Verify Laravel Rust Beta APIs & Build Compatibility Adapters**
+- [x] **T0.2 — Verify Laravel Rust Beta APIs & Build Compatibility Adapters**
   - **Depends on:** R0.1
   - **Files:** `src/compat/mod.rs`, `src/compat/inertia.rs`, `src/compat/workflow.rs`, `src/compat/storage.rs`, `docs/LARAVEL_RUST_COMPAT.md`, `tests/integration/framework_smoke.rs`
   - **Steps:**
@@ -1121,7 +1121,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Summarize final locked adapter contracts in `docs/LARAVEL_RUST_COMPAT.md`.
   - **Verification:** `cargo test --test framework_smoke` passes 100% against the installed `laravel-rust` beta crate.
 
-- [ ] **T0.3 — Implement Brand & CMS Configuration Loader (`config/stoke.yaml`)**
+- [x] **T0.3 — Implement Brand & CMS Configuration Loader (`config/stoke.yaml`)**
   - **Depends on:** R0.2
   - **Files:** `crates/stoke-core/src/config.rs`, `config/stoke.yaml`
   - **Steps:**
@@ -1130,7 +1130,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Provide sensible zero-config defaults when `config/stoke.yaml` omits optional blocks.
   - **Verification:** `cargo test -p stoke-core config::tests` verifies YAML parsing, env overrides, and invalid config error reporting.
 
-- [ ] **T0.4 — Initialize Hybrid Operational Database (SQLite/Postgres Migrations & Auth Models)**
+- [x] **T0.4 — Initialize Hybrid Operational Database (SQLite/Postgres Migrations & Auth Models)**
   - **Depends on:** T0.2, T0.3
   - **Files:** `database/migrations/0001_create_users_and_roles.sql`, `database/migrations/0002_create_mcp_tokens_and_audit.sql`, `database/migrations/0003_create_editorial_reviews_and_revisions.sql`, `database/migrations/0004_create_content_fts5.sql`, `src/models/user.rs`, `src/models/role.rs`, `src/models/mcp_token.rs`, `src/models/editorial_review.rs`, `src/models/revision.rs`, `src/models/audit_log.rs`
   - **Steps:**
@@ -1139,7 +1139,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Implement Laravel Rust `#[model]` + `#[derive(Authenticatable)]` structs and RBAC permission helper methods (`can("entries.publish", Some("articles"))`).
   - **Verification:** `cargo test --test migrations_test` runs all migrations cleanly against an in-memory SQLite DB and verifies CRUD + RBAC queries.
 
-- [ ] **T0.5 — Implement SafePath Sandbox, Atomic File Writer & Deterministic YAML Frontmatter Codec**
+- [x] **T0.5 — Implement SafePath Sandbox, Atomic File Writer & Deterministic YAML Frontmatter Codec**
   - **Depends on:** R0.2
   - **Files:** `crates/stoke-core/src/fs/safe_path.rs`, `crates/stoke-core/src/fs/atomic_write.rs`, `crates/stoke-core/src/codec/frontmatter.rs`, `crates/stoke-core/src/fs/mod.rs`, `crates/stoke-core/src/codec/mod.rs`
   - **Steps:**
@@ -1148,7 +1148,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Implement `parse_frontmatter` and `serialize_frontmatter(map, body, blueprint_field_order)` using the YAML 1.2 crate selected in `R0.2` with strict anchor/depth DoS budgets, duplicate-key rejection, deterministic key ordering (system keys `id`, `blueprint`, `title`, `slug`, `status`, `published_at` first, then Blueprint order, then unknown keys alphabetically), and normalized LF newlines.
   - **Verification:** `cargo test -p stoke-core fs:: codec::` passes traversal rejection tests, YAML anchor-bomb rejection tests, atomic write crash-safety tests, and round-trip zero-diff idempotency tests.
 
-- [ ] **T0.6 — Set Up Frontend Toolchain (Vite + React 19 + TypeScript + Tailwind CSS v4 + Inertia v3)**
+- [x] **T0.6 — Set Up Frontend Toolchain (Vite + React 19 + TypeScript + Tailwind CSS v4 + Inertia v3)**
   - **Depends on:** R0.2, T0.2
   - **Files:** `package.json`, `tsconfig.json`, `vite.config.ts`, `resources/views/app.html`, `resources/css/app.css`, `resources/js/app.tsx`, `resources/js/pages/Dashboard.tsx`, `src/routes/web.rs`
   - **Steps:**
