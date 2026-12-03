@@ -1,4 +1,3 @@
-import { useEffect, useState } from 'react';
 import { Head } from '@inertiajs/react';
 import {
     CheckCircle2,
@@ -11,13 +10,10 @@ import {
     Sun,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { getTheme, setTheme, type ThemePreference } from '@/app';
+import { useTheme, type ThemePreference } from '@/lib/theme';
+import type { SharedBrand } from '@/types/inertia';
 
-export interface SharedBrand {
-    name: string;
-    accentHex: string;
-    cpPrefix: string;
-}
+export type { SharedBrand };
 
 export interface DashboardProps {
     brand?: SharedBrand;
@@ -42,15 +38,11 @@ export default function Dashboard({
     version = '0.1.0',
     environment = 'local',
 }: DashboardProps) {
-    const [theme, setThemeState] = useState<ThemePreference>('system');
-
-    useEffect(() => {
-        setThemeState(getTheme());
-    }, []);
+    const { theme, setTheme } = useTheme();
+    const brandInitial = brand.name.trim().charAt(0).toUpperCase() || 'S';
 
     function handleThemeChange(next: ThemePreference): void {
         setTheme(next);
-        setThemeState(next);
         toast(`Appearance set to ${next}`, {
             description: 'Stored in local workspace preferences.',
         });
@@ -67,7 +59,7 @@ export default function Dashboard({
                                 className="flex h-7 w-7 items-center justify-center rounded-sm bg-accent text-xs font-semibold tracking-tight text-on-accent shadow-sm"
                                 aria-hidden="true"
                             >
-                                {brand.name.slice(0, 1).toUpperCase()}
+                                {brandInitial}
                             </span>
                             <div className="flex items-baseline gap-2.5">
                                 <span className="text-sm font-semibold tracking-tight text-ink">
@@ -94,8 +86,8 @@ export default function Dashboard({
                                         aria-pressed={active}
                                         className={
                                             active
-                                                ? 'inline-flex items-center gap-1.5 rounded-sm bg-surface px-2.5 py-1 text-xs font-medium text-ink shadow-sm'
-                                                : 'inline-flex items-center gap-1.5 rounded-sm px-2.5 py-1 text-xs font-medium text-ink-muted transition-colors hover:text-ink'
+                                                ? 'inline-flex items-center gap-1.5 rounded-sm bg-surface px-2.5 py-1 text-xs font-medium text-ink shadow-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-border-focus'
+                                                : 'inline-flex items-center gap-1.5 rounded-sm px-2.5 py-1 text-xs font-medium text-ink-secondary transition-colors hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-border-focus'
                                         }
                                     >
                                         <Icon className="h-3.5 w-3.5" aria-hidden="true" />

@@ -3,7 +3,12 @@
     <head>
         <meta charset="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
-        <script nonce="{{ csp_nonce() }}">
+        {% set nonce = csp_nonce() %}
+        {% if nonce %}
+        <meta name="csp-nonce" content="{{ nonce }}" />
+        {% endif %}
+        <title inertia>{{ page.props.brand.name | default("Stoke") }}</title>
+        <script{% if nonce %} nonce="{{ nonce }}"{% endif %}>
             (function () {
                 try {
                     var stored = localStorage.getItem("stoke-theme");

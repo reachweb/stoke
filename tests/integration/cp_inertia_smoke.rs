@@ -55,6 +55,31 @@ fn read_manifest_asset_file(entry: &str) -> String {
         .to_owned()
 }
 
+fn find_html_tag_containing<'a>(html: &'a str, needle: &str) -> &'a str {
+    let needle_pos = html
+        .find(needle)
+        .unwrap_or_else(|| panic!("expected HTML to contain `{needle}`, got:\n{html}"));
+    let tag_start = html[..needle_pos]
+        .rfind('<')
+        .unwrap_or_else(|| panic!("missing opening `<` before `{needle}` in HTML"));
+    let tag_end = html[needle_pos..]
+        .find('>')
+        .map(|offset| needle_pos + offset + 1)
+        .unwrap_or_else(|| panic!("missing closing `>` after `{needle}` in HTML"));
+    &html[tag_start..tag_end]
+}
+
+fn assert_vary_includes_x_inertia(vary: Option<&str>) {
+    let vary = vary.expect("Inertia response must include a Vary header");
+    let has_x_inertia = vary
+        .split(',')
+        .any(|token| token.trim().eq_ignore_ascii_case("x-inertia"));
+    assert!(
+        has_x_inertia,
+        "expected Vary header to include X-Inertia, got: {vary}"
+    );
+}
+
 fn cp_smoke_app() -> Application {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
@@ -140,6 +165,7 @@ async fn cp_initial_html_visit_renders_inertia_v3_root_view_and_built_vite_asset
 
     let response = app.get("/cp").await;
     response.assert_ok();
+    assert_vary_includes_x_inertia(response.header("vary"));
 
     let content_type = response
         .header("content-type")
@@ -150,6 +176,18 @@ async fn cp_initial_html_visit_renders_inertia_v3_root_view_and_built_vite_asset
     );
 
     let html = response.text();
+    assert!(
+        html.contains(r#"<title inertia>Stoke</title>"#),
+        "root view must include Inertia fallback <title inertia> tag"
+    );
+    assert!(
+        !html.contains(r#"nonce="""#),
+        "standard /cp response without CSP middleware must not emit empty nonce=\"\" attributes"
+    );
+    assert!(
+        !html.contains(r#"name="csp-nonce""#),
+        "standard /cp response without CSP middleware must not emit csp-nonce meta tag"
+    );
     assert!(
         html.contains(r#"<script data-page="app" type="application/json">"#),
         "root view must emit Inertia v3 JSON script mount element"
@@ -202,6 +240,7 @@ async fn cp_inertia_json_visit_returns_dashboard_component_and_shared_brand(app:
         .await;
 
     response.assert_ok().assert_header("x-inertia", "true");
+    assert_vary_includes_x_inertia(response.header("vary"));
 
     let content_type = response
         .header("content-type")
@@ -243,17 +282,32 @@ async fn cp_inertia_json_visit_returns_dashboard_component_and_shared_brand(app:
 
 #[laravel::test(app = cp_smoke_app)]
 async fn cp_root_view_propagates_csp_nonce_to_theme_and_vite_tags(app: Application) {
+    let css_asset = read_manifest_asset_file("resources/css/app.css");
+    let js_asset = read_manifest_asset_file("resources/js/app.tsx");
+
     let response = app.get("/cp/csp-check").await;
     response.assert_ok();
 
     let html = response.text();
     assert!(
+        html.contains(r#"<meta name="csp-nonce" content="test-csp-nonce-123" />"#),
+        "root view must expose active CSP nonce in <meta name=\"csp-nonce\">"
+    );
+    assert!(
         html.contains(r#"<script nonce="test-csp-nonce-123">"#),
         "inline theme init script must receive active CSP nonce"
     );
+
+    let css_tag = find_html_tag_containing(&html, &format!("/build/{css_asset}"));
     assert!(
-        html.contains(r#"nonce="test-csp-nonce-123""#),
-        "Vite tags must carry active CSP nonce"
+        css_tag.starts_with("<link ") && css_tag.contains(r#"nonce="test-csp-nonce-123""#),
+        "emitted Vite CSS <link> tag must carry active CSP nonce, got: {css_tag}"
+    );
+
+    let js_tag = find_html_tag_containing(&html, &format!("/build/{js_asset}"));
+    assert!(
+        js_tag.starts_with("<script ") && js_tag.contains(r#"nonce="test-csp-nonce-123""#),
+        "emitted Vite JS <script> tag must carry active CSP nonce, got: {js_tag}"
     );
 }
 

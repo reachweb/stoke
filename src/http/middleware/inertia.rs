@@ -50,24 +50,10 @@ impl HandleInertiaRequests {
         }
 
         if let Ok(state) = laravel::resolve::<AppState>().await {
-            let config_path = state.root_dir.join("config/stoke.yaml");
-            if config_path.is_file()
-                && let Ok(config) = StokeConfig::load_from_file(&config_path)
-            {
-                return SharedBrand::from(&config.brand);
-            }
-
-            let mut config = StokeConfig::default();
-            let _ = config.apply_env_overrides(|key| std::env::var(key).ok());
-            if !state.brand_name.is_empty() && state.brand_name.as_ref() != "Stoke" {
-                config.brand.name = state.brand_name.to_string();
-            }
-            return SharedBrand::from(&config.brand);
+            return SharedBrand::from(&state.config.brand);
         }
 
-        let mut config = StokeConfig::default();
-        let _ = config.apply_env_overrides(|key| std::env::var(key).ok());
-        SharedBrand::from(&config.brand)
+        SharedBrand::from(&StokeConfig::default().brand)
     }
 }
 
