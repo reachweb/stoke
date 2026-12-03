@@ -113,13 +113,14 @@ impl SafePath {
         }
 
         let mut current = canonical_root.clone();
+        let mut remaining_hops = MAX_SYMLINK_HOPS;
         for segment in normalized_components {
             let candidate = current.join(segment);
 
             match std::fs::symlink_metadata(&candidate) {
                 Ok(meta) => {
                     if meta.file_type().is_symlink() {
-                        let resolved = resolve_symlink(&candidate)?;
+                        let (resolved, _) = resolve_symlink(&candidate, &mut remaining_hops)?;
                         if !resolved.starts_with(&canonical_root) {
                             return Err(SafePathError::SymlinkEscape {
                                 path: candidate,
@@ -129,9 +130,15 @@ impl SafePath {
                         current = resolved;
                     } else {
                         let resolved = std::fs::canonicalize(&candidate).map_err(|source| {
-                            SafePathError::Io {
-                                path: candidate.clone(),
-                                source,
+                            if is_symlink_loop_error(&source) {
+                                SafePathError::SymlinkLoop {
+                                    path: candidate.clone(),
+                                }
+                            } else {
+                                SafePathError::Io {
+                                    path: candidate.clone(),
+                                    source,
+                                }
                             }
                         })?;
                         if !resolved.starts_with(&canonical_root) {
@@ -147,6 +154,9 @@ impl SafePath {
                     // `current` is already verified inside `canonical_root` and `segment`
                     // is a validated `Component::Normal` segment.
                     current = candidate;
+                }
+                Err(err) if is_symlink_loop_error(&err) => {
+                    return Err(SafePathError::SymlinkLoop { path: candidate });
                 }
                 Err(source) => {
                     return Err(SafePathError::Io {
@@ -164,6 +174,13 @@ impl SafePath {
                 path: current.clone(),
                 target: current.clone(),
             })?;
+
+        if relative.as_os_str().is_empty() {
+            return Err(SafePathError::SymlinkEscape {
+                path: canonical_root.join(untrusted_rel_path),
+                target: current,
+            });
+        }
 
         Ok(Self {
             resolved: current,
@@ -244,6 +261,21 @@ fn validate_and_normalize_rel(raw: &str) -> Result<Vec<&OsStr>, SafePathError> {
         return Err(SafePathError::EmptyPath);
     }
 
+    // Check drive prefixes after stripping `Component::CurDir` (e.g., `./C:/Windows`, `./C:foo`),
+    // and reject `:` in any segment to block Windows drive prefixes and NTFS Alternate Data Streams.
+    if normalized
+        .first()
+        .and_then(|seg| seg.to_str())
+        .is_some_and(has_windows_drive_prefix)
+        || normalized
+            .iter()
+            .any(|seg| seg.to_str().is_none_or(|s| s.contains(':')))
+    {
+        return Err(SafePathError::InvalidSeparatorOrPrefix {
+            path: raw.to_owned(),
+        });
+    }
+
     Ok(normalized)
 }
 
@@ -252,12 +284,66 @@ fn has_windows_drive_prefix(raw: &str) -> bool {
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
-fn resolve_symlink(link_path: &Path) -> Result<PathBuf, SafePathError> {
+fn is_symlink_loop_error(err: &std::io::Error) -> bool {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    const ELOOP: i32 = 62;
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const ELOOP: i32 = 40;
+
+    #[cfg(target_os = "windows")]
+    const ELOOP: i32 = 1921; // ERROR_CANT_RESOLVE_FILENAME
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "windows"
+    ))]
+    if err.raw_os_error() == Some(ELOOP) {
+        return true;
+    }
+
+    let _ = err;
+    false
+}
+
+/// Resolves a symlink using a shared total hop budget across the entire `SafePath::resolve` call.
+///
+/// Returns `(resolved_path, is_dangling)` where `is_dangling` is `true` if the target does not
+/// currently exist on disk.
+fn resolve_symlink(
+    link_path: &Path,
+    remaining_hops: &mut usize,
+) -> Result<(PathBuf, bool), SafePathError> {
     match std::fs::canonicalize(link_path) {
-        Ok(resolved) => Ok(resolved),
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            resolve_dangling_symlink(link_path, MAX_SYMLINK_HOPS)
+        Ok(resolved) => {
+            if *remaining_hops == 0 {
+                return Err(SafePathError::SymlinkLoop {
+                    path: link_path.to_path_buf(),
+                });
+            }
+            *remaining_hops -= 1;
+            Ok((resolved, false))
         }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            resolve_dangling_symlink(link_path, remaining_hops).map(|path| (path, true))
+        }
+        Err(err) if is_symlink_loop_error(&err) => Err(SafePathError::SymlinkLoop {
+            path: link_path.to_path_buf(),
+        }),
         Err(source) => Err(SafePathError::Io {
             path: link_path.to_path_buf(),
             source,
@@ -267,13 +353,14 @@ fn resolve_symlink(link_path: &Path) -> Result<PathBuf, SafePathError> {
 
 fn resolve_dangling_symlink(
     link_path: &Path,
-    remaining_hops: usize,
+    remaining_hops: &mut usize,
 ) -> Result<PathBuf, SafePathError> {
-    if remaining_hops == 0 {
+    if *remaining_hops == 0 {
         return Err(SafePathError::SymlinkLoop {
             path: link_path.to_path_buf(),
         });
     }
+    *remaining_hops -= 1;
 
     let target = std::fs::read_link(link_path).map_err(|source| SafePathError::Io {
         path: link_path.to_path_buf(),
@@ -290,41 +377,57 @@ fn resolve_dangling_symlink(
     };
 
     let mut resolved = PathBuf::new();
+    let mut saw_nonexistent = false;
     for component in joined.components() {
         match component {
             Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
             Component::RootDir => resolved.push(Component::RootDir.as_os_str()),
             Component::CurDir => {}
             Component::ParentDir => {
+                if saw_nonexistent {
+                    return Err(SafePathError::Io {
+                        path: resolved,
+                        source: std::io::Error::new(
+                            ErrorKind::NotFound,
+                            "cannot traverse parent directory after non-existent path segment",
+                        ),
+                    });
+                }
                 resolved.pop();
             }
             Component::Normal(seg) => {
                 resolved.push(seg);
+                if saw_nonexistent {
+                    continue;
+                }
                 match std::fs::symlink_metadata(&resolved) {
                     Ok(meta) if meta.file_type().is_symlink() => {
-                        resolved = match std::fs::canonicalize(&resolved) {
-                            Ok(canon) => canon,
-                            Err(err) if err.kind() == ErrorKind::NotFound => {
-                                resolve_dangling_symlink(&resolved, remaining_hops - 1)?
-                            }
-                            Err(source) => {
-                                return Err(SafePathError::Io {
-                                    path: resolved,
-                                    source,
-                                });
-                            }
-                        };
+                        let (next, is_dangling) = resolve_symlink(&resolved, remaining_hops)?;
+                        resolved = next;
+                        if is_dangling {
+                            saw_nonexistent = true;
+                        }
                     }
                     Ok(_) => {
-                        resolved =
-                            std::fs::canonicalize(&resolved).map_err(|source| {
+                        resolved = std::fs::canonicalize(&resolved).map_err(|source| {
+                            if is_symlink_loop_error(&source) {
+                                SafePathError::SymlinkLoop {
+                                    path: resolved.clone(),
+                                }
+                            } else {
                                 SafePathError::Io {
                                     path: resolved.clone(),
                                     source,
                                 }
-                            })?;
+                            }
+                        })?;
                     }
-                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Err(err) if err.kind() == ErrorKind::NotFound => {
+                        saw_nonexistent = true;
+                    }
+                    Err(err) if is_symlink_loop_error(&err) => {
+                        return Err(SafePathError::SymlinkLoop { path: resolved });
+                    }
                     Err(source) => {
                         return Err(SafePathError::Io {
                             path: resolved,
@@ -409,6 +512,18 @@ mod tests {
         ));
         assert!(matches!(
             SafePath::resolve(dir.path(), r"collections\articles\hello.md"),
+            Err(SafePathError::InvalidSeparatorOrPrefix { .. })
+        ));
+        assert!(matches!(
+            SafePath::resolve(dir.path(), "./C:/Windows/System32"),
+            Err(SafePathError::InvalidSeparatorOrPrefix { .. })
+        ));
+        assert!(matches!(
+            SafePath::resolve(dir.path(), "./C:foo"),
+            Err(SafePathError::InvalidSeparatorOrPrefix { .. })
+        ));
+        assert!(matches!(
+            SafePath::resolve(dir.path(), "foo/bar:ads"),
             Err(SafePathError::InvalidSeparatorOrPrefix { .. })
         ));
     }
@@ -525,11 +640,77 @@ mod tests {
         );
         assert_eq!(safe.relative(), Path::new("collections/articles/real.md"));
 
-        // 6. Symlink cycle is rejected cleanly without infinite recursion.
+        // 6. Symlink cycle is rejected cleanly with `SymlinkLoop`.
         let loop_a = sandbox.path().join("loop_a");
         let loop_b = sandbox.path().join("loop_b");
         symlink(&loop_b, &loop_a).unwrap();
         symlink(&loop_a, &loop_b).unwrap();
-        assert!(SafePath::resolve(sandbox.path(), "loop_a").is_err());
+        assert!(matches!(
+            SafePath::resolve(sandbox.path(), "loop_a"),
+            Err(SafePathError::SymlinkLoop { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_pointing_to_sandbox_root() {
+        use std::os::unix::fs::symlink;
+
+        let sandbox = TempDir::new().unwrap();
+        let self_link = sandbox.path().join("self_link");
+        symlink(".", &self_link).unwrap();
+
+        assert!(matches!(
+            SafePath::resolve(sandbox.path(), "self_link"),
+            Err(SafePathError::SymlinkEscape { .. })
+        ));
+
+        let nested = sandbox.path().join("sub");
+        fs::create_dir(&nested).unwrap();
+        let parent_link = nested.join("root_link");
+        symlink("..", &parent_link).unwrap();
+
+        assert!(matches!(
+            SafePath::resolve(sandbox.path(), "sub/root_link"),
+            Err(SafePathError::SymlinkEscape { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_branching_symlink_chain_and_dangling_parent_pop_without_exponential_blowup() {
+        use std::os::unix::fs::symlink;
+
+        let sandbox = TempDir::new().unwrap();
+
+        // Branching symlink chain: l{k} -> l{k+1}/l{k+1} for 12 levels + l12 -> missing/..
+        for k in 0..12 {
+            let link = sandbox.path().join(format!("l{k}"));
+            let target = format!("l{next}/l{next}", next = k + 1);
+            symlink(&target, &link).unwrap();
+        }
+        let leaf = sandbox.path().join("l12");
+        symlink("missing/..", &leaf).unwrap();
+
+        assert!(SafePath::resolve(sandbox.path(), "l0").is_err());
+
+        // Direct dangling symlink with `missing/..` must not pop a non-existent segment.
+        assert!(SafePath::resolve(sandbox.path(), "l12").is_err());
+
+        // Indirect dangling symlink `indirect -> dangling_target/..` must also fail.
+        let dangling_target = sandbox.path().join("dangling_target");
+        symlink("nonexistent_dir", &dangling_target).unwrap();
+        let indirect = sandbox.path().join("indirect");
+        symlink("dangling_target/..", &indirect).unwrap();
+        assert!(SafePath::resolve(sandbox.path(), "indirect").is_err());
+
+        // Shared hop budget caps repeated symlink components across a single resolve call.
+        let self_dir = sandbox.path().join("self_dir");
+        symlink(".", &self_dir).unwrap();
+        let deep_path = format!("{}file.md", "self_dir/".repeat(MAX_SYMLINK_HOPS + 1));
+        assert!(matches!(
+            SafePath::resolve(sandbox.path(), &deep_path),
+            Err(SafePathError::SymlinkLoop { .. })
+        ));
     }
 }

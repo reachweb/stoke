@@ -5,7 +5,7 @@
 //! `${ENV_VAR:-default}` interpolation in string values, `STOKE_*` environment
 //! variable overrides, and semantic validation.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -92,6 +92,10 @@ pub enum ConfigError {
     #[error("missing required environment variable '${{{var}}}' in configuration")]
     MissingEnvVar { var: String },
 
+    /// Malformed `${...}` environment placeholder syntax in configuration.
+    #[error("invalid environment placeholder in configuration: {message}")]
+    InvalidEnvPlaceholder { message: String },
+
     /// A `STOKE_*` environment override could not be parsed into the target type.
     #[error("invalid environment override {var}='{value}': expected {expected}")]
     InvalidEnvOverride {
@@ -104,8 +108,8 @@ pub enum ConfigError {
     #[error("invalid hex color for '{field}': '{value}' (expected #RGB or #RRGGBB)")]
     InvalidHexColor { field: &'static str, value: String },
 
-    /// Path prefix does not start with `/`.
-    #[error("invalid path prefix for '{field}': '{value}' (must start with '/')")]
+    /// Path prefix is not a valid normalized URL mount path.
+    #[error("invalid path prefix for '{field}': '{value}'")]
     InvalidPathPrefix { field: &'static str, value: String },
 
     /// No sites were configured.
@@ -134,7 +138,7 @@ pub enum ConfigError {
 
 /// Top-level Stoke CMS configuration (`config/stoke.yaml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct StokeConfig {
     /// Control Panel branding and mount prefix.
     pub brand: BrandConfig,
@@ -169,7 +173,7 @@ impl Default for StokeConfig {
 
 /// Control Panel branding and route prefix settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct BrandConfig {
     /// Display name shown in the Control Panel header and emails.
     pub name: String,
@@ -194,6 +198,7 @@ impl Default for BrandConfig {
 
 /// Single site / locale definition within a Stoke installation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SiteConfig {
     /// Unique machine-readable handle (e.g., `"default"`, `"en"`, `"fr"`).
     #[serde(default = "default_site_handle")]
@@ -237,7 +242,7 @@ impl Default for SiteConfig {
 
 /// Asset storage and cache directory settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct StorageConfig {
     /// Default disk handle in [`Self::disks`].
     pub default_disk: String,
@@ -266,7 +271,7 @@ impl Default for StorageConfig {
 
 /// Settings for an individual asset storage disk (`local` or `s3`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct DiskSettings {
     /// Storage driver name (e.g., `"local"`, `"s3"`).
     pub driver: String,
@@ -315,7 +320,7 @@ pub enum MediaFit {
 
 /// Named responsive image transform preset.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct MediaPreset {
     /// Target width in pixels.
     pub width: Option<u32>,
@@ -343,7 +348,7 @@ impl Default for MediaPreset {
 
 /// Media upload limits, MIME allowlist, and image presets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct MediaConfig {
     /// Named responsive image presets (defaults: `thumb`, `card`, `hero`, `og`).
     #[serde(default = "default_media_presets")]
@@ -373,7 +378,7 @@ impl Default for MediaConfig {
 
 /// Optional Git versioning and auto-commit configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct GitConfig {
     /// Whether Git integration is active.
     pub enabled: bool,
@@ -398,7 +403,7 @@ impl Default for GitConfig {
 
 /// Static HTML / fragment cache settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct CacheConfig {
     /// Whether response caching is enabled.
     pub enabled: bool,
@@ -417,7 +422,7 @@ impl Default for CacheConfig {
 
 /// Model Context Protocol (MCP) server settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct McpConfig {
     /// Whether the MCP server is enabled.
     pub enabled: bool,
@@ -611,17 +616,27 @@ impl StokeConfig {
             });
         }
 
-        if !is_valid_path_prefix(&self.brand.cp_prefix) {
+        if !is_valid_url_path_prefix(&self.brand.cp_prefix, false) {
             return Err(ConfigError::InvalidPathPrefix {
                 field: "brand.cp_prefix",
                 value: self.brand.cp_prefix.clone(),
             });
         }
 
-        if !is_valid_path_prefix(&self.mcp.http_path) {
+        if !is_valid_url_path_prefix(&self.mcp.http_path, false) {
             return Err(ConfigError::InvalidPathPrefix {
                 field: "mcp.http_path",
                 value: self.mcp.http_path.clone(),
+            });
+        }
+
+        if self.brand.cp_prefix == self.mcp.http_path {
+            return Err(ConfigError::InvalidField {
+                field: "mcp.http_path",
+                message: format!(
+                    "must not collide with brand.cp_prefix ('{}')",
+                    self.brand.cp_prefix
+                ),
             });
         }
 
@@ -629,22 +644,43 @@ impl StokeConfig {
             return Err(ConfigError::NoSitesConfigured);
         }
 
-        let mut seen_handles = HashSet::with_capacity(self.sites.len());
+        let mut seen_handles = HashMap::with_capacity(self.sites.len());
         let mut default_count = 0usize;
 
         for site in &self.sites {
-            if site.handle.trim().is_empty() {
+            if !is_valid_site_handle(&site.handle) {
                 return Err(ConfigError::InvalidField {
                     field: "sites[].handle",
-                    message: "site handle must not be empty".to_string(),
+                    message: format!(
+                        "site handle '{}' must be non-empty and match [a-zA-Z0-9_-]+",
+                        site.handle
+                    ),
                 });
             }
-            if !seen_handles.insert(site.handle.as_str()) {
+            if seen_handles.insert(site.handle.as_str(), site).is_some() {
                 return Err(ConfigError::DuplicateSiteHandle {
                     handle: site.handle.clone(),
                 });
             }
-            if !is_valid_path_prefix(&site.url_prefix) {
+            if site.name.trim().is_empty() {
+                return Err(ConfigError::InvalidField {
+                    field: "sites[].name",
+                    message: format!("site '{}' name must not be empty", site.handle),
+                });
+            }
+            if site.locale.trim().is_empty() {
+                return Err(ConfigError::InvalidField {
+                    field: "sites[].locale",
+                    message: format!("site '{}' locale must not be empty", site.handle),
+                });
+            }
+            if site.url.trim().is_empty() {
+                return Err(ConfigError::InvalidField {
+                    field: "sites[].url",
+                    message: format!("site '{}' url must not be empty", site.handle),
+                });
+            }
+            if !is_valid_url_path_prefix(&site.url_prefix, true) {
                 return Err(ConfigError::InvalidPathPrefix {
                     field: "sites[].url_prefix",
                     value: site.url_prefix.clone(),
@@ -661,14 +697,45 @@ impl StokeConfig {
             });
         }
 
+        let mut seen_routes = HashSet::with_capacity(self.sites.len());
         for site in &self.sites {
-            if let Some(fallback) = &site.fallback_site
-                && (fallback == &site.handle || !seen_handles.contains(fallback.as_str()))
-            {
-                return Err(ConfigError::InvalidFallbackSite {
-                    site: site.handle.clone(),
-                    fallback: fallback.clone(),
+            let normalized_url = normalize_site_url(&site.url);
+            if !seen_routes.insert((normalized_url.clone(), site.url_prefix.as_str())) {
+                return Err(ConfigError::InvalidField {
+                    field: "sites[]",
+                    message: format!(
+                        "duplicate site route ('{normalized_url}', '{}') for site '{}'",
+                        site.url_prefix, site.handle
+                    ),
                 });
+            }
+        }
+
+        for site in &self.sites {
+            if let Some(fallback) = &site.fallback_site {
+                if fallback == &site.handle || !seen_handles.contains_key(fallback.as_str()) {
+                    return Err(ConfigError::InvalidFallbackSite {
+                        site: site.handle.clone(),
+                        fallback: fallback.clone(),
+                    });
+                }
+
+                // Walk fallback chain to detect multi-node cycles (e.g., a -> b -> c -> a).
+                let mut visited = HashSet::new();
+                visited.insert(site.handle.as_str());
+                let mut current = fallback.as_str();
+                while let Some(next_site) = seen_handles.get(current) {
+                    if !visited.insert(current) {
+                        return Err(ConfigError::InvalidFallbackSite {
+                            site: site.handle.clone(),
+                            fallback: fallback.clone(),
+                        });
+                    }
+                    match next_site.fallback_site.as_deref() {
+                        Some(next) => current = next,
+                        None => break,
+                    }
+                }
             }
         }
 
@@ -678,8 +745,7 @@ impl StokeConfig {
                 message: "must not be empty".to_string(),
             });
         }
-        if !self.storage.disks.is_empty() && !self.storage.disks.contains_key(&self.storage.default_disk)
-        {
+        if !self.storage.disks.contains_key(&self.storage.default_disk) {
             return Err(ConfigError::InvalidField {
                 field: "storage.default_disk",
                 message: format!(
@@ -687,6 +753,53 @@ impl StokeConfig {
                     self.storage.default_disk
                 ),
             });
+        }
+        for (disk_name, disk) in &self.storage.disks {
+            if disk_name.trim().is_empty() {
+                return Err(ConfigError::InvalidField {
+                    field: "storage.disks",
+                    message: "disk name must not be empty".to_string(),
+                });
+            }
+            match disk.driver.as_str() {
+                "local" => {
+                    if disk.root.as_deref().is_none_or(|r| r.trim().is_empty()) {
+                        return Err(ConfigError::InvalidField {
+                            field: "storage.disks[].root",
+                            message: format!(
+                                "local disk '{disk_name}' must specify a non-empty root"
+                            ),
+                        });
+                    }
+                }
+                "s3" => {
+                    if disk.bucket.as_deref().is_none_or(|b| b.trim().is_empty()) {
+                        return Err(ConfigError::InvalidField {
+                            field: "storage.disks[].bucket",
+                            message: format!(
+                                "s3 disk '{disk_name}' must specify a non-empty bucket"
+                            ),
+                        });
+                    }
+                }
+                other => {
+                    return Err(ConfigError::InvalidField {
+                        field: "storage.disks[].driver",
+                        message: format!(
+                            "disk '{disk_name}' has unsupported driver '{other}' (expected 'local' or 's3')"
+                        ),
+                    });
+                }
+            }
+            if !matches!(disk.visibility.as_str(), "public" | "private") {
+                return Err(ConfigError::InvalidField {
+                    field: "storage.disks[].visibility",
+                    message: format!(
+                        "disk '{disk_name}' has invalid visibility '{}' (expected 'public' or 'private')",
+                        disk.visibility
+                    ),
+                });
+            }
         }
         if self.storage.asset_root.trim().is_empty() {
             return Err(ConfigError::InvalidField {
@@ -726,6 +839,15 @@ impl StokeConfig {
             });
         }
 
+        for mime in &self.media.allowed_mime_types {
+            if !is_valid_mime_type(mime) {
+                return Err(ConfigError::InvalidField {
+                    field: "media.allowed_mime_types",
+                    message: format!("invalid MIME type '{mime}' (expected 'type/subtype')"),
+                });
+            }
+        }
+
         for (name, preset) in &self.media.presets {
             if preset.quality == 0 || preset.quality > 100 {
                 return Err(ConfigError::InvalidField {
@@ -733,17 +855,39 @@ impl StokeConfig {
                     message: format!("preset '{name}' quality must be between 1 and 100"),
                 });
             }
-            if matches!(preset.width, Some(0)) {
-                return Err(ConfigError::InvalidField {
-                    field: "media.presets[].width",
-                    message: format!("preset '{name}' width must be greater than 0"),
-                });
+            if let Some(width) = preset.width {
+                if width == 0 {
+                    return Err(ConfigError::InvalidField {
+                        field: "media.presets[].width",
+                        message: format!("preset '{name}' width must be greater than 0"),
+                    });
+                }
+                if width > self.media.max_width {
+                    return Err(ConfigError::InvalidField {
+                        field: "media.presets[].width",
+                        message: format!(
+                            "preset '{name}' width ({width}) exceeds media.max_width ({})",
+                            self.media.max_width
+                        ),
+                    });
+                }
             }
-            if matches!(preset.height, Some(0)) {
-                return Err(ConfigError::InvalidField {
-                    field: "media.presets[].height",
-                    message: format!("preset '{name}' height must be greater than 0"),
-                });
+            if let Some(height) = preset.height {
+                if height == 0 {
+                    return Err(ConfigError::InvalidField {
+                        field: "media.presets[].height",
+                        message: format!("preset '{name}' height must be greater than 0"),
+                    });
+                }
+                if height > self.media.max_height {
+                    return Err(ConfigError::InvalidField {
+                        field: "media.presets[].height",
+                        message: format!(
+                            "preset '{name}' height ({height}) exceeds media.max_height ({})",
+                            self.media.max_height
+                        ),
+                    });
+                }
             }
             if preset.width.is_none() && preset.height.is_none() {
                 return Err(ConfigError::InvalidField {
@@ -751,12 +895,25 @@ impl StokeConfig {
                     message: format!("preset '{name}' must specify width, height, or both"),
                 });
             }
+            if let Some(format) = &preset.format
+                && !matches!(format.as_str(), "webp" | "avif" | "jpeg" | "jpg" | "png")
+            {
+                return Err(ConfigError::InvalidField {
+                    field: "media.presets[].format",
+                    message: format!(
+                        "preset '{name}' has unsupported format '{format}' (expected webp, avif, jpeg, jpg, or png)"
+                    ),
+                });
+            }
         }
 
-        if self.git.branch.trim().is_empty() {
+        if !is_valid_git_branch(&self.git.branch) {
             return Err(ConfigError::InvalidField {
                 field: "git.branch",
-                message: "must not be empty".to_string(),
+                message: format!(
+                    "invalid git branch '{}' (must be non-empty, not start with '-', and contain no '..', whitespace, or control characters)",
+                    self.git.branch
+                ),
             });
         }
         if self.git.commit_template.trim().is_empty() {
@@ -870,7 +1027,6 @@ fn default_allowed_mime_types() -> Vec<String> {
         "image/webp".to_string(),
         "image/avif".to_string(),
         "image/gif".to_string(),
-        "image/svg+xml".to_string(),
         "application/pdf".to_string(),
     ]
 }
@@ -933,8 +1089,80 @@ fn is_valid_hex_color(value: &str) -> bool {
     (hex.len() == 3 || hex.len() == 6) && hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn is_valid_path_prefix(value: &str) -> bool {
-    value.starts_with('/') && !value.chars().any(char::is_whitespace)
+fn is_valid_url_path_prefix(value: &str, allow_root: bool) -> bool {
+    if !value.starts_with('/') {
+        return false;
+    }
+    if value == "/" {
+        return allow_root;
+    }
+    if value.ends_with('/') {
+        return false;
+    }
+    if value.contains("//")
+        || value.contains("..")
+        || value.contains('?')
+        || value.contains('#')
+        || value.contains('\\')
+    {
+        return false;
+    }
+    !value.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn is_valid_site_handle(handle: &str) -> bool {
+    !handle.is_empty()
+        && handle
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn normalize_site_url(url: &str) -> String {
+    let trimmed = url.trim().trim_end_matches('/');
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if let Some((authority, path)) = rest.split_once('/') {
+            format!(
+                "{}://{}/{}",
+                scheme.to_ascii_lowercase(),
+                authority.to_ascii_lowercase(),
+                path
+            )
+        } else {
+            format!(
+                "{}://{}",
+                scheme.to_ascii_lowercase(),
+                rest.to_ascii_lowercase()
+            )
+        }
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
+fn is_valid_git_branch(branch: &str) -> bool {
+    !branch.is_empty()
+        && !branch.starts_with('-')
+        && !branch.contains("..")
+        && !branch.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn is_valid_mime_type(mime: &str) -> bool {
+    let Some((ty, sub)) = mime.split_once('/') else {
+        return false;
+    };
+    if ty.is_empty() || sub.is_empty() || sub.contains('/') {
+        return false;
+    }
+    let is_token = |s: &str| {
+        s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#' | b'$' | b'&' | b'-' | b'^' | b'_' | b'.' | b'+'
+                )
+        })
+    };
+    is_token(ty) && is_token(sub)
 }
 
 fn parse_env_bool(var: &'static str, raw: &str) -> Result<bool, ConfigError> {
@@ -968,6 +1196,9 @@ fn parse_env_u64(var: &'static str, raw: &str) -> Result<u64, ConfigError> {
             expected: "unsigned 64-bit integer",
         })
 }
+
+/// Maximum nesting depth for recursive `${A:-${B:-default}}` expansion.
+const MAX_ENV_EXPANSION_DEPTH: usize = 16;
 
 /// Recursively expands `${ENV_VAR}` and `${ENV_VAR:-default}` inside YAML string values.
 ///
@@ -1003,21 +1234,47 @@ fn expand_env_str<F>(input: &str, env: &F) -> Result<String, ConfigError>
 where
     F: Fn(&str) -> Option<String>,
 {
+    expand_env_str_depth(input, env, 0)
+}
+
+fn expand_env_str_depth<F>(input: &str, env: &F, depth: usize) -> Result<String, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if depth > MAX_ENV_EXPANSION_DEPTH {
+        return Err(ConfigError::InvalidEnvPlaceholder {
+            message: format!(
+                "environment placeholder nesting exceeded maximum depth ({MAX_ENV_EXPANSION_DEPTH})"
+            ),
+        });
+    }
+
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
 
     while i < bytes.len() {
-        // Support `$${...}` escape sequence for literal `${...}`.
-        if i + 2 < bytes.len() && bytes[i] == b'$' && bytes[i + 1] == b'$' && bytes[i + 2] == b'{' {
-            out.push_str("${");
-            i += 3;
-            continue;
-        }
+        if bytes[i] == b'$' {
+            let mut dollar_end = i;
+            while dollar_end < bytes.len() && bytes[dollar_end] == b'$' {
+                dollar_end += 1;
+            }
+            let dollar_count = dollar_end - i;
 
-        if i + 1 < bytes.len() && bytes[i] == b'$' && bytes[i + 1] == b'{' {
-            let start = i + 2;
-            if let Some((var_name, default_val, end_idx)) = parse_env_placeholder(input, start) {
+            if dollar_end < bytes.len() && bytes[dollar_end] == b'{' {
+                // Every pair `$$` before `{` emits one literal `$`.
+                for _ in 0..(dollar_count / 2) {
+                    out.push('$');
+                }
+                if dollar_count.is_multiple_of(2) {
+                    // Even number of `$` signs: `{` is literal (e.g., `$${LITERAL}` -> `${LITERAL}`).
+                    i = dollar_end;
+                    continue;
+                }
+                // Odd number of `$` signs: trailing `${...}` is an active placeholder
+                // (e.g., `$$${VAR}` -> `$` + expanded `VAR`).
+                let start = dollar_end + 1;
+                let (var_name, default_val, end_idx) = parse_env_placeholder(input, start)?;
                 match env(var_name) {
                     Some(val) if !val.is_empty() => out.push_str(&val),
                     Some(_) if default_val.is_none() => {
@@ -1025,7 +1282,8 @@ where
                     }
                     _ => {
                         if let Some(default) = default_val {
-                            out.push_str(default);
+                            let expanded_default = expand_env_str_depth(default, env, depth + 1)?;
+                            out.push_str(&expanded_default);
                         } else {
                             return Err(ConfigError::MissingEnvVar {
                                 var: var_name.to_string(),
@@ -1036,6 +1294,13 @@ where
                 i = end_idx + 1;
                 continue;
             }
+
+            // Dollar run not followed by `{` — emit verbatim.
+            for _ in 0..dollar_count {
+                out.push('$');
+            }
+            i = dollar_end;
+            continue;
         }
 
         // Copy the next UTF-8 character verbatim.
@@ -1050,18 +1315,37 @@ where
     Ok(out)
 }
 
-/// Parses `VAR}` or `VAR:-default}` starting immediately after `${`.
+/// Parses `VAR}` or `VAR:-default}` starting immediately after `${`, tracking `{`/`}` brace depth
+/// inside defaults so templates like `${GIT_COMMIT_TEMPLATE:-content({collection}): {action} {slug}}`
+/// and nested `${A:-${B:-c}}` expand accurately.
+///
 /// Returns `(var_name, optional_default, index_of_closing_brace)`.
-fn parse_env_placeholder(input: &str, start: usize) -> Option<(&str, Option<&str>, usize)> {
+fn parse_env_placeholder(
+    input: &str,
+    start: usize,
+) -> Result<(&str, Option<&str>, usize), ConfigError> {
     let bytes = input.as_bytes();
     if start >= bytes.len() {
-        return None;
+        return Err(ConfigError::InvalidEnvPlaceholder {
+            message: "unclosed '${' placeholder".to_string(),
+        });
+    }
+
+    if bytes[start] == b'}' {
+        return Err(ConfigError::InvalidEnvPlaceholder {
+            message: "empty '${}' placeholder".to_string(),
+        });
     }
 
     // First character of env var name must be ASCII letter or underscore.
     let first = bytes[start];
     if !(first.is_ascii_alphabetic() || first == b'_') {
-        return None;
+        return Err(ConfigError::InvalidEnvPlaceholder {
+            message: format!(
+                "invalid environment variable name starting at '{}'",
+                &input[start..]
+            ),
+        });
     }
 
     let mut pos = start + 1;
@@ -1071,22 +1355,43 @@ fn parse_env_placeholder(input: &str, start: usize) -> Option<(&str, Option<&str
 
     let var_name = &input[start..pos];
 
-    if pos < bytes.len() && bytes[pos] == b'}' {
-        return Some((var_name, None, pos));
+    match bytes.get(pos) {
+        Some(&b'}') => Ok((var_name, None, pos)),
+        Some(&b':') if bytes.get(pos + 1) == Some(&b'-') => {
+            let default_start = pos + 2;
+            let mut scan = default_start;
+            let mut brace_depth = 1usize;
+            while scan < bytes.len() {
+                match bytes[scan] {
+                    b'{' => brace_depth += 1,
+                    b'}' => {
+                        brace_depth -= 1;
+                        if brace_depth == 0 {
+                            return Ok((var_name, Some(&input[default_start..scan]), scan));
+                        }
+                    }
+                    _ => {}
+                }
+                scan += 1;
+            }
+            Err(ConfigError::InvalidEnvPlaceholder {
+                message: format!("unclosed '${{{var_name}:-...}}' placeholder"),
+            })
+        }
+        None => Err(ConfigError::InvalidEnvPlaceholder {
+            message: format!("unclosed '${{{var_name}}}' placeholder"),
+        }),
+        Some(_) => Err(ConfigError::InvalidEnvPlaceholder {
+            message: format!(
+                "unexpected character in placeholder near '${{{}'",
+                &input[start..]
+            ),
+        }),
     }
-
-    if pos + 1 < bytes.len() && bytes[pos] == b':' && bytes[pos + 1] == b'-' {
-        let default_start = pos + 2;
-        let close_rel = input[default_start..].find('}')?;
-        let close_idx = default_start + close_rel;
-        return Some((var_name, Some(&input[default_start..close_idx]), close_idx));
-    }
-
-    None
 }
 
 #[cfg(test)]
-pub mod tests {
+mod tests {
     use std::collections::HashMap;
     use std::path::PathBuf;
 
@@ -1524,5 +1829,476 @@ sites:
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn denies_unknown_fields_in_top_level_and_nested_sections() {
+        let cases = [
+            "unknown_top_level: true\n",
+            "brand:\n  typo_field: 1\n",
+            "sites:\n  - handle: default\n    default: true\n    extra: 1\n",
+            "storage:\n  extra_storage: 1\n",
+            "storage:\n  disks:\n    public:\n      driver: local\n      root: storage/a\n      unknown_disk: 1\n",
+            "media:\n  unknown_media: 1\n",
+            "media:\n  presets:\n    thumb:\n      width: 100\n      unknown_preset: 1\n",
+            "git:\n  unknown_git: true\n",
+            "cache:\n  unknown_cache: true\n",
+            "mcp:\n  unknown_mcp: true\n",
+        ];
+
+        for yaml in cases {
+            let err = StokeConfig::load_from_str_with_env(yaml, no_env())
+                .expect_err("unknown field must be rejected");
+            assert!(
+                matches!(err, ConfigError::Deserialize(_)),
+                "expected Deserialize error for {yaml:?}, got: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_strict_mount_prefixes_and_rejects_cp_mcp_collision() {
+        let bad_mounts = [
+            "/",
+            "/cp/",
+            "/cp//admin",
+            "/cp/../admin",
+            "/cp?debug=1",
+            "/cp#section",
+            "/cp\\admin",
+            "/cp admin",
+            "/cp\u{0007}",
+        ];
+
+        for bad in bad_mounts {
+            let quoted = serde_json::to_string(bad).expect("valid JSON/YAML scalar");
+            let cp_yaml = format!("brand:\n  cp_prefix: {quoted}\n");
+            let cp_err = StokeConfig::load_from_str_with_env(&cp_yaml, no_env())
+                .expect_err("invalid cp_prefix must fail");
+            assert!(
+                matches!(
+                    cp_err,
+                    ConfigError::InvalidPathPrefix {
+                        field: "brand.cp_prefix",
+                        ..
+                    }
+                ),
+                "unexpected error for cp_prefix {bad:?}: {cp_err:?}"
+            );
+
+            let mcp_yaml = format!("mcp:\n  http_path: {quoted}\n");
+            let mcp_err = StokeConfig::load_from_str_with_env(&mcp_yaml, no_env())
+                .expect_err("invalid mcp.http_path must fail");
+            assert!(
+                matches!(
+                    mcp_err,
+                    ConfigError::InvalidPathPrefix {
+                        field: "mcp.http_path",
+                        ..
+                    }
+                ),
+                "unexpected error for mcp.http_path {bad:?}: {mcp_err:?}"
+            );
+        }
+
+        // Reject cp_prefix == mcp.http_path collision.
+        let collision = StokeConfig::load_from_str_with_env(
+            "brand:\n  cp_prefix: /api\nmcp:\n  http_path: /api\n",
+            no_env(),
+        )
+        .expect_err("colliding cp_prefix and mcp.http_path must fail");
+        assert!(matches!(
+            collision,
+            ConfigError::InvalidField {
+                field: "mcp.http_path",
+                ..
+            }
+        ));
+
+        // sites[].url_prefix allows "/" but rejects malformed prefixes.
+        let root_site = StokeConfig::load_from_str_with_env(
+            "sites:\n  - handle: main\n    url_prefix: '/'\n    default: true\n",
+            no_env(),
+        )
+        .expect("root '/' must be valid for site url_prefix");
+        assert_eq!(root_site.sites[0].url_prefix, "/");
+
+        for bad_site_prefix in ["/en/", "/en//blog", "/en/..", "/en?a=1", "/en#x", "/en\\a"] {
+            let yaml = format!(
+                "sites:\n  - handle: en\n    url_prefix: {:?}\n    default: true\n",
+                bad_site_prefix
+            );
+            let err = StokeConfig::load_from_str_with_env(&yaml, no_env())
+                .expect_err("invalid site url_prefix must fail");
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::InvalidPathPrefix {
+                        field: "sites[].url_prefix",
+                        ..
+                    }
+                ),
+                "unexpected error for site url_prefix {bad_site_prefix:?}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_site_handles_fields_duplicate_routes_and_fallback_cycles() {
+        // Multi-node fallback cycle: a -> b -> c -> a.
+        let cycle = StokeConfig::load_from_str_with_env(
+            r#"
+sites:
+  - handle: a
+    url_prefix: /a
+    default: true
+    fallback_site: b
+  - handle: b
+    url_prefix: /b
+    fallback_site: c
+  - handle: c
+    url_prefix: /c
+    fallback_site: a
+"#,
+            no_env(),
+        )
+        .expect_err("multi-node fallback cycle must fail");
+        assert!(matches!(cycle, ConfigError::InvalidFallbackSite { .. }));
+
+        // Non-cyclic chain c -> b -> a succeeds.
+        let chain = StokeConfig::load_from_str_with_env(
+            r#"
+sites:
+  - handle: a
+    url_prefix: /a
+    default: true
+  - handle: b
+    url_prefix: /b
+    fallback_site: a
+  - handle: c
+    url_prefix: /c
+    fallback_site: b
+"#,
+            no_env(),
+        )
+        .expect("acyclic fallback chain must succeed");
+        assert_eq!(chain.sites.len(), 3);
+
+        // Duplicate (normalized_url, url_prefix) route across sites.
+        let dup_route = StokeConfig::load_from_str_with_env(
+            r#"
+sites:
+  - handle: en
+    url: "HTTPS://Example.COM/"
+    url_prefix: /
+    default: true
+  - handle: en_alt
+    url: "https://example.com"
+    url_prefix: /
+"#,
+            no_env(),
+        )
+        .expect_err("duplicate normalized (url, url_prefix) route must fail");
+        assert!(matches!(
+            dup_route,
+            ConfigError::InvalidField {
+                field: "sites[]",
+                ..
+            }
+        ));
+
+        // Invalid site handle characters.
+        for bad_handle in ["", "en/us", "en us", "en.us"] {
+            let yaml = format!(
+                "sites:\n  - handle: {:?}\n    default: true\n",
+                bad_handle
+            );
+            let err = StokeConfig::load_from_str_with_env(&yaml, no_env())
+                .expect_err("invalid site handle must fail");
+            assert!(matches!(
+                err,
+                ConfigError::InvalidField {
+                    field: "sites[].handle",
+                    ..
+                }
+            ));
+        }
+
+        // Empty site name, locale, and url.
+        for (field_name, yaml) in [
+            (
+                "sites[].name",
+                "sites:\n  - handle: en\n    name: '   '\n    default: true\n",
+            ),
+            (
+                "sites[].locale",
+                "sites:\n  - handle: en\n    locale: ''\n    default: true\n",
+            ),
+            (
+                "sites[].url",
+                "sites:\n  - handle: en\n    url: '  '\n    default: true\n",
+            ),
+        ] {
+            let err = StokeConfig::load_from_str_with_env(yaml, no_env())
+                .expect_err("empty site metadata must fail");
+            assert!(
+                matches!(err, ConfigError::InvalidField { field, .. } if field == field_name),
+                "expected {field_name}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn env_placeholder_tracks_brace_depth_nesting_escapes_and_syntax_errors() {
+        let yaml = r#"
+brand:
+  name: "${PRIMARY_BRAND:-${SECONDARY_BRAND:-Fallback Brand}}"
+git:
+  commit_template: "${GIT_COMMIT_TEMPLATE:-content({collection}): {action} {slug}} $$${SUFFIX}"
+"#;
+
+        // Unset outer + unset inner uses inner default; braces inside commit template preserved;
+        // `$$${SUFFIX}` expands to literal `$` + SUFFIX.
+        let cfg = StokeConfig::load_from_str_with_env(yaml, env_from(&[("SUFFIX", "v1")]))
+            .expect("nested placeholder and brace-balanced default must expand");
+        assert_eq!(cfg.brand.name, "Fallback Brand");
+        assert_eq!(
+            cfg.git.commit_template,
+            "content({collection}): {action} {slug} $v1"
+        );
+
+        // Inner variable set while outer unset uses inner value.
+        let cfg_inner = StokeConfig::load_from_str_with_env(
+            yaml,
+            env_from(&[("SECONDARY_BRAND", "Inner Brand"), ("SUFFIX", "v2")]),
+        )
+        .expect("inner fallback variable must expand");
+        assert_eq!(cfg_inner.brand.name, "Inner Brand");
+        assert_eq!(
+            cfg_inner.git.commit_template,
+            "content({collection}): {action} {slug} $v2"
+        );
+
+        // Escaped `$$$${LITERAL}` -> `$${LITERAL}`.
+        let escaped = StokeConfig::load_from_str_with_env(
+            "git:\n  commit_template: '$$$${LITERAL}'\n",
+            no_env(),
+        )
+        .expect("even dollar escape must succeed");
+        assert_eq!(escaped.git.commit_template, "$${LITERAL}");
+
+        // Malformed placeholders must fail with InvalidEnvPlaceholder.
+        for bad_template in [
+            "${",
+            "${}",
+            "${UNCLOSED",
+            "${UNCLOSED:-default",
+            "${UNCLOSED:-content({collection})",
+            "${123INVALID}",
+            "${FOO-bar}",
+        ] {
+            let bad_yaml = format!("brand:\n  name: {:?}\n", bad_template);
+            let err = StokeConfig::load_from_str_with_env(&bad_yaml, no_env())
+                .expect_err("malformed placeholder must fail");
+            assert!(
+                matches!(err, ConfigError::InvalidEnvPlaceholder { .. }),
+                "expected InvalidEnvPlaceholder for {bad_template:?}, got: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_storage_disks_git_branch_media_presets_and_mime_types() {
+        // Empty storage.disks must fail because default_disk is missing.
+        let empty_disks = StokeConfig::load_from_str_with_env("storage:\n  disks: {}\n", no_env())
+            .expect_err("empty disks map missing default_disk must fail");
+        assert!(matches!(
+            empty_disks,
+            ConfigError::InvalidField {
+                field: "storage.default_disk",
+                ..
+            }
+        ));
+
+        // Unsupported disk driver.
+        let bad_driver = StokeConfig::load_from_str_with_env(
+            "storage:\n  disks:\n    public:\n      driver: gcs\n      root: a\n",
+            no_env(),
+        )
+        .expect_err("unsupported disk driver must fail");
+        assert!(matches!(
+            bad_driver,
+            ConfigError::InvalidField {
+                field: "storage.disks[].driver",
+                ..
+            }
+        ));
+
+        // Local disk missing root.
+        let missing_root = StokeConfig::load_from_str_with_env(
+            "storage:\n  disks:\n    public:\n      driver: local\n",
+            no_env(),
+        )
+        .expect_err("local disk without root must fail");
+        assert!(matches!(
+            missing_root,
+            ConfigError::InvalidField {
+                field: "storage.disks[].root",
+                ..
+            }
+        ));
+
+        // S3 disk missing bucket.
+        let missing_bucket = StokeConfig::load_from_str_with_env(
+            "storage:\n  disks:\n    public:\n      driver: s3\n",
+            no_env(),
+        )
+        .expect_err("s3 disk without bucket must fail");
+        assert!(matches!(
+            missing_bucket,
+            ConfigError::InvalidField {
+                field: "storage.disks[].bucket",
+                ..
+            }
+        ));
+
+        // Invalid visibility.
+        let bad_vis = StokeConfig::load_from_str_with_env(
+            "storage:\n  disks:\n    public:\n      driver: s3\n      bucket: my-assets\n      visibility: internal\n",
+            no_env(),
+        )
+        .expect_err("invalid disk visibility must fail");
+        assert!(matches!(
+            bad_vis,
+            ConfigError::InvalidField {
+                field: "storage.disks[].visibility",
+                ..
+            }
+        ));
+
+        // Valid S3 disk with private visibility succeeds.
+        let valid_s3 = StokeConfig::load_from_str_with_env(
+            "storage:\n  disks:\n    public:\n      driver: s3\n      bucket: my-assets\n      visibility: private\n",
+            no_env(),
+        )
+        .expect("valid s3 disk should pass");
+        assert_eq!(valid_s3.storage.disks["public"].driver, "s3");
+
+        // Invalid git branches.
+        for bad_branch in ["", "   ", "-main", "--upload-pack=x", "main..dev", "a b", "a\nb", "a\u{0007}b"] {
+            let quoted = serde_json::to_string(bad_branch).expect("valid JSON/YAML scalar");
+            let yaml = format!("git:\n  branch: {quoted}\n");
+            let err = StokeConfig::load_from_str_with_env(&yaml, no_env())
+                .expect_err("invalid git branch must fail");
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::InvalidField {
+                        field: "git.branch",
+                        ..
+                    }
+                ),
+                "unexpected error for git.branch {bad_branch:?}: {err:?}"
+            );
+        }
+
+        // Media preset exceeding max_width / max_height.
+        let too_wide = StokeConfig::load_from_str_with_env(
+            "media:\n  max_width: 1000\n  presets:\n    banner:\n      width: 1200\n",
+            no_env(),
+        )
+        .expect_err("preset width > max_width must fail");
+        assert!(matches!(
+            too_wide,
+            ConfigError::InvalidField {
+                field: "media.presets[].width",
+                ..
+            }
+        ));
+
+        let too_tall = StokeConfig::load_from_str_with_env(
+            "media:\n  max_height: 800\n  presets:\n    banner:\n      height: 900\n",
+            no_env(),
+        )
+        .expect_err("preset height > max_height must fail");
+        assert!(matches!(
+            too_tall,
+            ConfigError::InvalidField {
+                field: "media.presets[].height",
+                ..
+            }
+        ));
+
+        // Unsupported media preset format.
+        let bad_format = StokeConfig::load_from_str_with_env(
+            "media:\n  presets:\n    banner:\n      width: 400\n      format: bmp\n",
+            no_env(),
+        )
+        .expect_err("unsupported preset format must fail");
+        assert!(matches!(
+            bad_format,
+            ConfigError::InvalidField {
+                field: "media.presets[].format",
+                ..
+            }
+        ));
+
+        // Invalid MIME entries.
+        for bad_mime in ["", "image", "image/", "/png", "image/png/extra", "image/png; q=1"] {
+            let yaml = format!("media:\n  allowed_mime_types:\n    - {:?}\n", bad_mime);
+            let err = StokeConfig::load_from_str_with_env(&yaml, no_env())
+                .expect_err("invalid MIME type must fail");
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::InvalidField {
+                        field: "media.allowed_mime_types",
+                        ..
+                    }
+                ),
+                "unexpected error for MIME {bad_mime:?}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn excludes_svg_from_default_mime_types_while_allowing_explicit_opt_in() {
+        let default_cfg = StokeConfig::default();
+        assert!(
+            !default_cfg
+                .media
+                .allowed_mime_types
+                .iter()
+                .any(|m| m == "image/svg+xml"),
+            "image/svg+xml must not be in default allowed_mime_types"
+        );
+
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let config_path = manifest_dir
+            .join("..")
+            .join("..")
+            .join("config")
+            .join("stoke.yaml");
+        let repo_cfg = StokeConfig::load_from_file_with_env(&config_path, no_env())
+            .expect("repo config/stoke.yaml must load");
+        assert!(
+            !repo_cfg
+                .media
+                .allowed_mime_types
+                .iter()
+                .any(|m| m == "image/svg+xml"),
+            "config/stoke.yaml must not enable image/svg+xml by default"
+        );
+
+        // Explicit opt-in remains valid.
+        let opt_in = StokeConfig::load_from_str_with_env(
+            "media:\n  allowed_mime_types:\n    - image/jpeg\n    - image/svg+xml\n",
+            no_env(),
+        )
+        .expect("explicit opt-in to image/svg+xml must validate as a valid MIME type");
+        assert!(opt_in
+            .media
+            .allowed_mime_types
+            .contains(&"image/svg+xml".to_string()));
     }
 }

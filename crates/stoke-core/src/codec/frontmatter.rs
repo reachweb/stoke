@@ -1,5 +1,7 @@
 //! Deterministic YAML 1.2 frontmatter parser and serializer backed by `serde-saphyr`.
 
+use std::borrow::Cow;
+
 use indexmap::IndexMap;
 use serde_json::Value;
 
@@ -40,7 +42,7 @@ pub enum CodecError {
 
     /// YAML parsing failed (syntax error, duplicate key, DoS budget violation, or forbidden anchor/alias).
     #[error("YAML frontmatter parse error: {0}")]
-    YamlParse(#[from] serde_saphyr::DeserializeError),
+    YamlParse(#[from] serde_saphyr::Error),
 
     /// YAML serialization failed.
     #[error("YAML frontmatter serialize error: {0}")]
@@ -101,24 +103,27 @@ pub fn frontmatter_serializer_options() -> serde_saphyr::SerializerOptions {
 
 /// Parses a Markdown document with optional YAML 1.2 frontmatter.
 ///
-/// - Normalizes `\r\n` and `\r` line endings to `\n` before splitting.
+/// - Strips a leading UTF-8 BOM (`\u{FEFF}`) if present.
+/// - Scans raw lines directly without allocating full copies up front, failing fast once
+///   frontmatter exceeds [`MAX_FRONTMATTER_BYTES`] (even on unclosed inputs).
+/// - Normalizes `\r\n` and `\r` line endings to `\n` (zero-copy for LF-only inputs).
 /// - Returns an empty `IndexMap` and normalized body if the document has no opening `---` fence.
 /// - Rejects unclosed frontmatter fences, oversized frontmatter (> 2 MiB), non-mapping YAML roots,
 ///   duplicate keys, anchors/aliases, and excessive nesting depth.
 pub fn parse_frontmatter(raw: &str) -> Result<FrontmatterDocument, CodecError> {
-    let normalized = normalize_newlines(raw);
+    let raw = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
 
-    let Some((first_line, after_open)) = split_first_line(&normalized) else {
+    let Some((first_line, _, after_open)) = split_next_raw_line(raw) else {
         return Ok(FrontmatterDocument {
             data: IndexMap::new(),
-            body: normalized,
+            body: String::new(),
         });
     };
 
     if !is_fence_line(first_line) {
         return Ok(FrontmatterDocument {
             data: IndexMap::new(),
-            body: normalized,
+            body: normalize_newlines(raw).into_owned(),
         });
     }
 
@@ -127,22 +132,55 @@ pub fn parse_frontmatter(raw: &str) -> Result<FrontmatterDocument, CodecError> {
         return Err(CodecError::UnclosedFrontmatter);
     };
 
-    let mut offset = 0usize;
+    let mut raw_offset = 0usize;
+    let mut normalized_yaml_len = 0usize;
     let mut fence_bounds: Option<(usize, usize)> = None;
-    for segment in after_open.split_inclusive('\n') {
-        let line = segment.strip_suffix('\n').unwrap_or(segment);
+
+    while raw_offset < after_open.len() {
+        let remaining = &after_open[raw_offset..];
+        let remaining_budget = MAX_FRONTMATTER_BYTES.saturating_sub(normalized_yaml_len);
+
+        // Fast-fail before scanning past the remaining byte budget when this line cannot be
+        // a closing `---` fence.
+        if !remaining.starts_with("---") && remaining.len() > remaining_budget {
+            let scan_limit = remaining_budget + 1;
+            let has_eol = remaining.as_bytes()[..scan_limit]
+                .iter()
+                .any(|&b| b == b'\n' || b == b'\r');
+            if !has_eol {
+                return Err(CodecError::FrontmatterTooLarge {
+                    size: normalized_yaml_len + scan_limit,
+                    limit: MAX_FRONTMATTER_BYTES,
+                });
+            }
+        }
+
+        let Some((line, consumed, rest)) = split_next_raw_line(remaining) else {
+            break;
+        };
+
         if is_fence_line(line) {
-            fence_bounds = Some((offset, offset + segment.len()));
+            fence_bounds = Some((raw_offset, raw_offset + consumed));
             break;
         }
-        offset += segment.len();
+
+        normalized_yaml_len += line.len() + usize::from(rest.is_some());
+        if normalized_yaml_len > MAX_FRONTMATTER_BYTES {
+            return Err(CodecError::FrontmatterTooLarge {
+                size: normalized_yaml_len,
+                limit: MAX_FRONTMATTER_BYTES,
+            });
+        }
+
+        raw_offset += consumed;
     }
 
     let Some((yaml_end, body_start)) = fence_bounds else {
         return Err(CodecError::UnclosedFrontmatter);
     };
 
-    let yaml_str = &after_open[..yaml_end];
+    let yaml_raw = &after_open[..yaml_end];
+    let yaml_str = normalize_newlines(yaml_raw);
     if yaml_str.len() > MAX_FRONTMATTER_BYTES {
         return Err(CodecError::FrontmatterTooLarge {
             size: yaml_str.len(),
@@ -152,16 +190,21 @@ pub fn parse_frontmatter(raw: &str) -> Result<FrontmatterDocument, CodecError> {
 
     let raw_body = &after_open[body_start..];
     // Strip the single canonical blank separator line between `---\n` and body content if present.
-    let body = raw_body.strip_prefix('\n').unwrap_or(raw_body).to_owned();
+    let stripped_body = raw_body
+        .strip_prefix("\r\n")
+        .or_else(|| raw_body.strip_prefix('\n'))
+        .or_else(|| raw_body.strip_prefix('\r'))
+        .unwrap_or(raw_body);
+    let body = normalize_newlines(stripped_body).into_owned();
 
-    if is_empty_yaml(yaml_str) {
+    if is_empty_yaml(&yaml_str) {
         return Ok(FrontmatterDocument {
             data: IndexMap::new(),
             body,
         });
     }
 
-    let parsed: Value = serde_saphyr::from_str_with_options(yaml_str, frontmatter_parse_options())?;
+    let parsed: Value = serde_saphyr::from_str_with_options(&yaml_str, frontmatter_parse_options())?;
     let data = match parsed {
         Value::Object(map) => map.into_iter().collect(),
         _ => return Err(CodecError::NonMappingRoot),
@@ -244,22 +287,35 @@ pub fn serialize_frontmatter(
     Ok(out)
 }
 
-fn normalize_newlines(input: &str) -> String {
+fn normalize_newlines(input: &str) -> Cow<'_, str> {
     if input.contains('\r') {
-        input.replace("\r\n", "\n").replace('\r', "\n")
+        Cow::Owned(input.replace("\r\n", "\n").replace('\r', "\n"))
     } else {
-        input.to_owned()
+        Cow::Borrowed(input)
     }
 }
 
-fn split_first_line(input: &str) -> Option<(&str, Option<&str>)> {
+/// Splits `input` at the first line terminator (`\r\n`, `\n`, or `\r`).
+///
+/// Returns `(line_without_terminator, consumed_bytes, remaining_after_terminator)` where
+/// `remaining_after_terminator` is `None` when no terminator was found.
+fn split_next_raw_line(input: &str) -> Option<(&str, usize, Option<&str>)> {
     if input.is_empty() {
         return None;
     }
-    match input.find('\n') {
-        Some(idx) => Some((&input[..idx], Some(&input[idx + 1..]))),
-        None => Some((input, None)),
+    let bytes = input.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            return Some((&input[..idx], idx + 1, Some(&input[idx + 1..])));
+        }
+        if b == b'\r' {
+            if bytes.get(idx + 1) == Some(&b'\n') {
+                return Some((&input[..idx], idx + 2, Some(&input[idx + 2..])));
+            }
+            return Some((&input[..idx], idx + 1, Some(&input[idx + 1..])));
+        }
     }
+    Some((input, input.len(), None))
 }
 
 fn is_fence_line(line: &str) -> bool {
@@ -267,8 +323,9 @@ fn is_fence_line(line: &str) -> bool {
 }
 
 fn is_empty_yaml(yaml: &str) -> bool {
+    let yaml = yaml.strip_prefix('\u{FEFF}').unwrap_or(yaml);
     yaml.lines().all(|line| {
-        let trimmed = line.trim();
+        let trimmed = line.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
         trimmed.is_empty() || trimmed.starts_with('#')
     })
 }
@@ -501,5 +558,63 @@ actual_bool: true
         assert_eq!(parsed.body, body);
         // Verify single-line long URL was not folded across lines.
         assert!(first.contains("https://example.com/articles/a-very-long-url-that-exceeds-eighty-characters-and-must-not-be-folded-by-yaml"));
+    }
+
+    #[test]
+    fn strips_utf8_bom_and_round_trips_cleanly() {
+        let raw = "\u{FEFF}---\r\ntitle: BOM Title\r\nslug: bom-title\r\n---\r\n\r\nHello BOM.\r\n";
+        let doc = parse_frontmatter(raw).unwrap();
+        assert_eq!(doc.data.get("title"), Some(&json!("BOM Title")));
+        assert_eq!(doc.data.get("slug"), Some(&json!("bom-title")));
+        assert_eq!(doc.body, "Hello BOM.\n");
+
+        let serialized = serialize_frontmatter(&doc.data, &doc.body, &[]).unwrap();
+        assert!(!serialized.starts_with('\u{FEFF}'));
+        let reparsed = parse_frontmatter(&serialized).unwrap();
+        assert_eq!(reparsed, doc);
+
+        // Empty YAML containing only a BOM and comments should also parse cleanly.
+        let empty_bom = "\u{FEFF}---\n\u{FEFF}# comment only\n---\n\nBody\n";
+        let empty_doc = parse_frontmatter(empty_bom).unwrap();
+        assert!(empty_doc.data.is_empty());
+        assert_eq!(empty_doc.body, "Body\n");
+    }
+
+    #[test]
+    fn fast_fails_on_oversized_unclosed_frontmatter() {
+        // Multi-line unclosed frontmatter exceeding MAX_FRONTMATTER_BYTES.
+        let line = "key: value_padding_0123456789abcdef\n";
+        let repeats = (MAX_FRONTMATTER_BYTES / line.len()) + 100;
+        let mut multiline_unclosed = String::with_capacity(4 + repeats * line.len());
+        multiline_unclosed.push_str("---\n");
+        for _ in 0..repeats {
+            multiline_unclosed.push_str(line);
+        }
+        assert!(matches!(
+            parse_frontmatter(&multiline_unclosed),
+            Err(CodecError::FrontmatterTooLarge {
+                limit: MAX_FRONTMATTER_BYTES,
+                ..
+            })
+        ));
+
+        // Single huge line with no closing fence or trailing newline.
+        let single_line_unclosed = format!("---\nblob: {}", "x".repeat(MAX_FRONTMATTER_BYTES + 1024));
+        assert!(matches!(
+            parse_frontmatter(&single_line_unclosed),
+            Err(CodecError::FrontmatterTooLarge {
+                limit: MAX_FRONTMATTER_BYTES,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn normalize_newlines_borrows_lf_only_input_without_allocating() {
+        let lf_only = "line one\nline two\n";
+        assert!(matches!(normalize_newlines(lf_only), Cow::Borrowed(_)));
+
+        let crlf = "line one\r\nline two\r\n";
+        assert!(matches!(normalize_newlines(crlf), Cow::Owned(_)));
     }
 }

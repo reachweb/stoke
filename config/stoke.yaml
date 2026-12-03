@@ -42,8 +42,10 @@ media:
     - image/webp
     - image/avif
     - image/gif
-    - image/svg+xml
     - application/pdf
+    # Note: image/svg+xml is intentionally omitted by default due to same-origin XSS
+    # risk unless SVG uploads are sanitized or served from a sandboxed origin.
+    # Opt in explicitly only when SVG sanitization/sandboxing is enforced.
   presets:
     thumb:
       width: 320

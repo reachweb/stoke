@@ -55,6 +55,16 @@ pub enum AtomicWriteError {
         source: std::io::Error,
     },
 
+    /// Failed to apply file permissions on the temporary file.
+    #[error("failed to set permissions on temporary file {path:?}: {source}")]
+    Permissions {
+        /// Sibling temporary file path.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+
     /// Failed to `fsync` the temporary file before renaming.
     #[error("failed to sync temporary file {path:?}: {source}")]
     Sync {
@@ -85,8 +95,15 @@ struct TempFileGuard {
 }
 
 impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path, active: true }
+    fn new_inactive(path: PathBuf) -> Self {
+        Self {
+            path,
+            active: false,
+        }
+    }
+
+    fn activate(&mut self) {
+        self.active = true;
     }
 
     fn defuse(&mut self) {
@@ -111,6 +128,35 @@ pub fn atomic_write_string(path: &Path, contents: &str) -> Result<AtomicWriteRes
 /// `fsync`, atomic rename, and best-effort parent directory `fsync` on Unix.
 pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<AtomicWriteResult, AtomicWriteError> {
     atomic_write_inner(path, bytes, |file, data| file.write_all(data))
+}
+
+#[cfg(unix)]
+fn apply_target_permissions(
+    file: &File,
+    target_path: &Path,
+    tmp_path: &Path,
+) -> Result<(), AtomicWriteError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let permissions = match std::fs::metadata(target_path) {
+        Ok(meta) if meta.is_file() => meta.permissions(),
+        Ok(_) => std::fs::Permissions::from_mode(0o644),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::Permissions::from_mode(0o644)
+        }
+        Err(source) => {
+            return Err(AtomicWriteError::Permissions {
+                path: target_path.to_path_buf(),
+                source,
+            });
+        }
+    };
+
+    file.set_permissions(permissions)
+        .map_err(|source| AtomicWriteError::Permissions {
+            path: tmp_path.to_path_buf(),
+            source,
+        })
 }
 
 fn atomic_write_inner<F>(
@@ -145,28 +191,40 @@ where
     let tmp_name = format!(".tmp.{}", ulid::Ulid::new());
     let tmp_path = parent.join(tmp_name);
 
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)
-        .map_err(|source| AtomicWriteError::TempFileCreate {
+    // Declare guard before opening `File` and close `File` in an inner scope so
+    // the handle is always closed before `remove_file` runs on any failure.
+    let mut guard = TempFileGuard::new_inactive(tmp_path.clone());
+
+    {
+        let mut open_opts = OpenOptions::new();
+        open_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open_opts.mode(0o600);
+        }
+
+        let mut file = open_opts
+            .open(&tmp_path)
+            .map_err(|source| AtomicWriteError::TempFileCreate {
+                path: tmp_path.clone(),
+                source,
+            })?;
+        guard.activate();
+
+        write_fn(&mut file, bytes).map_err(|source| AtomicWriteError::Write {
             path: tmp_path.clone(),
             source,
         })?;
 
-    let mut guard = TempFileGuard::new(tmp_path.clone());
+        #[cfg(unix)]
+        apply_target_permissions(&file, path, &tmp_path)?;
 
-    write_fn(&mut file, bytes).map_err(|source| AtomicWriteError::Write {
-        path: tmp_path.clone(),
-        source,
-    })?;
-
-    file.sync_all().map_err(|source| AtomicWriteError::Sync {
-        path: tmp_path.clone(),
-        source,
-    })?;
-
-    drop(file);
+        file.sync_all().map_err(|source| AtomicWriteError::Sync {
+            path: tmp_path.clone(),
+            source,
+        })?;
+    }
 
     std::fs::rename(&tmp_path, path).map_err(|source| AtomicWriteError::Rename {
         from: tmp_path.clone(),
@@ -275,5 +333,44 @@ mod tests {
         assert!(matches!(err, AtomicWriteError::Rename { .. }));
         assert!(blocking_dir.is_dir());
         assert!(list_tmp_files(dir.path()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserves_existing_unix_permissions_and_uses_secure_temp_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("entry.md");
+
+        // Brand-new file gets 0o644 after rename, while temp file was created as 0o600.
+        let mut observed_tmp_mode = None;
+        atomic_write_inner(&target, b"initial", |file, data| {
+            observed_tmp_mode = Some(file.metadata()?.permissions().mode() & 0o777);
+            file.write_all(data)
+        })
+        .unwrap();
+        assert_eq!(observed_tmp_mode, Some(0o600));
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        // Overwriting a 0o600 file preserves 0o600 instead of widening permissions.
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        atomic_write_string(&target, "restricted update").unwrap();
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "restricted update");
+
+        // Overwriting a 0o640 file preserves 0o640.
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        atomic_write_bytes(&target, b"group readable").unwrap();
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
     }
 }
