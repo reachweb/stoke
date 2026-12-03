@@ -1,0 +1,90 @@
+# Stoke CMS Configuration (YAML 1.2)
+#
+# String values support ${ENV_VAR} and ${ENV_VAR:-default} expansion.
+# Runtime environment overrides (STOKE_BRAND_NAME, STOKE_BRAND_ACCENT_HEX,
+# STOKE_CP_PREFIX, STOKE_GIT_*, STOKE_CACHE_*, STOKE_MCP_*) take precedence
+# over values defined in this file.
+
+brand:
+  name: Stoke
+  logo_svg: null
+  accent_hex: "#C84E1D"
+  cp_prefix: /cp
+
+sites:
+  - handle: default
+    name: Default
+    locale: en
+    url_prefix: /
+    url: "${APP_URL:-http://127.0.0.1:8000}"
+    default: true
+    fallback_site: null
+
+storage:
+  default_disk: public
+  asset_root: storage/app/public/assets
+  image_cache_dir: storage/cache/images
+  html_cache_dir: storage/cache/html
+  disks:
+    public:
+      driver: local
+      root: storage/app/public/assets
+      url: /assets
+      visibility: public
+
+media:
+  max_width: 4096
+  max_height: 4096
+  max_upload_bytes: 26214400 # 25 MiB
+  allowed_mime_types:
+    - image/jpeg
+    - image/png
+    - image/webp
+    - image/avif
+    - image/gif
+    - image/svg+xml
+    - application/pdf
+  presets:
+    thumb:
+      width: 320
+      height: 320
+      fit: cover
+      quality: 80
+      format: webp
+    card:
+      width: 800
+      height: 600
+      fit: cover
+      quality: 82
+      format: webp
+    hero:
+      width: 1920
+      height: 1080
+      fit: cover
+      quality: 85
+      format: webp
+    og:
+      width: 1200
+      height: 630
+      fit: cover
+      quality: 85
+      format: jpeg
+
+git:
+  enabled: false
+  auto_commit: false
+  branch: main
+  commit_template: "content({collection}): {action} {slug}"
+
+cache:
+  enabled: false
+  ttl_seconds: 3600
+
+mcp:
+  enabled: true
+  http_path: /mcp
+  allowed_origins:
+    - http://127.0.0.1:8000
+    - http://localhost:8000
+  draft_only_policy: false
+  rate_limit_rpm: 120

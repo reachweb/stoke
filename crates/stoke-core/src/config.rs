@@ -1,0 +1,1528 @@
+//! Brand and CMS configuration loader (`config/stoke.yaml`).
+//!
+//! Loads Stoke CMS configuration using YAML 1.2 (`serde-saphyr` v2.2) with locked
+//! DoS budgets, strict YAML 1.2 booleans, duplicate-key rejection, `${ENV_VAR}` /
+//! `${ENV_VAR:-default}` interpolation in string values, `STOKE_*` environment
+//! variable overrides, and semantic validation.
+
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Maximum raw YAML configuration size accepted by the loader (1 MiB).
+pub const MAX_CONFIG_BYTES: usize = 1_048_576;
+
+/// Default maximum upload size for media assets (25 MiB).
+pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = 25 * 1024 * 1024;
+
+/// Returns the locked `serde-saphyr` v2.2 deserialization options for Stoke
+/// configuration, blueprint, and collection YAML files.
+///
+/// Enforces YAML 1.2 strict booleans (`"NO"`, `"on"`, `"yes"`, `"off"` remain strings),
+/// rejects duplicate mapping keys, merge keys (`<<`), non-finite floats, and `!include`
+/// directives, and caps parsing/alias expansion budgets against billion-laughs payloads.
+pub fn config_yaml_options() -> serde_saphyr::Options {
+    serde_saphyr::options! {
+        strict_booleans: true,
+        legacy_octal_numbers: false,
+        leading_zero_numbers_as_strings: true,
+        underscored_numbers_as_strings: true,
+        duplicate_keys: serde_saphyr::DuplicateKeyPolicy::Error,
+        merge_keys: serde_saphyr::MergeKeyPolicy::Error,
+        non_finite_float_policy: serde_saphyr::NonFiniteFloatPolicy::Reject,
+        budget: serde_saphyr::budget! {
+            max_reader_input_bytes: Some(MAX_CONFIG_BYTES),
+            max_documents: 1,
+            max_depth: 24,
+            flow_nesting_limit: 16,
+            max_events: 50_000,
+            max_nodes: 25_000,
+            max_total_scalar_bytes: MAX_CONFIG_BYTES,
+            max_anchors: 64,
+            max_aliases: 128,
+            max_recorded_anchor_events: 2_000,
+            max_recorded_anchor_bytes: 262_144,
+            max_merge_keys: 0,
+            max_inclusion_depth: 0,
+            enforce_alias_anchor_ratio: true,
+            alias_anchor_min_aliases: 16,
+            alias_anchor_ratio_multiplier: 4,
+        },
+        alias_limits: serde_saphyr::alias_limits! {
+            max_total_replayed_events: 4_000,
+            max_replay_stack_depth: 8,
+            max_alias_expansions_per_anchor: 16,
+        },
+    }
+}
+
+/// Errors produced when reading, parsing, interpolating, overriding, or validating `StokeConfig`.
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    /// Failed to read the configuration file from disk.
+    #[error("failed to read config file '{path}': {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// Raw YAML input exceeded [`MAX_CONFIG_BYTES`].
+    #[error("config input size ({size} bytes) exceeds maximum allowed ({max_bytes} bytes)")]
+    FileTooLarge { size: usize, max_bytes: usize },
+
+    /// YAML 1.2 parsing or security-budget violation.
+    #[error("failed to parse YAML configuration: {0}")]
+    YamlParse(#[from] serde_saphyr::Error),
+
+    /// Deserializing the interpolated YAML structure into [`StokeConfig`] failed.
+    #[error("invalid configuration structure: {0}")]
+    Deserialize(#[from] serde_json::Error),
+
+    /// The root YAML document was neither empty/null nor a mapping.
+    #[error("configuration root must be a YAML mapping")]
+    InvalidRootType,
+
+    /// Referenced `${ENV_VAR}` was not set and had no `:-default` fallback.
+    #[error("missing required environment variable '${{{var}}}' in configuration")]
+    MissingEnvVar { var: String },
+
+    /// A `STOKE_*` environment override could not be parsed into the target type.
+    #[error("invalid environment override {var}='{value}': expected {expected}")]
+    InvalidEnvOverride {
+        var: &'static str,
+        value: String,
+        expected: &'static str,
+    },
+
+    /// Color value is not a valid `#RGB` or `#RRGGBB` hex string.
+    #[error("invalid hex color for '{field}': '{value}' (expected #RGB or #RRGGBB)")]
+    InvalidHexColor { field: &'static str, value: String },
+
+    /// Path prefix does not start with `/`.
+    #[error("invalid path prefix for '{field}': '{value}' (must start with '/')")]
+    InvalidPathPrefix { field: &'static str, value: String },
+
+    /// No sites were configured.
+    #[error("configuration must define at least one site")]
+    NoSitesConfigured,
+
+    /// Two or more sites share the same handle.
+    #[error("duplicate site handle '{handle}'")]
+    DuplicateSiteHandle { handle: String },
+
+    /// Zero or multiple sites were marked as `default: true`.
+    #[error("exactly one site must be marked as default, found {count}")]
+    InvalidDefaultSiteCount { count: usize },
+
+    /// A site's `fallback_site` references itself or a non-existent handle.
+    #[error("site '{site}' references invalid fallback_site '{fallback}'")]
+    InvalidFallbackSite { site: String, fallback: String },
+
+    /// A field failed semantic validation.
+    #[error("invalid configuration for '{field}': {message}")]
+    InvalidField {
+        field: &'static str,
+        message: String,
+    },
+}
+
+/// Top-level Stoke CMS configuration (`config/stoke.yaml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StokeConfig {
+    /// Control Panel branding and mount prefix.
+    pub brand: BrandConfig,
+    /// Multi-site definitions (at least one site, exactly one default).
+    #[serde(default = "default_sites")]
+    pub sites: Vec<SiteConfig>,
+    /// Asset disks and cache directories.
+    pub storage: StorageConfig,
+    /// Media upload constraints and responsive image presets.
+    pub media: MediaConfig,
+    /// Optional Git versioning integration.
+    pub git: GitConfig,
+    /// Static / HTML response caching configuration.
+    pub cache: CacheConfig,
+    /// Model Context Protocol (MCP) server configuration.
+    pub mcp: McpConfig,
+}
+
+impl Default for StokeConfig {
+    fn default() -> Self {
+        Self {
+            brand: BrandConfig::default(),
+            sites: default_sites(),
+            storage: StorageConfig::default(),
+            media: MediaConfig::default(),
+            git: GitConfig::default(),
+            cache: CacheConfig::default(),
+            mcp: McpConfig::default(),
+        }
+    }
+}
+
+/// Control Panel branding and route prefix settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrandConfig {
+    /// Display name shown in the Control Panel header and emails.
+    pub name: String,
+    /// Optional inline SVG or path to a custom logo.
+    pub logo_svg: Option<String>,
+    /// Primary accent color as `#RGB` or `#RRGGBB`.
+    pub accent_hex: String,
+    /// URL mount prefix for the Control Panel (must start with `/`).
+    pub cp_prefix: String,
+}
+
+impl Default for BrandConfig {
+    fn default() -> Self {
+        Self {
+            name: "Stoke".to_string(),
+            logo_svg: None,
+            accent_hex: "#C84E1D".to_string(),
+            cp_prefix: "/cp".to_string(),
+        }
+    }
+}
+
+/// Single site / locale definition within a Stoke installation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiteConfig {
+    /// Unique machine-readable handle (e.g., `"default"`, `"en"`, `"fr"`).
+    #[serde(default = "default_site_handle")]
+    pub handle: String,
+    /// Human-readable site display name.
+    #[serde(default = "default_site_name")]
+    pub name: String,
+    /// BCP 47 locale tag (e.g., `"en"`, `"en-US"`, `"fr"`).
+    #[serde(default = "default_site_locale")]
+    pub locale: String,
+    /// URL path prefix for this site (must start with `/`).
+    #[serde(default = "default_site_url_prefix")]
+    pub url_prefix: String,
+    /// Canonical base URL for this site.
+    #[serde(default = "default_site_url")]
+    pub url: String,
+    /// Whether this site is the primary/default site.
+    ///
+    /// Defaults to `false` when deserializing individual YAML list entries so
+    /// additional sites in multi-site setups do not accidentally become default.
+    #[serde(default)]
+    pub default: bool,
+    /// Optional handle of another site to fall back to for untranslated entries.
+    #[serde(default)]
+    pub fallback_site: Option<String>,
+}
+
+impl Default for SiteConfig {
+    fn default() -> Self {
+        Self {
+            handle: default_site_handle(),
+            name: default_site_name(),
+            locale: default_site_locale(),
+            url_prefix: default_site_url_prefix(),
+            url: default_site_url(),
+            default: true,
+            fallback_site: None,
+        }
+    }
+}
+
+/// Asset storage and cache directory settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StorageConfig {
+    /// Default disk handle in [`Self::disks`].
+    pub default_disk: String,
+    /// Root path for public uploaded assets.
+    pub asset_root: String,
+    /// Directory for transformed/resized image cache artifacts.
+    pub image_cache_dir: String,
+    /// Directory for static HTML page cache artifacts.
+    pub html_cache_dir: String,
+    /// Named storage disk definitions (preserving declaration order).
+    #[serde(default = "default_disks")]
+    pub disks: IndexMap<String, DiskSettings>,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            default_disk: "public".to_string(),
+            asset_root: "storage/app/public/assets".to_string(),
+            image_cache_dir: "storage/cache/images".to_string(),
+            html_cache_dir: "storage/cache/html".to_string(),
+            disks: default_disks(),
+        }
+    }
+}
+
+/// Settings for an individual asset storage disk (`local` or `s3`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiskSettings {
+    /// Storage driver name (e.g., `"local"`, `"s3"`).
+    pub driver: String,
+    /// Local filesystem root directory (for `local` driver).
+    pub root: Option<String>,
+    /// Public base URL or path prefix for served assets.
+    pub url: Option<String>,
+    /// S3 bucket name (for `s3` driver).
+    pub bucket: Option<String>,
+    /// S3 region (for `s3` driver).
+    pub region: Option<String>,
+    /// Custom S3-compatible endpoint URL (e.g., R2, MinIO).
+    pub endpoint: Option<String>,
+    /// Default object visibility (`"public"` or `"private"`).
+    pub visibility: String,
+}
+
+impl Default for DiskSettings {
+    fn default() -> Self {
+        Self {
+            driver: "local".to_string(),
+            root: None,
+            url: None,
+            bucket: None,
+            region: None,
+            endpoint: None,
+            visibility: "public".to_string(),
+        }
+    }
+}
+
+/// Image resize fit mode for [`MediaPreset`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaFit {
+    /// Scale and crop to fill target dimensions.
+    #[default]
+    Cover,
+    /// Scale to fit within target dimensions without cropping.
+    Contain,
+    /// Crop directly to target dimensions.
+    Crop,
+    /// Scale down only if larger than target dimensions.
+    Inside,
+}
+
+/// Named responsive image transform preset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MediaPreset {
+    /// Target width in pixels.
+    pub width: Option<u32>,
+    /// Target height in pixels.
+    pub height: Option<u32>,
+    /// Resize fit behavior.
+    pub fit: MediaFit,
+    /// Output encoder quality (`1..=100`).
+    pub quality: u8,
+    /// Optional target output format (e.g., `"webp"`, `"avif"`, `"jpeg"`, `"png"`).
+    pub format: Option<String>,
+}
+
+impl Default for MediaPreset {
+    fn default() -> Self {
+        Self {
+            width: None,
+            height: None,
+            fit: MediaFit::Cover,
+            quality: 82,
+            format: None,
+        }
+    }
+}
+
+/// Media upload limits, MIME allowlist, and image presets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MediaConfig {
+    /// Named responsive image presets (defaults: `thumb`, `card`, `hero`, `og`).
+    #[serde(default = "default_media_presets")]
+    pub presets: IndexMap<String, MediaPreset>,
+    /// Maximum allowed image width in pixels.
+    pub max_width: u32,
+    /// Maximum allowed image height in pixels.
+    pub max_height: u32,
+    /// Maximum allowed upload payload size in bytes.
+    pub max_upload_bytes: u64,
+    /// Allowed MIME types for asset uploads.
+    #[serde(default = "default_allowed_mime_types")]
+    pub allowed_mime_types: Vec<String>,
+}
+
+impl Default for MediaConfig {
+    fn default() -> Self {
+        Self {
+            presets: default_media_presets(),
+            max_width: 4096,
+            max_height: 4096,
+            max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
+            allowed_mime_types: default_allowed_mime_types(),
+        }
+    }
+}
+
+/// Optional Git versioning and auto-commit configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitConfig {
+    /// Whether Git integration is active.
+    pub enabled: bool,
+    /// Automatically commit content mutations when enabled.
+    pub auto_commit: bool,
+    /// Target branch for content commits.
+    pub branch: String,
+    /// Commit message template supporting `{collection}`, `{action}`, `{slug}`.
+    pub commit_template: String,
+}
+
+impl Default for GitConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            auto_commit: false,
+            branch: "main".to_string(),
+            commit_template: "content({collection}): {action} {slug}".to_string(),
+        }
+    }
+}
+
+/// Static HTML / fragment cache settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CacheConfig {
+    /// Whether response caching is enabled.
+    pub enabled: bool,
+    /// Default cache time-to-live in seconds.
+    pub ttl_seconds: u64,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ttl_seconds: 3600,
+        }
+    }
+}
+
+/// Model Context Protocol (MCP) server settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpConfig {
+    /// Whether the MCP server is enabled.
+    pub enabled: bool,
+    /// HTTP mount path for Streamable HTTP MCP transport (must start with `/`).
+    pub http_path: String,
+    /// Allowed `Origin` headers for browser/HTTP MCP clients.
+    #[serde(default = "default_mcp_allowed_origins")]
+    pub allowed_origins: Vec<String>,
+    /// When `true`, MCP agents may only create/update drafts and cannot publish live.
+    pub draft_only_policy: bool,
+    /// Maximum MCP requests per minute per client/token.
+    pub rate_limit_rpm: u32,
+}
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            http_path: "/mcp".to_string(),
+            allowed_origins: default_mcp_allowed_origins(),
+            draft_only_policy: false,
+            rate_limit_rpm: 120,
+        }
+    }
+}
+
+impl StokeConfig {
+    /// Returns the site marked as `default: true`.
+    pub fn default_site(&self) -> Option<&SiteConfig> {
+        self.sites.iter().find(|site| site.default)
+    }
+
+    /// Looks up a configured site by its unique handle.
+    pub fn site(&self, handle: &str) -> Option<&SiteConfig> {
+        self.sites.iter().find(|site| site.handle == handle)
+    }
+
+    /// Parses configuration from a YAML 1.2 string using the process environment
+    /// for `${ENV_VAR}` expansion and `STOKE_*` overrides, then validates it.
+    pub fn load_from_str(yaml: &str) -> Result<Self, ConfigError> {
+        Self::load_from_str_with_env(yaml, |key| std::env::var(key).ok())
+    }
+
+    /// Parses configuration from a YAML 1.2 string using an injected environment
+    /// lookup function for `${ENV_VAR}` expansion and `STOKE_*` overrides, then validates it.
+    pub fn load_from_str_with_env<F>(yaml: &str, env: F) -> Result<Self, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        if yaml.len() > MAX_CONFIG_BYTES {
+            return Err(ConfigError::FileTooLarge {
+                size: yaml.len(),
+                max_bytes: MAX_CONFIG_BYTES,
+            });
+        }
+
+        let mut config = if is_effectively_empty_yaml(yaml) {
+            Self::default()
+        } else {
+            let options = config_yaml_options();
+            let mut value: serde_json::Value = serde_saphyr::from_str_with_options(yaml, options)?;
+
+            match &mut value {
+                serde_json::Value::Null => Self::default(),
+                serde_json::Value::Object(_) => {
+                    expand_env_in_value(&mut value, &env)?;
+                    serde_json::from_value(value)?
+                }
+                _ => return Err(ConfigError::InvalidRootType),
+            }
+        };
+
+        config.apply_env_overrides(env)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Loads configuration from `path` using the process environment.
+    pub fn load_from_file(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        Self::load_from_file_with_env(path, |key| std::env::var(key).ok())
+    }
+
+    /// Loads configuration from `path` using an injected environment lookup function.
+    pub fn load_from_file_with_env<F>(path: impl AsRef<Path>, env: F) -> Result<Self, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let path = path.as_ref();
+        let raw = read_capped_file(path, MAX_CONFIG_BYTES)?;
+        Self::load_from_str_with_env(&raw, env)
+    }
+
+    /// Loads configuration from `path`, or returns validated zero-config defaults
+    /// (with `STOKE_*` environment overrides applied) if `path` does not exist.
+    pub fn load_from_file_or_default(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        Self::load_from_file_or_default_with_env(path, |key| std::env::var(key).ok())
+    }
+
+    /// Loads configuration from `path` using an injected environment lookup function,
+    /// falling back to zero-config defaults (still applying `STOKE_*` overrides)
+    /// when `path` does not exist.
+    pub fn load_from_file_or_default_with_env<F>(
+        path: impl AsRef<Path>,
+        env: F,
+    ) -> Result<Self, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let path = path.as_ref();
+        match read_capped_file(path, MAX_CONFIG_BYTES) {
+            Ok(raw) => Self::load_from_str_with_env(&raw, env),
+            Err(ConfigError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+                let mut config = Self::default();
+                config.apply_env_overrides(env)?;
+                config.validate()?;
+                Ok(config)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Applies supported `STOKE_*` environment variable overrides using `env`.
+    pub fn apply_env_overrides<F>(&mut self, env: F) -> Result<(), ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        if let Some(val) = env("STOKE_BRAND_NAME") {
+            self.brand.name = val;
+        }
+        if let Some(val) = env("STOKE_BRAND_ACCENT_HEX") {
+            self.brand.accent_hex = val;
+        }
+        if let Some(val) = env("STOKE_CP_PREFIX") {
+            self.brand.cp_prefix = val;
+        }
+
+        if let Some(val) = env("STOKE_GIT_ENABLED") {
+            self.git.enabled = parse_env_bool("STOKE_GIT_ENABLED", &val)?;
+        }
+        if let Some(val) = env("STOKE_GIT_AUTO_COMMIT") {
+            self.git.auto_commit = parse_env_bool("STOKE_GIT_AUTO_COMMIT", &val)?;
+        }
+        if let Some(val) = env("STOKE_GIT_BRANCH") {
+            self.git.branch = val;
+        }
+
+        if let Some(val) = env("STOKE_CACHE_ENABLED") {
+            self.cache.enabled = parse_env_bool("STOKE_CACHE_ENABLED", &val)?;
+        }
+        if let Some(val) = env("STOKE_CACHE_TTL_SECONDS") {
+            self.cache.ttl_seconds = parse_env_u64("STOKE_CACHE_TTL_SECONDS", &val)?;
+        }
+
+        if let Some(val) = env("STOKE_MCP_ENABLED") {
+            self.mcp.enabled = parse_env_bool("STOKE_MCP_ENABLED", &val)?;
+        }
+        if let Some(val) = env("STOKE_MCP_HTTP_PATH") {
+            self.mcp.http_path = val;
+        }
+        if let Some(val) = env("STOKE_MCP_DRAFT_ONLY") {
+            self.mcp.draft_only_policy = parse_env_bool("STOKE_MCP_DRAFT_ONLY", &val)?;
+        }
+        if let Some(val) = env("STOKE_MCP_RATE_LIMIT_RPM") {
+            self.mcp.rate_limit_rpm = parse_env_u32("STOKE_MCP_RATE_LIMIT_RPM", &val)?;
+        }
+        if let Some(val) = env("STOKE_MCP_ALLOWED_ORIGINS") {
+            self.mcp.allowed_origins = val
+                .split(',')
+                .map(str::trim)
+                .filter(|origin| !origin.is_empty())
+                .map(str::to_string)
+                .collect();
+        }
+
+        Ok(())
+    }
+
+    /// Performs semantic validation across all configuration sections.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.brand.name.trim().is_empty() {
+            return Err(ConfigError::InvalidField {
+                field: "brand.name",
+                message: "must not be empty".to_string(),
+            });
+        }
+
+        if !is_valid_hex_color(&self.brand.accent_hex) {
+            return Err(ConfigError::InvalidHexColor {
+                field: "brand.accent_hex",
+                value: self.brand.accent_hex.clone(),
+            });
+        }
+
+        if !is_valid_path_prefix(&self.brand.cp_prefix) {
+            return Err(ConfigError::InvalidPathPrefix {
+                field: "brand.cp_prefix",
+                value: self.brand.cp_prefix.clone(),
+            });
+        }
+
+        if !is_valid_path_prefix(&self.mcp.http_path) {
+            return Err(ConfigError::InvalidPathPrefix {
+                field: "mcp.http_path",
+                value: self.mcp.http_path.clone(),
+            });
+        }
+
+        if self.sites.is_empty() {
+            return Err(ConfigError::NoSitesConfigured);
+        }
+
+        let mut seen_handles = HashSet::with_capacity(self.sites.len());
+        let mut default_count = 0usize;
+
+        for site in &self.sites {
+            if site.handle.trim().is_empty() {
+                return Err(ConfigError::InvalidField {
+                    field: "sites[].handle",
+                    message: "site handle must not be empty".to_string(),
+                });
+            }
+            if !seen_handles.insert(site.handle.as_str()) {
+                return Err(ConfigError::DuplicateSiteHandle {
+                    handle: site.handle.clone(),
+                });
+            }
+            if !is_valid_path_prefix(&site.url_prefix) {
+                return Err(ConfigError::InvalidPathPrefix {
+                    field: "sites[].url_prefix",
+                    value: site.url_prefix.clone(),
+                });
+            }
+            if site.default {
+                default_count += 1;
+            }
+        }
+
+        if default_count != 1 {
+            return Err(ConfigError::InvalidDefaultSiteCount {
+                count: default_count,
+            });
+        }
+
+        for site in &self.sites {
+            if let Some(fallback) = &site.fallback_site
+                && (fallback == &site.handle || !seen_handles.contains(fallback.as_str()))
+            {
+                return Err(ConfigError::InvalidFallbackSite {
+                    site: site.handle.clone(),
+                    fallback: fallback.clone(),
+                });
+            }
+        }
+
+        if self.storage.default_disk.trim().is_empty() {
+            return Err(ConfigError::InvalidField {
+                field: "storage.default_disk",
+                message: "must not be empty".to_string(),
+            });
+        }
+        if !self.storage.disks.is_empty() && !self.storage.disks.contains_key(&self.storage.default_disk)
+        {
+            return Err(ConfigError::InvalidField {
+                field: "storage.default_disk",
+                message: format!(
+                    "disk '{}' is not defined in storage.disks",
+                    self.storage.default_disk
+                ),
+            });
+        }
+        if self.storage.asset_root.trim().is_empty() {
+            return Err(ConfigError::InvalidField {
+                field: "storage.asset_root",
+                message: "must not be empty".to_string(),
+            });
+        }
+        if self.storage.image_cache_dir.trim().is_empty() {
+            return Err(ConfigError::InvalidField {
+                field: "storage.image_cache_dir",
+                message: "must not be empty".to_string(),
+            });
+        }
+        if self.storage.html_cache_dir.trim().is_empty() {
+            return Err(ConfigError::InvalidField {
+                field: "storage.html_cache_dir",
+                message: "must not be empty".to_string(),
+            });
+        }
+
+        if self.media.max_width == 0 {
+            return Err(ConfigError::InvalidField {
+                field: "media.max_width",
+                message: "must be greater than 0".to_string(),
+            });
+        }
+        if self.media.max_height == 0 {
+            return Err(ConfigError::InvalidField {
+                field: "media.max_height",
+                message: "must be greater than 0".to_string(),
+            });
+        }
+        if self.media.max_upload_bytes == 0 {
+            return Err(ConfigError::InvalidField {
+                field: "media.max_upload_bytes",
+                message: "must be greater than 0".to_string(),
+            });
+        }
+
+        for (name, preset) in &self.media.presets {
+            if preset.quality == 0 || preset.quality > 100 {
+                return Err(ConfigError::InvalidField {
+                    field: "media.presets[].quality",
+                    message: format!("preset '{name}' quality must be between 1 and 100"),
+                });
+            }
+            if matches!(preset.width, Some(0)) {
+                return Err(ConfigError::InvalidField {
+                    field: "media.presets[].width",
+                    message: format!("preset '{name}' width must be greater than 0"),
+                });
+            }
+            if matches!(preset.height, Some(0)) {
+                return Err(ConfigError::InvalidField {
+                    field: "media.presets[].height",
+                    message: format!("preset '{name}' height must be greater than 0"),
+                });
+            }
+            if preset.width.is_none() && preset.height.is_none() {
+                return Err(ConfigError::InvalidField {
+                    field: "media.presets[]",
+                    message: format!("preset '{name}' must specify width, height, or both"),
+                });
+            }
+        }
+
+        if self.git.branch.trim().is_empty() {
+            return Err(ConfigError::InvalidField {
+                field: "git.branch",
+                message: "must not be empty".to_string(),
+            });
+        }
+        if self.git.commit_template.trim().is_empty() {
+            return Err(ConfigError::InvalidField {
+                field: "git.commit_template",
+                message: "must not be empty".to_string(),
+            });
+        }
+
+        if self.mcp.rate_limit_rpm == 0 {
+            return Err(ConfigError::InvalidField {
+                field: "mcp.rate_limit_rpm",
+                message: "must be greater than 0".to_string(),
+            });
+        }
+
+        Ok(())
+    }
+}
+
+fn default_site_handle() -> String {
+    "default".to_string()
+}
+
+fn default_site_name() -> String {
+    "Default".to_string()
+}
+
+fn default_site_locale() -> String {
+    "en".to_string()
+}
+
+fn default_site_url_prefix() -> String {
+    "/".to_string()
+}
+
+fn default_site_url() -> String {
+    "http://127.0.0.1:8000".to_string()
+}
+
+fn default_sites() -> Vec<SiteConfig> {
+    vec![SiteConfig::default()]
+}
+
+fn default_disks() -> IndexMap<String, DiskSettings> {
+    let mut disks = IndexMap::new();
+    disks.insert(
+        "public".to_string(),
+        DiskSettings {
+            driver: "local".to_string(),
+            root: Some("storage/app/public/assets".to_string()),
+            url: Some("/assets".to_string()),
+            bucket: None,
+            region: None,
+            endpoint: None,
+            visibility: "public".to_string(),
+        },
+    );
+    disks
+}
+
+fn default_media_presets() -> IndexMap<String, MediaPreset> {
+    let mut presets = IndexMap::new();
+    presets.insert(
+        "thumb".to_string(),
+        MediaPreset {
+            width: Some(320),
+            height: Some(320),
+            fit: MediaFit::Cover,
+            quality: 80,
+            format: Some("webp".to_string()),
+        },
+    );
+    presets.insert(
+        "card".to_string(),
+        MediaPreset {
+            width: Some(800),
+            height: Some(600),
+            fit: MediaFit::Cover,
+            quality: 82,
+            format: Some("webp".to_string()),
+        },
+    );
+    presets.insert(
+        "hero".to_string(),
+        MediaPreset {
+            width: Some(1920),
+            height: Some(1080),
+            fit: MediaFit::Cover,
+            quality: 85,
+            format: Some("webp".to_string()),
+        },
+    );
+    presets.insert(
+        "og".to_string(),
+        MediaPreset {
+            width: Some(1200),
+            height: Some(630),
+            fit: MediaFit::Cover,
+            quality: 85,
+            format: Some("jpeg".to_string()),
+        },
+    );
+    presets
+}
+
+fn default_allowed_mime_types() -> Vec<String> {
+    vec![
+        "image/jpeg".to_string(),
+        "image/png".to_string(),
+        "image/webp".to_string(),
+        "image/avif".to_string(),
+        "image/gif".to_string(),
+        "image/svg+xml".to_string(),
+        "application/pdf".to_string(),
+    ]
+}
+
+fn default_mcp_allowed_origins() -> Vec<String> {
+    vec![
+        "http://127.0.0.1:8000".to_string(),
+        "http://localhost:8000".to_string(),
+    ]
+}
+
+fn read_capped_file(path: &Path, max_bytes: usize) -> Result<String, ConfigError> {
+    let file = File::open(path).map_err(|source| ConfigError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+
+    if let Ok(meta) = file.metadata()
+        && meta.len() > max_bytes as u64
+    {
+        return Err(ConfigError::FileTooLarge {
+            size: usize::try_from(meta.len()).unwrap_or(usize::MAX),
+            max_bytes,
+        });
+    }
+
+    let mut buffer = Vec::new();
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut buffer)
+        .map_err(|source| ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+
+    if buffer.len() > max_bytes {
+        return Err(ConfigError::FileTooLarge {
+            size: buffer.len(),
+            max_bytes,
+        });
+    }
+
+    String::from_utf8(buffer).map_err(|err| ConfigError::Io {
+        path: path.to_path_buf(),
+        source: std::io::Error::new(std::io::ErrorKind::InvalidData, err),
+    })
+}
+
+/// Returns `true` when `yaml` contains only whitespace and `#` comments.
+fn is_effectively_empty_yaml(yaml: &str) -> bool {
+    yaml.lines().all(|line| {
+        let trimmed = line.trim();
+        trimmed.is_empty() || trimmed.starts_with('#')
+    })
+}
+
+fn is_valid_hex_color(value: &str) -> bool {
+    let Some(hex) = value.strip_prefix('#') else {
+        return false;
+    };
+    (hex.len() == 3 || hex.len() == 6) && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_valid_path_prefix(value: &str) -> bool {
+    value.starts_with('/') && !value.chars().any(char::is_whitespace)
+}
+
+fn parse_env_bool(var: &'static str, raw: &str) -> Result<bool, ConfigError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => Err(ConfigError::InvalidEnvOverride {
+            var,
+            value: raw.to_string(),
+            expected: "boolean (true/false/1/0/yes/no/on/off)",
+        }),
+    }
+}
+
+fn parse_env_u32(var: &'static str, raw: &str) -> Result<u32, ConfigError> {
+    raw.trim()
+        .parse::<u32>()
+        .map_err(|_| ConfigError::InvalidEnvOverride {
+            var,
+            value: raw.to_string(),
+            expected: "unsigned 32-bit integer",
+        })
+}
+
+fn parse_env_u64(var: &'static str, raw: &str) -> Result<u64, ConfigError> {
+    raw.trim()
+        .parse::<u64>()
+        .map_err(|_| ConfigError::InvalidEnvOverride {
+            var,
+            value: raw.to_string(),
+            expected: "unsigned 64-bit integer",
+        })
+}
+
+/// Recursively expands `${ENV_VAR}` and `${ENV_VAR:-default}` inside YAML string values.
+///
+/// Running interpolation after YAML parsing guarantees that environment variable
+/// values can never inject YAML structure, duplicate keys, or anchors, and that
+/// YAML `#` comments are never interpolated.
+fn expand_env_in_value<F>(value: &mut serde_json::Value, env: &F) -> Result<(), ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match value {
+        serde_json::Value::String(s) => {
+            if s.contains("${") {
+                *s = expand_env_str(s, env)?;
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                expand_env_in_value(item, env)?;
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                expand_env_in_value(v, env)?;
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+    Ok(())
+}
+
+fn expand_env_str<F>(input: &str, env: &F) -> Result<String, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        // Support `$${...}` escape sequence for literal `${...}`.
+        if i + 2 < bytes.len() && bytes[i] == b'$' && bytes[i + 1] == b'$' && bytes[i + 2] == b'{' {
+            out.push_str("${");
+            i += 3;
+            continue;
+        }
+
+        if i + 1 < bytes.len() && bytes[i] == b'$' && bytes[i + 1] == b'{' {
+            let start = i + 2;
+            if let Some((var_name, default_val, end_idx)) = parse_env_placeholder(input, start) {
+                match env(var_name) {
+                    Some(val) if !val.is_empty() => out.push_str(&val),
+                    Some(_) if default_val.is_none() => {
+                        // Explicitly set to empty string with no `:-default` fallback.
+                    }
+                    _ => {
+                        if let Some(default) = default_val {
+                            out.push_str(default);
+                        } else {
+                            return Err(ConfigError::MissingEnvVar {
+                                var: var_name.to_string(),
+                            });
+                        }
+                    }
+                }
+                i = end_idx + 1;
+                continue;
+            }
+        }
+
+        // Copy the next UTF-8 character verbatim.
+        let ch = input[i..]
+            .chars()
+            .next()
+            .expect("index is always on a valid UTF-8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    Ok(out)
+}
+
+/// Parses `VAR}` or `VAR:-default}` starting immediately after `${`.
+/// Returns `(var_name, optional_default, index_of_closing_brace)`.
+fn parse_env_placeholder(input: &str, start: usize) -> Option<(&str, Option<&str>, usize)> {
+    let bytes = input.as_bytes();
+    if start >= bytes.len() {
+        return None;
+    }
+
+    // First character of env var name must be ASCII letter or underscore.
+    let first = bytes[start];
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+
+    let mut pos = start + 1;
+    while pos < bytes.len() && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
+        pos += 1;
+    }
+
+    let var_name = &input[start..pos];
+
+    if pos < bytes.len() && bytes[pos] == b'}' {
+        return Some((var_name, None, pos));
+    }
+
+    if pos + 1 < bytes.len() && bytes[pos] == b':' && bytes[pos + 1] == b'-' {
+        let default_start = pos + 2;
+        let close_rel = input[default_start..].find('}')?;
+        let close_idx = default_start + close_rel;
+        return Some((var_name, Some(&input[default_start..close_idx]), close_idx));
+    }
+
+    None
+}
+
+#[cfg(test)]
+pub mod tests {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn env_from<'a>(pairs: &[(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        let map: HashMap<&str, &str> = pairs.iter().copied().collect();
+        move |key: &str| map.get(key).map(|v| (*v).to_string())
+    }
+
+    fn no_env() -> impl Fn(&str) -> Option<String> {
+        |_: &str| None
+    }
+
+    #[test]
+    fn zero_config_defaults_from_empty_and_empty_mapping() {
+        let from_empty = StokeConfig::load_from_str_with_env("", no_env()).expect("empty yaml");
+        let from_comments = StokeConfig::load_from_str_with_env(
+            "# Just a comment\n\n   # Another comment\n",
+            no_env(),
+        )
+        .expect("comment-only yaml");
+        let from_braces = StokeConfig::load_from_str_with_env("{}", no_env()).expect("{} yaml");
+
+        let expected = StokeConfig::default();
+        assert_eq!(from_empty, expected);
+        assert_eq!(from_comments, expected);
+        assert_eq!(from_braces, expected);
+
+        assert_eq!(expected.brand.name, "Stoke");
+        assert_eq!(expected.brand.accent_hex, "#C84E1D");
+        assert_eq!(expected.brand.cp_prefix, "/cp");
+        assert_eq!(expected.default_site().map(|s| s.handle.as_str()), Some("default"));
+        assert_eq!(expected.storage.default_disk, "public");
+        assert_eq!(expected.media.max_width, 4096);
+        assert_eq!(expected.media.max_height, 4096);
+        assert_eq!(expected.media.max_upload_bytes, 25 * 1024 * 1024);
+        assert_eq!(
+            expected.media.presets.get("og").and_then(|p| p.width),
+            Some(1200)
+        );
+        assert_eq!(
+            expected.media.presets.get("og").and_then(|p| p.height),
+            Some(630)
+        );
+        assert!(!expected.git.enabled);
+        assert_eq!(expected.git.branch, "main");
+        assert!(!expected.cache.enabled);
+        assert_eq!(expected.cache.ttl_seconds, 3600);
+        assert!(expected.mcp.enabled);
+        assert_eq!(expected.mcp.http_path, "/mcp");
+        assert_eq!(expected.mcp.rate_limit_rpm, 120);
+    }
+
+    #[test]
+    fn loads_repo_canonical_stoke_yaml() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let config_path = manifest_dir
+            .join("..")
+            .join("..")
+            .join("config")
+            .join("stoke.yaml");
+
+        let config = StokeConfig::load_from_file_with_env(&config_path, no_env())
+            .expect("repo config/stoke.yaml must parse and validate cleanly");
+
+        assert_eq!(config.brand.name, "Stoke");
+        assert_eq!(config.brand.accent_hex, "#C84E1D");
+        assert_eq!(config.brand.cp_prefix, "/cp");
+        assert_eq!(config.sites.len(), 1);
+        assert_eq!(config.default_site().unwrap().handle, "default");
+        assert_eq!(config.default_site().unwrap().url, "http://127.0.0.1:8000");
+        assert!(config.storage.disks.contains_key("public"));
+        assert!(config.media.presets.contains_key("thumb"));
+        assert!(config.media.presets.contains_key("card"));
+        assert!(config.media.presets.contains_key("hero"));
+        assert!(config.media.presets.contains_key("og"));
+        assert_eq!(config.media.presets["og"].width, Some(1200));
+        assert_eq!(config.media.presets["og"].height, Some(630));
+        assert_eq!(config.git.branch, "main");
+        assert_eq!(config.cache.ttl_seconds, 3600);
+        assert!(config.mcp.enabled);
+        assert_eq!(config.mcp.http_path, "/mcp");
+    }
+
+    #[test]
+    fn load_from_file_or_default_when_missing_applies_env_overrides() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let missing = tmp.path().join("does-not-exist.yaml");
+
+        let config = StokeConfig::load_from_file_or_default_with_env(
+            &missing,
+            env_from(&[("STOKE_BRAND_NAME", "Zero Config CMS")]),
+        )
+        .expect("missing file falls back to default + env overrides");
+
+        assert_eq!(config.brand.name, "Zero Config CMS");
+        assert_eq!(config.brand.cp_prefix, "/cp");
+    }
+
+    #[test]
+    fn env_var_and_fallback_interpolation_in_yaml_strings() {
+        let yaml = r#"
+brand:
+  name: "${CUSTOM_BRAND}"
+  accent_hex: "${CUSTOM_ACCENT:-#1A2B3C}"
+sites:
+  - handle: default
+    name: "Main"
+    locale: en
+    url_prefix: /
+    url: "${APP_URL:-https://example.test}"
+    default: true
+git:
+  commit_template: "content({collection}): {action} {slug} [$${LITERAL}]"
+"#;
+
+        let config = StokeConfig::load_from_str_with_env(
+            yaml,
+            env_from(&[
+                ("CUSTOM_BRAND", "Acme Editorial"),
+                ("CUSTOM_ACCENT", ""), // empty triggers :-default fallback
+            ]),
+        )
+        .expect("interpolation succeeds");
+
+        assert_eq!(config.brand.name, "Acme Editorial");
+        assert_eq!(config.brand.accent_hex, "#1A2B3C");
+        assert_eq!(config.default_site().unwrap().url, "https://example.test");
+        assert_eq!(
+            config.git.commit_template,
+            "content({collection}): {action} {slug} [${LITERAL}]"
+        );
+    }
+
+    #[test]
+    fn missing_required_env_var_returns_error() {
+        let yaml = r#"
+brand:
+  name: "${UNSET_BRAND_NAME}"
+"#;
+        let err = StokeConfig::load_from_str_with_env(yaml, no_env())
+            .expect_err("unset ${VAR} without default must fail");
+
+        assert!(
+            matches!(err, ConfigError::MissingEnvVar { ref var } if var == "UNSET_BRAND_NAME"),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn stoke_env_overrides_apply_over_yaml_values() {
+        let yaml = r##"
+brand:
+  name: "YAML Name"
+  accent_hex: "#111111"
+  cp_prefix: "/yaml-cp"
+git:
+  enabled: false
+  auto_commit: false
+  branch: "yaml-branch"
+cache:
+  enabled: false
+  ttl_seconds: 60
+mcp:
+  enabled: true
+  http_path: "/yaml-mcp"
+  draft_only_policy: false
+  rate_limit_rpm: 30
+  allowed_origins:
+    - "http://old.example"
+"##;
+
+        let config = StokeConfig::load_from_str_with_env(
+            yaml,
+            env_from(&[
+                ("STOKE_BRAND_NAME", "Env Brand"),
+                ("STOKE_BRAND_ACCENT_HEX", "#FF5500"),
+                ("STOKE_CP_PREFIX", "/admin"),
+                ("STOKE_GIT_ENABLED", "true"),
+                ("STOKE_GIT_AUTO_COMMIT", "1"),
+                ("STOKE_GIT_BRANCH", "content-live"),
+                ("STOKE_CACHE_ENABLED", "yes"),
+                ("STOKE_CACHE_TTL_SECONDS", "7200"),
+                ("STOKE_MCP_ENABLED", "false"),
+                ("STOKE_MCP_HTTP_PATH", "/api/mcp"),
+                ("STOKE_MCP_DRAFT_ONLY", "on"),
+                ("STOKE_MCP_RATE_LIMIT_RPM", "240"),
+                (
+                    "STOKE_MCP_ALLOWED_ORIGINS",
+                    " https://cms.example.com , https://studio.example.com , ",
+                ),
+            ]),
+        )
+        .expect("all env overrides should apply cleanly");
+
+        assert_eq!(config.brand.name, "Env Brand");
+        assert_eq!(config.brand.accent_hex, "#FF5500");
+        assert_eq!(config.brand.cp_prefix, "/admin");
+        assert!(config.git.enabled);
+        assert!(config.git.auto_commit);
+        assert_eq!(config.git.branch, "content-live");
+        assert!(config.cache.enabled);
+        assert_eq!(config.cache.ttl_seconds, 7200);
+        assert!(!config.mcp.enabled);
+        assert_eq!(config.mcp.http_path, "/api/mcp");
+        assert!(config.mcp.draft_only_policy);
+        assert_eq!(config.mcp.rate_limit_rpm, 240);
+        assert_eq!(
+            config.mcp.allowed_origins,
+            vec![
+                "https://cms.example.com".to_string(),
+                "https://studio.example.com".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn yaml_1_2_strict_booleans_preserve_norway_and_on_strings() {
+        let yaml = r#"
+brand:
+  name: on
+sites:
+  - handle: NO
+    name: yes
+    locale: nb-NO
+    url_prefix: /no
+    url: http://127.0.0.1:8000/no
+    default: true
+  - handle: off
+    name: NO
+    locale: en
+    url_prefix: /off
+    fallback_site: NO
+"#;
+
+        let config = StokeConfig::load_from_str_with_env(yaml, no_env())
+            .expect("YAML 1.1 boolean tokens must remain strings under strict YAML 1.2");
+
+        assert_eq!(config.brand.name, "on");
+        assert_eq!(config.sites[0].handle, "NO");
+        assert_eq!(config.sites[0].name, "yes");
+        assert!(config.sites[0].default);
+        assert_eq!(config.sites[1].handle, "off");
+        assert_eq!(config.sites[1].name, "NO");
+        assert!(!config.sites[1].default);
+        assert_eq!(config.sites[1].fallback_site.as_deref(), Some("NO"));
+    }
+
+    #[test]
+    fn rejects_duplicate_keys() {
+        let yaml = r#"
+brand:
+  name: "First"
+  name: "Second"
+"#;
+        let err = StokeConfig::load_from_str_with_env(yaml, no_env())
+            .expect_err("duplicate keys must be rejected");
+        assert!(
+            matches!(err, ConfigError::YamlParse(_)),
+            "expected YamlParse error, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_oversized_input_before_parsing() {
+        let oversized = " ".repeat(MAX_CONFIG_BYTES + 1);
+        let err = StokeConfig::load_from_str_with_env(&oversized, no_env())
+            .expect_err("input over 1 MiB must be rejected");
+
+        assert!(
+            matches!(
+                err,
+                ConfigError::FileTooLarge {
+                    size,
+                    max_bytes: MAX_CONFIG_BYTES
+                } if size == MAX_CONFIG_BYTES + 1
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_anchor_bomb_and_merge_keys() {
+        let anchor_bomb = r#"
+a: &a ["lol", "lol", "lol", "lol", "lol", "lol", "lol", "lol"]
+b: &b [*a, *a, *a, *a, *a, *a, *a, *a]
+c: &c [*b, *b, *b, *b, *b, *b, *b, *b]
+d: &d [*c, *c, *c, *c, *c, *c, *c, *c]
+e: &e [*d, *d, *d, *d, *d, *d, *d, *d]
+"#;
+        let err = StokeConfig::load_from_str_with_env(anchor_bomb, no_env())
+            .expect_err("anchor bomb must be rejected by budget/alias limits");
+        assert!(
+            matches!(err, ConfigError::YamlParse(_)),
+            "expected YamlParse for anchor bomb, got: {err:?}"
+        );
+
+        let merge_key_yaml = r#"
+defaults: &defaults
+  name: "Stoke"
+brand:
+  <<: *defaults
+"#;
+        let merge_err = StokeConfig::load_from_str_with_env(merge_key_yaml, no_env())
+            .expect_err("YAML 1.1 merge keys must be rejected");
+        assert!(
+            matches!(merge_err, ConfigError::YamlParse(_)),
+            "expected YamlParse for merge key, got: {merge_err:?}"
+        );
+    }
+
+    #[test]
+    fn semantic_validation_catches_invalid_configurations() {
+        // Bad hex color
+        let bad_hex = StokeConfig::load_from_str_with_env(
+            "brand:\n  accent_hex: 'not-a-color'\n",
+            no_env(),
+        )
+        .expect_err("bad hex must fail");
+        assert!(matches!(
+            bad_hex,
+            ConfigError::InvalidHexColor {
+                field: "brand.accent_hex",
+                ..
+            }
+        ));
+
+        // 3-digit hex is accepted
+        let short_hex =
+            StokeConfig::load_from_str_with_env("brand:\n  accent_hex: '#f80'\n", no_env())
+                .expect("short #RGB hex should be valid");
+        assert_eq!(short_hex.brand.accent_hex, "#f80");
+
+        // Missing leading slash on cp_prefix
+        let bad_cp = StokeConfig::load_from_str_with_env(
+            "brand:\n  cp_prefix: 'cp'\n",
+            no_env(),
+        )
+        .expect_err("cp_prefix without leading / must fail");
+        assert!(matches!(
+            bad_cp,
+            ConfigError::InvalidPathPrefix {
+                field: "brand.cp_prefix",
+                ..
+            }
+        ));
+
+        // Missing leading slash on mcp.http_path
+        let bad_mcp = StokeConfig::load_from_str_with_env(
+            "mcp:\n  http_path: 'mcp'\n",
+            no_env(),
+        )
+        .expect_err("mcp.http_path without leading / must fail");
+        assert!(matches!(
+            bad_mcp,
+            ConfigError::InvalidPathPrefix {
+                field: "mcp.http_path",
+                ..
+            }
+        ));
+
+        // Duplicate site handles
+        let dup_sites = StokeConfig::load_from_str_with_env(
+            r#"
+sites:
+  - handle: en
+    default: true
+  - handle: en
+    default: false
+"#,
+            no_env(),
+        )
+        .expect_err("duplicate site handles must fail");
+        assert!(matches!(
+            dup_sites,
+            ConfigError::DuplicateSiteHandle { ref handle } if handle == "en"
+        ));
+
+        // Multiple default sites
+        let two_defaults = StokeConfig::load_from_str_with_env(
+            r#"
+sites:
+  - handle: en
+    default: true
+  - handle: fr
+    default: true
+"#,
+            no_env(),
+        )
+        .expect_err("multiple default sites must fail");
+        assert!(matches!(
+            two_defaults,
+            ConfigError::InvalidDefaultSiteCount { count: 2 }
+        ));
+
+        // Zero sites
+        let zero_sites = StokeConfig::load_from_str_with_env("sites: []\n", no_env())
+            .expect_err("empty sites list must fail");
+        assert!(matches!(zero_sites, ConfigError::NoSitesConfigured));
+
+        // Zero media dimensions / MCP rate limit
+        let zero_width =
+            StokeConfig::load_from_str_with_env("media:\n  max_width: 0\n", no_env())
+                .expect_err("max_width 0 must fail");
+        assert!(matches!(
+            zero_width,
+            ConfigError::InvalidField {
+                field: "media.max_width",
+                ..
+            }
+        ));
+
+        let zero_rpm =
+            StokeConfig::load_from_str_with_env("mcp:\n  rate_limit_rpm: 0\n", no_env())
+                .expect_err("rate_limit_rpm 0 must fail");
+        assert!(matches!(
+            zero_rpm,
+            ConfigError::InvalidField {
+                field: "mcp.rate_limit_rpm",
+                ..
+            }
+        ));
+
+        // Invalid boolean env override
+        let bad_bool = StokeConfig::load_from_str_with_env(
+            "{}",
+            env_from(&[("STOKE_GIT_ENABLED", "maybe")]),
+        )
+        .expect_err("invalid bool override must fail");
+        assert!(matches!(
+            bad_bool,
+            ConfigError::InvalidEnvOverride {
+                var: "STOKE_GIT_ENABLED",
+                ..
+            }
+        ));
+    }
+}
