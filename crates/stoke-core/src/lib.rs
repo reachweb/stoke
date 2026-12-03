@@ -1,5 +1,9 @@
 //! Core flat-file CMS engine, schema definitions, safe filesystem primitives, and configuration.
 
+pub mod codec;
+pub mod config;
+pub mod fs;
+
 /// Crate version identifier for smoke diagnostics.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
