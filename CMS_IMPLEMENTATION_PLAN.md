@@ -13,13 +13,13 @@ Update counts and statuses as tasks are completed. Pick the first unchecked task
 | Phase | Milestone | Research / Build | Total Tasks | Completed | Status |
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | **Phase 0** | Project Setup, Workspace Architecture & Laravel Rust Beta Validation | `2R + 6T` | 8 | `8 / 8` | `Complete` |
-| **Phase 1** | Core Flat-File Content Engine, Blueprints, Validator & Query Builder | `1R + 10T` | 11 | `0 / 11` | `Not Started` |
+| **Phase 1** | Core Flat-File Content Engine, Blueprints, Validator & Query Builder | `1R + 10T` | 11 | `3 / 11` | `In Progress` |
 | **Phase 2** | Templating, Public Routing, Media Pipeline & SEO | `2R + 9T` | 11 | `0 / 11` | `Not Started` |
 | **Phase 3** | Embedded Rust MCP Server (`stdio` + Streamable HTTP) & Agent Skills | `1R + 8T` | 9 | `0 / 9` | `Not Started` |
 | **Phase 4** | Control Panel Design System & Authoring MVP | `1R + 11T` | 12 | `0 / 12` | `Not Started` |
 | **Phase 5** | Split-Screen Live Preview (Reverb), Durable Workflows, Git & Polish | `1R + 8T` | 9 | `0 / 9` | `Not Started` |
 | **Phase 6** | End-to-End Agent Benchmark, Security Hardening & Production Readiness | `1R + 5T` | 6 | `0 / 6` | `Not Started` |
-| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`8 / 66`** | **`In Progress`** |
+| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`11 / 66`** | **`In Progress`** |
 
 ---
 
@@ -1162,7 +1162,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
 
 ### Phase 1: Core Flat-File Content Engine, Blueprints, Validator & Query Builder (11 Tasks: 1 Research + 10 Build)
 
-- [ ] **R1.1 — [Research] Spec Statamic, Craft 5 & Astro Schema Edge Cases (Blueprints, JSON Schema & Augmentation)**
+- [x] **R1.1 — [Research] Spec Statamic, Craft 5 & Astro Schema Edge Cases (Blueprints, JSON Schema & Augmentation)**
   - **Depends on:** R0.2
   - **Files:** `docs/research/R1.1_schema_and_augmentation_spec.md`
   - **Steps:**
@@ -1171,7 +1171,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Document Astro Content Layer diagnostic ergonomics (`file`, `field_path`, `expected`, `actual`, `fix_hint`) and specify exact `FieldValue` disambiguation rules (avoiding `#[serde(untagged)]` collisions between ISO dates, numeric strings, and `Bard`/`Replicator` arrays) plus SQLite FTS5 `unicode61`/`porter` vs PostgreSQL `tsvector` tokenization parity.
   - **Verification:** `docs/research/R1.1_schema_and_augmentation_spec.md` includes concrete YAML/JSON Schema edge-case fixtures ready to be codified as unit tests in `T1.1`–`T1.10`.
 
-- [ ] **T1.1 — Define Core `FieldValue`, `BardNode`, `ReplicatorBlock` & `ElementRef` Types**
+- [x] **T1.1 — Define Core `FieldValue`, `BardNode`, `ReplicatorBlock` & `ElementRef` Types**
   - **Depends on:** T0.5, R1.1
   - **Files:** `crates/stoke-core/src/schema/field_value.rs`, `crates/stoke-core/src/schema/element.rs`, `crates/stoke-core/src/schema/mod.rs`
   - **Steps:**
@@ -1180,7 +1180,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Implement `ElementKind`, `ElementRef`, `EntryStatus`, and `FieldValue::as_plain_text()` (for FTS5 indexing and reading-time calculations).
   - **Verification:** `cargo test -p stoke-core schema::field_value` passes unit tests covering nested Replicator blocks, Bard inline sets, dates, numeric strings, and plain-text extraction.
 
-- [ ] **T1.2 — Implement YAML Blueprint, Section, Fieldset & Global Block Schema Parser**
+- [x] **T1.2 — Implement YAML Blueprint, Section, Fieldset & Global Block Schema Parser**
   - **Depends on:** T1.1, R1.1
   - **Files:** `crates/stoke-core/src/schema/blueprint.rs`, `crates/stoke-core/src/schema/fieldset.rs`, `crates/stoke-core/src/schema/condition.rs`
   - **Steps:**
