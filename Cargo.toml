@@ -29,6 +29,7 @@ laravel-rust = { version = "0.1.5", default-features = false, features = [
     "reverb",
     "s3",
 ] }
+regex = "1.13"
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize", "serialize"] }
 serde_json = { version = "1", features = ["preserve_order"] }
