@@ -1083,7 +1083,7 @@ fn coerce_replicator(
 
                 let id = match map.shift_remove("id") {
                     Some(FieldValue::String(s)) if !s.trim().is_empty() => Some(s),
-                    Some(FieldValue::Null) | None => {
+                    Some(FieldValue::String(_)) | Some(FieldValue::Null) | None => {
                         if options.generate_missing_block_ids {
                             Some(ulid::Ulid::new().to_string())
                         } else {
@@ -1276,42 +1276,70 @@ fn coerce_bard(
                 };
 
                 match kind.as_str() {
-                    "prose" => match map.shift_remove("node") {
-                        Some(FieldValue::Map(node_map)) => {
-                            let node_field_val = FieldValue::Map(node_map);
-                            match node_field_val.to_json_value() {
-                                Ok(node_json) => {
-                                    let err_count_before = errors.len();
-                                    validate_prose_json_node(&node_json, &item_path, &mut errors);
-                                    if errors.len() == err_count_before {
-                                        out.push(BardNode::Prose { node: node_json });
+                    "prose" => {
+                        let node_entry = map.shift_remove("node");
+                        for (extra_key, extra_val) in map {
+                            let extra_path = join_field_path(&item_path, &extra_key);
+                            errors.push(CoercionError {
+                                field_path: extra_path.clone(),
+                                rule: "unknown_field".to_owned(),
+                                expected: "Only allowed Bard prose envelope keys: [kind, node]"
+                                    .to_owned(),
+                                actual: summarize_field_value(&extra_val),
+                                message: format!(
+                                    "Field '{extra_path}' failed rule 'unknown_field': unexpected key '{extra_key}' in Bard prose node envelope."
+                                ),
+                                fix_hint: format!(
+                                    "Remove unknown key '{extra_key}' from the Bard prose node envelope."
+                                ),
+                            });
+                        }
+
+                        match node_entry {
+                            Some(FieldValue::Map(node_map)) => {
+                                let node_field_val = FieldValue::Map(node_map);
+                                match node_field_val.to_json_value() {
+                                    Ok(node_json) => {
+                                        let err_count_before = errors.len();
+                                        validate_prose_json_node(
+                                            &node_json,
+                                            &item_path,
+                                            &mut errors,
+                                        );
+                                        if errors.len() == err_count_before {
+                                            out.push(BardNode::Prose { node: node_json });
+                                        }
+                                    }
+                                    Err(err) => {
+                                        errors.push(CoercionError {
+                                            field_path: format!("{item_path}.node"),
+                                            rule: "type".to_owned(),
+                                            expected: "valid ProseMirror JSON object".to_owned(),
+                                            actual: summarize_field_value(&node_field_val),
+                                            message: format!(
+                                                "Field '{item_path}.node' failed conversion: {err}."
+                                            ),
+                                            fix_hint: "Ensure all numeric values inside 'node' are finite.".to_owned(),
+                                        });
                                     }
                                 }
-                                Err(err) => {
-                                    errors.push(CoercionError {
-                                        field_path: format!("{item_path}.node"),
-                                        rule: "type".to_owned(),
-                                        expected: "valid ProseMirror JSON object".to_owned(),
-                                        actual: summarize_field_value(&node_field_val),
-                                        message: format!(
-                                            "Field '{item_path}.node' failed conversion: {err}."
-                                        ),
-                                        fix_hint: "Ensure all numeric values inside 'node' are finite.".to_owned(),
-                                    });
-                                }
+                            }
+                            Some(FieldValue::Null) | None => {
+                                errors.push(required_error(
+                                    &format!("{item_path}.node"),
+                                    "node",
+                                    "object",
+                                ));
+                            }
+                            Some(other) => {
+                                errors.push(type_error(
+                                    &format!("{item_path}.node"),
+                                    "object",
+                                    &other,
+                                ));
                             }
                         }
-                        Some(FieldValue::Null) | None => {
-                            errors.push(required_error(
-                                &format!("{item_path}.node"),
-                                "node",
-                                "object",
-                            ));
-                        }
-                        Some(other) => {
-                            errors.push(type_error(&format!("{item_path}.node"), "object", &other));
-                        }
-                    },
+                    }
 
                     "set" => {
                         let block_type = match map.shift_remove("type") {
@@ -1336,7 +1364,7 @@ fn coerce_bard(
 
                         let id = match map.shift_remove("id") {
                             Some(FieldValue::String(s)) if !s.trim().is_empty() => Some(s),
-                            Some(FieldValue::Null) | None => {
+                            Some(FieldValue::String(_)) | Some(FieldValue::Null) | None => {
                                 if options.generate_missing_block_ids {
                                     Some(ulid::Ulid::new().to_string())
                                 } else {
@@ -1386,6 +1414,23 @@ fn coerce_bard(
                                 None
                             }
                         };
+
+                        for (extra_key, extra_val) in map {
+                            let extra_path = join_field_path(&item_path, &extra_key);
+                            errors.push(CoercionError {
+                                field_path: extra_path.clone(),
+                                rule: "unknown_field".to_owned(),
+                                expected: "Only allowed Bard set envelope keys: [kind, id, type, enabled, values]"
+                                    .to_owned(),
+                                actual: summarize_field_value(&extra_val),
+                                message: format!(
+                                    "Field '{extra_path}' failed rule 'unknown_field': unexpected key '{extra_key}' in Bard set envelope."
+                                ),
+                                fix_hint: format!(
+                                    "Remove unknown key '{extra_key}' from the Bard set envelope or move block fields inside 'values'."
+                                ),
+                            });
+                        }
 
                         let coerced_values = match (&block_type, raw_values, allowed_sets) {
                             (Some(bt), Some(vals), Some(allowed_map)) => {
@@ -2735,5 +2780,319 @@ actual_float: 1.5
         assert_eq!(FieldValue::String(String::new()).type_name(), "string");
         assert_eq!(FieldValue::List(vec![]).type_name(), "array");
         assert_eq!(FieldValue::Map(IndexMap::new()).type_name(), "object");
+    }
+
+    #[test]
+    fn bard_rejects_unknown_envelope_keys_on_prose_and_set() {
+        let mut callout_fields = IndexMap::new();
+        callout_fields.insert("tone".into(), FieldCoercionSpec::String);
+        callout_fields.insert("body".into(), FieldCoercionSpec::String);
+        let mut allowed_sets = IndexMap::new();
+        allowed_sets.insert("callout".into(), callout_fields);
+
+        let spec = FieldCoercionSpec::Bard {
+            allowed_sets: Some(allowed_sets),
+            allow_markdown_input: false,
+        };
+
+        let payload = json!([
+            {
+                "kind": "prose",
+                "node": { "type": "paragraph", "content": [{ "type": "text", "text": "Hi" }] },
+                "extra": 1
+            },
+            {
+                "kind": "set",
+                "id": "01J00000000000000000000030",
+                "type": "callout",
+                "enabled": true,
+                "values": { "tone": "tip" },
+                "body": "Important notice"
+            }
+        ]);
+
+        let errs = from_json_with_spec(&payload, &spec, "data.content", CoercionOptions::default())
+            .unwrap_err();
+        assert_eq!(errs.len(), 2);
+
+        assert_eq!(errs[0].field_path, "data.content[0].extra");
+        assert_eq!(errs[0].rule, "unknown_field");
+        assert_eq!(
+            errs[0].expected,
+            "Only allowed Bard prose envelope keys: [kind, node]"
+        );
+        assert_eq!(errs[0].actual, "1");
+        assert_eq!(
+            errs[0].fix_hint,
+            "Remove unknown key 'extra' from the Bard prose node envelope."
+        );
+
+        assert_eq!(errs[1].field_path, "data.content[1].body");
+        assert_eq!(errs[1].rule, "unknown_field");
+        assert_eq!(
+            errs[1].expected,
+            "Only allowed Bard set envelope keys: [kind, id, type, enabled, values]"
+        );
+        assert_eq!(errs[1].actual, "Important notice");
+        assert_eq!(
+            errs[1].fix_hint,
+            "Remove unknown key 'body' from the Bard set envelope or move block fields inside 'values'."
+        );
+    }
+
+    #[test]
+    fn already_typed_replicator_and_bard_idempotency_and_empty_id_consistency() {
+        let mut hero_fields = IndexMap::new();
+        hero_fields.insert("published".into(), FieldCoercionSpec::Date);
+        let mut allowed_blocks = IndexMap::new();
+        allowed_blocks.insert("hero".into(), hero_fields);
+        let rep_spec = FieldCoercionSpec::Replicator {
+            allowed_blocks: Some(allowed_blocks.clone()),
+        };
+
+        let mut callout_fields = IndexMap::new();
+        callout_fields.insert("published".into(), FieldCoercionSpec::Date);
+        let mut allowed_sets = IndexMap::new();
+        allowed_sets.insert("callout".into(), callout_fields);
+        let bard_spec = FieldCoercionSpec::Bard {
+            allowed_sets: Some(allowed_sets),
+            allow_markdown_input: false,
+        };
+
+        let auto_opts = CoercionOptions {
+            generate_missing_block_ids: true,
+            parse_markdown_bard: false,
+        };
+
+        // 1. Replicator: already-typed value is idempotent, enforces allowed_blocks, and matches List on empty/whitespace id.
+        let mut rep_vals = IndexMap::new();
+        rep_vals.insert("published".into(), FieldValue::String("2026-12-01".into()));
+        let typed_rep = FieldValue::Replicator(vec![ReplicatorBlock {
+            id: "01J00000000000000000000040".into(),
+            block_type: "hero".into(),
+            enabled: true,
+            values: rep_vals,
+        }]);
+        let coerced_once =
+            coerce_value_with_spec(typed_rep, &rep_spec, "data.blocks", CoercionOptions::default())
+                .unwrap();
+        let coerced_twice = coerce_value_with_spec(
+            coerced_once.clone(),
+            &rep_spec,
+            "data.blocks",
+            CoercionOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(coerced_once, coerced_twice);
+
+        // Unknown block type enforced on already-typed Replicator.
+        let bad_typed_rep = FieldValue::Replicator(vec![ReplicatorBlock {
+            id: "01J00000000000000000000041".into(),
+            block_type: "unknown_hero".into(),
+            enabled: true,
+            values: IndexMap::new(),
+        }]);
+        let errs = coerce_value_with_spec(
+            bad_typed_rep,
+            &rep_spec,
+            "data.blocks",
+            CoercionOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].field_path, "data.blocks[0].type");
+        assert_eq!(errs[0].rule, "unknown_block_type");
+
+        // Empty/whitespace `id` consistency across List and already-typed Replicator.
+        for empty_id in ["", "   "] {
+            let list_val = json!([{ "id": empty_id, "type": "hero" }]);
+            let typed_val = FieldValue::Replicator(vec![ReplicatorBlock {
+                id: empty_id.into(),
+                block_type: "hero".into(),
+                enabled: true,
+                values: IndexMap::new(),
+            }]);
+
+            let list_err = from_json_with_spec(
+                &list_val,
+                &rep_spec,
+                "data.blocks",
+                CoercionOptions::default(),
+            )
+            .unwrap_err();
+            let typed_err = coerce_value_with_spec(
+                typed_val.clone(),
+                &rep_spec,
+                "data.blocks",
+                CoercionOptions::default(),
+            )
+            .unwrap_err();
+            assert_eq!(list_err, typed_err);
+            assert_eq!(list_err[0].field_path, "data.blocks[0].id");
+            assert_eq!(list_err[0].rule, "required");
+
+            let FieldValue::Replicator(list_ok) =
+                from_json_with_spec(&list_val, &rep_spec, "data.blocks", auto_opts).unwrap()
+            else {
+                panic!("expected replicator");
+            };
+            let FieldValue::Replicator(typed_ok) =
+                coerce_value_with_spec(typed_val, &rep_spec, "data.blocks", auto_opts).unwrap()
+            else {
+                panic!("expected replicator");
+            };
+            assert!(ulid::Ulid::from_string(&list_ok[0].id).is_ok());
+            assert!(ulid::Ulid::from_string(&typed_ok[0].id).is_ok());
+        }
+
+        // 2. Bard: already-typed value is idempotent, enforces allowed_sets, and matches List on empty/whitespace id.
+        let mut set_vals = IndexMap::new();
+        set_vals.insert("published".into(), FieldValue::String("2026-12-01".into()));
+        let typed_bard = FieldValue::Bard(vec![
+            BardNode::Prose {
+                node: json!({ "type": "paragraph", "content": [{ "type": "text", "text": "Hello" }] }),
+            },
+            BardNode::Set {
+                id: "01J00000000000000000000042".into(),
+                block_type: "callout".into(),
+                enabled: true,
+                values: set_vals,
+            },
+        ]);
+        let bard_once = coerce_value_with_spec(
+            typed_bard,
+            &bard_spec,
+            "data.content",
+            CoercionOptions::default(),
+        )
+        .unwrap();
+        let bard_twice = coerce_value_with_spec(
+            bard_once.clone(),
+            &bard_spec,
+            "data.content",
+            CoercionOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(bard_once, bard_twice);
+
+        // Unknown set type enforced on already-typed Bard.
+        let bad_typed_bard = FieldValue::Bard(vec![BardNode::Set {
+            id: "01J00000000000000000000043".into(),
+            block_type: "unknown_set".into(),
+            enabled: true,
+            values: IndexMap::new(),
+        }]);
+        let errs = coerce_value_with_spec(
+            bad_typed_bard,
+            &bard_spec,
+            "data.content",
+            CoercionOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].field_path, "data.content[0].type");
+        assert_eq!(errs[0].rule, "unknown_block_type");
+
+        // Empty/whitespace `id` consistency across List and already-typed Bard::Set.
+        for empty_id in ["", "  "] {
+            let list_val = json!([
+                { "kind": "set", "id": empty_id, "type": "callout", "values": {} }
+            ]);
+            let typed_val = FieldValue::Bard(vec![BardNode::Set {
+                id: empty_id.into(),
+                block_type: "callout".into(),
+                enabled: true,
+                values: IndexMap::new(),
+            }]);
+
+            let list_err = from_json_with_spec(
+                &list_val,
+                &bard_spec,
+                "data.content",
+                CoercionOptions::default(),
+            )
+            .unwrap_err();
+            let typed_err = coerce_value_with_spec(
+                typed_val.clone(),
+                &bard_spec,
+                "data.content",
+                CoercionOptions::default(),
+            )
+            .unwrap_err();
+            assert_eq!(list_err, typed_err);
+            assert_eq!(list_err[0].field_path, "data.content[0].id");
+            assert_eq!(list_err[0].rule, "required");
+
+            let FieldValue::Bard(list_ok) =
+                from_json_with_spec(&list_val, &bard_spec, "data.content", auto_opts).unwrap()
+            else {
+                panic!("expected bard");
+            };
+            let FieldValue::Bard(typed_ok) =
+                coerce_value_with_spec(typed_val, &bard_spec, "data.content", auto_opts).unwrap()
+            else {
+                panic!("expected bard");
+            };
+            let BardNode::Set { id: list_id, .. } = &list_ok[0] else {
+                panic!("expected bard set");
+            };
+            let BardNode::Set { id: typed_id, .. } = &typed_ok[0] else {
+                panic!("expected bard set");
+            };
+            assert!(ulid::Ulid::from_string(list_id).is_ok());
+            assert!(ulid::Ulid::from_string(typed_id).is_ok());
+        }
+    }
+
+    #[test]
+    fn float_to_integer_and_number_boundary_cases() {
+        #[allow(clippy::cast_precision_loss)]
+        let min_i64_f64 = i64::MIN as f64;
+        assert_eq!(
+            coerce_value_with_spec(
+                FieldValue::Float(min_i64_f64),
+                &FieldCoercionSpec::Integer,
+                "data.min_bound",
+                CoercionOptions::default()
+            ),
+            Ok(FieldValue::Integer(i64::MIN))
+        );
+
+        // 2^63 (9_223_372_036_854_775_808.0) overflows i64::MAX and must be rejected.
+        let overflow_errs = coerce_value_with_spec(
+            FieldValue::Float(9_223_372_036_854_775_808.0_f64),
+            &FieldCoercionSpec::Integer,
+            "data.max_bound",
+            CoercionOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(overflow_errs[0].field_path, "data.max_bound");
+        assert_eq!(overflow_errs[0].rule, "type");
+
+        // -0.0 coerces cleanly to Integer(0).
+        assert_eq!(
+            coerce_value_with_spec(
+                FieldValue::Float(-0.0),
+                &FieldCoercionSpec::Integer,
+                "data.neg_zero",
+                CoercionOptions::default()
+            ),
+            Ok(FieldValue::Integer(0))
+        );
+
+        // NaN, +Infinity, -Infinity rejected under both Integer and Number specs.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for spec in [FieldCoercionSpec::Integer, FieldCoercionSpec::Number] {
+                let errs = coerce_value_with_spec(
+                    FieldValue::Float(bad),
+                    &spec,
+                    "data.metric",
+                    CoercionOptions::default(),
+                )
+                .unwrap_err();
+                assert_eq!(errs[0].field_path, "data.metric");
+                assert_eq!(errs[0].rule, "type");
+            }
+        }
     }
 }
