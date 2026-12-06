@@ -12,6 +12,12 @@ use serde_json::Value;
 /// Maximum characters included in sanitized `actual` summaries in [`CoercionError`].
 const MAX_ACTUAL_SUMMARY_CHARS: usize = 120;
 
+/// Maximum ProseMirror JSON tree depth walked by [`FieldValue::as_plain_text`].
+const MAX_PROSEMIRROR_DEPTH: usize = 64;
+
+/// Reserved top-level envelope keys on [`ReplicatorBlock`] that cannot appear in `block.values`.
+pub const RESERVED_REPLICATOR_KEYS: [&str; 3] = ["id", "type", "enabled"];
+
 /// Strongly-typed recursive representation of any CMS field value.
 ///
 /// Uses a strict two-tier deserialization architecture (never `#[serde(untagged)]`):
@@ -96,6 +102,13 @@ pub enum FieldValueError {
     /// Encountered `NaN`, `+Infinity`, or `-Infinity`.
     #[error("non-finite floating-point value is not supported in FieldValue")]
     NonFiniteFloat,
+
+    /// A [`ReplicatorBlock`]'s `values` map contained a reserved envelope key (`id`, `type`, or `enabled`).
+    #[error("replicator block values cannot contain reserved envelope key '{key}'")]
+    ReservedBlockKey {
+        /// The offending reserved key.
+        key: String,
+    },
 
     /// JSON conversion failed for another reason.
     #[error("failed to convert FieldValue to or from JSON: {0}")]
@@ -305,6 +318,9 @@ impl FieldValue {
                     obj.insert("type".to_owned(), Value::String(block.block_type.clone()));
                     obj.insert("enabled".to_owned(), Value::Bool(block.enabled));
                     for (k, v) in &block.values {
+                        if RESERVED_REPLICATOR_KEYS.contains(&k.as_str()) {
+                            return Err(FieldValueError::ReservedBlockKey { key: k.clone() });
+                        }
                         obj.insert(k.clone(), v.to_json_value()?);
                     }
                     arr.push(Value::Object(obj));
@@ -376,7 +392,25 @@ impl FieldValue {
                     false
                 }
             }
-            (Self::Float(a), Value::Number(n)) => n.as_f64().is_some_and(|b| *a == b),
+            (Self::Float(a), Value::Number(n)) => {
+                if !a.is_finite() {
+                    false
+                } else if let Some(b) = n.as_i64() {
+                    #[allow(clippy::cast_precision_loss)]
+                    let exact_match = a.fract() == 0.0
+                        && b.unsigned_abs() <= (1u64 << 53)
+                        && *a == (b as f64);
+                    exact_match
+                } else if let Some(u) = n.as_u64() {
+                    #[allow(clippy::cast_precision_loss)]
+                    let exact_match = a.fract() == 0.0
+                        && u <= (1u64 << 53)
+                        && *a == (u as f64);
+                    exact_match
+                } else {
+                    n.as_f64().is_some_and(|b| *a == b)
+                }
+            }
             (Self::Date(d), Value::String(s)) => parse_strict_iso_date(s) == Some(*d),
             (Self::DateTime(dt), Value::String(s)) => DateTime::parse_from_rfc3339(s)
                 .ok()
@@ -407,7 +441,11 @@ impl FieldValue {
         match self {
             Self::Null | Self::Bool(_) => {}
             Self::Integer(n) => parts.push(n.to_string()),
-            Self::Float(f) => parts.push(f.to_string()),
+            Self::Float(f) => {
+                if f.is_finite() {
+                    parts.push(f.to_string());
+                }
+            }
             Self::Date(d) => parts.push(d.format("%Y-%m-%d").to_string()),
             Self::DateTime(dt) => parts.push(dt.to_rfc3339_opts(SecondsFormat::Secs, true)),
             Self::String(s) => {
@@ -420,7 +458,7 @@ impl FieldValue {
                     match node {
                         BardNode::Prose { node } => {
                             let mut prose_buf = String::new();
-                            extract_prosemirror_text(node, &mut prose_buf);
+                            extract_prosemirror_text(node, &mut prose_buf, 0);
                             if !prose_buf.trim().is_empty() {
                                 parts.push(prose_buf);
                             }
@@ -491,7 +529,20 @@ impl Serialize for FieldValue {
             }
             Self::String(s) => serializer.serialize_str(s),
             Self::Bard(nodes) => nodes.serialize(serializer),
-            Self::Replicator(blocks) => blocks.serialize(serializer),
+            Self::Replicator(blocks) => {
+                for block in blocks {
+                    if let Some(reserved) = block
+                        .values
+                        .keys()
+                        .find(|k| RESERVED_REPLICATOR_KEYS.contains(&k.as_str()))
+                    {
+                        return Err(serde::ser::Error::custom(format!(
+                            "replicator block values cannot contain reserved envelope key '{reserved}'"
+                        )));
+                    }
+                }
+                blocks.serialize(serializer)
+            }
             Self::List(items) => items.serialize(serializer),
             Self::Map(map) => map.serialize(serializer),
         }
@@ -1018,6 +1069,25 @@ fn coerce_replicator(
                         &FieldValue::String(block.block_type),
                     ));
                     continue;
+                }
+
+                for (k, v) in &block.values {
+                    if RESERVED_REPLICATOR_KEYS.contains(&k.as_str()) {
+                        let key_path = join_field_path(&item_path, k);
+                        errors.push(CoercionError {
+                            field_path: key_path.clone(),
+                            rule: "reserved_key".to_owned(),
+                            expected: "Field handle other than reserved block envelope keys [id, type, enabled]"
+                                .to_owned(),
+                            actual: summarize_field_value(v),
+                            message: format!(
+                                "Field '{key_path}' failed rule 'reserved_key': '{k}' is reserved for the Replicator block envelope."
+                            ),
+                            fix_hint: format!(
+                                "Remove '{k}' from block values or rename the block field in blocks/."
+                            ),
+                        });
+                    }
                 }
 
                 let values = match allowed_blocks {
@@ -1728,7 +1798,10 @@ fn is_prosemirror_block_type(node_type: &str) -> bool {
     )
 }
 
-fn extract_prosemirror_text(node: &Value, out: &mut String) {
+fn extract_prosemirror_text(node: &Value, out: &mut String, depth: usize) {
+    if depth >= MAX_PROSEMIRROR_DEPTH {
+        return;
+    }
     let Some(obj) = node.as_object() else {
         return;
     };
@@ -1762,7 +1835,7 @@ fn extract_prosemirror_text(node: &Value, out: &mut String) {
             }
             if let Some(children) = obj.get("content").and_then(Value::as_array) {
                 for child in children {
-                    extract_prosemirror_text(child, out);
+                    extract_prosemirror_text(child, out, depth + 1);
                 }
             }
         }
@@ -3094,5 +3167,83 @@ actual_float: 1.5
                 assert_eq!(errs[0].rule, "type");
             }
         }
+    }
+
+    #[test]
+    fn rejects_reserved_replicator_keys_in_coercion_json_and_serialization() {
+        for reserved in RESERVED_REPLICATOR_KEYS {
+            let mut values = IndexMap::new();
+            values.insert(reserved.to_owned(), FieldValue::String("override".into()));
+            let block = FieldValue::Replicator(vec![ReplicatorBlock {
+                id: "01J00000000000000000000099".into(),
+                block_type: "hero".into(),
+                enabled: true,
+                values,
+            }]);
+
+            // 1. Tier-2 coercion rejects reserved keys in already-typed ReplicatorBlock values.
+            let errs = coerce_value_with_spec(
+                block.clone(),
+                &FieldCoercionSpec::Replicator {
+                    allowed_blocks: None,
+                },
+                "data.blocks",
+                CoercionOptions::default(),
+            )
+            .unwrap_err();
+            assert_eq!(errs[0].rule, "reserved_key");
+            assert_eq!(errs[0].field_path, format!("data.blocks[0].{reserved}"));
+
+            // 2. to_json_value rejects rather than silently overwriting the envelope.
+            assert!(matches!(
+                block.to_json_value(),
+                Err(FieldValueError::ReservedBlockKey { ref key }) if key == reserved
+            ));
+
+            // 3. Serialize rejects rather than emitting duplicate YAML/JSON keys.
+            assert!(serde_json::to_value(&block).is_err());
+            assert!(
+                serde_saphyr::to_string_with_options(&block, frontmatter_serializer_options())
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn float_matches_json_value_is_precision_safe_and_nan_safe() {
+        // Symmetric precision safety beyond 2^53: 2^53 (9007199254740992) != 2^53 + 1.
+        let two_53: i64 = 1i64 << 53;
+        #[allow(clippy::cast_precision_loss)]
+        let two_53_f64 = two_53 as f64;
+        assert!(FieldValue::Float(two_53_f64).matches_json_value(&json!(two_53)));
+        assert!(!FieldValue::Float(two_53_f64).matches_json_value(&json!(two_53 + 1)));
+        assert!(!FieldValue::Integer(two_53 + 1).matches_json_value(&json!(two_53_f64)));
+
+        // Exact integral float matches JSON integer.
+        assert!(FieldValue::Float(42.0).matches_json_value(&json!(42)));
+        assert!(!FieldValue::Float(42.5).matches_json_value(&json!(42)));
+
+        // Non-finite floats never match and emit empty plain text.
+        assert!(!FieldValue::Float(f64::NAN).matches_json_value(&json!(0)));
+        assert_eq!(FieldValue::Float(f64::NAN).as_plain_text(), "");
+        assert_eq!(FieldValue::Float(f64::INFINITY).as_plain_text(), "");
+    }
+
+    #[test]
+    fn prosemirror_plain_text_guards_against_excessive_recursion_depth() {
+        // Build a 100-level nested ProseMirror JSON tree exceeding MAX_PROSEMIRROR_DEPTH (64).
+        let mut node = json!({ "type": "text", "text": "too deep" });
+        for _ in 0..100 {
+            node = json!({ "type": "blockquote", "content": [node] });
+        }
+        let doc = json!({
+            "type": "doc",
+            "content": [
+                { "type": "paragraph", "content": [{ "type": "text", "text": "Shallow" }] },
+                node
+            ]
+        });
+        let val = FieldValue::Bard(vec![BardNode::Prose { node: doc }]);
+        assert_eq!(val.as_plain_text(), "Shallow");
     }
 }

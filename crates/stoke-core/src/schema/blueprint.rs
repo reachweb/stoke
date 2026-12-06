@@ -20,8 +20,8 @@ use serde_json::Value;
 use crate::fs::{SafePath, SafePathError};
 use crate::schema::condition::{ConditionContext, ConditionExpr};
 use crate::schema::field_value::{
-    CoercionError, CoercionOptions, FieldCoercionSpec, FieldValue, coerce_map_with_specs,
-    coerce_value_with_spec, from_json_with_spec,
+    CoercionError, CoercionOptions, FieldCoercionSpec, FieldValue, RESERVED_REPLICATOR_KEYS,
+    coerce_map_with_specs, coerce_value_with_spec, from_json_with_spec,
 };
 use crate::schema::fieldset::Fieldset;
 
@@ -222,6 +222,18 @@ pub enum BlueprintError {
         handle: String,
         /// Detailed explanation of the configuration error.
         message: String,
+    },
+
+    /// A block schema declared or imported a top-level field handle reserved for the
+    /// Replicator block envelope (`id`, `type`, or `enabled`).
+    #[error("block '{block}' cannot declare reserved top-level field handle '{handle}' (from {declared_in})")]
+    ReservedBlockFieldHandle {
+        /// Handle or key of the offending block schema.
+        block: String,
+        /// Conflicting reserved field handle (`id`, `type`, or `enabled`).
+        handle: String,
+        /// Human-readable origin of the offending field declaration.
+        declared_in: String,
     },
 
     /// A schema root or expected schema subdirectory was invalid (e.g. a regular file instead of directory).
@@ -974,6 +986,18 @@ impl Blueprint {
             )?;
         }
 
+        if self.namespace == "blocks" {
+            for rf in &resolved {
+                if RESERVED_REPLICATOR_KEYS.contains(&rf.field.handle.as_str()) {
+                    return Err(BlueprintError::ReservedBlockFieldHandle {
+                        block: self.handle.clone(),
+                        handle: rf.field.handle.clone(),
+                        declared_in: rf.source.clone(),
+                    });
+                }
+            }
+        }
+
         Ok(resolved)
     }
 }
@@ -1282,8 +1306,12 @@ impl BlueprintRegistry {
             let mut block = parse_blueprint_with_path(&content, safe_path.as_path())?;
             if block.namespace.is_empty() {
                 block.namespace = "blocks".to_owned();
+            } else if block.namespace != "blocks" {
+                return Err(BlueprintError::InvalidHandle {
+                    kind: "block namespace",
+                    value: block.namespace,
+                });
             }
-            block.validate_syntax()?;
             if blocks.contains_key(&block.handle) {
                 return Err(BlueprintError::DuplicateKey {
                     kind: "block",
@@ -1300,8 +1328,8 @@ impl BlueprintRegistry {
             let mut bp = parse_blueprint_with_path(&content, safe_path.as_path())?;
             if bp.namespace.is_empty() {
                 bp.namespace = derive_blueprint_namespace(&rel_posix);
+                validate_namespace(&bp.namespace)?;
             }
-            bp.validate_syntax()?;
             let key = bp.key();
             if blueprints.contains_key(&key) {
                 return Err(BlueprintError::DuplicateKey {
@@ -1721,6 +1749,13 @@ fn validate_field_definition(
         });
     }
 
+    let mut min_length: Option<usize> = None;
+    let mut max_length: Option<usize> = None;
+    let mut min_num: Option<f64> = None;
+    let mut max_num: Option<f64> = None;
+    let mut min_items: Option<u64> = None;
+    let mut max_items: Option<u64> = None;
+
     for rule in &field.validate {
         match rule {
             ValidationRule::Regex { pattern, .. } => {
@@ -1732,14 +1767,57 @@ fn validate_field_definition(
                     });
                 }
             }
-            ValidationRule::Min { value } | ValidationRule::Max { value } if !value.is_finite() => {
-                return Err(BlueprintError::InvalidFieldConfig {
-                    handle: field.handle.clone(),
-                    message: "numeric validation bound must be finite".to_owned(),
-                });
+            ValidationRule::MinLength { value } => {
+                min_length = Some(min_length.map_or(*value, |prev| prev.max(*value)));
+            }
+            ValidationRule::MaxLength { value } => {
+                max_length = Some(max_length.map_or(*value, |prev| prev.min(*value)));
+            }
+            ValidationRule::Min { value } => {
+                if !value.is_finite() {
+                    return Err(BlueprintError::InvalidFieldConfig {
+                        handle: field.handle.clone(),
+                        message: "numeric validation bound must be finite".to_owned(),
+                    });
+                }
+                min_num = Some(min_num.map_or(*value, |prev| prev.max(*value)));
+            }
+            ValidationRule::Max { value } => {
+                if !value.is_finite() {
+                    return Err(BlueprintError::InvalidFieldConfig {
+                        handle: field.handle.clone(),
+                        message: "numeric validation bound must be finite".to_owned(),
+                    });
+                }
+                max_num = Some(max_num.map_or(*value, |prev| prev.min(*value)));
+            }
+            ValidationRule::MinItems { value } => {
+                let v = *value as u64;
+                min_items = Some(min_items.map_or(v, |prev| prev.max(v)));
+            }
+            ValidationRule::MaxItems { value } => {
+                let v = *value as u64;
+                max_items = Some(max_items.map_or(v, |prev| prev.min(v)));
             }
             _ => {}
         }
+    }
+
+    if let (Some(min), Some(max)) = (min_length, max_length)
+        && min > max
+    {
+        return Err(BlueprintError::InvalidFieldConfig {
+            handle: field.handle.clone(),
+            message: format!("min_length ({min}) cannot exceed max_length ({max})"),
+        });
+    }
+    if let (Some(min), Some(max)) = (min_num, max_num)
+        && min > max
+    {
+        return Err(BlueprintError::InvalidFieldConfig {
+            handle: field.handle.clone(),
+            message: format!("min ({min}) cannot exceed max ({max})"),
+        });
     }
 
     match field.field_type {
@@ -1797,24 +1875,35 @@ fn validate_field_definition(
                     message: "'multiple' must be a boolean".to_owned(),
                 });
             }
-            if let Some(v) = field.config.get("max_items")
-                && v.as_u64().is_none()
-            {
-                return Err(BlueprintError::InvalidFieldConfig {
-                    handle: field.handle.clone(),
-                    message: "'max_items' must be a non-negative integer".to_owned(),
-                });
+            if let Some(v) = field.config.get("max_items") {
+                let Some(n) = v.as_u64() else {
+                    return Err(BlueprintError::InvalidFieldConfig {
+                        handle: field.handle.clone(),
+                        message: "'max_items' must be a non-negative integer".to_owned(),
+                    });
+                };
+                max_items = Some(max_items.map_or(n, |prev| prev.min(n)));
             }
-            if let Some(v) = field.config.get("min_items")
-                && v.as_u64().is_none()
-            {
-                return Err(BlueprintError::InvalidFieldConfig {
-                    handle: field.handle.clone(),
-                    message: "'min_items' must be a non-negative integer".to_owned(),
-                });
+            if let Some(v) = field.config.get("min_items") {
+                let Some(n) = v.as_u64() else {
+                    return Err(BlueprintError::InvalidFieldConfig {
+                        handle: field.handle.clone(),
+                        message: "'min_items' must be a non-negative integer".to_owned(),
+                    });
+                };
+                min_items = Some(min_items.map_or(n, |prev| prev.max(n)));
             }
         }
         _ => {}
+    }
+
+    if let (Some(min), Some(max)) = (min_items, max_items)
+        && min > max
+    {
+        return Err(BlueprintError::InvalidFieldConfig {
+            handle: field.handle.clone(),
+            message: format!("min_items ({min}) cannot exceed max_items ({max})"),
+        });
     }
 
     Ok(())
@@ -3630,6 +3719,203 @@ sections:
 "#;
         assert!(matches!(
             Blueprint::from_yaml_str(string_min),
+            Err(BlueprintError::InvalidFieldConfig { ref handle, .. }) if handle == "tags"
+        ));
+    }
+
+    #[test]
+    fn rejects_reserved_top_level_field_handles_in_blocks_inline_and_imported() {
+        for reserved in ["id", "type", "enabled"] {
+            let dir = TempDir::new().unwrap();
+            write_file(
+                dir.path(),
+                "blocks/bad_block.yaml",
+                &format!(
+                    r#"
+handle: bad_block
+namespace: blocks
+title: Bad Block
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: {reserved}
+        display: Reserved
+        type: text
+"#
+                ),
+            );
+            assert!(matches!(
+                BlueprintRegistry::load_from_disk(dir.path()),
+                Err(BlueprintError::ReservedBlockFieldHandle { ref block, ref handle, .. })
+                    if block == "bad_block" && handle == reserved
+            ));
+        }
+
+        // Also reject reserved handles introduced indirectly via an `import:` fieldset.
+        let dir_imp = TempDir::new().unwrap();
+        write_file(
+            dir_imp.path(),
+            "fieldsets/meta.yaml",
+            r#"
+handle: meta
+title: Meta
+fields:
+  - handle: type
+    display: Type
+    type: text
+"#,
+        );
+        write_file(
+            dir_imp.path(),
+            "blocks/card.yaml",
+            r#"
+handle: card
+title: Card
+sections:
+  main:
+    display: Main
+    fields:
+      - import: meta
+"#,
+        );
+        assert!(matches!(
+            BlueprintRegistry::load_from_disk(dir_imp.path()),
+            Err(BlueprintError::ReservedBlockFieldHandle { ref block, ref handle, .. })
+                if block == "card" && handle == "type"
+        ));
+
+        // Importing the same fieldset WITH a prefix (e.g., `meta_type`) is valid, and nested
+        // Group child fields named `type` inside a block are also valid.
+        let dir_ok = TempDir::new().unwrap();
+        write_file(
+            dir_ok.path(),
+            "fieldsets/meta.yaml",
+            r#"
+handle: meta
+title: Meta
+fields:
+  - handle: type
+    display: Type
+    type: text
+"#,
+        );
+        write_file(
+            dir_ok.path(),
+            "blocks/card.yaml",
+            r#"
+handle: card
+title: Card
+sections:
+  main:
+    display: Main
+    fields:
+      - import: meta
+        prefix: meta_
+      - handle: details
+        display: Details
+        type: group
+        config:
+          fields:
+            - handle: type
+              display: Nested Type
+              type: text
+"#,
+        );
+        let reg = BlueprintRegistry::load_from_disk(dir_ok.path()).unwrap();
+        assert!(reg.get_block("card").is_some());
+    }
+
+    #[test]
+    fn rejects_mismatched_explicit_namespace_in_blocks_dir() {
+        let dir = TempDir::new().unwrap();
+        write_file(
+            dir.path(),
+            "blocks/hero.yaml",
+            r#"
+handle: hero
+namespace: collections/articles
+title: Spoofed Block
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: headline
+        display: Headline
+        type: text
+"#,
+        );
+        assert!(matches!(
+            BlueprintRegistry::load_from_disk(dir.path()),
+            Err(BlueprintError::InvalidHandle {
+                kind: "block namespace",
+                ref value,
+            }) if value == "collections/articles"
+        ));
+    }
+
+    #[test]
+    fn rejects_inverted_validation_bounds() {
+        let bad_len = r#"
+handle: bad_len
+title: Bad Len
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        validate:
+          - rule: min_length
+            value: 50
+          - rule: max_length
+            value: 10
+"#;
+        assert!(matches!(
+            Blueprint::from_yaml_str(bad_len),
+            Err(BlueprintError::InvalidFieldConfig { ref handle, .. }) if handle == "title"
+        ));
+
+        let bad_num = r#"
+handle: bad_num
+title: Bad Num
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: score
+        display: Score
+        type: number
+        validate:
+          - rule: min
+            value: 100
+          - rule: max
+            value: 10
+"#;
+        assert!(matches!(
+            Blueprint::from_yaml_str(bad_num),
+            Err(BlueprintError::InvalidFieldConfig { ref handle, .. }) if handle == "score"
+        ));
+
+        let bad_items = r#"
+handle: bad_items
+title: Bad Items
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: tags
+        display: Tags
+        type: terms
+        config:
+          min_items: 5
+        validate:
+          - rule: max_items
+            value: 2
+"#;
+        assert!(matches!(
+            Blueprint::from_yaml_str(bad_items),
             Err(BlueprintError::InvalidFieldConfig { ref handle, .. }) if handle == "tags"
         ));
     }
