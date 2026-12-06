@@ -1,12 +1,23 @@
-//! Core CMS schema AST: element references, entry lifecycle statuses, and recursive `FieldValue`
-//! types with Tier-1 lossless serde and Tier-2 schema-aware coercion.
+//! Core CMS schema AST: element references, entry lifecycle statuses, recursive `FieldValue`
+//! types, YAML Blueprint / Fieldset / Block parsers, and conditional visibility expressions.
 
+pub mod blueprint;
+pub mod condition;
 pub mod element;
 pub mod field_value;
+pub mod fieldset;
 
+pub use blueprint::{
+    Blueprint, BlueprintError, BlueprintFieldEntry, BlueprintRegistry, BlueprintSection,
+    FieldDefinition, FieldType, MAX_IMPORT_DEPTH, MAX_NESTING_DEPTH, MAX_SCHEMA_YAML_BYTES,
+    ResolvedField, SectionPlacement, ValidationRule, coerce_data_for_blueprint,
+    coerce_value_for_field, from_json_with_field, schema_yaml_options,
+};
+pub use condition::{ConditionContext, ConditionExpr};
 pub use element::{ElementKind, ElementRef, EntryStatus, ParseEntryStatusError};
 pub use field_value::{
     BardNode, CoercionError, CoercionOptions, FieldCoercionSpec, FieldValue, FieldValueError,
     ReplicatorBlock, coerce_map_with_specs, coerce_value_with_spec, from_json_with_spec,
     markdown_to_bard_nodes,
 };
+pub use fieldset::Fieldset;
