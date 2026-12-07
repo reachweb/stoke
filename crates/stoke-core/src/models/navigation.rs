@@ -8,12 +8,13 @@ use serde::{Deserialize, Serialize};
 use crate::fs::SafePath;
 use crate::models::{
     MAX_MODEL_YAML_BYTES, ModelError, is_effectively_empty_yaml, model_yaml_options,
-    read_capped_utf8_with_hash, validate_snake_handle,
+    read_capped_utf8_with_hash, validate_site_handle, validate_snake_handle,
 };
 use crate::schema::FieldValue;
 
 /// Single navigation item inside a [`NavTree`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NavNode {
     /// Optional unique identifier for this navigation item.
     #[serde(default)]
@@ -107,12 +108,7 @@ impl NavTree {
         site: &str,
     ) -> Result<Self, ModelError> {
         validate_snake_handle("navigation", handle)?;
-        if site.trim().is_empty() {
-            return Err(ModelError::InvalidField {
-                field: "site",
-                message: "site must not be empty".to_owned(),
-            });
-        }
+        validate_site_handle(site)?;
 
         let safe_path = SafePath::resolve(root, rel_path)?;
         let (raw_yaml, content_hash, _) =
@@ -230,6 +226,21 @@ tree:
                 dir.path(),
                 "content/trees/navigations/bad.yaml",
                 "bad",
+                "default"
+            ),
+            Err(ModelError::YamlParse { .. })
+        ));
+
+        fs::write(
+            nav_dir.join("bad_node.yaml"),
+            "tree:\n  - title: Home\n    chldren: []\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            NavTree::load_from_file(
+                dir.path(),
+                "content/trees/navigations/bad_node.yaml",
+                "bad_node",
                 "default"
             ),
             Err(ModelError::YamlParse { .. })

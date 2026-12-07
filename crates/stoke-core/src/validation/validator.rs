@@ -6,7 +6,7 @@ use std::sync::{Arc, LazyLock};
 
 use chrono::{DateTime, NaiveDate, SecondsFormat};
 use indexmap::IndexMap;
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use serde_json::Value;
 
 use crate::schema::blueprint::{
@@ -512,7 +512,11 @@ fn validate_string_rules(
                     diagnostics.push(max_length_error(&ctx.file, field_path, *value, char_len, s));
                 }
             }
-            ValidationRule::Regex { pattern, message } => match Regex::new(pattern) {
+            ValidationRule::Regex { pattern, message } => match RegexBuilder::new(pattern)
+                .size_limit(1 << 20)
+                .dfa_size_limit(1 << 20)
+                .build()
+            {
                 Ok(re) => {
                     if !re.is_match(s) {
                         diagnostics.push(regex_error(
@@ -918,16 +922,26 @@ fn check_single_referential(
                 .flatten()
                 .collect();
 
-            if !allowed_mimes.is_empty()
-                && let Some(actual_mime) = info.mime_type.as_deref()
-                && !mime_matches_any(actual_mime, &allowed_mimes)
-            {
-                diagnostics.push(allowed_mime_types_error(
-                    &ctx.file,
-                    field_path,
-                    &allowed_mimes,
-                    actual_mime,
-                ));
+            if !allowed_mimes.is_empty() {
+                match info.mime_type.as_deref() {
+                    Some(actual_mime) if mime_matches_any(actual_mime, &allowed_mimes) => {}
+                    Some(actual_mime) => {
+                        diagnostics.push(allowed_mime_types_error(
+                            &ctx.file,
+                            field_path,
+                            &allowed_mimes,
+                            actual_mime,
+                        ));
+                    }
+                    None => {
+                        diagnostics.push(allowed_mime_types_error(
+                            &ctx.file,
+                            field_path,
+                            &allowed_mimes,
+                            "unknown",
+                        ));
+                    }
+                }
             }
         }
 
@@ -1854,24 +1868,28 @@ fn resolve_group_children(
 
     let mut out = Vec::new();
     let mut active_fieldsets = Vec::new();
+    let mut seen_handles = HashMap::new();
     expand_group_entries_into(
         &entries,
         &field.handle,
         "",
         fieldsets,
         &mut active_fieldsets,
+        &mut seen_handles,
         0,
         &mut out,
     )?;
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn expand_group_entries_into(
     entries: &[BlueprintFieldEntry],
     owner_handle: &str,
     active_prefix: &str,
     fieldsets: &HashMap<String, Arc<Fieldset>>,
     active_fieldsets: &mut Vec<String>,
+    seen_handles: &mut HashMap<String, String>,
     import_depth: usize,
     out: &mut Vec<FieldDefinition>,
 ) -> Result<(), BlueprintError> {
@@ -1890,6 +1908,20 @@ fn expand_group_entries_into(
                         .as_ref()
                         .map(|c| c.with_prefix(active_prefix));
                 }
+                let source = if active_prefix.is_empty() {
+                    format!("group '{owner_handle}'")
+                } else {
+                    format!("group '{owner_handle}' (prefix '{active_prefix}')")
+                };
+                if let Some(first_source) = seen_handles.get(&cloned.handle) {
+                    return Err(BlueprintError::DuplicateFieldHandle {
+                        blueprint: format!("group '{owner_handle}'"),
+                        handle: cloned.handle,
+                        first_source: first_source.clone(),
+                        second_source: source,
+                    });
+                }
+                seen_handles.insert(cloned.handle.clone(), source);
                 out.push(cloned);
             }
             BlueprintFieldEntry::Import { import, prefix } => {
@@ -1921,6 +1953,7 @@ fn expand_group_entries_into(
                     &next_prefix,
                     fieldsets,
                     active_fieldsets,
+                    seen_handles,
                     next_depth,
                     out,
                 );
@@ -2043,9 +2076,24 @@ fn is_valid_url(raw: &str) -> bool {
         if authority.is_empty() {
             return false;
         }
-        let host_port = authority
-            .rsplit_once('@')
-            .map_or(authority, |(_user, hp)| hp);
+        let host_port = match authority.rsplit_once('@') {
+            Some((userinfo, hp)) => {
+                if userinfo.is_empty()
+                    || !userinfo.bytes().all(|b| {
+                        b.is_ascii_alphanumeric()
+                            || matches!(
+                                b,
+                                b'-' | b'.' | b'_' | b'~' | b'%' | b':' | b'!' | b'$' | b'&'
+                                    | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'='
+                            )
+                    })
+                {
+                    return false;
+                }
+                hp
+            }
+            None => authority,
+        };
         if host_port.is_empty() {
             return false;
         }
@@ -2054,29 +2102,41 @@ fn is_valid_url(raw: &str) -> bool {
             let Some((addr, after)) = inner.split_once(']') else {
                 return false;
             };
-            if addr.is_empty() {
+            if addr.parse::<std::net::Ipv6Addr>().is_err() {
                 return false;
             }
             if let Some(port) = after.strip_prefix(':') {
-                return !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+                return port.parse::<u16>().is_ok_and(|p| p > 0);
             }
             return after.is_empty();
         }
         let host = match host_port.split_once(':') {
             Some((h, port)) => {
-                if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                if !port.parse::<u16>().is_ok_and(|p| p > 0) {
                     return false;
                 }
                 h
             }
             None => host_port,
         };
-        if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        if host.is_empty()
+            || host.len() > 253
+            || host.starts_with('.')
+            || host.ends_with('.')
+            || host.contains("..")
+        {
             return false;
         }
-        return host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+        return host.split('.').all(|label| {
+            let bytes = label.as_bytes();
+            !bytes.is_empty()
+                && bytes.len() <= 63
+                && bytes[0].is_ascii_alphanumeric()
+                && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+                && bytes
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        });
     }
 
     if raw.starts_with('/') {
@@ -3688,5 +3748,116 @@ sections:
         );
         assert_eq!(int_rejected.len(), 1);
         assert_eq!(int_rejected[0].rule, "multiple_of");
+    }
+
+    #[test]
+    fn allowed_mime_types_fails_closed_when_asset_mime_is_unknown() {
+        let fieldsets = HashMap::new();
+        let blocks = HashMap::new();
+        let mut lookup = MockLookup::new();
+        lookup.assets.insert(
+            ("public".into(), "uploads/mystery.bin".into()),
+            AssetInfo {
+                path: "uploads/mystery.bin".into(),
+                mime_type: None,
+            },
+        );
+        let ctx = ValidationContext::new(&fieldsets, &blocks).with_referential(&lookup);
+        let empty = IndexMap::new();
+        let cond_ctx = ConditionContext {
+            root: &empty,
+            local: &empty,
+        };
+
+        let asset_field = FieldDefinition {
+            handle: "hero".into(),
+            display: "Hero".into(),
+            field_type: FieldType::Asset,
+            instructions: None,
+            required: true,
+            localizable: false,
+            width: 100,
+            default: None,
+            validate: vec![ValidationRule::AllowedMimeTypes {
+                types: vec!["image/png".into(), "image/webp".into()],
+            }],
+            show_when: None,
+            hide_when: None,
+            config: IndexMap::from([("disk".into(), json!("public"))]),
+        };
+
+        let diags = validate_value(
+            &asset_field,
+            Some(&FieldValue::String("uploads/mystery.bin".into())),
+            &cond_ctx,
+            "data.hero",
+            &ctx,
+        );
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].rule, "allowed_mime_types");
+        assert_eq!(diags[0].actual, "unknown");
+    }
+
+    #[test]
+    fn url_validation_rejects_invalid_ipv6_ports_userinfo_and_hyphen_labels() {
+        assert!(is_valid_url("https://[::1]:8080/path"));
+        assert!(is_valid_url("https://user:pass@example.com:443/docs"));
+        assert!(is_valid_url("http://localhost:3000/preview"));
+        assert!(is_valid_url("/docs/getting-started"));
+
+        assert!(!is_valid_url("https://[not-ipv6]/"));
+        assert!(!is_valid_url("https://[::1]:99999/"));
+        assert!(!is_valid_url("https://example.com:0/"));
+        assert!(!is_valid_url("https://example.com:70000/"));
+        assert!(!is_valid_url("https://@example.com/"));
+        assert!(!is_valid_url("https://user<script>@example.com/"));
+        assert!(!is_valid_url("https://-bad.example.com/"));
+        assert!(!is_valid_url("https://bad-.example.com/"));
+        assert!(!is_valid_url("//evil.com/phish"));
+        assert!(!is_valid_url("/\\evil.com"));
+    }
+
+    #[test]
+    fn validate_value_detects_duplicate_handles_in_unresolved_group() {
+        let fieldsets = HashMap::new();
+        let blocks = HashMap::new();
+        let ctx = ValidationContext::new(&fieldsets, &blocks);
+        let empty = IndexMap::new();
+        let cond_ctx = ConditionContext {
+            root: &empty,
+            local: &empty,
+        };
+
+        let dup_group = FieldDefinition {
+            handle: "meta".into(),
+            display: "Meta".into(),
+            field_type: FieldType::Group,
+            instructions: None,
+            required: false,
+            localizable: false,
+            width: 100,
+            default: None,
+            validate: vec![],
+            show_when: None,
+            hide_when: None,
+            config: IndexMap::from([(
+                "fields".into(),
+                json!([
+                    { "handle": "label", "display": "Label 1", "type": "text" },
+                    { "handle": "label", "display": "Label 2", "type": "text" }
+                ]),
+            )]),
+        };
+
+        let diags = validate_value(
+            &dup_group,
+            Some(&FieldValue::Map(IndexMap::new())),
+            &cond_ctx,
+            "data.meta",
+            &ctx,
+        );
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].category, DiagnosticCategory::Schema);
+        assert_eq!(diags[0].rule, "schema");
     }
 }

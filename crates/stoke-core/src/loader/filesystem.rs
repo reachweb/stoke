@@ -15,7 +15,7 @@ use crate::fs::{SafePath, SafePathError};
 use crate::loader::{BoxFuture, ContentLoader, LoaderError};
 use crate::models::{
     CollectionConfig, Entry, is_effectively_empty_yaml, parse_flexible_datetime,
-    parse_strict_naive_date,
+    parse_strict_naive_date, validate_site_handle, validate_snake_handle,
 };
 use crate::schema::{EntryStatus, FieldValue};
 
@@ -125,6 +125,16 @@ impl FilesystemLoader {
         let site_owned = site.to_owned();
 
         run_blocking(move || {
+            validate_snake_handle("collection", &collection).map_err(|err| {
+                LoaderError::InvalidEntryPath {
+                    path: PathBuf::from(&rel_owned),
+                    message: err.to_string(),
+                }
+            })?;
+            validate_site_handle(&site_owned).map_err(|err| LoaderError::InvalidEntryPath {
+                path: PathBuf::from(&rel_owned),
+                message: err.to_string(),
+            })?;
             let safe_path = SafePath::resolve(&loader.root, &rel_owned)?;
             load_entry_from_safe_path(
                 &safe_path,
@@ -137,6 +147,12 @@ impl FilesystemLoader {
     }
 
     fn load_collection_sync(&self, config: &CollectionConfig) -> Result<Vec<Entry>, LoaderError> {
+        validate_snake_handle("collection", &config.handle).map_err(|err| {
+            LoaderError::InvalidEntryPath {
+                path: PathBuf::from(&config.handle),
+                message: err.to_string(),
+            }
+        })?;
         let collection_rel = format!("content/collections/{}", config.handle);
         let dir_safe = SafePath::resolve(&self.root, &collection_rel)?;
 
@@ -163,6 +179,12 @@ impl FilesystemLoader {
         } else {
             &config.sites
         };
+        for site in active_sites {
+            validate_site_handle(site).map_err(|err| LoaderError::InvalidEntryPath {
+                path: PathBuf::from(format!("{collection_rel}/{site}")),
+                message: err.to_string(),
+            })?;
+        }
 
         let mut entries = Vec::new();
         let default_bp = config.default_blueprint.as_deref();
@@ -181,10 +203,15 @@ impl FilesystemLoader {
                 entries.extend(site_entries);
             }
 
+            let root_fallback_site = if active_sites.iter().any(|s| s == &self.default_site) {
+                self.default_site.as_str()
+            } else {
+                active_sites[0].as_str()
+            };
             let root_fallback_entries = self.scan_entry_dir(
                 &collection_rel,
                 &config.handle,
-                &self.default_site,
+                root_fallback_site,
                 default_bp,
                 false,
             )?;
@@ -1228,6 +1255,45 @@ sites:
                 limit: MAX_FRONTMATTER_BYTES,
                 ..
             })
+        ));
+    }
+
+    #[tokio::test]
+    async fn multi_site_root_fallback_uses_active_site_and_rejects_unsafe_handles() {
+        let dir = TempDir::new().unwrap();
+        let col_dir = dir.path().join("content/collections/eu_docs");
+        fs::create_dir_all(col_dir.join("fr")).unwrap();
+        fs::create_dir_all(col_dir.join("de")).unwrap();
+        fs::write(col_dir.join("shared.md"), "---\nid: shared_eu\ntitle: Shared\n---\n").unwrap();
+        fs::write(col_dir.join("fr/intro.md"), "---\nid: intro_fr\ntitle: Intro\n---\n").unwrap();
+
+        let loader = FilesystemLoader::with_sites(
+            dir.path(),
+            vec!["en".to_owned(), "fr".to_owned(), "de".to_owned()],
+            "en",
+        );
+
+        // Collection enabled only for ["fr", "de"] (excluding global default "en"):
+        // root fallback must assign "fr", not disabled site "en".
+        let mut cfg = articles_config(false, vec!["fr", "de"]);
+        cfg.handle = "eu_docs".to_owned();
+        let entries = loader.load_collection(&cfg).await.unwrap();
+        let shared = entries.iter().find(|e| e.id == "shared_eu").unwrap();
+        assert_eq!(shared.site, "fr");
+
+        // Slash-injected collection handle or site handle is rejected.
+        let mut bad_handle = cfg.clone();
+        bad_handle.handle = "eu_docs/fr".to_owned();
+        assert!(matches!(
+            loader.load_collection(&bad_handle).await,
+            Err(LoaderError::InvalidEntryPath { .. })
+        ));
+
+        let mut bad_site = cfg;
+        bad_site.sites = vec!["fr/nested".to_owned(), "de".to_owned()];
+        assert!(matches!(
+            loader.load_collection(&bad_site).await,
+            Err(LoaderError::InvalidEntryPath { .. })
         ));
     }
 }

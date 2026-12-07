@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::fs::SafePath;
 use crate::models::{
     MAX_MODEL_YAML_BYTES, ModelError, model_yaml_options, read_capped_bytes_and_meta,
-    validate_snake_handle,
+    validate_site_handle, validate_snake_handle,
 };
 use crate::schema::{EntryStatus, FieldValue};
 
@@ -142,6 +142,9 @@ impl CollectionConfig {
         for tax in &self.taxonomies {
             validate_snake_handle("taxonomy", tax)?;
         }
+        for site in &self.sites {
+            validate_site_handle(site)?;
+        }
         Ok(())
     }
 }
@@ -264,6 +267,12 @@ revisions: true
         assert!(matches!(
             CollectionConfig::from_yaml_str("handle: pages\ntitle: \"   \"\n"),
             Err(ModelError::InvalidField { field: "title", .. })
+        ));
+
+        // Unsafe site handle must fail.
+        assert!(matches!(
+            CollectionConfig::from_yaml_str("handle: pages\ntitle: Pages\nsites:\n  - \"../escape\"\n"),
+            Err(ModelError::InvalidField { field: "site", .. })
         ));
     }
 }

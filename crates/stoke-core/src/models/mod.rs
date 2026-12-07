@@ -176,6 +176,21 @@ pub(crate) fn validate_snake_handle(kind: &'static str, value: &str) -> Result<(
     }
 }
 
+pub(crate) fn validate_site_handle(value: &str) -> Result<(), ModelError> {
+    let valid = !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if valid {
+        Ok(())
+    } else {
+        Err(ModelError::InvalidField {
+            field: "site",
+            message: format!("site handle '{value}' must be non-empty and match [a-zA-Z0-9_-]+"),
+        })
+    }
+}
+
 pub(crate) fn read_capped_bytes_and_meta(
     path: &Path,
     max_bytes: usize,

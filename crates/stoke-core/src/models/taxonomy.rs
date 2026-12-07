@@ -11,7 +11,7 @@ use crate::fs::SafePath;
 use crate::models::{
     MAX_MODEL_YAML_BYTES, ModelError, humanize_slug, model_yaml_options, parse_flexible_datetime,
     parse_yaml_mapping, read_capped_bytes_and_meta, read_capped_utf8_with_hash,
-    validate_snake_handle,
+    validate_site_handle, validate_snake_handle,
 };
 use crate::schema::FieldValue;
 
@@ -118,6 +118,9 @@ impl TaxonomyConfig {
                 message: "default_blueprint must not be empty when specified".to_owned(),
             });
         }
+        for site in &self.sites {
+            validate_site_handle(site)?;
+        }
         Ok(())
     }
 }
@@ -159,12 +162,7 @@ impl Term {
         config: Option<&TaxonomyConfig>,
     ) -> Result<Self, ModelError> {
         validate_snake_handle("taxonomy", taxonomy)?;
-        if site.trim().is_empty() {
-            return Err(ModelError::InvalidField {
-                field: "site",
-                message: "site must not be empty".to_owned(),
-            });
-        }
+        validate_site_handle(site)?;
 
         let safe_path = SafePath::resolve(root, rel_path)?;
         let rel = safe_path.relative();

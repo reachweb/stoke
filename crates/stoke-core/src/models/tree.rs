@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::fs::SafePath;
 use crate::models::{
     MAX_MODEL_YAML_BYTES, ModelError, is_effectively_empty_yaml, model_yaml_options,
-    read_capped_utf8_with_hash, validate_snake_handle,
+    read_capped_utf8_with_hash, validate_site_handle, validate_snake_handle,
 };
 
 /// Maximum nesting depth permitted in a [`CollectionTree`].
@@ -18,6 +18,7 @@ pub const MAX_TREE_DEPTH: usize = 32;
 
 /// Single node inside a structured [`CollectionTree`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TreeNode {
     /// Referenced collection entry ID.
     #[serde(alias = "entry_id")]
@@ -75,12 +76,7 @@ impl CollectionTree {
         site: &str,
     ) -> Result<Self, ModelError> {
         validate_snake_handle("collection", collection)?;
-        if site.trim().is_empty() {
-            return Err(ModelError::InvalidField {
-                field: "site",
-                message: "site must not be empty".to_owned(),
-            });
-        }
+        validate_site_handle(site)?;
 
         let safe_path = SafePath::resolve(root, rel_path)?;
         let (raw_yaml, content_hash, _) =
@@ -100,6 +96,8 @@ impl CollectionTree {
             parsed.unwrap_or_default()
         };
 
+        validate_tree_nodes(&raw.tree, collection, 0)?;
+
         Ok(Self {
             collection: collection.to_owned(),
             site: site.to_owned(),
@@ -116,7 +114,6 @@ impl CollectionTree {
         route_pattern: &str,
         slugs_by_id: &HashMap<String, String>,
     ) -> Result<IndexMap<String, TreeNodeMeta>, ModelError> {
-        let static_prefix = extract_static_prefix_before_parent_uri(route_pattern);
         let mut active_ancestors = HashSet::new();
         let mut seen = HashSet::new();
         let mut resolved = IndexMap::new();
@@ -129,7 +126,6 @@ impl CollectionTree {
                 0,
                 order,
                 route_pattern,
-                static_prefix,
                 slugs_by_id,
                 &mut active_ancestors,
                 &mut seen,
@@ -149,7 +145,6 @@ impl CollectionTree {
         depth: usize,
         order: usize,
         route_pattern: &str,
-        static_prefix: &str,
         slugs_by_id: &HashMap<String, String>,
         active_ancestors: &mut HashSet<String>,
         seen: &mut HashSet<String>,
@@ -188,14 +183,20 @@ impl CollectionTree {
             depth,
             order,
             parent_uri: parent_uri.to_owned(),
-            resolved_uri: resolved_uri.clone(),
+            resolved_uri,
         };
 
         active_ancestors.insert(node.entry.clone());
         seen.insert(node.entry.clone());
         out.insert(node.entry.clone(), meta);
 
-        let child_parent_uri = compute_child_parent_uri(&resolved_uri, static_prefix);
+        let clean_slug = slug.trim_matches('/');
+        let child_parent_uri = match (parent_uri.is_empty(), clean_slug.is_empty()) {
+            (true, true) => String::new(),
+            (true, false) => clean_slug.to_owned(),
+            (false, true) => parent_uri.to_owned(),
+            (false, false) => format!("{parent_uri}/{clean_slug}"),
+        };
         for (child_order, child) in node.children.iter().enumerate() {
             if let Err(err) = self.walk_node(
                 child,
@@ -204,7 +205,6 @@ impl CollectionTree {
                 depth + 1,
                 child_order,
                 route_pattern,
-                static_prefix,
                 slugs_by_id,
                 active_ancestors,
                 seen,
@@ -270,34 +270,34 @@ impl CollectionTree {
     }
 }
 
+fn validate_tree_nodes(
+    nodes: &[TreeNode],
+    collection: &str,
+    depth: usize,
+) -> Result<(), ModelError> {
+    if depth >= MAX_TREE_DEPTH && !nodes.is_empty() {
+        return Err(ModelError::MaxTreeDepthExceeded {
+            collection: collection.to_owned(),
+            max_depth: MAX_TREE_DEPTH,
+        });
+    }
+    for node in nodes {
+        if node.entry.trim().is_empty() {
+            return Err(ModelError::InvalidField {
+                field: "entry",
+                message: "tree node 'entry' must not be empty".to_owned(),
+            });
+        }
+        validate_tree_nodes(&node.children, collection, depth + 1)?;
+    }
+    Ok(())
+}
+
 fn collect_tree_entry_ids<'a>(nodes: &'a [TreeNode], out: &mut HashSet<&'a str>) {
     for node in nodes {
         out.insert(node.entry.as_str());
         collect_tree_entry_ids(&node.children, out);
     }
-}
-
-fn extract_static_prefix_before_parent_uri(route_pattern: &str) -> &str {
-    match route_pattern.find("{parent_uri}") {
-        Some(idx) => route_pattern[..idx].trim_matches('/'),
-        None => "",
-    }
-}
-
-fn compute_child_parent_uri(parent_resolved_uri: &str, static_prefix: &str) -> String {
-    let trimmed = parent_resolved_uri.trim_start_matches('/');
-    if static_prefix.is_empty() {
-        return trimmed.to_owned();
-    }
-    if trimmed == static_prefix {
-        return String::new();
-    }
-    if let Some(rest) = trimmed.strip_prefix(static_prefix)
-        && rest.starts_with('/')
-    {
-        return rest.trim_start_matches('/').to_owned();
-    }
-    trimmed.to_owned()
 }
 
 fn build_resolved_uri(route_pattern: &str, parent_uri: &str, slug: &str) -> String {
@@ -429,6 +429,51 @@ tree:
             prefixed["id_multi_site"].resolved_uri,
             "/kb/docs/guides/routing/multi-site"
         );
+
+        // Static suffix pattern `/{parent_uri}/{slug}.html` must not leak `.html` into `parent_uri`
+        let suffixed = tree
+            .resolve_uris("/{parent_uri}/{slug}.html", &slug_map)
+            .unwrap();
+        assert_eq!(suffixed["id_docs"].resolved_uri, "/docs.html");
+        assert_eq!(suffixed["id_guides"].parent_uri, "docs");
+        assert_eq!(suffixed["id_guides"].resolved_uri, "/docs/guides.html");
+        assert_eq!(
+            suffixed["id_routing"].resolved_uri,
+            "/docs/guides/routing.html"
+        );
+    }
+
+    #[test]
+    fn rejects_blank_entry_and_unknown_tree_node_keys_on_load() {
+        let dir = TempDir::new().unwrap();
+        let tree_dir = dir.path().join("content/trees/collections");
+        fs::create_dir_all(&tree_dir).unwrap();
+
+        fs::write(tree_dir.join("blank.yaml"), "tree:\n  - entry: \"   \"\n").unwrap();
+        assert!(matches!(
+            CollectionTree::load_from_file(
+                dir.path(),
+                "content/trees/collections/blank.yaml",
+                "pages",
+                "default"
+            ),
+            Err(ModelError::InvalidField { field: "entry", .. })
+        ));
+
+        fs::write(
+            tree_dir.join("typo.yaml"),
+            "tree:\n  - entry: id_a\n    chldren: []\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            CollectionTree::load_from_file(
+                dir.path(),
+                "content/trees/collections/typo.yaml",
+                "pages",
+                "default"
+            ),
+            Err(ModelError::YamlParse { .. })
+        ));
     }
 
     #[test]

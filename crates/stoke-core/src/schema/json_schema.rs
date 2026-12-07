@@ -7,9 +7,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use indexmap::IndexMap;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value, json};
 
@@ -26,6 +27,9 @@ const DRAFT_2020_12_SCHEMA_URI: &str = "https://json-schema.org/draft/2020-12/sc
 
 /// Canonical slug regex pattern (`^[a-z0-9]+(?:-[a-z0-9]+)*$`).
 const SLUG_PATTERN: &str = "^[a-z0-9]+(?:-[a-z0-9]+)*$";
+
+static SLUG_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(SLUG_PATTERN).expect("valid slug regex"));
 
 /// Canonical hex color regex pattern (`#RGB`, `#RRGGBB`, or `#RRGGBBAA`).
 const COLOR_PATTERN: &str = "^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$";
@@ -1858,7 +1862,10 @@ fn is_default_compatible_with_field(
                 return false;
             }
             for (pat, _) in &rules.regex_rules {
-                if let Ok(re) = regex::Regex::new(pat)
+                if let Ok(re) = RegexBuilder::new(pat)
+                    .size_limit(1 << 20)
+                    .dfa_size_limit(1 << 20)
+                    .build()
                     && !re.is_match(s)
                 {
                     return false;
@@ -1870,10 +1877,7 @@ fn is_default_compatible_with_field(
             let Some(s) = val.as_str() else {
                 return false;
             };
-            let Ok(re) = regex::Regex::new(SLUG_PATTERN) else {
-                return false;
-            };
-            re.is_match(s)
+            SLUG_REGEX.is_match(s)
                 && rules.min_length.is_none_or(|min| s.chars().count() >= min)
                 && rules.max_length.is_none_or(|max| s.chars().count() <= max)
         }
@@ -1888,8 +1892,20 @@ fn is_default_compatible_with_field(
             let Some(num) = val.as_f64() else {
                 return false;
             };
+            if !num.is_finite() {
+                return false;
+            }
             if is_int && num.fract() != 0.0 {
                 return false;
+            }
+            if let Some(step) = field.config.get("step").and_then(Value::as_f64)
+                && step.is_finite()
+                && step > 0.0
+            {
+                let ratio = num / step;
+                if (ratio - ratio.round()).abs() > 1e-9 * ratio.abs().max(1.0) {
+                    return false;
+                }
             }
             rules.min_num.is_none_or(|min| num >= min)
                 && rules.max_num.is_none_or(|max| num <= max)
@@ -2050,9 +2066,15 @@ fn generate_regex_matching_string(
     max_len: Option<usize>,
     handle: &str,
 ) -> String {
-    let compiled: Vec<regex::Regex> = regex_rules
+    let compiled: Vec<Regex> = regex_rules
         .iter()
-        .filter_map(|(pat, _)| regex::Regex::new(pat).ok())
+        .filter_map(|(pat, _)| {
+            RegexBuilder::new(pat)
+                .size_limit(1 << 20)
+                .dfa_size_limit(1 << 20)
+                .build()
+                .ok()
+        })
         .collect();
 
     let candidates = [
@@ -3587,6 +3609,50 @@ sections:
         assert!(
             diagnostics.is_empty(),
             "runtime validation diagnostics: {diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn example_generator_skips_default_violating_number_step_constraint() {
+        let bp = Blueprint::from_yaml_str(
+            r#"
+handle: stepped_default
+namespace: collections/test
+title: Stepped Default
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: price
+        display: Price
+        type: number
+        required: true
+        default: 1.3
+        config:
+          step: 0.5
+        validate:
+          - rule: min
+            value: 1.0
+"#,
+        )
+        .unwrap();
+
+        let empty_fs = HashMap::new();
+        let empty_blocks = HashMap::new();
+        let yaml = generate_example_frontmatter_yaml(&bp, &empty_fs, &empty_blocks).unwrap();
+        let parsed = parse_frontmatter(&yaml).unwrap();
+        let schema = compile_blueprint_to_json_schema(
+            &bp,
+            &empty_fs,
+            &empty_blocks,
+            &GraphSchemaHints::default(),
+        )
+        .unwrap();
+        let validator = build_validator(&schema);
+        let instance = json!({ "price": parsed.data["price"] });
+        assert!(
+            validator.validate(&instance).is_ok(),
+            "expected step-valid example number, got: {instance}"
         );
     }
 }
