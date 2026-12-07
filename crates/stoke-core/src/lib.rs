@@ -3,6 +3,7 @@
 pub mod codec;
 pub mod config;
 pub mod fs;
+pub mod models;
 pub mod schema;
 pub mod validation;
 
