@@ -3,13 +3,14 @@
 
 pub mod sqlite_fts5;
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 
 use serde::{Deserialize, Serialize};
 
 use crate::models::Entry;
-use crate::store::ContentGraph;
+use crate::store::{ContentGraph, MAX_LINEAGE_HOPS};
 
 pub use sqlite_fts5::SqliteFts5Search;
 
@@ -187,13 +188,13 @@ pub fn sanitize_snippet_with_sentinels(raw: &str) -> String {
 ///
 /// Uses [`crate::schema::FieldValue::as_plain_text`] across `entry.data` values (skipping
 /// disabled Replicator blocks and disabled Bard sets per R1.1 §4.3) combined with
-/// `entry.body_markdown`.
+/// `entry.body_markdown`, stripping non-whitespace C0 control characters and DEL (`0x7F`).
 #[must_use]
 pub fn extract_searchable_entry_fields(entry: &Entry) -> (String, String) {
     let title = entry
         .data
         .get("title")
-        .map(|v| v.as_plain_text())
+        .map(|v| normalize_ws(&v.as_plain_text()))
         .unwrap_or_default();
 
     let mut body_parts = Vec::new();
@@ -218,10 +219,101 @@ pub fn extract_searchable_entry_fields(entry: &Entry) -> (String, String) {
     (title, body_text)
 }
 
+/// Extracts `(title, body_text)` from an [`Entry`] in the context of a [`ContentGraph`],
+/// resolving multi-site `origin_id` inherited fields via [`ContentGraph::resolve_entry_field`]
+/// and inherited `body_markdown` via [`ContentGraph::resolve_entry_body_markdown`].
+///
+/// Skips disabled Replicator blocks and disabled Bard sets per R1.1 §4.3 and strips
+/// non-whitespace C0 control characters and DEL (`0x7F`).
+#[must_use]
+pub fn extract_searchable_entry_fields_in_graph(
+    entry: &Entry,
+    graph: &ContentGraph,
+) -> (String, String) {
+    let title = normalize_ws(&graph.resolve_entry_field(entry, "title").as_plain_text());
+
+    let mut seen_handles: HashSet<String> = HashSet::new();
+    seen_handles.insert("title".to_owned());
+    seen_handles.insert("slug".to_owned());
+
+    let mut body_parts = Vec::new();
+
+    if let Some(bp) = graph.blueprint_for_entry(entry)
+        && let Ok(resolved) = bp.resolve_fields(&graph.fieldsets, &graph.blocks)
+    {
+        for rf in resolved {
+            if seen_handles.insert(rf.field.handle.clone()) {
+                let plain = graph
+                    .resolve_entry_field(entry, &rf.field.handle)
+                    .as_plain_text();
+                if !plain.is_empty() {
+                    body_parts.push(plain);
+                }
+            }
+        }
+    }
+
+    // Preserve any extra keys present on `entry` or its `origin_id` lineage not declared in a blueprint.
+    let mut visited_entries: HashSet<&str> = HashSet::new();
+    let mut current = entry;
+    visited_entries.insert(current.id.as_str());
+    for hop in 0..=MAX_LINEAGE_HOPS {
+        for key in current.data.keys() {
+            if seen_handles.insert(key.clone()) {
+                let plain = graph.resolve_entry_field(entry, key).as_plain_text();
+                if !plain.is_empty() {
+                    body_parts.push(plain);
+                }
+            }
+        }
+        if hop == MAX_LINEAGE_HOPS {
+            break;
+        }
+        let Some(oid) = current.origin_id.as_deref() else {
+            break;
+        };
+        if !visited_entries.insert(oid) {
+            break;
+        }
+        let Some(parent) = graph.entries_by_id.get(oid) else {
+            break;
+        };
+        current = parent.as_ref();
+    }
+
+    if let Some(body_md) = graph.resolve_entry_body_markdown(entry) {
+        let normalized = normalize_ws(body_md);
+        if !normalized.is_empty() {
+            body_parts.push(normalized);
+        }
+    }
+
+    let body_text = normalize_ws(&body_parts.join(" "));
+    (title, body_text)
+}
+
+/// Strips non-whitespace C0 control characters (`< 0x20` when `!c.is_whitespace()`) and DEL (`0x7F`).
+///
+/// Prevents literal `\u{0002}` / `\u{0003}` bytes in content or slugs from forging `<mark>` tags
+/// inside FTS5 snippets.
+#[must_use]
+pub(crate) fn strip_control_chars(raw: &str) -> String {
+    raw.chars()
+        .filter(|&ch| !is_forbidden_control_char(ch))
+        .collect()
+}
+
+const fn is_forbidden_control_char(ch: char) -> bool {
+    (ch < '\x20' && !ch.is_whitespace()) || ch == '\x7F'
+}
+
 fn normalize_ws(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut prev_ws = true;
     for ch in raw.chars() {
+        if is_forbidden_control_char(ch) {
+            continue;
+        }
         if ch.is_whitespace() {
             if !prev_ws {
                 out.push(' ');

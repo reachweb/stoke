@@ -1,7 +1,7 @@
 //! Thread-safe `ContentStore` (`ArcSwap<ContentGraph>` + serialized atomic writers +
 //! broadcast `StoreEvent`s + `EchoSuppressionRing`).
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -20,7 +20,7 @@ use crate::codec::{
 };
 use crate::config::{ConfigError, StokeConfig};
 use crate::fs::{AtomicWriteError, SafePath, SafePathError, atomic_write_string};
-use crate::loader::{ContentLoader, FilesystemLoader, LoaderError};
+use crate::loader::{ContentLoader, FilesystemLoader, LoaderError, MAX_ENTRY_FILE_BYTES};
 use crate::models::{
     CollectionConfig, CollectionTree, Entry, GlobalSet, ModelError, NavNode, NavTree, TreeNode,
 };
@@ -331,6 +331,17 @@ impl EchoSuppressionRing {
         self.is_self_echo_at(rel_path, content_hash, Instant::now())
     }
 
+    /// Removes any recorded self-echo entries for `rel_path`.
+    pub fn clear_path(&mut self, rel_path: &Path) {
+        let normalized = normalize_rel_path(rel_path);
+        self.entries.retain(|rec| rec.rel_path != normalized);
+    }
+
+    /// Clears all recorded self-echo entries.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
     /// Returns the number of currently tracked (unpruned) records.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -346,6 +357,8 @@ impl EchoSuppressionRing {
     fn record_at(&mut self, rel_path: &Path, content_hash: Option<String>, now: Instant) {
         self.prune_expired(now);
         let normalized = normalize_rel_path(rel_path);
+        // Newer self-writes/deletes supersede any prior echo records for the same path.
+        self.entries.retain(|rec| rec.rel_path != normalized);
         while self.entries.len() >= self.capacity {
             self.entries.pop_front();
         }
@@ -478,6 +491,13 @@ impl ContentStore {
         }
     }
 
+    /// Removes any recorded self-echo entries for `rel_path`.
+    pub fn clear_self_echo(&self, rel_path: &Path) {
+        if let Ok(mut ring) = self.echo_ring.lock() {
+            ring.clear_path(rel_path);
+        }
+    }
+
     /// Returns `true` if the filesystem event `(rel_path, content_hash)` matches a recent
     /// non-expired self-write or self-delete recorded by this store.
     #[must_use]
@@ -566,6 +586,17 @@ impl ContentStore {
             });
         }
 
+        if let Some(prev) = existing
+            && prev.site != site
+        {
+            return Err(StoreError::InvalidInput {
+                message: format!(
+                    "entry '{}' belongs to site '{}' and cannot be moved to site '{}'",
+                    prev.id, prev.site, site
+                ),
+            });
+        }
+
         let blueprint_key = input
             .blueprint
             .clone()
@@ -578,6 +609,8 @@ impl ContentStore {
                 )
             });
 
+        let normalized_body = normalize_body_for_storage(input.body_markdown.as_deref());
+
         // 2. Compute target file path (handling dated prefix, multi-site subfolder, and extension).
         let target_rel_path = compute_entry_rel_path(
             collection_cfg,
@@ -587,17 +620,42 @@ impl ContentStore {
             &input.slug,
             input.published_at,
             existing.map(Arc::as_ref),
-            input.body_markdown.is_some(),
+            normalized_body.is_some(),
         );
         let safe_target = SafePath::resolve(&self.root, &target_rel_path)?;
-        let canonical_rel = posix_path(safe_target.relative());
+        let resolved_rel_posix = posix_path(safe_target.relative());
 
-        // Reject accidental overwrite of a DIFFERENT entry's source file.
-        if let Some(conflict) = current
-            .entries_by_id
-            .values()
-            .find(|e| e.id != entry_id && posix_path(&e.source_path) == canonical_rel)
+        // On case-insensitive filesystems (APFS/NTFS), `SafePath::resolve` canonicalizes an
+        // existing case-colliding filename to its on-disk casing. Preserve the exact desired leaf
+        // casing when only ASCII case differs so case-only slug renames update disk & graph cleanly.
+        let (write_path, final_rel_path) = if resolved_rel_posix != target_rel_path
+            && resolved_rel_posix.eq_ignore_ascii_case(&target_rel_path)
+            && let Some(desired_leaf) = Path::new(&target_rel_path).file_name()
         {
+            let write_p = safe_target
+                .as_path()
+                .parent()
+                .map(|p| p.join(desired_leaf))
+                .unwrap_or_else(|| safe_target.as_path().to_path_buf());
+            let rel_p = safe_target
+                .relative()
+                .parent()
+                .map(|p| p.join(desired_leaf))
+                .unwrap_or_else(|| safe_target.relative().to_path_buf());
+            (write_p, rel_p)
+        } else {
+            (
+                safe_target.as_path().to_path_buf(),
+                safe_target.relative().to_path_buf(),
+            )
+        };
+        let canonical_rel = posix_path(&final_rel_path);
+
+        // Reject accidental overwrite of a DIFFERENT entry's source file (case-insensitive to
+        // prevent clobbering across macOS APFS / Windows NTFS).
+        if let Some(conflict) = current.entries_by_id.values().find(|e| {
+            e.id != entry_id && posix_path(&e.source_path).eq_ignore_ascii_case(&canonical_rel)
+        }) {
             return Err(StoreError::AlreadyExists {
                 kind: "entry_path",
                 id: format!("{canonical_rel} (owned by '{}')", conflict.id),
@@ -658,7 +716,6 @@ impl ContentStore {
             coerced_data.insert("slug".to_owned(), FieldValue::String(input.slug.clone()));
         }
 
-        let normalized_body = normalize_body_for_storage(input.body_markdown.as_deref());
         let updated_at_mem = input.updated_at.unwrap_or_else(Utc::now);
 
         let candidate_entry = Entry {
@@ -674,8 +731,8 @@ impl ContentStore {
             updated_at: updated_at_mem,
             updated_by: input.updated_by.clone(),
             data: coerced_data.clone(),
-            body_markdown: normalized_body.clone(),
-            source_path: safe_target.relative().to_path_buf(),
+            body_markdown: normalized_body,
+            source_path: final_rel_path.clone(),
             content_hash: String::new(),
         };
 
@@ -694,9 +751,14 @@ impl ContentStore {
 
             if candidate_entry.origin_id.is_some() && !lineage_has_errors {
                 let effective = current.build_effective_data_for_validation(&candidate_entry, bp);
-                all_diagnostics.extend(validate_data(bp, &effective, &ctx));
+                all_diagnostics
+                    .extend(current.validate_entry_data_against_blueprint(bp, &effective, &ctx));
             } else {
-                all_diagnostics.extend(validate_data(bp, &candidate_entry.data, &ctx));
+                all_diagnostics.extend(current.validate_entry_data_against_blueprint(
+                    bp,
+                    &candidate_entry.data,
+                    &ctx,
+                ));
             }
         }
 
@@ -745,24 +807,63 @@ impl ContentStore {
         )?;
         let content_hash = blake3::hash(serialized.as_bytes()).to_hex().to_string();
 
-        // 6. Record self-echo BEFORE atomic write, then persist atomically.
-        self.record_self_write(safe_target.relative(), &content_hash);
-        let write_path = safe_target.as_path().to_path_buf();
-        let write_payload = serialized;
-        run_blocking_io(move || {
-            atomic_write_string(&write_path, &write_payload).map_err(StoreError::from)
-        })
-        .await?;
-
-        // 7. Clean up old file if slug/date/site changed the entry's source_path.
-        if let Some(old_entry) = existing
+        // Resolve the previous file path BEFORE writing so any resolution error aborts cleanly.
+        let old_safe_opt = if let Some(old_entry) = existing
             && posix_path(&old_entry.source_path) != canonical_rel
         {
             let old_rel = posix_path(&old_entry.source_path);
-            let old_safe = SafePath::resolve(&self.root, &old_rel)?;
-            self.record_self_delete(old_safe.relative());
-            let old_abs = old_safe.as_path().to_path_buf();
-            run_blocking_io(move || remove_file_if_exists(&old_abs)).await?;
+            Some(SafePath::resolve(&self.root, &old_rel)?)
+        } else {
+            None
+        };
+
+        // 6. Record self-echo BEFORE atomic write, then persist atomically.
+        self.record_self_write(&final_rel_path, &content_hash);
+        let write_path_clone = write_path.clone();
+        let write_payload = serialized;
+        if let Err(err) = run_blocking_io(move || {
+            atomic_write_string(&write_path_clone, &write_payload).map_err(StoreError::from)
+        })
+        .await
+        {
+            self.clear_self_echo(&final_rel_path);
+            return Err(err);
+        }
+
+        // 7. Clean up old file if slug/date/extension changed the entry's source_path.
+        if let Some(old_safe) = old_safe_opt {
+            let old_abs_check = old_safe.as_path().to_path_buf();
+            let target_abs_check = write_path.clone();
+            let same_file =
+                run_blocking_io(move || Ok(is_same_file(&old_abs_check, &target_abs_check)))
+                    .await?;
+
+            if same_file {
+                // Case-only rename on a case-insensitive filesystem (APFS / NTFS): `old_safe` and
+                // `write_path` refer to the SAME underlying file — NEVER delete it!
+                let old_abs_rename = old_safe.as_path().to_path_buf();
+                let target_abs_rename = write_path.clone();
+                if old_abs_rename != target_abs_rename {
+                    self.record_self_write(old_safe.relative(), &content_hash);
+                    let _ = run_blocking_io(move || {
+                        ensure_case_rename_on_disk(&old_abs_rename, &target_abs_rename)
+                    })
+                    .await;
+                }
+            } else {
+                self.record_self_delete(old_safe.relative());
+                let old_abs_delete = old_safe.as_path().to_path_buf();
+                if let Err(err) =
+                    run_blocking_io(move || remove_file_if_exists(&old_abs_delete)).await
+                {
+                    // Roll back Step 6 so we never leave an orphaned duplicate entry file on disk.
+                    self.clear_self_echo(&final_rel_path);
+                    self.clear_self_echo(old_safe.relative());
+                    let rollback_abs = write_path.clone();
+                    let _ = run_blocking_io(move || remove_file_if_exists(&rollback_abs)).await;
+                    return Err(err);
+                }
+            }
         }
 
         // 8. Clone ContentGraph, apply mutation, rebuild indexes/backlinks/validation, swap ArcSwap.
@@ -878,7 +979,7 @@ impl ContentStore {
         };
         let safe_path = SafePath::resolve(&self.root, &rel_path)?;
 
-        verify_file_etag(safe_path.as_path(), expected_etag)?;
+        verify_file_etag(safe_path.as_path(), expected_etag).await?;
 
         let mut yaml =
             serde_saphyr::to_string_with_options(&blueprint, frontmatter_serializer_options())?;
@@ -936,7 +1037,7 @@ impl ContentStore {
 
         let rel_path = format!("content/collections/{}/collection.yaml", config.handle);
         let safe_path = SafePath::resolve(&self.root, &rel_path)?;
-        verify_file_etag(safe_path.as_path(), expected_etag)?;
+        verify_file_etag(safe_path.as_path(), expected_etag).await?;
 
         let content_hash = blake3::hash(yaml.as_bytes()).to_hex().to_string();
         self.record_self_write(safe_path.relative(), &content_hash);
@@ -998,8 +1099,6 @@ impl ContentStore {
         let default_site = default_site_handle(&current.config);
         let rel_path = if let Some(prev) = existing {
             posix_path(&prev.source_path)
-        } else if !global.source_path.as_os_str().is_empty() {
-            posix_path(&global.source_path)
         } else if current.config.sites.len() > 1 || global.site != default_site {
             format!("content/globals/{}/{}.yaml", global.site, global.handle)
         } else {
@@ -1109,8 +1208,6 @@ impl ContentStore {
         let default_site = default_site_handle(&current.config);
         let rel_path = if let Some(prev) = existing {
             posix_path(&prev.source_path)
-        } else if !nav.source_path.as_os_str().is_empty() {
-            posix_path(&nav.source_path)
         } else if current.config.sites.len() > 1 || nav.site != default_site {
             format!(
                 "content/trees/navigations/{}/{}.yaml",
@@ -1214,8 +1311,6 @@ impl ContentStore {
         let default_site = default_site_handle(&current.config);
         let rel_path = if let Some(prev) = existing {
             posix_path(&prev.source_path)
-        } else if !tree.source_path.as_os_str().is_empty() {
-            posix_path(&tree.source_path)
         } else if current.config.sites.len() > 1 || tree.site != default_site {
             format!(
                 "content/trees/collections/{}/{}.yaml",
@@ -1284,6 +1379,7 @@ impl ContentStore {
         let current = self.graph.load_full();
 
         let safe_path = self.resolve_workspace_path(rel_path)?;
+        self.clear_self_echo(safe_path.relative());
         let target_rel_posix = posix_path(safe_path.relative());
 
         if safe_path.as_path().is_file() {
@@ -1291,6 +1387,7 @@ impl ContentStore {
             let loaded_entry = match infer_collection_and_site_from_rel(
                 safe_path.relative(),
                 &current.config,
+                &current.collections,
             ) {
                 Some((collection, site)) => {
                     if let Some(col_cfg) = current.collections.get(&collection) {
@@ -1387,19 +1484,31 @@ impl ContentStore {
 
         self.config.store(Arc::new(next_config));
         self.graph.store(Arc::new(next));
+        if let Ok(mut ring) = self.echo_ring.lock() {
+            ring.clear();
+        }
         let _ = self.events.send(StoreEvent::GraphReloaded { generation });
         Ok(generation)
     }
 
     fn resolve_workspace_path(&self, path: &Path) -> Result<SafePath, StoreError> {
         if !path.is_absolute() {
-            let rel_posix = posix_path(path);
-            return Ok(SafePath::resolve(&self.root, &rel_posix)?);
+            let rel = strict_rel_path_to_posix(path, path)?;
+            return Ok(SafePath::resolve(&self.root, &rel)?);
+        }
+
+        if path
+            .components()
+            .any(|comp| matches!(comp, Component::ParentDir))
+        {
+            return Err(StoreError::SafePath(SafePathError::PathTraversal {
+                path: path.display().to_string(),
+            }));
         }
 
         if let Ok(stripped) = path.strip_prefix(&self.root) {
-            let rel_posix = posix_path(stripped);
-            return Ok(SafePath::resolve(&self.root, &rel_posix)?);
+            let rel = strict_rel_path_to_posix(stripped, path)?;
+            return Ok(SafePath::resolve(&self.root, &rel)?);
         }
 
         let canonical_root =
@@ -1408,8 +1517,8 @@ impl ContentStore {
                 source,
             })?;
         if let Ok(stripped) = path.strip_prefix(&canonical_root) {
-            let rel_posix = posix_path(stripped);
-            return Ok(SafePath::resolve(&self.root, &rel_posix)?);
+            let rel = strict_rel_path_to_posix(stripped, path)?;
+            return Ok(SafePath::resolve(&self.root, &rel)?);
         }
 
         if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name())
@@ -1417,8 +1526,8 @@ impl ContentStore {
         {
             let candidate = canonical_parent.join(file_name);
             if let Ok(stripped) = candidate.strip_prefix(&canonical_root) {
-                let rel_posix = posix_path(stripped);
-                return Ok(SafePath::resolve(&self.root, &rel_posix)?);
+                let rel = strict_rel_path_to_posix(stripped, path)?;
+                return Ok(SafePath::resolve(&self.root, &rel)?);
             }
         }
 
@@ -1558,7 +1667,7 @@ fn normalize_body_for_storage(body: Option<&str>) -> Option<String> {
     let raw = body?;
     let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
     let trimmed = normalized.trim_start_matches('\n').trim_end_matches('\n');
-    if trimmed.is_empty() {
+    if trimmed.trim().is_empty() {
         None
     } else {
         Some(format!("{trimmed}\n"))
@@ -1763,13 +1872,31 @@ fn serialize_global_yaml(
     Ok(rendered)
 }
 
-fn verify_file_etag(path: &Path, expected_etag: Option<&str>) -> Result<(), StoreError> {
+async fn verify_file_etag(path: &Path, expected_etag: Option<&str>) -> Result<(), StoreError> {
     let Some(expected) = expected_etag else {
         return Ok(());
     };
-    let actual = match std::fs::read(path) {
-        Ok(bytes) => Some(blake3::hash(&bytes).to_hex().to_string()),
-        Err(err) if err.kind() == ErrorKind::NotFound => None,
+    let path_owned = path.to_path_buf();
+    let expected_owned = expected.to_owned();
+    run_blocking_io(move || {
+        let actual = hash_file_bounded(&path_owned, MAX_ENTRY_FILE_BYTES as u64)?;
+        if actual.as_deref() != Some(expected_owned.as_str()) {
+            return Err(StoreError::EtagMismatch {
+                expected: expected_owned,
+                actual,
+            });
+        }
+        Ok(())
+    })
+    .await
+}
+
+fn hash_file_bounded(path: &Path, max_bytes: u64) -> Result<Option<String>, StoreError> {
+    use std::io::Read;
+
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(source) => {
             return Err(StoreError::Io {
                 path: path.to_path_buf(),
@@ -1777,11 +1904,126 @@ fn verify_file_etag(path: &Path, expected_etag: Option<&str>) -> Result<(), Stor
             });
         }
     };
-    if actual.as_deref() != Some(expected) {
-        return Err(StoreError::EtagMismatch {
-            expected: expected.to_owned(),
-            actual,
-        });
+
+    let mut hasher = blake3::Hasher::new();
+    let mut reader = file.take(max_bytes.saturating_add(1));
+    let mut buf = [0u8; 8192];
+    let mut total: u64 = 0;
+
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n as u64;
+                if total > max_bytes {
+                    return Err(StoreError::Io {
+                        path: path.to_path_buf(),
+                        source: std::io::Error::new(
+                            ErrorKind::InvalidData,
+                            format!(
+                                "file exceeds maximum ETag verification size of {max_bytes} bytes"
+                            ),
+                        ),
+                    });
+                }
+                hasher.update(&buf[..n]);
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(source) => {
+                return Err(StoreError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        }
+    }
+
+    Ok(Some(hasher.finalize().to_hex().to_string()))
+}
+
+fn strict_rel_path_to_posix(rel: &Path, original: &Path) -> Result<String, StoreError> {
+    let mut segments = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_str().ok_or_else(|| StoreError::InvalidInput {
+                    message: format!("path '{}' must be valid UTF-8", original.display()),
+                })?;
+                if s.contains('\0') {
+                    return Err(StoreError::SafePath(SafePathError::NullByte));
+                }
+                if s.contains('\\') {
+                    return Err(StoreError::SafePath(
+                        SafePathError::InvalidSeparatorOrPrefix {
+                            path: original.display().to_string(),
+                        },
+                    ));
+                }
+                segments.push(s);
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(StoreError::SafePath(SafePathError::PathTraversal {
+                    path: original.display().to_string(),
+                }));
+            }
+            Component::RootDir => {
+                return Err(StoreError::SafePath(SafePathError::AbsolutePath {
+                    path: original.display().to_string(),
+                }));
+            }
+            Component::Prefix(_) => {
+                return Err(StoreError::SafePath(
+                    SafePathError::InvalidSeparatorOrPrefix {
+                        path: original.display().to_string(),
+                    },
+                ));
+            }
+        }
+    }
+    if segments.is_empty() {
+        return Err(StoreError::SafePath(SafePathError::EmptyPath));
+    }
+    Ok(segments.join("/"))
+}
+
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(a), std::fs::metadata(b)) {
+            (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(ca), Ok(cb)) => ca == cb,
+            _ => false,
+        }
+    }
+}
+
+fn ensure_case_rename_on_disk(old_abs: &Path, desired_abs: &Path) -> Result<(), StoreError> {
+    if std::fs::canonicalize(desired_abs).ok().as_deref() == Some(desired_abs) {
+        return Ok(());
+    }
+    let _ = std::fs::rename(old_abs, desired_abs);
+    if std::fs::canonicalize(desired_abs).ok().as_deref() == Some(desired_abs) {
+        return Ok(());
+    }
+    if let Some(parent) = desired_abs.parent() {
+        let tmp = parent.join(format!(".tmp.case.{}", ulid::Ulid::new()));
+        if std::fs::rename(old_abs, &tmp).is_ok()
+            && let Err(source) = std::fs::rename(&tmp, desired_abs)
+        {
+            let _ = std::fs::rename(&tmp, old_abs);
+            return Err(StoreError::Io {
+                path: desired_abs.to_path_buf(),
+                source,
+            });
+        }
     }
     Ok(())
 }
@@ -1800,6 +2042,7 @@ fn remove_file_if_exists(path: &Path) -> Result<(), StoreError> {
 fn infer_collection_and_site_from_rel(
     rel: &Path,
     config: &StokeConfig,
+    collections: &HashMap<String, Arc<CollectionConfig>>,
 ) -> Option<(String, String)> {
     let parts: Vec<&str> = rel
         .components()
@@ -1816,7 +2059,14 @@ fn infer_collection_and_site_from_rel(
     let collection = parts[2].to_owned();
     let default_site = default_site_handle(config);
     match parts.len() {
-        4 => Some((collection, default_site)),
+        4 => {
+            let root_site = infer_root_fallback_site(
+                config,
+                collections.get(&collection).map(Arc::as_ref),
+                &default_site,
+            );
+            Some((collection, root_site))
+        }
         5 => {
             let site = parts[3];
             if config.site(site).is_some() {
@@ -1826,6 +2076,26 @@ fn infer_collection_and_site_from_rel(
             }
         }
         _ => None,
+    }
+}
+
+fn infer_root_fallback_site(
+    config: &StokeConfig,
+    collection: Option<&CollectionConfig>,
+    default_site: &str,
+) -> String {
+    let config_sites: Vec<String> = config.sites.iter().map(|s| s.handle.clone()).collect();
+    let active_sites: &[String] = match collection {
+        Some(col) if !col.sites.is_empty() => &col.sites,
+        _ => &config_sites,
+    };
+    if active_sites.iter().any(|s| s == default_site) {
+        default_site.to_owned()
+    } else {
+        active_sites
+            .first()
+            .cloned()
+            .unwrap_or_else(|| default_site.to_owned())
     }
 }
 
@@ -2458,13 +2728,410 @@ sections:
         // Delete event not recorded yet -> not suppressed
         assert!(!ring.is_self_echo_at(p, None, t0 + Duration::from_millis(300)));
 
-        // Record self-delete
+        // Record self-delete (supersedes prior hash_a record for the same path)
         ring.record_at(p, None, t0 + Duration::from_millis(350));
         assert!(ring.is_self_echo_at(p, None, t0 + Duration::from_millis(400)));
+        assert!(
+            !ring.is_self_echo_at(p, Some("hash_a"), t0 + Duration::from_millis(400)),
+            "newer delete record must supersede older write record for same path"
+        );
 
-        // Expired after TTL (> 5s)
-        assert!(!ring.is_self_echo_at(p, Some("hash_a"), t0 + Duration::from_secs(6)));
-        assert!(!ring.is_self_echo_at(p, None, t0 + Duration::from_secs(6)));
+        // Clearing path removes its echo record immediately
+        ring.clear_path(p);
+        assert!(!ring.is_self_echo_at(p, None, t0 + Duration::from_millis(410)));
         assert!(ring.is_empty());
+
+        // Re-record and verify expiration after TTL (> 5s)
+        ring.record_at(p, Some("hash_b".to_owned()), t0 + Duration::from_millis(420));
+        assert!(!ring.is_self_echo_at(p, Some("hash_b"), t0 + Duration::from_secs(6)));
+        assert!(ring.is_empty());
+    }
+
+    #[tokio::test]
+    async fn case_only_slug_rename_preserves_file_and_rejects_case_insensitive_collision() {
+        let dir = TempDir::new().unwrap();
+        // Use a collection without strict lowercase-only slug regex field so mixed-case slug
+        // can be exercised directly for case-only rename testing.
+        write(
+            dir.path(),
+            "blueprints/collections/notes/note.yaml",
+            r#"
+handle: note
+namespace: collections/notes
+title: Note
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+"#,
+        );
+        write(
+            dir.path(),
+            "content/collections/notes/collection.yaml",
+            "title: Notes\nroute: /notes/{slug}\ndefault_blueprint: collections/notes/note\n",
+        );
+
+        let store = ContentStore::open_from_disk(dir.path()).await.unwrap();
+
+        // 1. Create entry with mixed-case slug "Hello".
+        let mut create = UpsertEntryInput::new("notes", "Hello");
+        create.id = Some("note_case".to_owned());
+        create
+            .data
+            .insert("title".to_owned(), FieldValue::String("Hello V1".to_owned()));
+        let created = store.upsert_entry(create).await.unwrap();
+        assert_eq!(
+            created.source_path,
+            PathBuf::from("content/collections/notes/Hello.md")
+        );
+        assert!(dir.path().join(&created.source_path).is_file());
+
+        // 2. Different entry trying to use case-colliding slug "hello" MUST be rejected!
+        let mut colliding = UpsertEntryInput::new("notes", "hello");
+        colliding.id = Some("note_other".to_owned());
+        colliding
+            .data
+            .insert("title".to_owned(), FieldValue::String("Other".to_owned()));
+        let col_err = store.upsert_entry(colliding).await.unwrap_err();
+        assert!(
+            matches!(col_err, StoreError::AlreadyExists { kind: "entry_path", .. }),
+            "expected AlreadyExists for case-insensitive path collision, got: {col_err:?}"
+        );
+
+        // 3. Case-only rename on the SAME entry ("Hello" -> "hello") MUST preserve the file
+        //    on disk and in memory without deleting it!
+        let mut rename = UpsertEntryInput::new("notes", "hello");
+        rename.id = Some("note_case".to_owned());
+        rename.expected_etag = Some(created.content_hash.clone());
+        rename
+            .data
+            .insert("title".to_owned(), FieldValue::String("Hello V2".to_owned()));
+        let renamed = store.upsert_entry(rename).await.unwrap();
+        assert_eq!(
+            renamed.source_path,
+            PathBuf::from("content/collections/notes/hello.md")
+        );
+        let final_disk_path = dir.path().join("content/collections/notes/hello.md");
+        assert!(
+            final_disk_path.is_file(),
+            "case-only rename must NOT delete the newly written file"
+        );
+        let disk_contents = fs::read_to_string(&final_disk_path).unwrap();
+        assert!(disk_contents.contains("Hello V2"));
+        assert!(disk_contents.contains("slug: hello"));
+
+        // Verify exact on-disk filename casing matches "hello.md".
+        let canonical = fs::canonicalize(&final_disk_path).unwrap();
+        assert_eq!(
+            canonical.file_name().and_then(|n| n.to_str()),
+            Some("hello.md")
+        );
+
+        // 4. Step 7 rollback: if deleting a DIFFERENT old file fails (e.g., replaced by a dir),
+        //    the newly written target file must be rolled back and its echo cleared.
+        let mut rollback_seed = UpsertEntryInput::new("notes", "old-name");
+        rollback_seed.id = Some("note_rb".to_owned());
+        rollback_seed
+            .data
+            .insert("title".to_owned(), FieldValue::String("Rollback".to_owned()));
+        let seeded = store.upsert_entry(rollback_seed).await.unwrap();
+        let old_abs = dir.path().join(&seeded.source_path);
+        fs::remove_file(&old_abs).unwrap();
+        fs::create_dir(&old_abs).unwrap(); // Causes std::fs::remove_file(old_abs) to fail!
+
+        let mut fail_rename = UpsertEntryInput::new("notes", "new-name");
+        fail_rename.id = Some("note_rb".to_owned());
+        fail_rename
+            .data
+            .insert("title".to_owned(), FieldValue::String("Moved".to_owned()));
+        let rb_err = store.upsert_entry(fail_rename).await.unwrap_err();
+        assert!(matches!(rb_err, StoreError::Io { .. }));
+        assert!(
+            !dir.path().join("content/collections/notes/new-name.md").exists(),
+            "newly written target file must be rolled back when Step 7 fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn save_global_navigation_and_tree_ignore_untrusted_source_path_and_reload_rejects_traversal()
+    {
+        let dir = TempDir::new().unwrap();
+        seed_store_workspace(dir.path());
+        write(
+            dir.path(),
+            "config/stoke.yaml",
+            "brand:\n  name: Sentinel Brand\nsites:\n  - handle: default\n    name: Default\n    locale: en-US\n    url: http://localhost:3000\n    default: true\n",
+        );
+        let original_config = fs::read_to_string(dir.path().join("config/stoke.yaml")).unwrap();
+
+        let store = ContentStore::open_from_disk(dir.path()).await.unwrap();
+
+        // 1. save_global ignores malicious source_path and writes strictly to canonical path.
+        let mut g_data = IndexMap::new();
+        g_data.insert("title".to_owned(), FieldValue::String("Site".to_owned()));
+        let global = GlobalSet {
+            handle: "site".to_owned(),
+            site: "default".to_owned(),
+            title: Some("Site".to_owned()),
+            blueprint: "globals/site".to_owned(),
+            updated_at: Utc::now(),
+            data: g_data,
+            source_path: PathBuf::from("config/stoke.yaml"),
+            content_hash: String::new(),
+        };
+        let saved_g = store.save_global(global, None).await.unwrap();
+        assert_eq!(saved_g.source_path, PathBuf::from("content/globals/site.yaml"));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("config/stoke.yaml")).unwrap(),
+            original_config
+        );
+
+        // 2. save_navigation ignores malicious source_path ("../escape.yaml").
+        let nav = NavTree {
+            handle: "main".to_owned(),
+            site: "default".to_owned(),
+            title: Some("Main".to_owned()),
+            max_depth: Some(2),
+            tree: vec![],
+            source_path: PathBuf::from("../escape.yaml"),
+            content_hash: String::new(),
+        };
+        let saved_n = store.save_navigation(nav, None).await.unwrap();
+        assert_eq!(
+            saved_n.source_path,
+            PathBuf::from("content/trees/navigations/main.yaml")
+        );
+        assert!(!dir.path().join("escape.yaml").exists());
+
+        // 3. save_tree ignores malicious source_path ("config/stoke.yaml").
+        let tree = CollectionTree {
+            collection: "articles".to_owned(),
+            site: "default".to_owned(),
+            tree: vec![],
+            source_path: PathBuf::from("config/stoke.yaml"),
+            content_hash: String::new(),
+        };
+        let saved_t = store.save_tree(tree, None).await.unwrap();
+        assert_eq!(
+            saved_t.source_path,
+            PathBuf::from("content/trees/collections/articles.yaml")
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("config/stoke.yaml")).unwrap(),
+            original_config
+        );
+
+        // 4. reload_entry_file rejects traversal paths strictly with StoreError::SafePath.
+        let traversal_err = store
+            .reload_entry_file(Path::new("../content/collections/articles/hello.md"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                traversal_err,
+                StoreError::SafePath(SafePathError::PathTraversal { .. })
+            ),
+            "expected SafePathError::PathTraversal, got: {traversal_err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn blueprint_without_slug_supports_read_modify_write_upsert_with_entry_data() {
+        let dir = TempDir::new().unwrap();
+        write(
+            dir.path(),
+            "blueprints/collections/docs/doc.yaml",
+            r#"
+handle: doc
+namespace: collections/docs
+title: Doc
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+"#,
+        );
+        write(
+            dir.path(),
+            "content/collections/docs/collection.yaml",
+            "title: Docs\nroute: /docs/{slug}\ndefault_blueprint: collections/docs/doc\n",
+        );
+
+        let store = ContentStore::open_from_disk(dir.path()).await.unwrap();
+
+        // Create entry via upsert_entry
+        let mut create = UpsertEntryInput::new("docs", "getting-started");
+        create.id = Some("doc_1".to_owned());
+        create.data.insert(
+            "title".to_owned(),
+            FieldValue::String("Getting Started".to_owned()),
+        );
+        let created = store.upsert_entry(create).await.unwrap();
+        assert!(store.load().validation_issues.is_empty());
+
+        // Reopen from disk so FilesystemLoader loads frontmatter `slug` into `entry.data`
+        let reopened = ContentStore::open_from_disk(dir.path()).await.unwrap();
+        assert!(
+            reopened.load().validation_issues.is_empty(),
+            "unexpected validation issues after reload: {:#?}",
+            reopened.load().validation_issues
+        );
+        let loaded = reopened.load().entry("doc_1").unwrap().clone();
+        assert!(
+            loaded.data.contains_key("slug"),
+            "FilesystemLoader preserves frontmatter slug in entry.data"
+        );
+
+        // Read-modify-write passing loaded `entry.data` back into `upsert_entry` MUST succeed!
+        let mut update = UpsertEntryInput::new("docs", &loaded.slug);
+        update.id = Some(loaded.id.clone());
+        update.expected_etag = Some(loaded.content_hash.clone());
+        update.data = loaded.data.clone();
+        update.data.insert(
+            "title".to_owned(),
+            FieldValue::String("Getting Started (Updated)".to_owned()),
+        );
+        let updated = reopened.upsert_entry(update).await.unwrap();
+        assert_eq!(updated.id, created.id);
+        assert!(reopened.load().validation_issues.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reload_entry_file_infers_collection_root_fallback_site_when_default_site_excluded() {
+        let dir = TempDir::new().unwrap();
+        write(
+            dir.path(),
+            "config/stoke.yaml",
+            r#"
+brand:
+  name: MultiSite
+sites:
+  - handle: en
+    name: English
+    locale: en-US
+    url: https://example.com
+    default: true
+  - handle: fr
+    name: French
+    locale: fr-FR
+    url: https://example.com/fr
+    default: false
+"#,
+        );
+        write(
+            dir.path(),
+            "content/collections/french_only/collection.yaml",
+            "title: French Only\nroute: /fr/{slug}\nsites:\n  - fr\n",
+        );
+        write(
+            dir.path(),
+            "content/collections/french_only/bonjour.md",
+            "---\nid: fr_1\ntitle: Bonjour\nslug: bonjour\nstatus: published\n---\n",
+        );
+
+        let store = ContentStore::open_from_disk(dir.path()).await.unwrap();
+        assert_eq!(store.load().entry("fr_1").unwrap().site, "fr");
+
+        // Externally modify the root-level file and incrementally reload it.
+        write(
+            dir.path(),
+            "content/collections/french_only/bonjour.md",
+            "---\nid: fr_1\ntitle: Bonjour V2\nslug: bonjour\nstatus: published\n---\n",
+        );
+        let evt = store
+            .reload_entry_file(Path::new("content/collections/french_only/bonjour.md"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            evt,
+            StoreEvent::EntryUpserted {
+                ref entry_id,
+                ref site,
+                ..
+            } if entry_id == "fr_1" && site == "fr"
+        ));
+        assert_eq!(store.load().entry("fr_1").unwrap().site, "fr");
+    }
+
+    #[tokio::test]
+    async fn upsert_entry_rejects_site_change_and_keeps_yaml_extension_on_whitespace_body() {
+        let dir = TempDir::new().unwrap();
+        write(
+            dir.path(),
+            "config/stoke.yaml",
+            r#"
+brand:
+  name: MultiSite
+sites:
+  - handle: en
+    name: English
+    locale: en-US
+    url: https://example.com
+    default: true
+  - handle: fr
+    name: French
+    locale: fr-FR
+    url: https://example.com/fr
+    default: false
+"#,
+        );
+        write(
+            dir.path(),
+            "content/collections/items/collection.yaml",
+            "title: Items\nroute: /{site}/items/{slug}\n",
+        );
+        write(
+            dir.path(),
+            "content/collections/items/en/widget.yaml",
+            "id: item_1\ntitle: Widget\nslug: widget\nstatus: published\n",
+        );
+
+        let store = ContentStore::open_from_disk(dir.path()).await.unwrap();
+        let initial = store.load().entry("item_1").unwrap().clone();
+        assert_eq!(initial.site, "en");
+        assert_eq!(
+            initial.source_path,
+            PathBuf::from("content/collections/items/en/widget.yaml")
+        );
+
+        // 1. Attempting to move existing entry to a different site MUST fail with InvalidInput.
+        let mut move_site = UpsertEntryInput::new("items", "widget");
+        move_site.id = Some("item_1".to_owned());
+        move_site.site = Some("fr".to_owned());
+        move_site
+            .data
+            .insert("title".to_owned(), FieldValue::String("Widget FR".to_owned()));
+        let site_err = store.upsert_entry(move_site).await.unwrap_err();
+        assert!(
+            matches!(site_err, StoreError::InvalidInput { .. }),
+            "expected InvalidInput when changing site on existing entry, got: {site_err:?}"
+        );
+
+        // 2. Updating a .yaml entry with whitespace-only body_markdown MUST keep .yaml extension.
+        let mut ws_update = UpsertEntryInput::new("items", "widget");
+        ws_update.id = Some("item_1".to_owned());
+        ws_update.site = Some("en".to_owned());
+        ws_update.body_markdown = Some("  ".to_owned());
+        ws_update.data.insert(
+            "title".to_owned(),
+            FieldValue::String("Widget Updated".to_owned()),
+        );
+        let updated = store.upsert_entry(ws_update).await.unwrap();
+        assert_eq!(
+            updated.source_path,
+            PathBuf::from("content/collections/items/en/widget.yaml")
+        );
+        assert!(updated.body_markdown.is_none());
+        assert!(dir.path().join("content/collections/items/en/widget.yaml").is_file());
+        assert!(!dir.path().join("content/collections/items/en/widget.md").exists());
     }
 }

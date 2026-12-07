@@ -91,32 +91,64 @@ impl ContentGraph {
         config.validate()?;
         let root_path = root.as_ref().to_path_buf();
 
-        // 1. Load Blueprints, Fieldsets, and Global Blocks (tolerating missing schema dirs).
-        let registry = BlueprintRegistry::load_from_disk(&root_path)?;
+        // 1. Load Blueprints, Fieldsets, Global Blocks, and Collection configs off the async runtime.
+        let phase1_root = root_path.clone();
+        let (registry, collections) = run_blocking(move || {
+            let registry = BlueprintRegistry::load_from_disk(&phase1_root)?;
+            let collections = load_collections_from_disk(&phase1_root)?;
+            Ok((registry, collections))
+        })
+        .await?;
 
-        // 2. Scan `content/collections/*/collection.yaml` and load entries via `loader`.
-        let collections = load_collections_from_disk(&root_path)?;
+        // 2. Load entries via `loader`, recording diagnostics instead of silently overwriting duplicate IDs.
         let mut collection_handles: Vec<&String> = collections.keys().collect();
         collection_handles.sort();
 
         let mut entries_by_id: HashMap<String, Arc<Entry>> = HashMap::new();
+        let mut duplicate_id_issues: Vec<ValidationDiagnostic> = Vec::new();
         for handle in collection_handles {
             let cfg = &collections[handle];
             let loaded_entries = loader.load_collection(cfg).await?;
             for entry in loaded_entries {
-                entries_by_id.insert(entry.id.clone(), Arc::new(entry));
+                if let Some(existing) = entries_by_id.get(&entry.id) {
+                    let duplicate_file = posix_path(&entry.source_path);
+                    let existing_file = posix_path(&existing.source_path);
+                    if duplicate_file != existing_file {
+                        duplicate_id_issues.push(ValidationDiagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            category: DiagnosticCategory::Reference,
+                            file: duplicate_file,
+                            field_path: Some("meta.id".to_owned()),
+                            rule: "duplicate_entry_id".to_owned(),
+                            expected: "Unique entry ID across all collections and sites".to_owned(),
+                            actual: truncate_actual(&entry.id),
+                            message: format!(
+                                "Duplicate entry ID '{}' collides with existing entry loaded from '{existing_file}'.",
+                                entry.id
+                            ),
+                            fix_hint: format!(
+                                "Assign a unique 'id' to this entry so it does not collide with '{existing_file}'."
+                            ),
+                        });
+                    }
+                } else {
+                    entries_by_id.insert(entry.id.clone(), Arc::new(entry));
+                }
             }
         }
 
-        // 3. Scan `content/trees/collections/[{site}/]{handle}.yaml`.
-        let trees = load_collection_trees_from_disk(&root_path, &config)?;
-
-        // 4. Scan `content/taxonomies/*/taxonomy.yaml` and term files.
-        let (taxonomies, terms_by_id) = load_taxonomies_and_terms_from_disk(&root_path, &config)?;
-
-        // 5. Scan `content/globals/[{site}/]{handle}.yaml` and `content/trees/navigations/[{site}/]{handle}.yaml`.
-        let globals = load_globals_from_disk(&root_path, &config)?;
-        let navigations = load_navigations_from_disk(&root_path, &config)?;
+        // 3. Scan trees, taxonomies/terms, globals, and navigations off the async runtime.
+        let phase3_root = root_path.clone();
+        let phase3_config = config.clone();
+        let (trees, taxonomies, terms_by_id, globals, navigations) = run_blocking(move || {
+            let trees = load_collection_trees_from_disk(&phase3_root, &phase3_config)?;
+            let (taxonomies, terms_by_id) =
+                load_taxonomies_and_terms_from_disk(&phase3_root, &phase3_config)?;
+            let globals = load_globals_from_disk(&phase3_root, &phase3_config)?;
+            let navigations = load_navigations_from_disk(&phase3_root, &phase3_config)?;
+            Ok((trees, taxonomies, terms_by_id, globals, navigations))
+        })
+        .await?;
 
         let mut graph = Self {
             generation: 1,
@@ -140,6 +172,19 @@ impl ContentGraph {
         };
 
         graph.rebuild_indexes_and_validation();
+        if !duplicate_id_issues.is_empty() {
+            let mut seen: HashSet<(String, Option<String>, String)> = graph
+                .validation_issues
+                .iter()
+                .map(|d| (d.file.clone(), d.field_path.clone(), d.rule.clone()))
+                .collect();
+            for diag in duplicate_id_issues {
+                let key = (diag.file.clone(), diag.field_path.clone(), diag.rule.clone());
+                if seen.insert(key) {
+                    graph.validation_issues.push(diag);
+                }
+            }
+        }
         Ok(graph)
     }
 
@@ -993,9 +1038,13 @@ impl ContentGraph {
 
                 if entry.origin_id.is_some() && !lineage_has_errors {
                     let effective = self.build_effective_data_for_validation(entry, bp);
-                    issues.extend(validate_data(bp, &effective, &ctx));
+                    issues.extend(self.validate_entry_data_against_blueprint(bp, &effective, &ctx));
                 } else {
-                    issues.extend(validate_data(bp, &entry.data, &ctx));
+                    issues.extend(self.validate_entry_data_against_blueprint(
+                        bp,
+                        &entry.data,
+                        &ctx,
+                    ));
                 }
             }
         }
@@ -1157,6 +1206,33 @@ impl ContentGraph {
         }
 
         has_error
+    }
+
+    /// Returns `true` if `blueprint` resolves a field with the given `handle`.
+    pub(crate) fn blueprint_declares_field(&self, blueprint: &Blueprint, handle: &str) -> bool {
+        blueprint
+            .resolve_fields(&self.fieldsets, &self.blocks)
+            .map(|resolved| resolved.iter().any(|rf| rf.field.handle == handle))
+            .unwrap_or(false)
+    }
+
+    /// Validates entry `data` against `blueprint`, omitting the envelope-persisted `"slug"` key
+    /// when `blueprint` does not explicitly declare a `"slug"` field (preventing spurious
+    /// `unknown_field` errors on disk round-trips while keeping `"slug"` validation intact when
+    /// the blueprint declares `"slug"`).
+    pub(crate) fn validate_entry_data_against_blueprint(
+        &self,
+        blueprint: &Blueprint,
+        data: &IndexMap<String, FieldValue>,
+        ctx: &ValidationContext<'_>,
+    ) -> Vec<ValidationDiagnostic> {
+        if data.contains_key("slug") && !self.blueprint_declares_field(blueprint, "slug") {
+            let mut filtered = data.clone();
+            filtered.shift_remove("slug");
+            validate_data(blueprint, &filtered, ctx)
+        } else {
+            validate_data(blueprint, data, ctx)
+        }
     }
 
     /// Builds an effective merged data map for validating a localized entry (`origin_id.is_some()`),
@@ -1639,6 +1715,27 @@ fn substitute_term_route(pattern: &str, term: &Term) -> String {
     normalize_uri(&substituted)
 }
 
+async fn run_blocking<F, T>(f: F) -> Result<T, StoreError>
+where
+    F: FnOnce() -> Result<T, StoreError> + Send + 'static,
+    T: Send + 'static,
+{
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::task::spawn_blocking(f)
+            .await
+            .map_err(|err| StoreError::Io {
+                path: PathBuf::new(),
+                source: std::io::Error::other(format!("blocking graph load task failed: {err}")),
+            })?
+    } else {
+        f()
+    }
+}
+
+/// Converts an already-validated workspace-relative path to a forward-slash POSIX string.
+///
+/// Never call this on untrusted caller paths before [`SafePath::resolve`] validation because it
+/// only collects [`Component::Normal`] segments.
 pub(crate) fn posix_path(path: &Path) -> String {
     let mut parts = Vec::new();
     for comp in path.components() {
@@ -2532,5 +2629,89 @@ sections:
 
         assert!(graph.validation_issues.iter().any(|d| d.rule == "tree_missing_entry"));
         assert!(graph.validation_issues.iter().any(|d| d.rule == "duplicate_uri"));
+    }
+
+    #[tokio::test]
+    async fn blueprint_without_slug_field_passes_build_validation_with_zero_errors() {
+        let dir = TempDir::new().unwrap();
+        write(
+            dir.path(),
+            "blueprints/collections/notes/note.yaml",
+            r#"
+handle: note
+namespace: collections/notes
+title: Note
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+"#,
+        );
+        write(
+            dir.path(),
+            "content/collections/notes/collection.yaml",
+            "title: Notes\nroute: /notes/{slug}\ndefault_blueprint: collections/notes/note\n",
+        );
+        write(
+            dir.path(),
+            "content/collections/notes/hello-note.md",
+            "---\nid: note_1\nblueprint: collections/notes/note\ntitle: Hello Note\nslug: hello-note\nstatus: published\n---\n\nNote body.\n",
+        );
+
+        let graph = ContentGraph::build(dir.path(), StokeConfig::default())
+            .await
+            .unwrap();
+
+        assert!(
+            graph.validation_issues.is_empty(),
+            "expected zero diagnostics when blueprint omits explicit slug field, got: {:#?}",
+            graph.validation_issues
+        );
+        let note = graph.entry("note_1").unwrap();
+        assert_eq!(note.slug, "hello-note");
+    }
+
+    #[tokio::test]
+    async fn duplicate_entry_id_across_two_files_emits_diagnostic_without_overwriting() {
+        let dir = TempDir::new().unwrap();
+        write(
+            dir.path(),
+            "content/collections/articles/collection.yaml",
+            "title: Articles\nroute: /articles/{slug}\n",
+        );
+        write(
+            dir.path(),
+            "content/collections/articles/a-first.md",
+            "---\nid: dup_id\ntitle: First\nslug: first\nstatus: published\n---\n",
+        );
+        write(
+            dir.path(),
+            "content/collections/articles/b-second.md",
+            "---\nid: dup_id\ntitle: Second\nslug: second\nstatus: published\n---\n",
+        );
+
+        let graph = ContentGraph::build(dir.path(), StokeConfig::default())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            graph.entry("dup_id").unwrap().slug,
+            "first",
+            "first deterministic entry should not be silently overwritten"
+        );
+        assert!(
+            graph.validation_issues.iter().any(|d| {
+                d.severity == DiagnosticSeverity::Error
+                    && d.category == DiagnosticCategory::Reference
+                    && d.rule == "duplicate_entry_id"
+                    && d.file == "content/collections/articles/b-second.md"
+            }),
+            "expected duplicate_entry_id diagnostic, got: {:#?}",
+            graph.validation_issues
+        );
     }
 }

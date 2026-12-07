@@ -370,20 +370,16 @@ impl<'a> Augmenter<'a> {
 
     /// Hydrates an [`AssetRef`] for `raw_path` on `disk`, safely reading optional
     /// `.meta/<filename>.yaml` sidecar metadata via [`SafePath`].
+    ///
+    /// Rejects path traversal (`..`), leading `/`, backslashes, Windows drive prefixes,
+    /// control characters, and escaping symlinks before constructing `AssetRef.url`.
     #[must_use]
     pub fn resolve_asset(&self, disk: &str, raw_path: &str) -> AssetRef {
-        let clean_path = raw_path.trim().trim_start_matches('/').to_owned();
         let disk_settings = self.graph.config.storage.disks.get(disk);
-
         let url_prefix = disk_settings
             .and_then(|d| d.url.as_deref())
             .unwrap_or("/assets")
             .trim_end_matches('/');
-        let url = if clean_path.is_empty() {
-            url_prefix.to_owned()
-        } else {
-            format!("{url_prefix}/{clean_path}")
-        };
 
         let disk_root_rel = if let Some(settings) = disk_settings {
             if settings.driver == "local" {
@@ -397,17 +393,56 @@ impl<'a> Augmenter<'a> {
             None
         };
 
-        let sidecar = disk_root_rel
-            .and_then(|root_rel| read_asset_sidecar(&self.graph.root, root_rel, &clean_path))
-            .unwrap_or_default();
+        let Some(safe_rel_path) = sanitize_asset_relative_path(raw_path) else {
+            return AssetRef {
+                disk: disk.to_owned(),
+                path: String::new(),
+                url: String::new(),
+                alt: None,
+                caption: None,
+                width: None,
+                height: None,
+                mime_type: None,
+                focal_point: None,
+            };
+        };
 
+        // When a local disk root exists on disk, also verify through `SafePath` to catch
+        // any escaping symlinks before building the public URL or reading sidecar metadata.
+        let mut sidecar = AssetSidecarMeta::default();
+        if let Some(root_rel) = disk_root_rel
+            && let Ok(disk_safe) = SafePath::resolve(&self.graph.root, root_rel)
+        {
+            match SafePath::resolve(disk_safe.as_path(), &safe_rel_path) {
+                Ok(asset_safe) => {
+                    if let Some(meta) = read_asset_sidecar_from_safe(&disk_safe, &asset_safe) {
+                        sidecar = meta;
+                    }
+                }
+                Err(_) => {
+                    return AssetRef {
+                        disk: disk.to_owned(),
+                        path: String::new(),
+                        url: String::new(),
+                        alt: None,
+                        caption: None,
+                        width: None,
+                        height: None,
+                        mime_type: None,
+                        focal_point: None,
+                    };
+                }
+            }
+        }
+
+        let url = format!("{url_prefix}/{safe_rel_path}");
         let mime_type = sidecar
             .mime_type
-            .or_else(|| infer_mime_from_extension(Path::new(&clean_path)));
+            .or_else(|| infer_mime_from_extension(Path::new(&safe_rel_path)));
 
         AssetRef {
             disk: disk.to_owned(),
-            path: clean_path,
+            path: safe_rel_path,
             url,
             alt: sidecar.alt,
             caption: sidecar.caption,
@@ -907,17 +942,49 @@ struct AssetSidecarMeta {
     focal_point: Option<(f64, f64)>,
 }
 
-fn read_asset_sidecar(
-    workspace_root: &Path,
-    disk_root_rel: &str,
-    clean_asset_path: &str,
-) -> Option<AssetSidecarMeta> {
-    if clean_asset_path.is_empty() {
+/// Validates and normalizes an untrusted asset path into safe POSIX relative segments.
+///
+/// Rejects empty paths, control characters, backslashes, leading `/`, absolute paths,
+/// parent traversal (`..`), and Windows drive/ADS `:` characters.
+fn sanitize_asset_relative_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(char::is_control)
+        || Path::new(trimmed).is_absolute()
+    {
         return None;
     }
 
-    let disk_safe = SafePath::resolve(workspace_root, disk_root_rel).ok()?;
-    let asset_safe = SafePath::resolve(disk_safe.as_path(), clean_asset_path).ok()?;
+    let mut segments = Vec::new();
+    for component in Path::new(trimmed).components() {
+        match component {
+            std::path::Component::Normal(seg) => {
+                let s = seg.to_str()?;
+                if s.is_empty() || s.contains(':') {
+                    return None;
+                }
+                segments.push(s);
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return None,
+        }
+    }
+
+    if segments.is_empty() {
+        return None;
+    }
+
+    Some(segments.join("/"))
+}
+
+fn read_asset_sidecar_from_safe(
+    disk_safe: &SafePath,
+    asset_safe: &SafePath,
+) -> Option<AssetSidecarMeta> {
     let rel = asset_safe.relative();
     let file_name = rel.file_name()?.to_str()?;
 
@@ -1667,9 +1734,30 @@ status: published
             other => panic!("expected Link, got {other:?}"),
         }
 
-        // Unsafe path traversal in asset resolution never reads outside disk root and never panics
-        let unsafe_asset = augmenter.resolve_asset("public", "../../etc/passwd");
-        assert!(unsafe_asset.alt.is_none());
-        assert!(unsafe_asset.width.is_none());
+        // Unsafe path traversal in asset resolution never reads outside disk root,
+        // never leaks raw `..` into `AssetRef.url`, and never panics.
+        for malicious in [
+            "../../etc/passwd",
+            "/etc/passwd",
+            "heroes/../../../etc/passwd",
+            "heroes\\..\\secret.png",
+            "heroes/bad\0name.png",
+            "heroes/bad\nname.png",
+            "C:/Windows/win.ini",
+        ] {
+            let unsafe_asset = augmenter.resolve_asset("public", malicious);
+            assert!(
+                !unsafe_asset.url.contains(".."),
+                "AssetRef.url must never contain '..' for {malicious:?}, got {:?}",
+                unsafe_asset.url
+            );
+            assert_eq!(
+                unsafe_asset.url, "",
+                "unsafe asset path {malicious:?} must produce empty url"
+            );
+            assert_eq!(unsafe_asset.path, "");
+            assert!(unsafe_asset.alt.is_none());
+            assert!(unsafe_asset.width.is_none());
+        }
     }
 }

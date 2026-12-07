@@ -1,6 +1,7 @@
 //! SQLite FTS5 (`porter unicode61`) full-text search backend with BM25 ranking,
 //! transactional upserts, XSS-safe `<mark>` snippets, and reactive [`StoreEvent`] sync.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use sqlx::sqlite::SqlitePoolOptions;
@@ -10,9 +11,10 @@ use tokio::sync::broadcast;
 use crate::models::Entry;
 use crate::search::{
     BoxFuture, SearchError, SearchHit, SearchIndex, build_fts5_match_query,
-    extract_searchable_entry_fields, sanitize_search_tokens, sanitize_snippet_with_sentinels,
+    extract_searchable_entry_fields, extract_searchable_entry_fields_in_graph,
+    sanitize_search_tokens, sanitize_snippet_with_sentinels, strip_control_chars,
 };
-use crate::store::{ContentGraph, ContentStore, StoreEvent};
+use crate::store::{ContentGraph, ContentStore, MAX_LINEAGE_HOPS, StoreEvent};
 
 /// Exact FTS5 virtual table DDL matching `database/migrations/2026_12_03_000006_create_content_fts5.rs`.
 const CREATE_CONTENT_FTS_SQL: &str = "CREATE VIRTUAL TABLE IF NOT EXISTS content_fts USING fts5(\
@@ -79,6 +81,49 @@ impl SqliteFts5Search {
         Ok(())
     }
 
+    async fn upsert_fts_row(
+        &self,
+        entry: &Entry,
+        title: &str,
+        body_text: &str,
+    ) -> Result<(), SearchError> {
+        let clean_slug = strip_control_chars(&entry.slug);
+        let mut tx = self.pool.begin().await?;
+
+        sqlx::query("DELETE FROM content_fts WHERE entry_id = ?1 AND site = ?2")
+            .bind(&entry.id)
+            .bind(&entry.site)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query(
+            "INSERT INTO content_fts (entry_id, collection, site, title, slug, body_text) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .bind(&entry.id)
+        .bind(&entry.collection)
+        .bind(&entry.site)
+        .bind(title)
+        .bind(&clean_slug)
+        .bind(body_text)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Inserts or replaces a single entry's full-text document using multi-site field and body
+    /// inheritance resolved against `graph`.
+    pub async fn index_entry_in_graph(
+        &self,
+        entry: &Entry,
+        graph: &ContentGraph,
+    ) -> Result<(), SearchError> {
+        let (title, body_text) = extract_searchable_entry_fields_in_graph(entry, graph);
+        self.upsert_fts_row(entry, &title, &body_text).await
+    }
+
     /// Applies a single [`StoreEvent`] to the FTS5 index using the latest snapshot from `store`.
     pub async fn apply_store_event(
         &self,
@@ -89,7 +134,24 @@ impl SqliteFts5Search {
             StoreEvent::EntryUpserted { entry_id, site, .. } => {
                 let graph = store.load();
                 if let Some(entry) = graph.entry(entry_id) {
-                    self.index_entry(entry).await
+                    self.index_entry_in_graph(entry, &graph).await?;
+
+                    // Re-index any localized entries whose `origin_id` lineage includes `entry_id`.
+                    let mut descendant_ids: Vec<&String> = graph
+                        .entries_by_id
+                        .iter()
+                        .filter(|(id, candidate)| {
+                            id.as_str() != entry_id && entry_inherits_from(&graph, candidate, entry_id)
+                        })
+                        .map(|(id, _)| id)
+                        .collect();
+                    descendant_ids.sort();
+                    for desc_id in descendant_ids {
+                        if let Some(desc_entry) = graph.entry(desc_id) {
+                            self.index_entry_in_graph(desc_entry, &graph).await?;
+                        }
+                    }
+                    Ok(())
                 } else {
                     self.remove_entry(entry_id, Some(site)).await
                 }
@@ -97,12 +159,11 @@ impl SqliteFts5Search {
             StoreEvent::EntryDeleted { entry_id, site, .. } => {
                 self.remove_entry(entry_id, Some(site)).await
             }
-            StoreEvent::GraphReloaded { .. } => {
+            StoreEvent::GraphReloaded { .. } | StoreEvent::BlueprintSaved { .. } => {
                 let graph = store.load();
                 self.rebuild_all(&graph).await
             }
-            StoreEvent::BlueprintSaved { .. }
-            | StoreEvent::CollectionSaved { .. }
+            StoreEvent::CollectionSaved { .. }
             | StoreEvent::GlobalSaved { .. }
             | StoreEvent::NavigationSaved { .. }
             | StoreEvent::TreeSaved { .. } => Ok(()),
@@ -156,29 +217,7 @@ impl SearchIndex for SqliteFts5Search {
     fn index_entry<'a>(&'a self, entry: &'a Entry) -> BoxFuture<'a, Result<(), SearchError>> {
         Box::pin(async move {
             let (title, body_text) = extract_searchable_entry_fields(entry);
-            let mut tx = self.pool.begin().await?;
-
-            sqlx::query("DELETE FROM content_fts WHERE entry_id = ?1 AND site = ?2")
-                .bind(&entry.id)
-                .bind(&entry.site)
-                .execute(&mut *tx)
-                .await?;
-
-            sqlx::query(
-                "INSERT INTO content_fts (entry_id, collection, site, title, slug, body_text) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )
-            .bind(&entry.id)
-            .bind(&entry.collection)
-            .bind(&entry.site)
-            .bind(&title)
-            .bind(&entry.slug)
-            .bind(&body_text)
-            .execute(&mut *tx)
-            .await?;
-
-            tx.commit().await?;
-            Ok(())
+            self.upsert_fts_row(entry, &title, &body_text).await
         })
     }
 
@@ -219,7 +258,8 @@ impl SearchIndex for SqliteFts5Search {
 
             for id in entry_ids {
                 if let Some(entry) = graph.entries_by_id.get(id) {
-                    let (title, body_text) = extract_searchable_entry_fields(entry);
+                    let (title, body_text) = extract_searchable_entry_fields_in_graph(entry, graph);
+                    let clean_slug = strip_control_chars(&entry.slug);
                     sqlx::query(
                         "INSERT INTO content_fts (entry_id, collection, site, title, slug, body_text) \
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -228,7 +268,7 @@ impl SearchIndex for SqliteFts5Search {
                     .bind(&entry.collection)
                     .bind(&entry.site)
                     .bind(&title)
-                    .bind(&entry.slug)
+                    .bind(&clean_slug)
                     .bind(&body_text)
                     .execute(&mut *tx)
                     .await?;
@@ -288,6 +328,30 @@ impl SearchIndex for SqliteFts5Search {
             Ok(hits)
         })
     }
+}
+
+fn entry_inherits_from(graph: &ContentGraph, candidate: &Entry, ancestor_id: &str) -> bool {
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut current = candidate;
+    visited.insert(current.id.as_str());
+
+    for _ in 0..MAX_LINEAGE_HOPS {
+        let Some(oid) = current.origin_id.as_deref() else {
+            return false;
+        };
+        if oid == ancestor_id {
+            return true;
+        }
+        if !visited.insert(oid) {
+            return false;
+        }
+        let Some(parent) = graph.entries_by_id.get(oid) else {
+            return false;
+        };
+        current = parent.as_ref();
+    }
+
+    false
 }
 
 #[cfg(test)]
@@ -609,5 +673,261 @@ sections:
         assert!(search.search("broadcast", None, None, 5).await.unwrap().is_empty());
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn strips_control_bytes_so_literal_sentinels_cannot_forge_mark_tags() {
+        let search = SqliteFts5Search::in_memory().await.unwrap();
+
+        let entry = make_entry(
+            "e-ctrl",
+            "articles",
+            "en",
+            "clean\u{0002}spoofed\u{0003}-slug\x7F",
+            "Title \u{0002}spoofed\u{0003}\x07 Header",
+            "Matching sentineltest with \u{0002}spoofed\u{0003} and unbalanced \u{0002}dangling\x00 text.",
+        );
+        search.index_entry(&entry).await.unwrap();
+
+        let hits = search
+            .search("sentineltest", Some("articles"), Some("en"), 10)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        let hit = &hits[0];
+
+        assert!(
+            hit.snippet.contains("<mark>sentineltest</mark>"),
+            "real match should still be highlighted: {}",
+            hit.snippet
+        );
+        assert!(
+            !hit.snippet.contains("<mark>spoofed</mark>"),
+            "literal \\u{{0002}}/\\u{{0003}} must never forge <mark> tags: {}",
+            hit.snippet
+        );
+        assert!(
+            !hit.snippet.contains("<mark>dangling"),
+            "literal \\u{{0002}} must never inject an unbalanced <mark> tag: {}",
+            hit.snippet
+        );
+        assert_eq!(
+            hit.snippet.matches("<mark>").count(),
+            hit.snippet.matches("</mark>").count(),
+            "snippet <mark> tags must always be balanced: {}",
+            hit.snippet
+        );
+        assert!(!hit.title.contains('\u{0002}') && !hit.title.contains('\u{0003}') && !hit.title.contains('\x07'));
+        assert!(!hit.slug.contains('\u{0002}') && !hit.slug.contains('\u{0003}') && !hit.slug.contains('\x7F'));
+    }
+
+    #[tokio::test]
+    async fn indexes_multisite_inherited_fields_and_rebuilds_on_blueprint_saved() {
+        use crate::config::SiteConfig;
+        use crate::schema::Blueprint;
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+
+        write_file(
+            root,
+            "blueprints/collections/articles/article.yaml",
+            r#"handle: article
+namespace: collections/articles
+title: Article
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+        localizable: true
+      - handle: tagline
+        display: Tagline
+        type: text
+        localizable: false
+      - handle: summary
+        display: Summary
+        type: text
+        localizable: true
+"#,
+        );
+        write_file(
+            root,
+            "content/collections/articles/collection.yaml",
+            "title: Articles\nroute: /articles/{slug}\ndefault_blueprint: collections/articles/article\nsites:\n  - en\n  - fr\n",
+        );
+        write_file(
+            root,
+            "content/collections/articles/origin.md",
+            r#"---
+id: art-en
+title: English Origin
+slug: origin
+status: published
+tagline: SharedOriginTagline
+summary: CanonicalOriginSummary
+---
+InheritedOriginBodyPhrase from English origin.
+"#,
+        );
+        write_file(
+            root,
+            "content/collections/articles/fr/origin-fr.md",
+            r#"---
+id: art-fr
+origin_id: art-en
+title: Origine Francaise
+slug: origin-fr
+status: published
+summary: LocalFrenchOnlySummary
+---
+"#,
+        );
+
+        let config = StokeConfig {
+            sites: vec![
+                SiteConfig {
+                    handle: "en".to_owned(),
+                    name: "English".to_owned(),
+                    locale: "en".to_owned(),
+                    url_prefix: "/".to_owned(),
+                    url: "https://example.com".to_owned(),
+                    default: true,
+                    fallback_site: None,
+                },
+                SiteConfig {
+                    handle: "fr".to_owned(),
+                    name: "French".to_owned(),
+                    locale: "fr".to_owned(),
+                    url_prefix: "/fr".to_owned(),
+                    url: "https://example.com".to_owned(),
+                    default: false,
+                    fallback_site: Some("en".to_owned()),
+                },
+            ],
+            ..StokeConfig::default()
+        };
+
+        let store = ContentStore::open(root.to_path_buf(), config)
+            .await
+            .unwrap();
+        let search = SqliteFts5Search::in_memory().await.unwrap();
+        search.rebuild_all(&store.load()).await.unwrap();
+
+        // 1. Localized `fr` entry inherits non-localizable `tagline` and `body_markdown` from `art-en` via `rebuild_all`.
+        let tagline_fr = search
+            .search("SharedOriginTagline", Some("articles"), Some("fr"), 5)
+            .await
+            .unwrap();
+        assert_eq!(tagline_fr.len(), 1);
+        assert_eq!(tagline_fr[0].entry_id, "art-fr");
+
+        let body_fr = search
+            .search("InheritedOriginBodyPhrase", Some("articles"), Some("fr"), 5)
+            .await
+            .unwrap();
+        assert_eq!(body_fr.len(), 1);
+        assert_eq!(body_fr[0].entry_id, "art-fr");
+
+        // 2. `apply_store_event(EntryUpserted)` also indexes inherited fields for localized entries.
+        search.remove_entry("art-fr", Some("fr")).await.unwrap();
+        assert!(
+            search
+                .search("SharedOriginTagline", Some("articles"), Some("fr"), 5)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        search
+            .apply_store_event(
+                &StoreEvent::EntryUpserted {
+                    entry_id: "art-fr".to_owned(),
+                    collection: "articles".to_owned(),
+                    site: "fr".to_owned(),
+                    generation: 2,
+                },
+                &store,
+            )
+            .await
+            .unwrap();
+        let reindexed_fr = search
+            .search("InheritedOriginBodyPhrase", Some("articles"), Some("fr"), 5)
+            .await
+            .unwrap();
+        assert_eq!(reindexed_fr.len(), 1);
+        assert_eq!(reindexed_fr[0].entry_id, "art-fr");
+
+        // 3. Before Blueprint change, `summary` is localizable so `fr` has `LocalFrenchOnlySummary`.
+        assert_eq!(
+            search
+                .search("LocalFrenchOnlySummary", Some("articles"), Some("fr"), 5)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            search
+                .search("CanonicalOriginSummary", Some("articles"), Some("fr"), 5)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Save updated blueprint switching `summary` to `localizable: false`, then apply `BlueprintSaved`.
+        let updated_bp = Blueprint::from_yaml_str(
+            r#"handle: article
+namespace: collections/articles
+title: Article
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+        localizable: true
+      - handle: tagline
+        display: Tagline
+        type: text
+        localizable: false
+      - handle: summary
+        display: Summary
+        type: text
+        localizable: false
+"#,
+        )
+        .unwrap();
+        store.save_blueprint(updated_bp, None).await.unwrap();
+
+        search
+            .apply_store_event(
+                &StoreEvent::BlueprintSaved {
+                    key: "collections/articles/article".to_owned(),
+                    generation: 3,
+                },
+                &store,
+            )
+            .await
+            .unwrap();
+
+        // Now `fr` inherits `CanonicalOriginSummary` and no longer indexes `LocalFrenchOnlySummary`!
+        let canonical_fr = search
+            .search("CanonicalOriginSummary", Some("articles"), Some("fr"), 5)
+            .await
+            .unwrap();
+        assert_eq!(canonical_fr.len(), 1);
+        assert_eq!(canonical_fr[0].entry_id, "art-fr");
+        assert!(
+            search
+                .search("LocalFrenchOnlySummary", Some("articles"), Some("fr"), 5)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

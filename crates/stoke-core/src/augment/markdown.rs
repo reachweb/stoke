@@ -120,9 +120,10 @@ pub fn render_prose_node_to_html(node: &Value) -> String {
 
 /// Sanitizes arbitrary HTML using Stoke's locked `ammonia` allowlist.
 ///
-/// Permits `id` on `h1`..`h6`, `class` on `code`/`pre`, and checkbox-only `<input>` for Markdown
-/// tasklists while stripping `<script>`, `<iframe>`, `<object>`, `<embed>`, `javascript:`,
-/// `vbscript:`, `data:text/html`, and all `on*` event handler attributes.
+/// Permits `id` on `h1`..`h6`, `class` on `code`/`pre`, `target="_blank"` on `<a>` (with
+/// `rel="noopener noreferrer"` enforced by `ammonia`), and forced disabled checkbox `<input>`
+/// elements for Markdown tasklists while stripping `<script>`, `<iframe>`, `<object>`, `<embed>`,
+/// `javascript:`, `vbscript:`, `data:text/html`, and all `on*` event handler attributes.
 #[must_use]
 pub fn sanitize_html(raw_html: &str) -> String {
     let mut builder = ammonia::Builder::default();
@@ -131,11 +132,14 @@ pub fn sanitize_html(raw_html: &str) -> String {
     }
     builder.add_tag_attributes("code", &["class"]);
     builder.add_tag_attributes("pre", &["class"]);
+    builder.add_tag_attributes("a", &["target"]);
     builder.add_tags(&["input"]);
-    builder.add_tag_attributes("input", &["type", "checked", "disabled"]);
+    builder.add_tag_attributes("input", &["checked"]);
+    builder.set_tag_attribute_value("input", "type", "checkbox");
+    builder.set_tag_attribute_value("input", "disabled", "");
     builder.attribute_filter(|element, attribute, value| {
-        if element == "input" && attribute == "type" && !value.eq_ignore_ascii_case("checkbox") {
-            return None;
+        if element == "a" && attribute == "target" {
+            return (value == "_blank").then_some(Cow::Borrowed("_blank"));
         }
         Some(Cow::Borrowed(value))
     });
@@ -585,5 +589,86 @@ Third duplicate heading.
         assert!(html.contains("https://stoke.dev"));
         assert!(!html.to_ascii_lowercase().contains("javascript:"));
         assert!(html.contains("<ul><li><p>Item 1</p></li></ul>"));
+    }
+
+    #[test]
+    fn forces_every_input_tag_to_be_a_disabled_checkbox() {
+        let cases = [
+            "<input>",
+            "<input type=\"text\">",
+            "<input type=\"password\" name=\"secret\" value=\"123\">",
+            "<input type=\"checkbox\">",
+            "<input type=\"checkbox\" checked>",
+        ];
+
+        for raw in cases {
+            let clean = sanitize_html(raw);
+            assert!(
+                clean.contains("type=\"checkbox\""),
+                "expected forced type=\"checkbox\" for {raw:?}, got {clean:?}"
+            );
+            assert!(
+                clean.contains("disabled=\"\""),
+                "expected forced disabled=\"\" for {raw:?}, got {clean:?}"
+            );
+            assert!(
+                !clean.contains("type=\"text\"") && !clean.contains("type=\"password\""),
+                "interactive input leaked for {raw:?}: {clean:?}"
+            );
+            assert!(
+                !clean.contains("name=") && !clean.contains("value="),
+                "disallowed input attributes leaked for {raw:?}: {clean:?}"
+            );
+        }
+
+        let checked = sanitize_html("<input type=\"checkbox\" checked>");
+        assert!(checked.contains("checked"));
+
+        // Markdown tasklists continue to render as disabled checkboxes.
+        let tasklist = render_markdown("- [x] Done\n- [ ] Todo\n");
+        assert!(tasklist.html.contains("type=\"checkbox\""));
+        assert!(tasklist.html.contains("disabled=\"\""));
+        assert!(tasklist.html.contains("checked"));
+    }
+
+    #[test]
+    fn preserves_blank_link_target_with_noopener_and_strips_other_targets() {
+        let doc = json!({
+            "type": "doc",
+            "content": [
+                {
+                    "type": "paragraph",
+                    "content": [
+                        {
+                            "type": "text",
+                            "marks": [{
+                                "type": "link",
+                                "attrs": { "href": "https://stoke.dev/external", "target": "_blank" }
+                            }],
+                            "text": "External"
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let prose_html = render_prose_node_to_html(&doc);
+        assert!(
+            prose_html.contains("target=\"_blank\""),
+            "expected target=\"_blank\" to survive sanitization, got: {prose_html}"
+        );
+        assert!(
+            prose_html.contains("rel=\"noopener noreferrer\""),
+            "expected rel=\"noopener noreferrer\", got: {prose_html}"
+        );
+
+        let raw_links = r#"<a href="https://a.test" target="_blank">ok</a> <a href="https://b.test" target="_top">top</a> <a href="https://c.test" target="evil">evil</a> <a href="https://d.test" target="_self">self</a> <a href="https://e.test" target="_parent">parent</a>"#;
+        let sanitized = sanitize_html(raw_links);
+        assert!(sanitized.contains("target=\"_blank\""));
+        assert!(sanitized.contains("rel=\"noopener noreferrer\""));
+        assert!(!sanitized.contains("target=\"_top\""));
+        assert!(!sanitized.contains("target=\"evil\""));
+        assert!(!sanitized.contains("target=\"_self\""));
+        assert!(!sanitized.contains("target=\"_parent\""));
     }
 }

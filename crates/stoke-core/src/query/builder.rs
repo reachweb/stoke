@@ -774,6 +774,26 @@ fn compare_int_float(i: i64, f: f64) -> Option<Ordering> {
     }
 }
 
+fn parse_strict_iso_date(s: &str) -> Option<NaiveDate> {
+    let b = s.as_bytes();
+    if b.len() != 10
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !b[0..4].iter().all(u8::is_ascii_digit)
+        || !b[5..7].iter().all(u8::is_ascii_digit)
+        || !b[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()
+}
+
+fn parse_rfc3339_utc(s: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|parsed| parsed.with_timezone(&Utc))
+}
+
 fn values_equal(a: &FieldValue, b: &FieldValue) -> bool {
     match (a, b) {
         (FieldValue::Null, FieldValue::Null) => true,
@@ -789,13 +809,9 @@ fn values_equal(a: &FieldValue, b: &FieldValue) -> bool {
         (FieldValue::Date(x), FieldValue::Date(y)) => x == y,
         (FieldValue::DateTime(x), FieldValue::DateTime(y)) => x == y,
         (FieldValue::Date(d), FieldValue::String(s))
-        | (FieldValue::String(s), FieldValue::Date(d)) => {
-            NaiveDate::parse_from_str(s, "%Y-%m-%d").ok() == Some(*d)
-        }
+        | (FieldValue::String(s), FieldValue::Date(d)) => parse_strict_iso_date(s) == Some(*d),
         (FieldValue::DateTime(dt), FieldValue::String(s))
-        | (FieldValue::String(s), FieldValue::DateTime(dt)) => DateTime::parse_from_rfc3339(s)
-            .ok()
-            .is_some_and(|parsed| parsed.with_timezone(&Utc) == *dt),
+        | (FieldValue::String(s), FieldValue::DateTime(dt)) => parse_rfc3339_utc(s) == Some(*dt),
         (FieldValue::String(x), FieldValue::String(y)) => x == y,
         (FieldValue::List(x), FieldValue::List(y)) => {
             x.len() == y.len() && x.iter().zip(y).all(|(xi, yi)| values_equal(xi, yi))
@@ -852,6 +868,46 @@ fn compare_values_for_filter(a: &FieldValue, b: &FieldValue) -> Option<Ordering>
         (FieldValue::DateTime(x), FieldValue::Date(y)) => {
             y.and_hms_opt(0, 0, 0).map(|dt| x.cmp(&dt.and_utc()))
         }
+        (FieldValue::Date(d), FieldValue::String(s)) => {
+            if let Some(other) = parse_strict_iso_date(s) {
+                Some(d.cmp(&other))
+            } else if let Some(other_dt) = parse_rfc3339_utc(s) {
+                d.and_hms_opt(0, 0, 0).map(|dt| dt.and_utc().cmp(&other_dt))
+            } else {
+                None
+            }
+        }
+        (FieldValue::String(s), FieldValue::Date(d)) => {
+            if let Some(other) = parse_strict_iso_date(s) {
+                Some(other.cmp(d))
+            } else if let Some(other_dt) = parse_rfc3339_utc(s) {
+                d.and_hms_opt(0, 0, 0).map(|dt| other_dt.cmp(&dt.and_utc()))
+            } else {
+                None
+            }
+        }
+        (FieldValue::DateTime(dt), FieldValue::String(s)) => {
+            if let Some(other) = parse_rfc3339_utc(s) {
+                Some(dt.cmp(&other))
+            } else if let Some(other_date) = parse_strict_iso_date(s) {
+                other_date
+                    .and_hms_opt(0, 0, 0)
+                    .map(|other_dt| dt.cmp(&other_dt.and_utc()))
+            } else {
+                None
+            }
+        }
+        (FieldValue::String(s), FieldValue::DateTime(dt)) => {
+            if let Some(other) = parse_rfc3339_utc(s) {
+                Some(other.cmp(dt))
+            } else if let Some(other_date) = parse_strict_iso_date(s) {
+                other_date
+                    .and_hms_opt(0, 0, 0)
+                    .map(|other_dt| other_dt.and_utc().cmp(dt))
+            } else {
+                None
+            }
+        }
         (FieldValue::String(x), FieldValue::String(y)) => Some(x.cmp(y)),
         (FieldValue::Bool(x), FieldValue::Bool(y)) => Some(x.cmp(y)),
         _ => None,
@@ -881,7 +937,14 @@ fn compare_values_for_sort(a: &FieldValue, b: &FieldValue, dir: SortDirection) -
         _ => {}
     }
 
-    let base = compare_values_for_filter(a, b).unwrap_or_else(|| {
+    // Only delegate to `compare_values_for_filter` within the same `sort_type_rank` so
+    // cross-type comparisons (e.g. `Date` vs `String`) preserve a strict total order.
+    let base = if sort_type_rank(a) == sort_type_rank(b) {
+        compare_values_for_filter(a, b)
+    } else {
+        None
+    }
+    .unwrap_or_else(|| {
         sort_type_rank(a)
             .cmp(&sort_type_rank(b))
             .then_with(|| a.as_plain_text().cmp(&b.as_plain_text()))
@@ -1543,5 +1606,152 @@ Version quebecoise.
         assert_eq!(compare_int_float(i64::MIN, -9_223_372_036_854_775_808.0), Some(Ordering::Equal));
         assert_eq!(compare_int_float(0, f64::NAN), None);
         assert_eq!(compare_int_float(0, f64::INFINITY), None);
+    }
+
+    #[tokio::test]
+    async fn date_and_datetime_range_filters_support_string_operands() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+
+        write_file(
+            root,
+            "blueprints/collections/events/event.yaml",
+            r#"handle: event
+namespace: collections/events
+title: Event
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+      - handle: publish_date
+        display: Publish Date
+        type: date
+"#,
+        );
+        write_file(
+            root,
+            "content/collections/events/collection.yaml",
+            "title: Events\nroute: /events/{slug}\ndefault_blueprint: collections/events/event\n",
+        );
+
+        write_file(
+            root,
+            "content/collections/events/early.md",
+            r#"---
+id: ev-1
+title: Early Event
+slug: early
+status: published
+published_at: 2026-11-15T12:00:00Z
+publish_date: 2026-12-05
+---
+"#,
+        );
+        write_file(
+            root,
+            "content/collections/events/mid.md",
+            r#"---
+id: ev-2
+title: Mid Event
+slug: mid
+status: published
+published_at: 2026-12-01T00:00:00Z
+publish_date: 2026-12-09
+---
+"#,
+        );
+        write_file(
+            root,
+            "content/collections/events/late.md",
+            r#"---
+id: ev-3
+title: Late Event
+slug: late
+status: published
+published_at: 2026-12-20T18:30:00Z
+publish_date: 2026-12-15
+---
+"#,
+        );
+
+        let graph = ContentGraph::build(root, StokeConfig::default())
+            .await
+            .unwrap();
+        let now = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
+
+        // DateTime field (`published_at`) compared with RFC 3339 String via `where_gte`
+        let dec_onwards = EntryQuery::new(&graph)
+            .collection("events")
+            .as_of(now)
+            .where_gte(
+                "published_at",
+                FieldValue::String("2026-12-01T00:00:00Z".into()),
+            )
+            .sort_by("published_at", SortDirection::Asc)
+            .get();
+        assert_eq!(
+            dec_onwards.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            vec!["ev-2", "ev-3"]
+        );
+
+        // Date field (`publish_date`) compared with strict ISO `YYYY-MM-DD` String via `where_lt`
+        let before_dec_10 = EntryQuery::new(&graph)
+            .collection("events")
+            .as_of(now)
+            .where_lt("publish_date", FieldValue::String("2026-12-10".into()))
+            .sort_by("publish_date", SortDirection::Asc)
+            .get();
+        assert_eq!(
+            before_dec_10
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ev-1", "ev-2"]
+        );
+
+        // Combined DateTime + Date string range predicates
+        let window = EntryQuery::new(&graph)
+            .collection("events")
+            .as_of(now)
+            .where_gte(
+                "published_at",
+                FieldValue::String("2026-12-01T00:00:00Z".into()),
+            )
+            .where_lt("publish_date", FieldValue::String("2026-12-10".into()))
+            .get();
+        assert_eq!(
+            window.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            vec!["ev-2"]
+        );
+
+        // Non-strict or invalid date strings return None (no accidental lexicographical match)
+        let d = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        let dt = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+        assert_eq!(
+            compare_values_for_filter(&FieldValue::Date(d), &FieldValue::String("2026-12-5".into())),
+            None
+        );
+        assert_eq!(
+            compare_values_for_filter(&FieldValue::Date(d), &FieldValue::String("not-a-date".into())),
+            None
+        );
+        assert_eq!(
+            compare_values_for_filter(
+                &FieldValue::String("2026-12-01T00:00:00Z".into()),
+                &FieldValue::DateTime(dt),
+            ),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            compare_values_for_filter(
+                &FieldValue::String("2026-12-05".into()),
+                &FieldValue::Date(d),
+            ),
+            Some(Ordering::Less)
+        );
     }
 }

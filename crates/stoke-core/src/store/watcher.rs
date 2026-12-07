@@ -525,18 +525,48 @@ async fn handle_debounced_result(
 
     let within_startup_grace =
         !startup_baseline.is_empty() && started_at.elapsed() <= STARTUP_ECHO_GRACE;
-    let current_graph = if within_startup_grace {
-        Some(store.load())
-    } else {
-        None
-    };
+    let current_graph = store.load();
 
     let mut entry_paths_to_reload = Vec::new();
 
     for ((rel_path, classification), state) in candidates.into_iter().zip(disk_states) {
         let is_echo = match &state {
-            DiskFileState::FileHash(hash) => store.is_self_echo(&rel_path, Some(hash.as_str())),
-            DiskFileState::Missing => store.is_self_echo(&rel_path, None),
+            DiskFileState::FileHash(hash) => {
+                if !store.is_self_echo(&rel_path, Some(hash.as_str())) {
+                    false
+                } else {
+                    match &classification {
+                        // Defense-in-depth: only suppress an entry-file write echo when the
+                        // active ContentGraph already holds this exact BLAKE3 content hash.
+                        WatchClassification::EntryFile(_) => {
+                            let target_posix = posix_path(&rel_path);
+                            current_graph.entries_by_id.values().any(|entry| {
+                                posix_path(&entry.source_path) == target_posix
+                                    && entry.content_hash == *hash
+                            })
+                        }
+                        _ => true,
+                    }
+                }
+            }
+            DiskFileState::Missing => {
+                if !store.is_self_echo(&rel_path, None) {
+                    false
+                } else {
+                    match &classification {
+                        // Defense-in-depth: only suppress an entry-file delete echo when the
+                        // active ContentGraph no longer contains an entry at `rel_path`.
+                        WatchClassification::EntryFile(_) => {
+                            let target_posix = posix_path(&rel_path);
+                            !current_graph
+                                .entries_by_id
+                                .values()
+                                .any(|entry| posix_path(&entry.source_path) == target_posix)
+                        }
+                        _ => true,
+                    }
+                }
+            }
             DiskFileState::Skip => continue,
             DiskFileState::ExternalUnchecked => false,
         };
@@ -553,10 +583,10 @@ async fn handle_debounced_result(
             && let DiskFileState::FileHash(ref hash) = state
             && startup_baseline.get(&rel_path).map(String::as_str) == Some(hash.as_str())
         {
-            let still_matches_store = match (&classification, current_graph.as_deref()) {
-                (WatchClassification::EntryFile(_), Some(graph)) => {
+            let still_matches_store = match &classification {
+                WatchClassification::EntryFile(_) => {
                     let target_posix = posix_path(&rel_path);
-                    graph.entries_by_id.values().any(|entry| {
+                    current_graph.entries_by_id.values().any(|entry| {
                         posix_path(&entry.source_path) == target_posix
                             && entry.content_hash == *hash
                     })
@@ -572,9 +602,11 @@ async fn handle_debounced_result(
             }
         }
 
-        // File changed externally (or was deleted/created); remove from startup baseline so a
-        // later revert back to the initial bytes is never treated as a pre-startup event.
+        // File changed externally (or was deleted/created); clear both startup baseline and any
+        // prior self-echo record so a rapid external revert (A -> B -> A) or recreate-then-delete
+        // is never misclassified as a self-echo.
         startup_baseline.remove(&rel_path);
+        store.clear_self_echo(&rel_path);
 
         match classification {
             WatchClassification::FullRebuild => {
@@ -1355,6 +1387,117 @@ sites:
             .await
             .expect("creating config/stoke.yaml in newly created config/ dir should rebuild");
         assert_eq!(store.config().brand.name, "Created Later");
+
+        watcher.stop().await;
+    }
+
+    #[tokio::test]
+    async fn external_revert_back_to_self_written_bytes_reloads_within_echo_ttl() {
+        let dir = TempDir::new().unwrap();
+        seed_watcher_workspace(dir.path());
+
+        let store = Arc::new(ContentStore::open_from_disk(dir.path()).await.unwrap());
+        let watcher = ContentWatcher::start(Arc::clone(&store)).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // 1. Self-write state A via ContentStore::upsert_entry.
+        let mut input = UpsertEntryInput::new("articles", "hello");
+        input.id = Some("entry_hello".to_owned());
+        input.status = EntryStatus::Published;
+        input.data = IndexMap::from([
+            ("title".to_owned(), FieldValue::String("State A".to_owned())),
+            ("slug".to_owned(), FieldValue::String("hello".to_owned())),
+        ]);
+        input.body_markdown = Some("Body A.\n".to_owned());
+        let saved_a = store.upsert_entry(input).await.unwrap();
+        let rel = posix_path(&saved_a.source_path);
+        let bytes_a = fs::read_to_string(dir.path().join(&rel)).unwrap();
+        let gen_a = store.load().generation;
+
+        // Wait past debounce to confirm self-write echo is suppressed.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(store.load().generation, gen_a);
+
+        // 2. External edit to state B (well within 5s echo TTL).
+        write_file(
+            dir.path(),
+            &rel,
+            "---\nid: entry_hello\nblueprint: collections/articles/article\ntitle: State B\nslug: hello\nstatus: published\n---\n\nBody B.\n",
+        );
+        wait_for_generation(&store, gen_a + 1, Duration::from_millis(500))
+            .await
+            .expect("external edit B should reload");
+        assert_eq!(
+            store.load().entry("entry_hello").unwrap().data.get("title"),
+            Some(&FieldValue::String("State B".to_owned()))
+        );
+        let gen_b = store.load().generation;
+
+        // 3. External revert back to EXACT self-written bytes A (still well within 5s TTL!).
+        write_file(dir.path(), &rel, &bytes_a);
+        wait_for_generation(&store, gen_b + 1, Duration::from_millis(500))
+            .await
+            .expect("external revert A -> B -> A within 5s TTL MUST reload A");
+        assert_eq!(
+            store.load().entry("entry_hello").unwrap().data.get("title"),
+            Some(&FieldValue::String("State A".to_owned()))
+        );
+
+        watcher.stop().await;
+    }
+
+    #[tokio::test]
+    async fn self_delete_then_external_create_then_external_delete_removes_entry_within_echo_ttl() {
+        let dir = TempDir::new().unwrap();
+        seed_watcher_workspace(dir.path());
+
+        let store = Arc::new(ContentStore::open_from_disk(dir.path()).await.unwrap());
+        let mut events = store.subscribe();
+        let watcher = ContentWatcher::start(Arc::clone(&store)).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let rel = "content/collections/articles/hello.md";
+
+        // 1. Self-delete entry_hello (records None in EchoSuppressionRing).
+        store.delete_entry("entry_hello", None).await.unwrap();
+        let gen_after_self_del = store.load().generation;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(store.load().generation, gen_after_self_del);
+
+        // 2. External recreate at the exact same path within 5s TTL.
+        write_file(
+            dir.path(),
+            rel,
+            "---\nid: entry_hello\nblueprint: collections/articles/article\ntitle: Recreated\nslug: hello\nstatus: published\n---\n\nBack on disk.\n",
+        );
+        wait_for_generation(&store, gen_after_self_del + 1, Duration::from_millis(500))
+            .await
+            .expect("external recreate after self-delete should reload");
+        assert!(store.load().entry("entry_hello").is_some());
+        let gen_after_recreate = store.load().generation;
+
+        // Drain earlier events before external delete.
+        while events.try_recv().is_ok() {}
+
+        // 3. External delete at the same path (still within 5s TTL of step 1's self-delete!).
+        fs::remove_file(dir.path().join(rel)).unwrap();
+        let deleted_event = tokio::time::timeout(Duration::from_millis(500), async {
+            loop {
+                if let Ok(evt @ StoreEvent::EntryDeleted { generation, .. }) = events.recv().await
+                    && generation > gen_after_recreate
+                {
+                    return evt;
+                }
+            }
+        })
+        .await
+        .expect("external delete after recreate must NOT be suppressed as old self-delete echo");
+
+        assert!(matches!(
+            deleted_event,
+            StoreEvent::EntryDeleted { ref entry_id, .. } if entry_id == "entry_hello"
+        ));
+        assert!(store.load().entry("entry_hello").is_none());
 
         watcher.stop().await;
     }
