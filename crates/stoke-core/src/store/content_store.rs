@@ -20,7 +20,7 @@ use crate::codec::{
 };
 use crate::config::{ConfigError, StokeConfig};
 use crate::fs::{AtomicWriteError, SafePath, SafePathError, atomic_write_string};
-use crate::loader::{ContentLoader, FilesystemLoader, LoaderError, MAX_ENTRY_FILE_BYTES};
+use crate::loader::{FilesystemLoader, LoaderError, MAX_ENTRY_FILE_BYTES};
 use crate::models::{
     CollectionConfig, CollectionTree, Entry, GlobalSet, ModelError, NavNode, NavTree, TreeNode,
 };
@@ -342,6 +342,25 @@ impl EchoSuppressionRing {
         self.entries.clear();
     }
 
+    /// Prunes expired entries and returns a snapshot of active `(rel_path, content_hash)` pairs.
+    pub(crate) fn snapshot_active(&mut self) -> Vec<(PathBuf, Option<String>)> {
+        self.prune_expired(Instant::now());
+        self.entries
+            .iter()
+            .map(|rec| (rec.rel_path.clone(), rec.content_hash.clone()))
+            .collect()
+    }
+
+    /// Prunes expired entries and retains only records matching `keep(rel_path, content_hash)`.
+    pub(crate) fn retain_matching<F>(&mut self, mut keep: F)
+    where
+        F: FnMut(&Path, Option<&str>) -> bool,
+    {
+        self.prune_expired(Instant::now());
+        self.entries
+            .retain(|rec| keep(&rec.rel_path, rec.content_hash.as_deref()));
+    }
+
     /// Returns the number of currently tracked (unpruned) records.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -508,6 +527,33 @@ impl ContentStore {
             .unwrap_or(false)
     }
 
+    /// Waits for any currently in-flight serialized write, delete, or reload operation to finish
+    /// publishing its [`ContentGraph`] snapshot.
+    pub(crate) async fn wait_for_pending_writes(&self) {
+        let _guard = self.write_lock.lock().await;
+    }
+
+    /// Records a self-write echo, performs an atomic disk write on the blocking pool, and clears
+    /// the self-echo record if the write fails. Returns the BLAKE3 hex hash of `payload`.
+    async fn atomic_write_with_echo(
+        &self,
+        safe_path: &SafePath,
+        payload: String,
+    ) -> Result<String, StoreError> {
+        let content_hash = blake3::hash(payload.as_bytes()).to_hex().to_string();
+        self.record_self_write(safe_path.relative(), &content_hash);
+        let write_path = safe_path.as_path().to_path_buf();
+        if let Err(err) = run_blocking_io(move || {
+            atomic_write_string(&write_path, &payload).map_err(StoreError::from)
+        })
+        .await
+        {
+            self.clear_self_echo(safe_path.relative());
+            return Err(err);
+        }
+        Ok(content_hash)
+    }
+
     // =========================================================================
     // Serialized Atomic Write APIs
     // =========================================================================
@@ -577,12 +623,22 @@ impl ContentStore {
             .site
             .clone()
             .or_else(|| existing.map(|e| e.site.clone()))
-            .unwrap_or_else(|| default_site.clone());
+            .unwrap_or_else(|| {
+                infer_root_fallback_site(&current.config, Some(collection_cfg), &default_site)
+            });
 
         validate_site_handle_input(&site)?;
         if current.config.site(&site).is_none() {
             return Err(StoreError::InvalidInput {
                 message: format!("unconfigured site handle '{site}'"),
+            });
+        }
+        if !collection_cfg.sites.is_empty() && !collection_cfg.sites.iter().any(|s| s == &site) {
+            return Err(StoreError::InvalidInput {
+                message: format!(
+                    "site '{site}' is not enabled for collection '{}'",
+                    collection_cfg.handle
+                ),
             });
         }
 
@@ -671,10 +727,7 @@ impl ContentStore {
 
             // Ensure `slug` is present in `data` when declared in the blueprint so slug & unique
             // rules validate consistently with disk reloads.
-            if let Ok(resolved) = bp.resolve_fields(&current.fieldsets, &current.blocks)
-                && resolved.iter().any(|rf| rf.field.handle == "slug")
-                && !raw_json.contains_key("slug")
-            {
+            if current.blueprint_declares_field(bp, "slug") && !raw_json.contains_key("slug") {
                 raw_json.insert("slug".to_owned(), Value::String(input.slug.clone()));
             }
 
@@ -694,16 +747,16 @@ impl ContentStore {
             }
 
             // Per R1.1 §1.3, strip local overrides on non-localizable fields when saving a
-            // localized entry (`origin_id.is_some()`).
+            // localized entry (`origin_id.is_some()`). `slug` is always per-site/localizable.
             if input.origin_id.is_some()
-                && let Ok(resolved) = bp.resolve_fields(&current.fieldsets, &current.blocks)
+                && let Some(resolved) = current.resolved_fields_for_blueprint(bp)
             {
-                let non_localizable: HashSet<String> = resolved
-                    .into_iter()
-                    .filter(|rf| !rf.field.localizable)
-                    .map(|rf| rf.field.handle)
+                let non_localizable: HashSet<&str> = resolved
+                    .iter()
+                    .filter(|rf| !rf.field.localizable && rf.field.handle != "slug")
+                    .map(|rf| rf.field.handle.as_str())
                     .collect();
-                data.retain(|k, _| !non_localizable.contains(k));
+                data.retain(|k, _| !non_localizable.contains(k.as_str()));
             }
 
             data
@@ -845,10 +898,15 @@ impl ContentStore {
                 let target_abs_rename = write_path.clone();
                 if old_abs_rename != target_abs_rename {
                     self.record_self_write(old_safe.relative(), &content_hash);
-                    let _ = run_blocking_io(move || {
+                    if let Err(err) = run_blocking_io(move || {
                         ensure_case_rename_on_disk(&old_abs_rename, &target_abs_rename)
                     })
-                    .await;
+                    .await
+                    {
+                        self.clear_self_echo(old_safe.relative());
+                        self.clear_self_echo(&final_rel_path);
+                        return Err(err);
+                    }
                 }
             } else {
                 self.record_self_delete(old_safe.relative());
@@ -923,11 +981,15 @@ impl ContentStore {
         let safe_path = SafePath::resolve(&self.root, &rel_path)?;
         self.record_self_delete(safe_path.relative());
         let abs_path = safe_path.as_path().to_path_buf();
-        run_blocking_io(move || remove_file_if_exists(&abs_path)).await?;
+        if let Err(err) = run_blocking_io(move || remove_file_if_exists(&abs_path)).await {
+            self.clear_self_echo(safe_path.relative());
+            return Err(err);
+        }
 
         let deleted = Arc::clone(existing);
         let mut next = (*current).clone();
         next.entries_by_id.remove(entry_id);
+        next.prune_duplicate_id_issues_for_file(&rel_path);
         next.rebuild_indexes_and_validation();
         next.generation = current.generation + 1;
         let new_generation = next.generation;
@@ -989,11 +1051,7 @@ impl ContentStore {
         // Verify strict YAML round-trip syntax compliance.
         let _ = Blueprint::from_yaml_str(&yaml)?;
 
-        let content_hash = blake3::hash(yaml.as_bytes()).to_hex().to_string();
-        self.record_self_write(safe_path.relative(), &content_hash);
-        let write_path = safe_path.as_path().to_path_buf();
-        run_blocking_io(move || atomic_write_string(&write_path, &yaml).map_err(StoreError::from))
-            .await?;
+        let _content_hash = self.atomic_write_with_echo(&safe_path, yaml).await?;
 
         let key = blueprint.key();
         let bp_arc = Arc::new(blueprint);
@@ -1039,11 +1097,7 @@ impl ContentStore {
         let safe_path = SafePath::resolve(&self.root, &rel_path)?;
         verify_file_etag(safe_path.as_path(), expected_etag).await?;
 
-        let content_hash = blake3::hash(yaml.as_bytes()).to_hex().to_string();
-        self.record_self_write(safe_path.relative(), &content_hash);
-        let write_path = safe_path.as_path().to_path_buf();
-        run_blocking_io(move || atomic_write_string(&write_path, &yaml).map_err(StoreError::from))
-            .await?;
+        let _content_hash = self.atomic_write_with_echo(&safe_path, yaml).await?;
 
         let handle = config.handle.clone();
         let cfg_arc = Arc::new(config);
@@ -1144,12 +1198,7 @@ impl ContentStore {
         }
 
         let yaml = serialize_global_yaml(&global, bp_opt.map(Arc::as_ref), &current)?;
-        let content_hash = blake3::hash(yaml.as_bytes()).to_hex().to_string();
-
-        self.record_self_write(safe_path.relative(), &content_hash);
-        let write_path = safe_path.as_path().to_path_buf();
-        run_blocking_io(move || atomic_write_string(&write_path, &yaml).map_err(StoreError::from))
-            .await?;
+        let content_hash = self.atomic_write_with_echo(&safe_path, yaml).await?;
 
         global.source_path = safe_path.relative().to_path_buf();
         global.content_hash = content_hash;
@@ -1237,12 +1286,7 @@ impl ContentStore {
         if !yaml.ends_with('\n') {
             yaml.push('\n');
         }
-        let content_hash = blake3::hash(yaml.as_bytes()).to_hex().to_string();
-
-        self.record_self_write(safe_path.relative(), &content_hash);
-        let write_path = safe_path.as_path().to_path_buf();
-        run_blocking_io(move || atomic_write_string(&write_path, &yaml).map_err(StoreError::from))
-            .await?;
+        let content_hash = self.atomic_write_with_echo(&safe_path, yaml).await?;
 
         nav.source_path = safe_path.relative().to_path_buf();
         nav.content_hash = content_hash;
@@ -1332,12 +1376,7 @@ impl ContentStore {
         if !yaml.ends_with('\n') {
             yaml.push('\n');
         }
-        let content_hash = blake3::hash(yaml.as_bytes()).to_hex().to_string();
-
-        self.record_self_write(safe_path.relative(), &content_hash);
-        let write_path = safe_path.as_path().to_path_buf();
-        run_blocking_io(move || atomic_write_string(&write_path, &yaml).map_err(StoreError::from))
-            .await?;
+        let content_hash = self.atomic_write_with_echo(&safe_path, yaml).await?;
 
         tree.source_path = safe_path.relative().to_path_buf();
         tree.content_hash = content_hash;
@@ -1383,25 +1422,30 @@ impl ContentStore {
         let target_rel_posix = posix_path(safe_path.relative());
 
         if safe_path.as_path().is_file() {
-            let loader = FilesystemLoader::from_config(&self.root, &current.config);
-            let loaded_entry = match infer_collection_and_site_from_rel(
+            let Some((collection, site)) = infer_collection_and_site_from_rel(
                 safe_path.relative(),
                 &current.config,
                 &current.collections,
-            ) {
-                Some((collection, site)) => {
-                    if let Some(col_cfg) = current.collections.get(&collection) {
-                        loader
-                            .load_entry_with_config(&target_rel_posix, col_cfg, &site)
-                            .await?
-                    } else {
-                        loader.load_single_file(safe_path.relative()).await?
-                    }
-                }
-                None => loader.load_single_file(safe_path.relative()).await?,
+            ) else {
+                return Ok(None);
             };
+            let Some(col_cfg) = current.collections.get(&collection) else {
+                return Ok(None);
+            };
+            if current.config.site(&site).is_none()
+                || (!col_cfg.sites.is_empty() && !col_cfg.sites.iter().any(|s| s == &site))
+            {
+                return Ok(None);
+            }
+
+            let loader = FilesystemLoader::from_config(&self.root, &current.config);
+            let loaded_entry = loader
+                .load_entry_with_config(&target_rel_posix, col_cfg, &site)
+                .await?;
 
             let mut next = (*current).clone();
+            next.prune_duplicate_id_issues_for_file(&target_rel_posix);
+
             // Remove any stale entry previously occupying this source_path (e.g. if frontmatter `id` changed).
             let stale_ids: Vec<String> = next
                 .entries_by_id
@@ -1411,6 +1455,22 @@ impl ContentStore {
                 .collect();
             for stale_id in stale_ids {
                 next.entries_by_id.remove(&stale_id);
+            }
+
+            // Never silently overwrite an existing entry owned by a different file on duplicate ID.
+            if let Some(existing_owner) = next.entries_by_id.get(&loaded_entry.id) {
+                let existing_file = posix_path(&existing_owner.source_path);
+                if existing_file != target_rel_posix {
+                    next.record_duplicate_id_issue(
+                        &loaded_entry.id,
+                        target_rel_posix,
+                        &existing_file,
+                    );
+                    next.rebuild_indexes_and_validation();
+                    next.generation = current.generation + 1;
+                    self.graph.store(Arc::new(next));
+                    return Ok(None);
+                }
             }
 
             let entry_id = loaded_entry.id.clone();
@@ -1440,11 +1500,23 @@ impl ContentStore {
                 .cloned();
 
             let Some(removed) = matching else {
+                if current
+                    .duplicate_id_issues
+                    .iter()
+                    .any(|d| d.file == target_rel_posix)
+                {
+                    let mut next = (*current).clone();
+                    next.prune_duplicate_id_issues_for_file(&target_rel_posix);
+                    next.rebuild_indexes_and_validation();
+                    next.generation = current.generation + 1;
+                    self.graph.store(Arc::new(next));
+                }
                 return Ok(None);
             };
 
             let mut next = (*current).clone();
             next.entries_by_id.remove(&removed.id);
+            next.prune_duplicate_id_issues_for_file(&target_rel_posix);
             next.rebuild_indexes_and_validation();
             next.generation = current.generation + 1;
             let generation = next.generation;
@@ -1469,26 +1541,122 @@ impl ContentStore {
         let current = self.graph.load_full();
 
         let cfg_safe = SafePath::resolve(&self.root, "config/stoke.yaml")?;
-        let next_config = if cfg_safe.as_path().is_file() {
-            self.has_disk_config.store(true, Ordering::Release);
-            StokeConfig::load_from_file(cfg_safe.as_path())?
-        } else if self.has_disk_config.swap(false, Ordering::AcqRel) {
-            StokeConfig::load_from_file_or_default(cfg_safe.as_path())?
+        let prev_has_disk_config = self.has_disk_config.load(Ordering::Acquire);
+        let (next_config, next_has_disk_config) = if cfg_safe.as_path().is_file() {
+            (StokeConfig::load_from_file(cfg_safe.as_path())?, true)
+        } else if prev_has_disk_config {
+            (
+                StokeConfig::load_from_file_or_default(cfg_safe.as_path())?,
+                false,
+            )
         } else {
-            (*self.config.load_full()).clone()
+            ((*self.config.load_full()).clone(), false)
         };
 
         let mut next = ContentGraph::build(&self.root, next_config.clone()).await?;
         next.generation = current.generation + 1;
         let generation = next.generation;
 
+        self.reconcile_echo_ring_after_full_reload(&next).await;
+        self.has_disk_config
+            .store(next_has_disk_config, Ordering::Release);
         self.config.store(Arc::new(next_config));
         self.graph.store(Arc::new(next));
-        if let Ok(mut ring) = self.echo_ring.lock() {
-            ring.clear();
-        }
         let _ = self.events.send(StoreEvent::GraphReloaded { generation });
         Ok(generation)
+    }
+
+    async fn reconcile_echo_ring_after_full_reload(&self, next: &ContentGraph) {
+        let active_records = match self.echo_ring.lock() {
+            Ok(mut ring) => ring.snapshot_active(),
+            Err(_) => return,
+        };
+        if active_records.is_empty() {
+            return;
+        }
+
+        // Map every content-hashed graph resource to its exact BLAKE3 hash in `next`.
+        let mut graph_hashes: HashMap<PathBuf, String> = HashMap::new();
+        for entry in next.entries_by_id.values() {
+            graph_hashes.insert(
+                normalize_rel_path(&entry.source_path),
+                entry.content_hash.clone(),
+            );
+        }
+        for term in next.terms_by_id.values() {
+            graph_hashes.insert(
+                normalize_rel_path(&term.source_path),
+                term.content_hash.clone(),
+            );
+        }
+        for global in next.globals.values() {
+            graph_hashes.insert(
+                normalize_rel_path(&global.source_path),
+                global.content_hash.clone(),
+            );
+        }
+        for nav in next.navigations.values() {
+            graph_hashes.insert(
+                normalize_rel_path(&nav.source_path),
+                nav.content_hash.clone(),
+            );
+        }
+        for tree in next.trees.values() {
+            graph_hashes.insert(
+                normalize_rel_path(&tree.source_path),
+                tree.content_hash.clone(),
+            );
+        }
+
+        // For non-graph-hashed files (blueprints, blocks, fieldsets, collection.yaml, config),
+        // hash on disk off the async runtime so we keep valid echoes and evict contradicting ones.
+        let disk_check_paths: Vec<PathBuf> = active_records
+            .iter()
+            .filter_map(|(rel, _)| {
+                if !graph_hashes.contains_key(rel) && !is_graph_hash_tracked_path(rel) {
+                    Some(rel.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let disk_hashes: HashMap<PathBuf, Option<String>> = if disk_check_paths.is_empty() {
+            HashMap::new()
+        } else {
+            let root = self.root.clone();
+            run_blocking_io(move || {
+                let mut map = HashMap::with_capacity(disk_check_paths.len());
+                for rel in disk_check_paths {
+                    let rel_posix = posix_path(&rel);
+                    let hash = SafePath::resolve(&root, &rel_posix)
+                        .ok()
+                        .and_then(|safe| {
+                            hash_file_bounded(safe.as_path(), MAX_ENTRY_FILE_BYTES as u64)
+                                .ok()
+                                .flatten()
+                        });
+                    map.insert(rel, hash);
+                }
+                Ok(map)
+            })
+            .await
+            .unwrap_or_default()
+        };
+
+        if let Ok(mut ring) = self.echo_ring.lock() {
+            ring.retain_matching(|rel_path, recorded_hash| {
+                if let Some(graph_hash) = graph_hashes.get(rel_path) {
+                    recorded_hash == Some(graph_hash.as_str())
+                } else if is_graph_hash_tracked_path(rel_path) {
+                    recorded_hash.is_none()
+                } else if let Some(disk_hash) = disk_hashes.get(rel_path) {
+                    recorded_hash == disk_hash.as_deref()
+                } else {
+                    false
+                }
+            });
+        }
     }
 
     fn resolve_workspace_path(&self, path: &Path) -> Result<SafePath, StoreError> {
@@ -1749,11 +1917,11 @@ fn serialize_entry_document(
         "updated_by".to_owned(),
     ];
     if let Some(bp) = blueprint
-        && let Ok(resolved) = bp.resolve_fields(&graph.fieldsets, &graph.blocks)
+        && let Some(resolved) = graph.resolved_fields_for_blueprint(bp)
     {
-        for rf in resolved {
+        for rf in resolved.iter() {
             if !order_owned.contains(&rf.field.handle) {
-                order_owned.push(rf.field.handle);
+                order_owned.push(rf.field.handle.clone());
             }
         }
     }
@@ -1839,9 +2007,9 @@ fn serialize_global_yaml(
         }
     }
     if let Some(bp) = blueprint
-        && let Ok(resolved) = bp.resolve_fields(&graph.fieldsets, &graph.blocks)
+        && let Some(resolved) = graph.resolved_fields_for_blueprint(bp)
     {
-        for rf in resolved {
+        for rf in resolved.iter() {
             if !ordered.contains_key(rf.field.handle.as_str())
                 && let Some((k, v)) = map.get_key_value(&rf.field.handle)
             {
@@ -2005,25 +2173,59 @@ fn is_same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+fn is_graph_hash_tracked_path(rel: &Path) -> bool {
+    let parts: Vec<&str> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect();
+    match parts.as_slice() {
+        ["content", "collections", _, file] => *file != "collection.yaml",
+        ["content", "collections", _, _, file] => *file != "collection.yaml",
+        ["content", "taxonomies", _, file] => *file != "taxonomy.yaml",
+        ["content", "taxonomies", _, _, file] => *file != "taxonomy.yaml",
+        ["content", "globals", ..] | ["content", "trees", ..] => true,
+        _ => false,
+    }
+}
+
+fn has_exact_disk_filename(path: &Path) -> bool {
+    std::fs::canonicalize(path)
+        .ok()
+        .and_then(|canon| canon.file_name().map(std::ffi::OsStr::to_os_string))
+        == path.file_name().map(std::ffi::OsStr::to_os_string)
+}
+
 fn ensure_case_rename_on_disk(old_abs: &Path, desired_abs: &Path) -> Result<(), StoreError> {
-    if std::fs::canonicalize(desired_abs).ok().as_deref() == Some(desired_abs) {
+    if has_exact_disk_filename(desired_abs) {
         return Ok(());
     }
     let _ = std::fs::rename(old_abs, desired_abs);
-    if std::fs::canonicalize(desired_abs).ok().as_deref() == Some(desired_abs) {
+    if has_exact_disk_filename(desired_abs) {
         return Ok(());
     }
-    if let Some(parent) = desired_abs.parent() {
-        let tmp = parent.join(format!(".tmp.case.{}", ulid::Ulid::new()));
-        if std::fs::rename(old_abs, &tmp).is_ok()
-            && let Err(source) = std::fs::rename(&tmp, desired_abs)
-        {
-            let _ = std::fs::rename(&tmp, old_abs);
-            return Err(StoreError::Io {
-                path: desired_abs.to_path_buf(),
-                source,
-            });
-        }
+    let Some(parent) = desired_abs.parent() else {
+        return Err(StoreError::Io {
+            path: desired_abs.to_path_buf(),
+            source: std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "cannot case-rename path without parent directory",
+            ),
+        });
+    };
+    let tmp = parent.join(format!(".tmp.case.{}", ulid::Ulid::new()));
+    std::fs::rename(old_abs, &tmp).map_err(|source| StoreError::Io {
+        path: old_abs.to_path_buf(),
+        source,
+    })?;
+    if let Err(source) = std::fs::rename(&tmp, desired_abs) {
+        let _ = std::fs::rename(&tmp, old_abs);
+        return Err(StoreError::Io {
+            path: desired_abs.to_path_buf(),
+            source,
+        });
     }
     Ok(())
 }
@@ -3133,5 +3335,438 @@ sites:
         assert!(updated.body_markdown.is_none());
         assert!(dir.path().join("content/collections/items/en/widget.yaml").is_file());
         assert!(!dir.path().join("content/collections/items/en/widget.md").exists());
+    }
+
+    #[tokio::test]
+    async fn upsert_entry_enforces_collection_sites_and_defaults_to_root_fallback_site() {
+        let dir = TempDir::new().unwrap();
+        write(
+            dir.path(),
+            "config/stoke.yaml",
+            r#"
+brand:
+  name: MultiSite
+sites:
+  - handle: en
+    name: English
+    locale: en-US
+    url: https://example.com
+    default: true
+  - handle: fr
+    name: French
+    locale: fr-FR
+    url: https://example.com/fr
+    default: false
+"#,
+        );
+        write(
+            dir.path(),
+            "content/collections/french_only/collection.yaml",
+            "title: French Only\nroute: /fr/{slug}\nsites:\n  - fr\n",
+        );
+
+        let store = ContentStore::open_from_disk(dir.path()).await.unwrap();
+
+        // 1. Explicitly targeting excluded site "en" MUST fail with InvalidInput.
+        let mut forbidden = UpsertEntryInput::new("french_only", "hello");
+        forbidden.site = Some("en".to_owned());
+        forbidden
+            .data
+            .insert("title".to_owned(), FieldValue::String("Hello".to_owned()));
+        let err = store.upsert_entry(forbidden).await.unwrap_err();
+        assert!(
+            matches!(err, StoreError::InvalidInput { ref message } if message.contains("not enabled")),
+            "expected InvalidInput for site excluded from collection.sites, got: {err:?}"
+        );
+        assert!(!dir.path().join("content/collections/french_only/en/hello.md").exists());
+
+        // 2. Omitting `site: None` MUST default to the collection's root fallback site ("fr").
+        let mut defaulted = UpsertEntryInput::new("french_only", "bonjour");
+        defaulted.id = Some("fr_defaulted".to_owned());
+        defaulted.site = None;
+        defaulted
+            .data
+            .insert("title".to_owned(), FieldValue::String("Bonjour".to_owned()));
+        let saved = store.upsert_entry(defaulted).await.unwrap();
+        assert_eq!(saved.site, "fr");
+        assert_eq!(store.load().entry("fr_defaulted").unwrap().site, "fr");
+    }
+
+    #[tokio::test]
+    async fn localized_entry_with_declared_slug_validates_own_slug_and_emits_no_override_warning() {
+        let dir = TempDir::new().unwrap();
+        write(
+            dir.path(),
+            "config/stoke.yaml",
+            r#"
+brand:
+  name: MultiSite
+sites:
+  - handle: en
+    name: English
+    locale: en-US
+    url: https://example.com
+    default: true
+  - handle: fr
+    name: French
+    locale: fr-FR
+    url: https://example.com/fr
+    default: false
+"#,
+        );
+        // Note: `slug` intentionally omits `localizable: true` (defaults to `localizable: false`).
+        write(
+            dir.path(),
+            "blueprints/collections/posts/post.yaml",
+            r#"
+handle: post
+namespace: collections/posts
+title: Post
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+        localizable: true
+      - handle: slug
+        display: Slug
+        type: slug
+        required: true
+      - handle: category
+        display: Category
+        type: text
+        required: true
+        localizable: false
+"#,
+        );
+        write(
+            dir.path(),
+            "content/collections/posts/collection.yaml",
+            "title: Posts\nroute: /{site}/posts/{slug}\ndefault_blueprint: collections/posts/post\nsites:\n  - en\n  - fr\n",
+        );
+
+        let store = ContentStore::open_from_disk(dir.path()).await.unwrap();
+
+        // 1. Create root origin entry in "en".
+        let mut root_in = UpsertEntryInput::new("posts", "launch-day");
+        root_in.id = Some("post_en".to_owned());
+        root_in.site = Some("en".to_owned());
+        root_in.data.insert(
+            "title".to_owned(),
+            FieldValue::String("Launch Day".to_owned()),
+        );
+        root_in.data.insert(
+            "category".to_owned(),
+            FieldValue::String("announcements".to_owned()),
+        );
+        store.upsert_entry(root_in).await.unwrap();
+
+        // 2. Localized entry with invalid slug format (uppercase/underscore fails slug regex) MUST fail validation!
+        let mut bad_loc = UpsertEntryInput::new("posts", "Invalid_Slug");
+        bad_loc.id = Some("post_fr_bad".to_owned());
+        bad_loc.site = Some("fr".to_owned());
+        bad_loc.origin_id = Some("post_en".to_owned());
+        bad_loc.data.insert(
+            "title".to_owned(),
+            FieldValue::String("Jour de lancement".to_owned()),
+        );
+        let bad_err = store.upsert_entry(bad_loc).await.unwrap_err();
+        assert!(
+            matches!(
+                bad_err,
+                StoreError::ValidationFailed { ref diagnostics }
+                    if diagnostics.iter().any(|d| d.rule == "slug_format")
+            ),
+            "expected slug_format validation failure for localized entry, got: {bad_err:?}"
+        );
+
+        // 3. Valid localized slug succeeds, resolves its own slug (never root's), and reloads with zero warnings.
+        let mut ok_loc = UpsertEntryInput::new("posts", "jour-de-lancement");
+        ok_loc.id = Some("post_fr".to_owned());
+        ok_loc.site = Some("fr".to_owned());
+        ok_loc.origin_id = Some("post_en".to_owned());
+        ok_loc.data.insert(
+            "title".to_owned(),
+            FieldValue::String("Jour de lancement".to_owned()),
+        );
+        let saved_fr = store.upsert_entry(ok_loc).await.unwrap();
+        assert_eq!(saved_fr.slug, "jour-de-lancement");
+        assert_eq!(
+            store.load().resolve_entry_field(&saved_fr, "slug"),
+            FieldValue::String("jour-de-lancement".to_owned())
+        );
+
+        // Reload from disk and verify ZERO `non_localizable_override` warnings (or any other issues).
+        store.reload_full().await.unwrap();
+        let reloaded = store.load();
+        assert!(
+            !reloaded
+                .validation_issues
+                .iter()
+                .any(|d| d.rule == "non_localizable_override"),
+            "unexpected non_localizable_override warning on localized slug: {:#?}",
+            reloaded.validation_issues
+        );
+        assert!(
+            reloaded.validation_issues.is_empty(),
+            "unexpected validation issues after reload: {:#?}",
+            reloaded.validation_issues
+        );
+        assert_eq!(
+            reloaded.resolve_entry_field(reloaded.entry("post_fr").unwrap(), "slug"),
+            FieldValue::String("jour-de-lancement".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_entry_id_persists_across_upserts_and_reload_entry_file_guards_duplicates_and_scope()
+    {
+        let dir = TempDir::new().unwrap();
+        write(
+            dir.path(),
+            "config/stoke.yaml",
+            r#"
+brand:
+  name: DupTest
+sites:
+  - handle: en
+    name: English
+    locale: en-US
+    url: https://example.com
+    default: true
+  - handle: fr
+    name: French
+    locale: fr-FR
+    url: https://example.com/fr
+    default: false
+"#,
+        );
+        write(
+            dir.path(),
+            "content/collections/articles/collection.yaml",
+            "title: Articles\nroute: /{site}/articles/{slug}\nsites:\n  - en\n",
+        );
+        write(
+            dir.path(),
+            "content/collections/articles/en/a-first.md",
+            "---\nid: dup_id\ntitle: First\nslug: first\nstatus: published\n---\n",
+        );
+        write(
+            dir.path(),
+            "content/collections/articles/en/b-second.md",
+            "---\nid: dup_id\ntitle: Second\nslug: second\nstatus: published\n---\n",
+        );
+
+        let store = ContentStore::open_from_disk(dir.path()).await.unwrap();
+        assert!(store.load().validation_issues.iter().any(|d| {
+            d.rule == "duplicate_entry_id" && d.file == "content/collections/articles/en/b-second.md"
+        }));
+
+        // 1. Subsequent unrelated upsert_entry MUST preserve the `duplicate_entry_id` diagnostic.
+        let mut other = UpsertEntryInput::new("articles", "third");
+        other.id = Some("art_third".to_owned());
+        other.site = Some("en".to_owned());
+        other
+            .data
+            .insert("title".to_owned(), FieldValue::String("Third".to_owned()));
+        store.upsert_entry(other).await.unwrap();
+        assert!(
+            store.load().validation_issues.iter().any(|d| {
+                d.rule == "duplicate_entry_id"
+                    && d.file == "content/collections/articles/en/b-second.md"
+            }),
+            "duplicate_entry_id diagnostic must survive subsequent upsert_entry mutations"
+        );
+
+        // 2. External duplicate-ID file via reload_entry_file records diagnostic without overwriting original.
+        write(
+            dir.path(),
+            "content/collections/articles/en/c-third-dup.md",
+            "---\nid: dup_id\ntitle: Hijack\nslug: hijack\nstatus: published\n---\n",
+        );
+        let dup_evt = store
+            .reload_entry_file(Path::new("content/collections/articles/en/c-third-dup.md"))
+            .await
+            .unwrap();
+        assert!(dup_evt.is_none());
+        assert_eq!(
+            store.load().entry("dup_id").unwrap().slug,
+            "first",
+            "existing entry must NOT be overwritten by external duplicate-ID file"
+        );
+        assert!(store.load().validation_issues.iter().any(|d| {
+            d.rule == "duplicate_entry_id"
+                && d.file == "content/collections/articles/en/c-third-dup.md"
+        }));
+
+        // Deleting the duplicate file and reloading it prunes its diagnostic.
+        fs::remove_file(dir.path().join("content/collections/articles/en/c-third-dup.md")).unwrap();
+        assert!(
+            store
+                .reload_entry_file(Path::new("content/collections/articles/en/c-third-dup.md"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!store.load().validation_issues.iter().any(|d| {
+            d.rule == "duplicate_entry_id"
+                && d.file == "content/collections/articles/en/c-third-dup.md"
+        }));
+
+        // 3. Unregistered collection file returns Ok(None) without mutating graph.
+        let gen_before_unreg = store.load().generation;
+        write(
+            dir.path(),
+            "content/collections/ghost/en/phantom.md",
+            "---\nid: ghost_1\ntitle: Ghost\nslug: phantom\nstatus: published\n---\n",
+        );
+        assert!(
+            store
+                .reload_entry_file(Path::new("content/collections/ghost/en/phantom.md"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(store.load().generation, gen_before_unreg);
+        assert!(store.load().entry("ghost_1").is_none());
+
+        // 4. Disabled site file (collection only enables `en`, file is in `fr/`) returns Ok(None).
+        write(
+            dir.path(),
+            "content/collections/articles/fr/disabled.md",
+            "---\nid: fr_disabled\ntitle: Disabled\nslug: disabled\nstatus: published\n---\n",
+        );
+        assert!(
+            store
+                .reload_entry_file(Path::new("content/collections/articles/fr/disabled.md"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(store.load().generation, gen_before_unreg);
+        assert!(store.load().entry("fr_disabled").is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_reload_full_does_not_corrupt_has_disk_config_and_preserves_valid_echoes() {
+        let dir = TempDir::new().unwrap();
+        seed_store_workspace(dir.path());
+
+        // Open with an explicit custom config and NO `config/stoke.yaml` on disk (`has_disk_config == false`).
+        let mut custom_cfg = StokeConfig::default();
+        custom_cfg.brand.name = "Explicit Custom Brand".to_owned();
+        let store = ContentStore::open(dir.path(), custom_cfg).await.unwrap();
+        assert_eq!(store.config().brand.name, "Explicit Custom Brand");
+
+        // Create a malformed `config/stoke.yaml` and trigger `reload_full()` -> must fail without flipping `has_disk_config`.
+        write(dir.path(), "config/stoke.yaml", "brand: [\nunclosed yaml");
+        assert!(store.reload_full().await.is_err());
+        assert_eq!(store.config().brand.name, "Explicit Custom Brand");
+
+        // Remove the malformed `config/stoke.yaml` and recover with `reload_full()`.
+        // Because `has_disk_config` was NOT corrupted to `true`, explicit custom config MUST be preserved!
+        fs::remove_file(dir.path().join("config/stoke.yaml")).unwrap();
+        store.reload_full().await.unwrap();
+        assert_eq!(
+            store.config().brand.name,
+            "Explicit Custom Brand",
+            "failed reload_full must not corrupt has_disk_config and overwrite explicit config with defaults"
+        );
+
+        // Also verify reload_full keeps valid self-echoes matching `next` while evicting contradicting ones.
+        let mut input = UpsertEntryInput::new("articles", "keep-echo");
+        input.id = Some("art_echo".to_owned());
+        input
+            .data
+            .insert("title".to_owned(), FieldValue::String("Echo Keep".to_owned()));
+        let saved = store.upsert_entry(input).await.unwrap();
+        assert!(store.is_self_echo(&saved.source_path, Some(&saved.content_hash)));
+
+        // Record a contradicting stale echo for another path.
+        let stale_path = PathBuf::from("content/collections/authors/alice.md");
+        store.record_self_write(&stale_path, "contradicting_hash");
+        assert!(store.is_self_echo(&stale_path, Some("contradicting_hash")));
+
+        store.reload_full().await.unwrap();
+        assert!(
+            store.is_self_echo(&saved.source_path, Some(&saved.content_hash)),
+            "valid in-flight self-echo matching reloaded graph must be preserved"
+        );
+        assert!(
+            !store.is_self_echo(&stale_path, Some("contradicting_hash")),
+            "contradicting self-echo must be evicted on reload_full"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_save_blueprint_save_global_and_delete_entry_clear_self_echo() {
+        let dir = TempDir::new().unwrap();
+        seed_store_workspace(dir.path());
+        let store = ContentStore::open_from_disk(dir.path()).await.unwrap();
+
+        // 1. Failed save_blueprint (target file path is a directory -> atomic rename fails).
+        let bp_rel = PathBuf::from("blueprints/collections/broken/broken.yaml");
+        fs::create_dir_all(dir.path().join(&bp_rel)).unwrap();
+        let bp = Blueprint {
+            handle: "broken".to_owned(),
+            namespace: "collections/broken".to_owned(),
+            title: "Broken".to_owned(),
+            description: None,
+            icon: None,
+            color: None,
+            sections: IndexMap::new(),
+        };
+        let mut expected_bp_yaml =
+            serde_saphyr::to_string_with_options(&bp, frontmatter_serializer_options()).unwrap();
+        if !expected_bp_yaml.ends_with('\n') {
+            expected_bp_yaml.push('\n');
+        }
+        let bp_hash = blake3::hash(expected_bp_yaml.as_bytes())
+            .to_hex()
+            .to_string();
+        assert!(store.save_blueprint(bp, None).await.is_err());
+        assert!(
+            !store.is_self_echo(&bp_rel, Some(&bp_hash)),
+            "failed save_blueprint must clear its self-echo record"
+        );
+
+        // 2. Failed save_global (target file path is a directory -> atomic rename fails).
+        let global_rel = PathBuf::from("content/globals/broken_site.yaml");
+        fs::create_dir_all(dir.path().join(&global_rel)).unwrap();
+        let mut g_data = IndexMap::new();
+        g_data.insert("title".to_owned(), FieldValue::String("Broken".to_owned()));
+        let global = GlobalSet {
+            handle: "broken_site".to_owned(),
+            site: "default".to_owned(),
+            title: Some("Broken".to_owned()),
+            blueprint: "globals/broken_site".to_owned(),
+            updated_at: Utc::now(),
+            data: g_data,
+            source_path: PathBuf::new(),
+            content_hash: String::new(),
+        };
+        let expected_g_yaml = serialize_global_yaml(&global, None, &store.load()).unwrap();
+        let g_hash = blake3::hash(expected_g_yaml.as_bytes())
+            .to_hex()
+            .to_string();
+        assert!(store.save_global(global, None).await.is_err());
+        assert!(
+            !store.is_self_echo(&global_rel, Some(&g_hash)),
+            "failed save_global must clear its self-echo record"
+        );
+
+        // 3. Failed delete_entry (replace entry file on disk with a directory -> remove_file fails).
+        let alice_rel = PathBuf::from("content/collections/authors/alice.md");
+        let alice_abs = dir.path().join(&alice_rel);
+        fs::remove_file(&alice_abs).unwrap();
+        fs::create_dir(&alice_abs).unwrap();
+        assert!(store.delete_entry("author_alice", None).await.is_err());
+        assert!(
+            !store.is_self_echo(&alice_rel, None),
+            "failed delete_entry must clear its self-echo record"
+        );
     }
 }

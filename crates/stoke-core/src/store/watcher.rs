@@ -525,43 +525,56 @@ async fn handle_debounced_result(
 
     let within_startup_grace =
         !startup_baseline.is_empty() && started_at.elapsed() <= STARTUP_ECHO_GRACE;
-    let current_graph = store.load();
+    let mut current_graph = store.load();
 
-    let mut entry_paths_to_reload = Vec::new();
+    let mut entry_paths_to_reload = BTreeSet::new();
 
     for ((rel_path, classification), state) in candidates.into_iter().zip(disk_states) {
+        let effective_rel = match &state {
+            DiskFileState::FileHash(canonical_rel, _) => canonical_rel.clone(),
+            _ => rel_path.clone(),
+        };
+
         let is_echo = match &state {
-            DiskFileState::FileHash(hash) => {
-                if !store.is_self_echo(&rel_path, Some(hash.as_str())) {
+            DiskFileState::FileHash(_, hash) => {
+                if !store.is_self_echo(&effective_rel, Some(hash.as_str())) {
                     false
                 } else {
                     match &classification {
                         // Defense-in-depth: only suppress an entry-file write echo when the
                         // active ContentGraph already holds this exact BLAKE3 content hash.
+                        // If a ContentStore write is still in flight under `write_lock`, wait
+                        // for it to publish and re-check before treating the event as external.
                         WatchClassification::EntryFile(_) => {
-                            let target_posix = posix_path(&rel_path);
-                            current_graph.entries_by_id.values().any(|entry| {
-                                posix_path(&entry.source_path) == target_posix
-                                    && entry.content_hash == *hash
-                            })
+                            if graph_has_entry_with_hash(&current_graph, &effective_rel, hash) {
+                                true
+                            } else {
+                                store.wait_for_pending_writes().await;
+                                current_graph = store.load();
+                                graph_has_entry_with_hash(&current_graph, &effective_rel, hash)
+                            }
                         }
                         _ => true,
                     }
                 }
             }
             DiskFileState::Missing => {
-                if !store.is_self_echo(&rel_path, None) {
+                if !store.is_self_echo(&effective_rel, None) {
                     false
                 } else {
                     match &classification {
                         // Defense-in-depth: only suppress an entry-file delete echo when the
-                        // active ContentGraph no longer contains an entry at `rel_path`.
+                        // active ContentGraph no longer contains an entry at `effective_rel`.
+                        // If a ContentStore delete is still in flight under `write_lock`, wait
+                        // for it to publish and re-check before treating the event as external.
                         WatchClassification::EntryFile(_) => {
-                            let target_posix = posix_path(&rel_path);
-                            !current_graph
-                                .entries_by_id
-                                .values()
-                                .any(|entry| posix_path(&entry.source_path) == target_posix)
+                            if !graph_has_entry_at_path(&current_graph, &effective_rel) {
+                                true
+                            } else {
+                                store.wait_for_pending_writes().await;
+                                current_graph = store.load();
+                                !graph_has_entry_at_path(&current_graph, &effective_rel)
+                            }
                         }
                         _ => true,
                     }
@@ -574,28 +587,30 @@ async fn handle_debounced_result(
         if is_echo {
             // Once ContentStore writes/deletes this file, drop it from startup_baseline so any
             // subsequent external revert back to the original startup bytes will still reload.
-            startup_baseline.remove(&rel_path);
-            tracing::trace!(path = %rel_path.display(), "suppressing self-echo filesystem event");
+            startup_baseline.remove(&effective_rel);
+            if effective_rel != rel_path {
+                startup_baseline.remove(&rel_path);
+            }
+            tracing::trace!(
+                path = %effective_rel.display(),
+                "suppressing self-echo filesystem event"
+            );
             continue;
         }
 
         if within_startup_grace
-            && let DiskFileState::FileHash(ref hash) = state
-            && startup_baseline.get(&rel_path).map(String::as_str) == Some(hash.as_str())
+            && let DiskFileState::FileHash(_, ref hash) = state
+            && startup_baseline.get(&effective_rel).map(String::as_str) == Some(hash.as_str())
         {
             let still_matches_store = match &classification {
                 WatchClassification::EntryFile(_) => {
-                    let target_posix = posix_path(&rel_path);
-                    current_graph.entries_by_id.values().any(|entry| {
-                        posix_path(&entry.source_path) == target_posix
-                            && entry.content_hash == *hash
-                    })
+                    graph_has_entry_with_hash(&current_graph, &effective_rel, hash)
                 }
                 _ => true,
             };
             if still_matches_store {
                 tracing::trace!(
-                    path = %rel_path.display(),
+                    path = %effective_rel.display(),
                     "suppressing delayed pre-startup filesystem event with unchanged BLAKE3 hash"
                 );
                 continue;
@@ -605,15 +620,19 @@ async fn handle_debounced_result(
         // File changed externally (or was deleted/created); clear both startup baseline and any
         // prior self-echo record so a rapid external revert (A -> B -> A) or recreate-then-delete
         // is never misclassified as a self-echo.
-        startup_baseline.remove(&rel_path);
-        store.clear_self_echo(&rel_path);
+        startup_baseline.remove(&effective_rel);
+        store.clear_self_echo(&effective_rel);
+        if effective_rel != rel_path {
+            startup_baseline.remove(&rel_path);
+            store.clear_self_echo(&rel_path);
+        }
 
         match classification {
             WatchClassification::FullRebuild => {
                 needs_full_rebuild = true;
             }
-            WatchClassification::EntryFile(entry_rel) => {
-                entry_paths_to_reload.push(entry_rel);
+            WatchClassification::EntryFile(_) => {
+                entry_paths_to_reload.insert(effective_rel);
             }
             WatchClassification::Ignore => {}
         }
@@ -690,8 +709,10 @@ fn collect_startup_baseline(
         )));
     }
     for rel in small_files {
-        if let DiskFileState::FileHash(hash) = compute_file_blake3(canonical_root, &rel) {
-            baseline.insert(rel, hash);
+        if let DiskFileState::FileHash(canonical_rel, hash) =
+            compute_file_blake3(canonical_root, &rel)
+        {
+            baseline.insert(canonical_rel, hash);
         }
     }
 
@@ -730,9 +751,10 @@ fn collect_yaml_hashes_in_dir(
             collect_yaml_hashes_in_dir(canonical_root, &child_rel, out);
         } else if file_type.is_file()
             && name_str.ends_with(".yaml")
-            && let DiskFileState::FileHash(hash) = compute_file_blake3(canonical_root, &child_rel)
+            && let DiskFileState::FileHash(canonical_rel, hash) =
+                compute_file_blake3(canonical_root, &child_rel)
         {
-            out.insert(child_rel, hash);
+            out.insert(canonical_rel, hash);
         }
     }
 }
@@ -800,8 +822,27 @@ fn maybe_attach_newly_created_top_dir(
     }
 }
 
+fn graph_has_entry_with_hash(
+    graph: &crate::store::ContentGraph,
+    rel_path: &Path,
+    expected_hash: &str,
+) -> bool {
+    let target_posix = posix_path(rel_path);
+    graph.entries_by_id.values().any(|entry| {
+        posix_path(&entry.source_path) == target_posix && entry.content_hash == expected_hash
+    })
+}
+
+fn graph_has_entry_at_path(graph: &crate::store::ContentGraph, rel_path: &Path) -> bool {
+    let target_posix = posix_path(rel_path);
+    graph
+        .entries_by_id
+        .values()
+        .any(|entry| posix_path(&entry.source_path) == target_posix)
+}
+
 enum DiskFileState {
-    FileHash(String),
+    FileHash(PathBuf, String),
     Missing,
     Skip,
     ExternalUnchecked,
@@ -880,7 +921,10 @@ fn compute_file_blake3(canonical_root: &Path, rel_path: &Path) -> DiskFileState 
         }
     }
 
-    DiskFileState::FileHash(hasher.finalize().to_hex().to_string())
+    DiskFileState::FileHash(
+        safe_path.relative().to_path_buf(),
+        hasher.finalize().to_hex().to_string(),
+    )
 }
 
 #[cfg(test)]
@@ -1498,6 +1542,94 @@ sites:
             StoreEvent::EntryDeleted { ref entry_id, .. } if entry_id == "entry_hello"
         ));
         assert!(store.load().entry("entry_hello").is_none());
+
+        watcher.stop().await;
+    }
+
+    #[tokio::test]
+    async fn case_only_rename_with_active_watcher_increments_generation_exactly_once() {
+        let dir = TempDir::new().unwrap();
+        write_file(
+            dir.path(),
+            "config/stoke.yaml",
+            r#"
+brand:
+  name: Case Rename Test
+sites:
+  - handle: default
+    name: Default
+    locale: en-US
+    url: http://localhost:3000
+    default: true
+"#,
+        );
+        // Blueprint without strict lowercase-only slug field so mixed-case slug "Hello" is valid.
+        write_file(
+            dir.path(),
+            "blueprints/collections/notes/note.yaml",
+            r#"
+handle: note
+namespace: collections/notes
+title: Note
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+"#,
+        );
+        write_file(
+            dir.path(),
+            "content/collections/notes/collection.yaml",
+            "title: Notes\nroute: /notes/{slug}\ndefault_blueprint: collections/notes/note\n",
+        );
+        write_file(
+            dir.path(),
+            "content/collections/notes/Hello.md",
+            "---\nid: note_case\nblueprint: collections/notes/note\ntitle: Hello V1\nslug: Hello\nstatus: published\n---\nInitial body.\n",
+        );
+
+        let store = Arc::new(ContentStore::open_from_disk(dir.path()).await.unwrap());
+        let mut events = store.subscribe();
+        let watcher = ContentWatcher::start(Arc::clone(&store)).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let gen_before = store.load().generation;
+        let current_etag = store.load().entry("note_case").unwrap().content_hash.clone();
+
+        // Perform case-only rename "Hello" -> "hello" through ContentStore::upsert_entry.
+        let mut rename = UpsertEntryInput::new("notes", "hello");
+        rename.id = Some("note_case".to_owned());
+        rename.status = EntryStatus::Published;
+        rename.expected_etag = Some(current_etag);
+        rename
+            .data
+            .insert("title".to_owned(), FieldValue::String("Hello V2".to_owned()));
+        rename.body_markdown = Some("Renamed body.\n".to_owned());
+        let saved = store.upsert_entry(rename).await.unwrap();
+        assert_eq!(
+            saved.source_path,
+            PathBuf::from("content/collections/notes/hello.md")
+        );
+        assert_eq!(store.load().generation, gen_before + 1);
+
+        // Wait well past the 100ms debounce window; watcher MUST suppress all self-echoes
+        // (including APFS/NTFS events carrying old casing "Hello.md") so generation increments
+        // EXACTLY ONCE!
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let mut observed_events = Vec::new();
+        while let Ok(evt) = events.try_recv() {
+            observed_events.push(evt);
+        }
+        assert_eq!(
+            store.load().generation,
+            gen_before + 1,
+            "case-only rename must increment generation exactly once without duplicate watcher reload; events={observed_events:?}"
+        );
+        assert_eq!(observed_events.len(), 1);
 
         watcher.stop().await;
     }

@@ -11,6 +11,9 @@ use serde_json::Value;
 /// Maximum recursion depth when rendering ProseMirror/TipTap JSON trees to HTML.
 const MAX_PROSEMIRROR_RENDER_DEPTH: usize = 64;
 
+/// Maximum number of inline marks applied to a single ProseMirror/TipTap text node.
+const MAX_PROSEMIRROR_MARKS: usize = 16;
+
 /// A single heading entry extracted from rendered Markdown for Table of Contents navigation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TocHeading {
@@ -359,7 +362,7 @@ fn render_prose_node_inner(node: &Value, out: &mut String, depth: usize) {
             let mut rendered = escape_html_text(text);
 
             if let Some(marks) = obj.get("marks").and_then(Value::as_array) {
-                for mark in marks {
+                for mark in marks.iter().take(MAX_PROSEMIRROR_MARKS) {
                     let Some(mark_obj) = mark.as_object() else {
                         continue;
                     };
@@ -670,5 +673,34 @@ Third duplicate heading.
         assert!(!sanitized.contains("target=\"evil\""));
         assert!(!sanitized.contains("target=\"_self\""));
         assert!(!sanitized.contains("target=\"_parent\""));
+    }
+
+    #[test]
+    fn caps_excessive_prosemirror_inline_marks() {
+        let marks: Vec<Value> = std::iter::repeat_n(json!({ "type": "bold" }), 500).collect();
+        let doc = json!({
+            "type": "doc",
+            "content": [
+                {
+                    "type": "paragraph",
+                    "content": [
+                        {
+                            "type": "text",
+                            "marks": marks,
+                            "text": "Bounded"
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let html = render_prose_node_to_html(&doc);
+        let strong_count = html.matches("<strong>").count();
+        assert!(
+            strong_count <= MAX_PROSEMIRROR_MARKS,
+            "expected at most {MAX_PROSEMIRROR_MARKS} <strong> tags, got {strong_count}"
+        );
+        assert_eq!(strong_count, MAX_PROSEMIRROR_MARKS);
+        assert!(html.contains("Bounded"));
     }
 }

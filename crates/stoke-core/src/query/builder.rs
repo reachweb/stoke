@@ -618,10 +618,14 @@ fn lineage_root_id(graph: &ContentGraph, entry: &Entry) -> String {
             break;
         };
         if !visited.insert(oid) {
-            break;
+            return visited
+                .into_iter()
+                .min()
+                .unwrap_or(current.id.as_str())
+                .to_owned();
         }
         let Some(parent) = graph.entries_by_id.get(oid) else {
-            break;
+            return oid.to_owned();
         };
         current = parent.as_ref();
     }
@@ -808,10 +812,14 @@ fn values_equal(a: &FieldValue, b: &FieldValue) -> bool {
         }
         (FieldValue::Date(x), FieldValue::Date(y)) => x == y,
         (FieldValue::DateTime(x), FieldValue::DateTime(y)) => x == y,
-        (FieldValue::Date(d), FieldValue::String(s))
-        | (FieldValue::String(s), FieldValue::Date(d)) => parse_strict_iso_date(s) == Some(*d),
-        (FieldValue::DateTime(dt), FieldValue::String(s))
-        | (FieldValue::String(s), FieldValue::DateTime(dt)) => parse_rfc3339_utc(s) == Some(*dt),
+        (FieldValue::Date(_), FieldValue::DateTime(_))
+        | (FieldValue::DateTime(_), FieldValue::Date(_))
+        | (FieldValue::Date(_), FieldValue::String(_))
+        | (FieldValue::String(_), FieldValue::Date(_))
+        | (FieldValue::DateTime(_), FieldValue::String(_))
+        | (FieldValue::String(_), FieldValue::DateTime(_)) => {
+            compare_values_for_filter(a, b) == Some(Ordering::Equal)
+        }
         (FieldValue::String(x), FieldValue::String(y)) => x == y,
         (FieldValue::List(x), FieldValue::List(y)) => {
             x.len() == y.len() && x.iter().zip(y).all(|(xi, yi)| values_equal(xi, yi))
@@ -1753,5 +1761,250 @@ publish_date: 2026-12-15
             ),
             Some(Ordering::Less)
         );
+    }
+
+    #[tokio::test]
+    async fn cross_type_date_datetime_string_eq_matches_gte_and_lte() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+
+        write_file(
+            root,
+            "blueprints/collections/events/event.yaml",
+            r#"handle: event
+namespace: collections/events
+title: Event
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+      - handle: event_date
+        display: Event Date
+        type: date
+"#,
+        );
+        write_file(
+            root,
+            "content/collections/events/collection.yaml",
+            "title: Events\nroute: /events/{slug}\ndefault_blueprint: collections/events/event\n",
+        );
+        write_file(
+            root,
+            "content/collections/events/midnight.md",
+            r#"---
+id: ev-midnight
+title: Midnight Launch
+slug: midnight
+status: published
+published_at: 2026-12-01T00:00:00Z
+event_date: 2026-12-01
+---
+"#,
+        );
+        write_file(
+            root,
+            "content/collections/events/noon.md",
+            r#"---
+id: ev-noon
+title: Noon Launch
+slug: noon
+status: published
+published_at: 2026-12-01T12:00:00Z
+event_date: 2026-12-02
+---
+"#,
+        );
+
+        let graph = ContentGraph::build(root, StokeConfig::default())
+            .await
+            .unwrap();
+        let now = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
+        let dec_1_date = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let dec_1_midnight = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+
+        // `where_eq` with ISO date String against DateTime field matches identically to `where_gte` + `where_lte`.
+        let eq_str_hits = EntryQuery::new(&graph)
+            .collection("events")
+            .as_of(now)
+            .where_eq("published_at", FieldValue::String("2026-12-01".into()))
+            .get();
+        let range_str_hits = EntryQuery::new(&graph)
+            .collection("events")
+            .as_of(now)
+            .where_gte("published_at", FieldValue::String("2026-12-01".into()))
+            .where_lte("published_at", FieldValue::String("2026-12-01".into()))
+            .get();
+        assert_eq!(
+            eq_str_hits.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            vec!["ev-midnight"]
+        );
+        assert_eq!(
+            eq_str_hits.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            range_str_hits
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>()
+        );
+
+        // `where_eq` matches `Date(2026-12-01)` against `DateTime(2026-12-01T00:00:00Z)` and vice versa.
+        let eq_date_vs_dt = EntryQuery::new(&graph)
+            .collection("events")
+            .as_of(now)
+            .where_eq("published_at", FieldValue::Date(dec_1_date))
+            .get();
+        assert_eq!(
+            eq_date_vs_dt
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ev-midnight"]
+        );
+
+        let eq_dt_vs_date = EntryQuery::new(&graph)
+            .collection("events")
+            .as_of(now)
+            .where_eq("event_date", FieldValue::DateTime(dec_1_midnight))
+            .get();
+        assert_eq!(
+            eq_dt_vs_date
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ev-midnight"]
+        );
+    }
+
+    #[tokio::test]
+    async fn site_fallback_deduplicates_cyclic_origins_and_deleted_origin_siblings() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+
+        write_file(
+            root,
+            "blueprints/collections/articles/article.yaml",
+            r#"handle: article
+namespace: collections/articles
+title: Article
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+"#,
+        );
+        write_file(
+            root,
+            "content/collections/articles/collection.yaml",
+            r#"title: Articles
+route: /articles/{slug}
+default_blueprint: collections/articles/article
+sites:
+  - en
+  - fr
+  - fr_ca
+"#,
+        );
+
+        // 1. Cyclic `origin_id`: `cyc-a` (en) <-> `cyc-b` (fr)
+        write_file(
+            root,
+            "content/collections/articles/cyc-a.md",
+            r#"---
+id: cyc-a
+origin_id: cyc-b
+title: Cyclic EN
+slug: cyc-a
+status: published
+published_at: 2026-01-10T00:00:00Z
+---
+"#,
+        );
+        write_file(
+            root,
+            "content/collections/articles/fr/cyc-b.md",
+            r#"---
+id: cyc-b
+origin_id: cyc-a
+title: Cyclic FR
+slug: cyc-b
+status: published
+published_at: 2026-01-10T00:00:00Z
+---
+"#,
+        );
+
+        // 2. Deleted-origin sibling translations: both `sib-fr` and `sib-fr-ca` point to missing `deleted-origin`.
+        write_file(
+            root,
+            "content/collections/articles/fr/sib-fr.md",
+            r#"---
+id: sib-fr
+origin_id: deleted-origin
+title: Sibling FR
+slug: sib-fr
+status: published
+published_at: 2026-01-12T00:00:00Z
+---
+"#,
+        );
+        write_file(
+            root,
+            "content/collections/articles/fr_ca/sib-fr-ca.md",
+            r#"---
+id: sib-fr-ca
+origin_id: deleted-origin
+title: Sibling FR-CA
+slug: sib-fr-ca
+status: published
+published_at: 2026-01-12T00:00:00Z
+---
+"#,
+        );
+
+        let graph = ContentGraph::build(root, multi_site_config()).await.unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 4, 1, 0, 0, 0).unwrap();
+
+        // Direct lineage root assertions
+        assert_eq!(
+            lineage_root_id(&graph, graph.entry("cyc-a").unwrap()),
+            lineage_root_id(&graph, graph.entry("cyc-b").unwrap())
+        );
+        assert_eq!(lineage_root_id(&graph, graph.entry("cyc-a").unwrap()), "cyc-a");
+        assert_eq!(
+            lineage_root_id(&graph, graph.entry("sib-fr").unwrap()),
+            "deleted-origin"
+        );
+        assert_eq!(
+            lineage_root_id(&graph, graph.entry("sib-fr-ca").unwrap()),
+            "deleted-origin"
+        );
+
+        // Under `fr -> en`, cyclic `cyc-b` (fr) wins and suppresses `cyc-a` (en).
+        let fr_fallback = EntryQuery::new(&graph)
+            .collection("articles")
+            .site("fr")
+            .with_site_fallback(true)
+            .as_of(now)
+            .get();
+        let fr_ids: Vec<&str> = fr_fallback.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(fr_ids, vec!["cyc-b", "sib-fr"]);
+
+        // Under `fr_ca -> fr -> en`, `sib-fr-ca` wins `deleted-origin` (suppressing `sib-fr`)
+        // and `cyc-b` wins the cycle (suppressing `cyc-a`).
+        let fr_ca_fallback = EntryQuery::new(&graph)
+            .collection("articles")
+            .site("fr_ca")
+            .with_site_fallback(true)
+            .as_of(now)
+            .get();
+        let fr_ca_ids: Vec<&str> = fr_ca_fallback.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(fr_ca_ids, vec!["cyc-b", "sib-fr-ca"]);
     }
 }

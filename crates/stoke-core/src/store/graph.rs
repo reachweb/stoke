@@ -17,13 +17,16 @@ use crate::models::{
     TreeNodeMeta, model_yaml_options,
 };
 use crate::schema::{
-    BardNode, Blueprint, BlueprintFieldEntry, BlueprintRegistry, CoercionOptions, FieldDefinition,
-    FieldType, FieldValue, Fieldset, MAX_NESTING_DEPTH, coerce_data_for_blueprint,
+    BardNode, Blueprint, BlueprintError, BlueprintFieldEntry, BlueprintRegistry, CoercionError,
+    CoercionOptions, ConditionContext, FieldCoercionSpec, FieldDefinition, FieldType, FieldValue,
+    Fieldset, MAX_NESTING_DEPTH, ResolvedField, ValidationRule, coerce_map_with_specs,
 };
 use crate::store::StoreError;
+use crate::validation::diagnostic::unknown_field_error;
 use crate::validation::{
     AssetInfo, DiagnosticCategory, DiagnosticSeverity, ReferentialLookup, ValidationContext,
     ValidationDiagnostic, join_field_path, summarize_field_value, truncate_actual, validate_data,
+    validate_value,
 };
 
 /// Maximum `origin_id` inheritance chain depth (R1.1 §1.3).
@@ -73,6 +76,107 @@ pub struct ContentGraph {
     pub backlinks: HashMap<String, HashSet<String>>,
     /// All validation, coercion, tree, URI collision, and lineage diagnostics for this snapshot.
     pub validation_issues: Vec<ValidationDiagnostic>,
+    /// Pre-resolved blueprint and block fields keyed by canonical `blueprint.key()`.
+    pub(crate) resolved_blueprints: HashMap<String, Arc<Vec<ResolvedField>>>,
+    /// Secondary slug index mapping `(site, collection, slug) -> deterministically smallest entry ID`.
+    entries_by_slug: HashMap<(String, String, String), String>,
+    /// Secondary slug index mapping `(site, slug) -> deterministically smallest entry ID`.
+    entries_by_site_slug: HashMap<(String, String), String>,
+    /// Secondary term slug index mapping `(site, taxonomy, slug) -> deterministically smallest term ID`.
+    terms_by_slug: HashMap<(String, String, String), String>,
+    /// Secondary term slug index mapping `(site, slug) -> deterministically smallest term ID`.
+    terms_by_site_slug: HashMap<(String, String), String>,
+    /// `(collection, field_handle)` pairs covered by `unique_field_index`.
+    indexed_unique_fields: HashSet<(String, String)>,
+    /// Pre-computed uniqueness index mapping `(collection, site, field_handle) -> (value -> owners)`.
+    unique_field_index: HashMap<(String, String, String), HashMap<UniqueValueKey, UniqueOwners>>,
+    /// Persisted `duplicate_entry_id` diagnostics merged into `validation_issues` across rebuilds.
+    pub(crate) duplicate_id_issues: Vec<ValidationDiagnostic>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum UniqueValueKey {
+    Null,
+    Bool(bool),
+    Integer(i64),
+    FloatBits(u64),
+    Date(chrono::NaiveDate),
+    DateTime(chrono::DateTime<chrono::Utc>),
+    String(String),
+    List(Vec<UniqueValueKey>),
+    Map(Vec<(String, UniqueValueKey)>),
+    Bard(String),
+    Replicator(String),
+}
+
+impl UniqueValueKey {
+    fn from_field_value(val: &FieldValue) -> Self {
+        match val {
+            FieldValue::Null => Self::Null,
+            FieldValue::Bool(b) => Self::Bool(*b),
+            FieldValue::Integer(i) => Self::Integer(*i),
+            FieldValue::Float(f) => {
+                let normalized = if *f == 0.0 { 0.0_f64 } else { *f };
+                Self::FloatBits(normalized.to_bits())
+            }
+            FieldValue::Date(d) => Self::Date(*d),
+            FieldValue::DateTime(dt) => Self::DateTime(*dt),
+            FieldValue::String(s) => Self::String(s.clone()),
+            FieldValue::List(items) => {
+                Self::List(items.iter().map(Self::from_field_value).collect())
+            }
+            FieldValue::Map(map) => {
+                let mut pairs: Vec<(String, Self)> = map
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Self::from_field_value(v)))
+                    .collect();
+                pairs.sort_by(|(a, _), (b, _)| a.cmp(b));
+                Self::Map(pairs)
+            }
+            FieldValue::Bard(nodes) => {
+                Self::Bard(serde_json::to_string(nodes).unwrap_or_default())
+            }
+            FieldValue::Replicator(blocks) => {
+                Self::Replicator(serde_json::to_string(blocks).unwrap_or_default())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct UniqueOwners {
+    first: String,
+    second: Option<String>,
+}
+
+impl UniqueOwners {
+    fn new(id: String) -> Self {
+        Self {
+            first: id,
+            second: None,
+        }
+    }
+
+    fn record(&mut self, id: &str) {
+        if self.first == id {
+            return;
+        }
+        if self.second.is_none() {
+            self.second = Some(id.to_owned());
+        }
+    }
+
+    fn find_other(&self, exclude_entry_id: Option<&str>) -> Option<String> {
+        if exclude_entry_id != Some(self.first.as_str()) {
+            return Some(self.first.clone());
+        }
+        self.second.clone()
+    }
+}
+
+struct CachedCoercionPlan {
+    specs: IndexMap<String, FieldCoercionSpec>,
+    schema_errors: Vec<CoercionError>,
 }
 
 impl ContentGraph {
@@ -114,22 +218,11 @@ impl ContentGraph {
                     let duplicate_file = posix_path(&entry.source_path);
                     let existing_file = posix_path(&existing.source_path);
                     if duplicate_file != existing_file {
-                        duplicate_id_issues.push(ValidationDiagnostic {
-                            severity: DiagnosticSeverity::Error,
-                            category: DiagnosticCategory::Reference,
-                            file: duplicate_file,
-                            field_path: Some("meta.id".to_owned()),
-                            rule: "duplicate_entry_id".to_owned(),
-                            expected: "Unique entry ID across all collections and sites".to_owned(),
-                            actual: truncate_actual(&entry.id),
-                            message: format!(
-                                "Duplicate entry ID '{}' collides with existing entry loaded from '{existing_file}'.",
-                                entry.id
-                            ),
-                            fix_hint: format!(
-                                "Assign a unique 'id' to this entry so it does not collide with '{existing_file}'."
-                            ),
-                        });
+                        duplicate_id_issues.push(make_duplicate_entry_id_diagnostic(
+                            &entry.id,
+                            duplicate_file,
+                            &existing_file,
+                        ));
                     }
                 } else {
                     entries_by_id.insert(entry.id.clone(), Arc::new(entry));
@@ -169,22 +262,17 @@ impl ContentGraph {
             tree_meta_by_entry_id: HashMap::new(),
             backlinks: HashMap::new(),
             validation_issues: Vec::new(),
+            resolved_blueprints: HashMap::new(),
+            entries_by_slug: HashMap::new(),
+            entries_by_site_slug: HashMap::new(),
+            terms_by_slug: HashMap::new(),
+            terms_by_site_slug: HashMap::new(),
+            indexed_unique_fields: HashSet::new(),
+            unique_field_index: HashMap::new(),
+            duplicate_id_issues,
         };
 
         graph.rebuild_indexes_and_validation();
-        if !duplicate_id_issues.is_empty() {
-            let mut seen: HashSet<(String, Option<String>, String)> = graph
-                .validation_issues
-                .iter()
-                .map(|d| (d.file.clone(), d.field_path.clone(), d.rule.clone()))
-                .collect();
-            for diag in duplicate_id_issues {
-                let key = (diag.file.clone(), diag.field_path.clone(), diag.rule.clone());
-                if seen.insert(key) {
-                    graph.validation_issues.push(diag);
-                }
-            }
-        }
         Ok(graph)
     }
 
@@ -193,33 +281,49 @@ impl ContentGraph {
     ///
     /// Used by both [`Self::build_with_loader`] and incremental [`crate::store::ContentStore`] mutations.
     pub fn rebuild_indexes_and_validation(&mut self) {
+        self.resolved_blueprints.clear();
         self.tree_meta_by_entry_id.clear();
         self.entries_by_uri.clear();
         self.entries_by_collection.clear();
+        self.entries_by_slug.clear();
+        self.entries_by_site_slug.clear();
+        self.terms_by_slug.clear();
+        self.terms_by_site_slug.clear();
+        self.indexed_unique_fields.clear();
+        self.unique_field_index.clear();
         self.backlinks.clear();
         self.validation_issues.clear();
 
         let mut issues = Vec::new();
 
-        // 1. Coerce entry, term, and global data against their resolved blueprints.
-        self.coerce_all_entries(&mut issues);
-        self.coerce_all_terms(&mut issues);
-        self.coerce_all_globals(&mut issues);
+        // 0. Pre-resolve all blueprints and global blocks once for this snapshot.
+        let coercion_plans = self.precompute_resolved_blueprints_and_coercion_plans();
+
+        // 1. Coerce entry, term, and global data against their pre-resolved coercion plans.
+        self.coerce_all_entries(&coercion_plans, &mut issues);
+        self.coerce_all_terms(&coercion_plans, &mut issues);
+        self.coerce_all_globals(&coercion_plans, &mut issues);
 
         // 2. Resolve structured CollectionTrees and populate `tree_meta_by_entry_id`.
         self.resolve_all_trees(&mut issues);
 
-        // 3. Compute entry URIs, populate `entries_by_uri` & `entries_by_collection`.
+        // 3. Compute entry URIs, populate `entries_by_uri`, `entries_by_collection`, & slug indexes.
         self.compute_entry_uris_and_indexes(&mut issues);
 
-        // 4. Compute term URIs from `TaxonomyConfig::route`.
+        // 4. Compute term URIs from `TaxonomyConfig::route` and populate term slug indexes.
         self.compute_term_uris();
 
-        // 5. Compute reverse backlinks index across all entries.
+        // 5. Pre-compute O(1) uniqueness index for `UniqueInCollection` fields and `slug`.
+        self.build_unique_field_index();
+
+        // 6. Compute reverse backlinks index across all entries.
         self.compute_backlinks();
 
-        // 6. Run full project validation across entries, terms, globals, and multi-site lineage.
+        // 7. Run full project validation across entries, terms, globals, and multi-site lineage.
         self.run_full_validation(&mut issues);
+
+        // 8. Re-merge persisted `duplicate_entry_id` diagnostics from disk loads / reloads.
+        issues.extend(self.duplicate_id_issues.iter().cloned());
 
         // Deduplicate identical `(file, field_path, rule)` diagnostics (e.g. coercion + validator overlap).
         let mut seen_diag: HashSet<(String, Option<String>, String)> = HashSet::new();
@@ -229,6 +333,26 @@ impl ContentGraph {
                 self.validation_issues.push(diag);
             }
         }
+    }
+
+    pub(crate) fn prune_duplicate_id_issues_for_file(&mut self, rel_posix: &str) {
+        self.duplicate_id_issues.retain(|d| d.file != rel_posix);
+    }
+
+    pub(crate) fn record_duplicate_id_issue(
+        &mut self,
+        entry_id: &str,
+        duplicate_file: String,
+        existing_file: &str,
+    ) {
+        self.duplicate_id_issues
+            .retain(|d| d.file != duplicate_file);
+        self.duplicate_id_issues
+            .push(make_duplicate_entry_id_diagnostic(
+                entry_id,
+                duplicate_file,
+                existing_file,
+            ));
     }
 
     // =========================================================================
@@ -249,19 +373,13 @@ impl ContentGraph {
         self.entries_by_id.get(id)
     }
 
-    /// Looks up an entry by `(collection, site, slug)`.
+    /// Looks up an entry by `(collection, site, slug)` in O(1).
     #[must_use]
     pub fn entry_by_slug(&self, collection: &str, site: &str, slug: &str) -> Option<&Arc<Entry>> {
-        let ids = self.entries_by_collection.get(collection)?;
-        for id in ids {
-            if let Some(entry) = self.entries_by_id.get(id)
-                && entry.site == site
-                && entry.slug == slug
-            {
-                return Some(entry);
-            }
-        }
-        None
+        let id = self
+            .entries_by_slug
+            .get(&(site.to_owned(), collection.to_owned(), slug.to_owned()))?;
+        self.entries_by_id.get(id)
     }
 
     /// Looks up a taxonomy term by its unique `id`.
@@ -270,16 +388,13 @@ impl ContentGraph {
         self.terms_by_id.get(id)
     }
 
-    /// Looks up a taxonomy term by `(taxonomy, site, slug)`.
+    /// Looks up a taxonomy term by `(taxonomy, site, slug)` in O(1).
     #[must_use]
     pub fn term_by_slug(&self, taxonomy: &str, site: &str, slug: &str) -> Option<&Arc<Term>> {
-        let mut matches: Vec<&Arc<Term>> = self
-            .terms_by_id
-            .values()
-            .filter(|t| t.taxonomy == taxonomy && t.site == site && t.slug == slug)
-            .collect();
-        matches.sort_by(|a, b| a.id.cmp(&b.id));
-        matches.into_iter().next()
+        let id = self
+            .terms_by_slug
+            .get(&(site.to_owned(), taxonomy.to_owned(), slug.to_owned()))?;
+        self.terms_by_id.get(id)
     }
 
     /// Resolves the registered [`Blueprint`] for an [`Entry`], supporting both canonical keys
@@ -362,6 +477,15 @@ impl ContentGraph {
     /// - Guards against `origin_id` cycles using a `visited` set and caps depth at [`MAX_LINEAGE_HOPS`].
     #[must_use]
     pub fn resolve_entry_field(&self, entry: &Entry, field_handle: &str) -> FieldValue {
+        // Per R1.1 §1.3, `slug` is always per-site/localizable and never inherited from root.
+        if field_handle == "slug" {
+            return entry
+                .data
+                .get("slug")
+                .cloned()
+                .unwrap_or_else(|| FieldValue::String(entry.slug.clone()));
+        }
+
         let field_def = self.resolved_field_for_entry(entry, field_handle);
         let (localizable, default_val) = match field_def {
             Some(f) => (f.localizable, f.default),
@@ -485,39 +609,117 @@ impl ContentGraph {
         current
     }
 
-    fn resolved_field_for_entry(&self, entry: &Entry, field_handle: &str) -> Option<FieldDefinition> {
-        let bp = self.blueprint_for_entry(entry)?;
-        let resolved = bp.resolve_fields(&self.fieldsets, &self.blocks).ok()?;
-        resolved
-            .into_iter()
-            .find(|rf| rf.field.handle == field_handle)
-            .map(|rf| rf.field)
+    pub(crate) fn resolved_fields_for_blueprint(
+        &self,
+        blueprint: &Blueprint,
+    ) -> Option<Arc<Vec<ResolvedField>>> {
+        let key = blueprint.key();
+        if let Some(cached) = self.resolved_blueprints.get(&key) {
+            return Some(Arc::clone(cached));
+        }
+        blueprint
+            .resolve_fields(&self.fieldsets, &self.blocks)
+            .ok()
+            .map(Arc::new)
     }
 
-    fn coerce_all_entries(&mut self, issues: &mut Vec<ValidationDiagnostic>) {
+    fn precompute_resolved_blueprints_and_coercion_plans(
+        &mut self,
+    ) -> HashMap<String, CachedCoercionPlan> {
+        let mut plans = HashMap::with_capacity(self.blueprints.len());
+
+        for bp in self.blueprints.values() {
+            let bp_key = bp.key();
+            match bp.resolve_fields(&self.fieldsets, &self.blocks) {
+                Ok(resolved) => {
+                    let mut specs = IndexMap::with_capacity(resolved.len());
+                    let mut schema_errors = Vec::new();
+                    for rf in &resolved {
+                        let field_path = format!("data.{}", rf.field.handle);
+                        match rf.field.to_coercion_spec(&self.fieldsets, &self.blocks) {
+                            Ok(spec) => {
+                                specs.insert(rf.field.handle.clone(), spec);
+                            }
+                            Err(err) => {
+                                schema_errors.push(schema_coercion_error(&field_path, &err));
+                            }
+                        }
+                    }
+                    self.resolved_blueprints
+                        .insert(bp_key.clone(), Arc::new(resolved));
+                    plans.insert(
+                        bp_key,
+                        CachedCoercionPlan {
+                            specs,
+                            schema_errors,
+                        },
+                    );
+                }
+                Err(err) => {
+                    plans.insert(
+                        bp_key,
+                        CachedCoercionPlan {
+                            specs: IndexMap::new(),
+                            schema_errors: vec![schema_coercion_error("data", &err)],
+                        },
+                    );
+                }
+            }
+        }
+
+        for block_bp in self.blocks.values() {
+            let block_key = block_bp.key();
+            if let Ok(resolved) = block_bp.resolve_fields(&self.fieldsets, &self.blocks) {
+                self.resolved_blueprints
+                    .insert(block_key, Arc::new(resolved));
+            }
+        }
+
+        plans
+    }
+
+    fn resolved_field_for_entry(&self, entry: &Entry, field_handle: &str) -> Option<FieldDefinition> {
+        let bp = self.blueprint_for_entry(entry)?;
+        let resolved = self.resolved_fields_for_blueprint(bp)?;
+        resolved
+            .iter()
+            .find(|rf| rf.field.handle == field_handle)
+            .map(|rf| rf.field.clone())
+    }
+
+    fn coerce_all_entries(
+        &mut self,
+        coercion_plans: &HashMap<String, CachedCoercionPlan>,
+        issues: &mut Vec<ValidationDiagnostic>,
+    ) {
         let mut entry_ids: Vec<String> = self.entries_by_id.keys().cloned().collect();
         entry_ids.sort();
 
         for id in entry_ids {
-            let (bp_opt, file, raw_json_result) = {
+            let (bp_key_opt, file, raw_json_result) = {
                 let entry = &self.entries_by_id[&id];
-                let bp_opt = self.blueprint_for_entry(entry).cloned();
+                let bp_key_opt = self.blueprint_for_entry(entry).map(|bp| bp.key());
                 let file = posix_path(&entry.source_path);
-                let raw_json_result = bp_opt.as_ref().map(|_| field_map_to_json_map(&entry.data));
-                (bp_opt, file, raw_json_result)
+                let raw_json_result = bp_key_opt.as_ref().map(|_| field_map_to_json_map(&entry.data));
+                (bp_key_opt, file, raw_json_result)
             };
 
-            let (Some(bp), Some(raw_res)) = (bp_opt, raw_json_result) else {
+            let (Some(bp_key), Some(raw_res)) = (bp_key_opt, raw_json_result) else {
+                continue;
+            };
+            let Some(plan) = coercion_plans.get(&bp_key) else {
                 continue;
             };
 
             match raw_res {
                 Ok(raw_map) => {
-                    let (coerced, errs) = coerce_data_for_blueprint(
+                    for err in &plan.schema_errors {
+                        issues.push(ValidationDiagnostic::from_coercion_error(&file, err));
+                    }
+                    let (coerced, errs) = coerce_map_with_specs(
                         raw_map,
-                        &bp,
-                        &self.fieldsets,
-                        &self.blocks,
+                        &plan.specs,
+                        "data",
                         CoercionOptions::default(),
                     );
                     for err in &errs {
@@ -546,30 +748,39 @@ impl ContentGraph {
         }
     }
 
-    fn coerce_all_terms(&mut self, issues: &mut Vec<ValidationDiagnostic>) {
+    fn coerce_all_terms(
+        &mut self,
+        coercion_plans: &HashMap<String, CachedCoercionPlan>,
+        issues: &mut Vec<ValidationDiagnostic>,
+    ) {
         let mut term_ids: Vec<String> = self.terms_by_id.keys().cloned().collect();
         term_ids.sort();
 
         for id in term_ids {
-            let (bp_opt, file, raw_json_result) = {
+            let (bp_key_opt, file, raw_json_result) = {
                 let term = &self.terms_by_id[&id];
-                let bp_opt = self.blueprint_for_term(term).cloned();
+                let bp_key_opt = self.blueprint_for_term(term).map(|bp| bp.key());
                 let file = posix_path(&term.source_path);
-                let raw_json_result = bp_opt.as_ref().map(|_| field_map_to_json_map(&term.data));
-                (bp_opt, file, raw_json_result)
+                let raw_json_result = bp_key_opt.as_ref().map(|_| field_map_to_json_map(&term.data));
+                (bp_key_opt, file, raw_json_result)
             };
 
-            let (Some(bp), Some(raw_res)) = (bp_opt, raw_json_result) else {
+            let (Some(bp_key), Some(raw_res)) = (bp_key_opt, raw_json_result) else {
+                continue;
+            };
+            let Some(plan) = coercion_plans.get(&bp_key) else {
                 continue;
             };
 
             match raw_res {
                 Ok(raw_map) => {
-                    let (coerced, errs) = coerce_data_for_blueprint(
+                    for err in &plan.schema_errors {
+                        issues.push(ValidationDiagnostic::from_coercion_error(&file, err));
+                    }
+                    let (coerced, errs) = coerce_map_with_specs(
                         raw_map,
-                        &bp,
-                        &self.fieldsets,
-                        &self.blocks,
+                        &plan.specs,
+                        "data",
                         CoercionOptions::default(),
                     );
                     for err in &errs {
@@ -598,30 +809,40 @@ impl ContentGraph {
         }
     }
 
-    fn coerce_all_globals(&mut self, issues: &mut Vec<ValidationDiagnostic>) {
+    fn coerce_all_globals(
+        &mut self,
+        coercion_plans: &HashMap<String, CachedCoercionPlan>,
+        issues: &mut Vec<ValidationDiagnostic>,
+    ) {
         let mut global_keys: Vec<(String, String)> = self.globals.keys().cloned().collect();
         global_keys.sort();
 
         for key in global_keys {
-            let (bp_opt, file, raw_json_result) = {
+            let (bp_key_opt, file, raw_json_result) = {
                 let global = &self.globals[&key];
-                let bp_opt = self.blueprint_for_global(global).cloned();
+                let bp_key_opt = self.blueprint_for_global(global).map(|bp| bp.key());
                 let file = posix_path(&global.source_path);
-                let raw_json_result = bp_opt.as_ref().map(|_| field_map_to_json_map(&global.data));
-                (bp_opt, file, raw_json_result)
+                let raw_json_result =
+                    bp_key_opt.as_ref().map(|_| field_map_to_json_map(&global.data));
+                (bp_key_opt, file, raw_json_result)
             };
 
-            let (Some(bp), Some(raw_res)) = (bp_opt, raw_json_result) else {
+            let (Some(bp_key), Some(raw_res)) = (bp_key_opt, raw_json_result) else {
+                continue;
+            };
+            let Some(plan) = coercion_plans.get(&bp_key) else {
                 continue;
             };
 
             match raw_res {
                 Ok(raw_map) => {
-                    let (coerced, errs) = coerce_data_for_blueprint(
+                    for err in &plan.schema_errors {
+                        issues.push(ValidationDiagnostic::from_coercion_error(&file, err));
+                    }
+                    let (coerced, errs) = coerce_map_with_specs(
                         raw_map,
-                        &bp,
-                        &self.fieldsets,
-                        &self.blocks,
+                        &plan.specs,
+                        "data",
                         CoercionOptions::default(),
                     );
                     for err in &errs {
@@ -654,26 +875,38 @@ impl ContentGraph {
     }
 
     fn resolve_all_trees(&mut self, issues: &mut Vec<ValidationDiagnostic>) {
+        if self.trees.is_empty() {
+            return;
+        }
+
+        let mut slugs_by_site_collection: HashMap<(String, String), HashMap<String, String>> =
+            HashMap::new();
+        for entry in self.entries_by_id.values() {
+            let key = (entry.site.clone(), entry.collection.clone());
+            if self.trees.contains_key(&key) {
+                slugs_by_site_collection
+                    .entry(key)
+                    .or_default()
+                    .insert(entry.id.clone(), entry.slug.clone());
+            }
+        }
+        let empty_slugs = HashMap::new();
+
         let mut tree_keys: Vec<(String, String)> = self.trees.keys().cloned().collect();
         tree_keys.sort();
 
         for key in tree_keys {
             let tree = Arc::clone(&self.trees[&key]);
-            let (site, collection_handle) = &key;
+            let (_site, collection_handle) = &key;
             let route_pattern = self
                 .collections
                 .get(collection_handle)
                 .and_then(|c| c.route.as_deref())
                 .unwrap_or("/{parent_uri}/{slug}");
 
-            let slugs_by_id: HashMap<String, String> = self
-                .entries_by_id
-                .values()
-                .filter(|e| &e.collection == collection_handle && &e.site == site)
-                .map(|e| (e.id.clone(), e.slug.clone()))
-                .collect();
+            let slugs_by_id = slugs_by_site_collection.get(&key).unwrap_or(&empty_slugs);
 
-            match tree.resolve_uris(route_pattern, &slugs_by_id) {
+            match tree.resolve_uris(route_pattern, slugs_by_id) {
                 Ok(resolved_map) => {
                     for (entry_id, mut meta) in resolved_map {
                         if let Some(entry) = self.entries_by_id.get(&entry_id) {
@@ -711,7 +944,7 @@ impl ContentGraph {
                 self.compute_uri_for_entry(entry)
             };
 
-            let (site, collection, source_file) = {
+            let (site, collection, slug, source_file) = {
                 let entry_arc = self
                     .entries_by_id
                     .get_mut(&id)
@@ -722,14 +955,22 @@ impl ContentGraph {
                 (
                     entry_arc.site.clone(),
                     entry_arc.collection.clone(),
+                    entry_arc.slug.clone(),
                     posix_path(&entry_arc.source_path),
                 )
             };
 
             self.entries_by_collection
-                .entry(collection)
+                .entry(collection.clone())
                 .or_default()
                 .push(id.clone());
+
+            self.entries_by_slug
+                .entry((site.clone(), collection, slug.clone()))
+                .or_insert_with(|| id.clone());
+            self.entries_by_site_slug
+                .entry((site.clone(), slug))
+                .or_insert_with(|| id.clone());
 
             if let Some(uri) = computed_uri {
                 let uri_key = (site.clone(), uri.clone());
@@ -774,17 +1015,138 @@ impl ContentGraph {
         term_ids.sort();
 
         for id in term_ids {
-            let computed = {
+            let (computed, site, taxonomy, slug) = {
                 let term = &self.terms_by_id[&id];
-                self.taxonomies
+                let computed = self
+                    .taxonomies
                     .get(&term.taxonomy)
                     .and_then(|tax| tax.route.as_deref())
-                    .map(|pattern| substitute_term_route(pattern, term))
+                    .map(|pattern| substitute_term_route(pattern, term));
+                (
+                    computed,
+                    term.site.clone(),
+                    term.taxonomy.clone(),
+                    term.slug.clone(),
+                )
             };
             if let Some(term_arc) = self.terms_by_id.get_mut(&id)
                 && term_arc.uri != computed
             {
                 Arc::make_mut(term_arc).uri = computed;
+            }
+            self.terms_by_slug
+                .entry((site.clone(), taxonomy, slug.clone()))
+                .or_insert_with(|| id.clone());
+            self.terms_by_site_slug
+                .entry((site, slug))
+                .or_insert_with(|| id);
+        }
+    }
+
+    fn build_unique_field_index(&mut self) {
+        let mut fields_by_collection: HashMap<String, HashSet<String>> = HashMap::new();
+
+        // Always index `slug` for every registered collection.
+        for (col_handle, col_cfg) in &self.collections {
+            fields_by_collection
+                .entry(col_handle.clone())
+                .or_default()
+                .insert("slug".to_owned());
+
+            if let Some(default_bp_key) = col_cfg.default_blueprint.as_deref()
+                && let Some(bp) = self.resolve_collection_blueprint(default_bp_key, col_handle)
+                && let Some(resolved) = self.resolved_blueprints.get(&bp.key())
+            {
+                let set = fields_by_collection.entry(col_handle.clone()).or_default();
+                for rf in resolved.iter() {
+                    if rf
+                        .field
+                        .validate
+                        .iter()
+                        .any(|r| matches!(r, ValidationRule::UniqueInCollection))
+                    {
+                        set.insert(rf.field.handle.clone());
+                    }
+                }
+            }
+        }
+
+        // Include any `UniqueInCollection` field from blueprints scoped to `collections/{col}/*`.
+        for (bp_key, resolved) in &self.resolved_blueprints {
+            if let Some(rest) = bp_key.strip_prefix("collections/")
+                && let Some((col_handle, _)) = rest.split_once('/')
+            {
+                for rf in resolved.iter() {
+                    if rf
+                        .field
+                        .validate
+                        .iter()
+                        .any(|r| matches!(r, ValidationRule::UniqueInCollection))
+                    {
+                        fields_by_collection
+                            .entry(col_handle.to_owned())
+                            .or_default()
+                            .insert(rf.field.handle.clone());
+                    }
+                }
+            }
+        }
+
+        // Also cover any blueprint explicitly attached to an entry (even outside `collections/{col}/`).
+        for entry in self.entries_by_id.values() {
+            if let Some(bp) = self.blueprint_for_entry(entry)
+                && let Some(resolved) = self.resolved_blueprints.get(&bp.key())
+            {
+                for rf in resolved.iter() {
+                    if rf
+                        .field
+                        .validate
+                        .iter()
+                        .any(|r| matches!(r, ValidationRule::UniqueInCollection))
+                    {
+                        fields_by_collection
+                            .entry(entry.collection.clone())
+                            .or_default()
+                            .insert(rf.field.handle.clone());
+                    }
+                }
+            }
+        }
+
+        for (col, handles) in &fields_by_collection {
+            for handle in handles {
+                self.indexed_unique_fields
+                    .insert((col.clone(), handle.clone()));
+            }
+        }
+
+        let mut entry_ids: Vec<&String> = self.entries_by_id.keys().collect();
+        entry_ids.sort();
+
+        for id in entry_ids {
+            let entry = &self.entries_by_id[id];
+            let Some(handles) = fields_by_collection.get(&entry.collection) else {
+                continue;
+            };
+            for handle in handles {
+                if let Some(val) = entry.data.get(handle) {
+                    let key = UniqueValueKey::from_field_value(val);
+                    self.unique_field_index
+                        .entry((entry.collection.clone(), entry.site.clone(), handle.clone()))
+                        .or_default()
+                        .entry(key)
+                        .and_modify(|owners| owners.record(&entry.id))
+                        .or_insert_with(|| UniqueOwners::new(entry.id.clone()));
+                }
+                if handle == "slug" {
+                    let slug_key = UniqueValueKey::String(entry.slug.clone());
+                    self.unique_field_index
+                        .entry((entry.collection.clone(), entry.site.clone(), handle.clone()))
+                        .or_default()
+                        .entry(slug_key)
+                        .and_modify(|owners| owners.record(&entry.id))
+                        .or_insert_with(|| UniqueOwners::new(entry.id.clone()));
+                }
             }
         }
     }
@@ -800,14 +1162,13 @@ impl ContentGraph {
             let Some(bp) = self.blueprint_for_entry(entry) else {
                 continue;
             };
-            let Ok(resolved) = bp.resolve_fields(&self.fieldsets, &self.blocks) else {
+            let Some(resolved) = self.resolved_fields_for_blueprint(bp) else {
                 continue;
             };
-            let fields: Vec<FieldDefinition> = resolved.into_iter().map(|rf| rf.field).collect();
-            self.collect_backlinks_from_map(
+            self.collect_backlinks_from_resolved(
                 &id,
                 &entry.site,
-                &fields,
+                &resolved,
                 &entry.data,
                 0,
                 &mut new_backlinks,
@@ -815,6 +1176,30 @@ impl ContentGraph {
         }
 
         self.backlinks = new_backlinks;
+    }
+
+    fn collect_backlinks_from_resolved(
+        &self,
+        source_entry_id: &str,
+        site: &str,
+        fields: &[ResolvedField],
+        data: &IndexMap<String, FieldValue>,
+        depth: usize,
+        backlinks: &mut HashMap<String, HashSet<String>>,
+    ) {
+        if depth > MAX_NESTING_DEPTH {
+            return;
+        }
+        for rf in fields {
+            self.collect_backlinks_for_field(
+                source_entry_id,
+                site,
+                &rf.field,
+                data,
+                depth,
+                backlinks,
+            );
+        }
     }
 
     fn collect_backlinks_from_map(
@@ -829,124 +1214,127 @@ impl ContentGraph {
         if depth > MAX_NESTING_DEPTH {
             return;
         }
-
         for field in fields {
-            let Some(val) = data.get(&field.handle) else {
-                continue;
-            };
-            match field.field_type {
-                FieldType::Entries => {
+            self.collect_backlinks_for_field(source_entry_id, site, field, data, depth, backlinks);
+        }
+    }
+
+    fn collect_backlinks_for_field(
+        &self,
+        source_entry_id: &str,
+        site: &str,
+        field: &FieldDefinition,
+        data: &IndexMap<String, FieldValue>,
+        depth: usize,
+        backlinks: &mut HashMap<String, HashSet<String>>,
+    ) {
+        let Some(val) = data.get(&field.handle) else {
+            return;
+        };
+        match field.field_type {
+            FieldType::Entries => {
+                let allowed_collections = extract_string_array_config(&field.config, "collections");
+                for target_ref in extract_reference_strings(val) {
+                    if let Some(target_id) =
+                        self.resolve_entry_reference(target_ref, &allowed_collections, site)
+                    {
+                        backlinks
+                            .entry(target_id)
+                            .or_default()
+                            .insert(source_entry_id.to_owned());
+                    }
+                }
+            }
+
+            FieldType::Terms => {
+                let allowed_taxonomies = extract_string_array_config(&field.config, "taxonomies");
+                for target_ref in extract_reference_strings(val) {
+                    if let Some(target_id) =
+                        self.resolve_term_reference(target_ref, &allowed_taxonomies, site)
+                    {
+                        backlinks
+                            .entry(target_id)
+                            .or_default()
+                            .insert(source_entry_id.to_owned());
+                    }
+                }
+            }
+
+            FieldType::Link => {
+                if let FieldValue::Map(map) = val
+                    && matches!(map.get("kind"), Some(FieldValue::String(k)) if k == "entry")
+                    && let Some(FieldValue::String(target_ref)) = map.get("entry_id")
+                {
                     let allowed_collections =
                         extract_string_array_config(&field.config, "collections");
-                    for target_ref in extract_reference_strings(val) {
-                        if let Some(target_id) =
-                            self.resolve_entry_reference(target_ref, &allowed_collections, site)
-                        {
-                            backlinks
-                                .entry(target_id)
-                                .or_default()
-                                .insert(source_entry_id.to_owned());
-                        }
-                    }
-                }
-
-                FieldType::Terms => {
-                    let allowed_taxonomies =
-                        extract_string_array_config(&field.config, "taxonomies");
-                    for target_ref in extract_reference_strings(val) {
-                        if let Some(target_id) =
-                            self.resolve_term_reference(target_ref, &allowed_taxonomies, site)
-                        {
-                            backlinks
-                                .entry(target_id)
-                                .or_default()
-                                .insert(source_entry_id.to_owned());
-                        }
-                    }
-                }
-
-                FieldType::Link => {
-                    if let FieldValue::Map(map) = val
-                        && matches!(map.get("kind"), Some(FieldValue::String(k)) if k == "entry")
-                        && let Some(FieldValue::String(target_ref)) = map.get("entry_id")
+                    if let Some(target_id) =
+                        self.resolve_entry_reference(target_ref, &allowed_collections, site)
                     {
-                        let allowed_collections =
-                            extract_string_array_config(&field.config, "collections");
-                        if let Some(target_id) =
-                            self.resolve_entry_reference(target_ref, &allowed_collections, site)
-                        {
-                            backlinks
-                                .entry(target_id)
-                                .or_default()
-                                .insert(source_entry_id.to_owned());
-                        }
+                        backlinks
+                            .entry(target_id)
+                            .or_default()
+                            .insert(source_entry_id.to_owned());
                     }
                 }
-
-                FieldType::Group => {
-                    if let FieldValue::Map(child_map) = val
-                        && let Some(child_defs) = extract_resolved_group_fields(field)
-                    {
-                        self.collect_backlinks_from_map(
-                            source_entry_id,
-                            site,
-                            &child_defs,
-                            child_map,
-                            depth + 1,
-                            backlinks,
-                        );
-                    }
-                }
-
-                FieldType::Replicator => {
-                    if let FieldValue::Replicator(blocks_val) = val {
-                        for block in blocks_val {
-                            if let Some(block_bp) = self.blocks.get(&block.block_type)
-                                && let Ok(resolved) =
-                                    block_bp.resolve_fields(&self.fieldsets, &self.blocks)
-                            {
-                                let block_fields: Vec<FieldDefinition> =
-                                    resolved.into_iter().map(|rf| rf.field).collect();
-                                self.collect_backlinks_from_map(
-                                    source_entry_id,
-                                    site,
-                                    &block_fields,
-                                    &block.values,
-                                    depth + 1,
-                                    backlinks,
-                                );
-                            }
-                        }
-                    }
-                }
-
-                FieldType::Bard => {
-                    if let FieldValue::Bard(nodes) = val {
-                        for node in nodes {
-                            if let BardNode::Set {
-                                block_type, values, ..
-                            } = node
-                                && let Some(block_bp) = self.blocks.get(block_type)
-                                && let Ok(resolved) =
-                                    block_bp.resolve_fields(&self.fieldsets, &self.blocks)
-                            {
-                                let block_fields: Vec<FieldDefinition> =
-                                    resolved.into_iter().map(|rf| rf.field).collect();
-                                self.collect_backlinks_from_map(
-                                    source_entry_id,
-                                    site,
-                                    &block_fields,
-                                    values,
-                                    depth + 1,
-                                    backlinks,
-                                );
-                            }
-                        }
-                    }
-                }
-
-                _ => {}
             }
+
+            FieldType::Group => {
+                if let FieldValue::Map(child_map) = val
+                    && let Some(child_defs) = extract_resolved_group_fields(field)
+                {
+                    self.collect_backlinks_from_map(
+                        source_entry_id,
+                        site,
+                        &child_defs,
+                        child_map,
+                        depth + 1,
+                        backlinks,
+                    );
+                }
+            }
+
+            FieldType::Replicator => {
+                if let FieldValue::Replicator(blocks_val) = val {
+                    for block in blocks_val {
+                        if let Some(block_bp) = self.blocks.get(&block.block_type)
+                            && let Some(resolved) = self.resolved_fields_for_blueprint(block_bp)
+                        {
+                            self.collect_backlinks_from_resolved(
+                                source_entry_id,
+                                site,
+                                &resolved,
+                                &block.values,
+                                depth + 1,
+                                backlinks,
+                            );
+                        }
+                    }
+                }
+            }
+
+            FieldType::Bard => {
+                if let FieldValue::Bard(nodes) = val {
+                    for node in nodes {
+                        if let BardNode::Set {
+                            block_type, values, ..
+                        } = node
+                            && let Some(block_bp) = self.blocks.get(block_type)
+                            && let Some(resolved) = self.resolved_fields_for_blueprint(block_bp)
+                        {
+                            self.collect_backlinks_from_resolved(
+                                source_entry_id,
+                                site,
+                                &resolved,
+                                values,
+                                depth + 1,
+                                backlinks,
+                            );
+                        }
+                    }
+                }
+            }
+
+            _ => {}
         }
     }
 
@@ -968,20 +1356,25 @@ impl ContentGraph {
             return Some(target.id.clone());
         }
 
-        // 2. Slug lookup scoped to the requesting site and allowed collections.
-        let mut slug_matches: Vec<&str> = self
-            .entries_by_id
-            .values()
-            .filter(|e| {
-                e.site == site
-                    && e.slug == id_or_slug
-                    && (allowed_collections.is_empty()
-                        || allowed_collections.iter().any(|c| c == &e.collection))
-            })
-            .map(|e| e.id.as_str())
-            .collect();
-        slug_matches.sort_unstable();
-        slug_matches.into_iter().next().map(str::to_owned)
+        // 2. O(1) / O(|allowed_collections|) slug lookup scoped to the requesting site and allowed collections.
+        if allowed_collections.is_empty() {
+            return self
+                .entries_by_site_slug
+                .get(&(site.to_owned(), id_or_slug.to_owned()))
+                .cloned();
+        }
+
+        let mut best: Option<&str> = None;
+        for col in allowed_collections {
+            if let Some(candidate) =
+                self.entries_by_slug
+                    .get(&(site.to_owned(), col.clone(), id_or_slug.to_owned()))
+                && best.is_none_or(|cur| candidate.as_str() < cur)
+            {
+                best = Some(candidate.as_str());
+            }
+        }
+        best.map(str::to_owned)
     }
 
     pub(crate) fn resolve_term_reference(
@@ -1002,20 +1395,25 @@ impl ContentGraph {
             return Some(target.id.clone());
         }
 
-        // 2. Slug lookup scoped to site and allowed taxonomies.
-        let mut slug_matches: Vec<&str> = self
-            .terms_by_id
-            .values()
-            .filter(|t| {
-                t.site == site
-                    && t.slug == slug_or_id
-                    && (allowed_taxonomies.is_empty()
-                        || allowed_taxonomies.iter().any(|tax| tax == &t.taxonomy))
-            })
-            .map(|t| t.id.as_str())
-            .collect();
-        slug_matches.sort_unstable();
-        slug_matches.into_iter().next().map(str::to_owned)
+        // 2. O(1) / O(|allowed_taxonomies|) slug lookup scoped to site and allowed taxonomies.
+        if allowed_taxonomies.is_empty() {
+            return self
+                .terms_by_site_slug
+                .get(&(site.to_owned(), slug_or_id.to_owned()))
+                .cloned();
+        }
+
+        let mut best: Option<&str> = None;
+        for tax in allowed_taxonomies {
+            if let Some(candidate) =
+                self.terms_by_slug
+                    .get(&(site.to_owned(), tax.clone(), slug_or_id.to_owned()))
+                && best.is_none_or(|cur| candidate.as_str() < cur)
+            {
+                best = Some(candidate.as_str());
+            }
+        }
+        best.map(str::to_owned)
     }
 
     fn run_full_validation(&self, issues: &mut Vec<ValidationDiagnostic>) {
@@ -1060,7 +1458,7 @@ impl ContentGraph {
                     .with_file(file)
                     .with_site(&term.site)
                     .with_referential(self);
-                issues.extend(validate_data(bp, &term.data, &ctx));
+                issues.extend(self.validate_data_for_blueprint(bp, &term.data, &ctx));
             }
         }
 
@@ -1075,7 +1473,7 @@ impl ContentGraph {
                     .with_file(file)
                     .with_site(&global.site)
                     .with_referential(self);
-                issues.extend(validate_data(bp, &global.data, &ctx));
+                issues.extend(self.validate_data_for_blueprint(bp, &global.data, &ctx));
             }
         }
     }
@@ -1175,11 +1573,13 @@ impl ContentGraph {
         }
 
         // Check for non-localizable local overrides (`DiagnosticSeverity::Warning`).
+        // Per R1.1 §1.3, `slug` is always per-site/localizable.
         if let Some(bp) = self.blueprint_for_entry(entry)
-            && let Ok(resolved) = bp.resolve_fields(&self.fieldsets, &self.blocks)
+            && let Some(resolved) = self.resolved_fields_for_blueprint(bp)
         {
-            for rf in resolved {
+            for rf in resolved.iter() {
                 if !rf.field.localizable
+                    && rf.field.handle != "slug"
                     && let Some(val) = entry.data.get(&rf.field.handle)
                 {
                     let field_path = join_field_path("data", &rf.field.handle);
@@ -1210,10 +1610,21 @@ impl ContentGraph {
 
     /// Returns `true` if `blueprint` resolves a field with the given `handle`.
     pub(crate) fn blueprint_declares_field(&self, blueprint: &Blueprint, handle: &str) -> bool {
-        blueprint
-            .resolve_fields(&self.fieldsets, &self.blocks)
-            .map(|resolved| resolved.iter().any(|rf| rf.field.handle == handle))
-            .unwrap_or(false)
+        self.resolved_fields_for_blueprint(blueprint)
+            .is_some_and(|resolved| resolved.iter().any(|rf| rf.field.handle == handle))
+    }
+
+    fn validate_data_for_blueprint(
+        &self,
+        blueprint: &Blueprint,
+        data: &IndexMap<String, FieldValue>,
+        ctx: &ValidationContext<'_>,
+    ) -> Vec<ValidationDiagnostic> {
+        let Some(resolved) = self.resolved_fields_for_blueprint(blueprint) else {
+            return validate_data(blueprint, data, ctx);
+        };
+        let bp_key = blueprint.key();
+        validate_data_with_resolved(&bp_key, &resolved, data, ctx)
     }
 
     /// Validates entry `data` against `blueprint`, omitting the envelope-persisted `"slug"` key
@@ -1226,12 +1637,17 @@ impl ContentGraph {
         data: &IndexMap<String, FieldValue>,
         ctx: &ValidationContext<'_>,
     ) -> Vec<ValidationDiagnostic> {
-        if data.contains_key("slug") && !self.blueprint_declares_field(blueprint, "slug") {
+        let Some(resolved) = self.resolved_fields_for_blueprint(blueprint) else {
+            return validate_data(blueprint, data, ctx);
+        };
+        let bp_key = blueprint.key();
+        let declares_slug = resolved.iter().any(|rf| rf.field.handle == "slug");
+        if data.contains_key("slug") && !declares_slug {
             let mut filtered = data.clone();
             filtered.shift_remove("slug");
-            validate_data(blueprint, &filtered, ctx)
+            validate_data_with_resolved(&bp_key, &resolved, &filtered, ctx)
         } else {
-            validate_data(blueprint, data, ctx)
+            validate_data_with_resolved(&bp_key, &resolved, data, ctx)
         }
     }
 
@@ -1243,16 +1659,23 @@ impl ContentGraph {
         entry: &Entry,
         blueprint: &Blueprint,
     ) -> IndexMap<String, FieldValue> {
-        let Ok(resolved) = blueprint.resolve_fields(&self.fieldsets, &self.blocks) else {
+        let Some(resolved) = self.resolved_fields_for_blueprint(blueprint) else {
             return entry.data.clone();
         };
 
         let mut merged = IndexMap::with_capacity(entry.data.len() + resolved.len());
         let mut declared: HashSet<&str> = HashSet::with_capacity(resolved.len());
 
-        for rf in &resolved {
+        for rf in resolved.iter() {
             declared.insert(rf.field.handle.as_str());
-            if !rf.field.localizable {
+            if rf.field.handle == "slug" {
+                let slug_val = entry
+                    .data
+                    .get("slug")
+                    .cloned()
+                    .unwrap_or_else(|| FieldValue::String(entry.slug.clone()));
+                merged.insert("slug".to_owned(), slug_val);
+            } else if !rf.field.localizable {
                 let root = self.walk_to_root_origin(entry);
                 if let Some(val) = root.data.get(&rf.field.handle) {
                     merged.insert(rf.field.handle.clone(), val.clone());
@@ -1343,6 +1766,21 @@ impl ReferentialLookup for ContentGraph {
         value: &FieldValue,
         exclude_entry_id: Option<&str>,
     ) -> Option<String> {
+        if self
+            .indexed_unique_fields
+            .contains(&(collection.to_owned(), field_handle.to_owned()))
+        {
+            let value_map = self.unique_field_index.get(&(
+                collection.to_owned(),
+                site.to_owned(),
+                field_handle.to_owned(),
+            ))?;
+            let key = UniqueValueKey::from_field_value(value);
+            return value_map
+                .get(&key)
+                .and_then(|owners| owners.find_other(exclude_entry_id));
+        }
+
         let ids = self.entries_by_collection.get(collection)?;
         for id in ids {
             if exclude_entry_id == Some(id.as_str()) {
@@ -1365,6 +1803,84 @@ impl ReferentialLookup for ContentGraph {
             }
         }
         None
+    }
+}
+
+fn validate_data_with_resolved(
+    blueprint_key: &str,
+    resolved: &[ResolvedField],
+    data: &IndexMap<String, FieldValue>,
+    ctx: &ValidationContext<'_>,
+) -> Vec<ValidationDiagnostic> {
+    let cond_ctx = ConditionContext {
+        root: data,
+        local: data,
+    };
+
+    let mut diagnostics = Vec::new();
+    let mut declared_handles = HashSet::with_capacity(resolved.len());
+
+    for rf in resolved {
+        declared_handles.insert(rf.field.handle.as_str());
+        let field_path = join_field_path("data", &rf.field.handle);
+        let value = data.get(&rf.field.handle);
+        diagnostics.extend(validate_value(
+            &rf.field,
+            value,
+            &cond_ctx,
+            &field_path,
+            ctx,
+        ));
+    }
+
+    if !ctx.allow_unknown_fields {
+        for (key, val) in data {
+            if !declared_handles.contains(key.as_str()) {
+                let key_path = join_field_path("data", key);
+                diagnostics.push(unknown_field_error(
+                    &ctx.file,
+                    &key_path,
+                    key,
+                    blueprint_key,
+                    summarize_field_value(val),
+                ));
+            }
+        }
+    }
+
+    diagnostics
+}
+
+fn schema_coercion_error(field_path: &str, err: &BlueprintError) -> CoercionError {
+    CoercionError {
+        field_path: field_path.to_owned(),
+        rule: "schema".to_owned(),
+        expected: "valid resolved blueprint schema".to_owned(),
+        actual: err.to_string(),
+        message: format!("Schema resolution failed for '{field_path}': {err}"),
+        fix_hint: "Fix the blueprint, fieldset, or block schema definition and retry.".to_owned(),
+    }
+}
+
+fn make_duplicate_entry_id_diagnostic(
+    entry_id: &str,
+    duplicate_file: String,
+    existing_file: &str,
+) -> ValidationDiagnostic {
+    ValidationDiagnostic {
+        severity: DiagnosticSeverity::Error,
+        category: DiagnosticCategory::Reference,
+        file: duplicate_file,
+        field_path: Some("meta.id".to_owned()),
+        rule: "duplicate_entry_id".to_owned(),
+        expected: "Unique entry ID across all collections and sites".to_owned(),
+        actual: truncate_actual(entry_id),
+        message: format!(
+            "Duplicate entry ID '{entry_id}' collides with existing entry loaded from '{existing_file}'."
+        ),
+        fix_hint: format!(
+            "Assign a unique 'id' to this entry so it does not collide with '{existing_file}'."
+        ),
     }
 }
 
@@ -2712,6 +3228,107 @@ sections:
             }),
             "expected duplicate_entry_id diagnostic, got: {:#?}",
             graph.validation_issues
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_secondary_indexes_and_unique_conflict_lookup_match_exact_semantics() {
+        let dir = TempDir::new().unwrap();
+        write(
+            dir.path(),
+            "blueprints/collections/products/product.yaml",
+            r#"
+handle: product
+namespace: collections/products
+title: Product
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+      - handle: sku
+        display: SKU
+        type: text
+        validate:
+          - rule: unique_in_collection
+      - handle: tag_label
+        display: Tag Label
+        type: text
+"#,
+        );
+        write(
+            dir.path(),
+            "content/collections/products/collection.yaml",
+            "title: Products\nroute: /products/{slug}\ndefault_blueprint: collections/products/product\n",
+        );
+        write(
+            dir.path(),
+            "content/collections/products/alpha.md",
+            "---\nid: prod_a\ntitle: Alpha\nslug: alpha\nsku: SKU-1\ntag_label: shared\nstatus: published\n---\n",
+        );
+        write(
+            dir.path(),
+            "content/collections/products/beta.md",
+            "---\nid: prod_b\ntitle: Beta\nslug: beta\nsku: SKU-1\ntag_label: shared\nstatus: published\n---\n",
+        );
+
+        let graph = ContentGraph::build(dir.path(), StokeConfig::default())
+            .await
+            .unwrap();
+
+        // Pre-resolved blueprints cache populated.
+        assert!(graph
+            .resolved_blueprints
+            .contains_key("collections/products/product"));
+
+        // O(1) entry_by_slug & resolve_entry_reference work with and without collection filter.
+        assert_eq!(
+            graph.entry_by_slug("products", "default", "alpha").map(|e| e.id.as_str()),
+            Some("prod_a")
+        );
+        assert!(graph.entry_exists("beta", &["products".to_owned()], "default"));
+        assert!(graph.entry_exists("beta", &[], "default"));
+        assert!(!graph.entry_exists("beta", &["other".to_owned()], "default"));
+
+        // Indexed `UniqueInCollection` field detects conflict in O(1) and emits validation diagnostics.
+        assert_eq!(
+            graph.find_unique_conflict(
+                "products",
+                "default",
+                "sku",
+                &FieldValue::String("SKU-1".to_owned()),
+                Some("prod_a"),
+            ),
+            Some("prod_b".to_owned())
+        );
+        assert_eq!(
+            graph.find_unique_conflict(
+                "products",
+                "default",
+                "sku",
+                &FieldValue::String("SKU-1".to_owned()),
+                Some("prod_b"),
+            ),
+            Some("prod_a".to_owned())
+        );
+        assert!(graph
+            .validation_issues
+            .iter()
+            .any(|d| d.rule == "unique_in_collection"));
+
+        // Standalone non-indexed field call still accurately detects conflicts via fallback scan.
+        assert_eq!(
+            graph.find_unique_conflict(
+                "products",
+                "default",
+                "tag_label",
+                &FieldValue::String("shared".to_owned()),
+                Some("prod_a"),
+            ),
+            Some("prod_b".to_owned())
         );
     }
 }

@@ -394,44 +394,27 @@ impl<'a> Augmenter<'a> {
         };
 
         let Some(safe_rel_path) = sanitize_asset_relative_path(raw_path) else {
-            return AssetRef {
-                disk: disk.to_owned(),
-                path: String::new(),
-                url: String::new(),
-                alt: None,
-                caption: None,
-                width: None,
-                height: None,
-                mime_type: None,
-                focal_point: None,
-            };
+            return empty_asset_ref(disk);
         };
 
-        // When a local disk root exists on disk, also verify through `SafePath` to catch
-        // any escaping symlinks before building the public URL or reading sidecar metadata.
+        // Validate configured local disk roots through `SafePath` so escaping roots are always
+        // rejected, while allowing valid assets when the disk root directory does not exist yet.
         let mut sidecar = AssetSidecarMeta::default();
-        if let Some(root_rel) = disk_root_rel
-            && let Ok(disk_safe) = SafePath::resolve(&self.graph.root, root_rel)
-        {
-            match SafePath::resolve(disk_safe.as_path(), &safe_rel_path) {
-                Ok(asset_safe) => {
-                    if let Some(meta) = read_asset_sidecar_from_safe(&disk_safe, &asset_safe) {
-                        sidecar = meta;
+        if let Some(root_rel) = disk_root_rel {
+            let Ok(disk_safe) = SafePath::resolve(&self.graph.root, root_rel) else {
+                return empty_asset_ref(disk);
+            };
+            match disk_safe.as_path().try_exists() {
+                Ok(true) => match SafePath::resolve(disk_safe.as_path(), &safe_rel_path) {
+                    Ok(asset_safe) => {
+                        if let Some(meta) = read_asset_sidecar_from_safe(&disk_safe, &asset_safe) {
+                            sidecar = meta;
+                        }
                     }
-                }
-                Err(_) => {
-                    return AssetRef {
-                        disk: disk.to_owned(),
-                        path: String::new(),
-                        url: String::new(),
-                        alt: None,
-                        caption: None,
-                        width: None,
-                        height: None,
-                        mime_type: None,
-                        focal_point: None,
-                    };
-                }
+                    Err(_) => return empty_asset_ref(disk),
+                },
+                Ok(false) => {}
+                Err(_) => return empty_asset_ref(disk),
             }
         }
 
@@ -940,6 +923,20 @@ struct AssetSidecarMeta {
     height: Option<u32>,
     mime_type: Option<String>,
     focal_point: Option<(f64, f64)>,
+}
+
+fn empty_asset_ref(disk: &str) -> AssetRef {
+    AssetRef {
+        disk: disk.to_owned(),
+        path: String::new(),
+        url: String::new(),
+        alt: None,
+        caption: None,
+        width: None,
+        height: None,
+        mime_type: None,
+        focal_point: None,
+    }
 }
 
 /// Validates and normalizes an untrusted asset path into safe POSIX relative segments.
@@ -1759,5 +1756,46 @@ status: published
             assert!(unsafe_asset.alt.is_none());
             assert!(unsafe_asset.width.is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn resolve_asset_emits_url_when_disk_root_missing_and_rejects_escaping_disk_root() {
+        use crate::config::DiskSettings;
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+
+        // Workspace has NO `storage/app/public/assets` directory yet, plus an escaping disk root.
+        let mut config = StokeConfig::default();
+        config.storage.disks.insert(
+            "escaping".to_owned(),
+            DiskSettings {
+                driver: "local".to_owned(),
+                root: Some("../outside-assets".to_owned()),
+                url: Some("/escaping".to_owned()),
+                ..DiskSettings::default()
+            },
+        );
+
+        assert!(!root.join("storage/app/public/assets").exists());
+
+        let graph = ContentGraph::build(root, config).await.unwrap();
+        let augmenter = Augmenter::new(&graph);
+
+        // (a) Valid asset under non-existent local disk root still resolves path, url, and mime_type.
+        let asset = augmenter.resolve_asset("public", "heroes/banner.webp");
+        assert_eq!(asset.disk, "public");
+        assert_eq!(asset.path, "heroes/banner.webp");
+        assert_eq!(asset.url, "/assets/heroes/banner.webp");
+        assert_eq!(asset.mime_type.as_deref(), Some("image/webp"));
+        assert!(asset.alt.is_none());
+
+        // (b) Configured local disk root containing `..` returns an empty AssetRef.
+        let escaped = augmenter.resolve_asset("escaping", "heroes/banner.webp");
+        assert_eq!(escaped.disk, "escaping");
+        assert_eq!(escaped.path, "");
+        assert_eq!(escaped.url, "");
+        assert!(escaped.mime_type.is_none());
+        assert!(escaped.alt.is_none());
     }
 }

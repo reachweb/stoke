@@ -55,7 +55,10 @@ impl SqliteFts5Search {
     /// Creates an isolated in-memory SQLite FTS5 index backed by a single persistent connection.
     pub async fn in_memory() -> Result<Self, SearchError> {
         let pool = SqlitePoolOptions::new()
+            .min_connections(1)
             .max_connections(1)
+            .idle_timeout(None)
+            .max_lifetime(None)
             .connect("sqlite::memory:")
             .await?;
         Self::from_pool(pool).await
@@ -124,6 +127,29 @@ impl SqliteFts5Search {
         self.upsert_fts_row(entry, &title, &body_text).await
     }
 
+    async fn reindex_descendants(
+        &self,
+        graph: &ContentGraph,
+        ancestor_id: &str,
+    ) -> Result<(), SearchError> {
+        // Re-index any localized entries whose `origin_id` lineage includes `ancestor_id`.
+        let mut descendant_ids: Vec<&String> = graph
+            .entries_by_id
+            .iter()
+            .filter(|(id, candidate)| {
+                id.as_str() != ancestor_id && entry_inherits_from(graph, candidate, ancestor_id)
+            })
+            .map(|(id, _)| id)
+            .collect();
+        descendant_ids.sort();
+        for desc_id in descendant_ids {
+            if let Some(desc_entry) = graph.entry(desc_id) {
+                self.index_entry_in_graph(desc_entry, graph).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Applies a single [`StoreEvent`] to the FTS5 index using the latest snapshot from `store`.
     pub async fn apply_store_event(
         &self,
@@ -135,29 +161,16 @@ impl SqliteFts5Search {
                 let graph = store.load();
                 if let Some(entry) = graph.entry(entry_id) {
                     self.index_entry_in_graph(entry, &graph).await?;
-
-                    // Re-index any localized entries whose `origin_id` lineage includes `entry_id`.
-                    let mut descendant_ids: Vec<&String> = graph
-                        .entries_by_id
-                        .iter()
-                        .filter(|(id, candidate)| {
-                            id.as_str() != entry_id && entry_inherits_from(&graph, candidate, entry_id)
-                        })
-                        .map(|(id, _)| id)
-                        .collect();
-                    descendant_ids.sort();
-                    for desc_id in descendant_ids {
-                        if let Some(desc_entry) = graph.entry(desc_id) {
-                            self.index_entry_in_graph(desc_entry, &graph).await?;
-                        }
-                    }
-                    Ok(())
+                    self.reindex_descendants(&graph, entry_id).await
                 } else {
-                    self.remove_entry(entry_id, Some(site)).await
+                    self.remove_entry(entry_id, Some(site)).await?;
+                    self.reindex_descendants(&graph, entry_id).await
                 }
             }
             StoreEvent::EntryDeleted { entry_id, site, .. } => {
-                self.remove_entry(entry_id, Some(site)).await
+                let graph = store.load();
+                self.remove_entry(entry_id, Some(site)).await?;
+                self.reindex_descendants(&graph, entry_id).await
             }
             StoreEvent::GraphReloaded { .. } | StoreEvent::BlueprintSaved { .. } => {
                 let graph = store.load();
@@ -174,17 +187,25 @@ impl SqliteFts5Search {
     /// the FTS5 index automatically synchronized on every entry mutation or graph reload.
     ///
     /// Subscribes eagerly before spawning so events emitted immediately after this call returns
-    /// are never missed. On broadcast lag (`RecvError::Lagged`), triggers a full `rebuild_all`.
+    /// are never missed. Holds only a [`std::sync::Weak`] reference to `store` so dropping the
+    /// external `Arc<ContentStore>` cleanly closes the broadcast channel and stops the task.
+    /// On broadcast lag (`RecvError::Lagged`), triggers a full `rebuild_all`.
     #[must_use]
     pub fn spawn_sync_listener(
         self: Arc<Self>,
         store: Arc<ContentStore>,
     ) -> tokio::task::JoinHandle<()> {
         let mut rx = store.subscribe();
+        let weak_store = Arc::downgrade(&store);
+        drop(store);
+
         tokio::spawn(async move {
             loop {
                 match rx.recv().await {
                     Ok(event) => {
+                        let Some(store) = weak_store.upgrade() else {
+                            break;
+                        };
                         if let Err(err) = self.apply_store_event(&event, &store).await {
                             tracing::warn!(
                                 error = %err,
@@ -194,6 +215,9 @@ impl SqliteFts5Search {
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        let Some(store) = weak_store.upgrade() else {
+                            break;
+                        };
                         tracing::warn!(
                             skipped,
                             "SQLite FTS5 search listener lagged; rebuilding full index"
@@ -929,5 +953,175 @@ sections:
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn deleting_origin_reindexes_localized_descendants_to_drop_inherited_text() {
+        use crate::config::SiteConfig;
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+
+        write_file(
+            root,
+            "blueprints/collections/articles/article.yaml",
+            r#"handle: article
+namespace: collections/articles
+title: Article
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+        localizable: true
+      - handle: tagline
+        display: Tagline
+        type: text
+        localizable: false
+"#,
+        );
+        write_file(
+            root,
+            "content/collections/articles/collection.yaml",
+            "title: Articles\nroute: /articles/{slug}\ndefault_blueprint: collections/articles/article\nsites:\n  - en\n  - fr\n",
+        );
+        write_file(
+            root,
+            "content/collections/articles/origin.md",
+            r#"---
+id: art-en
+title: English Origin
+slug: origin
+status: published
+tagline: EphemeralOriginTagline
+---
+EphemeralOriginBodyToken inherited by French descendant.
+"#,
+        );
+        write_file(
+            root,
+            "content/collections/articles/fr/origin-fr.md",
+            r#"---
+id: art-fr
+origin_id: art-en
+title: Titre Francais Unique
+slug: origin-fr
+status: published
+---
+"#,
+        );
+
+        let config = StokeConfig {
+            sites: vec![
+                SiteConfig {
+                    handle: "en".to_owned(),
+                    name: "English".to_owned(),
+                    locale: "en".to_owned(),
+                    url_prefix: "/".to_owned(),
+                    url: "https://example.com".to_owned(),
+                    default: true,
+                    fallback_site: None,
+                },
+                SiteConfig {
+                    handle: "fr".to_owned(),
+                    name: "French".to_owned(),
+                    locale: "fr".to_owned(),
+                    url_prefix: "/fr".to_owned(),
+                    url: "https://example.com".to_owned(),
+                    default: false,
+                    fallback_site: Some("en".to_owned()),
+                },
+            ],
+            ..StokeConfig::default()
+        };
+
+        let store = ContentStore::open(root.to_path_buf(), config)
+            .await
+            .unwrap();
+        let search = SqliteFts5Search::in_memory().await.unwrap();
+        search.rebuild_all(&store.load()).await.unwrap();
+
+        // Initially `art-fr` matches inherited tagline and body text from `art-en`.
+        assert_eq!(
+            search
+                .search("EphemeralOriginTagline", Some("articles"), Some("fr"), 5)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            search
+                .search("EphemeralOriginBodyToken", Some("articles"), Some("fr"), 5)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Delete `art-en` from the store and apply `StoreEvent::EntryDeleted`.
+        let origin_hash = store.load().entry("art-en").unwrap().content_hash.clone();
+        store
+            .delete_entry("art-en", Some(&origin_hash))
+            .await
+            .unwrap();
+
+        search
+            .apply_store_event(
+                &StoreEvent::EntryDeleted {
+                    entry_id: "art-en".to_owned(),
+                    collection: "articles".to_owned(),
+                    site: "en".to_owned(),
+                    generation: 2,
+                },
+                &store,
+            )
+            .await
+            .unwrap();
+
+        // `art-fr` must no longer match deleted origin's inherited fields or body,
+        // while still remaining searchable by its own French title.
+        assert!(
+            search
+                .search("EphemeralOriginTagline", Some("articles"), Some("fr"), 5)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            search
+                .search("EphemeralOriginBodyToken", Some("articles"), Some("fr"), 5)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let fr_own = search
+            .search("Titre", Some("articles"), Some("fr"), 5)
+            .await
+            .unwrap();
+        assert_eq!(fr_own.len(), 1);
+        assert_eq!(fr_own[0].entry_id, "art-fr");
+    }
+
+    #[tokio::test]
+    async fn sync_listener_terminates_cleanly_when_content_store_is_dropped() {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(
+            ContentStore::open(dir.path().to_path_buf(), StokeConfig::default())
+                .await
+                .unwrap(),
+        );
+        let search = Arc::new(SqliteFts5Search::in_memory().await.unwrap());
+
+        let handle = Arc::clone(&search).spawn_sync_listener(Arc::clone(&store));
+        drop(store);
+
+        let result = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("sync listener should exit promptly once ContentStore is dropped");
+        assert!(result.is_ok(), "sync listener should exit cleanly without panic");
     }
 }
