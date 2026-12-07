@@ -6,6 +6,7 @@ pub mod fs;
 pub mod loader;
 pub mod models;
 pub mod schema;
+pub mod store;
 pub mod validation;
 
 /// Crate version identifier for smoke diagnostics.

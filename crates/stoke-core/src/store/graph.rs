@@ -1,0 +1,2536 @@
+//! Immutable in-memory `ContentGraph` snapshot, secondary indexes, backlinks,
+//! multi-site `origin_id` field resolution, and full-project validation.
+
+use std::collections::{HashMap, HashSet};
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+use indexmap::IndexMap;
+use serde_json::Value;
+
+use crate::config::StokeConfig;
+use crate::fs::SafePath;
+use crate::loader::{ContentLoader, FilesystemLoader};
+use crate::models::{
+    CollectionConfig, CollectionTree, Entry, GlobalSet, ModelError, NavTree, TaxonomyConfig, Term,
+    TreeNodeMeta, model_yaml_options,
+};
+use crate::schema::{
+    BardNode, Blueprint, BlueprintFieldEntry, BlueprintRegistry, CoercionOptions, FieldDefinition,
+    FieldType, FieldValue, Fieldset, MAX_NESTING_DEPTH, coerce_data_for_blueprint,
+};
+use crate::store::StoreError;
+use crate::validation::{
+    AssetInfo, DiagnosticCategory, DiagnosticSeverity, ReferentialLookup, ValidationContext,
+    ValidationDiagnostic, join_field_path, summarize_field_value, truncate_actual, validate_data,
+};
+
+/// Maximum `origin_id` inheritance chain depth (R1.1 §1.3).
+pub const MAX_LINEAGE_HOPS: usize = 16;
+
+/// Maximum raw byte size read from an asset `.meta/<file>.yaml` sidecar.
+const MAX_ASSET_SIDECAR_BYTES: usize = 64 * 1024;
+
+/// Immutable in-memory snapshot of the entire flat-file CMS repository.
+///
+/// Readers grab an `Arc<ContentGraph>` with zero locks via `ArcSwap` in [`crate::store::ContentStore`].
+#[derive(Debug, Clone)]
+pub struct ContentGraph {
+    /// Monotonically increasing snapshot generation counter.
+    pub generation: u64,
+    /// Workspace root directory on disk.
+    pub root: PathBuf,
+    /// Active CMS configuration snapshot.
+    pub config: Arc<StokeConfig>,
+    /// Loaded blueprints keyed by `blueprint.key()` (e.g. `"collections/articles/article"`).
+    pub blueprints: HashMap<String, Arc<Blueprint>>,
+    /// Loaded reusable fieldsets keyed by handle (e.g. `"seo"`).
+    pub fieldsets: HashMap<String, Arc<Fieldset>>,
+    /// Loaded global reusable blocks keyed by handle (e.g. `"hero"`).
+    pub blocks: HashMap<String, Arc<Blueprint>>,
+    /// Loaded collection configurations keyed by collection handle.
+    pub collections: HashMap<String, Arc<CollectionConfig>>,
+    /// Loaded taxonomy configurations keyed by taxonomy handle.
+    pub taxonomies: HashMap<String, Arc<TaxonomyConfig>>,
+    /// All loaded entries keyed by unique `entry.id`.
+    pub entries_by_id: HashMap<String, Arc<Entry>>,
+    /// Secondary URI index mapping `(site, normalized_uri) -> entry_id`.
+    pub entries_by_uri: HashMap<(String, String), String>,
+    /// Secondary collection index mapping `collection_handle -> deterministically sorted entry IDs`.
+    pub entries_by_collection: HashMap<String, Vec<String>>,
+    /// All loaded taxonomy terms keyed by unique `term.id`.
+    pub terms_by_id: HashMap<String, Arc<Term>>,
+    /// Loaded global sets keyed by `(site, handle)`.
+    pub globals: HashMap<(String, String), Arc<GlobalSet>>,
+    /// Loaded navigation trees keyed by `(site, handle)`.
+    pub navigations: HashMap<(String, String), Arc<NavTree>>,
+    /// Loaded structured collection trees keyed by `(site, collection)`.
+    pub trees: HashMap<(String, String), Arc<CollectionTree>>,
+    /// O(1) hierarchy metadata (`parent_id`, `depth`, `order`, `resolved_uri`) keyed by `entry_id`.
+    pub tree_meta_by_entry_id: HashMap<String, TreeNodeMeta>,
+    /// Reverse reference index mapping `target_id -> set of referencing entry IDs`.
+    pub backlinks: HashMap<String, HashSet<String>>,
+    /// All validation, coercion, tree, URI collision, and lineage diagnostics for this snapshot.
+    pub validation_issues: Vec<ValidationDiagnostic>,
+}
+
+impl ContentGraph {
+    /// Builds a complete [`ContentGraph`] from disk using [`FilesystemLoader`].
+    pub async fn build(root: impl AsRef<Path>, config: StokeConfig) -> Result<Self, StoreError> {
+        let loader = FilesystemLoader::from_config(root.as_ref(), &config);
+        Self::build_with_loader(root, config, &loader).await
+    }
+
+    /// Builds a complete [`ContentGraph`] from disk using a custom [`ContentLoader`].
+    pub async fn build_with_loader(
+        root: impl AsRef<Path>,
+        config: StokeConfig,
+        loader: &dyn ContentLoader,
+    ) -> Result<Self, StoreError> {
+        config.validate()?;
+        let root_path = root.as_ref().to_path_buf();
+
+        // 1. Load Blueprints, Fieldsets, and Global Blocks (tolerating missing schema dirs).
+        let registry = BlueprintRegistry::load_from_disk(&root_path)?;
+
+        // 2. Scan `content/collections/*/collection.yaml` and load entries via `loader`.
+        let collections = load_collections_from_disk(&root_path)?;
+        let mut collection_handles: Vec<&String> = collections.keys().collect();
+        collection_handles.sort();
+
+        let mut entries_by_id: HashMap<String, Arc<Entry>> = HashMap::new();
+        for handle in collection_handles {
+            let cfg = &collections[handle];
+            let loaded_entries = loader.load_collection(cfg).await?;
+            for entry in loaded_entries {
+                entries_by_id.insert(entry.id.clone(), Arc::new(entry));
+            }
+        }
+
+        // 3. Scan `content/trees/collections/[{site}/]{handle}.yaml`.
+        let trees = load_collection_trees_from_disk(&root_path, &config)?;
+
+        // 4. Scan `content/taxonomies/*/taxonomy.yaml` and term files.
+        let (taxonomies, terms_by_id) = load_taxonomies_and_terms_from_disk(&root_path, &config)?;
+
+        // 5. Scan `content/globals/[{site}/]{handle}.yaml` and `content/trees/navigations/[{site}/]{handle}.yaml`.
+        let globals = load_globals_from_disk(&root_path, &config)?;
+        let navigations = load_navigations_from_disk(&root_path, &config)?;
+
+        let mut graph = Self {
+            generation: 1,
+            root: root_path,
+            config: Arc::new(config),
+            blueprints: registry.blueprints,
+            fieldsets: registry.fieldsets,
+            blocks: registry.blocks,
+            collections,
+            taxonomies,
+            entries_by_id,
+            entries_by_uri: HashMap::new(),
+            entries_by_collection: HashMap::new(),
+            terms_by_id,
+            globals,
+            navigations,
+            trees,
+            tree_meta_by_entry_id: HashMap::new(),
+            backlinks: HashMap::new(),
+            validation_issues: Vec::new(),
+        };
+
+        graph.rebuild_indexes_and_validation();
+        Ok(graph)
+    }
+
+    /// Recomputes Tier-2 coercions, tree metadata, URIs, secondary indexes, backlinks,
+    /// and full project + lineage validation diagnostics in place.
+    ///
+    /// Used by both [`Self::build_with_loader`] and incremental [`crate::store::ContentStore`] mutations.
+    pub fn rebuild_indexes_and_validation(&mut self) {
+        self.tree_meta_by_entry_id.clear();
+        self.entries_by_uri.clear();
+        self.entries_by_collection.clear();
+        self.backlinks.clear();
+        self.validation_issues.clear();
+
+        let mut issues = Vec::new();
+
+        // 1. Coerce entry, term, and global data against their resolved blueprints.
+        self.coerce_all_entries(&mut issues);
+        self.coerce_all_terms(&mut issues);
+        self.coerce_all_globals(&mut issues);
+
+        // 2. Resolve structured CollectionTrees and populate `tree_meta_by_entry_id`.
+        self.resolve_all_trees(&mut issues);
+
+        // 3. Compute entry URIs, populate `entries_by_uri` & `entries_by_collection`.
+        self.compute_entry_uris_and_indexes(&mut issues);
+
+        // 4. Compute term URIs from `TaxonomyConfig::route`.
+        self.compute_term_uris();
+
+        // 5. Compute reverse backlinks index across all entries.
+        self.compute_backlinks();
+
+        // 6. Run full project validation across entries, terms, globals, and multi-site lineage.
+        self.run_full_validation(&mut issues);
+
+        // Deduplicate identical `(file, field_path, rule)` diagnostics (e.g. coercion + validator overlap).
+        let mut seen_diag: HashSet<(String, Option<String>, String)> = HashSet::new();
+        for diag in issues {
+            let key = (diag.file.clone(), diag.field_path.clone(), diag.rule.clone());
+            if seen_diag.insert(key) {
+                self.validation_issues.push(diag);
+            }
+        }
+    }
+
+    // =========================================================================
+    // Public Lookup & Resolution Helpers (used by QueryBuilder, Augmenter, CP, MCP)
+    // =========================================================================
+
+    /// Looks up an entry by its unique `id`.
+    #[must_use]
+    pub fn entry(&self, id: &str) -> Option<&Arc<Entry>> {
+        self.entries_by_id.get(id)
+    }
+
+    /// Looks up an entry by `(site, uri)` (normalizing `uri` before lookup).
+    #[must_use]
+    pub fn entry_by_uri(&self, site: &str, uri: &str) -> Option<&Arc<Entry>> {
+        let normalized = normalize_uri(uri);
+        let id = self.entries_by_uri.get(&(site.to_owned(), normalized))?;
+        self.entries_by_id.get(id)
+    }
+
+    /// Looks up an entry by `(collection, site, slug)`.
+    #[must_use]
+    pub fn entry_by_slug(&self, collection: &str, site: &str, slug: &str) -> Option<&Arc<Entry>> {
+        let ids = self.entries_by_collection.get(collection)?;
+        for id in ids {
+            if let Some(entry) = self.entries_by_id.get(id)
+                && entry.site == site
+                && entry.slug == slug
+            {
+                return Some(entry);
+            }
+        }
+        None
+    }
+
+    /// Looks up a taxonomy term by its unique `id`.
+    #[must_use]
+    pub fn term(&self, id: &str) -> Option<&Arc<Term>> {
+        self.terms_by_id.get(id)
+    }
+
+    /// Looks up a taxonomy term by `(taxonomy, site, slug)`.
+    #[must_use]
+    pub fn term_by_slug(&self, taxonomy: &str, site: &str, slug: &str) -> Option<&Arc<Term>> {
+        let mut matches: Vec<&Arc<Term>> = self
+            .terms_by_id
+            .values()
+            .filter(|t| t.taxonomy == taxonomy && t.site == site && t.slug == slug)
+            .collect();
+        matches.sort_by(|a, b| a.id.cmp(&b.id));
+        matches.into_iter().next()
+    }
+
+    /// Resolves the registered [`Blueprint`] for an [`Entry`], supporting both canonical keys
+    /// (`"collections/articles/article"`) and short handles (`"article"`).
+    #[must_use]
+    pub fn blueprint_for_entry(&self, entry: &Entry) -> Option<&Arc<Blueprint>> {
+        self.resolve_collection_blueprint(&entry.blueprint, &entry.collection)
+    }
+
+    /// Resolves a collection blueprint by canonical key or short handle.
+    #[must_use]
+    pub(crate) fn resolve_collection_blueprint(
+        &self,
+        blueprint_key: &str,
+        collection: &str,
+    ) -> Option<&Arc<Blueprint>> {
+        if let Some(bp) = self.blueprints.get(blueprint_key) {
+            return Some(bp);
+        }
+        if !blueprint_key.contains('/') {
+            let scoped = format!("collections/{collection}/{blueprint_key}");
+            if let Some(bp) = self.blueprints.get(&scoped) {
+                return Some(bp);
+            }
+        }
+        None
+    }
+
+    /// Resolves the registered [`Blueprint`] for a [`Term`].
+    #[must_use]
+    pub fn blueprint_for_term(&self, term: &Term) -> Option<&Arc<Blueprint>> {
+        if let Some(bp) = self.blueprints.get(&term.blueprint) {
+            return Some(bp);
+        }
+        if !term.blueprint.contains('/') {
+            let scoped = format!("taxonomies/{}/{}", term.taxonomy, term.blueprint);
+            if let Some(bp) = self.blueprints.get(&scoped) {
+                return Some(bp);
+            }
+        }
+        None
+    }
+
+    /// Resolves the registered [`Blueprint`] for a [`GlobalSet`].
+    #[must_use]
+    pub fn blueprint_for_global(&self, global: &GlobalSet) -> Option<&Arc<Blueprint>> {
+        if let Some(bp) = self.blueprints.get(&global.blueprint) {
+            return Some(bp);
+        }
+        if !global.blueprint.contains('/') {
+            let scoped = format!("globals/{}", global.blueprint);
+            if let Some(bp) = self.blueprints.get(&scoped) {
+                return Some(bp);
+            }
+        }
+        None
+    }
+
+    /// Returns the set of entry IDs referencing `target_id` (an entry ID or term ID).
+    #[must_use]
+    pub fn backlinks_for(&self, target_id: &str) -> Option<&HashSet<String>> {
+        self.backlinks.get(target_id)
+    }
+
+    /// Returns the structured [`CollectionTree`] for `(collection, site)` if present.
+    #[must_use]
+    pub fn tree_for(&self, collection: &str, site: &str) -> Option<&Arc<CollectionTree>> {
+        self.trees
+            .get(&(site.to_owned(), collection.to_owned()))
+    }
+
+    /// Resolves a field value on `entry` following exact **R1.1 §1.3** multi-site `origin_id`
+    /// inheritance precedence:
+    ///
+    /// - If `field.localizable == false`: walks `origin_id` chain to the root origin (ignoring any
+    ///   local override on `entry`), falling back to Blueprint `default` then `FieldValue::Null`.
+    /// - If `field.localizable == true`: returns `entry.data[field_handle]` when key is present
+    ///   (including explicit `FieldValue::Null`, which stops inheritance), otherwise walks
+    ///   `origin_id` ancestors, then Blueprint `default`, then `FieldValue::Null`.
+    /// - Guards against `origin_id` cycles using a `visited` set and caps depth at [`MAX_LINEAGE_HOPS`].
+    #[must_use]
+    pub fn resolve_entry_field(&self, entry: &Entry, field_handle: &str) -> FieldValue {
+        let field_def = self.resolved_field_for_entry(entry, field_handle);
+        let (localizable, default_val) = match field_def {
+            Some(f) => (f.localizable, f.default),
+            None => (field_handle == "title", None),
+        };
+
+        if !localizable {
+            // Walk origin_id chain to root origin (cycle-safe, max 16 hops).
+            let root = self.walk_to_root_origin(entry);
+            if let Some(val) = root.data.get(field_handle) {
+                return val.clone();
+            }
+            return default_val.unwrap_or(FieldValue::Null);
+        }
+
+        // Localizable field: first entry along `entry -> O1 -> O2 -> ...` that explicitly contains the key.
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut current = entry;
+        visited.insert(current.id.as_str());
+
+        for hop in 0..=MAX_LINEAGE_HOPS {
+            if let Some(val) = current.data.get(field_handle) {
+                return val.clone();
+            }
+            if hop == MAX_LINEAGE_HOPS {
+                break;
+            }
+            let Some(oid) = current.origin_id.as_deref() else {
+                break;
+            };
+            if !visited.insert(oid) {
+                break;
+            }
+            let Some(parent) = self.entries_by_id.get(oid) else {
+                break;
+            };
+            current = parent.as_ref();
+        }
+
+        default_val.unwrap_or(FieldValue::Null)
+    }
+
+    /// Resolves `body_markdown` on `entry` along its `origin_id` chain.
+    ///
+    /// Returns the first `Some(body)` encountered — an explicit `Some("")` on a localized entry
+    /// intentionally stops inheritance and returns `Some("")`.
+    #[must_use]
+    pub fn resolve_entry_body_markdown<'a>(&'a self, entry: &'a Entry) -> Option<&'a str> {
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut current = entry;
+        visited.insert(current.id.as_str());
+
+        for hop in 0..=MAX_LINEAGE_HOPS {
+            if let Some(body) = current.body_markdown.as_deref() {
+                return Some(body);
+            }
+            if hop == MAX_LINEAGE_HOPS {
+                break;
+            }
+            let Some(oid) = current.origin_id.as_deref() else {
+                break;
+            };
+            if !visited.insert(oid) {
+                break;
+            }
+            let Some(parent) = self.entries_by_id.get(oid) else {
+                break;
+            };
+            current = parent.as_ref();
+        }
+
+        None
+    }
+
+    /// Walks `SiteConfig.fallback_site` starting at `site` with cycle protection.
+    ///
+    /// Always returns at least `[site.to_owned()]`.
+    #[must_use]
+    pub fn resolve_site_fallback_chain(&self, site: &str) -> Vec<String> {
+        let mut chain = vec![site.to_owned()];
+        let mut visited: HashSet<&str> = HashSet::new();
+        visited.insert(site);
+
+        let mut current = site;
+        while let Some(site_cfg) = self.config.site(current) {
+            let Some(fb) = site_cfg.fallback_site.as_deref() else {
+                break;
+            };
+            if !visited.insert(fb) {
+                break;
+            }
+            chain.push(fb.to_owned());
+            current = fb;
+        }
+
+        chain
+    }
+
+    // =========================================================================
+    // Internal Graph Construction, Indexing & Validation Helpers
+    // =========================================================================
+
+    fn walk_to_root_origin<'a>(&'a self, entry: &'a Entry) -> &'a Entry {
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut current = entry;
+        visited.insert(current.id.as_str());
+
+        for _ in 0..MAX_LINEAGE_HOPS {
+            let Some(oid) = current.origin_id.as_deref() else {
+                break;
+            };
+            if !visited.insert(oid) {
+                break;
+            }
+            let Some(parent) = self.entries_by_id.get(oid) else {
+                break;
+            };
+            current = parent.as_ref();
+        }
+
+        current
+    }
+
+    fn resolved_field_for_entry(&self, entry: &Entry, field_handle: &str) -> Option<FieldDefinition> {
+        let bp = self.blueprint_for_entry(entry)?;
+        let resolved = bp.resolve_fields(&self.fieldsets, &self.blocks).ok()?;
+        resolved
+            .into_iter()
+            .find(|rf| rf.field.handle == field_handle)
+            .map(|rf| rf.field)
+    }
+
+    fn coerce_all_entries(&mut self, issues: &mut Vec<ValidationDiagnostic>) {
+        let mut entry_ids: Vec<String> = self.entries_by_id.keys().cloned().collect();
+        entry_ids.sort();
+
+        for id in entry_ids {
+            let (bp_opt, file, raw_json_result) = {
+                let entry = &self.entries_by_id[&id];
+                let bp_opt = self.blueprint_for_entry(entry).cloned();
+                let file = posix_path(&entry.source_path);
+                let raw_json_result = bp_opt.as_ref().map(|_| field_map_to_json_map(&entry.data));
+                (bp_opt, file, raw_json_result)
+            };
+
+            let (Some(bp), Some(raw_res)) = (bp_opt, raw_json_result) else {
+                continue;
+            };
+
+            match raw_res {
+                Ok(raw_map) => {
+                    let (coerced, errs) = coerce_data_for_blueprint(
+                        raw_map,
+                        &bp,
+                        &self.fieldsets,
+                        &self.blocks,
+                        CoercionOptions::default(),
+                    );
+                    for err in &errs {
+                        issues.push(ValidationDiagnostic::from_coercion_error(&file, err));
+                    }
+                    if let Some(entry_arc) = self.entries_by_id.get_mut(&id)
+                        && entry_arc.data != coerced
+                    {
+                        Arc::make_mut(entry_arc).data = coerced;
+                    }
+                }
+                Err(msg) => {
+                    issues.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        category: DiagnosticCategory::Validation,
+                        file,
+                        field_path: None,
+                        rule: "type".to_owned(),
+                        expected: "valid finite FieldValue data".to_owned(),
+                        actual: truncate_actual(&msg),
+                        message: format!("Failed to prepare entry '{id}' data for coercion: {msg}"),
+                        fix_hint: "Ensure all numeric field values are finite numbers.".to_owned(),
+                    });
+                }
+            }
+        }
+    }
+
+    fn coerce_all_terms(&mut self, issues: &mut Vec<ValidationDiagnostic>) {
+        let mut term_ids: Vec<String> = self.terms_by_id.keys().cloned().collect();
+        term_ids.sort();
+
+        for id in term_ids {
+            let (bp_opt, file, raw_json_result) = {
+                let term = &self.terms_by_id[&id];
+                let bp_opt = self.blueprint_for_term(term).cloned();
+                let file = posix_path(&term.source_path);
+                let raw_json_result = bp_opt.as_ref().map(|_| field_map_to_json_map(&term.data));
+                (bp_opt, file, raw_json_result)
+            };
+
+            let (Some(bp), Some(raw_res)) = (bp_opt, raw_json_result) else {
+                continue;
+            };
+
+            match raw_res {
+                Ok(raw_map) => {
+                    let (coerced, errs) = coerce_data_for_blueprint(
+                        raw_map,
+                        &bp,
+                        &self.fieldsets,
+                        &self.blocks,
+                        CoercionOptions::default(),
+                    );
+                    for err in &errs {
+                        issues.push(ValidationDiagnostic::from_coercion_error(&file, err));
+                    }
+                    if let Some(term_arc) = self.terms_by_id.get_mut(&id)
+                        && term_arc.data != coerced
+                    {
+                        Arc::make_mut(term_arc).data = coerced;
+                    }
+                }
+                Err(msg) => {
+                    issues.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        category: DiagnosticCategory::Validation,
+                        file,
+                        field_path: None,
+                        rule: "type".to_owned(),
+                        expected: "valid finite FieldValue data".to_owned(),
+                        actual: truncate_actual(&msg),
+                        message: format!("Failed to prepare term '{id}' data for coercion: {msg}"),
+                        fix_hint: "Ensure all numeric field values are finite numbers.".to_owned(),
+                    });
+                }
+            }
+        }
+    }
+
+    fn coerce_all_globals(&mut self, issues: &mut Vec<ValidationDiagnostic>) {
+        let mut global_keys: Vec<(String, String)> = self.globals.keys().cloned().collect();
+        global_keys.sort();
+
+        for key in global_keys {
+            let (bp_opt, file, raw_json_result) = {
+                let global = &self.globals[&key];
+                let bp_opt = self.blueprint_for_global(global).cloned();
+                let file = posix_path(&global.source_path);
+                let raw_json_result = bp_opt.as_ref().map(|_| field_map_to_json_map(&global.data));
+                (bp_opt, file, raw_json_result)
+            };
+
+            let (Some(bp), Some(raw_res)) = (bp_opt, raw_json_result) else {
+                continue;
+            };
+
+            match raw_res {
+                Ok(raw_map) => {
+                    let (coerced, errs) = coerce_data_for_blueprint(
+                        raw_map,
+                        &bp,
+                        &self.fieldsets,
+                        &self.blocks,
+                        CoercionOptions::default(),
+                    );
+                    for err in &errs {
+                        issues.push(ValidationDiagnostic::from_coercion_error(&file, err));
+                    }
+                    if let Some(global_arc) = self.globals.get_mut(&key)
+                        && global_arc.data != coerced
+                    {
+                        Arc::make_mut(global_arc).data = coerced;
+                    }
+                }
+                Err(msg) => {
+                    issues.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        category: DiagnosticCategory::Validation,
+                        file,
+                        field_path: None,
+                        rule: "type".to_owned(),
+                        expected: "valid finite FieldValue data".to_owned(),
+                        actual: truncate_actual(&msg),
+                        message: format!(
+                            "Failed to prepare global '{}:{}' data for coercion: {msg}",
+                            key.0, key.1
+                        ),
+                        fix_hint: "Ensure all numeric field values are finite numbers.".to_owned(),
+                    });
+                }
+            }
+        }
+    }
+
+    fn resolve_all_trees(&mut self, issues: &mut Vec<ValidationDiagnostic>) {
+        let mut tree_keys: Vec<(String, String)> = self.trees.keys().cloned().collect();
+        tree_keys.sort();
+
+        for key in tree_keys {
+            let tree = Arc::clone(&self.trees[&key]);
+            let (site, collection_handle) = &key;
+            let route_pattern = self
+                .collections
+                .get(collection_handle)
+                .and_then(|c| c.route.as_deref())
+                .unwrap_or("/{parent_uri}/{slug}");
+
+            let slugs_by_id: HashMap<String, String> = self
+                .entries_by_id
+                .values()
+                .filter(|e| &e.collection == collection_handle && &e.site == site)
+                .map(|e| (e.id.clone(), e.slug.clone()))
+                .collect();
+
+            match tree.resolve_uris(route_pattern, &slugs_by_id) {
+                Ok(resolved_map) => {
+                    for (entry_id, mut meta) in resolved_map {
+                        if let Some(entry) = self.entries_by_id.get(&entry_id) {
+                            // Apply any additional route placeholders beyond `{parent_uri}` and `{slug}`.
+                            meta.resolved_uri = substitute_entry_route(
+                                &meta.resolved_uri,
+                                entry,
+                                &meta.parent_uri,
+                            );
+                        }
+                        self.tree_meta_by_entry_id.insert(entry_id, meta);
+                    }
+                }
+                Err(err) => {
+                    issues.push(tree_error_to_diagnostic(&tree, &err));
+                }
+            }
+        }
+    }
+
+    fn compute_entry_uris_and_indexes(&mut self, issues: &mut Vec<ValidationDiagnostic>) {
+        // Ensure every registered collection has an entry in `entries_by_collection`.
+        for handle in self.collections.keys() {
+            self.entries_by_collection
+                .entry(handle.clone())
+                .or_default();
+        }
+
+        let mut entry_ids: Vec<String> = self.entries_by_id.keys().cloned().collect();
+        entry_ids.sort();
+
+        for id in entry_ids {
+            let computed_uri = {
+                let entry = &self.entries_by_id[&id];
+                self.compute_uri_for_entry(entry)
+            };
+
+            let (site, collection, source_file) = {
+                let entry_arc = self
+                    .entries_by_id
+                    .get_mut(&id)
+                    .expect("entry ID collected from entries_by_id");
+                if entry_arc.uri != computed_uri {
+                    Arc::make_mut(entry_arc).uri = computed_uri.clone();
+                }
+                (
+                    entry_arc.site.clone(),
+                    entry_arc.collection.clone(),
+                    posix_path(&entry_arc.source_path),
+                )
+            };
+
+            self.entries_by_collection
+                .entry(collection)
+                .or_default()
+                .push(id.clone());
+
+            if let Some(uri) = computed_uri {
+                let uri_key = (site.clone(), uri.clone());
+                if let Some(existing_id) = self.entries_by_uri.get(&uri_key) {
+                    issues.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        category: DiagnosticCategory::Reference,
+                        file: source_file,
+                        field_path: Some("meta.slug".to_owned()),
+                        rule: "duplicate_uri".to_owned(),
+                        expected: format!("Unique URI in site '{site}'"),
+                        actual: truncate_actual(&uri),
+                        message: format!(
+                            "Computed URI '{uri}' in site '{site}' collides with entry '{existing_id}'."
+                        ),
+                        fix_hint: format!(
+                            "Change the slug or tree placement so '{id}' does not share URI '{uri}' with '{existing_id}'."
+                        ),
+                    });
+                } else {
+                    self.entries_by_uri.insert(uri_key, id);
+                }
+            }
+        }
+
+        for ids in self.entries_by_collection.values_mut() {
+            ids.sort();
+        }
+    }
+
+    pub(crate) fn compute_uri_for_entry(&self, entry: &Entry) -> Option<String> {
+        if let Some(meta) = self.tree_meta_by_entry_id.get(&entry.id) {
+            return Some(meta.resolved_uri.clone());
+        }
+        let collection = self.collections.get(&entry.collection)?;
+        let pattern = collection.route.as_deref()?;
+        Some(substitute_entry_route(pattern, entry, ""))
+    }
+
+    fn compute_term_uris(&mut self) {
+        let mut term_ids: Vec<String> = self.terms_by_id.keys().cloned().collect();
+        term_ids.sort();
+
+        for id in term_ids {
+            let computed = {
+                let term = &self.terms_by_id[&id];
+                self.taxonomies
+                    .get(&term.taxonomy)
+                    .and_then(|tax| tax.route.as_deref())
+                    .map(|pattern| substitute_term_route(pattern, term))
+            };
+            if let Some(term_arc) = self.terms_by_id.get_mut(&id)
+                && term_arc.uri != computed
+            {
+                Arc::make_mut(term_arc).uri = computed;
+            }
+        }
+    }
+
+    fn compute_backlinks(&mut self) {
+        let mut entry_ids: Vec<String> = self.entries_by_id.keys().cloned().collect();
+        entry_ids.sort();
+
+        let mut new_backlinks: HashMap<String, HashSet<String>> = HashMap::new();
+
+        for id in entry_ids {
+            let entry = &self.entries_by_id[&id];
+            let Some(bp) = self.blueprint_for_entry(entry) else {
+                continue;
+            };
+            let Ok(resolved) = bp.resolve_fields(&self.fieldsets, &self.blocks) else {
+                continue;
+            };
+            let fields: Vec<FieldDefinition> = resolved.into_iter().map(|rf| rf.field).collect();
+            self.collect_backlinks_from_map(
+                &id,
+                &entry.site,
+                &fields,
+                &entry.data,
+                0,
+                &mut new_backlinks,
+            );
+        }
+
+        self.backlinks = new_backlinks;
+    }
+
+    fn collect_backlinks_from_map(
+        &self,
+        source_entry_id: &str,
+        site: &str,
+        fields: &[FieldDefinition],
+        data: &IndexMap<String, FieldValue>,
+        depth: usize,
+        backlinks: &mut HashMap<String, HashSet<String>>,
+    ) {
+        if depth > MAX_NESTING_DEPTH {
+            return;
+        }
+
+        for field in fields {
+            let Some(val) = data.get(&field.handle) else {
+                continue;
+            };
+            match field.field_type {
+                FieldType::Entries => {
+                    let allowed_collections =
+                        extract_string_array_config(&field.config, "collections");
+                    for target_ref in extract_reference_strings(val) {
+                        if let Some(target_id) =
+                            self.resolve_entry_reference(target_ref, &allowed_collections, site)
+                        {
+                            backlinks
+                                .entry(target_id)
+                                .or_default()
+                                .insert(source_entry_id.to_owned());
+                        }
+                    }
+                }
+
+                FieldType::Terms => {
+                    let allowed_taxonomies =
+                        extract_string_array_config(&field.config, "taxonomies");
+                    for target_ref in extract_reference_strings(val) {
+                        if let Some(target_id) =
+                            self.resolve_term_reference(target_ref, &allowed_taxonomies, site)
+                        {
+                            backlinks
+                                .entry(target_id)
+                                .or_default()
+                                .insert(source_entry_id.to_owned());
+                        }
+                    }
+                }
+
+                FieldType::Link => {
+                    if let FieldValue::Map(map) = val
+                        && matches!(map.get("kind"), Some(FieldValue::String(k)) if k == "entry")
+                        && let Some(FieldValue::String(target_ref)) = map.get("entry_id")
+                    {
+                        let allowed_collections =
+                            extract_string_array_config(&field.config, "collections");
+                        if let Some(target_id) =
+                            self.resolve_entry_reference(target_ref, &allowed_collections, site)
+                        {
+                            backlinks
+                                .entry(target_id)
+                                .or_default()
+                                .insert(source_entry_id.to_owned());
+                        }
+                    }
+                }
+
+                FieldType::Group => {
+                    if let FieldValue::Map(child_map) = val
+                        && let Some(child_defs) = extract_resolved_group_fields(field)
+                    {
+                        self.collect_backlinks_from_map(
+                            source_entry_id,
+                            site,
+                            &child_defs,
+                            child_map,
+                            depth + 1,
+                            backlinks,
+                        );
+                    }
+                }
+
+                FieldType::Replicator => {
+                    if let FieldValue::Replicator(blocks_val) = val {
+                        for block in blocks_val {
+                            if let Some(block_bp) = self.blocks.get(&block.block_type)
+                                && let Ok(resolved) =
+                                    block_bp.resolve_fields(&self.fieldsets, &self.blocks)
+                            {
+                                let block_fields: Vec<FieldDefinition> =
+                                    resolved.into_iter().map(|rf| rf.field).collect();
+                                self.collect_backlinks_from_map(
+                                    source_entry_id,
+                                    site,
+                                    &block_fields,
+                                    &block.values,
+                                    depth + 1,
+                                    backlinks,
+                                );
+                            }
+                        }
+                    }
+                }
+
+                FieldType::Bard => {
+                    if let FieldValue::Bard(nodes) = val {
+                        for node in nodes {
+                            if let BardNode::Set {
+                                block_type, values, ..
+                            } = node
+                                && let Some(block_bp) = self.blocks.get(block_type)
+                                && let Ok(resolved) =
+                                    block_bp.resolve_fields(&self.fieldsets, &self.blocks)
+                            {
+                                let block_fields: Vec<FieldDefinition> =
+                                    resolved.into_iter().map(|rf| rf.field).collect();
+                                self.collect_backlinks_from_map(
+                                    source_entry_id,
+                                    site,
+                                    &block_fields,
+                                    values,
+                                    depth + 1,
+                                    backlinks,
+                                );
+                            }
+                        }
+                    }
+                }
+
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn resolve_entry_reference(
+        &self,
+        id_or_slug: &str,
+        allowed_collections: &[String],
+        site: &str,
+    ) -> Option<String> {
+        if id_or_slug.trim().is_empty() {
+            return None;
+        }
+
+        // 1. Direct entry ID lookup (exact ID is unambiguous across sites when allowed_collections permits).
+        if let Some(target) = self.entries_by_id.get(id_or_slug)
+            && (allowed_collections.is_empty()
+                || allowed_collections.iter().any(|c| c == &target.collection))
+        {
+            return Some(target.id.clone());
+        }
+
+        // 2. Slug lookup scoped to the requesting site and allowed collections.
+        let mut slug_matches: Vec<&str> = self
+            .entries_by_id
+            .values()
+            .filter(|e| {
+                e.site == site
+                    && e.slug == id_or_slug
+                    && (allowed_collections.is_empty()
+                        || allowed_collections.iter().any(|c| c == &e.collection))
+            })
+            .map(|e| e.id.as_str())
+            .collect();
+        slug_matches.sort_unstable();
+        slug_matches.into_iter().next().map(str::to_owned)
+    }
+
+    pub(crate) fn resolve_term_reference(
+        &self,
+        slug_or_id: &str,
+        allowed_taxonomies: &[String],
+        site: &str,
+    ) -> Option<String> {
+        if slug_or_id.trim().is_empty() {
+            return None;
+        }
+
+        // 1. Direct term ID lookup.
+        if let Some(target) = self.terms_by_id.get(slug_or_id)
+            && (allowed_taxonomies.is_empty()
+                || allowed_taxonomies.iter().any(|t| t == &target.taxonomy))
+        {
+            return Some(target.id.clone());
+        }
+
+        // 2. Slug lookup scoped to site and allowed taxonomies.
+        let mut slug_matches: Vec<&str> = self
+            .terms_by_id
+            .values()
+            .filter(|t| {
+                t.site == site
+                    && t.slug == slug_or_id
+                    && (allowed_taxonomies.is_empty()
+                        || allowed_taxonomies.iter().any(|tax| tax == &t.taxonomy))
+            })
+            .map(|t| t.id.as_str())
+            .collect();
+        slug_matches.sort_unstable();
+        slug_matches.into_iter().next().map(str::to_owned)
+    }
+
+    fn run_full_validation(&self, issues: &mut Vec<ValidationDiagnostic>) {
+        // 1. Validate all entries (lineage + blueprint rules).
+        let mut entry_ids: Vec<&String> = self.entries_by_id.keys().collect();
+        entry_ids.sort();
+
+        for id in entry_ids {
+            let entry = &self.entries_by_id[id];
+            let lineage_has_errors = self.validate_entry_lineage(entry, issues);
+
+            if let Some(bp) = self.blueprint_for_entry(entry) {
+                let file = posix_path(&entry.source_path);
+                let ctx = ValidationContext::new(&self.fieldsets, &self.blocks)
+                    .with_file(file)
+                    .with_site(&entry.site)
+                    .with_collection(&entry.collection)
+                    .with_entry_id(&entry.id)
+                    .with_referential(self);
+
+                if entry.origin_id.is_some() && !lineage_has_errors {
+                    let effective = self.build_effective_data_for_validation(entry, bp);
+                    issues.extend(validate_data(bp, &effective, &ctx));
+                } else {
+                    issues.extend(validate_data(bp, &entry.data, &ctx));
+                }
+            }
+        }
+
+        // 2. Validate all terms that have a matching blueprint.
+        let mut term_ids: Vec<&String> = self.terms_by_id.keys().collect();
+        term_ids.sort();
+        for id in term_ids {
+            let term = &self.terms_by_id[id];
+            if let Some(bp) = self.blueprint_for_term(term) {
+                let file = posix_path(&term.source_path);
+                let ctx = ValidationContext::new(&self.fieldsets, &self.blocks)
+                    .with_file(file)
+                    .with_site(&term.site)
+                    .with_referential(self);
+                issues.extend(validate_data(bp, &term.data, &ctx));
+            }
+        }
+
+        // 3. Validate all globals that have a matching blueprint.
+        let mut global_keys: Vec<&(String, String)> = self.globals.keys().collect();
+        global_keys.sort();
+        for key in global_keys {
+            let global = &self.globals[key];
+            if let Some(bp) = self.blueprint_for_global(global) {
+                let file = posix_path(&global.source_path);
+                let ctx = ValidationContext::new(&self.fieldsets, &self.blocks)
+                    .with_file(file)
+                    .with_site(&global.site)
+                    .with_referential(self);
+                issues.extend(validate_data(bp, &global.data, &ctx));
+            }
+        }
+    }
+
+    /// Validates R1.1 §1.3 multi-site `origin_id` lineage rules for `entry`.
+    ///
+    /// Returns `true` if a blocking lineage error (`origin_cycle`, `origin_not_found`, or
+    /// `origin_collection_mismatch`) was emitted.
+    pub(crate) fn validate_entry_lineage(
+        &self,
+        entry: &Entry,
+        issues: &mut Vec<ValidationDiagnostic>,
+    ) -> bool {
+        let Some(direct_origin_id) = entry.origin_id.as_deref() else {
+            return false;
+        };
+
+        let file = posix_path(&entry.source_path);
+        let mut has_error = false;
+
+        // Walk origin_id chain for cycles, dangling IDs, and cross-collection mismatches.
+        let mut visited: HashSet<&str> = HashSet::new();
+        visited.insert(entry.id.as_str());
+        let mut current_origin_id = direct_origin_id;
+
+        for hop in 0..=MAX_LINEAGE_HOPS {
+            if !visited.insert(current_origin_id) || hop == MAX_LINEAGE_HOPS {
+                issues.push(ValidationDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    category: DiagnosticCategory::Lineage,
+                    file: file.clone(),
+                    field_path: Some("meta.origin_id".to_owned()),
+                    rule: "origin_cycle".to_owned(),
+                    expected: "Acyclic origin_id lineage chain (<= 16 hops)".to_owned(),
+                    actual: truncate_actual(direct_origin_id),
+                    message: format!(
+                        "Entry '{}' has a cyclic or overly deep origin_id chain via '{current_origin_id}'.",
+                        entry.id
+                    ),
+                    fix_hint: format!(
+                        "Break the origin_id cycle on entry '{}' so it points to a root origin entry.",
+                        entry.id
+                    ),
+                });
+                has_error = true;
+                break;
+            }
+
+            let Some(origin_entry) = self.entries_by_id.get(current_origin_id) else {
+                issues.push(ValidationDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    category: DiagnosticCategory::Lineage,
+                    file: file.clone(),
+                    field_path: Some("meta.origin_id".to_owned()),
+                    rule: "origin_not_found".to_owned(),
+                    expected: format!("Existing origin entry in collection '{}'", entry.collection),
+                    actual: truncate_actual(current_origin_id),
+                    message: format!(
+                        "Entry '{}' references missing origin_id '{current_origin_id}'.",
+                        entry.id
+                    ),
+                    fix_hint: format!(
+                        "Point 'origin_id' to an existing entry ID in collection '{}' or remove 'origin_id'.",
+                        entry.collection
+                    ),
+                });
+                has_error = true;
+                break;
+            };
+
+            if origin_entry.collection != entry.collection {
+                issues.push(ValidationDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    category: DiagnosticCategory::Lineage,
+                    file: file.clone(),
+                    field_path: Some("meta.origin_id".to_owned()),
+                    rule: "origin_collection_mismatch".to_owned(),
+                    expected: format!("Origin entry in collection '{}'", entry.collection),
+                    actual: format!("{} (collection '{}')", origin_entry.id, origin_entry.collection),
+                    message: format!(
+                        "Entry '{}' in collection '{}' references origin '{}' in different collection '{}'.",
+                        entry.id, entry.collection, origin_entry.id, origin_entry.collection
+                    ),
+                    fix_hint: format!(
+                        "Reference an origin entry from collection '{}' instead of '{}'.",
+                        entry.collection, origin_entry.collection
+                    ),
+                });
+                has_error = true;
+                break;
+            }
+
+            match origin_entry.origin_id.as_deref() {
+                Some(next_id) => current_origin_id = next_id,
+                None => break,
+            }
+        }
+
+        // Check for non-localizable local overrides (`DiagnosticSeverity::Warning`).
+        if let Some(bp) = self.blueprint_for_entry(entry)
+            && let Ok(resolved) = bp.resolve_fields(&self.fieldsets, &self.blocks)
+        {
+            for rf in resolved {
+                if !rf.field.localizable
+                    && let Some(val) = entry.data.get(&rf.field.handle)
+                {
+                    let field_path = join_field_path("data", &rf.field.handle);
+                    issues.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Warning,
+                        category: DiagnosticCategory::Lineage,
+                        file: file.clone(),
+                        field_path: Some(field_path.clone()),
+                        rule: "non_localizable_override".to_owned(),
+                        expected: "Omitted on localized entry (inherited from origin_id)"
+                            .to_owned(),
+                        actual: summarize_field_value(val),
+                        message: format!(
+                            "Localized entry '{}' sets non-localizable field '{}' locally; it is ignored at runtime in favor of origin '{}'.",
+                            entry.id, rf.field.handle, direct_origin_id
+                        ),
+                        fix_hint: format!(
+                            "Remove '{}' from localized entry '{}' so it inherits cleanly from origin '{}', or mark the field localizable: true in the blueprint.",
+                            rf.field.handle, entry.id, direct_origin_id
+                        ),
+                    });
+                }
+            }
+        }
+
+        has_error
+    }
+
+    /// Builds an effective merged data map for validating a localized entry (`origin_id.is_some()`),
+    /// inheriting non-localizable fields and omitted localizable fields from the origin chain while
+    /// preserving any unknown local keys so `unknown_field` validation still catches them.
+    pub(crate) fn build_effective_data_for_validation(
+        &self,
+        entry: &Entry,
+        blueprint: &Blueprint,
+    ) -> IndexMap<String, FieldValue> {
+        let Ok(resolved) = blueprint.resolve_fields(&self.fieldsets, &self.blocks) else {
+            return entry.data.clone();
+        };
+
+        let mut merged = IndexMap::with_capacity(entry.data.len() + resolved.len());
+        let mut declared: HashSet<&str> = HashSet::with_capacity(resolved.len());
+
+        for rf in &resolved {
+            declared.insert(rf.field.handle.as_str());
+            if !rf.field.localizable {
+                let root = self.walk_to_root_origin(entry);
+                if let Some(val) = root.data.get(&rf.field.handle) {
+                    merged.insert(rf.field.handle.clone(), val.clone());
+                }
+            } else if let Some(val) = entry.data.get(&rf.field.handle) {
+                merged.insert(rf.field.handle.clone(), val.clone());
+            } else if let Some(inherited) = self.find_inherited_localizable(entry, &rf.field.handle)
+            {
+                merged.insert(rf.field.handle.clone(), inherited);
+            }
+        }
+
+        // Preserve any undeclared local keys so unknown_field validation still reports them.
+        for (key, val) in &entry.data {
+            if !declared.contains(key.as_str()) {
+                merged.insert(key.clone(), val.clone());
+            }
+        }
+
+        merged
+    }
+
+    fn find_inherited_localizable(&self, entry: &Entry, field_handle: &str) -> Option<FieldValue> {
+        let mut visited: HashSet<&str> = HashSet::new();
+        visited.insert(entry.id.as_str());
+        let mut current = entry;
+
+        for _ in 0..MAX_LINEAGE_HOPS {
+            let oid = current.origin_id.as_deref()?;
+            if !visited.insert(oid) {
+                return None;
+            }
+            let parent = self.entries_by_id.get(oid)?;
+            if let Some(val) = parent.data.get(field_handle) {
+                return Some(val.clone());
+            }
+            current = parent.as_ref();
+        }
+        None
+    }
+}
+
+impl ReferentialLookup for ContentGraph {
+    fn entry_exists(&self, id_or_slug: &str, allowed_collections: &[String], site: &str) -> bool {
+        self.resolve_entry_reference(id_or_slug, allowed_collections, site)
+            .is_some()
+    }
+
+    fn term_exists(&self, slug_or_id: &str, allowed_taxonomies: &[String], site: &str) -> bool {
+        self.resolve_term_reference(slug_or_id, allowed_taxonomies, site)
+            .is_some()
+    }
+
+    fn asset_info(&self, disk: &str, path: &str) -> Option<AssetInfo> {
+        let disk_root = if let Some(settings) = self.config.storage.disks.get(disk) {
+            if settings.driver != "local" {
+                return None;
+            }
+            settings.root.as_deref()?
+        } else if disk == self.config.storage.default_disk {
+            self.config.storage.asset_root.as_str()
+        } else {
+            return None;
+        };
+
+        let disk_safe = SafePath::resolve(&self.root, disk_root).ok()?;
+        let asset_safe = SafePath::resolve(disk_safe.as_path(), path).ok()?;
+        let meta = std::fs::metadata(asset_safe.as_path()).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+
+        let rel_posix = posix_path(asset_safe.relative());
+        let sidecar_mime = read_asset_sidecar_mime(disk_safe.as_path(), asset_safe.relative());
+        let mime_type = sidecar_mime.or_else(|| infer_mime_from_extension(asset_safe.as_path()));
+
+        Some(AssetInfo {
+            path: rel_posix,
+            mime_type,
+        })
+    }
+
+    fn find_unique_conflict(
+        &self,
+        collection: &str,
+        site: &str,
+        field_handle: &str,
+        value: &FieldValue,
+        exclude_entry_id: Option<&str>,
+    ) -> Option<String> {
+        let ids = self.entries_by_collection.get(collection)?;
+        for id in ids {
+            if exclude_entry_id == Some(id.as_str()) {
+                continue;
+            }
+            let Some(entry) = self.entries_by_id.get(id) else {
+                continue;
+            };
+            if entry.site != site {
+                continue;
+            }
+            if entry.data.get(field_handle) == Some(value) {
+                return Some(entry.id.clone());
+            }
+            if field_handle == "slug"
+                && let FieldValue::String(candidate_slug) = value
+                && entry.slug == *candidate_slug
+            {
+                return Some(entry.id.clone());
+            }
+        }
+        None
+    }
+}
+
+// =============================================================================
+// Disk Scanning Helpers (all paths strictly resolved via SafePath)
+// =============================================================================
+
+fn default_site_handle(config: &StokeConfig) -> String {
+    config
+        .default_site()
+        .map(|s| s.handle.clone())
+        .or_else(|| config.sites.first().map(|s| s.handle.clone()))
+        .unwrap_or_else(|| "default".to_owned())
+}
+
+fn configured_site_set(config: &StokeConfig) -> HashSet<String> {
+    config.sites.iter().map(|s| s.handle.clone()).collect()
+}
+
+fn load_collections_from_disk(
+    root: &Path,
+) -> Result<HashMap<String, Arc<CollectionConfig>>, StoreError> {
+    let mut collections = HashMap::new();
+    let dir_safe = SafePath::resolve(root, "content/collections")?;
+    let names = match read_sorted_dir_names(dir_safe.as_path())? {
+        Some(names) => names,
+        None => return Ok(collections),
+    };
+
+    for name in names {
+        let sub_rel = format!("content/collections/{name}");
+        let sub_safe = SafePath::resolve(root, &sub_rel)?;
+        let Ok(meta) = std::fs::metadata(sub_safe.as_path()) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let cfg_rel = format!("{sub_rel}/collection.yaml");
+        let cfg_safe = SafePath::resolve(root, &cfg_rel)?;
+        if !cfg_safe.as_path().is_file() {
+            continue;
+        }
+        let cfg = CollectionConfig::load_from_file(root, &cfg_rel)?;
+        collections.insert(cfg.handle.clone(), Arc::new(cfg));
+    }
+
+    Ok(collections)
+}
+
+fn load_collection_trees_from_disk(
+    root: &Path,
+    config: &StokeConfig,
+) -> Result<HashMap<(String, String), Arc<CollectionTree>>, StoreError> {
+    let mut trees = HashMap::new();
+    let files = scan_site_scoped_yaml_dir(root, "content/trees/collections", config)?;
+    for (site, stem, rel_path) in files {
+        let tree = CollectionTree::load_from_file(root, &rel_path, &stem, &site)?;
+        trees.insert((site, stem), Arc::new(tree));
+    }
+    Ok(trees)
+}
+
+type LoadedTaxonomies = (HashMap<String, Arc<TaxonomyConfig>>, HashMap<String, Arc<Term>>);
+
+fn load_taxonomies_and_terms_from_disk(
+    root: &Path,
+    config: &StokeConfig,
+) -> Result<LoadedTaxonomies, StoreError> {
+    let mut taxonomies = HashMap::new();
+    let mut terms_by_id = HashMap::new();
+
+    let dir_safe = SafePath::resolve(root, "content/taxonomies")?;
+    let names = match read_sorted_dir_names(dir_safe.as_path())? {
+        Some(names) => names,
+        None => return Ok((taxonomies, terms_by_id)),
+    };
+
+    let default_site = default_site_handle(config);
+    let all_sites: Vec<String> = config.sites.iter().map(|s| s.handle.clone()).collect();
+
+    for name in names {
+        let tax_dir_rel = format!("content/taxonomies/{name}");
+        let tax_dir_safe = SafePath::resolve(root, &tax_dir_rel)?;
+        let Ok(meta) = std::fs::metadata(tax_dir_safe.as_path()) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+
+        let cfg_rel = format!("{tax_dir_rel}/taxonomy.yaml");
+        let cfg_safe = SafePath::resolve(root, &cfg_rel)?;
+        if !cfg_safe.as_path().is_file() {
+            continue;
+        }
+        let cfg = TaxonomyConfig::load_from_file(root, &cfg_rel)?;
+        let active_sites: &[String] = if cfg.sites.is_empty() {
+            &all_sites
+        } else {
+            &cfg.sites
+        };
+        let root_site = if active_sites.iter().any(|s| s == &default_site) {
+            default_site.as_str()
+        } else {
+            active_sites
+                .first()
+                .map(String::as_str)
+                .unwrap_or(default_site.as_str())
+        };
+
+        // Load direct term files `content/taxonomies/{handle}/{slug}.yaml`.
+        if let Some(entries) = read_sorted_dir_names(tax_dir_safe.as_path())? {
+            for item_name in entries {
+                if item_name == "taxonomy.yaml" {
+                    continue;
+                }
+                let item_rel = format!("{tax_dir_rel}/{item_name}");
+                let item_safe = SafePath::resolve(root, &item_rel)?;
+                let Ok(item_meta) = std::fs::metadata(item_safe.as_path()) else {
+                    continue;
+                };
+                if item_meta.is_file() && item_name.ends_with(".yaml") {
+                    let term =
+                        Term::load_from_file(root, &item_rel, &cfg.handle, root_site, Some(&cfg))?;
+                    terms_by_id.insert(term.id.clone(), Arc::new(term));
+                }
+            }
+        }
+
+        // Load site-scoped term files `content/taxonomies/{handle}/{site}/{slug}.yaml`.
+        for site in active_sites {
+            let site_dir_rel = format!("{tax_dir_rel}/{site}");
+            let site_dir_safe = SafePath::resolve(root, &site_dir_rel)?;
+            let Some(site_items) = read_sorted_dir_names(site_dir_safe.as_path())? else {
+                continue;
+            };
+            for item_name in site_items {
+                if !item_name.ends_with(".yaml") {
+                    continue;
+                }
+                let item_rel = format!("{site_dir_rel}/{item_name}");
+                let item_safe = SafePath::resolve(root, &item_rel)?;
+                let Ok(item_meta) = std::fs::metadata(item_safe.as_path()) else {
+                    continue;
+                };
+                if item_meta.is_file() {
+                    let term =
+                        Term::load_from_file(root, &item_rel, &cfg.handle, site, Some(&cfg))?;
+                    terms_by_id.insert(term.id.clone(), Arc::new(term));
+                }
+            }
+        }
+
+        taxonomies.insert(cfg.handle.clone(), Arc::new(cfg));
+    }
+
+    Ok((taxonomies, terms_by_id))
+}
+
+fn load_globals_from_disk(
+    root: &Path,
+    config: &StokeConfig,
+) -> Result<HashMap<(String, String), Arc<GlobalSet>>, StoreError> {
+    let mut globals = HashMap::new();
+    let files = scan_site_scoped_yaml_dir(root, "content/globals", config)?;
+    for (site, handle, rel_path) in files {
+        let global = GlobalSet::load_from_file(root, &rel_path, &handle, &site)?;
+        globals.insert((site, handle), Arc::new(global));
+    }
+    Ok(globals)
+}
+
+fn load_navigations_from_disk(
+    root: &Path,
+    config: &StokeConfig,
+) -> Result<HashMap<(String, String), Arc<NavTree>>, StoreError> {
+    let mut navs = HashMap::new();
+    let files = scan_site_scoped_yaml_dir(root, "content/trees/navigations", config)?;
+    for (site, handle, rel_path) in files {
+        let nav = NavTree::load_from_file(root, &rel_path, &handle, &site)?;
+        navs.insert((site, handle), Arc::new(nav));
+    }
+    Ok(navs)
+}
+
+/// Scans `{base_rel}/[{site}/]{handle}.yaml` returning `(site, handle, rel_path)` triples
+/// in deterministic sorted order.
+fn scan_site_scoped_yaml_dir(
+    root: &Path,
+    base_rel: &str,
+    config: &StokeConfig,
+) -> Result<Vec<(String, String, String)>, StoreError> {
+    let mut results = Vec::new();
+    let base_safe = SafePath::resolve(root, base_rel)?;
+    let Some(names) = read_sorted_dir_names(base_safe.as_path())? else {
+        return Ok(results);
+    };
+
+    let default_site = default_site_handle(config);
+    let known_sites = configured_site_set(config);
+
+    // 1. Direct root-level files (`{base_rel}/{handle}.yaml` -> default_site).
+    for name in &names {
+        if !name.ends_with(".yaml") {
+            continue;
+        }
+        let rel = format!("{base_rel}/{name}");
+        let safe = SafePath::resolve(root, &rel)?;
+        let Ok(meta) = std::fs::metadata(safe.as_path()) else {
+            continue;
+        };
+        if meta.is_file()
+            && let Some(stem) = name.strip_suffix(".yaml")
+            && !stem.is_empty()
+        {
+            results.push((default_site.clone(), stem.to_owned(), rel));
+        }
+    }
+
+    // 2. Site subfolders (`{base_rel}/{site}/{handle}.yaml`).
+    for name in &names {
+        if !known_sites.contains(name.as_str()) {
+            continue;
+        }
+        let site_rel = format!("{base_rel}/{name}");
+        let site_safe = SafePath::resolve(root, &site_rel)?;
+        let Some(child_names) = read_sorted_dir_names(site_safe.as_path())? else {
+            continue;
+        };
+        for child_name in child_names {
+            if !child_name.ends_with(".yaml") {
+                continue;
+            }
+            let rel = format!("{site_rel}/{child_name}");
+            let safe = SafePath::resolve(root, &rel)?;
+            let Ok(meta) = std::fs::metadata(safe.as_path()) else {
+                continue;
+            };
+            if meta.is_file()
+                && let Some(stem) = child_name.strip_suffix(".yaml")
+                && !stem.is_empty()
+            {
+                results.push((name.clone(), stem.to_owned(), rel));
+            }
+        }
+    }
+
+    Ok(results)
+}
+
+fn read_sorted_dir_names(dir: &Path) -> Result<Option<Vec<String>>, StoreError> {
+    match std::fs::metadata(dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Ok(None),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(StoreError::Io {
+                path: dir.to_path_buf(),
+                source,
+            });
+        }
+    }
+
+    let mut names = Vec::new();
+    let rd = std::fs::read_dir(dir).map_err(|source| StoreError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    for item in rd {
+        let item = item.map_err(|source| StoreError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        if let Some(name) = item.file_name().to_str() {
+            names.push(name.to_owned());
+        }
+    }
+    names.sort();
+    Ok(Some(names))
+}
+
+// =============================================================================
+// Route Normalization, Asset Sidecar, & Field Extraction Helpers
+// =============================================================================
+
+/// Normalizes a URI path: ensures leading `/`, collapses repeated `//`, strips trailing `/`
+/// except for `"/"`.
+#[must_use]
+pub fn normalize_uri(raw: &str) -> String {
+    let mut collapsed = String::with_capacity(raw.len() + 1);
+    if !raw.starts_with('/') {
+        collapsed.push('/');
+    }
+    let mut prev_slash = false;
+    for ch in raw.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                collapsed.push('/');
+            }
+            prev_slash = true;
+        } else {
+            collapsed.push(ch);
+            prev_slash = false;
+        }
+    }
+    if collapsed.len() > 1 && collapsed.ends_with('/') {
+        collapsed.pop();
+    }
+    if collapsed.is_empty() {
+        "/".to_owned()
+    } else {
+        collapsed
+    }
+}
+
+pub(crate) fn substitute_entry_route(pattern: &str, entry: &Entry, parent_uri: &str) -> String {
+    let clean_slug = entry.slug.trim_matches('/');
+    let (year, month, day) = match entry.published_at {
+        Some(dt) => (
+            dt.format("%Y").to_string(),
+            dt.format("%m").to_string(),
+            dt.format("%d").to_string(),
+        ),
+        None => (String::new(), String::new(), String::new()),
+    };
+
+    let substituted = pattern
+        .replace("{parent_uri}", parent_uri)
+        .replace("{slug}", clean_slug)
+        .replace("{year}", &year)
+        .replace("{month}", &month)
+        .replace("{day}", &day)
+        .replace("{collection}", &entry.collection)
+        .replace("{site}", &entry.site)
+        .replace("{id}", &entry.id);
+
+    normalize_uri(&substituted)
+}
+
+fn substitute_term_route(pattern: &str, term: &Term) -> String {
+    let clean_slug = term.slug.trim_matches('/');
+    let substituted = pattern
+        .replace("{slug}", clean_slug)
+        .replace("{taxonomy}", &term.taxonomy)
+        .replace("{site}", &term.site)
+        .replace("{id}", &term.id);
+    normalize_uri(&substituted)
+}
+
+pub(crate) fn posix_path(path: &Path) -> String {
+    let mut parts = Vec::new();
+    for comp in path.components() {
+        if let Component::Normal(seg) = comp {
+            parts.push(seg.to_string_lossy().into_owned());
+        }
+    }
+    parts.join("/")
+}
+
+pub(crate) fn field_map_to_json_map(
+    data: &IndexMap<String, FieldValue>,
+) -> Result<IndexMap<String, Value>, String> {
+    let mut out = IndexMap::with_capacity(data.len());
+    for (k, v) in data {
+        let json_val = v
+            .to_json_value()
+            .map_err(|err| format!("field '{k}': {err}"))?;
+        out.insert(k.clone(), json_val);
+    }
+    Ok(out)
+}
+
+fn extract_string_array_config(config: &IndexMap<String, Value>, key: &str) -> Vec<String> {
+    config
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn extract_reference_strings(val: &FieldValue) -> Vec<&str> {
+    match val {
+        FieldValue::String(s) if !s.trim().is_empty() => vec![s.as_str()],
+        FieldValue::List(items) => items
+            .iter()
+            .filter_map(|item| match item {
+                FieldValue::String(s) if !s.trim().is_empty() => Some(s.as_str()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn extract_resolved_group_fields(field: &FieldDefinition) -> Option<Vec<FieldDefinition>> {
+    let raw = field.config.get("fields")?;
+    if let Ok(defs) = serde_json::from_value::<Vec<FieldDefinition>>(raw.clone()) {
+        return Some(defs);
+    }
+    if let Ok(entries) = serde_json::from_value::<Vec<BlueprintFieldEntry>>(raw.clone()) {
+        let defs = entries
+            .into_iter()
+            .filter_map(|e| match e {
+                BlueprintFieldEntry::Inline(f) => Some(f),
+                BlueprintFieldEntry::Import { .. } => None,
+            })
+            .collect();
+        return Some(defs);
+    }
+    None
+}
+
+fn tree_error_to_diagnostic(tree: &CollectionTree, err: &ModelError) -> ValidationDiagnostic {
+    let file = posix_path(&tree.source_path);
+    match err {
+        ModelError::TreeCycle {
+            collection,
+            entry_id,
+        } => ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            category: DiagnosticCategory::Reference,
+            file,
+            field_path: None,
+            rule: "tree_cycle".to_owned(),
+            expected: format!("Acyclic collection tree for '{collection}'"),
+            actual: truncate_actual(entry_id),
+            message: err.to_string(),
+            fix_hint: format!(
+                "Remove the circular reference to entry '{entry_id}' in collection tree '{collection}'."
+            ),
+        },
+        ModelError::DuplicateTreeEntry {
+            collection,
+            entry_id,
+        } => ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            category: DiagnosticCategory::Reference,
+            file,
+            field_path: None,
+            rule: "tree_duplicate_entry".to_owned(),
+            expected: format!("Each entry appearing at most once in tree '{collection}'"),
+            actual: truncate_actual(entry_id),
+            message: err.to_string(),
+            fix_hint: format!(
+                "Remove the duplicate occurrence of entry '{entry_id}' from tree '{collection}'."
+            ),
+        },
+        ModelError::MissingTreeEntry {
+            collection,
+            entry_id,
+        } => ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            category: DiagnosticCategory::Reference,
+            file,
+            field_path: None,
+            rule: "tree_missing_entry".to_owned(),
+            expected: format!("Existing entry in collection '{collection}'"),
+            actual: truncate_actual(entry_id),
+            message: err.to_string(),
+            fix_hint: format!(
+                "Create entry '{entry_id}' in collection '{collection}' or remove it from the collection tree."
+            ),
+        },
+        ModelError::MaxTreeDepthExceeded {
+            collection,
+            max_depth,
+        } => ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            category: DiagnosticCategory::Validation,
+            file,
+            field_path: None,
+            rule: "tree_max_depth".to_owned(),
+            expected: format!("Tree depth <= {max_depth}"),
+            actual: collection.clone(),
+            message: err.to_string(),
+            fix_hint: format!(
+                "Flatten nested branches in tree '{collection}' to at most {max_depth} levels."
+            ),
+        },
+        _ => ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            category: DiagnosticCategory::Validation,
+            file,
+            field_path: None,
+            rule: "tree_error".to_owned(),
+            expected: "Valid structured collection tree".to_owned(),
+            actual: truncate_actual(&err.to_string()),
+            message: err.to_string(),
+            fix_hint: "Fix the collection tree YAML file and reload.".to_owned(),
+        },
+    }
+}
+
+fn read_asset_sidecar_mime(disk_root: &Path, asset_rel: &Path) -> Option<String> {
+    let file_name = asset_rel.file_name()?.to_str()?;
+    let sidecar_rel = match asset_rel.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            format!("{}/.meta/{file_name}.yaml", posix_path(parent))
+        }
+        _ => format!(".meta/{file_name}.yaml"),
+    };
+
+    let sidecar_safe = SafePath::resolve(disk_root, &sidecar_rel).ok()?;
+    let file = std::fs::File::open(sidecar_safe.as_path()).ok()?;
+    let mut buf = Vec::new();
+    use std::io::Read;
+    file.take((MAX_ASSET_SIDECAR_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > MAX_ASSET_SIDECAR_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(buf).ok()?;
+    let parsed: Value = serde_saphyr::from_str_with_options(&text, model_yaml_options()).ok()?;
+    parsed
+        .as_object()?
+        .get("mime_type")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+fn infer_mime_from_extension(path: &Path) -> Option<String> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "svg" => "image/svg+xml",
+        "ico" => "image/x-icon",
+        "pdf" => "application/pdf",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "json" => "application/json",
+        "txt" => "text/plain",
+        "md" => "text/markdown",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "js" | "mjs" => "application/javascript",
+        "xml" => "application/xml",
+        "zip" => "application/zip",
+        "csv" => "text/csv",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        _ => return None,
+    };
+    Some(mime.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use tempfile::TempDir;
+
+    use crate::config::SiteConfig;
+
+    use super::*;
+
+    fn write(root: &Path, rel: &str, contents: &str) {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, contents).unwrap();
+    }
+
+    fn multi_site_config() -> StokeConfig {
+        StokeConfig {
+            sites: vec![
+                SiteConfig {
+                    handle: "en".to_owned(),
+                    name: "English".to_owned(),
+                    locale: "en".to_owned(),
+                    url_prefix: "/".to_owned(),
+                    url: "https://example.com".to_owned(),
+                    default: true,
+                    fallback_site: None,
+                },
+                SiteConfig {
+                    handle: "fr".to_owned(),
+                    name: "French".to_owned(),
+                    locale: "fr".to_owned(),
+                    url_prefix: "/fr".to_owned(),
+                    url: "https://example.com".to_owned(),
+                    default: false,
+                    fallback_site: Some("en".to_owned()),
+                },
+                SiteConfig {
+                    handle: "fr_ca".to_owned(),
+                    name: "French Canada".to_owned(),
+                    locale: "fr-CA".to_owned(),
+                    url_prefix: "/fr-ca".to_owned(),
+                    url: "https://example.com".to_owned(),
+                    default: false,
+                    fallback_site: Some("fr".to_owned()),
+                },
+            ],
+            ..StokeConfig::default()
+        }
+    }
+
+    fn seed_full_workspace(root: &Path) {
+        // Fieldset
+        write(
+            root,
+            "fieldsets/seo.yaml",
+            r#"
+handle: seo
+title: SEO
+fields:
+  - handle: title
+    display: SEO Title
+    type: text
+    localizable: true
+"#,
+        );
+
+        // Global block with entry relation & link
+        write(
+            root,
+            "blocks/related_card.yaml",
+            r#"
+handle: related_card
+namespace: blocks
+title: Related Card
+sections:
+  main:
+    display: Card
+    fields:
+      - handle: headline
+        display: Headline
+        type: text
+        required: true
+      - handle: target_page
+        display: Target Page
+        type: entries
+        config:
+          collections: ["pages"]
+          multiple: false
+      - handle: cta
+        display: CTA Link
+        type: link
+"#,
+        );
+
+        // Author blueprint
+        write(
+            root,
+            "blueprints/collections/authors/author.yaml",
+            r#"
+handle: author
+namespace: collections/authors
+title: Author
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Name
+        type: text
+        required: true
+        localizable: true
+      - handle: slug
+        display: Slug
+        type: slug
+        required: true
+        validate:
+          - rule: unique_in_collection
+"#,
+        );
+
+        // Page blueprint
+        write(
+            root,
+            "blueprints/collections/pages/page.yaml",
+            r#"
+handle: page
+namespace: collections/pages
+title: Page
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+        localizable: true
+      - handle: slug
+        display: Slug
+        type: slug
+"#,
+        );
+
+        // Article blueprint with relations, group, replicator, bard, asset, date, fieldset import
+        write(
+            root,
+            "blueprints/collections/articles/article.yaml",
+            r#"
+handle: article
+namespace: collections/articles
+title: Article
+sections:
+  main:
+    display: Content
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+        localizable: true
+      - handle: slug
+        display: Slug
+        type: slug
+        validate:
+          - rule: unique_in_collection
+      - handle: publish_date
+        display: Publish Date
+        type: date
+      - handle: cover
+        display: Cover
+        type: asset
+        config:
+          disk: public
+        validate:
+          - rule: allowed_mime_types
+            types: ["image/jpeg", "image/png"]
+      - handle: authors
+        display: Authors
+        type: entries
+        config:
+          collections: ["authors"]
+      - handle: tags
+        display: Tags
+        type: terms
+        config:
+          taxonomies: ["tags"]
+      - handle: primary_link
+        display: Primary Link
+        type: link
+      - handle: sidebar_group
+        display: Sidebar Group
+        type: group
+        config:
+          fields:
+            - handle: featured_author
+              display: Featured Author
+              type: entries
+              config:
+                collections: ["authors"]
+                multiple: false
+      - handle: blocks
+        display: Blocks
+        type: replicator
+        config:
+          blocks: ["related_card"]
+      - handle: rich_body
+        display: Rich Body
+        type: bard
+        config:
+          sets: ["related_card"]
+      - import: seo
+        prefix: seo_
+"#,
+        );
+
+        // Term blueprint
+        write(
+            root,
+            "blueprints/taxonomies/tags/tag.yaml",
+            r#"
+handle: tag
+namespace: taxonomies/tags
+title: Tag
+sections:
+  main:
+    display: Tag
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+      - handle: color
+        display: Color
+        type: color
+"#,
+        );
+
+        // Global blueprint
+        write(
+            root,
+            "blueprints/globals/site.yaml",
+            r#"
+handle: site
+namespace: globals
+title: Site Settings
+sections:
+  main:
+    display: Site
+    fields:
+      - handle: title
+        display: Site Title
+        type: text
+        required: true
+      - handle: tagline
+        display: Tagline
+        type: text
+"#,
+        );
+
+        // Collections
+        write(
+            root,
+            "content/collections/authors/collection.yaml",
+            "title: Authors\nroute: /authors/{slug}\ndefault_blueprint: collections/authors/author\n",
+        );
+        write(
+            root,
+            "content/collections/pages/collection.yaml",
+            "title: Pages\nroute: /{parent_uri}/{slug}\nstructured: true\ndefault_blueprint: collections/pages/page\n",
+        );
+        write(
+            root,
+            "content/collections/articles/collection.yaml",
+            "title: Articles\nroute: /articles/{year}/{month}/{slug}\ndated: true\ndefault_blueprint: collections/articles/article\ntaxonomies:\n  - tags\n",
+        );
+
+        // Assets + sidecar
+        write(root, "storage/app/public/assets/heroes/cover.jpg", "fakejpg");
+        write(
+            root,
+            "storage/app/public/assets/heroes/.meta/cover.jpg.yaml",
+            "mime_type: image/jpeg\nalt: Cover\n",
+        );
+
+        // Author entries
+        write(
+            root,
+            "content/collections/authors/alice.md",
+            "---\nid: author_alice\ntitle: Alice\nslug: alice\nstatus: published\n---\n",
+        );
+        write(
+            root,
+            "content/collections/authors/bob.md",
+            "---\nid: author_bob\ntitle: Bob\nslug: bob\nstatus: published\n---\n",
+        );
+
+        // 3-level structured Pages
+        write(
+            root,
+            "content/collections/pages/docs.md",
+            "---\nid: page_docs\ntitle: Docs\nslug: docs\nstatus: published\n---\n",
+        );
+        write(
+            root,
+            "content/collections/pages/guides.md",
+            "---\nid: page_guides\ntitle: Guides\nslug: guides\nstatus: published\n---\n",
+        );
+        write(
+            root,
+            "content/collections/pages/routing.md",
+            "---\nid: page_routing\ntitle: Routing\nslug: routing\nstatus: published\n---\n",
+        );
+        write(
+            root,
+            "content/trees/collections/pages.yaml",
+            r#"
+tree:
+  - entry: page_docs
+    children:
+      - entry: page_guides
+        children:
+          - entry: page_routing
+"#,
+        );
+
+        // Taxonomy + Terms
+        write(
+            root,
+            "content/taxonomies/tags/taxonomy.yaml",
+            "title: Tags\nroute: /tags/{slug}\ndefault_blueprint: taxonomies/tags/tag\n",
+        );
+        write(
+            root,
+            "content/taxonomies/tags/rust.yaml",
+            "id: term_rust\ntitle: Rust\ncolor: \"#C84E1D\"\n",
+        );
+
+        // Article referencing authors (ID + slug), term (slug), link, group, replicator, and bard set
+        write(
+            root,
+            "content/collections/articles/2026-12-01.hello-stoke.md",
+            r#"---
+id: art_hello
+title: Hello Stoke
+slug: hello-stoke
+status: published
+published_at: 2026-12-01T10:00:00Z
+publish_date: 2026-12-01
+cover: heroes/cover.jpg
+authors:
+  - author_alice
+tags:
+  - rust
+primary_link:
+  kind: entry
+  entry_id: page_docs
+sidebar_group:
+  featured_author: bob
+blocks:
+  - id: blk_1
+    type: related_card
+    enabled: true
+    headline: Deep Dive
+    target_page: page_guides
+    cta:
+      kind: entry
+      entry_id: page_routing
+rich_body:
+  - kind: prose
+    node:
+      type: paragraph
+      content:
+        - type: text
+          text: Welcome to Stoke!
+  - kind: set
+    id: set_1
+    type: related_card
+    enabled: true
+    values:
+      headline: Read Docs
+      target_page: page_docs
+seo_title: Hello SEO
+---
+
+Hello body!
+"#,
+        );
+
+        // Global + Navigation
+        write(
+            root,
+            "content/globals/site.yaml",
+            "title: Stoke CMS\ntagline: Rust Flat-File Speed\n",
+        );
+        write(
+            root,
+            "content/trees/navigations/main.yaml",
+            "title: Main Menu\ntree:\n  - title: Docs\n    entry_id: page_docs\n",
+        );
+    }
+
+    #[tokio::test]
+    async fn builds_full_graph_with_uris_coercion_indexes_backlinks_and_zero_errors() {
+        let dir = TempDir::new().unwrap();
+        seed_full_workspace(dir.path());
+
+        let graph = ContentGraph::build(dir.path(), StokeConfig::default())
+            .await
+            .unwrap();
+
+        assert_eq!(graph.generation, 1);
+        assert!(
+            graph.validation_issues.is_empty(),
+            "unexpected diagnostics: {:#?}",
+            graph.validation_issues
+        );
+
+        // Blueprints, fieldsets, blocks
+        assert!(graph.blueprints.contains_key("collections/articles/article"));
+        assert!(graph.fieldsets.contains_key("seo"));
+        assert!(graph.blocks.contains_key("related_card"));
+
+        // Dated article URI & Tier-2 Date coercion
+        let article = graph.entry("art_hello").unwrap();
+        assert_eq!(
+            article.uri.as_deref(),
+            Some("/articles/2026/12/hello-stoke")
+        );
+        assert_eq!(
+            graph.entry_by_uri("default", "/articles/2026/12/hello-stoke/").map(|e| e.id.as_str()),
+            Some("art_hello")
+        );
+        assert!(matches!(
+            article.data.get("publish_date"),
+            Some(FieldValue::Date(_))
+        ));
+        assert!(matches!(
+            article.data.get("blocks"),
+            Some(FieldValue::Replicator(v)) if v.len() == 1
+        ));
+        assert!(matches!(
+            article.data.get("rich_body"),
+            Some(FieldValue::Bard(v)) if v.len() == 2
+        ));
+
+        // 3-level structured tree URIs & tree_meta_by_entry_id
+        assert_eq!(
+            graph.entry("page_docs").unwrap().uri.as_deref(),
+            Some("/docs")
+        );
+        assert_eq!(
+            graph.entry("page_guides").unwrap().uri.as_deref(),
+            Some("/docs/guides")
+        );
+        assert_eq!(
+            graph.entry("page_routing").unwrap().uri.as_deref(),
+            Some("/docs/guides/routing")
+        );
+        let routing_meta = &graph.tree_meta_by_entry_id["page_routing"];
+        assert_eq!(routing_meta.parent_id.as_deref(), Some("page_guides"));
+        assert_eq!(routing_meta.depth, 2);
+        assert_eq!(routing_meta.order, 0);
+        assert!(graph.tree_for("pages", "default").is_some());
+
+        // Term URI & lookups
+        let rust_term = graph.term_by_slug("tags", "default", "rust").unwrap();
+        assert_eq!(rust_term.id, "term_rust");
+        assert_eq!(rust_term.uri.as_deref(), Some("/tags/rust"));
+
+        // Globals & Navigations
+        assert!(graph.globals.contains_key(&("default".to_owned(), "site".to_owned())));
+        assert!(graph.navigations.contains_key(&("default".to_owned(), "main".to_owned())));
+
+        // Backlinks from top-level entries, terms, link, group, replicator, and bard set
+        for target in [
+            "author_alice",
+            "author_bob",
+            "term_rust",
+            "page_docs",
+            "page_guides",
+            "page_routing",
+        ] {
+            let refs = graph
+                .backlinks_for(target)
+                .unwrap_or_else(|| panic!("expected backlink for {target}"));
+            assert!(
+                refs.contains("art_hello"),
+                "backlinks for {target} missing art_hello: {refs:?}"
+            );
+        }
+
+        // ReferentialLookup::asset_info checks sidecar & extension fallback
+        let info = graph.asset_info("public", "heroes/cover.jpg").unwrap();
+        assert_eq!(info.mime_type.as_deref(), Some("image/jpeg"));
+        assert!(graph.asset_info("public", "../outside.jpg").is_none());
+        assert!(graph.asset_info("public", "heroes/missing.jpg").is_none());
+
+        // Secondary index `entries_by_collection` is deterministically sorted
+        assert_eq!(
+            graph.entries_by_collection["pages"],
+            vec!["page_docs", "page_guides", "page_routing"]
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_site_origin_inheritance_and_lineage_diagnostics() {
+        let dir = TempDir::new().unwrap();
+        write(
+            dir.path(),
+            "blueprints/collections/posts/post.yaml",
+            r#"
+handle: post
+namespace: collections/posts
+title: Post
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+        localizable: true
+      - handle: subtitle
+        display: Subtitle
+        type: text
+        localizable: true
+        default: Default Subtitle
+      - handle: category
+        display: Category
+        type: select
+        required: true
+        localizable: false
+        default: news
+        config:
+          options: ["news", "guides"]
+"#,
+        );
+        write(
+            dir.path(),
+            "content/collections/posts/collection.yaml",
+            "title: Posts\nroute: /{site}/posts/{slug}\ndefault_blueprint: collections/posts/post\nsites:\n  - en\n  - fr\n  - fr_ca\n",
+        );
+        write(
+            dir.path(),
+            "content/collections/posts/en/launch.md",
+            "---\nid: post_en\ntitle: Launch\nsubtitle: Big News\ncategory: guides\nstatus: published\n---\n\nEnglish body.\n",
+        );
+        // French translation: overrides title, explicitly clears subtitle with null, locally overrides non-localizable category (warning!)
+        write(
+            dir.path(),
+            "content/collections/posts/fr/launch.md",
+            "---\nid: post_fr\norigin_id: post_en\ntitle: Lancement\nsubtitle: null\ncategory: news\nstatus: published\n---\n",
+        );
+        // French Canada inherits title from fr, omits subtitle so gets fr's explicit Null
+        write(
+            dir.path(),
+            "content/collections/posts/fr_ca/launch.md",
+            "---\nid: post_fr_ca\norigin_id: post_fr\nstatus: published\n---\n",
+        );
+        // Cycle entries
+        write(
+            dir.path(),
+            "content/collections/posts/en/cyc_a.md",
+            "---\nid: cyc_a\norigin_id: cyc_b\ntitle: Cycle A\ncategory: news\n---\n",
+        );
+        write(
+            dir.path(),
+            "content/collections/posts/fr/cyc_b.md",
+            "---\nid: cyc_b\norigin_id: cyc_a\ntitle: Cycle B\n---\n",
+        );
+        // Dangling origin
+        write(
+            dir.path(),
+            "content/collections/posts/fr/dangling.md",
+            "---\nid: post_dangling\norigin_id: does_not_exist\ntitle: Dangling\ncategory: news\n---\n",
+        );
+
+        let graph = ContentGraph::build(dir.path(), multi_site_config())
+            .await
+            .unwrap();
+
+        let post_fr = graph.entry("post_fr").unwrap();
+        let post_fr_ca = graph.entry("post_fr_ca").unwrap();
+
+        // Localizable field overridden on fr
+        assert_eq!(
+            graph.resolve_entry_field(post_fr, "title"),
+            FieldValue::String("Lancement".to_owned())
+        );
+        // Localizable field inherited by fr_ca from fr
+        assert_eq!(
+            graph.resolve_entry_field(post_fr_ca, "title"),
+            FieldValue::String("Lancement".to_owned())
+        );
+        // Localizable field explicitly set to Null on fr stops inheritance from en!
+        assert_eq!(
+            graph.resolve_entry_field(post_fr, "subtitle"),
+            FieldValue::Null
+        );
+        // Non-localizable field IGNORES local override ("news") on post_fr and reads root origin ("guides")!
+        assert_eq!(
+            graph.resolve_entry_field(post_fr, "category"),
+            FieldValue::String("guides".to_owned())
+        );
+        assert_eq!(
+            graph.resolve_entry_field(post_fr_ca, "category"),
+            FieldValue::String("guides".to_owned())
+        );
+
+        // Body markdown inherits from origin when None, and stops at explicit Some("")
+        assert_eq!(
+            graph.resolve_entry_body_markdown(post_fr),
+            Some("English body.\n")
+        );
+        let mut empty_body_entry = (**post_fr).clone();
+        empty_body_entry.body_markdown = Some(String::new());
+        assert_eq!(
+            graph.resolve_entry_body_markdown(&empty_body_entry),
+            Some("")
+        );
+
+        // Cycle termination on runtime lookup (must not infinite-loop or panic)
+        let cyc_a = graph.entry("cyc_a").unwrap();
+        let _ = graph.resolve_entry_field(cyc_a, "subtitle");
+        let _ = graph.resolve_entry_field(cyc_a, "category");
+
+        // Fallback site chain
+        assert_eq!(
+            graph.resolve_site_fallback_chain("fr_ca"),
+            vec!["fr_ca", "fr", "en"]
+        );
+
+        // Lineage diagnostics present
+        assert!(graph.validation_issues.iter().any(|d| {
+            d.category == DiagnosticCategory::Lineage
+                && d.severity == DiagnosticSeverity::Warning
+                && d.rule == "non_localizable_override"
+                && d.field_path.as_deref() == Some("data.category")
+        }));
+        assert!(graph.validation_issues.iter().any(|d| {
+            d.category == DiagnosticCategory::Lineage
+                && d.severity == DiagnosticSeverity::Error
+                && d.rule == "origin_cycle"
+        }));
+        assert!(graph.validation_issues.iter().any(|d| {
+            d.category == DiagnosticCategory::Lineage
+                && d.severity == DiagnosticSeverity::Error
+                && d.rule == "origin_not_found"
+        }));
+    }
+
+    #[tokio::test]
+    async fn records_duplicate_uri_and_tree_errors_as_diagnostics_without_aborting_build() {
+        let dir = TempDir::new().unwrap();
+        write(
+            dir.path(),
+            "content/collections/pages/collection.yaml",
+            "title: Pages\nroute: /{parent_uri}/{slug}\nstructured: true\n",
+        );
+        write(
+            dir.path(),
+            "content/collections/pages/a.md",
+            "---\nid: p1\nslug: same-slug\ntitle: First\n---\n",
+        );
+        write(
+            dir.path(),
+            "content/collections/pages/b.md",
+            "---\nid: p2\nslug: same-slug\ntitle: Second\n---\n",
+        );
+        // Tree referencing a missing entry
+        write(
+            dir.path(),
+            "content/trees/collections/pages.yaml",
+            "tree:\n  - entry: missing_page_id\n",
+        );
+
+        let graph = ContentGraph::build(dir.path(), StokeConfig::default())
+            .await
+            .unwrap();
+
+        assert!(graph.validation_issues.iter().any(|d| d.rule == "tree_missing_entry"));
+        assert!(graph.validation_issues.iter().any(|d| d.rule == "duplicate_uri"));
+    }
+}

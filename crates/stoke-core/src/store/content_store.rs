@@ -1,0 +1,2470 @@
+//! Thread-safe `ContentStore` (`ArcSwap<ContentGraph>` + serialized atomic writers +
+//! broadcast `StoreEvent`s + `EchoSuppressionRing`).
+
+use std::collections::{HashSet, VecDeque};
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use arc_swap::ArcSwap;
+use chrono::{DateTime, SecondsFormat, Utc};
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::{Mutex as AsyncMutex, broadcast};
+
+use crate::codec::{
+    CodecError, SYSTEM_KEYS, frontmatter_serializer_options, serialize_frontmatter,
+};
+use crate::config::{ConfigError, StokeConfig};
+use crate::fs::{AtomicWriteError, SafePath, SafePathError, atomic_write_string};
+use crate::loader::{ContentLoader, FilesystemLoader, LoaderError};
+use crate::models::{
+    CollectionConfig, CollectionTree, Entry, GlobalSet, ModelError, NavNode, NavTree, TreeNode,
+};
+use crate::schema::{
+    Blueprint, BlueprintError, CoercionOptions, EntryStatus, FieldValue, coerce_data_for_blueprint,
+};
+use crate::store::graph::{
+    ContentGraph, field_map_to_json_map, posix_path, substitute_entry_route,
+};
+use crate::validation::{
+    DiagnosticCategory, DiagnosticSeverity, ValidationContext, ValidationDiagnostic,
+    truncate_actual, validate_data,
+};
+
+/// Default TTL for [`EchoSuppressionRing`] entries (5 seconds).
+pub const DEFAULT_ECHO_TTL: Duration = Duration::from_secs(5);
+
+/// Default maximum entry capacity for [`EchoSuppressionRing`].
+pub const DEFAULT_ECHO_CAPACITY: usize = 256;
+
+/// Default broadcast channel capacity for [`StoreEvent`] subscribers.
+pub const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 256;
+
+/// Metadata keys handled explicitly during Markdown frontmatter serialization.
+const ENTRY_ENVELOPE_KEYS: &[&str] = &[
+    "id",
+    "blueprint",
+    "slug",
+    "status",
+    "published_at",
+    "origin_id",
+    "updated_at",
+    "updated_by",
+];
+
+/// Errors returned by [`ContentGraph`] construction and [`ContentStore`] operations.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    /// Filesystem I/O failure.
+    #[error("I/O error accessing '{path}': {source}")]
+    Io {
+        /// Offending filesystem path.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// Sandbox path validation or symlink-escape rejection from [`SafePath`].
+    #[error("unsafe path: {0}")]
+    SafePath(#[from] SafePathError),
+
+    /// Crash-safe atomic file write error.
+    #[error("atomic write failed: {0}")]
+    AtomicWrite(#[from] AtomicWriteError),
+
+    /// Frontmatter codec parse or serialization error.
+    #[error("frontmatter codec error: {0}")]
+    Codec(#[from] CodecError),
+
+    /// CMS configuration load or validation error.
+    #[error("configuration error: {0}")]
+    Config(#[from] ConfigError),
+
+    /// Blueprint, fieldset, or block schema error.
+    #[error("blueprint schema error: {0}")]
+    Blueprint(#[from] BlueprintError),
+
+    /// Content loader error.
+    #[error("content loader error: {0}")]
+    Loader(#[from] LoaderError),
+
+    /// Flat-file model parse or validation error.
+    #[error("content model error: {0}")]
+    Model(#[from] ModelError),
+
+    /// YAML serialization error.
+    #[error("YAML serialization error: {0}")]
+    YamlSerialize(#[from] serde_saphyr::SerializeError),
+
+    /// Blueprint, referential, lineage, or URI validation failed prior to writing to disk.
+    #[error("validation failed with {} error(s)", diagnostics.len())]
+    ValidationFailed {
+        /// Structured field-path diagnostics explaining every failure.
+        diagnostics: Vec<ValidationDiagnostic>,
+    },
+
+    /// Optimistic concurrency control (`ETag` / BLAKE3 hash) mismatch.
+    #[error(
+        "ETag mismatch: expected '{expected}', actual {}",
+        actual.as_deref().unwrap_or("<none>")
+    )]
+    EtagMismatch {
+        /// ETag supplied by caller.
+        expected: String,
+        /// Current BLAKE3 hash on disk / in store (`None` if resource does not exist).
+        actual: Option<String>,
+    },
+
+    /// Requested resource does not exist.
+    #[error("{kind} '{id}' not found")]
+    NotFound {
+        /// Resource kind (`"entry"`, `"collection"`, etc.).
+        kind: &'static str,
+        /// Resource identifier.
+        id: String,
+    },
+
+    /// Target resource or file path is already owned by another item.
+    #[error("{kind} '{id}' already exists")]
+    AlreadyExists {
+        /// Resource kind.
+        kind: &'static str,
+        /// Resource identifier or path.
+        id: String,
+    },
+
+    /// Caller supplied malformed or semantically invalid mutation input.
+    #[error("invalid input: {message}")]
+    InvalidInput {
+        /// Human-readable description of the invalid input.
+        message: String,
+    },
+}
+
+/// Reactive store mutation events broadcast to downstream subscribers
+/// (SQLite FTS5 search indexer, static HTML cache invalidator, Live Preview, etc.).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum StoreEvent {
+    /// An entry was created, updated, or reloaded from disk.
+    EntryUpserted {
+        /// Entry ID.
+        entry_id: String,
+        /// Owning collection handle.
+        collection: String,
+        /// Site handle.
+        site: String,
+        /// New graph snapshot generation.
+        generation: u64,
+    },
+    /// An entry was deleted from disk and removed from the graph.
+    EntryDeleted {
+        /// Deleted entry ID.
+        entry_id: String,
+        /// Owning collection handle.
+        collection: String,
+        /// Site handle.
+        site: String,
+        /// New graph snapshot generation.
+        generation: u64,
+    },
+    /// A blueprint or global block schema was saved.
+    BlueprintSaved {
+        /// Canonical blueprint key (e.g. `"collections/articles/article"` or `"blocks/hero"`).
+        key: String,
+        /// New graph snapshot generation.
+        generation: u64,
+    },
+    /// A collection configuration (`collection.yaml`) was saved.
+    CollectionSaved {
+        /// Collection handle.
+        handle: String,
+        /// New graph snapshot generation.
+        generation: u64,
+    },
+    /// A global settings set was saved.
+    GlobalSaved {
+        /// Global handle.
+        handle: String,
+        /// Site handle.
+        site: String,
+        /// New graph snapshot generation.
+        generation: u64,
+    },
+    /// A navigation tree was saved.
+    NavigationSaved {
+        /// Navigation handle.
+        handle: String,
+        /// Site handle.
+        site: String,
+        /// New graph snapshot generation.
+        generation: u64,
+    },
+    /// A structured collection tree was saved.
+    TreeSaved {
+        /// Collection handle.
+        collection: String,
+        /// Site handle.
+        site: String,
+        /// New graph snapshot generation.
+        generation: u64,
+    },
+    /// The entire [`ContentGraph`] was rebuilt from disk.
+    GraphReloaded {
+        /// New graph snapshot generation.
+        generation: u64,
+    },
+}
+
+/// Input payload for [`ContentStore::upsert_entry`].
+#[derive(Debug, Clone)]
+pub struct UpsertEntryInput {
+    /// Optional explicit entry ID. Generates a new ULID when `None`.
+    pub id: Option<String>,
+    /// Owning collection handle (must exist in `graph.collections`).
+    pub collection: String,
+    /// Optional blueprint key override.
+    pub blueprint: Option<String>,
+    /// Optional site handle (defaults to existing entry's site or default configured site).
+    pub site: Option<String>,
+    /// Optional multi-site translation lineage origin entry ID.
+    pub origin_id: Option<String>,
+    /// URL slug for this entry.
+    pub slug: String,
+    /// Publication lifecycle status.
+    pub status: EntryStatus,
+    /// Optional publication timestamp.
+    pub published_at: Option<DateTime<Utc>>,
+    /// Optional explicit `updated_at` timestamp persisted to frontmatter when `Some`.
+    /// Leave `None` for zero-diff deterministic Git serialization.
+    pub updated_at: Option<DateTime<Utc>>,
+    /// Optional editor / agent identifier.
+    pub updated_by: Option<String>,
+    /// Blueprint-governed content fields (Tier-1 or Tier-2 [`FieldValue`]s).
+    pub data: IndexMap<String, FieldValue>,
+    /// Optional trailing Markdown body written after closing `---` frontmatter fence.
+    pub body_markdown: Option<String>,
+    /// Optimistic concurrency guard: must match existing entry's `content_hash` when `Some`.
+    pub expected_etag: Option<String>,
+    /// Tier-2 schema coercion options applied before validation and persistence.
+    pub coercion_options: CoercionOptions,
+}
+
+impl UpsertEntryInput {
+    /// Creates a draft [`UpsertEntryInput`] for `collection` and `slug` with empty data.
+    #[must_use]
+    pub fn new(collection: impl Into<String>, slug: impl Into<String>) -> Self {
+        Self {
+            id: None,
+            collection: collection.into(),
+            blueprint: None,
+            site: None,
+            origin_id: None,
+            slug: slug.into(),
+            status: EntryStatus::Draft,
+            published_at: None,
+            updated_at: None,
+            updated_by: None,
+            data: IndexMap::new(),
+            body_markdown: None,
+            expected_etag: None,
+            coercion_options: CoercionOptions::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct EchoRecord {
+    rel_path: PathBuf,
+    content_hash: Option<String>,
+    recorded_at: Instant,
+}
+
+/// Time-bounded ring buffer tracking recent self-initiated disk writes and deletes so the
+/// filesystem watcher (`T1.8`) suppresses self-echoes without ever dropping external edits.
+///
+/// Entries are retained until their TTL expires (rather than consumed on first hit) because
+/// OS watchers such as macOS FSEvents can emit multiple notifications for a single atomic rename.
+/// Because writes match on the exact BLAKE3 `content_hash`, any subsequent external edit with
+/// different content immediately bypasses suppression.
+#[derive(Debug)]
+pub struct EchoSuppressionRing {
+    ttl: Duration,
+    capacity: usize,
+    entries: VecDeque<EchoRecord>,
+}
+
+impl Default for EchoSuppressionRing {
+    fn default() -> Self {
+        Self::new(DEFAULT_ECHO_TTL, DEFAULT_ECHO_CAPACITY)
+    }
+}
+
+impl EchoSuppressionRing {
+    /// Creates a new [`EchoSuppressionRing`] with the given `ttl` and maximum `capacity`.
+    #[must_use]
+    pub fn new(ttl: Duration, capacity: usize) -> Self {
+        Self {
+            ttl,
+            capacity: capacity.max(1),
+            entries: VecDeque::with_capacity(capacity.clamp(1, 1024)),
+        }
+    }
+
+    /// Records a self-initiated write of `rel_path` with its exact BLAKE3 `content_hash`.
+    pub fn record_write(&mut self, rel_path: &Path, content_hash: &str) {
+        self.record_at(rel_path, Some(content_hash.to_owned()), Instant::now());
+    }
+
+    /// Records a self-initiated deletion of `rel_path`.
+    pub fn record_delete(&mut self, rel_path: &Path) {
+        self.record_at(rel_path, None, Instant::now());
+    }
+
+    /// Returns `true` if a non-expired matching `(rel_path, content_hash)` exists in the ring.
+    pub fn is_self_echo(&mut self, rel_path: &Path, content_hash: Option<&str>) -> bool {
+        self.is_self_echo_at(rel_path, content_hash, Instant::now())
+    }
+
+    /// Returns the number of currently tracked (unpruned) records.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if no records are currently stored.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn record_at(&mut self, rel_path: &Path, content_hash: Option<String>, now: Instant) {
+        self.prune_expired(now);
+        let normalized = normalize_rel_path(rel_path);
+        while self.entries.len() >= self.capacity {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(EchoRecord {
+            rel_path: normalized,
+            content_hash,
+            recorded_at: now,
+        });
+    }
+
+    fn is_self_echo_at(
+        &mut self,
+        rel_path: &Path,
+        content_hash: Option<&str>,
+        now: Instant,
+    ) -> bool {
+        self.prune_expired(now);
+        let normalized = normalize_rel_path(rel_path);
+        self.entries.iter().any(|rec| {
+            rec.rel_path == normalized && rec.content_hash.as_deref() == content_hash
+        })
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        while let Some(front) = self.entries.front() {
+            if now.saturating_duration_since(front.recorded_at) > self.ttl {
+                self.entries.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+/// Thread-safe handle to the in-memory [`ContentGraph`] and serialized atomic flat-file writer.
+///
+/// - **Reads (`load`, `config`):** Completely lock-free via `ArcSwap`.
+/// - **Writes (`upsert_entry`, `delete_entry`, `save_*`, `reload_*`):** Serialized by an async
+///   `tokio::sync::Mutex<()>`, validated before touching disk, persisted atomically via
+///   [`atomic_write_string`], published via atomic `ArcSwap::store`, and announced over a
+///   `tokio::sync::broadcast` channel.
+#[derive(Debug)]
+pub struct ContentStore {
+    root: PathBuf,
+    config: ArcSwap<StokeConfig>,
+    graph: ArcSwap<ContentGraph>,
+    write_lock: AsyncMutex<()>,
+    events: broadcast::Sender<StoreEvent>,
+    echo_ring: std::sync::Mutex<EchoSuppressionRing>,
+    has_disk_config: AtomicBool,
+}
+
+impl ContentStore {
+    /// Opens a [`ContentStore`] rooted at `root` using an explicit [`StokeConfig`].
+    pub async fn open(root: impl Into<PathBuf>, config: StokeConfig) -> Result<Self, StoreError> {
+        let root_path = root.into();
+        let has_disk_cfg = SafePath::resolve(&root_path, "config/stoke.yaml")
+            .map(|p| p.as_path().is_file())
+            .unwrap_or(false);
+        let graph = ContentGraph::build(&root_path, config.clone()).await?;
+        let (events, _) = broadcast::channel(DEFAULT_EVENT_CHANNEL_CAPACITY);
+
+        Ok(Self {
+            root: root_path,
+            config: ArcSwap::from_pointee(config),
+            graph: ArcSwap::from_pointee(graph),
+            write_lock: AsyncMutex::new(()),
+            events,
+            echo_ring: std::sync::Mutex::new(EchoSuppressionRing::default()),
+            has_disk_config: AtomicBool::new(has_disk_cfg),
+        })
+    }
+
+    /// Opens a [`ContentStore`] rooted at `root`, loading `config/stoke.yaml` when present
+    /// or falling back to validated zero-config [`StokeConfig::default()`].
+    pub async fn open_from_disk(root: impl Into<PathBuf>) -> Result<Self, StoreError> {
+        let root_path = root.into();
+        let cfg_safe = SafePath::resolve(&root_path, "config/stoke.yaml")?;
+        let has_disk_cfg = cfg_safe.as_path().is_file();
+        let config = StokeConfig::load_from_file_or_default(cfg_safe.as_path())?;
+        let graph = ContentGraph::build(&root_path, config.clone()).await?;
+        let (events, _) = broadcast::channel(DEFAULT_EVENT_CHANNEL_CAPACITY);
+
+        Ok(Self {
+            root: root_path,
+            config: ArcSwap::from_pointee(config),
+            graph: ArcSwap::from_pointee(graph),
+            write_lock: AsyncMutex::new(()),
+            events,
+            echo_ring: std::sync::Mutex::new(EchoSuppressionRing::default()),
+            has_disk_config: AtomicBool::new(has_disk_cfg),
+        })
+    }
+
+    /// Lock-free snapshot load of the current immutable [`ContentGraph`].
+    #[must_use]
+    pub fn load(&self) -> Arc<ContentGraph> {
+        self.graph.load_full()
+    }
+
+    /// Lock-free snapshot load of the current [`StokeConfig`].
+    #[must_use]
+    pub fn config(&self) -> Arc<StokeConfig> {
+        self.config.load_full()
+    }
+
+    /// Returns the workspace root directory.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Subscribes to reactive [`StoreEvent`] notifications.
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<StoreEvent> {
+        self.events.subscribe()
+    }
+
+    /// Records a self-initiated write in the echo-suppression ring.
+    pub fn record_self_write(&self, rel_path: &Path, content_hash: &str) {
+        if let Ok(mut ring) = self.echo_ring.lock() {
+            ring.record_write(rel_path, content_hash);
+        }
+    }
+
+    /// Records a self-initiated delete in the echo-suppression ring.
+    pub fn record_self_delete(&self, rel_path: &Path) {
+        if let Ok(mut ring) = self.echo_ring.lock() {
+            ring.record_delete(rel_path);
+        }
+    }
+
+    /// Returns `true` if the filesystem event `(rel_path, content_hash)` matches a recent
+    /// non-expired self-write or self-delete recorded by this store.
+    #[must_use]
+    pub fn is_self_echo(&self, rel_path: &Path, content_hash: Option<&str>) -> bool {
+        self.echo_ring
+            .lock()
+            .map(|mut ring| ring.is_self_echo(rel_path, content_hash))
+            .unwrap_or(false)
+    }
+
+    // =========================================================================
+    // Serialized Atomic Write APIs
+    // =========================================================================
+
+    /// Creates or updates a flat-file content entry atomically.
+    ///
+    /// Performs optimistic locking (`expected_etag`), Tier-2 Blueprint coercion, full runtime +
+    /// referential + lineage + URI-collision validation BEFORE touching disk, writes atomically
+    /// with deterministic frontmatter ordering, cleans up the previous file on slug/date rename,
+    /// swaps the immutable [`ContentGraph`] snapshot, and emits [`StoreEvent::EntryUpserted`].
+    pub async fn upsert_entry(&self, input: UpsertEntryInput) -> Result<Arc<Entry>, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let current = self.graph.load_full();
+
+        let collection_cfg =
+            current
+                .collections
+                .get(&input.collection)
+                .ok_or_else(|| StoreError::NotFound {
+                    kind: "collection",
+                    id: input.collection.clone(),
+                })?;
+
+        validate_safe_slug(&input.slug)?;
+
+        let existing = input
+            .id
+            .as_deref()
+            .and_then(|id| current.entries_by_id.get(id));
+
+        // 1. Optimistic concurrency check.
+        if let Some(expected) = input.expected_etag.as_deref() {
+            let actual = existing.map(|e| e.content_hash.as_str());
+            if actual != Some(expected) {
+                return Err(StoreError::EtagMismatch {
+                    expected: expected.to_owned(),
+                    actual: actual.map(str::to_owned),
+                });
+            }
+        }
+
+        if let Some(prev) = existing
+            && prev.collection != input.collection
+        {
+            return Err(StoreError::InvalidInput {
+                message: format!(
+                    "entry '{}' belongs to collection '{}' and cannot be upserted into '{}'",
+                    prev.id, prev.collection, input.collection
+                ),
+            });
+        }
+
+        let entry_id = match input.id {
+            Some(id) => {
+                if id.trim().is_empty() {
+                    return Err(StoreError::InvalidInput {
+                        message: "entry id must not be empty".to_owned(),
+                    });
+                }
+                id
+            }
+            None => ulid::Ulid::new().to_string(),
+        };
+
+        let default_site = default_site_handle(&current.config);
+        let site = input
+            .site
+            .clone()
+            .or_else(|| existing.map(|e| e.site.clone()))
+            .unwrap_or_else(|| default_site.clone());
+
+        validate_site_handle_input(&site)?;
+        if current.config.site(&site).is_none() {
+            return Err(StoreError::InvalidInput {
+                message: format!("unconfigured site handle '{site}'"),
+            });
+        }
+
+        let blueprint_key = input
+            .blueprint
+            .clone()
+            .or_else(|| existing.map(|e| e.blueprint.clone()))
+            .or_else(|| collection_cfg.default_blueprint.clone())
+            .unwrap_or_else(|| {
+                format!(
+                    "collections/{}/{}",
+                    collection_cfg.handle, collection_cfg.handle
+                )
+            });
+
+        // 2. Compute target file path (handling dated prefix, multi-site subfolder, and extension).
+        let target_rel_path = compute_entry_rel_path(
+            collection_cfg,
+            &current.config,
+            &site,
+            &default_site,
+            &input.slug,
+            input.published_at,
+            existing.map(Arc::as_ref),
+            input.body_markdown.is_some(),
+        );
+        let safe_target = SafePath::resolve(&self.root, &target_rel_path)?;
+        let canonical_rel = posix_path(safe_target.relative());
+
+        // Reject accidental overwrite of a DIFFERENT entry's source file.
+        if let Some(conflict) = current
+            .entries_by_id
+            .values()
+            .find(|e| e.id != entry_id && posix_path(&e.source_path) == canonical_rel)
+        {
+            return Err(StoreError::AlreadyExists {
+                kind: "entry_path",
+                id: format!("{canonical_rel} (owned by '{}')", conflict.id),
+            });
+        }
+
+        // 3. Coerce data against resolved Blueprint (if registered).
+        let blueprint_opt =
+            current.resolve_collection_blueprint(&blueprint_key, &collection_cfg.handle);
+        let mut coerced_data = if let Some(bp) = blueprint_opt {
+            let mut raw_json = field_map_to_json_map(&input.data)
+                .map_err(|msg| StoreError::InvalidInput { message: msg })?;
+
+            // Ensure `slug` is present in `data` when declared in the blueprint so slug & unique
+            // rules validate consistently with disk reloads.
+            if let Ok(resolved) = bp.resolve_fields(&current.fieldsets, &current.blocks)
+                && resolved.iter().any(|rf| rf.field.handle == "slug")
+                && !raw_json.contains_key("slug")
+            {
+                raw_json.insert("slug".to_owned(), Value::String(input.slug.clone()));
+            }
+
+            let (mut data, coercion_errs) = coerce_data_for_blueprint(
+                raw_json,
+                bp,
+                &current.fieldsets,
+                &current.blocks,
+                input.coercion_options,
+            );
+            if !coercion_errs.is_empty() {
+                let diagnostics = coercion_errs
+                    .iter()
+                    .map(|err| ValidationDiagnostic::from_coercion_error(&canonical_rel, err))
+                    .collect();
+                return Err(StoreError::ValidationFailed { diagnostics });
+            }
+
+            // Per R1.1 §1.3, strip local overrides on non-localizable fields when saving a
+            // localized entry (`origin_id.is_some()`).
+            if input.origin_id.is_some()
+                && let Ok(resolved) = bp.resolve_fields(&current.fieldsets, &current.blocks)
+            {
+                let non_localizable: HashSet<String> = resolved
+                    .into_iter()
+                    .filter(|rf| !rf.field.localizable)
+                    .map(|rf| rf.field.handle)
+                    .collect();
+                data.retain(|k, _| !non_localizable.contains(k));
+            }
+
+            data
+        } else {
+            input.data.clone()
+        };
+
+        // Keep `slug` consistent if present in `data`.
+        if coerced_data.contains_key("slug") {
+            coerced_data.insert("slug".to_owned(), FieldValue::String(input.slug.clone()));
+        }
+
+        let normalized_body = normalize_body_for_storage(input.body_markdown.as_deref());
+        let updated_at_mem = input.updated_at.unwrap_or_else(Utc::now);
+
+        let candidate_entry = Entry {
+            id: entry_id.clone(),
+            collection: collection_cfg.handle.clone(),
+            blueprint: blueprint_key.clone(),
+            site: site.clone(),
+            origin_id: input.origin_id.clone(),
+            slug: input.slug.clone(),
+            uri: None,
+            status: input.status,
+            published_at: input.published_at,
+            updated_at: updated_at_mem,
+            updated_by: input.updated_by.clone(),
+            data: coerced_data.clone(),
+            body_markdown: normalized_body.clone(),
+            source_path: safe_target.relative().to_path_buf(),
+            content_hash: String::new(),
+        };
+
+        // 4. Validate lineage, Blueprint rules, referential integrity, and URI collisions BEFORE disk write.
+        let mut all_diagnostics = Vec::new();
+        let lineage_has_errors =
+            current.validate_entry_lineage(&candidate_entry, &mut all_diagnostics);
+
+        if let Some(bp) = blueprint_opt {
+            let ctx = ValidationContext::new(&current.fieldsets, &current.blocks)
+                .with_file(&canonical_rel)
+                .with_site(&site)
+                .with_collection(&collection_cfg.handle)
+                .with_entry_id(&entry_id)
+                .with_referential(current.as_ref());
+
+            if candidate_entry.origin_id.is_some() && !lineage_has_errors {
+                let effective = current.build_effective_data_for_validation(&candidate_entry, bp);
+                all_diagnostics.extend(validate_data(bp, &effective, &ctx));
+            } else {
+                all_diagnostics.extend(validate_data(bp, &candidate_entry.data, &ctx));
+            }
+        }
+
+        // Check URI collision against other entries in the same site.
+        if let Some(candidate_uri) = compute_candidate_entry_uri(&current, &candidate_entry)
+            && let Some(existing_owner) = current
+                .entries_by_uri
+                .get(&(site.clone(), candidate_uri.clone()))
+            && existing_owner != &entry_id
+        {
+            all_diagnostics.push(ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                category: DiagnosticCategory::Reference,
+                file: canonical_rel.clone(),
+                field_path: Some("meta.slug".to_owned()),
+                rule: "duplicate_uri".to_owned(),
+                expected: format!("Unique URI in site '{site}'"),
+                actual: truncate_actual(&candidate_uri),
+                message: format!(
+                    "Computed URI '{candidate_uri}' in site '{site}' collides with entry '{existing_owner}'."
+                ),
+                fix_hint: format!(
+                    "Choose a different slug so '{entry_id}' does not collide with '{existing_owner}'."
+                ),
+            });
+        }
+
+        let blocking_errors: Vec<ValidationDiagnostic> = all_diagnostics
+            .into_iter()
+            .filter(|d| d.severity == DiagnosticSeverity::Error)
+            .collect();
+        if !blocking_errors.is_empty() {
+            return Err(StoreError::ValidationFailed {
+                diagnostics: blocking_errors,
+            });
+        }
+
+        // 5. Serialize deterministically (ordered by SYSTEM_KEYS -> Blueprint fields -> unknown keys).
+        let is_yaml_entry = canonical_rel.ends_with(".yaml");
+        let serialized = serialize_entry_document(
+            &candidate_entry,
+            input.updated_at,
+            blueprint_opt.map(Arc::as_ref),
+            &current,
+            is_yaml_entry,
+        )?;
+        let content_hash = blake3::hash(serialized.as_bytes()).to_hex().to_string();
+
+        // 6. Record self-echo BEFORE atomic write, then persist atomically.
+        self.record_self_write(safe_target.relative(), &content_hash);
+        let write_path = safe_target.as_path().to_path_buf();
+        let write_payload = serialized;
+        run_blocking_io(move || {
+            atomic_write_string(&write_path, &write_payload).map_err(StoreError::from)
+        })
+        .await?;
+
+        // 7. Clean up old file if slug/date/site changed the entry's source_path.
+        if let Some(old_entry) = existing
+            && posix_path(&old_entry.source_path) != canonical_rel
+        {
+            let old_rel = posix_path(&old_entry.source_path);
+            let old_safe = SafePath::resolve(&self.root, &old_rel)?;
+            self.record_self_delete(old_safe.relative());
+            let old_abs = old_safe.as_path().to_path_buf();
+            run_blocking_io(move || remove_file_if_exists(&old_abs)).await?;
+        }
+
+        // 8. Clone ContentGraph, apply mutation, rebuild indexes/backlinks/validation, swap ArcSwap.
+        let mut final_entry = candidate_entry;
+        final_entry.content_hash = content_hash;
+
+        let mut next = (*current).clone();
+        next.entries_by_id
+            .insert(entry_id.clone(), Arc::new(final_entry));
+        next.rebuild_indexes_and_validation();
+        next.generation = current.generation + 1;
+        let new_generation = next.generation;
+        let stored_entry = Arc::clone(
+            next.entries_by_id
+                .get(&entry_id)
+                .expect("inserted entry must exist after rebuild"),
+        );
+
+        self.graph.store(Arc::new(next));
+        let _ = self.events.send(StoreEvent::EntryUpserted {
+            entry_id,
+            collection: stored_entry.collection.clone(),
+            site: stored_entry.site.clone(),
+            generation: new_generation,
+        });
+
+        Ok(stored_entry)
+    }
+
+    /// Deletes an existing entry atomically from disk and removes it from [`ContentGraph`].
+    pub async fn delete_entry(
+        &self,
+        entry_id: &str,
+        expected_etag: Option<&str>,
+    ) -> Result<Arc<Entry>, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let current = self.graph.load_full();
+
+        let existing = current
+            .entries_by_id
+            .get(entry_id)
+            .ok_or_else(|| StoreError::NotFound {
+                kind: "entry",
+                id: entry_id.to_owned(),
+            })?;
+
+        if let Some(expected) = expected_etag
+            && existing.content_hash != expected
+        {
+            return Err(StoreError::EtagMismatch {
+                expected: expected.to_owned(),
+                actual: Some(existing.content_hash.clone()),
+            });
+        }
+
+        let rel_path = posix_path(&existing.source_path);
+        let safe_path = SafePath::resolve(&self.root, &rel_path)?;
+        self.record_self_delete(safe_path.relative());
+        let abs_path = safe_path.as_path().to_path_buf();
+        run_blocking_io(move || remove_file_if_exists(&abs_path)).await?;
+
+        let deleted = Arc::clone(existing);
+        let mut next = (*current).clone();
+        next.entries_by_id.remove(entry_id);
+        next.rebuild_indexes_and_validation();
+        next.generation = current.generation + 1;
+        let new_generation = next.generation;
+
+        self.graph.store(Arc::new(next));
+        let _ = self.events.send(StoreEvent::EntryDeleted {
+            entry_id: deleted.id.clone(),
+            collection: deleted.collection.clone(),
+            site: deleted.site.clone(),
+            generation: new_generation,
+        });
+
+        Ok(deleted)
+    }
+
+    /// Validates, serializes deterministically, and atomically saves a [`Blueprint`] (or global block
+    /// when `blueprint.namespace == "blocks"`).
+    pub async fn save_blueprint(
+        &self,
+        blueprint: Blueprint,
+        expected_etag: Option<&str>,
+    ) -> Result<Arc<Blueprint>, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let current = self.graph.load_full();
+
+        let is_block = blueprint.namespace == "blocks";
+        let mut candidate_blocks = current.blocks.clone();
+        if is_block {
+            candidate_blocks.insert(blueprint.handle.clone(), Arc::new(blueprint.clone()));
+        }
+
+        // Validate syntax, imports, handles, and cycle freedom before touching disk.
+        blueprint.resolve_fields(&current.fieldsets, &candidate_blocks)?;
+        if is_block {
+            for blk in candidate_blocks.values() {
+                blk.resolve_fields(&current.fieldsets, &candidate_blocks)?;
+            }
+            for bp in current.blueprints.values() {
+                bp.resolve_fields(&current.fieldsets, &candidate_blocks)?;
+            }
+        }
+
+        let rel_path = if is_block {
+            format!("blocks/{}.yaml", blueprint.handle)
+        } else if blueprint.namespace.is_empty() {
+            format!("blueprints/{}.yaml", blueprint.handle)
+        } else {
+            format!("blueprints/{}/{}.yaml", blueprint.namespace, blueprint.handle)
+        };
+        let safe_path = SafePath::resolve(&self.root, &rel_path)?;
+
+        verify_file_etag(safe_path.as_path(), expected_etag)?;
+
+        let mut yaml =
+            serde_saphyr::to_string_with_options(&blueprint, frontmatter_serializer_options())?;
+        if !yaml.ends_with('\n') {
+            yaml.push('\n');
+        }
+        // Verify strict YAML round-trip syntax compliance.
+        let _ = Blueprint::from_yaml_str(&yaml)?;
+
+        let content_hash = blake3::hash(yaml.as_bytes()).to_hex().to_string();
+        self.record_self_write(safe_path.relative(), &content_hash);
+        let write_path = safe_path.as_path().to_path_buf();
+        run_blocking_io(move || atomic_write_string(&write_path, &yaml).map_err(StoreError::from))
+            .await?;
+
+        let key = blueprint.key();
+        let bp_arc = Arc::new(blueprint);
+        let mut next = (*current).clone();
+        if is_block {
+            next.blocks.insert(bp_arc.handle.clone(), Arc::clone(&bp_arc));
+        } else {
+            next.blueprints.insert(key.clone(), Arc::clone(&bp_arc));
+        }
+        next.rebuild_indexes_and_validation();
+        next.generation = current.generation + 1;
+        let new_generation = next.generation;
+
+        self.graph.store(Arc::new(next));
+        let _ = self.events.send(StoreEvent::BlueprintSaved {
+            key,
+            generation: new_generation,
+        });
+
+        Ok(bp_arc)
+    }
+
+    /// Validates, serializes deterministically, and atomically saves `collection.yaml`.
+    pub async fn save_collection(
+        &self,
+        config: CollectionConfig,
+        expected_etag: Option<&str>,
+    ) -> Result<Arc<CollectionConfig>, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let current = self.graph.load_full();
+
+        validate_snake_handle_input("collection", &config.handle)?;
+
+        let mut yaml =
+            serde_saphyr::to_string_with_options(&config, frontmatter_serializer_options())?;
+        if !yaml.ends_with('\n') {
+            yaml.push('\n');
+        }
+        // Round-trip validate all CollectionConfig constraints (title, taxonomies, sites, etc.).
+        let _ = CollectionConfig::from_yaml_str(&yaml)?;
+
+        let rel_path = format!("content/collections/{}/collection.yaml", config.handle);
+        let safe_path = SafePath::resolve(&self.root, &rel_path)?;
+        verify_file_etag(safe_path.as_path(), expected_etag)?;
+
+        let content_hash = blake3::hash(yaml.as_bytes()).to_hex().to_string();
+        self.record_self_write(safe_path.relative(), &content_hash);
+        let write_path = safe_path.as_path().to_path_buf();
+        run_blocking_io(move || atomic_write_string(&write_path, &yaml).map_err(StoreError::from))
+            .await?;
+
+        let handle = config.handle.clone();
+        let cfg_arc = Arc::new(config);
+        let mut next = (*current).clone();
+        next.collections
+            .insert(handle.clone(), Arc::clone(&cfg_arc));
+        next.rebuild_indexes_and_validation();
+        next.generation = current.generation + 1;
+        let new_generation = next.generation;
+
+        self.graph.store(Arc::new(next));
+        let _ = self.events.send(StoreEvent::CollectionSaved {
+            handle,
+            generation: new_generation,
+        });
+
+        Ok(cfg_arc)
+    }
+
+    /// Validates, coerces, serializes deterministically, and atomically saves a [`GlobalSet`].
+    pub async fn save_global(
+        &self,
+        mut global: GlobalSet,
+        expected_etag: Option<&str>,
+    ) -> Result<Arc<GlobalSet>, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let current = self.graph.load_full();
+
+        validate_snake_handle_input("global", &global.handle)?;
+        validate_site_handle_input(&global.site)?;
+        if current.config.site(&global.site).is_none() {
+            return Err(StoreError::InvalidInput {
+                message: format!("unconfigured site handle '{}'", global.site),
+            });
+        }
+
+        let key = (global.site.clone(), global.handle.clone());
+        let existing = current.globals.get(&key);
+        if let Some(expected) = expected_etag {
+            let actual = existing.map(|g| g.content_hash.as_str());
+            if actual != Some(expected) {
+                return Err(StoreError::EtagMismatch {
+                    expected: expected.to_owned(),
+                    actual: actual.map(str::to_owned),
+                });
+            }
+        }
+
+        if global.blueprint.trim().is_empty() {
+            global.blueprint = format!("globals/{}", global.handle);
+        }
+
+        let default_site = default_site_handle(&current.config);
+        let rel_path = if let Some(prev) = existing {
+            posix_path(&prev.source_path)
+        } else if !global.source_path.as_os_str().is_empty() {
+            posix_path(&global.source_path)
+        } else if current.config.sites.len() > 1 || global.site != default_site {
+            format!("content/globals/{}/{}.yaml", global.site, global.handle)
+        } else {
+            format!("content/globals/{}.yaml", global.handle)
+        };
+        let safe_path = SafePath::resolve(&self.root, &rel_path)?;
+        let canonical_rel = posix_path(safe_path.relative());
+
+        // Coerce & validate against matching global blueprint if registered.
+        let bp_opt = current.blueprint_for_global(&global);
+        if let Some(bp) = bp_opt {
+            let raw_json = field_map_to_json_map(&global.data)
+                .map_err(|msg| StoreError::InvalidInput { message: msg })?;
+            let (coerced, coercion_errs) = coerce_data_for_blueprint(
+                raw_json,
+                bp,
+                &current.fieldsets,
+                &current.blocks,
+                CoercionOptions::default(),
+            );
+            if !coercion_errs.is_empty() {
+                let diagnostics = coercion_errs
+                    .iter()
+                    .map(|err| ValidationDiagnostic::from_coercion_error(&canonical_rel, err))
+                    .collect();
+                return Err(StoreError::ValidationFailed { diagnostics });
+            }
+            global.data = coerced;
+
+            let ctx = ValidationContext::new(&current.fieldsets, &current.blocks)
+                .with_file(&canonical_rel)
+                .with_site(&global.site)
+                .with_referential(current.as_ref());
+            let errors: Vec<ValidationDiagnostic> = validate_data(bp, &global.data, &ctx)
+                .into_iter()
+                .filter(|d| d.severity == DiagnosticSeverity::Error)
+                .collect();
+            if !errors.is_empty() {
+                return Err(StoreError::ValidationFailed {
+                    diagnostics: errors,
+                });
+            }
+        }
+
+        let yaml = serialize_global_yaml(&global, bp_opt.map(Arc::as_ref), &current)?;
+        let content_hash = blake3::hash(yaml.as_bytes()).to_hex().to_string();
+
+        self.record_self_write(safe_path.relative(), &content_hash);
+        let write_path = safe_path.as_path().to_path_buf();
+        run_blocking_io(move || atomic_write_string(&write_path, &yaml).map_err(StoreError::from))
+            .await?;
+
+        global.source_path = safe_path.relative().to_path_buf();
+        global.content_hash = content_hash;
+        if global.title.is_none()
+            && let Some(FieldValue::String(t)) = global.data.get("title")
+        {
+            global.title = Some(t.clone());
+        }
+
+        let global_arc = Arc::new(global);
+        let mut next = (*current).clone();
+        next.globals.insert(key, Arc::clone(&global_arc));
+        next.rebuild_indexes_and_validation();
+        next.generation = current.generation + 1;
+        let new_generation = next.generation;
+
+        self.graph.store(Arc::new(next));
+        let _ = self.events.send(StoreEvent::GlobalSaved {
+            handle: global_arc.handle.clone(),
+            site: global_arc.site.clone(),
+            generation: new_generation,
+        });
+
+        Ok(global_arc)
+    }
+
+    /// Validates, serializes deterministically, and atomically saves a [`NavTree`].
+    pub async fn save_navigation(
+        &self,
+        mut nav: NavTree,
+        expected_etag: Option<&str>,
+    ) -> Result<Arc<NavTree>, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let current = self.graph.load_full();
+
+        validate_snake_handle_input("navigation", &nav.handle)?;
+        validate_site_handle_input(&nav.site)?;
+        if current.config.site(&nav.site).is_none() {
+            return Err(StoreError::InvalidInput {
+                message: format!("unconfigured site handle '{}'", nav.site),
+            });
+        }
+
+        let key = (nav.site.clone(), nav.handle.clone());
+        let existing = current.navigations.get(&key);
+        if let Some(expected) = expected_etag {
+            let actual = existing.map(|n| n.content_hash.as_str());
+            if actual != Some(expected) {
+                return Err(StoreError::EtagMismatch {
+                    expected: expected.to_owned(),
+                    actual: actual.map(str::to_owned),
+                });
+            }
+        }
+
+        let default_site = default_site_handle(&current.config);
+        let rel_path = if let Some(prev) = existing {
+            posix_path(&prev.source_path)
+        } else if !nav.source_path.as_os_str().is_empty() {
+            posix_path(&nav.source_path)
+        } else if current.config.sites.len() > 1 || nav.site != default_site {
+            format!(
+                "content/trees/navigations/{}/{}.yaml",
+                nav.site, nav.handle
+            )
+        } else {
+            format!("content/trees/navigations/{}.yaml", nav.handle)
+        };
+        let safe_path = SafePath::resolve(&self.root, &rel_path)?;
+
+        #[derive(Serialize)]
+        struct SerializableNavFile<'a> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            title: &'a Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            max_depth: &'a Option<usize>,
+            tree: &'a [NavNode],
+        }
+
+        let payload = SerializableNavFile {
+            title: &nav.title,
+            max_depth: &nav.max_depth,
+            tree: &nav.tree,
+        };
+        let mut yaml =
+            serde_saphyr::to_string_with_options(&payload, frontmatter_serializer_options())?;
+        if !yaml.ends_with('\n') {
+            yaml.push('\n');
+        }
+        let content_hash = blake3::hash(yaml.as_bytes()).to_hex().to_string();
+
+        self.record_self_write(safe_path.relative(), &content_hash);
+        let write_path = safe_path.as_path().to_path_buf();
+        run_blocking_io(move || atomic_write_string(&write_path, &yaml).map_err(StoreError::from))
+            .await?;
+
+        nav.source_path = safe_path.relative().to_path_buf();
+        nav.content_hash = content_hash;
+
+        let nav_arc = Arc::new(nav);
+        let mut next = (*current).clone();
+        next.navigations.insert(key, Arc::clone(&nav_arc));
+        next.rebuild_indexes_and_validation();
+        next.generation = current.generation + 1;
+        let new_generation = next.generation;
+
+        self.graph.store(Arc::new(next));
+        let _ = self.events.send(StoreEvent::NavigationSaved {
+            handle: nav_arc.handle.clone(),
+            site: nav_arc.site.clone(),
+            generation: new_generation,
+        });
+
+        Ok(nav_arc)
+    }
+
+    /// Validates acyclicity/uniqueness/entry existence, serializes deterministically, and
+    /// atomically saves a structured [`CollectionTree`].
+    pub async fn save_tree(
+        &self,
+        mut tree: CollectionTree,
+        expected_etag: Option<&str>,
+    ) -> Result<Arc<CollectionTree>, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let current = self.graph.load_full();
+
+        validate_snake_handle_input("collection", &tree.collection)?;
+        validate_site_handle_input(&tree.site)?;
+        if current.config.site(&tree.site).is_none() {
+            return Err(StoreError::InvalidInput {
+                message: format!("unconfigured site handle '{}'", tree.site),
+            });
+        }
+
+        let key = (tree.site.clone(), tree.collection.clone());
+        let existing = current.trees.get(&key);
+        if let Some(expected) = expected_etag {
+            let actual = existing.map(|t| t.content_hash.as_str());
+            if actual != Some(expected) {
+                return Err(StoreError::EtagMismatch {
+                    expected: expected.to_owned(),
+                    actual: actual.map(str::to_owned),
+                });
+            }
+        }
+
+        // Validate tree acyclicity, uniqueness, max depth, and entry existence before writing.
+        let route_pattern = current
+            .collections
+            .get(&tree.collection)
+            .and_then(|c| c.route.as_deref())
+            .unwrap_or("/{parent_uri}/{slug}");
+        let slugs_by_id: std::collections::HashMap<String, String> = current
+            .entries_by_id
+            .values()
+            .filter(|e| e.collection == tree.collection && e.site == tree.site)
+            .map(|e| (e.id.clone(), e.slug.clone()))
+            .collect();
+        tree.resolve_uris(route_pattern, &slugs_by_id)?;
+
+        let default_site = default_site_handle(&current.config);
+        let rel_path = if let Some(prev) = existing {
+            posix_path(&prev.source_path)
+        } else if !tree.source_path.as_os_str().is_empty() {
+            posix_path(&tree.source_path)
+        } else if current.config.sites.len() > 1 || tree.site != default_site {
+            format!(
+                "content/trees/collections/{}/{}.yaml",
+                tree.site, tree.collection
+            )
+        } else {
+            format!("content/trees/collections/{}.yaml", tree.collection)
+        };
+        let safe_path = SafePath::resolve(&self.root, &rel_path)?;
+
+        #[derive(Serialize)]
+        struct SerializableTreeFile<'a> {
+            tree: &'a [TreeNode],
+        }
+
+        let payload = SerializableTreeFile { tree: &tree.tree };
+        let mut yaml =
+            serde_saphyr::to_string_with_options(&payload, frontmatter_serializer_options())?;
+        if !yaml.ends_with('\n') {
+            yaml.push('\n');
+        }
+        let content_hash = blake3::hash(yaml.as_bytes()).to_hex().to_string();
+
+        self.record_self_write(safe_path.relative(), &content_hash);
+        let write_path = safe_path.as_path().to_path_buf();
+        run_blocking_io(move || atomic_write_string(&write_path, &yaml).map_err(StoreError::from))
+            .await?;
+
+        tree.source_path = safe_path.relative().to_path_buf();
+        tree.content_hash = content_hash;
+
+        let tree_arc = Arc::new(tree);
+        let mut next = (*current).clone();
+        next.trees.insert(key, Arc::clone(&tree_arc));
+        next.rebuild_indexes_and_validation();
+        next.generation = current.generation + 1;
+        let new_generation = next.generation;
+
+        self.graph.store(Arc::new(next));
+        let _ = self.events.send(StoreEvent::TreeSaved {
+            collection: tree_arc.collection.clone(),
+            site: tree_arc.site.clone(),
+            generation: new_generation,
+        });
+
+        Ok(tree_arc)
+    }
+
+    // =========================================================================
+    // Watcher-Friendly Incremental & Full Reload APIs (`T1.8`)
+    // =========================================================================
+
+    /// Incrementally reloads or removes a single entry file on disk.
+    ///
+    /// - If `rel_path` exists on disk, loads it via [`FilesystemLoader`], updates the cloned
+    ///   [`ContentGraph`], increments `generation`, swaps `ArcSwap`, and broadcasts
+    ///   [`StoreEvent::EntryUpserted`].
+    /// - If `rel_path` was deleted from disk and matched an entry's `source_path`, removes it,
+    ///   increments `generation`, swaps `ArcSwap`, and broadcasts [`StoreEvent::EntryDeleted`].
+    /// - If `rel_path` does not exist on disk and was not tracked in the graph, returns `Ok(None)`.
+    pub async fn reload_entry_file(
+        &self,
+        rel_path: &Path,
+    ) -> Result<Option<StoreEvent>, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let current = self.graph.load_full();
+
+        let safe_path = self.resolve_workspace_path(rel_path)?;
+        let target_rel_posix = posix_path(safe_path.relative());
+
+        if safe_path.as_path().is_file() {
+            let loader = FilesystemLoader::from_config(&self.root, &current.config);
+            let loaded_entry = match infer_collection_and_site_from_rel(
+                safe_path.relative(),
+                &current.config,
+            ) {
+                Some((collection, site)) => {
+                    if let Some(col_cfg) = current.collections.get(&collection) {
+                        loader
+                            .load_entry_with_config(&target_rel_posix, col_cfg, &site)
+                            .await?
+                    } else {
+                        loader.load_single_file(safe_path.relative()).await?
+                    }
+                }
+                None => loader.load_single_file(safe_path.relative()).await?,
+            };
+
+            let mut next = (*current).clone();
+            // Remove any stale entry previously occupying this source_path (e.g. if frontmatter `id` changed).
+            let stale_ids: Vec<String> = next
+                .entries_by_id
+                .values()
+                .filter(|e| posix_path(&e.source_path) == target_rel_posix && e.id != loaded_entry.id)
+                .map(|e| e.id.clone())
+                .collect();
+            for stale_id in stale_ids {
+                next.entries_by_id.remove(&stale_id);
+            }
+
+            let entry_id = loaded_entry.id.clone();
+            let collection = loaded_entry.collection.clone();
+            let site = loaded_entry.site.clone();
+
+            next.entries_by_id
+                .insert(entry_id.clone(), Arc::new(loaded_entry));
+            next.rebuild_indexes_and_validation();
+            next.generation = current.generation + 1;
+            let generation = next.generation;
+
+            self.graph.store(Arc::new(next));
+            let event = StoreEvent::EntryUpserted {
+                entry_id,
+                collection,
+                site,
+                generation,
+            };
+            let _ = self.events.send(event.clone());
+            Ok(Some(event))
+        } else {
+            let matching = current
+                .entries_by_id
+                .values()
+                .find(|e| posix_path(&e.source_path) == target_rel_posix)
+                .cloned();
+
+            let Some(removed) = matching else {
+                return Ok(None);
+            };
+
+            let mut next = (*current).clone();
+            next.entries_by_id.remove(&removed.id);
+            next.rebuild_indexes_and_validation();
+            next.generation = current.generation + 1;
+            let generation = next.generation;
+
+            self.graph.store(Arc::new(next));
+            let event = StoreEvent::EntryDeleted {
+                entry_id: removed.id.clone(),
+                collection: removed.collection.clone(),
+                site: removed.site.clone(),
+                generation,
+            };
+            let _ = self.events.send(event.clone());
+            Ok(Some(event))
+        }
+    }
+
+    /// Rebuilds the entire [`ContentGraph`] and reloads `config/stoke.yaml` (if present),
+    /// incrementing `generation = prev + 1`, atomically swapping both `config` and `graph`,
+    /// and broadcasting [`StoreEvent::GraphReloaded`].
+    pub async fn reload_full(&self) -> Result<u64, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let current = self.graph.load_full();
+
+        let cfg_safe = SafePath::resolve(&self.root, "config/stoke.yaml")?;
+        let next_config = if cfg_safe.as_path().is_file() {
+            self.has_disk_config.store(true, Ordering::Release);
+            StokeConfig::load_from_file(cfg_safe.as_path())?
+        } else if self.has_disk_config.swap(false, Ordering::AcqRel) {
+            StokeConfig::load_from_file_or_default(cfg_safe.as_path())?
+        } else {
+            (*self.config.load_full()).clone()
+        };
+
+        let mut next = ContentGraph::build(&self.root, next_config.clone()).await?;
+        next.generation = current.generation + 1;
+        let generation = next.generation;
+
+        self.config.store(Arc::new(next_config));
+        self.graph.store(Arc::new(next));
+        let _ = self.events.send(StoreEvent::GraphReloaded { generation });
+        Ok(generation)
+    }
+
+    fn resolve_workspace_path(&self, path: &Path) -> Result<SafePath, StoreError> {
+        if !path.is_absolute() {
+            let rel_posix = posix_path(path);
+            return Ok(SafePath::resolve(&self.root, &rel_posix)?);
+        }
+
+        if let Ok(stripped) = path.strip_prefix(&self.root) {
+            let rel_posix = posix_path(stripped);
+            return Ok(SafePath::resolve(&self.root, &rel_posix)?);
+        }
+
+        let canonical_root =
+            std::fs::canonicalize(&self.root).map_err(|source| SafePathError::InvalidRoot {
+                root: self.root.clone(),
+                source,
+            })?;
+        if let Ok(stripped) = path.strip_prefix(&canonical_root) {
+            let rel_posix = posix_path(stripped);
+            return Ok(SafePath::resolve(&self.root, &rel_posix)?);
+        }
+
+        if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name())
+            && let Ok(canonical_parent) = std::fs::canonicalize(parent)
+        {
+            let candidate = canonical_parent.join(file_name);
+            if let Ok(stripped) = candidate.strip_prefix(&canonical_root) {
+                let rel_posix = posix_path(stripped);
+                return Ok(SafePath::resolve(&self.root, &rel_posix)?);
+            }
+        }
+
+        Err(StoreError::SafePath(SafePathError::AbsolutePath {
+            path: path.display().to_string(),
+        }))
+    }
+}
+
+// =============================================================================
+// Internal Serialization, Path, & Validation Helpers
+// =============================================================================
+
+fn default_site_handle(config: &StokeConfig) -> String {
+    config
+        .default_site()
+        .map(|s| s.handle.clone())
+        .or_else(|| config.sites.first().map(|s| s.handle.clone()))
+        .unwrap_or_else(|| "default".to_owned())
+}
+
+fn normalize_rel_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        if let Component::Normal(seg) = comp {
+            normalized.push(seg);
+        }
+    }
+    normalized
+}
+
+fn validate_safe_slug(slug: &str) -> Result<(), StoreError> {
+    if slug.is_empty()
+        || slug == "."
+        || slug == ".."
+        || slug.contains('/')
+        || slug.contains('\\')
+        || slug.contains('\0')
+        || !slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(StoreError::InvalidInput {
+            message: format!(
+                "invalid entry slug '{slug}': must be non-empty and contain only [a-zA-Z0-9_-]"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_snake_handle_input(kind: &'static str, handle: &str) -> Result<(), StoreError> {
+    let valid = !handle.is_empty()
+        && handle
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if valid {
+        Ok(())
+    } else {
+        Err(StoreError::InvalidInput {
+            message: format!("invalid {kind} handle '{handle}' (must match ^[a-z0-9_]+$)"),
+        })
+    }
+}
+
+fn validate_site_handle_input(site: &str) -> Result<(), StoreError> {
+    let valid = !site.is_empty()
+        && site
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if valid {
+        Ok(())
+    } else {
+        Err(StoreError::InvalidInput {
+            message: format!("invalid site handle '{site}' (must match ^[a-zA-Z0-9_-]+$)"),
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_entry_rel_path(
+    collection: &CollectionConfig,
+    config: &StokeConfig,
+    site: &str,
+    default_site: &str,
+    slug: &str,
+    published_at: Option<DateTime<Utc>>,
+    existing: Option<&Entry>,
+    has_body: bool,
+) -> String {
+    let use_yaml = existing.is_some_and(|e| {
+        e.source_path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            == Some("yaml")
+    }) && !has_body;
+    let ext = if use_yaml { "yaml" } else { "md" };
+
+    let filename = if collection.dated {
+        if let Some(dt) = published_at {
+            format!("{}.{slug}.{ext}", dt.format("%Y-%m-%d"))
+        } else {
+            format!("{slug}.{ext}")
+        }
+    } else {
+        format!("{slug}.{ext}")
+    };
+
+    let active_sites_count = if collection.sites.is_empty() {
+        config.sites.len()
+    } else {
+        collection.sites.len()
+    };
+
+    // Preserve site-subfolder layout if existing entry already lived in `{site}/`, or use
+    // `{site}/` whenever multi-site or non-default site is targeted.
+    let existing_in_site_dir = existing.is_some_and(|e| {
+        let parts: Vec<String> = e
+            .source_path
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect();
+        parts.len() == 5 && parts[3] == site
+    });
+
+    if existing_in_site_dir || active_sites_count > 1 || site != default_site {
+        format!("content/collections/{}/{site}/{filename}", collection.handle)
+    } else {
+        format!("content/collections/{}/{filename}", collection.handle)
+    }
+}
+
+fn normalize_body_for_storage(body: Option<&str>) -> Option<String> {
+    let raw = body?;
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.trim_start_matches('\n').trim_end_matches('\n');
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(format!("{trimmed}\n"))
+    }
+}
+
+fn compute_candidate_entry_uri(graph: &ContentGraph, entry: &Entry) -> Option<String> {
+    let collection = graph.collections.get(&entry.collection)?;
+    let route_pattern = collection.route.as_deref()?;
+    let parent_uri = graph
+        .tree_meta_by_entry_id
+        .get(&entry.id)
+        .map(|meta| meta.parent_uri.as_str())
+        .unwrap_or("");
+    Some(substitute_entry_route(route_pattern, entry, parent_uri))
+}
+
+fn serialize_entry_document(
+    entry: &Entry,
+    explicit_updated_at: Option<DateTime<Utc>>,
+    blueprint: Option<&Blueprint>,
+    graph: &ContentGraph,
+    is_yaml_entry: bool,
+) -> Result<String, StoreError> {
+    let mut map: IndexMap<String, Value> = IndexMap::new();
+    map.insert("id".to_owned(), Value::String(entry.id.clone()));
+    map.insert(
+        "blueprint".to_owned(),
+        Value::String(entry.blueprint.clone()),
+    );
+    if let Some(title) = entry.data.get("title") {
+        let json_title = title
+            .to_json_value()
+            .map_err(|err| StoreError::InvalidInput {
+                message: format!("field 'title': {err}"),
+            })?;
+        map.insert("title".to_owned(), json_title);
+    }
+    map.insert("slug".to_owned(), Value::String(entry.slug.clone()));
+    map.insert(
+        "status".to_owned(),
+        Value::String(entry.status.as_str().to_owned()),
+    );
+    if let Some(pub_at) = entry.published_at {
+        map.insert(
+            "published_at".to_owned(),
+            Value::String(pub_at.to_rfc3339_opts(SecondsFormat::AutoSi, true)),
+        );
+    }
+    if let Some(origin_id) = &entry.origin_id {
+        map.insert("origin_id".to_owned(), Value::String(origin_id.clone()));
+    }
+    if let Some(updated_at) = explicit_updated_at {
+        map.insert(
+            "updated_at".to_owned(),
+            Value::String(updated_at.to_rfc3339_opts(SecondsFormat::AutoSi, true)),
+        );
+    }
+    if let Some(updated_by) = &entry.updated_by {
+        map.insert("updated_by".to_owned(), Value::String(updated_by.clone()));
+    }
+
+    for (key, val) in &entry.data {
+        if ENTRY_ENVELOPE_KEYS.contains(&key.as_str()) || key == "title" {
+            continue;
+        }
+        let json_val = val
+            .to_json_value()
+            .map_err(|err| StoreError::InvalidInput {
+                message: format!("field '{key}': {err}"),
+            })?;
+        map.insert(key.clone(), json_val);
+    }
+
+    // Build deterministic field order: extended system meta -> Blueprint resolved fields.
+    let mut order_owned: Vec<String> = vec![
+        "origin_id".to_owned(),
+        "updated_at".to_owned(),
+        "updated_by".to_owned(),
+    ];
+    if let Some(bp) = blueprint
+        && let Ok(resolved) = bp.resolve_fields(&graph.fieldsets, &graph.blocks)
+    {
+        for rf in resolved {
+            if !order_owned.contains(&rf.field.handle) {
+                order_owned.push(rf.field.handle);
+            }
+        }
+    }
+    let order_refs: Vec<&str> = order_owned.iter().map(String::as_str).collect();
+
+    if is_yaml_entry {
+        let mut ordered: IndexMap<&str, &Value> = IndexMap::with_capacity(map.len());
+        for &key in SYSTEM_KEYS {
+            if let Some(val) = map.get(key) {
+                ordered.insert(key, val);
+            }
+        }
+        for &key in &order_refs {
+            if !ordered.contains_key(key)
+                && let Some(val) = map.get(key)
+            {
+                ordered.insert(key, val);
+            }
+        }
+        let mut extra: Vec<&str> = map
+            .keys()
+            .map(String::as_str)
+            .filter(|k| !ordered.contains_key(*k))
+            .collect();
+        extra.sort_unstable();
+        for key in extra {
+            if let Some(val) = map.get(key) {
+                ordered.insert(key, val);
+            }
+        }
+        let mut rendered =
+            serde_saphyr::to_string_with_options(&ordered, frontmatter_serializer_options())?;
+        if !rendered.ends_with('\n') {
+            rendered.push('\n');
+        }
+        Ok(rendered)
+    } else {
+        let body = entry.body_markdown.as_deref().unwrap_or("");
+        Ok(serialize_frontmatter(&map, body, &order_refs)?)
+    }
+}
+
+fn serialize_global_yaml(
+    global: &GlobalSet,
+    blueprint: Option<&Blueprint>,
+    graph: &ContentGraph,
+) -> Result<String, StoreError> {
+    let mut map: IndexMap<String, Value> = IndexMap::new();
+    if let Some(title_val) = global.data.get("title") {
+        let json_val = title_val
+            .to_json_value()
+            .map_err(|err| StoreError::InvalidInput {
+                message: format!("field 'title': {err}"),
+            })?;
+        map.insert("title".to_owned(), json_val);
+    } else if let Some(title) = &global.title {
+        map.insert("title".to_owned(), Value::String(title.clone()));
+    }
+
+    if !global.blueprint.is_empty() {
+        map.insert(
+            "blueprint".to_owned(),
+            Value::String(global.blueprint.clone()),
+        );
+    }
+
+    for (key, val) in &global.data {
+        if key == "title" || key == "blueprint" || key == "updated_at" {
+            continue;
+        }
+        let json_val = val
+            .to_json_value()
+            .map_err(|err| StoreError::InvalidInput {
+                message: format!("field '{key}': {err}"),
+            })?;
+        map.insert(key.clone(), json_val);
+    }
+
+    let mut ordered: IndexMap<&str, &Value> = IndexMap::with_capacity(map.len());
+    for &key in &["title", "blueprint"] {
+        if let Some(val) = map.get(key) {
+            ordered.insert(key, val);
+        }
+    }
+    if let Some(bp) = blueprint
+        && let Ok(resolved) = bp.resolve_fields(&graph.fieldsets, &graph.blocks)
+    {
+        for rf in resolved {
+            if !ordered.contains_key(rf.field.handle.as_str())
+                && let Some((k, v)) = map.get_key_value(&rf.field.handle)
+            {
+                ordered.insert(k.as_str(), v);
+            }
+        }
+    }
+    let mut remaining: Vec<&str> = map
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !ordered.contains_key(*k))
+        .collect();
+    remaining.sort_unstable();
+    for key in remaining {
+        if let Some(val) = map.get(key) {
+            ordered.insert(key, val);
+        }
+    }
+
+    if ordered.is_empty() {
+        return Ok("{}\n".to_owned());
+    }
+    let mut rendered =
+        serde_saphyr::to_string_with_options(&ordered, frontmatter_serializer_options())?;
+    if !rendered.ends_with('\n') {
+        rendered.push('\n');
+    }
+    Ok(rendered)
+}
+
+fn verify_file_etag(path: &Path, expected_etag: Option<&str>) -> Result<(), StoreError> {
+    let Some(expected) = expected_etag else {
+        return Ok(());
+    };
+    let actual = match std::fs::read(path) {
+        Ok(bytes) => Some(blake3::hash(&bytes).to_hex().to_string()),
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(source) => {
+            return Err(StoreError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    if actual.as_deref() != Some(expected) {
+        return Err(StoreError::EtagMismatch {
+            expected: expected.to_owned(),
+            actual,
+        });
+    }
+    Ok(())
+}
+
+fn remove_file_if_exists(path: &Path) -> Result<(), StoreError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(StoreError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+fn infer_collection_and_site_from_rel(
+    rel: &Path,
+    config: &StokeConfig,
+) -> Option<(String, String)> {
+    let parts: Vec<&str> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect();
+
+    if parts.len() < 4 || parts[0] != "content" || parts[1] != "collections" {
+        return None;
+    }
+
+    let collection = parts[2].to_owned();
+    let default_site = default_site_handle(config);
+    match parts.len() {
+        4 => Some((collection, default_site)),
+        5 => {
+            let site = parts[3];
+            if config.site(site).is_some() {
+                Some((collection, site.to_owned()))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+async fn run_blocking_io<F, T>(f: F) -> Result<T, StoreError>
+where
+    F: FnOnce() -> Result<T, StoreError> + Send + 'static,
+    T: Send + 'static,
+{
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::task::spawn_blocking(f)
+            .await
+            .map_err(|err| StoreError::Io {
+                path: PathBuf::new(),
+                source: std::io::Error::other(format!("blocking store I/O task failed: {err}")),
+            })?
+    } else {
+        f()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use chrono::TimeZone;
+    use indexmap::IndexMap;
+    use tempfile::TempDir;
+
+    use crate::models::{CollectionConfig, CollectionTree, GlobalSet, NavNode, NavTree, TreeNode};
+    use crate::schema::{
+        Blueprint, BlueprintFieldEntry, BlueprintSection, FieldDefinition, FieldType,
+        SectionPlacement, ValidationRule,
+    };
+
+    use super::*;
+
+    fn write(root: &Path, rel: &str, contents: &str) {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, contents).unwrap();
+    }
+
+    fn seed_store_workspace(root: &Path) {
+        write(
+            root,
+            "blueprints/collections/authors/author.yaml",
+            r#"
+handle: author
+namespace: collections/authors
+title: Author
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Name
+        type: text
+        required: true
+      - handle: slug
+        display: Slug
+        type: slug
+        required: true
+        validate:
+          - rule: unique_in_collection
+"#,
+        );
+        write(
+            root,
+            "blueprints/collections/articles/article.yaml",
+            r#"
+handle: article
+namespace: collections/articles
+title: Article
+sections:
+  main:
+    display: Content
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+      - handle: slug
+        display: Slug
+        type: slug
+        required: true
+        validate:
+          - rule: unique_in_collection
+      - handle: authors
+        display: Authors
+        type: entries
+        config:
+          collections: ["authors"]
+"#,
+        );
+        write(
+            root,
+            "content/collections/authors/collection.yaml",
+            "title: Authors\nroute: /authors/{slug}\ndefault_blueprint: collections/authors/author\n",
+        );
+        write(
+            root,
+            "content/collections/articles/collection.yaml",
+            "title: Articles\nroute: /articles/{slug}\ndated: true\ndefault_blueprint: collections/articles/article\n",
+        );
+        write(
+            root,
+            "content/collections/authors/alice.md",
+            "---\nid: author_alice\ntitle: Alice\nslug: alice\nstatus: published\n---\n",
+        );
+        write(
+            root,
+            "content/collections/authors/bob.md",
+            "---\nid: author_bob\ntitle: Bob\nslug: bob\nstatus: published\n---\n",
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_readers_and_writers_have_zero_deadlocks_and_monotonic_generations() {
+        let dir = TempDir::new().unwrap();
+        seed_store_workspace(dir.path());
+
+        let store = Arc::new(ContentStore::open_from_disk(dir.path()).await.unwrap());
+        let done = Arc::new(AtomicBool::new(false));
+
+        // Spawn 8 concurrent lock-free readers asserting generation monotonicity & graph consistency.
+        let mut reader_handles = Vec::new();
+        for _ in 0..8 {
+            let s = Arc::clone(&store);
+            let flag = Arc::clone(&done);
+            reader_handles.push(tokio::spawn(async move {
+                let mut last_gen = 0u64;
+                let mut reads = 0usize;
+                while !flag.load(Ordering::Acquire) || reads < 50 {
+                    let g = s.load();
+                    assert!(
+                        g.generation >= last_gen,
+                        "generation regressed from {last_gen} to {}",
+                        g.generation
+                    );
+                    last_gen = g.generation;
+                    // Every ID in entries_by_collection must exist in entries_by_id.
+                    for ids in g.entries_by_collection.values() {
+                        for id in ids {
+                            assert!(g.entries_by_id.contains_key(id));
+                        }
+                    }
+                    reads += 1;
+                    tokio::task::yield_now().await;
+                }
+            }));
+        }
+
+        // Spawn 4 concurrent writers performing creates, updates, and deletes.
+        let mut writer_handles = Vec::new();
+        for w in 0..4usize {
+            let s = Arc::clone(&store);
+            writer_handles.push(tokio::spawn(async move {
+                for i in 0..5usize {
+                    let slug = format!("post-{w}-{i}");
+                    let mut input = UpsertEntryInput::new("articles", &slug);
+                    input.id = Some(format!("art_{w}_{i}"));
+                    input.status = EntryStatus::Published;
+                    input.data.insert(
+                        "title".to_owned(),
+                        FieldValue::String(format!("Post {w}-{i}")),
+                    );
+                    input.data.insert(
+                        "authors".to_owned(),
+                        FieldValue::List(vec![FieldValue::String("author_alice".to_owned())]),
+                    );
+                    let created = s.upsert_entry(input).await.unwrap();
+
+                    if i % 2 == 1 {
+                        s.delete_entry(&created.id, Some(&created.content_hash))
+                            .await
+                            .unwrap();
+                    }
+                }
+            }));
+        }
+
+        for wh in writer_handles {
+            wh.await.unwrap();
+        }
+        done.store(true, Ordering::Release);
+        for rh in reader_handles {
+            rh.await.unwrap();
+        }
+
+        let final_graph = store.load();
+        // 4 writers * 5 upserts + 4 writers * 2 deletes = 28 mutations + initial gen 1 = 29
+        assert_eq!(final_graph.generation, 29);
+        // Remaining articles: 4 writers * 3 kept = 12
+        assert_eq!(final_graph.entries_by_collection["articles"].len(), 12);
+        assert_eq!(
+            final_graph.backlinks_for("author_alice").unwrap().len(),
+            12
+        );
+    }
+
+    #[tokio::test]
+    async fn updates_backlinks_accurately_across_upsert_change_and_delete() {
+        let dir = TempDir::new().unwrap();
+        seed_store_workspace(dir.path());
+        let store = ContentStore::open_from_disk(dir.path()).await.unwrap();
+        let mut rx = store.subscribe();
+
+        // 1. Create referencing Alice
+        let mut input = UpsertEntryInput::new("articles", "rust-cms");
+        input.id = Some("art_1".to_owned());
+        input.status = EntryStatus::Published;
+        input.published_at = Some(Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap());
+        input
+            .data
+            .insert("title".to_owned(), FieldValue::String("Rust CMS".to_owned()));
+        input.data.insert(
+            "authors".to_owned(),
+            FieldValue::List(vec![FieldValue::String("author_alice".to_owned())]),
+        );
+        let created = store.upsert_entry(input.clone()).await.unwrap();
+        assert_eq!(
+            created.source_path,
+            PathBuf::from("content/collections/articles/2026-12-01.rust-cms.md")
+        );
+        assert!(store.is_self_echo(&created.source_path, Some(&created.content_hash)));
+
+        let g1 = store.load();
+        assert!(g1.backlinks_for("author_alice").unwrap().contains("art_1"));
+        assert!(g1.backlinks_for("author_bob").is_none());
+
+        let ev1 = rx.recv().await.unwrap();
+        assert_eq!(
+            ev1,
+            StoreEvent::EntryUpserted {
+                entry_id: "art_1".to_owned(),
+                collection: "articles".to_owned(),
+                site: "default".to_owned(),
+                generation: 2,
+            }
+        );
+
+        // 2. Update referencing Bob instead of Alice AND rename slug -> old file cleaned up!
+        input.slug = "rust-cms-v2".to_owned();
+        input.expected_etag = Some(created.content_hash.clone());
+        input.data.insert(
+            "authors".to_owned(),
+            FieldValue::List(vec![FieldValue::String("author_bob".to_owned())]),
+        );
+        let updated = store.upsert_entry(input).await.unwrap();
+        assert_eq!(
+            updated.source_path,
+            PathBuf::from("content/collections/articles/2026-12-01.rust-cms-v2.md")
+        );
+        assert!(!dir.path().join(&created.source_path).exists());
+        assert!(dir.path().join(&updated.source_path).exists());
+
+        let g2 = store.load();
+        assert!(g2.backlinks_for("author_alice").is_none());
+        assert!(g2.backlinks_for("author_bob").unwrap().contains("art_1"));
+
+        // 3. Delete removes backlink and file
+        store
+            .delete_entry("art_1", Some(&updated.content_hash))
+            .await
+            .unwrap();
+        assert!(!dir.path().join(&updated.source_path).exists());
+        let g3 = store.load();
+        assert!(g3.entry("art_1").is_none());
+        assert!(g3.backlinks_for("author_bob").is_none());
+    }
+
+    #[tokio::test]
+    async fn etag_optimistic_locking_and_validation_reject_without_touching_disk() {
+        let dir = TempDir::new().unwrap();
+        seed_store_workspace(dir.path());
+        let store = ContentStore::open_from_disk(dir.path()).await.unwrap();
+
+        let mut input = UpsertEntryInput::new("articles", "etag-demo");
+        input.id = Some("art_etag".to_owned());
+        input
+            .data
+            .insert("title".to_owned(), FieldValue::String("Initial".to_owned()));
+        let saved = store.upsert_entry(input.clone()).await.unwrap();
+        let disk_path = dir.path().join(&saved.source_path);
+        let original_bytes = fs::read_to_string(&disk_path).unwrap();
+        let gen_before = store.load().generation;
+
+        // Mismatched ETag on upsert must fail cleanly without touching disk or generation
+        let mut stale_update = input.clone();
+        stale_update.expected_etag = Some("deadbeef".to_owned());
+        stale_update
+            .data
+            .insert("title".to_owned(), FieldValue::String("Stale".to_owned()));
+        let err = store.upsert_entry(stale_update).await.unwrap_err();
+        assert!(matches!(err, StoreError::EtagMismatch { .. }));
+        assert_eq!(fs::read_to_string(&disk_path).unwrap(), original_bytes);
+        assert_eq!(store.load().generation, gen_before);
+
+        // Mismatched ETag on delete must also fail cleanly
+        let del_err = store
+            .delete_entry("art_etag", Some("wrong_hash"))
+            .await
+            .unwrap_err();
+        assert!(matches!(del_err, StoreError::EtagMismatch { .. }));
+        assert!(disk_path.exists());
+        assert_eq!(store.load().generation, gen_before);
+
+        // Invalid data (missing required title / broken author reference) must fail BEFORE touching disk
+        let mut invalid = UpsertEntryInput::new("articles", "broken-post");
+        invalid.data.insert(
+            "authors".to_owned(),
+            FieldValue::List(vec![FieldValue::String("nonexistent_author".to_owned())]),
+        );
+        let val_err = store.upsert_entry(invalid).await.unwrap_err();
+        assert!(matches!(val_err, StoreError::ValidationFailed { diagnostics } if diagnostics.len() >= 2));
+        assert!(!dir.path().join("content/collections/articles/broken-post.md").exists());
+        assert_eq!(store.load().generation, gen_before);
+    }
+
+    #[tokio::test]
+    async fn deterministic_yaml_round_trip_zero_diff_for_all_save_apis() {
+        let dir = TempDir::new().unwrap();
+        seed_store_workspace(dir.path());
+        let store = ContentStore::open_from_disk(dir.path()).await.unwrap();
+
+        // 1. Entry round-trip zero-diff
+        let mut entry_in = UpsertEntryInput::new("articles", "zero-diff");
+        entry_in.id = Some("art_zero".to_owned());
+        entry_in.status = EntryStatus::Published;
+        entry_in.data.insert(
+            "title".to_owned(),
+            FieldValue::String("Zero Diff Entry".to_owned()),
+        );
+        entry_in.data.insert(
+            "authors".to_owned(),
+            FieldValue::List(vec![FieldValue::String("author_alice".to_owned())]),
+        );
+        entry_in.body_markdown = Some("# Heading\n\nParagraph text.\n".to_owned());
+        let e1 = store.upsert_entry(entry_in.clone()).await.unwrap();
+        let bytes1 = fs::read_to_string(dir.path().join(&e1.source_path)).unwrap();
+        entry_in.expected_etag = Some(e1.content_hash.clone());
+        let e2 = store.upsert_entry(entry_in).await.unwrap();
+        let bytes2 = fs::read_to_string(dir.path().join(&e2.source_path)).unwrap();
+        assert_eq!(bytes1, bytes2);
+        assert_eq!(e1.content_hash, e2.content_hash);
+
+        // 2. Blueprint round-trip zero-diff
+        let mut sections = IndexMap::new();
+        sections.insert(
+            "main".to_owned(),
+            BlueprintSection {
+                display: "Main".to_owned(),
+                placement: SectionPlacement::Main,
+                fields: vec![BlueprintFieldEntry::Inline(FieldDefinition {
+                    handle: "title".to_owned(),
+                    display: "Title".to_owned(),
+                    field_type: FieldType::Text,
+                    instructions: Some("Page title".to_owned()),
+                    required: true,
+                    localizable: true,
+                    width: 100,
+                    default: None,
+                    validate: vec![ValidationRule::MinLength { value: 2 }],
+                    show_when: None,
+                    hide_when: None,
+                    config: IndexMap::new(),
+                })],
+            },
+        );
+        let bp = Blueprint {
+            handle: "page".to_owned(),
+            namespace: "collections/pages".to_owned(),
+            title: "Page".to_owned(),
+            description: Some("Static page".to_owned()),
+            icon: Some("file".to_owned()),
+            color: Some("#C84E1D".to_owned()),
+            sections,
+        };
+        store.save_blueprint(bp.clone(), None).await.unwrap();
+        let bp_path = dir.path().join("blueprints/collections/pages/page.yaml");
+        let bp_bytes1 = fs::read_to_string(&bp_path).unwrap();
+        let bp_etag = blake3::hash(bp_bytes1.as_bytes()).to_hex().to_string();
+        let reloaded_bp = Blueprint::from_yaml_str(&bp_bytes1).unwrap();
+        store.save_blueprint(reloaded_bp, Some(&bp_etag)).await.unwrap();
+        assert_eq!(fs::read_to_string(&bp_path).unwrap(), bp_bytes1);
+
+        // 3. CollectionConfig round-trip zero-diff
+        let col = CollectionConfig {
+            handle: "pages".to_owned(),
+            title: "Pages".to_owned(),
+            route: Some("/{parent_uri}/{slug}".to_owned()),
+            template: None,
+            layout: None,
+            dated: false,
+            structured: true,
+            sort_field: None,
+            sort_dir: Default::default(),
+            default_blueprint: Some("collections/pages/page".to_owned()),
+            taxonomies: vec![],
+            sites: vec![],
+            revisions: false,
+        };
+        store.save_collection(col, None).await.unwrap();
+        let col_path = dir.path().join("content/collections/pages/collection.yaml");
+        let col_bytes1 = fs::read_to_string(&col_path).unwrap();
+        let col_etag = blake3::hash(col_bytes1.as_bytes()).to_hex().to_string();
+        let reloaded_col =
+            CollectionConfig::load_from_file(dir.path(), "content/collections/pages/collection.yaml")
+                .unwrap();
+        store
+            .save_collection(reloaded_col, Some(&col_etag))
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&col_path).unwrap(), col_bytes1);
+
+        // 4. GlobalSet round-trip zero-diff
+        let mut g_data = IndexMap::new();
+        g_data.insert("title".to_owned(), FieldValue::String("Stoke".to_owned()));
+        g_data.insert(
+            "tagline".to_owned(),
+            FieldValue::String("Flat-file CMS".to_owned()),
+        );
+        let global = GlobalSet {
+            handle: "site".to_owned(),
+            site: "default".to_owned(),
+            title: Some("Stoke".to_owned()),
+            blueprint: "globals/site".to_owned(),
+            updated_at: Utc::now(),
+            data: g_data,
+            source_path: PathBuf::new(),
+            content_hash: String::new(),
+        };
+        let saved_g1 = store.save_global(global, None).await.unwrap();
+        let g_path = dir.path().join(&saved_g1.source_path);
+        let g_bytes1 = fs::read_to_string(&g_path).unwrap();
+        let reloaded_g =
+            GlobalSet::load_from_file(dir.path(), &posix_path(&saved_g1.source_path), "site", "default")
+                .unwrap();
+        let saved_g2 = store
+            .save_global(reloaded_g, Some(&saved_g1.content_hash))
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&g_path).unwrap(), g_bytes1);
+        assert_eq!(saved_g1.content_hash, saved_g2.content_hash);
+
+        // 5. NavTree round-trip zero-diff
+        let nav = NavTree {
+            handle: "main".to_owned(),
+            site: "default".to_owned(),
+            title: Some("Main".to_owned()),
+            max_depth: Some(2),
+            tree: vec![NavNode {
+                id: Some("n1".to_owned()),
+                title: "Home".to_owned(),
+                entry_id: None,
+                url: Some("/".to_owned()),
+                target: None,
+                data: IndexMap::new(),
+                children: vec![],
+            }],
+            source_path: PathBuf::new(),
+            content_hash: String::new(),
+        };
+        let saved_n1 = store.save_navigation(nav, None).await.unwrap();
+        let n_path = dir.path().join(&saved_n1.source_path);
+        let n_bytes1 = fs::read_to_string(&n_path).unwrap();
+        let reloaded_n = NavTree::load_from_file(
+            dir.path(),
+            &posix_path(&saved_n1.source_path),
+            "main",
+            "default",
+        )
+        .unwrap();
+        let saved_n2 = store
+            .save_navigation(reloaded_n, Some(&saved_n1.content_hash))
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&n_path).unwrap(), n_bytes1);
+        assert_eq!(saved_n1.content_hash, saved_n2.content_hash);
+
+        // 6. CollectionTree round-trip zero-diff (create two pages first)
+        let mut p1 = UpsertEntryInput::new("pages", "docs");
+        p1.id = Some("page_docs".to_owned());
+        p1.data
+            .insert("title".to_owned(), FieldValue::String("Docs".to_owned()));
+        store.upsert_entry(p1).await.unwrap();
+
+        let mut p2 = UpsertEntryInput::new("pages", "intro");
+        p2.id = Some("page_intro".to_owned());
+        p2.data
+            .insert("title".to_owned(), FieldValue::String("Intro".to_owned()));
+        store.upsert_entry(p2).await.unwrap();
+
+        let tree = CollectionTree {
+            collection: "pages".to_owned(),
+            site: "default".to_owned(),
+            tree: vec![TreeNode {
+                entry: "page_docs".to_owned(),
+                children: vec![TreeNode {
+                    entry: "page_intro".to_owned(),
+                    children: vec![],
+                }],
+            }],
+            source_path: PathBuf::new(),
+            content_hash: String::new(),
+        };
+        let saved_t1 = store.save_tree(tree, None).await.unwrap();
+        assert_eq!(
+            store.load().entry("page_intro").unwrap().uri.as_deref(),
+            Some("/docs/intro")
+        );
+        let t_path = dir.path().join(&saved_t1.source_path);
+        let t_bytes1 = fs::read_to_string(&t_path).unwrap();
+        let reloaded_t = CollectionTree::load_from_file(
+            dir.path(),
+            &posix_path(&saved_t1.source_path),
+            "pages",
+            "default",
+        )
+        .unwrap();
+        let saved_t2 = store
+            .save_tree(reloaded_t, Some(&saved_t1.content_hash))
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&t_path).unwrap(), t_bytes1);
+        assert_eq!(saved_t1.content_hash, saved_t2.content_hash);
+    }
+
+    #[tokio::test]
+    async fn reload_entry_file_and_reload_full_handle_external_edits_and_deletes() {
+        let dir = TempDir::new().unwrap();
+        seed_store_workspace(dir.path());
+        let store = ContentStore::open_from_disk(dir.path()).await.unwrap();
+        let mut rx = store.subscribe();
+
+        // External file creation on disk
+        let rel = Path::new("content/collections/articles/2026-12-05.external.md");
+        write(
+            dir.path(),
+            "content/collections/articles/2026-12-05.external.md",
+            "---\nid: art_ext\ntitle: External Post\nslug: external\nstatus: published\nauthors:\n  - author_alice\n---\n\nEdited in vim.\n",
+        );
+
+        let ev = store.reload_entry_file(rel).await.unwrap().unwrap();
+        assert_eq!(
+            ev,
+            StoreEvent::EntryUpserted {
+                entry_id: "art_ext".to_owned(),
+                collection: "articles".to_owned(),
+                site: "default".to_owned(),
+                generation: 2,
+            }
+        );
+        assert_eq!(rx.recv().await.unwrap(), ev);
+        assert_eq!(
+            store.load().entry("art_ext").unwrap().data.get("title"),
+            Some(&FieldValue::String("External Post".to_owned()))
+        );
+        assert!(
+            store
+                .load()
+                .backlinks_for("author_alice")
+                .unwrap()
+                .contains("art_ext")
+        );
+
+        // External deletion on disk
+        fs::remove_file(dir.path().join(rel)).unwrap();
+        let del_ev = store.reload_entry_file(rel).await.unwrap().unwrap();
+        assert_eq!(
+            del_ev,
+            StoreEvent::EntryDeleted {
+                entry_id: "art_ext".to_owned(),
+                collection: "articles".to_owned(),
+                site: "default".to_owned(),
+                generation: 3,
+            }
+        );
+        assert_eq!(rx.recv().await.unwrap(), del_ev);
+        assert!(store.load().entry("art_ext").is_none());
+
+        // Reloading an already-missing untracked path is a no-op
+        assert!(store.reload_entry_file(rel).await.unwrap().is_none());
+        assert_eq!(store.load().generation, 3);
+
+        // External config update + full reload
+        write(
+            dir.path(),
+            "config/stoke.yaml",
+            "brand:\n  name: Reloaded Brand\n",
+        );
+        let new_gen = store.reload_full().await.unwrap();
+        assert_eq!(new_gen, 4);
+        assert_eq!(store.config().brand.name, "Reloaded Brand");
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            StoreEvent::GraphReloaded { generation: 4 }
+        );
+    }
+
+    #[test]
+    fn echo_suppression_ring_matches_same_hash_passes_different_hash_and_expires() {
+        let mut ring = EchoSuppressionRing::new(Duration::from_secs(5), 4);
+        let p = Path::new("./content/collections/articles/hello.md");
+        let t0 = Instant::now();
+
+        ring.record_at(p, Some("hash_a".to_owned()), t0);
+        // Same path + same hash suppressed across multiple OS events
+        assert!(ring.is_self_echo_at(
+            Path::new("content/collections/articles/hello.md"),
+            Some("hash_a"),
+            t0 + Duration::from_millis(50)
+        ));
+        assert!(ring.is_self_echo_at(
+            Path::new("content/collections/articles/hello.md"),
+            Some("hash_a"),
+            t0 + Duration::from_millis(200)
+        ));
+        // External edit with different hash MUST NOT be suppressed
+        assert!(!ring.is_self_echo_at(
+            Path::new("content/collections/articles/hello.md"),
+            Some("hash_external"),
+            t0 + Duration::from_millis(250)
+        ));
+        // Delete event not recorded yet -> not suppressed
+        assert!(!ring.is_self_echo_at(p, None, t0 + Duration::from_millis(300)));
+
+        // Record self-delete
+        ring.record_at(p, None, t0 + Duration::from_millis(350));
+        assert!(ring.is_self_echo_at(p, None, t0 + Duration::from_millis(400)));
+
+        // Expired after TTL (> 5s)
+        assert!(!ring.is_self_echo_at(p, Some("hash_a"), t0 + Duration::from_secs(6)));
+        assert!(!ring.is_self_echo_at(p, None, t0 + Duration::from_secs(6)));
+        assert!(ring.is_empty());
+    }
+}
