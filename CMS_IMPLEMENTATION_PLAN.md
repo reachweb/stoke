@@ -13,13 +13,13 @@ Update counts and statuses as tasks are completed. Pick the first unchecked task
 | Phase | Milestone | Research / Build | Total Tasks | Completed | Status |
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | **Phase 0** | Project Setup, Workspace Architecture & Laravel Rust Beta Validation | `2R + 6T` | 8 | `8 / 8` | `Complete` |
-| **Phase 1** | Core Flat-File Content Engine, Blueprints, Validator & Query Builder | `1R + 10T` | 11 | `3 / 11` | `In Progress` |
+| **Phase 1** | Core Flat-File Content Engine, Blueprints, Validator & Query Builder | `1R + 10T` | 11 | `7 / 11` | `In Progress` |
 | **Phase 2** | Templating, Public Routing, Media Pipeline & SEO | `2R + 9T` | 11 | `0 / 11` | `Not Started` |
 | **Phase 3** | Embedded Rust MCP Server (`stdio` + Streamable HTTP) & Agent Skills | `1R + 8T` | 9 | `0 / 9` | `Not Started` |
 | **Phase 4** | Control Panel Design System & Authoring MVP | `1R + 11T` | 12 | `0 / 12` | `Not Started` |
 | **Phase 5** | Split-Screen Live Preview (Reverb), Durable Workflows, Git & Polish | `1R + 8T` | 9 | `0 / 9` | `Not Started` |
 | **Phase 6** | End-to-End Agent Benchmark, Security Hardening & Production Readiness | `1R + 5T` | 6 | `0 / 6` | `Not Started` |
-| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`11 / 66`** | **`In Progress`** |
+| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`15 / 66`** | **`In Progress`** |
 
 ---
 
@@ -1190,7 +1190,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     4. Implement `ConditionExpr::evaluate(&self, data: &IndexMap<String, FieldValue>) -> bool`.
   - **Verification:** `cargo test -p stoke-core schema::blueprint` verifies parsing of all 18 fieldtypes, recursive fieldset imports, circular import detection, and `show_when` evaluation.
 
-- [ ] **T1.3 — Build Blueprint Runtime Validator with Structured Field-Path Diagnostics**
+- [x] **T1.3 — Build Blueprint Runtime Validator with Structured Field-Path Diagnostics**
   - **Depends on:** T1.2
   - **Files:** `crates/stoke-core/src/validation/validator.rs`, `crates/stoke-core/src/validation/diagnostic.rs`, `crates/stoke-core/src/validation/mod.rs`
   - **Steps:**
@@ -1199,7 +1199,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Add cross-graph referential validation: verifying `entries` relation IDs exist in allowed collections, `terms` exist in allowed taxonomies, `asset` paths exist on the configured disk with allowed MIME types, and `UniqueInCollection` holds across siblings.
   - **Verification:** `cargo test -p stoke-core validation::` passes comprehensive tests for valid payloads, nested `blocks[1].cta_url` path diagnostics, conditional required bypasses, and broken relation detection.
 
-- [ ] **T1.4 — Build Blueprint-to-JSON-Schema (Draft 2020-12) Compiler**
+- [x] **T1.4 — Build Blueprint-to-JSON-Schema (Draft 2020-12) Compiler**
   - **Depends on:** T1.2, R1.1
   - **Files:** `crates/stoke-core/src/schema/json_schema.rs`
   - **Steps:**
@@ -1209,7 +1209,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     4. Implement `generate_example_frontmatter_yaml(blueprint)` to include alongside MCP schema responses.
   - **Verification:** `cargo test -p stoke-core schema::json_schema` validates generated JSON Schemas using the `jsonschema` Rust crate against both valid and invalid sample entry payloads.
 
-- [ ] **T1.5 — Implement Pluggable `ContentLoader` Trait & Filesystem Markdown/YAML Loader**
+- [x] **T1.5 — Implement Pluggable `ContentLoader` Trait & Filesystem Markdown/YAML Loader**
   - **Depends on:** T0.5, T1.1
   - **Files:** `crates/stoke-core/src/loader/mod.rs`, `crates/stoke-core/src/loader/filesystem.rs`
   - **Steps:**
@@ -1218,7 +1218,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Support multi-site directory sub-folders (`content/collections/{handle}/{site}/...`) when `sites.len() > 1`, falling back cleanly to single-site root folder.
   - **Verification:** `cargo test -p stoke-core loader::filesystem` parses dated, undated, pure-YAML, and localized fixtures with deterministic `Entry` structs.
 
-- [ ] **T1.6 — Implement Collections, Taxonomies, Globals & Navigation Tree Models**
+- [x] **T1.6 — Implement Collections, Taxonomies, Globals & Navigation Tree Models**
   - **Depends on:** T1.5
   - **Files:** `crates/stoke-core/src/models/collection.rs`, `crates/stoke-core/src/models/taxonomy.rs`, `crates/stoke-core/src/models/global.rs`, `crates/stoke-core/src/models/navigation.rs`, `crates/stoke-core/src/models/tree.rs`, `crates/stoke-core/src/models/mod.rs`
   - **Steps:**
