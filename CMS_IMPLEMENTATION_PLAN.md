@@ -13,13 +13,13 @@ Update counts and statuses as tasks are completed. Pick the first unchecked task
 | Phase | Milestone | Research / Build | Total Tasks | Completed | Status |
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | **Phase 0** | Project Setup, Workspace Architecture & Laravel Rust Beta Validation | `2R + 6T` | 8 | `8 / 8` | `Complete` |
-| **Phase 1** | Core Flat-File Content Engine, Blueprints, Validator & Query Builder | `1R + 10T` | 11 | `7 / 11` | `In Progress` |
+| **Phase 1** | Core Flat-File Content Engine, Blueprints, Validator & Query Builder | `1R + 10T` | 11 | `11 / 11` | `Complete` |
 | **Phase 2** | Templating, Public Routing, Media Pipeline & SEO | `2R + 9T` | 11 | `0 / 11` | `Not Started` |
 | **Phase 3** | Embedded Rust MCP Server (`stdio` + Streamable HTTP) & Agent Skills | `1R + 8T` | 9 | `0 / 9` | `Not Started` |
 | **Phase 4** | Control Panel Design System & Authoring MVP | `1R + 11T` | 12 | `0 / 12` | `Not Started` |
 | **Phase 5** | Split-Screen Live Preview (Reverb), Durable Workflows, Git & Polish | `1R + 8T` | 9 | `0 / 9` | `Not Started` |
 | **Phase 6** | End-to-End Agent Benchmark, Security Hardening & Production Readiness | `1R + 5T` | 6 | `0 / 6` | `Not Started` |
-| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`15 / 66`** | **`In Progress`** |
+| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`19 / 66`** | **`In Progress`** |
 
 ---
 
@@ -1228,7 +1228,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     4. Implement `CollectionTree` (`content/trees/collections/{handle}.yaml`) computing `parent_id`, `depth`, `order`, and nested `{parent_uri}` paths for structured page collections.
   - **Verification:** `cargo test -p stoke-core models::` verifies parsing, nested tree URI resolution (3+ levels deep), and cycle detection in trees.
 
-- [ ] **T1.7 — Build Lock-Free `ContentStore` (`ArcSwap<ContentGraph>`) with Secondary Indexes & Backlinks**
+- [x] **T1.7 — Build Lock-Free `ContentStore` (`ArcSwap<ContentGraph>`) with Secondary Indexes & Backlinks**
   - **Depends on:** T1.3, T1.6
   - **Files:** `crates/stoke-core/src/store/graph.rs`, `crates/stoke-core/src/store/content_store.rs`, `crates/stoke-core/src/store/mod.rs`
   - **Steps:**
@@ -1237,7 +1237,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Implement atomic write APIs (`upsert_entry`, `delete_entry`, `save_blueprint`, `save_collection`, `save_global`, `save_navigation`, `save_tree`) performing validation -> `atomic_write_string` -> incremental graph clone + index update -> `ArcSwap::store` -> event emit.
   - **Verification:** `cargo test -p stoke-core store::` verifies concurrent multi-task readers alongside writers with zero deadlocks, accurate backlinks updates, and ETag mismatch protection.
 
-- [ ] **T1.8 — Implement `notify` Filesystem Watcher with Debouncing & Self-Echo Suppression**
+- [x] **T1.8 — Implement `notify` Filesystem Watcher with Debouncing & Self-Echo Suppression**
   - **Depends on:** T1.7
   - **Files:** `crates/stoke-core/src/store/watcher.rs`
   - **Steps:**
@@ -1246,7 +1246,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Handle external Git pulls / editor saves cleanly: reload single entry for entry edits, or rebuild full `ContentGraph` on blueprint/collection/tree changes, emitting `StoreEvent::GraphReloaded { generation }`.
   - **Verification:** `cargo test -p stoke-core store::watcher` modifies a temp `.md` file on disk and asserts `ContentStore::load().generation` increments within 350ms while self-written files do not double-reload.
 
-- [ ] **T1.9 — Build Type-Safe Content `QueryBuilder` (Filter, Sort, Paginate, Scope, Multi-Site)**
+- [x] **T1.9 — Build Type-Safe Content `QueryBuilder` (Filter, Sort, Paginate, Scope, Multi-Site)**
   - **Depends on:** T1.7
   - **Files:** `crates/stoke-core/src/query/builder.rs`, `crates/stoke-core/src/query/mod.rs`
   - **Steps:**
@@ -1255,7 +1255,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Support multi-site fallback lookup (`site` -> `origin_id` fallback to default site if configured).
   - **Verification:** `cargo test -p stoke-core query::` verifies filtering, taxonomy intersection, date-ordered pagination, scheduled future-post hiding, and multi-site fallback.
 
-- [ ] **T1.10 — Implement Content `Augmenter` Pipeline (Relations, Markdown, Assets, Cycle Detection) & SQLite FTS5 Search Index**
+- [x] **T1.10 — Implement Content `Augmenter` Pipeline (Relations, Markdown, Assets, Cycle Detection) & SQLite FTS5 Search Index**
   - **Depends on:** T0.4, R1.1, T1.7, T1.9
   - **Files:** `crates/stoke-core/src/augment/mod.rs`, `crates/stoke-core/src/augment/markdown.rs`, `crates/stoke-core/src/search/mod.rs`, `crates/stoke-core/src/search/sqlite_fts5.rs`
   - **Steps:**
