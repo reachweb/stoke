@@ -1,0 +1,689 @@
+//! Asset sidecar metadata (`<dir>/.meta/<filename>.yaml`) model and strict YAML 1.2 codec.
+//!
+//! Sidecars are stored next to assets under `.meta/<filename>.yaml` in deterministic,
+//! Git-friendly YAML 1.2 format compatible with `stoke-core`'s `ContentGraph` and `Augmenter`.
+
+use std::path::{Component, Path};
+
+use chrono::{DateTime, Utc};
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+use stoke_core::schema::FieldValue;
+
+use crate::disk::MediaError;
+
+/// Default focal point centered horizontally and vertically (`[0.5, 0.5]`).
+pub const DEFAULT_FOCAL_POINT: [f32; 2] = [0.5, 0.5];
+
+/// Maximum raw byte size permitted for a sidecar `.meta/<filename>.yaml` file (64 KiB).
+pub const MAX_SIDECAR_BYTES: usize = 64 * 1024;
+
+/// Reserved directory name holding asset metadata sidecars.
+pub const SIDECAR_DIR_NAME: &str = ".meta";
+
+const LARAVEL_TEMP_PREFIX: &str = ".laravel-storage-";
+const STOKE_TEMP_PREFIX: &str = ".stoke-tmp-";
+const ATOMIC_TEMP_PREFIX: &str = ".tmp.";
+
+/// Persisted metadata for a media asset stored at `<dir>/.meta/<filename>.yaml`.
+///
+/// `mime` serializes as `mime_type` (and accepts legacy/manual `mime` on read) so sidecars
+/// written by `stoke-media` are directly readable by `stoke-core`'s `ContentGraph` and `Augmenter`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AssetMeta {
+    /// Alternative text for accessibility (`<img alt="...">`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alt: Option<String>,
+    /// Optional editorial caption displayed beneath the asset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    /// Optional photographer / attribution credit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit: Option<String>,
+    /// Normalized focal point `[x, y]` with each coordinate in `0.0..=1.0` (default `[0.5, 0.5]`).
+    #[serde(default = "default_focal_point")]
+    pub focal_point: [f32; 2],
+    /// Intrinsic pixel width for raster images.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    /// Intrinsic pixel height for raster images.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    /// Verified MIME type (serialized as `mime_type` for `stoke-core` compatibility).
+    #[serde(rename = "mime_type", alias = "mime")]
+    pub mime: String,
+    /// Asset file size in bytes.
+    pub bytes: u64,
+    /// Lowercase hexadecimal BLAKE3 digest of the asset bytes (used for transform cache keys).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
+    /// Last metadata or asset modification timestamp in UTC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<DateTime<Utc>>,
+    /// Arbitrary user-defined Blueprint/custom metadata fields in deterministic key order.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub custom: IndexMap<String, FieldValue>,
+}
+
+const fn default_focal_point() -> [f32; 2] {
+    DEFAULT_FOCAL_POINT
+}
+
+impl AssetMeta {
+    /// Validates semantic invariants on this [`AssetMeta`] instance.
+    pub fn validate(&self) -> Result<(), MediaError> {
+        validate_focal_point(self.focal_point)?;
+
+        let mime = self.mime.trim();
+        if mime.is_empty()
+            || !mime.contains('/')
+            || mime.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(MediaError::SidecarParse(format!(
+                "invalid mime_type `{}` in asset metadata",
+                self.mime.escape_debug()
+            )));
+        }
+
+        validate_custom_values(&self.custom)?;
+        Ok(())
+    }
+
+    /// Applies an [`AssetMetaUpdate`] patch to editable fields without clobbering intrinsic
+    /// `width`, `height`, `mime`, `bytes`, or `content_hash`.
+    pub fn apply_update(&mut self, update: AssetMetaUpdate) -> Result<(), MediaError> {
+        update.apply_to(self)
+    }
+}
+
+/// Partial update patch for editable fields on [`AssetMeta`].
+///
+/// Uses `Option<Option<String>>` for nullable text fields so callers can distinguish between
+/// leaving a field unchanged (`None`), setting a value (`Some(Some("..."))`), and clearing it
+/// (`Some(None)`). Intrinsic fields (`width`, `height`, `mime`, `bytes`, `content_hash`) are
+/// intentionally excluded so metadata edits never corrupt stored file properties.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AssetMetaUpdate {
+    /// Update or clear `alt` text.
+    #[serde(default)]
+    pub alt: Option<Option<String>>,
+    /// Update or clear `caption`.
+    #[serde(default)]
+    pub caption: Option<Option<String>>,
+    /// Update or clear `credit`.
+    #[serde(default)]
+    pub credit: Option<Option<String>>,
+    /// Replace `focal_point` (validated within `0.0..=1.0`).
+    #[serde(default)]
+    pub focal_point: Option<[f32; 2]>,
+    /// Replace the `custom` metadata map.
+    #[serde(default)]
+    pub custom: Option<IndexMap<String, FieldValue>>,
+}
+
+impl AssetMetaUpdate {
+    /// Creates an empty patch that leaves all fields unchanged.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets or clears `alt`.
+    #[must_use]
+    pub fn with_alt(mut self, alt: Option<impl Into<String>>) -> Self {
+        self.alt = Some(alt.map(Into::into));
+        self
+    }
+
+    /// Sets or clears `caption`.
+    #[must_use]
+    pub fn with_caption(mut self, caption: Option<impl Into<String>>) -> Self {
+        self.caption = Some(caption.map(Into::into));
+        self
+    }
+
+    /// Sets or clears `credit`.
+    #[must_use]
+    pub fn with_credit(mut self, credit: Option<impl Into<String>>) -> Self {
+        self.credit = Some(credit.map(Into::into));
+        self
+    }
+
+    /// Sets `focal_point`.
+    #[must_use]
+    pub fn with_focal_point(mut self, focal_point: [f32; 2]) -> Self {
+        self.focal_point = Some(focal_point);
+        self
+    }
+
+    /// Replaces `custom` metadata fields.
+    #[must_use]
+    pub fn with_custom(mut self, custom: IndexMap<String, FieldValue>) -> Self {
+        self.custom = Some(custom);
+        self
+    }
+
+    /// Validates and applies this patch to `meta`, updating `updated_at`.
+    ///
+    /// Validation runs before any field is mutated so invalid patches leave `meta` untouched.
+    pub fn apply_to(self, meta: &mut AssetMeta) -> Result<(), MediaError> {
+        if let Some(focal) = self.focal_point {
+            validate_focal_point(focal)?;
+        }
+        if let Some(ref custom) = self.custom {
+            validate_custom_values(custom)?;
+        }
+
+        if let Some(alt) = self.alt {
+            meta.alt = alt;
+        }
+        if let Some(caption) = self.caption {
+            meta.caption = caption;
+        }
+        if let Some(credit) = self.credit {
+            meta.credit = credit;
+        }
+        if let Some(focal) = self.focal_point {
+            meta.focal_point = focal;
+        }
+        if let Some(custom) = self.custom {
+            meta.custom = custom;
+        }
+        meta.updated_at = Some(Utc::now());
+        Ok(())
+    }
+}
+
+/// Validates that a focal point `[x, y]` contains finite numbers within `0.0..=1.0`.
+pub fn validate_focal_point(focal: [f32; 2]) -> Result<(), MediaError> {
+    let [x, y] = focal;
+    if !x.is_finite()
+        || !y.is_finite()
+        || !(0.0..=1.0).contains(&x)
+        || !(0.0..=1.0).contains(&y)
+    {
+        return Err(MediaError::InvalidFocalPoint { x, y });
+    }
+    Ok(())
+}
+
+fn validate_custom_values(map: &IndexMap<String, FieldValue>) -> Result<(), MediaError> {
+    for val in map.values() {
+        validate_field_value_finite(val)?;
+    }
+    Ok(())
+}
+
+fn validate_field_value_finite(val: &FieldValue) -> Result<(), MediaError> {
+    match val {
+        FieldValue::Float(f) if !f.is_finite() => Err(MediaError::SidecarSerialize(
+            "non-finite float in asset custom metadata".to_owned(),
+        )),
+        FieldValue::List(items) => {
+            for item in items {
+                validate_field_value_finite(item)?;
+            }
+            Ok(())
+        }
+        FieldValue::Map(map) => validate_custom_values(map),
+        _ => Ok(()),
+    }
+}
+
+/// Returns `true` if `rel_path` resides inside a `.meta` sidecar directory.
+#[must_use]
+pub fn is_sidecar_path(rel_path: &str) -> bool {
+    rel_path
+        .split(['/', '\\'])
+        .any(|segment| segment == SIDECAR_DIR_NAME)
+}
+
+/// Validates and normalizes an asset-relative POSIX path, rejecting `.meta` segments,
+/// traversal, leading/trailing slashes, backslashes, Windows prefixes, control chars,
+/// and reserved temporary file prefixes.
+pub(crate) fn normalize_asset_rel_path(raw: &str) -> Result<String, MediaError> {
+    if raw.is_empty() {
+        return Err(MediaError::InvalidPath("asset path must not be empty".to_owned()));
+    }
+    if raw.contains('\0') || raw.chars().any(char::is_control) {
+        return Err(MediaError::InvalidPath(format!(
+            "asset path `{}` contains control characters",
+            raw.escape_debug()
+        )));
+    }
+    if raw.contains('\\') || has_windows_drive_prefix(raw) {
+        return Err(MediaError::InvalidPath(format!(
+            "asset path `{}` contains disallowed separator or drive prefix",
+            raw.escape_debug()
+        )));
+    }
+    if raw.starts_with('/') || raw.ends_with('/') || Path::new(raw).is_absolute() {
+        return Err(MediaError::InvalidPath(format!(
+            "asset path `{}` must be a relative file path without leading or trailing slashes",
+            raw.escape_debug()
+        )));
+    }
+
+    let mut segments = Vec::new();
+    for component in Path::new(raw).components() {
+        match component {
+            Component::Normal(seg) => {
+                let Some(s) = seg.to_str() else {
+                    return Err(MediaError::InvalidPath(format!(
+                        "asset path `{}` must be valid UTF-8",
+                        raw.escape_debug()
+                    )));
+                };
+                if s.is_empty() || s.contains(':') || has_windows_drive_prefix(s) {
+                    return Err(MediaError::InvalidPath(format!(
+                        "asset path `{}` contains invalid segment `{}`",
+                        raw.escape_debug(),
+                        s.escape_debug()
+                    )));
+                }
+                if s == SIDECAR_DIR_NAME {
+                    return Err(MediaError::InvalidPath(format!(
+                        "asset path `{}` cannot target reserved `{SIDECAR_DIR_NAME}` directory",
+                        raw.escape_debug()
+                    )));
+                }
+                if is_reserved_temp_name(s) {
+                    return Err(MediaError::InvalidPath(format!(
+                        "asset path `{}` uses reserved temporary file prefix",
+                        raw.escape_debug()
+                    )));
+                }
+                segments.push(s);
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(MediaError::InvalidPath(format!(
+                    "asset path `{}` contains forbidden parent traversal `..`",
+                    raw.escape_debug()
+                )));
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(MediaError::InvalidPath(format!(
+                    "asset path `{}` must be relative",
+                    raw.escape_debug()
+                )));
+            }
+        }
+    }
+
+    if segments.is_empty() {
+        return Err(MediaError::InvalidPath("asset path must not be empty".to_owned()));
+    }
+
+    Ok(segments.join("/"))
+}
+
+fn has_windows_drive_prefix(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+pub(crate) fn is_reserved_temp_name(name: &str) -> bool {
+    name.starts_with(LARAVEL_TEMP_PREFIX)
+        || name.starts_with(STOKE_TEMP_PREFIX)
+        || name.starts_with(ATOMIC_TEMP_PREFIX)
+}
+
+/// Maps a relative asset path to its `.meta/<filename>.yaml` sidecar path.
+///
+/// Examples:
+/// - `"heroes/cover.jpg"` -> `"heroes/.meta/cover.jpg.yaml"`
+/// - `"cover.jpg"` -> `".meta/cover.jpg.yaml"`
+///
+/// Rejects paths containing `.meta` segments, `..`, leading/trailing `/`, backslashes,
+/// Windows drive prefixes, control characters, or reserved temporary prefixes.
+pub fn sidecar_path_for(asset_rel_path: &str) -> Result<String, MediaError> {
+    let normalized = normalize_asset_rel_path(asset_rel_path)?;
+    match normalized.rsplit_once('/') {
+        Some((parent, file_name)) => Ok(format!("{parent}/{SIDECAR_DIR_NAME}/{file_name}.yaml")),
+        None => Ok(format!("{SIDECAR_DIR_NAME}/{normalized}.yaml")),
+    }
+}
+
+/// Returns the locked `serde-saphyr` YAML 1.2 deserialization options for asset sidecar files.
+///
+/// Enforces YAML 1.2 strict booleans, rejects duplicate keys, merge keys, non-finite floats,
+/// anchors/aliases (zero alias replay), and enforces a 64 KiB reader budget with depth <= 16.
+#[must_use]
+pub fn sidecar_parse_options() -> serde_saphyr::Options {
+    serde_saphyr::options! {
+        strict_booleans: true,
+        legacy_octal_numbers: false,
+        leading_zero_numbers_as_strings: true,
+        underscored_numbers_as_strings: true,
+        duplicate_keys: serde_saphyr::DuplicateKeyPolicy::Error,
+        merge_keys: serde_saphyr::MergeKeyPolicy::Error,
+        non_finite_float_policy: serde_saphyr::NonFiniteFloatPolicy::Reject,
+        budget: serde_saphyr::budget! {
+            max_reader_input_bytes: Some(MAX_SIDECAR_BYTES),
+            max_documents: 1,
+            max_depth: 16,
+            flow_nesting_limit: 8,
+            max_events: 10_000,
+            max_nodes: 5_000,
+            max_total_scalar_bytes: MAX_SIDECAR_BYTES,
+            max_anchors: 0,
+            max_aliases: 0,
+            max_recorded_anchor_events: 0,
+            max_recorded_anchor_bytes: 0,
+            max_merge_keys: 0,
+            max_inclusion_depth: 0,
+        },
+        alias_limits: serde_saphyr::alias_limits! {
+            max_total_replayed_events: 0,
+            max_replay_stack_depth: 0,
+            max_alias_expansions_per_anchor: 0,
+        },
+    }
+}
+
+/// Returns the locked `serde-saphyr` serialization options for asset sidecar files.
+///
+/// Produces deterministic 2-space indented YAML with literal block scalars for multiline strings,
+/// no unexpected single-line wrapping, and defensive YAML 1.1 trap quoting.
+#[must_use]
+pub fn sidecar_serializer_options() -> serde_saphyr::SerializerOptions {
+    serde_saphyr::ser_options! {
+        indent_step: 2,
+        compact_list_indent: false,
+        prefer_block_scalars: true,
+        folded_wrap_chars: usize::MAX,
+        yaml_12: false,
+    }
+}
+
+/// Parses and validates an [`AssetMeta`] from strict YAML 1.2 sidecar content.
+///
+/// Enforces the 64 KiB byte cap, strict YAML 1.2 options (no anchors, aliases, merge keys,
+/// duplicate keys, or non-finite floats), and focal point bounds `0.0..=1.0`.
+pub fn parse_sidecar_yaml(raw: &str) -> Result<AssetMeta, MediaError> {
+    if raw.len() > MAX_SIDECAR_BYTES {
+        return Err(MediaError::SidecarParse(format!(
+            "sidecar YAML size ({} bytes) exceeds maximum allowed ({MAX_SIDECAR_BYTES} bytes)",
+            raw.len()
+        )));
+    }
+
+    let cleaned = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+    let meta: AssetMeta = serde_saphyr::from_str_with_options(cleaned, sidecar_parse_options())
+        .map_err(|err| MediaError::SidecarParse(err.to_string()))?;
+
+    meta.validate()?;
+    Ok(meta)
+}
+
+/// Serializes an [`AssetMeta`] into deterministic LF-terminated YAML 1.2 sidecar text.
+pub fn serialize_sidecar_yaml(meta: &AssetMeta) -> Result<String, MediaError> {
+    meta.validate()?;
+
+    let mut rendered = serde_saphyr::to_string_with_options(meta, sidecar_serializer_options())
+        .map_err(|err| MediaError::SidecarSerialize(err.to_string()))?;
+
+    if rendered.contains('\r') {
+        rendered = rendered.replace("\r\n", "\n").replace('\r', "\n");
+    }
+    if !rendered.ends_with('\n') {
+        rendered.push('\n');
+    }
+    Ok(rendered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn sample_meta() -> AssetMeta {
+        let mut custom = IndexMap::new();
+        custom.insert("photographer".to_owned(), FieldValue::String("Ada Lovelace".to_owned()));
+        custom.insert("featured".to_owned(), FieldValue::Bool(true));
+        custom.insert("rating".to_owned(), FieldValue::Integer(5));
+        custom.insert(
+            "tags".to_owned(),
+            FieldValue::List(vec![
+                FieldValue::String("hero".to_owned()),
+                FieldValue::String("NO".to_owned()),
+            ]),
+        );
+
+        AssetMeta {
+            alt: Some("Mountain sunrise over alpine ridge".to_owned()),
+            caption: Some("Captured at dawn.".to_owned()),
+            credit: Some("Stoke Studio".to_owned()),
+            focal_point: [0.25, 0.75],
+            width: Some(1920),
+            height: Some(1080),
+            mime: "image/jpeg".to_owned(),
+            bytes: 245_120,
+            content_hash: Some("a".repeat(64)),
+            updated_at: Some(Utc.with_ymd_and_hms(2026, 6, 15, 12, 30, 0).unwrap()),
+            custom,
+        }
+    }
+
+    #[test]
+    fn sidecar_path_maps_root_and_nested_paths() {
+        assert_eq!(sidecar_path_for("cover.jpg").unwrap(), ".meta/cover.jpg.yaml");
+        assert_eq!(
+            sidecar_path_for("heroes/cover.jpg").unwrap(),
+            "heroes/.meta/cover.jpg.yaml"
+        );
+        assert_eq!(
+            sidecar_path_for("a/b/c/photo.png").unwrap(),
+            "a/b/c/.meta/photo.png.yaml"
+        );
+        assert_eq!(
+            sidecar_path_for("./heroes/./cover.jpg").unwrap(),
+            "heroes/.meta/cover.jpg.yaml"
+        );
+    }
+
+    #[test]
+    fn sidecar_path_rejects_unsafe_and_reserved_paths() {
+        for bad in [
+            "",
+            ".",
+            "./.",
+            "/etc/passwd",
+            "heroes/",
+            "../escape.png",
+            "heroes/../escape.png",
+            r"heroes\cover.jpg",
+            "C:/cover.jpg",
+            "heroes/foo:bar.jpg",
+            "heroes/bad\0.jpg",
+            "heroes/bad\n.jpg",
+            ".meta/cover.jpg.yaml",
+            "heroes/.meta/cover.jpg.yaml",
+            ".tmp.1234",
+            "heroes/.stoke-tmp-abc",
+            "heroes/.laravel-storage-xyz",
+        ] {
+            assert!(
+                matches!(sidecar_path_for(bad), Err(MediaError::InvalidPath(_))),
+                "expected InvalidPath for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn detects_sidecar_paths() {
+        assert!(is_sidecar_path(".meta/cover.jpg.yaml"));
+        assert!(is_sidecar_path("heroes/.meta/cover.jpg.yaml"));
+        assert!(is_sidecar_path("a/b/.meta/c.png.yaml"));
+        assert!(!is_sidecar_path("heroes/cover.jpg"));
+        assert!(!is_sidecar_path("heroes/metadata/cover.jpg"));
+        assert!(!is_sidecar_path("heroes/.metadata/cover.jpg"));
+    }
+
+    #[test]
+    fn yaml_round_trip_is_deterministic_and_stoke_core_compatible() {
+        let meta = sample_meta();
+        let yaml_a = serialize_sidecar_yaml(&meta).unwrap();
+        let yaml_b = serialize_sidecar_yaml(&meta).unwrap();
+        assert_eq!(yaml_a, yaml_b);
+        assert!(!yaml_a.contains('\r'));
+        assert!(yaml_a.ends_with('\n'));
+        // Must emit `mime_type:` for `stoke-core` compatibility.
+        assert!(yaml_a.contains("mime_type: image/jpeg"));
+        assert!(!yaml_a.contains("\nmime:"));
+
+        let parsed = parse_sidecar_yaml(&yaml_a).unwrap();
+        assert_eq!(parsed, meta);
+
+        // Verify `stoke-core` YAML 1.2 options parse our emitted sidecar identically.
+        let as_json: serde_json::Value =
+            serde_saphyr::from_str_with_options(&yaml_a, stoke_core::models::model_yaml_options())
+                .unwrap();
+        assert_eq!(as_json["mime_type"], "image/jpeg");
+        assert_eq!(as_json["alt"], "Mountain sunrise over alpine ridge");
+        assert_eq!(as_json["width"], 1920);
+        assert_eq!(as_json["height"], 1080);
+    }
+
+    #[test]
+    fn accepts_legacy_mime_alias_and_default_focal_point() {
+        let legacy_yaml = "mime: image/png\nbytes: 1234\n";
+        let parsed = parse_sidecar_yaml(legacy_yaml).unwrap();
+        assert_eq!(parsed.mime, "image/png");
+        assert_eq!(parsed.bytes, 1234);
+        assert_eq!(parsed.focal_point, [0.5, 0.5]);
+        assert!(parsed.custom.is_empty());
+    }
+
+    #[test]
+    fn validates_focal_point_bounds() {
+        assert!(validate_focal_point([0.0, 0.0]).is_ok());
+        assert!(validate_focal_point([1.0, 1.0]).is_ok());
+        assert!(validate_focal_point([0.5, 0.5]).is_ok());
+
+        for bad in [
+            [-0.01, 0.5],
+            [0.5, 1.01],
+            [f32::NAN, 0.5],
+            [0.5, f32::INFINITY],
+            [f32::NEG_INFINITY, 0.5],
+        ] {
+            assert!(matches!(
+                validate_focal_point(bad),
+                Err(MediaError::InvalidFocalPoint { .. })
+            ));
+        }
+
+        let bad_yaml = "mime_type: image/png\nbytes: 100\nfocal_point:\n  - 1.5\n  - 0.5\n";
+        assert!(matches!(
+            parse_sidecar_yaml(bad_yaml),
+            Err(MediaError::InvalidFocalPoint { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_anchor_bombs_duplicate_keys_merge_keys_and_oversized_sidecars() {
+        let anchor_bomb = "\
+a: &a [\"lol\", \"lol\"]
+b: [*a, *a]
+mime_type: image/png
+bytes: 10
+";
+        assert!(matches!(
+            parse_sidecar_yaml(anchor_bomb),
+            Err(MediaError::SidecarParse(_))
+        ));
+
+        let dup_keys = "\
+mime_type: image/png
+mime_type: image/jpeg
+bytes: 10
+";
+        assert!(matches!(
+            parse_sidecar_yaml(dup_keys),
+            Err(MediaError::SidecarParse(_))
+        ));
+
+        let non_finite_focal = "\
+mime_type: image/png
+bytes: 10
+focal_point: [.nan, 0.5]
+";
+        assert!(matches!(
+            parse_sidecar_yaml(non_finite_focal),
+            Err(MediaError::SidecarParse(_) | MediaError::InvalidFocalPoint { .. })
+        ));
+
+        let non_finite_custom = "\
+mime_type: image/png
+bytes: 10
+custom:
+  bad_num: .inf
+";
+        assert!(matches!(
+            parse_sidecar_yaml(non_finite_custom),
+            Err(MediaError::SidecarParse(_))
+        ));
+
+        let merge_keys = "\
+base:
+  a: 1
+merged:
+  <<: { a: 1 }
+mime_type: image/png
+bytes: 10
+";
+        assert!(matches!(
+            parse_sidecar_yaml(merge_keys),
+            Err(MediaError::SidecarParse(_))
+        ));
+
+        let huge = format!("mime_type: image/png\nbytes: 10\nalt: \"{}\"\n", "x".repeat(MAX_SIDECAR_BYTES + 1));
+        assert!(matches!(
+            parse_sidecar_yaml(&huge),
+            Err(MediaError::SidecarParse(_))
+        ));
+    }
+
+    #[test]
+    fn update_patch_preserves_intrinsic_fields_and_is_atomic_on_error() {
+        let mut meta = sample_meta();
+        let original_width = meta.width;
+        let original_height = meta.height;
+        let original_mime = meta.mime.clone();
+        let original_bytes = meta.bytes;
+        let original_hash = meta.content_hash.clone();
+
+        // Invalid focal point leaves `meta` completely unchanged.
+        let bad_patch = AssetMetaUpdate::new()
+            .with_alt(Some("Should not apply"))
+            .with_focal_point([2.0, 0.5]);
+        assert!(matches!(
+            meta.apply_update(bad_patch),
+            Err(MediaError::InvalidFocalPoint { .. })
+        ));
+        assert_eq!(meta.alt.as_deref(), Some("Mountain sunrise over alpine ridge"));
+
+        // Valid patch updates editable fields and preserves intrinsic properties.
+        let mut new_custom = IndexMap::new();
+        new_custom.insert("license".to_owned(), FieldValue::String("CC-BY-4.0".to_owned()));
+        let patch = AssetMetaUpdate::new()
+            .with_alt(Some("Updated alt"))
+            .with_caption(None::<String>)
+            .with_focal_point([0.8, 0.2])
+            .with_custom(new_custom.clone());
+        meta.apply_update(patch).unwrap();
+
+        assert_eq!(meta.alt.as_deref(), Some("Updated alt"));
+        assert_eq!(meta.caption, None);
+        assert_eq!(meta.credit.as_deref(), Some("Stoke Studio"));
+        assert_eq!(meta.focal_point, [0.8, 0.2]);
+        assert_eq!(meta.custom, new_custom);
+        assert_eq!(meta.width, original_width);
+        assert_eq!(meta.height, original_height);
+        assert_eq!(meta.mime, original_mime);
+        assert_eq!(meta.bytes, original_bytes);
+        assert_eq!(meta.content_hash, original_hash);
+    }
+}

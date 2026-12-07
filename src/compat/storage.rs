@@ -16,10 +16,15 @@ use std::future::Future;
 use std::io::{self, Read as _};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
 
-use laravel::storage::{self, Bytes, Disk, NotFound};
+use laravel::storage::{self, Bytes, Disk, NotFound, TooLarge};
 use laravel::stream::TryStreamExt;
 use stoke_core::fs::{SafePath, SafePathError, atomic_write_bytes};
+use stoke_media::{
+    BoxFuture as MediaBoxFuture, MediaDisk, MediaError,
+    StoredObjectMeta as MediaStoredObjectMeta,
+};
 
 /// Boxed `Send` future alias used by object-safe [`StokeDisk`] methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -561,6 +566,117 @@ fn collect_files(
     Ok(())
 }
 
+/// Thin bridge adapting any [`StokeDisk`] (including [`LaravelStorageDisk`] / S3 inside booted
+/// Laravel Rust HTTP contexts) into a pure-Rust [`stoke_media::MediaDisk`].
+#[derive(Clone)]
+pub struct StokeDiskMediaAdapter {
+    inner: Arc<dyn StokeDisk>,
+}
+
+impl std::fmt::Debug for StokeDiskMediaAdapter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StokeDiskMediaAdapter").finish_non_exhaustive()
+    }
+}
+
+impl StokeDiskMediaAdapter {
+    /// Wraps an `Arc<dyn StokeDisk>` as a [`StokeDiskMediaAdapter`].
+    #[must_use]
+    pub fn new(inner: Arc<dyn StokeDisk>) -> Self {
+        Self { inner }
+    }
+
+    /// Returns a shared reference to the underlying [`StokeDisk`].
+    #[must_use]
+    pub fn inner(&self) -> &Arc<dyn StokeDisk> {
+        &self.inner
+    }
+}
+
+/// Convenience helper converting an `Arc<dyn StokeDisk>` into an `Arc<dyn MediaDisk>` for
+/// [`stoke_media::MediaService`].
+#[must_use]
+pub fn into_media_disk(disk: Arc<dyn StokeDisk>) -> Arc<dyn MediaDisk> {
+    Arc::new(StokeDiskMediaAdapter::new(disk))
+}
+
+fn map_storage_err(err: laravel::Error) -> MediaError {
+    MediaError::Storage(err.to_string())
+}
+
+fn map_read_err(err: laravel::Error, max_bytes: u64) -> MediaError {
+    if err.is::<TooLarge>() {
+        return MediaError::FileTooLarge {
+            size: max_bytes.saturating_add(1),
+            max_bytes,
+        };
+    }
+    map_storage_err(err)
+}
+
+impl MediaDisk for StokeDiskMediaAdapter {
+    fn put<'a>(&'a self, path: &'a str, bytes: Vec<u8>) -> MediaBoxFuture<'a, Result<(), MediaError>> {
+        Box::pin(async move { self.inner.put(path, bytes).await.map_err(map_storage_err) })
+    }
+
+    fn get_bytes<'a>(
+        &'a self,
+        path: &'a str,
+        max_bytes: u64,
+    ) -> MediaBoxFuture<'a, Result<Option<Vec<u8>>, MediaError>> {
+        Box::pin(async move {
+            self.inner
+                .get_bytes(path, max_bytes)
+                .await
+                .map(|opt| opt.map(|bytes| bytes.to_vec()))
+                .map_err(|err| map_read_err(err, max_bytes))
+        })
+    }
+
+    fn exists<'a>(&'a self, path: &'a str) -> MediaBoxFuture<'a, Result<bool, MediaError>> {
+        Box::pin(async move { self.inner.exists(path).await.map_err(map_storage_err) })
+    }
+
+    fn delete<'a>(&'a self, path: &'a str) -> MediaBoxFuture<'a, Result<(), MediaError>> {
+        Box::pin(async move { self.inner.delete(path).await.map_err(map_storage_err) })
+    }
+
+    fn list_files<'a>(
+        &'a self,
+        dir: &'a str,
+        recursive: bool,
+    ) -> MediaBoxFuture<'a, Result<Vec<String>, MediaError>> {
+        Box::pin(async move {
+            self.inner
+                .list_files(dir, recursive)
+                .await
+                .map_err(map_storage_err)
+        })
+    }
+
+    fn metadata<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> MediaBoxFuture<'a, Result<Option<MediaStoredObjectMeta>, MediaError>> {
+        Box::pin(async move {
+            self.inner
+                .metadata(path)
+                .await
+                .map(|opt| {
+                    opt.map(|meta| MediaStoredObjectMeta {
+                        size: meta.size,
+                        content_type: meta.content_type,
+                    })
+                })
+                .map_err(map_storage_err)
+        })
+    }
+
+    fn public_url<'a>(&'a self, path: &'a str) -> MediaBoxFuture<'a, Result<String, MediaError>> {
+        Box::pin(async move { self.inner.public_url(path).await.map_err(map_storage_err) })
+    }
+}
+
 fn guess_content_type(path: &str) -> Option<&'static str> {
     let ext = Path::new(path)
         .extension()
@@ -584,5 +700,77 @@ fn guess_content_type(path: &str) -> Option<&'static str> {
         "webp" => Some("image/webp"),
         "xml" => Some("application/xml"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stoke_core::config::MediaConfig;
+    use stoke_media::{AssetMetaUpdate, MediaService};
+    use tempfile::TempDir;
+
+    /// Minimal valid 1x1 RGBA PNG header + payload readable by `imagesize`.
+    const TINY_PNG: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, // PNG signature
+        0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R', // IHDR chunk
+        0x00, 0x00, 0x00, 0x01, // width = 1
+        0x00, 0x00, 0x00, 0x01, // height = 1
+        0x08, 0x06, 0x00, 0x00, 0x00, // 8-bit RGBA
+        0x1F, 0x15, 0xC4, 0x89, // IHDR CRC
+        0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', // IEND chunk
+        0xAE, 0x42, 0x60, 0x82, // IEND CRC
+    ];
+
+    #[tokio::test]
+    async fn stoke_disk_media_adapter_round_trips_media_service_operations() {
+        let dir = TempDir::new().expect("temp dir");
+        let stoke_disk: Arc<dyn StokeDisk> = Arc::new(
+            LocalFsDisk::new(dir.path()).with_url_prefix("/assets"),
+        );
+        let media_disk = into_media_disk(stoke_disk);
+        let service = MediaService::new("public", media_disk, MediaConfig::default());
+
+        let uploaded = service
+            .upload("heroes/pixel.png", TINY_PNG.to_vec(), Some("image/png"))
+            .await
+            .expect("upload via StokeDiskMediaAdapter");
+        assert_eq!(uploaded.path, "heroes/pixel.png");
+        assert_eq!(uploaded.url, "/assets/heroes/pixel.png");
+        let meta = uploaded.meta.expect("sidecar meta");
+        assert_eq!(meta.width, Some(1));
+        assert_eq!(meta.height, Some(1));
+        assert_eq!(meta.mime, "image/png");
+
+        let updated = service
+            .update_meta(
+                "heroes/pixel.png",
+                AssetMetaUpdate::default()
+                    .with_alt(Some("Hero pixel"))
+                    .with_focal_point([0.25, 0.75]),
+            )
+            .await
+            .expect("update meta");
+        assert_eq!(updated.alt.as_deref(), Some("Hero pixel"));
+        assert_eq!(updated.focal_point, [0.25, 0.75]);
+
+        let listed = service
+            .list_folder("heroes", false)
+            .await
+            .expect("list folder");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].path, "heroes/pixel.png");
+
+        service
+            .delete("heroes/pixel.png", None, false)
+            .await
+            .expect("delete asset");
+        assert!(
+            service
+                .get_meta("heroes/pixel.png")
+                .await
+                .expect("get_meta after delete")
+                .is_none()
+        );
     }
 }
