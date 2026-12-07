@@ -2240,6 +2240,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "imagesize"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65b27460c2c92b037f3f94c538ed9a3342f3fdf923606781629ccb35f82d042a"
+
+[[package]]
 name = "indexmap"
 version = "2.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4751,6 +4757,7 @@ dependencies = [
  "stoke-mcp",
  "stoke-media",
  "stoke-templates",
+ "tempfile",
  "tokio",
 ]
 
@@ -4790,10 +4797,36 @@ version = "0.1.0"
 [[package]]
 name = "stoke-media"
 version = "0.1.0"
+dependencies = [
+ "blake3",
+ "chrono",
+ "imagesize",
+ "indexmap",
+ "serde",
+ "serde-saphyr",
+ "serde_json",
+ "stoke-core",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
 
 [[package]]
 name = "stoke-templates"
 version = "0.1.0"
+dependencies = [
+ "chrono",
+ "indexmap",
+ "minijinja",
+ "serde",
+ "serde_json",
+ "stoke-core",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
 
 [[package]]
 name = "string_cache"

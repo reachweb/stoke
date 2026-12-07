@@ -6,3 +6,15 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+chrono.workspace = true
+indexmap.workspace = true
+minijinja.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+stoke-core.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true

@@ -1,5 +1,15 @@
-//! CMS-owned MiniJinja template engine, Data Cascade, filters, SEO helpers, and template linting.
+//! CMS-owned MiniJinja template engine, Data Cascade, URI router, filters, SEO helpers, and
+//! template linting.
+//!
+//! Pure Rust crate with zero dependency on `laravel-rust`.
 
+pub mod cascade;
+pub mod router;
+
+pub use cascade::{CascadeRequest, DataCascade, ResolvedNavNode, augmented_value_to_json};
+pub use router::{CustomRoute, RouteMatch, SiteRouter, entry_template_candidates, select_template};
+
+/// Crate version identifier for diagnostics.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg(test)]
