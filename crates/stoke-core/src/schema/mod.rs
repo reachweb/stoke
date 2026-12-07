@@ -6,6 +6,7 @@ pub mod condition;
 pub mod element;
 pub mod field_value;
 pub mod fieldset;
+pub mod json_schema;
 
 pub use blueprint::{
     Blueprint, BlueprintError, BlueprintFieldEntry, BlueprintRegistry, BlueprintSection,
@@ -21,3 +22,6 @@ pub use field_value::{
     from_json_with_spec, markdown_to_bard_nodes,
 };
 pub use fieldset::Fieldset;
+pub use json_schema::{
+    GraphSchemaHints, compile_blueprint_to_json_schema, generate_example_frontmatter_yaml,
+};
