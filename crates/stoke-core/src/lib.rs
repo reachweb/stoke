@@ -1,5 +1,6 @@
 //! Core flat-file CMS engine, schema definitions, safe filesystem primitives, and configuration.
 
+pub mod augment;
 pub mod codec;
 pub mod config;
 pub mod fs;
@@ -7,6 +8,7 @@ pub mod loader;
 pub mod models;
 pub mod query;
 pub mod schema;
+pub mod search;
 pub mod store;
 pub mod validation;
 
