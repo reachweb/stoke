@@ -4,6 +4,7 @@ pub mod codec;
 pub mod config;
 pub mod fs;
 pub mod schema;
+pub mod validation;
 
 /// Crate version identifier for smoke diagnostics.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
