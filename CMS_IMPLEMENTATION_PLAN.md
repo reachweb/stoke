@@ -14,12 +14,12 @@ Update counts and statuses as tasks are completed. Pick the first unchecked task
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | **Phase 0** | Project Setup, Workspace Architecture & Laravel Rust Beta Validation | `2R + 6T` | 8 | `8 / 8` | `Complete` |
 | **Phase 1** | Core Flat-File Content Engine, Blueprints, Validator & Query Builder | `1R + 10T` | 11 | `11 / 11` | `Complete` |
-| **Phase 2** | Templating, Public Routing, Media Pipeline & SEO | `2R + 9T` | 11 | `0 / 11` | `Not Started` |
+| **Phase 2** | Templating, Public Routing, Media Pipeline & SEO | `2R + 9T` | 11 | `4 / 11` | `In Progress` |
 | **Phase 3** | Embedded Rust MCP Server (`stdio` + Streamable HTTP) & Agent Skills | `1R + 8T` | 9 | `0 / 9` | `Not Started` |
 | **Phase 4** | Control Panel Design System & Authoring MVP | `1R + 11T` | 12 | `0 / 12` | `Not Started` |
 | **Phase 5** | Split-Screen Live Preview (Reverb), Durable Workflows, Git & Polish | `1R + 8T` | 9 | `0 / 9` | `Not Started` |
 | **Phase 6** | End-to-End Agent Benchmark, Security Hardening & Production Readiness | `1R + 5T` | 6 | `0 / 6` | `Not Started` |
-| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`19 / 66`** | **`In Progress`** |
+| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`23 / 66`** | **`In Progress`** |
 
 ---
 
@@ -1268,7 +1268,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
 
 ### Phase 2: Templating, Public Routing, Media Pipeline & SEO (11 Tasks: 2 Research + 9 Build)
 
-- [ ] **R2.1 — [Research] Spike MiniJinja `Object` Trait Lazy Augmentation & Template Sandboxing Limits**
+- [x] **R2.1 — [Research] Spike MiniJinja `Object` Trait Lazy Augmentation & Template Sandboxing Limits**
   - **Depends on:** T1.10
   - **Files:** `docs/research/R2.1_minijinja_lazy_object_spike.md`
   - **Steps:**
@@ -1277,7 +1277,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Verify how `render_blocks()` safely resolves dynamic `templates/blocks/{type}.html` partials without allowing template path traversal.
   - **Verification:** `docs/research/R2.1_minijinja_lazy_object_spike.md` contains benchmark comparisons (lazy vs eager) and a verified `LazyEntry` trait design.
 
-- [ ] **R2.2 — [Research] Evaluate Pure-Rust Image Encoding (`fast_image_resize`, `image-webp`/`zenwebp`, `ravif`) & 2026 SEO/JSON-LD Rules**
+- [x] **R2.2 — [Research] Evaluate Pure-Rust Image Encoding (`fast_image_resize`, `image-webp`/`zenwebp`, `ravif`) & 2026 SEO/JSON-LD Rules**
   - **Depends on:** T0.3
   - **Files:** `docs/research/R2.2_media_pipeline_and_seo_spec.md`
   - **Steps:**
@@ -1286,7 +1286,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Audit Ghost CMS defaults and current 2026 Google Rich Results structured data guidelines (`WebSite`, `Article`/`BlogPosting`, `BreadcrumbList`, excluding deprecated FAQ rich results, `og:image` 1200×630 rules, and multi-site `hreflang` reciprocal link rules).
   - **Verification:** `docs/research/R2.2_media_pipeline_and_seo_spec.md` locks exact encoder crate choices, `ravif` speed/memory presets, and JSON-LD schema templates.
 
-- [ ] **T2.1 — Build Data Cascade Resolver & URI Pattern Router (Collections, Trees, Taxonomies, Multi-Site)**
+- [x] **T2.1 — Build Data Cascade Resolver & URI Pattern Router (Collections, Trees, Taxonomies, Multi-Site)**
   - **Depends on:** T1.9, T1.10
   - **Files:** `crates/stoke-templates/src/cascade.rs`, `crates/stoke-templates/src/router.rs`, `crates/stoke-templates/src/lib.rs`
   - **Steps:**
@@ -1323,7 +1323,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     4. Support authenticated preview token override (`?preview_token=...` or `/cp/preview/{token}`) merging an in-memory transient `Entry` overlay without touching disk.
   - **Verification:** `cargo test --test public_delivery` verifies 200 HTML rendering, 404 on unknown/draft URIs for anonymous visitors, and 200 on draft preview with valid signed token.
 
-- [ ] **T2.5 — Implement Asset Disk Manager, Sidecar YAML Metadata & Focal Point Model**
+- [x] **T2.5 — Implement Asset Disk Manager, Sidecar YAML Metadata & Focal Point Model**
   - **Depends on:** T0.3, T0.5, T1.7
   - **Files:** `crates/stoke-media/src/disk.rs`, `crates/stoke-media/src/metadata.rs`, `crates/stoke-media/src/lib.rs`
   - **Steps:**
