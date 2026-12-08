@@ -7,7 +7,10 @@ pub mod cascade;
 pub mod router;
 
 pub use cascade::{CascadeRequest, DataCascade, ResolvedNavNode, augmented_value_to_json};
-pub use router::{CustomRoute, RouteMatch, SiteRouter, entry_template_candidates, select_template};
+pub use router::{
+    CustomRoute, RouteMatch, SiteRouter, entry_template_candidates,
+    entry_template_candidates_in_graph, select_template,
+};
 
 /// Crate version identifier for diagnostics.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

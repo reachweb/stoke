@@ -28,6 +28,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -41,8 +42,8 @@ use stoke_core::schema::FieldValue;
 use stoke_core::store::{ContentGraph, normalize_uri};
 
 use crate::router::{
-    RouteMatch, entry_template_candidates, normalize_host, normalize_request_path,
-    normalize_safe_template_path,
+    RouteMatch, entry_template_candidates_in_graph, is_entry_visible, normalize_host,
+    normalize_request_path, normalize_safe_template_path,
 };
 
 /// Maximum number of query parameters retained after sanitization.
@@ -72,6 +73,9 @@ const PROTECTED_NAMESPACE_KEYS: &[&str] = &[
     "entry",
     "request",
 ];
+
+/// System routing keys on `site` that `content/globals/site.yaml` cannot overwrite.
+const PROTECTED_SITE_CONFIG_KEYS: &[&str] = &["handle", "url_prefix", "default", "fallback_site"];
 
 /// Entry identity/system keys that are never inherited from ancestor tree entries during Layer 5
 /// promotion (each entry owns its own identity metadata in Layer 6).
@@ -173,6 +177,9 @@ pub struct DataCascade {
 
 impl DataCascade {
     /// Assembles the full 7-layer Data Cascade for `resolved` using default [`Augmenter`] settings.
+    ///
+    /// Navigation items pointing to draft or future-dated entries are omitted from public renders
+    /// unless `resolved` itself matched an unpublished/future preview entry.
     #[must_use]
     pub fn assemble(
         graph: &ContentGraph,
@@ -189,6 +196,23 @@ impl DataCascade {
         augmenter: &Augmenter<'_>,
         resolved: &RouteMatch,
         request: &CascadeRequest,
+    ) -> Self {
+        let now = Utc::now();
+        let include_drafts = matches!(
+            resolved,
+            RouteMatch::Entry { entry, .. } if !is_entry_visible(entry, false, now)
+        );
+        Self::assemble_with_options(augmenter, resolved, request, include_drafts, now)
+    }
+
+    /// Assembles the full 7-layer Data Cascade with explicit draft-visibility and clock settings.
+    #[must_use]
+    pub fn assemble_with_options(
+        augmenter: &Augmenter<'_>,
+        resolved: &RouteMatch,
+        request: &CascadeRequest,
+        include_drafts: bool,
+        now: DateTime<Utc>,
     ) -> Self {
         let graph = augmenter.graph;
         let site = resolved.site();
@@ -224,7 +248,7 @@ impl DataCascade {
         if let Some(site_global) = globals_by_handle.get("site") {
             promote_json_map(&mut variables, site_global);
             for (k, v) in site_global {
-                if k == "handle" {
+                if PROTECTED_SITE_CONFIG_KEYS.contains(&k.as_str()) {
                     continue;
                 }
                 site_obj.insert(k.clone(), v.clone());
@@ -235,7 +259,14 @@ impl DataCascade {
         // ---------------------------------------------------------------------
         // Layer 3: `nav` handles (with site fallback inheritance)
         // ---------------------------------------------------------------------
-        let nav_obj = collect_resolved_navs(graph, &site_chain, site, resolved.matched_path());
+        let nav_obj = collect_resolved_navs(
+            graph,
+            &site_chain,
+            site,
+            resolved.matched_path(),
+            include_drafts,
+            now,
+        );
         variables.insert("nav".to_owned(), Value::Object(nav_obj.clone()));
         variables.insert("navs".to_owned(), Value::Object(nav_obj));
 
@@ -288,11 +319,7 @@ impl DataCascade {
                 promote_term_fields(&mut variables, term);
             }
             RouteMatch::Custom { route, params, .. } => {
-                for (k, v) in &route.data {
-                    if !is_protected_namespace_key(k) {
-                        variables.insert(k.clone(), v.clone());
-                    }
-                }
+                promote_json_map(&mut variables, &route.data.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
                 let params_map: Map<String, Value> = params
                     .iter()
                     .map(|(k, v)| (k.clone(), Value::String(v.clone())))
@@ -309,13 +336,15 @@ impl DataCascade {
         // Layer 5 & Layer 6: Ancestor tree entries + Augmented `entry`
         // ---------------------------------------------------------------------
         if let RouteMatch::Entry { entry, .. } = resolved {
-            // Layer 5: Ancestor tree entries (root -> direct parent)
+            // Layer 5: Ancestor tree entries (root -> direct parent) using shallow depth
+            // to avoid exponential transitive relation hydration on deep page trees.
             let ancestor_entries = collect_ancestor_entries(graph, entry);
+            let ancestor_augmenter = augmenter.clone().with_max_depth(augmenter.max_depth.min(1));
             let mut ancestor_values = Vec::with_capacity(ancestor_entries.len());
 
             for ancestor in &ancestor_entries {
-                let ancestor_aug = augmenter.augment(ancestor);
-                let ancestor_summary = augmenter.entry_summary(ancestor, false);
+                let ancestor_aug = ancestor_augmenter.augment(ancestor);
+                let ancestor_summary = ancestor_augmenter.entry_summary(ancestor, false);
                 ancestor_values.push(build_ancestor_value(&ancestor_summary, &ancestor_aug));
 
                 // Promote non-null ancestor fields in root -> direct-parent order so closer
@@ -327,15 +356,7 @@ impl DataCascade {
                     {
                         continue;
                     }
-                    if k == "layout" {
-                        if let AugmentedValue::String(raw_layout) = v
-                            && let Some(safe) = normalize_safe_template_path(raw_layout)
-                        {
-                            variables.insert("layout".to_owned(), Value::String(safe));
-                        }
-                        continue;
-                    }
-                    variables.insert(k.clone(), augmented_value_to_json(v));
+                    promote_safe_field(&mut variables, k, augmented_value_to_json(v));
                 }
             }
             variables.insert("ancestors".to_owned(), Value::Array(ancestor_values));
@@ -357,23 +378,7 @@ impl DataCascade {
                 if matches!(aug_val, AugmentedValue::Null) && !entry.data.contains_key(k) {
                     continue;
                 }
-                if k == "template" {
-                    if let AugmentedValue::String(raw_tpl) = aug_val
-                        && let Some(safe) = normalize_safe_template_path(raw_tpl)
-                    {
-                        variables.insert("template".to_owned(), Value::String(safe));
-                    }
-                    continue;
-                }
-                if k == "layout" {
-                    if let AugmentedValue::String(raw_layout) = aug_val
-                        && let Some(safe) = normalize_safe_template_path(raw_layout)
-                    {
-                        variables.insert("layout".to_owned(), Value::String(safe));
-                    }
-                    continue;
-                }
-                variables.insert(k.clone(), augmented_value_to_json(aug_val));
+                promote_safe_field(&mut variables, k, augmented_value_to_json(aug_val));
             }
 
             // Promote core entry metadata to top-level.
@@ -418,7 +423,8 @@ impl DataCascade {
         request: &CascadeRequest,
     ) -> Self {
         let collection = graph.collections.get(&entry.collection).cloned();
-        let template_candidates = entry_template_candidates(entry, collection.as_deref());
+        let template_candidates =
+            entry_template_candidates_in_graph(graph, entry, collection.as_deref());
         let template = template_candidates
             .first()
             .cloned()
@@ -576,6 +582,8 @@ fn collect_resolved_navs(
     site_chain: &[String],
     site: &SiteConfig,
     matched_path: &str,
+    include_drafts: bool,
+    now: DateTime<Utc>,
 ) -> Map<String, Value> {
     let chain_set: HashSet<&str> = site_chain.iter().map(String::as_str).collect();
     let mut handles: BTreeSet<&str> = BTreeSet::new();
@@ -595,7 +603,9 @@ fn collect_resolved_navs(
                 let resolved_nodes: Vec<ResolvedNavNode> = nav_tree
                     .tree
                     .iter()
-                    .map(|node| resolve_nav_node(graph, site, node, matched_path, 0))
+                    .filter_map(|node| {
+                        resolve_nav_node(graph, site, node, matched_path, include_drafts, now, 0)
+                    })
                     .collect();
                 let val = serde_json::to_value(&resolved_nodes).unwrap_or(Value::Array(Vec::new()));
                 nav_map.insert(handle.to_owned(), val);
@@ -611,14 +621,26 @@ fn resolve_nav_node(
     site: &SiteConfig,
     node: &NavNode,
     matched_path: &str,
+    include_drafts: bool,
+    now: DateTime<Utc>,
     depth: usize,
-) -> ResolvedNavNode {
-    let resolved_url = node
-        .entry_id
-        .as_deref()
-        .and_then(|id| graph.entry(id))
-        .and_then(|entry| entry.uri.clone())
-        .or_else(|| node.url.clone());
+) -> Option<ResolvedNavNode> {
+    let resolved_url = if let Some(id) = node.entry_id.as_deref() {
+        if let Some(entry) = graph.entry(id) {
+            if !is_entry_visible(entry, include_drafts, now) {
+                return None;
+            }
+            entry
+                .uri
+                .as_deref()
+                .map(|uri| prefix_site_url(&site.url_prefix, uri))
+                .or_else(|| node.url.clone())
+        } else {
+            node.url.clone()
+        }
+    } else {
+        node.url.clone()
+    };
 
     let is_current = resolved_url
         .as_deref()
@@ -627,7 +649,17 @@ fn resolve_nav_node(
     let children = if depth < MAX_NAV_DEPTH {
         node.children
             .iter()
-            .map(|child| resolve_nav_node(graph, site, child, matched_path, depth + 1))
+            .filter_map(|child| {
+                resolve_nav_node(
+                    graph,
+                    site,
+                    child,
+                    matched_path,
+                    include_drafts,
+                    now,
+                    depth + 1,
+                )
+            })
             .collect()
     } else {
         Vec::new()
@@ -641,7 +673,7 @@ fn resolve_nav_node(
         .map(|(k, v)| (k.clone(), field_value_to_json(v)))
         .collect();
 
-    ResolvedNavNode {
+    Some(ResolvedNavNode {
         id: node.id.clone(),
         title: node.title.clone(),
         url: resolved_url,
@@ -651,6 +683,18 @@ fn resolve_nav_node(
         is_current,
         is_parent,
         children,
+    })
+}
+
+fn prefix_site_url(site_url_prefix: &str, entry_uri: &str) -> String {
+    let normalized_prefix = normalize_uri(site_url_prefix);
+    let normalized_uri = normalize_uri(entry_uri);
+    if normalized_prefix == "/" {
+        normalized_uri
+    } else if normalized_uri == "/" {
+        normalized_prefix
+    } else {
+        format!("{normalized_prefix}{normalized_uri}")
     }
 }
 
@@ -787,7 +831,7 @@ fn build_term_value(term: &Term) -> Value {
 fn promote_term_fields(variables: &mut IndexMap<String, Value>, term: &Term) {
     for (k, fv) in &term.data {
         if !is_protected_namespace_key(k) {
-            variables.insert(k.clone(), field_value_to_json(fv));
+            promote_safe_field(variables, k, field_value_to_json(fv));
         }
     }
     variables.insert("id".to_owned(), Value::String(term.id.clone()));
@@ -1029,9 +1073,23 @@ fn promote_core_entry_metadata(variables: &mut IndexMap<String, Value>, aug: &Au
 fn promote_json_map(variables: &mut IndexMap<String, Value>, source: &Map<String, Value>) {
     for (k, v) in source {
         if !is_protected_namespace_key(k) {
-            variables.insert(k.clone(), v.clone());
+            promote_safe_field(variables, k, v.clone());
         }
     }
+}
+
+/// Inserts a promoted cascade variable while enforcing safe relative template-path validation
+/// whenever any layer sets `"template"` or `"layout"`.
+fn promote_safe_field(variables: &mut IndexMap<String, Value>, key: &str, value: Value) {
+    if key == "template" || key == "layout" {
+        if let Value::String(raw_path) = value
+            && let Some(safe) = normalize_safe_template_path(&raw_path)
+        {
+            variables.insert(key.to_owned(), Value::String(safe));
+        }
+        return;
+    }
+    variables.insert(key.to_owned(), value);
 }
 
 fn is_protected_namespace_key(key: &str) -> bool {
@@ -1175,7 +1233,11 @@ fn sanitize_query_map(input: &IndexMap<String, String>) -> IndexMap<String, Stri
 }
 
 fn sanitize_query_pair(raw_key: &str, raw_val: &str) -> Option<(String, String)> {
-    let clean_key = strip_control_chars_and_truncate(raw_key.trim(), MAX_QUERY_PARAM_BYTES);
+    let clean_key: String = raw_key
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
     if !is_valid_query_key(&clean_key) {
         return None;
     }
@@ -1710,5 +1772,117 @@ tree:
             not_found_cascade.get("request").unwrap()["matched_path"],
             "/missing"
         );
+    }
+
+    #[tokio::test]
+    async fn sanitizes_templates_protects_site_keys_filters_draft_nav_and_rejects_huge_query_keys() {
+        let dir = TempDir::new().unwrap();
+        let config_yaml = r#"
+sites:
+  - handle: en
+    name: English
+    locale: en
+    url_prefix: /
+    url: https://example.com
+    default: true
+  - handle: fr
+    name: French
+    locale: fr
+    url_prefix: /fr
+    url: https://example.com
+    fallback_site: en
+"#;
+        let config = StokeConfig::load_from_str(config_yaml).unwrap();
+
+        write_file(
+            dir.path(),
+            "content/collections/pages/collection.yaml",
+            "title: Pages\nroute: /{slug}\nlayout: layouts/base.html\n",
+        );
+        write_file(
+            dir.path(),
+            "content/collections/pages/en/about.md",
+            "---\nid: page_about\ntitle: About\nslug: about\nstatus: published\n---\nAbout",
+        );
+        write_file(
+            dir.path(),
+            "content/collections/pages/en/secret.md",
+            "---\nid: page_secret\ntitle: Secret Draft\nslug: secret\nstatus: draft\n---\nSecret",
+        );
+        write_file(
+            dir.path(),
+            "content/taxonomies/tags/taxonomy.yaml",
+            "title: Tags\nroute: /tags/{slug}\nlayout: layouts/tags.html\n",
+        );
+        write_file(
+            dir.path(),
+            "content/taxonomies/tags/rust.yaml",
+            "id: tag_rust\ntitle: Rust\nlayout: ../../../etc/passwd\ntemplate: ../evil.html\n",
+        );
+        // Attempt to overwrite protected `site` routing keys and inject unsafe `layout` via global.
+        write_file(
+            dir.path(),
+            "content/globals/site.yaml",
+            "handle: hijacked\nurl_prefix: /evil\ndefault: false\nfallback_site: evil\nlayout: ../bad_global.html\ntagline: Safe Tagline\n",
+        );
+        write_file(
+            dir.path(),
+            "content/trees/navigations/main.yaml",
+            r#"
+title: Main Nav
+tree:
+  - id: nav_about
+    title: About
+    entry_id: page_about
+  - id: nav_secret
+    title: Secret Draft
+    entry_id: page_secret
+"#,
+        );
+
+        let graph = ContentGraph::build(dir.path(), config).await.unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+
+        // 1. Public `/fr/about`: protected `site` keys untouched, draft nav item omitted, and
+        //    published nav URL is prefixed with `/fr`.
+        let fr_match = SiteRouter::resolve_at(&graph, "example.com", "/fr/about", false, now);
+        let fr_req = CascadeRequest::from_uri("example.com", "/fr/about");
+        let fr_cascade = DataCascade::assemble_with_options(
+            &Augmenter::new(&graph),
+            &fr_match,
+            &fr_req,
+            false,
+            now,
+        );
+        let site_obj = fr_cascade.get("site").unwrap();
+        assert_eq!(site_obj["handle"], "fr");
+        assert_eq!(site_obj["url_prefix"], "/fr");
+        assert_eq!(site_obj["default"], false);
+        assert_eq!(site_obj["fallback_site"], "en");
+        assert_eq!(site_obj["tagline"], "Safe Tagline");
+        assert_eq!(fr_cascade.get("layout").unwrap(), "layouts/base.html");
+
+        let nav_main = fr_cascade.get("nav").unwrap()["main"].as_array().unwrap();
+        assert_eq!(nav_main.len(), 1, "draft nav entry must be omitted on public cascade");
+        assert_eq!(nav_main[0]["url"], "/fr/about");
+        assert_eq!(nav_main[0]["is_current"], true);
+
+        // 2. Term with traversal `layout`/`template` does NOT overwrite safe layout/template.
+        let term_match = SiteRouter::resolve_at(&graph, "example.com", "/tags/rust", false, now);
+        let term_cascade = DataCascade::assemble(
+            &graph,
+            &term_match,
+            &CascadeRequest::from_uri("example.com", "/tags/rust"),
+        );
+        assert_eq!(term_cascade.get("layout").unwrap(), "layouts/tags.html");
+        assert_eq!(term_cascade.get("template").unwrap(), "tags/show.html");
+
+        // 3. Oversized query key (> MAX_QUERY_PARAM_BYTES) is rejected, not truncated.
+        let mut q = IndexMap::new();
+        q.insert("k".repeat(MAX_QUERY_PARAM_BYTES + 10), "val".to_owned());
+        q.insert("ok".to_owned(), "yes".to_owned());
+        let req = CascadeRequest::new("example.com", "/about", q);
+        assert_eq!(req.query_params.len(), 1);
+        assert_eq!(req.query_params.get("ok").map(String::as_str), Some("yes"));
     }
 }

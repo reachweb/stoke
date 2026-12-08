@@ -12,7 +12,6 @@
 //! 5. **Custom route overrides** (exact or `{param}` segment-capturing routes).
 //! 6. **404 Not Found** (`errors/404.html` -> `404.html`).
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -334,14 +333,21 @@ impl SiteRouter {
         // 1. Exact `entries_by_uri` match (primary site -> fallback_site chain).
         for (idx, candidate_site) in site_chain.iter().enumerate() {
             if let Some(entry) = graph.entry_by_uri(candidate_site, &local_path) {
+                let collection = graph.collections.get(&entry.collection).cloned();
+                if let Some(col) = collection.as_deref()
+                    && !collection_allows_site(col, &site.handle)
+                {
+                    continue;
+                }
+
                 if !is_entry_visible(entry, include_drafts, now) {
                     // An unpublished/future entry exists at this exact URI; do not leak a fallback
                     // site's entry or fall through to an archive/custom route.
                     return not_found_match(site, local_path);
                 }
 
-                let collection = graph.collections.get(&entry.collection).cloned();
-                let template_candidates = entry_template_candidates(entry, collection.as_deref());
+                let template_candidates =
+                    entry_template_candidates_in_graph(graph, entry, collection.as_deref());
                 let template = template_candidates
                     .first()
                     .cloned()
@@ -365,7 +371,7 @@ impl SiteRouter {
         }
 
         // 2. Collection archive route (e.g. `/articles` from `/articles/{slug}`).
-        if let Some(collection) = match_collection_archive(graph, &site_chain, &local_path) {
+        if let Some(collection) = match_collection_archive(graph, &site.handle, &local_path) {
             let template_candidates = collection_archive_template_candidates(&collection.handle);
             let template = template_candidates
                 .first()
@@ -382,7 +388,7 @@ impl SiteRouter {
 
         // 3. Taxonomy archive routes (specific term first, then taxonomy index).
         if let Some((taxonomy, term, fallback_from_site)) =
-            match_taxonomy_term(graph, &site_chain, &local_path)
+            match_taxonomy_term(graph, &site.handle, &site_chain, &local_path)
         {
             let template_candidates = taxonomy_term_template_candidates(&taxonomy);
             let template = template_candidates
@@ -400,7 +406,7 @@ impl SiteRouter {
             };
         }
 
-        if let Some(taxonomy) = match_taxonomy_index(graph, &site_chain, &local_path) {
+        if let Some(taxonomy) = match_taxonomy_index(graph, &site.handle, &local_path) {
             let template_candidates = taxonomy_index_template_candidates(&taxonomy.handle);
             let template = template_candidates
                 .first()
@@ -453,6 +459,32 @@ impl SiteRouter {
     }
 }
 
+/// Computes the ordered, deduplicated template fallback candidates for an [`Entry`] using
+/// `graph.resolve_entry_field(entry, "template")` so multi-site `origin_id` inheritance stays
+/// consistent with [`crate::cascade::DataCascade`]:
+///
+/// 1. Resolved `template` field (if non-empty string passing safe relative template path checks)
+/// 2. `collection.template` (if present and safe)
+/// 3. `"{collection}/show.html"`
+/// 4. `"default.html"`
+#[must_use]
+pub fn entry_template_candidates_in_graph(
+    graph: &ContentGraph,
+    entry: &Entry,
+    collection: Option<&CollectionConfig>,
+) -> Vec<String> {
+    let mut candidates = Vec::with_capacity(4);
+
+    if let FieldValue::String(raw) = graph.resolve_entry_field(entry, "template")
+        && let Some(safe) = normalize_safe_template_path(&raw)
+    {
+        push_unique(&mut candidates, safe);
+    }
+
+    append_collection_and_default_candidates(&mut candidates, &entry.collection, collection);
+    candidates
+}
+
 /// Computes the ordered, deduplicated template fallback candidates for an [`Entry`]:
 ///
 /// 1. `entry.data["template"]` (if non-empty string passing safe relative template path checks)
@@ -472,19 +504,27 @@ pub fn entry_template_candidates(
         push_unique(&mut candidates, safe);
     }
 
+    append_collection_and_default_candidates(&mut candidates, &entry.collection, collection);
+    candidates
+}
+
+fn append_collection_and_default_candidates(
+    candidates: &mut Vec<String>,
+    collection_handle: &str,
+    collection: Option<&CollectionConfig>,
+) {
     if let Some(col_tpl) = collection.and_then(|c| c.template.as_deref())
         && let Some(safe) = normalize_safe_template_path(col_tpl)
     {
-        push_unique(&mut candidates, safe);
+        push_unique(candidates, safe);
     }
 
-    let convention = format!("{}/show.html", entry.collection);
+    let convention = format!("{collection_handle}/show.html");
     if let Some(safe) = normalize_safe_template_path(&convention) {
-        push_unique(&mut candidates, safe);
+        push_unique(candidates, safe);
     }
 
-    push_unique(&mut candidates, "default.html".to_owned());
-    candidates
+    push_unique(candidates, "default.html".to_owned());
 }
 
 /// Selects the first candidate template path for which `exists(candidate)` returns `true`.
@@ -590,11 +630,19 @@ fn not_found_match(site: SiteConfig, matched_path: String) -> RouteMatch {
     }
 }
 
-fn is_entry_visible(entry: &Entry, include_drafts: bool, now: DateTime<Utc>) -> bool {
+pub(crate) fn is_entry_visible(entry: &Entry, include_drafts: bool, now: DateTime<Utc>) -> bool {
     if include_drafts {
         return true;
     }
     entry.status == EntryStatus::Published && entry.published_at.is_none_or(|dt| dt <= now)
+}
+
+fn collection_allows_site(col: &CollectionConfig, site_handle: &str) -> bool {
+    col.sites.is_empty() || col.sites.iter().any(|s| s == site_handle)
+}
+
+fn taxonomy_allows_site(tax: &TaxonomyConfig, site_handle: &str) -> bool {
+    tax.sites.is_empty() || tax.sites.iter().any(|s| s == site_handle)
 }
 
 fn resolve_site_and_local_path(
@@ -714,7 +762,7 @@ fn static_prefix_before_placeholder(pattern: &str) -> Option<String> {
 
 fn match_collection_archive(
     graph: &ContentGraph,
-    site_chain: &[String],
+    site_handle: &str,
     local_path: &str,
 ) -> Option<Arc<CollectionConfig>> {
     let mut handles: Vec<&String> = graph.collections.keys().collect();
@@ -722,7 +770,7 @@ fn match_collection_archive(
 
     for handle in handles {
         let col = &graph.collections[handle];
-        if !col.sites.is_empty() && !site_chain.iter().any(|s| col.sites.contains(s)) {
+        if !collection_allows_site(col, site_handle) {
             continue;
         }
         let Some(route_pattern) = col.route.as_deref() else {
@@ -738,6 +786,7 @@ fn match_collection_archive(
 
 fn match_taxonomy_term(
     graph: &ContentGraph,
+    site_handle: &str,
     site_chain: &[String],
     local_path: &str,
 ) -> Option<(Arc<TaxonomyConfig>, Arc<Term>, Option<String>)> {
@@ -746,19 +795,46 @@ fn match_taxonomy_term(
 
     for tax_handle in tax_handles {
         let taxonomy = &graph.taxonomies[tax_handle];
-        if !taxonomy.sites.is_empty() && !site_chain.iter().any(|s| taxonomy.sites.contains(s)) {
+        if !taxonomy_allows_site(taxonomy, site_handle) {
             continue;
         }
 
+        let expanded_pattern = match taxonomy.route.as_deref() {
+            Some(pattern) => pattern.replace("{taxonomy}", &taxonomy.handle),
+            None => format!("/{}/{{slug}}", taxonomy.handle),
+        };
+
+        // Fast O(1) path: when the route pattern includes `{slug}`, match the pattern first and
+        // look up directly via `ContentGraph::term_by_slug` (zero full-graph scans on 404s).
+        if expanded_pattern.contains("{slug}") {
+            let Some(params) = match_route_pattern(&expanded_pattern, local_path) else {
+                continue;
+            };
+            let Some(slug) = params.get("slug") else {
+                continue;
+            };
+            for (idx, candidate_site) in site_chain.iter().enumerate() {
+                if let Some(term) = graph.term_by_slug(&taxonomy.handle, candidate_site, slug)
+                    && term_resolved_uri(taxonomy, term) == local_path
+                {
+                    let fallback_from_site = if idx > 0 {
+                        Some(candidate_site.clone())
+                    } else {
+                        None
+                    };
+                    return Some((Arc::clone(taxonomy), Arc::clone(term), fallback_from_site));
+                }
+            }
+            continue;
+        }
+
+        // Slow fallback for exotic custom route patterns without `{slug}` (e.g. `/{taxonomy}/{id}`).
         for (idx, candidate_site) in site_chain.iter().enumerate() {
             let mut matching_terms: Vec<&Arc<Term>> = graph
                 .terms_by_id
                 .values()
                 .filter(|t| t.taxonomy == taxonomy.handle && t.site == *candidate_site)
-                .filter(|t| {
-                    let term_uri = term_resolved_uri(taxonomy, t);
-                    term_uri == local_path
-                })
+                .filter(|t| term_resolved_uri(taxonomy, t) == local_path)
                 .collect();
 
             matching_terms.sort_by(|a, b| a.id.cmp(&b.id));
@@ -778,7 +854,7 @@ fn match_taxonomy_term(
 
 fn match_taxonomy_index(
     graph: &ContentGraph,
-    site_chain: &[String],
+    site_handle: &str,
     local_path: &str,
 ) -> Option<Arc<TaxonomyConfig>> {
     let mut tax_handles: Vec<&String> = graph.taxonomies.keys().collect();
@@ -786,7 +862,7 @@ fn match_taxonomy_index(
 
     for tax_handle in tax_handles {
         let taxonomy = &graph.taxonomies[tax_handle];
-        if !taxonomy.sites.is_empty() && !site_chain.iter().any(|s| taxonomy.sites.contains(s)) {
+        if !taxonomy_allows_site(taxonomy, site_handle) {
             continue;
         }
 
@@ -925,8 +1001,7 @@ fn custom_route_template_candidates(route: &CustomRoute) -> Vec<String> {
 }
 
 fn push_unique(list: &mut Vec<String>, item: String) {
-    let mut seen: HashSet<&str> = list.iter().map(String::as_str).collect();
-    if seen.insert(item.as_str()) {
+    if !list.iter().any(|existing| existing == &item) {
         list.push(item);
     }
 }
@@ -1601,5 +1676,124 @@ sites:
             resolved,
             RouteMatch::Entry { ref entry, .. } if entry.id == "blog_root"
         ));
+    }
+
+    #[tokio::test]
+    async fn enforces_collection_and_taxonomy_site_scoping_and_inherited_origin_template() {
+        let dir = TempDir::new().unwrap();
+        let config_yaml = r#"
+sites:
+  - handle: en
+    name: English
+    locale: en
+    url_prefix: /
+    url: https://example.com
+    default: true
+  - handle: fr
+    name: French
+    locale: fr
+    url_prefix: /fr
+    url: https://example.com
+    fallback_site: en
+"#;
+        let config = StokeConfig::load_from_str(config_yaml).unwrap();
+
+        // Collection and taxonomy restricted strictly to `en` (excluding `fr`).
+        write_file(
+            dir.path(),
+            "content/collections/us_press/collection.yaml",
+            "title: US Press\nroute: /us-press/{slug}\nsites:\n  - en\n",
+        );
+        write_file(
+            dir.path(),
+            "content/collections/us_press/release.md",
+            "---\nid: press_1\ntitle: US Launch\nslug: release\nstatus: published\n---\nPress",
+        );
+        write_file(
+            dir.path(),
+            "content/taxonomies/us_topics/taxonomy.yaml",
+            "title: US Topics\nroute: /us-topics/{slug}\nsites:\n  - en\n",
+        );
+        write_file(
+            dir.path(),
+            "content/taxonomies/us_topics/policy.yaml",
+            "id: topic_policy\ntitle: Policy\n",
+        );
+
+        // Multi-site collection with localized entry inheriting non-localizable `template` from origin.
+        write_file(
+            dir.path(),
+            "blueprints/collections/articles/article.yaml",
+            r#"
+handle: article
+title: Article
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        localizable: true
+      - handle: template
+        display: Template
+        type: text
+        localizable: false
+"#,
+        );
+        write_file(
+            dir.path(),
+            "content/collections/articles/collection.yaml",
+            "title: Articles\nroute: /articles/{slug}\ndefault_blueprint: article\nsites:\n  - en\n  - fr\n",
+        );
+        write_file(
+            dir.path(),
+            "content/collections/articles/en/launch.md",
+            "---\nid: art_en\ntitle: Launch\nslug: launch\nstatus: published\ntemplate: landing/hero.html\n---\nEN",
+        );
+        write_file(
+            dir.path(),
+            "content/collections/articles/fr/lancement.md",
+            "---\nid: art_fr\norigin_id: art_en\ntitle: Lancement\nslug: lancement\nstatus: published\n---\nFR",
+        );
+
+        let graph = ContentGraph::build(dir.path(), config).await.unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+
+        // Enabled on `en`.
+        assert!(matches!(
+            SiteRouter::resolve_at(&graph, "example.com", "/us-press", false, now),
+            RouteMatch::CollectionArchive { .. }
+        ));
+        assert!(matches!(
+            SiteRouter::resolve_at(&graph, "example.com", "/us-press/release", false, now),
+            RouteMatch::Entry { .. }
+        ));
+        assert!(matches!(
+            SiteRouter::resolve_at(&graph, "example.com", "/us-topics", false, now),
+            RouteMatch::TaxonomyIndex { .. }
+        ));
+        assert!(matches!(
+            SiteRouter::resolve_at(&graph, "example.com", "/us-topics/policy", false, now),
+            RouteMatch::TaxonomyTerm { .. }
+        ));
+
+        // Strictly blocked on `fr` despite `fallback_site: en`.
+        for forbidden in [
+            "/fr/us-press",
+            "/fr/us-press/release",
+            "/fr/us-topics",
+            "/fr/us-topics/policy",
+        ] {
+            assert!(
+                SiteRouter::resolve_at(&graph, "example.com", forbidden, false, now).is_not_found(),
+                "expected 404 for site-excluded route {forbidden}"
+            );
+        }
+
+        // Inherited origin `template` resolves consistently in `SiteRouter`.
+        let fr_match = SiteRouter::resolve_at(&graph, "example.com", "/fr/articles/lancement", false, now);
+        assert_eq!(fr_match.template(), "landing/hero.html");
+        assert_eq!(fr_match.template_candidates()[0], "landing/hero.html");
     }
 }
