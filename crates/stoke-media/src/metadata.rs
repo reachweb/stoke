@@ -8,7 +8,7 @@ use std::path::{Component, Path};
 use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use stoke_core::schema::FieldValue;
+use stoke_core::schema::{BardNode, FieldValue};
 
 use crate::disk::MediaError;
 
@@ -226,6 +226,20 @@ fn validate_field_value_finite(val: &FieldValue) -> Result<(), MediaError> {
             Ok(())
         }
         FieldValue::Map(map) => validate_custom_values(map),
+        FieldValue::Replicator(blocks) => {
+            for block in blocks {
+                validate_custom_values(&block.values)?;
+            }
+            Ok(())
+        }
+        FieldValue::Bard(nodes) => {
+            for node in nodes {
+                if let BardNode::Set { values, .. } = node {
+                    validate_custom_values(values)?;
+                }
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -685,5 +699,36 @@ bytes: 10
         assert_eq!(meta.mime, original_mime);
         assert_eq!(meta.bytes, original_bytes);
         assert_eq!(meta.content_hash, original_hash);
+    }
+
+    #[test]
+    fn rejects_non_finite_floats_nested_in_replicator_and_bard_custom_fields() {
+        let mut meta = sample_meta();
+        let mut block_vals = IndexMap::new();
+        block_vals.insert("ratio".to_owned(), FieldValue::Float(f64::NAN));
+        meta.custom.insert(
+            "blocks".to_owned(),
+            FieldValue::Replicator(vec![stoke_core::schema::ReplicatorBlock {
+                id: "b1".to_owned(),
+                block_type: "hero".to_owned(),
+                enabled: true,
+                values: block_vals,
+            }]),
+        );
+        assert!(matches!(meta.validate(), Err(MediaError::SidecarSerialize(_))));
+
+        let mut meta2 = sample_meta();
+        let mut set_vals = IndexMap::new();
+        set_vals.insert("scale".to_owned(), FieldValue::Float(f64::INFINITY));
+        meta2.custom.insert(
+            "notes".to_owned(),
+            FieldValue::Bard(vec![BardNode::Set {
+                id: "s1".to_owned(),
+                block_type: "callout".to_owned(),
+                enabled: true,
+                values: set_vals,
+            }]),
+        );
+        assert!(matches!(meta2.validate(), Err(MediaError::SidecarSerialize(_))));
     }
 }

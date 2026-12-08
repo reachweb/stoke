@@ -1,7 +1,10 @@
 //! Pure-Rust media disk abstraction, sidecar `.meta/*.yaml` metadata, and upload security.
 
+mod backlinks;
 pub mod disk;
 pub mod metadata;
+mod sniff;
+mod svg;
 
 pub use disk::{
     AssetItem, BoxFuture, LocalMediaDisk, MediaDisk, MediaError, MediaService, StoredObjectMeta,

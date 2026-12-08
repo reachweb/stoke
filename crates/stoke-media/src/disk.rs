@@ -5,7 +5,6 @@
 //! unit tests run cleanly without a booted `laravel::context::Context`. Production adapters in
 //! the host application bridge `StokeDisk` (`laravel::storage`) to [`MediaDisk`].
 
-use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};
 use std::fs;
 use std::future::Future;
@@ -17,15 +16,12 @@ use std::sync::Arc;
 use chrono::Utc;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use stoke_core::config::MediaConfig;
 use stoke_core::fs::{SafePath, SafePathError, atomic_write_bytes};
-use stoke_core::schema::{
-    BardNode, BlueprintFieldEntry, FieldDefinition, FieldType, FieldValue, MAX_NESTING_DEPTH,
-    ResolvedField,
-};
 use stoke_core::store::ContentGraph;
 use thiserror::Error;
+use tokio::sync::Mutex;
+use tokio::task::JoinSet;
 use tracing::warn;
 
 use crate::metadata::{
@@ -33,11 +29,22 @@ use crate::metadata::{
     is_sidecar_path, normalize_asset_rel_path, parse_sidecar_yaml, serialize_sidecar_yaml,
     sidecar_path_for, validate_focal_point,
 };
+use crate::sniff::{guess_content_type, is_raster_image_mime, normalize_declared_mime};
+
+pub use crate::backlinks::find_asset_backlinks;
+pub use crate::sniff::{mime_matches_allowlist, sniff_mime_type};
+pub use crate::svg::{SvgUploadPolicy, sanitize_svg_bytes};
 
 /// Boxed `Send` future alias used by object-safe [`MediaDisk`] methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 const MAX_DIR_DEPTH: usize = 64;
+
+/// Maximum concurrent sidecar/URL fetches during [`MediaService::list_folder`].
+const MAX_LIST_CONCURRENCY: usize = 16;
+
+/// Upper sanity cap (512 MiB) when reading an existing stored asset during rename/reconstruction.
+const MAX_EXISTING_ASSET_READ_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Errors returned by [`MediaDisk`], sidecar YAML codecs, and [`MediaService`].
 #[derive(Debug, Error)]
@@ -585,885 +592,6 @@ fn collect_files(
     Ok(())
 }
 
-fn guess_content_type(path: &str) -> Option<&'static str> {
-    let ext = Path::new(path)
-        .extension()
-        .and_then(|ext| ext.to_str())?
-        .to_ascii_lowercase();
-
-    match ext.as_str() {
-        "avif" => Some("image/avif"),
-        "css" => Some("text/css"),
-        "gif" => Some("image/gif"),
-        "html" | "htm" => Some("text/html"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "js" | "mjs" => Some("text/javascript"),
-        "json" => Some("application/json"),
-        "md" | "markdown" => Some("text/markdown"),
-        "mp4" | "m4v" => Some("video/mp4"),
-        "pdf" => Some("application/pdf"),
-        "png" => Some("image/png"),
-        "svg" => Some("image/svg+xml"),
-        "txt" => Some("text/plain"),
-        "webp" => Some("image/webp"),
-        "xml" => Some("application/xml"),
-        _ => None,
-    }
-}
-
-/// Policy controlling how `image/svg+xml` uploads are handled.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum SvgUploadPolicy {
-    /// Reject all SVG uploads even if `image/svg+xml` appears in `allowed_mime_types`.
-    #[default]
-    Reject,
-    /// Permit allowlisted SVG uploads only after strict XSS/XXE/script/external-URL validation
-    /// and comment stripping.
-    Sanitize,
-}
-
-/// Sniffs the real MIME type from magic bytes and verifies consistency with `file_name`.
-///
-/// Explicitly rejects executables, shell scripts, PHP scripts, and HTML documents regardless
-/// of the supplied filename extension.
-pub fn sniff_mime_type(bytes: &[u8], file_name: &str) -> Result<String, MediaError> {
-    if bytes.is_empty() {
-        return Err(MediaError::EmptyUpload);
-    }
-
-    // 1. Explicitly reject disguised executables, scripts, and HTML regardless of filename.
-    if let Some(dangerous_mime) = detect_executable_or_script(bytes) {
-        return Err(MediaError::DisallowedMimeType {
-            mime: dangerous_mime.to_owned(),
-        });
-    }
-
-    // 2. Sniff genuine binary or SVG signatures.
-    let detected = detect_supported_magic(bytes).ok_or_else(|| MediaError::DisallowedMimeType {
-        mime: "application/octet-stream".to_owned(),
-    })?;
-
-    // 3. Verify filename extension consistency when an extension is present.
-    if let Some(ext) = Path::new(file_name)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        && !extension_matches_mime(&ext, detected)
-    {
-        let declared = guess_content_type(file_name)
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("extension:.{ext}"));
-        return Err(MediaError::MimeMismatch {
-            declared,
-            detected: detected.to_owned(),
-        });
-    }
-
-    Ok(detected.to_owned())
-}
-
-fn detect_executable_or_script(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(b"\x7fELF") {
-        return Some("application/x-elf");
-    }
-    if bytes.len() >= 4 {
-        match &bytes[0..4] {
-            [0xFE, 0xED, 0xFA, 0xCE]
-            | [0xFE, 0xED, 0xFA, 0xCF]
-            | [0xCE, 0xFA, 0xED, 0xFE]
-            | [0xCF, 0xFA, 0xED, 0xFE]
-            | [0xCA, 0xFE, 0xBA, 0xBE]
-            | [0xBE, 0xBA, 0xFE, 0xCA] => return Some("application/x-mach-binary"),
-            _ => {}
-        }
-    }
-    if bytes.starts_with(b"MZ") {
-        return Some("application/vnd.microsoft.portable-executable");
-    }
-    if bytes.starts_with(b"#!") {
-        return Some("text/x-shellscript");
-    }
-
-    // Inspect leading text (stripping optional UTF-8 BOM and ASCII whitespace) for HTML/scripts.
-    let trimmed = strip_bom_and_ascii_ws(bytes);
-    let prefix_len = trimmed.len().min(64);
-    let prefix_lower: Vec<u8> = trimmed[..prefix_len]
-        .iter()
-        .map(u8::to_ascii_lowercase)
-        .collect();
-
-    if prefix_lower.starts_with(b"<!doctype html")
-        || starts_with_tag(&prefix_lower, b"<html")
-        || starts_with_tag(&prefix_lower, b"<script")
-    {
-        return Some("text/html");
-    }
-    if prefix_lower.starts_with(b"<?php") {
-        return Some("application/x-httpd-php");
-    }
-
-    None
-}
-
-fn detect_supported_magic(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.len() >= 3 && bytes[0..3] == [0xFF, 0xD8, 0xFF] {
-        return Some("image/jpeg");
-    }
-    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
-        return Some("image/png");
-    }
-    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return Some("image/gif");
-    }
-    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return Some("image/webp");
-    }
-    if let Some(bmff_mime) = detect_iso_bmff(bytes) {
-        return Some(bmff_mime);
-    }
-    if bytes.starts_with(b"%PDF-") {
-        return Some("application/pdf");
-    }
-    if looks_like_svg(bytes) {
-        return Some("image/svg+xml");
-    }
-    None
-}
-
-fn detect_iso_bmff(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
-        return None;
-    }
-
-    let declared_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
-    let box_end = if declared_size >= 12 {
-        declared_size.min(bytes.len()).min(128)
-    } else {
-        bytes.len().min(64)
-    };
-
-    let major = &bytes[8..12];
-    let mut brands: Vec<&[u8]> = vec![major];
-    let mut offset = 16;
-    while offset + 4 <= box_end {
-        brands.push(&bytes[offset..offset + 4]);
-        offset += 4;
-    }
-
-    if brands.iter().any(|b| matches!(*b, b"avif" | b"avis")) {
-        return Some("image/avif");
-    }
-    if brands
-        .iter()
-        .any(|b| matches!(*b, b"isom" | b"mp41" | b"mp42" | b"M4V " | b"qt  " | b"iso2" | b"avc1"))
-    {
-        return Some("video/mp4");
-    }
-
-    None
-}
-
-fn looks_like_svg(bytes: &[u8]) -> bool {
-    if bytes.contains(&0) {
-        return false;
-    }
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return false;
-    };
-    let mut rest = text.strip_prefix('\u{FEFF}').unwrap_or(text).trim_start();
-
-    // Skip leading XML processing instructions, XML comments, and DOCTYPE declarations.
-    loop {
-        if let Some(after_pi) = rest.strip_prefix("<?") {
-            let Some(end) = after_pi.find("?>") else {
-                return false;
-            };
-            rest = after_pi[end + 2..].trim_start();
-            continue;
-        }
-        if let Some(after_comment) = rest.strip_prefix("<!--") {
-            let Some(end) = after_comment.find("-->") else {
-                return false;
-            };
-            rest = after_comment[end + 3..].trim_start();
-            continue;
-        }
-        let lower_prefix: String = rest.chars().take(10).collect::<String>().to_ascii_lowercase();
-        if lower_prefix.starts_with("<!doctype") {
-            if let Some(next_rest) = skip_doctype_declaration(rest) {
-                rest = next_rest.trim_start();
-                continue;
-            }
-            return false;
-        }
-        break;
-    }
-
-    let lower_head: Vec<u8> = rest
-        .as_bytes()
-        .iter()
-        .take(16)
-        .map(u8::to_ascii_lowercase)
-        .collect();
-    starts_with_tag(&lower_head, b"<svg")
-}
-
-fn skip_doctype_declaration(input: &str) -> Option<&str> {
-    let bytes = input.as_bytes();
-    let mut in_subset = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'[' => in_subset = true,
-            b']' => in_subset = false,
-            b'>' if !in_subset => return Some(&input[i + 1..]),
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-fn strip_bom_and_ascii_ws(mut bytes: &[u8]) -> &[u8] {
-    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        bytes = &bytes[3..];
-    }
-    while let Some(&first) = bytes.first() {
-        if first.is_ascii_whitespace() {
-            bytes = &bytes[1..];
-        } else {
-            break;
-        }
-    }
-    bytes
-}
-
-fn starts_with_tag(lower: &[u8], tag: &[u8]) -> bool {
-    if !lower.starts_with(tag) {
-        return false;
-    }
-    match lower.get(tag.len()) {
-        None => true,
-        Some(&b) => b.is_ascii_whitespace() || b == b'>' || b == b'/',
-    }
-}
-
-fn extension_matches_mime(ext: &str, mime: &str) -> bool {
-    match mime {
-        "image/jpeg" => matches!(ext, "jpg" | "jpeg"),
-        "image/png" => ext == "png",
-        "image/gif" => ext == "gif",
-        "image/webp" => ext == "webp",
-        "image/avif" => ext == "avif",
-        "application/pdf" => ext == "pdf",
-        "video/mp4" => matches!(ext, "mp4" | "m4v"),
-        "image/svg+xml" => ext == "svg",
-        _ => false,
-    }
-}
-
-fn is_raster_image_mime(mime: &str) -> bool {
-    matches!(
-        mime,
-        "image/jpeg" | "image/png" | "image/gif" | "image/webp" | "image/avif"
-    )
-}
-
-/// Checks whether `detected_mime` matches any entry in `allowlist` (supporting `"image/*"` wildcards).
-#[must_use]
-pub fn mime_matches_allowlist(detected_mime: &str, allowlist: &[String]) -> bool {
-    let detected = detected_mime.trim().to_ascii_lowercase();
-    let Some((det_type, _)) = detected.split_once('/') else {
-        return false;
-    };
-
-    allowlist.iter().any(|entry| {
-        let candidate = entry.trim().to_ascii_lowercase();
-        if candidate == "*/*" || candidate == detected {
-            return true;
-        }
-        if let Some(prefix) = candidate.strip_suffix("/*") {
-            return prefix == det_type;
-        }
-        false
-    })
-}
-
-/// Strictly validates and sanitizes SVG bytes, failing loud on XXE, scripts, event handlers,
-/// foreignObject/embedded frames, dangerous URI schemes, or external URLs.
-pub fn sanitize_svg_bytes(bytes: &[u8]) -> Result<Vec<u8>, MediaError> {
-    if bytes.contains(&0) {
-        return Err(MediaError::UnsafeSvg("SVG contains NUL bytes".to_owned()));
-    }
-    let raw = std::str::from_utf8(bytes)
-        .map_err(|err| MediaError::UnsafeSvg(format!("SVG is not valid UTF-8: {err}")))?;
-    let trimmed = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
-
-    // Strip XML comments first so hidden tokens inside or across comments cannot bypass checks.
-    let without_comments = strip_xml_comments(trimmed)?;
-    let lower_raw = without_comments.to_ascii_lowercase();
-    let decoded_lower = decode_xml_entities(&without_comments).to_ascii_lowercase();
-
-    for candidate in [&lower_raw, &decoded_lower] {
-        if candidate.contains("<!doctype") {
-            return Err(MediaError::UnsafeSvg(
-                "<!DOCTYPE> declarations are forbidden in SVG uploads".to_owned(),
-            ));
-        }
-        if candidate.contains("<!entity") {
-            return Err(MediaError::UnsafeSvg(
-                "<!ENTITY> declarations are forbidden in SVG uploads".to_owned(),
-            ));
-        }
-        if candidate.contains("<?xml-stylesheet") || candidate.contains("<?import") {
-            return Err(MediaError::UnsafeSvg(
-                "external XML processing instructions are forbidden in SVG uploads".to_owned(),
-            ));
-        }
-    }
-
-    // Inspect every XML tag for forbidden element names, event handlers, and unsafe URIs.
-    let mut saw_svg_root = false;
-    let mut cursor = 0usize;
-    let src = without_comments.as_str();
-    while let Some(rel_start) = src[cursor..].find('<') {
-        let start = cursor + rel_start;
-        let Some(rel_end) = src[start..].find('>') else {
-            return Err(MediaError::UnsafeSvg("malformed unclosed XML tag".to_owned()));
-        };
-        let end = start + rel_end;
-        let tag_body = &src[start + 1..end];
-        let tag_trimmed = tag_body.trim();
-
-        if tag_trimmed.starts_with('?') {
-            let pi_lower = tag_trimmed.to_ascii_lowercase();
-            if !pi_lower.starts_with("?xml") {
-                return Err(MediaError::UnsafeSvg(format!(
-                    "disallowed processing instruction `<{tag_trimmed}>`"
-                )));
-            }
-            cursor = end + 1;
-            continue;
-        }
-
-        if tag_trimmed.starts_with('!') {
-            return Err(MediaError::UnsafeSvg(
-                "XML declarations/CDATA blocks are forbidden in SVG uploads".to_owned(),
-            ));
-        }
-
-        let is_closing = tag_trimmed.starts_with('/');
-        let name_and_attrs = tag_trimmed.trim_start_matches('/').trim_end_matches('/').trim();
-        let raw_tag_name = name_and_attrs
-            .split(|c: char| c.is_ascii_whitespace())
-            .next()
-            .unwrap_or("");
-        let local_name = raw_tag_name
-            .rsplit_once(':')
-            .map_or(raw_tag_name, |(_, local)| local)
-            .to_ascii_lowercase();
-
-        if is_forbidden_svg_element(&local_name) {
-            return Err(MediaError::UnsafeSvg(format!(
-                "forbidden SVG element `<{local_name}>`"
-            )));
-        }
-        if !is_closing && local_name == "svg" {
-            saw_svg_root = true;
-        }
-
-        if !is_closing {
-            let attrs_slice = name_and_attrs
-                .get(raw_tag_name.len()..)
-                .unwrap_or("")
-                .trim();
-            validate_svg_tag_attributes(attrs_slice)?;
-        }
-
-        cursor = end + 1;
-    }
-
-    if !saw_svg_root {
-        return Err(MediaError::UnsafeSvg(
-            "SVG payload does not contain a root `<svg>` element".to_owned(),
-        ));
-    }
-
-    // Also inspect decoded text content (e.g. inside `<style>`) for dangerous URI/CSS directives.
-    let collapsed = collapse_ascii_ws_and_controls(&decoded_lower);
-    for forbidden in [
-        "javascript:",
-        "vbscript:",
-        "data:text/html",
-        "data:image/svg+xml",
-        "data:application/xhtml",
-        "expression(",
-        "@import",
-    ] {
-        if collapsed.contains(forbidden) {
-            return Err(MediaError::UnsafeSvg(format!(
-                "forbidden directive `{forbidden}` in SVG content"
-            )));
-        }
-    }
-
-    if has_external_css_url(&decoded_lower) {
-        return Err(MediaError::UnsafeSvg(
-            "external CSS `url(...)` references are forbidden in SVG uploads".to_owned(),
-        ));
-    }
-
-    let cleaned = without_comments.trim().to_owned();
-    if cleaned.is_empty() {
-        return Err(MediaError::UnsafeSvg("SVG content is empty after sanitization".to_owned()));
-    }
-
-    Ok(cleaned.into_bytes())
-}
-
-fn strip_xml_comments(input: &str) -> Result<String, MediaError> {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(idx) = rest.find("<!--") {
-        out.push_str(&rest[..idx]);
-        let after = &rest[idx + 4..];
-        let Some(end) = after.find("-->") else {
-            return Err(MediaError::UnsafeSvg("unclosed XML comment in SVG".to_owned()));
-        };
-        rest = &after[end + 3..];
-    }
-    out.push_str(rest);
-    Ok(out)
-}
-
-fn is_forbidden_svg_element(local_name: &str) -> bool {
-    matches!(
-        local_name,
-        "script"
-            | "foreignobject"
-            | "iframe"
-            | "object"
-            | "embed"
-            | "applet"
-            | "meta"
-            | "link"
-            | "base"
-            | "form"
-            | "input"
-            | "handler"
-            | "set"
-            | "animate"
-            | "animatetransform"
-            | "animatemotion"
-    )
-}
-
-fn validate_svg_tag_attributes(attrs: &str) -> Result<(), MediaError> {
-    let bytes = attrs.as_bytes();
-    let mut i = 0;
-
-    while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-
-        let name_start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
-            i += 1;
-        }
-        let attr_name = attrs[name_start..i].to_ascii_lowercase();
-        let attr_local = attr_name
-            .rsplit_once(':')
-            .map_or(attr_name.as_str(), |(_, local)| local);
-
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-
-        let mut attr_value = String::new();
-        if i < bytes.len() && bytes[i] == b'=' {
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                let quote = bytes[i];
-                i += 1;
-                let val_start = i;
-                while i < bytes.len() && bytes[i] != quote {
-                    i += 1;
-                }
-                if i >= bytes.len() {
-                    return Err(MediaError::UnsafeSvg(format!(
-                        "unterminated attribute value for `{attr_name}`"
-                    )));
-                }
-                attr_value = attrs[val_start..i].to_owned();
-                i += 1;
-            } else {
-                let val_start = i;
-                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                attr_value = attrs[val_start..i].to_owned();
-            }
-        }
-
-        // Reject all `on*` inline event handler attributes (e.g. `onload`, `onclick`, `onerror`).
-        if attr_local.len() >= 3
-            && attr_local.starts_with("on")
-            && attr_local[2..].bytes().all(|b| b.is_ascii_alphabetic())
-        {
-            return Err(MediaError::UnsafeSvg(format!(
-                "inline event handler attribute `{attr_name}` is forbidden"
-            )));
-        }
-
-        let decoded_val = decode_xml_entities(&attr_value);
-        let decoded_trimmed = decoded_val.trim();
-        let collapsed = collapse_ascii_ws_and_controls(&decoded_trimmed.to_ascii_lowercase());
-
-        for forbidden in [
-            "javascript:",
-            "vbscript:",
-            "data:text/html",
-            "data:image/svg+xml",
-            "data:application/xhtml",
-        ] {
-            if collapsed.contains(forbidden) {
-                return Err(MediaError::UnsafeSvg(format!(
-                    "attribute `{attr_name}` contains forbidden URI scheme `{forbidden}`"
-                )));
-            }
-        }
-
-        // Restrict `href` / `xlink:href` to internal `#fragment` references only.
-        if attr_local == "href" && !decoded_trimmed.is_empty() && !decoded_trimmed.starts_with('#')
-        {
-            return Err(MediaError::UnsafeSvg(format!(
-                "external `{attr_name}` URLs are forbidden in SVG uploads"
-            )));
-        }
-    }
-
-    Ok(())
-}
-
-fn has_external_css_url(lower_decoded: &str) -> bool {
-    let mut rest = lower_decoded;
-    while let Some(idx) = rest.find("url(") {
-        let after = rest[idx + 4..].trim_start();
-        let target = after
-            .trim_start_matches(['"', '\''])
-            .trim_start();
-        if !target.starts_with('#') {
-            return true;
-        }
-        rest = &rest[idx + 4..];
-    }
-    false
-}
-
-fn collapse_ascii_ws_and_controls(input: &str) -> String {
-    input
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace() && !c.is_control())
-        .collect()
-}
-
-fn decode_xml_entities(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        let after_amp = &rest[amp + 1..];
-        if let Some(semi) = after_amp.find(';') {
-            let entity = &after_amp[..semi];
-            if let Some(decoded_char) = decode_single_entity(entity) {
-                out.push(decoded_char);
-                rest = &after_amp[semi + 1..];
-                continue;
-            }
-        }
-        out.push('&');
-        rest = after_amp;
-    }
-    out.push_str(rest);
-    out
-}
-
-fn decode_single_entity(entity: &str) -> Option<char> {
-    if let Some(hex) = entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X")) {
-        let code = u32::from_str_radix(hex, 16).ok()?;
-        return char::from_u32(code);
-    }
-    if let Some(dec) = entity.strip_prefix('#') {
-        let code = dec.parse::<u32>().ok()?;
-        return char::from_u32(code);
-    }
-    match entity.to_ascii_lowercase().as_str() {
-        "amp" => Some('&'),
-        "lt" => Some('<'),
-        "gt" => Some('>'),
-        "quot" => Some('"'),
-        "apos" => Some('\''),
-        "colon" => Some(':'),
-        "tab" => Some('\t'),
-        "newline" => Some('\n'),
-        _ => None,
-    }
-}
-
-/// Scans `graph` for all entries, terms, and global sets referencing `asset_path` on `disk_name`.
-///
-/// Walks Blueprint-resolved `FieldType::Asset`, `FieldType::Group`, `FieldType::Replicator`
-/// blocks, and `FieldType::Bard` inline sets across entries, taxonomy terms, and global sets,
-/// returning deterministically sorted referencing IDs.
-#[must_use]
-pub fn find_asset_backlinks(
-    graph: &ContentGraph,
-    disk_name: &str,
-    asset_path: &str,
-) -> Vec<String> {
-    let Some(target_path) = normalize_ref_path(asset_path) else {
-        return Vec::new();
-    };
-
-    let mut refs = BTreeSet::new();
-
-    // 1. Entries
-    for (entry_id, entry) in &graph.entries_by_id {
-        let Some(bp) = graph.blueprint_for_entry(entry) else {
-            continue;
-        };
-        let Ok(resolved) = bp.resolve_fields(&graph.fieldsets, &graph.blocks) else {
-            continue;
-        };
-        if resolved_fields_reference_asset(
-            graph,
-            &resolved,
-            &entry.data,
-            disk_name,
-            &target_path,
-            0,
-        ) {
-            refs.insert(entry_id.clone());
-        }
-    }
-
-    // 2. Taxonomy terms
-    for (term_id, term) in &graph.terms_by_id {
-        let Some(bp) = graph.blueprint_for_term(term) else {
-            continue;
-        };
-        let Ok(resolved) = bp.resolve_fields(&graph.fieldsets, &graph.blocks) else {
-            continue;
-        };
-        if resolved_fields_reference_asset(graph, &resolved, &term.data, disk_name, &target_path, 0)
-        {
-            refs.insert(term_id.clone());
-        }
-    }
-
-    // 3. Global sets
-    for ((site, handle), global) in &graph.globals {
-        let Some(bp) = graph.blueprint_for_global(global) else {
-            continue;
-        };
-        let Ok(resolved) = bp.resolve_fields(&graph.fieldsets, &graph.blocks) else {
-            continue;
-        };
-        if resolved_fields_reference_asset(
-            graph,
-            &resolved,
-            &global.data,
-            disk_name,
-            &target_path,
-            0,
-        ) {
-            refs.insert(format!("global:{site}:{handle}"));
-        }
-    }
-
-    refs.into_iter().collect()
-}
-
-fn resolved_fields_reference_asset(
-    graph: &ContentGraph,
-    fields: &[ResolvedField],
-    data: &IndexMap<String, FieldValue>,
-    target_disk: &str,
-    target_path: &str,
-    depth: usize,
-) -> bool {
-    if depth > MAX_NESTING_DEPTH {
-        return false;
-    }
-    fields.iter().any(|rf| {
-        field_def_references_asset(graph, &rf.field, data, target_disk, target_path, depth)
-    })
-}
-
-fn field_defs_reference_asset(
-    graph: &ContentGraph,
-    fields: &[FieldDefinition],
-    data: &IndexMap<String, FieldValue>,
-    target_disk: &str,
-    target_path: &str,
-    depth: usize,
-) -> bool {
-    if depth > MAX_NESTING_DEPTH {
-        return false;
-    }
-    fields.iter().any(|field| {
-        field_def_references_asset(graph, field, data, target_disk, target_path, depth)
-    })
-}
-
-fn field_def_references_asset(
-    graph: &ContentGraph,
-    field: &FieldDefinition,
-    data: &IndexMap<String, FieldValue>,
-    target_disk: &str,
-    target_path: &str,
-    depth: usize,
-) -> bool {
-    let Some(val) = data.get(&field.handle) else {
-        return false;
-    };
-
-    match field.field_type {
-        FieldType::Asset => {
-            let field_disk = field
-                .config
-                .get("disk")
-                .and_then(Value::as_str)
-                .unwrap_or(&graph.config.storage.default_disk);
-            if field_disk != target_disk {
-                return false;
-            }
-            value_matches_asset_path(val, target_path)
-        }
-        FieldType::Group => {
-            if let FieldValue::Map(child_map) = val
-                && let Some(child_defs) = extract_group_field_defs(field)
-            {
-                return field_defs_reference_asset(
-                    graph,
-                    &child_defs,
-                    child_map,
-                    target_disk,
-                    target_path,
-                    depth + 1,
-                );
-            }
-            false
-        }
-        FieldType::Replicator => {
-            if let FieldValue::Replicator(blocks) = val {
-                for block in blocks {
-                    if let Some(block_bp) = graph.blocks.get(&block.block_type)
-                        && let Ok(resolved) =
-                            block_bp.resolve_fields(&graph.fieldsets, &graph.blocks)
-                        && resolved_fields_reference_asset(
-                            graph,
-                            &resolved,
-                            &block.values,
-                            target_disk,
-                            target_path,
-                            depth + 1,
-                        )
-                    {
-                        return true;
-                    }
-                }
-            }
-            false
-        }
-        FieldType::Bard => {
-            if let FieldValue::Bard(nodes) = val {
-                for node in nodes {
-                    if let BardNode::Set {
-                        block_type, values, ..
-                    } = node
-                        && let Some(block_bp) = graph.blocks.get(block_type)
-                        && let Ok(resolved) =
-                            block_bp.resolve_fields(&graph.fieldsets, &graph.blocks)
-                        && resolved_fields_reference_asset(
-                            graph,
-                            &resolved,
-                            values,
-                            target_disk,
-                            target_path,
-                            depth + 1,
-                        )
-                    {
-                        return true;
-                    }
-                }
-            }
-            false
-        }
-        _ => false,
-    }
-}
-
-fn value_matches_asset_path(val: &FieldValue, target_path: &str) -> bool {
-    match val {
-        FieldValue::String(raw) => {
-            normalize_ref_path(raw).is_some_and(|norm| norm == target_path)
-        }
-        FieldValue::List(items) => items.iter().any(|item| match item {
-            FieldValue::String(raw) => {
-                normalize_ref_path(raw).is_some_and(|norm| norm == target_path)
-            }
-            _ => false,
-        }),
-        _ => false,
-    }
-}
-
-fn extract_group_field_defs(field: &FieldDefinition) -> Option<Vec<FieldDefinition>> {
-    let raw = field.config.get("fields")?;
-    if let Ok(defs) = serde_json::from_value::<Vec<FieldDefinition>>(raw.clone()) {
-        return Some(defs);
-    }
-    if let Ok(entries) = serde_json::from_value::<Vec<BlueprintFieldEntry>>(raw.clone()) {
-        let defs = entries
-            .into_iter()
-            .filter_map(|entry| match entry {
-                BlueprintFieldEntry::Inline(f) => Some(f),
-                BlueprintFieldEntry::Import { .. } => None,
-            })
-            .collect();
-        return Some(defs);
-    }
-    None
-}
-
-fn normalize_ref_path(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_start_matches('/');
-    if trimmed.is_empty() || trimmed.contains('\\') || trimmed.contains('\0') {
-        return None;
-    }
-    let mut parts = Vec::new();
-    for component in Path::new(trimmed).components() {
-        match component {
-            Component::Normal(seg) => parts.push(seg.to_str()?),
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
-        }
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("/"))
-    }
-}
-
 /// Asset item returned by [`MediaService`] operations.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AssetItem {
@@ -1485,6 +613,7 @@ pub struct MediaService {
     disk: Arc<dyn MediaDisk>,
     config: MediaConfig,
     svg_policy: SvgUploadPolicy,
+    write_lock: Arc<Mutex<()>>,
 }
 
 impl fmt::Debug for MediaService {
@@ -1510,6 +639,7 @@ impl MediaService {
             disk,
             config,
             svg_policy: SvgUploadPolicy::Reject,
+            write_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -1546,6 +676,10 @@ impl MediaService {
 
     /// Validates, inspects, and atomically stores an uploaded asset and its `.meta/<file>.yaml`
     /// sidecar.
+    ///
+    /// When overwriting an existing asset at `rel_path`, preserves existing editorial metadata
+    /// (`alt`, `caption`, `credit`, `focal_point`, `custom`) while refreshing intrinsic file
+    /// metadata (`width`, `height`, `mime`, `bytes`, `content_hash`, `updated_at`).
     pub async fn upload(
         &self,
         rel_path: &str,
@@ -1572,12 +706,7 @@ impl MediaService {
         let detected_mime = sniff_mime_type(&bytes, file_name)?;
 
         if let Some(raw_declared) = declared_mime {
-            let normalized_declared = raw_declared
-                .split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
+            let normalized_declared = normalize_declared_mime(raw_declared);
             if normalized_declared != detected_mime {
                 return Err(MediaError::MimeMismatch {
                     declared: raw_declared.to_owned(),
@@ -1639,31 +768,70 @@ impl MediaService {
             (None, None)
         };
 
+        let _guard = self.write_lock.lock().await;
+
+        let previous_bytes = if self.disk.exists(&normalized_path).await? {
+            let read_limit = self.existing_asset_read_limit(&normalized_path).await?;
+            self.disk.get_bytes(&normalized_path, read_limit).await?
+        } else {
+            None
+        };
+        let existing_editorial = if previous_bytes.is_some() {
+            match self.get_meta(&normalized_path).await {
+                Ok(meta) => meta,
+                Err(err) => {
+                    warn!(
+                        path = %normalized_path,
+                        error = %err,
+                        "ignoring unreadable existing sidecar during re-upload"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         let content_hash = blake3::hash(&final_bytes).to_hex().to_string();
-        let meta = AssetMeta {
-            alt: None,
-            caption: None,
-            credit: None,
-            focal_point: DEFAULT_FOCAL_POINT,
-            width,
-            height,
-            mime: detected_mime,
-            bytes: final_bytes.len() as u64,
-            content_hash: Some(content_hash),
-            updated_at: Some(Utc::now()),
-            custom: IndexMap::new(),
+        let meta = match existing_editorial {
+            Some(prev) => AssetMeta {
+                alt: prev.alt,
+                caption: prev.caption,
+                credit: prev.credit,
+                focal_point: prev.focal_point,
+                width,
+                height,
+                mime: detected_mime,
+                bytes: final_bytes.len() as u64,
+                content_hash: Some(content_hash),
+                updated_at: Some(Utc::now()),
+                custom: prev.custom,
+            },
+            None => AssetMeta {
+                alt: None,
+                caption: None,
+                credit: None,
+                focal_point: DEFAULT_FOCAL_POINT,
+                width,
+                height,
+                mime: detected_mime,
+                bytes: final_bytes.len() as u64,
+                content_hash: Some(content_hash),
+                updated_at: Some(Utc::now()),
+                custom: IndexMap::new(),
+            },
         };
 
         let sidecar_yaml = serialize_sidecar_yaml(&meta)?;
-        let existed_before = self.disk.exists(&normalized_path).await?;
-
         self.disk.put(&normalized_path, final_bytes).await?;
         if let Err(err) = self
             .disk
             .put(&sidecar_path, sidecar_yaml.into_bytes())
             .await
         {
-            if !existed_before {
+            if let Some(old_bytes) = previous_bytes {
+                let _ = self.disk.put(&normalized_path, old_bytes).await;
+            } else {
                 let _ = self.disk.delete(&normalized_path).await;
             }
             return Err(err);
@@ -1679,7 +847,7 @@ impl MediaService {
     }
 
     /// Lists all non-sidecar assets inside `dir` (`""` for root), hydrating optional `.meta/*.yaml`
-    /// sidecars and public URLs.
+    /// sidecars and public URLs with bounded concurrency.
     pub async fn list_folder(
         &self,
         dir: &str,
@@ -1690,41 +858,60 @@ impl MediaService {
         files.retain(|path| !is_sidecar_path(path));
         files.sort();
 
-        let mut items = Vec::with_capacity(files.len());
-        for path in files {
-            let meta = match self.get_meta(&path).await {
-                Ok(meta) => meta,
-                Err(err) => {
-                    warn!(path = %path, error = %err, "ignoring unreadable asset sidecar during list_folder");
-                    None
-                }
-            };
-            let url = self.disk.public_url(&path).await?;
-            items.push(AssetItem {
-                path,
-                disk: self.disk_name.clone(),
-                url,
-                meta,
-            });
+        if files.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(items)
+
+        let mut join_set: JoinSet<Result<(usize, AssetItem), MediaError>> = JoinSet::new();
+        let mut results: Vec<Option<AssetItem>> = vec![None; files.len()];
+        let mut next_idx = 0usize;
+
+        while next_idx < files.len() || !join_set.is_empty() {
+            while next_idx < files.len() && join_set.len() < MAX_LIST_CONCURRENCY {
+                let idx = next_idx;
+                let path = files[idx].clone();
+                let disk = Arc::clone(&self.disk);
+                let disk_name = self.disk_name.clone();
+                join_set.spawn(async move {
+                    let meta = match load_meta_from_disk(disk.as_ref(), &path).await {
+                        Ok(meta) => meta,
+                        Err(err) => {
+                            warn!(
+                                path = %path,
+                                error = %err,
+                                "ignoring unreadable asset sidecar during list_folder"
+                            );
+                            None
+                        }
+                    };
+                    let url = disk.public_url(&path).await?;
+                    Ok((
+                        idx,
+                        AssetItem {
+                            path,
+                            disk: disk_name,
+                            url,
+                            meta,
+                        },
+                    ))
+                });
+                next_idx += 1;
+            }
+
+            if let Some(joined) = join_set.join_next().await {
+                let (idx, item) = joined
+                    .map_err(|err| MediaError::Storage(format!("list_folder task failed: {err}")))??;
+                results[idx] = Some(item);
+            }
+        }
+
+        Ok(results.into_iter().flatten().collect())
     }
 
     /// Reads and parses the `.meta/<filename>.yaml` sidecar for `path`, returning `Ok(None)` when
     /// no sidecar file exists.
     pub async fn get_meta(&self, path: &str) -> Result<Option<AssetMeta>, MediaError> {
-        let normalized = normalize_asset_rel_path(path)?;
-        let sidecar_path = sidecar_path_for(&normalized)?;
-        let Some(raw_bytes) = self
-            .disk
-            .get_bytes(&sidecar_path, MAX_SIDECAR_BYTES as u64)
-            .await?
-        else {
-            return Ok(None);
-        };
-        let raw_text = String::from_utf8(raw_bytes)
-            .map_err(|err| MediaError::SidecarParse(format!("sidecar is not valid UTF-8: {err}")))?;
-        parse_sidecar_yaml(&raw_text).map(Some)
+        load_meta_from_disk(self.disk.as_ref(), path).await
     }
 
     /// Updates editable metadata fields on an existing asset without clobbering intrinsic
@@ -1738,6 +925,8 @@ impl MediaService {
         if let Some(focal) = update.focal_point {
             validate_focal_point(focal)?;
         }
+
+        let _guard = self.write_lock.lock().await;
 
         if !self.disk.exists(&normalized).await? {
             return Err(MediaError::AssetNotFound(normalized));
@@ -1783,6 +972,8 @@ impl MediaService {
             }
         }
 
+        let _guard = self.write_lock.lock().await;
+
         if !self.disk.exists(&normalized).await? {
             return Err(MediaError::AssetNotFound(normalized));
         }
@@ -1795,8 +986,10 @@ impl MediaService {
     /// Renames or moves an asset and its sidecar metadata from `old_path` to `new_path`.
     ///
     /// Validates both paths, blocks with [`MediaError::AssetReferenced`] when referenced in
-    /// `graph` unless `force` is `true`, verifies source exists and destination does not exist,
-    /// writes bytes & sidecar to `new_path` with rollback on failure, and removes the old files.
+    /// `graph` unless `force` is `true`, handles case-only renames safely on case-insensitive
+    /// filesystems (e.g. macOS APFS), verifies source exists and destination does not collide
+    /// with a distinct file, writes bytes & sidecar to `new_path` with rollback on failure, and
+    /// removes the old files.
     pub async fn rename(
         &self,
         old_path: &str,
@@ -1808,6 +1001,8 @@ impl MediaService {
         let new_norm = normalize_asset_rel_path(new_path)?;
         let old_sidecar = sidecar_path_for(&old_norm)?;
         let new_sidecar = sidecar_path_for(&new_norm)?;
+
+        let _guard = self.write_lock.lock().await;
 
         if old_norm == new_norm {
             if !self.disk.exists(&old_norm).await? {
@@ -1826,7 +1021,18 @@ impl MediaService {
         if !self.disk.exists(&old_norm).await? {
             return Err(MediaError::AssetNotFound(old_norm));
         }
-        if self.disk.exists(&new_norm).await? {
+
+        let is_case_only_rename = old_norm.eq_ignore_ascii_case(&new_norm);
+        if is_case_only_rename {
+            // On case-sensitive disks, verify no distinct file already exists with exact `new_norm`.
+            let parent_dir = old_norm
+                .rsplit_once('/')
+                .map_or("", |(parent, _)| parent);
+            let siblings = self.disk.list_files(parent_dir, false).await?;
+            if siblings.iter().any(|p| p == &new_norm) {
+                return Err(MediaError::AssetAlreadyExists(new_norm));
+            }
+        } else if self.disk.exists(&new_norm).await? {
             return Err(MediaError::AssetAlreadyExists(new_norm));
         }
 
@@ -1843,11 +1049,8 @@ impl MediaService {
             }
         }
 
-        let Some(bytes) = self
-            .disk
-            .get_bytes(&old_norm, self.config.max_upload_bytes)
-            .await?
-        else {
+        let read_limit = self.existing_asset_read_limit(&old_norm).await?;
+        let Some(bytes) = self.disk.get_bytes(&old_norm, read_limit).await? else {
             return Err(MediaError::AssetNotFound(old_norm));
         };
 
@@ -1859,24 +1062,60 @@ impl MediaService {
             None
         };
 
-        self.disk.put(&new_norm, bytes).await?;
+        if is_case_only_rename {
+            // Remove old case entry first (under `write_lock`) so case-insensitive filesystems
+            // create the entry with exact `new_norm` casing and never delete the newly written file.
+            self.disk.delete(&old_norm).await?;
+            if let Err(err) = self.disk.delete(&old_sidecar).await {
+                warn!(
+                    path = %old_sidecar,
+                    error = %err,
+                    "failed to delete old sidecar during case-only rename"
+                );
+            }
 
-        if let Some(sidecar_payload) = sidecar_bytes {
-            if let Err(err) = self.disk.put(&new_sidecar, sidecar_payload).await {
+            if let Err(err) = self.disk.put(&new_norm, bytes.clone()).await {
+                let _ = self.disk.put(&old_norm, bytes).await;
+                if let Some(ref sc) = sidecar_bytes {
+                    let _ = self.disk.put(&old_sidecar, sc.clone()).await;
+                }
+                return Err(err);
+            }
+
+            if let Some(sidecar_payload) = sidecar_bytes
+                && let Err(err) = self.disk.put(&new_sidecar, sidecar_payload.clone()).await
+            {
                 let _ = self.disk.delete(&new_norm).await;
+                let _ = self.disk.put(&old_norm, bytes).await;
+                let _ = self.disk.put(&old_sidecar, sidecar_payload).await;
                 return Err(err);
             }
         } else {
-            // Avoid attaching any stale orphan sidecar that might exist at the destination.
-            let _ = self.disk.delete(&new_sidecar).await;
-        }
+            self.disk.put(&new_norm, bytes).await?;
 
-        if let Err(err) = self.disk.delete(&old_norm).await {
-            let _ = self.disk.delete(&new_norm).await;
-            let _ = self.disk.delete(&new_sidecar).await;
-            return Err(err);
+            if let Some(sidecar_payload) = sidecar_bytes {
+                if let Err(err) = self.disk.put(&new_sidecar, sidecar_payload).await {
+                    let _ = self.disk.delete(&new_norm).await;
+                    return Err(err);
+                }
+            } else {
+                // Avoid attaching any stale orphan sidecar that might exist at the destination.
+                let _ = self.disk.delete(&new_sidecar).await;
+            }
+
+            if let Err(err) = self.disk.delete(&old_norm).await {
+                let _ = self.disk.delete(&new_norm).await;
+                let _ = self.disk.delete(&new_sidecar).await;
+                return Err(err);
+            }
+            if let Err(err) = self.disk.delete(&old_sidecar).await {
+                warn!(
+                    path = %old_sidecar,
+                    error = %err,
+                    "failed to remove old asset sidecar after rename"
+                );
+            }
         }
-        let _ = self.disk.delete(&old_sidecar).await;
 
         let url = self.disk.public_url(&new_norm).await?;
         Ok(AssetItem {
@@ -1887,12 +1126,20 @@ impl MediaService {
         })
     }
 
-    async fn reconstruct_intrinsic_meta(&self, normalized: &str) -> Result<AssetMeta, MediaError> {
-        let Some(bytes) = self
+    async fn existing_asset_read_limit(&self, normalized: &str) -> Result<u64, MediaError> {
+        let existing_size = self
             .disk
-            .get_bytes(normalized, self.config.max_upload_bytes)
+            .metadata(normalized)
             .await?
-        else {
+            .map_or(0, |meta| meta.size);
+        Ok(existing_size
+            .max(self.config.max_upload_bytes)
+            .min(MAX_EXISTING_ASSET_READ_BYTES))
+    }
+
+    async fn reconstruct_intrinsic_meta(&self, normalized: &str) -> Result<AssetMeta, MediaError> {
+        let read_limit = self.existing_asset_read_limit(normalized).await?;
+        let Some(bytes) = self.disk.get_bytes(normalized, read_limit).await? else {
             return Err(MediaError::AssetNotFound(normalized.to_owned()));
         };
 
@@ -1932,6 +1179,23 @@ impl MediaService {
     }
 }
 
+async fn load_meta_from_disk(
+    disk: &dyn MediaDisk,
+    path: &str,
+) -> Result<Option<AssetMeta>, MediaError> {
+    let normalized = normalize_asset_rel_path(path)?;
+    let sidecar_path = sidecar_path_for(&normalized)?;
+    let Some(raw_bytes) = disk
+        .get_bytes(&sidecar_path, MAX_SIDECAR_BYTES as u64)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let raw_text = String::from_utf8(raw_bytes)
+        .map_err(|err| MediaError::SidecarParse(format!("sidecar is not valid UTF-8: {err}")))?;
+    parse_sidecar_yaml(&raw_text).map(Some)
+}
+
 fn normalize_dir_rel_path(dir: &str) -> Result<String, MediaError> {
     let trimmed = dir.trim_end_matches('/');
     if trimmed.is_empty() || trimmed == "." {
@@ -1945,6 +1209,7 @@ mod tests {
     use super::*;
     use std::fs;
     use stoke_core::config::StokeConfig;
+    use stoke_core::schema::FieldValue;
     use tempfile::TempDir;
 
     /// Builds a valid minimal PNG with exact IHDR width and height.
@@ -2645,5 +1910,199 @@ sections:
         assert_eq!(sniff_mime_type(avif_ftyp, "hero.avif").unwrap(), "image/avif");
         let mp4_ftyp = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41";
         assert_eq!(sniff_mime_type(mp4_ftyp, "clip.mp4").unwrap(), "video/mp4");
+    }
+
+    #[tokio::test]
+    async fn svg_allowlist_blocks_slash_tag_bypasses_css_escapes_and_non_svg_namespaces() {
+        let dir = TempDir::new().unwrap();
+        let config = MediaConfig {
+            allowed_mime_types: vec!["image/svg+xml".to_owned()],
+            ..Default::default()
+        };
+        let svc = MediaService::new("public", Arc::new(LocalMediaDisk::new(dir.path())), config)
+            .with_svg_policy(SvgUploadPolicy::Sanitize);
+
+        let adversarial_svgs: &[(&str, &[u8])] = &[
+            (
+                "slash-img.svg",
+                br#"<svg xmlns="http://www.w3.org/2000/svg"><img/onerror=alert(1)/></svg>"#,
+            ),
+            (
+                "slash-script.svg",
+                br#"<svg xmlns="http://www.w3.org/2000/svg"><script/src=//evil.com/x.js/></svg>"#,
+            ),
+            (
+                "slash-anchor.svg",
+                br#"<svg xmlns="http://www.w3.org/2000/svg"><a/href="https://evil.com">click</a></svg>"#,
+            ),
+            (
+                "css-escape-url.svg",
+                br#"<svg xmlns="http://www.w3.org/2000/svg"><style>path { fill: u\72 l(https://evil.com/t.png); }</style><path d="M0 0"/></svg>"#,
+            ),
+            (
+                "css-escape-import.svg",
+                br#"<svg xmlns="http://www.w3.org/2000/svg"><style>@\69 mport "https://evil.com/x.css";</style><rect width="1" height="1"/></svg>"#,
+            ),
+            (
+                "css-ws-url.svg",
+                br#"<svg xmlns="http://www.w3.org/2000/svg"><rect style="background: url (https://evil.com/a.png)" width="1" height="1"/></svg>"#,
+            ),
+            (
+                "xhtml-ns.svg",
+                br#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xhtml="http://www.w3.org/1999/xhtml"><rect width="1" height="1"/></svg>"#,
+            ),
+            (
+                "xml-base.svg",
+                br##"<svg xmlns="http://www.w3.org/2000/svg" xml:base="https://evil.com/"><a href="#x"><rect width="1" height="1"/></a></svg>"##,
+            ),
+            (
+                "double-encoded-js.svg",
+                br##"<svg xmlns="http://www.w3.org/2000/svg"><a href="&amp;#x6a;avascript:alert(1)"><text>x</text></a></svg>"##,
+            ),
+            (
+                "unquoted-attr.svg",
+                br#"<svg xmlns="http://www.w3.org/2000/svg"><rect width=10 height=10/></svg>"#,
+            ),
+        ];
+
+        for (name, payload) in adversarial_svgs {
+            let err = svc.upload(name, payload.to_vec(), None).await.unwrap_err();
+            assert!(
+                matches!(err, MediaError::UnsafeSvg(_)),
+                "expected UnsafeSvg for adversarial vector {name}, got {err:?}"
+            );
+        }
+
+        // Clean SVG with safe `<style>` and internal `#grad` `url(...)` succeeds.
+        let safe_styled = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><defs><linearGradient id="g"><stop offset="0%"/></linearGradient></defs><style>.c { fill: url(#g); }</style><rect class="c" width="10" height="10"/></svg>"#;
+        assert!(svc.upload("styled.svg", safe_styled.to_vec(), None).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn backlinks_expand_fieldset_imports_inside_group_fields() {
+        let project = TempDir::new().unwrap();
+        let root = project.path();
+        fs::create_dir_all(root.join("fieldsets")).unwrap();
+        fs::create_dir_all(root.join("blueprints/collections/pages")).unwrap();
+        fs::create_dir_all(root.join("content/collections/pages")).unwrap();
+
+        fs::write(
+            root.join("fieldsets/media_meta.yaml"),
+            r#"
+handle: media_meta
+title: Media Meta
+fields:
+  - handle: share_image
+    display: Share Image
+    type: asset
+    config:
+      disk: public
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("blueprints/collections/pages/page.yaml"),
+            r#"
+handle: page
+title: Page
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+      - handle: seo_box
+        display: SEO Box
+        type: group
+        config:
+          fields:
+            - import: media_meta
+              prefix: og_
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("content/collections/pages/collection.yaml"),
+            "title: Pages\nroute: /{slug}\ndefault_blueprint: page\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("content/collections/pages/home.md"),
+            "---\nid: page-imported-group\ntitle: Home\nblueprint: page\nseo_box:\n  og_share_image: heroes/imported.png\n---\nBody.\n",
+        )
+        .unwrap();
+
+        let graph = ContentGraph::build(root, StokeConfig::default())
+            .await
+            .unwrap();
+        let refs = find_asset_backlinks(&graph, "public", "heroes/imported.png");
+        assert_eq!(refs, vec!["page-imported-group"]);
+    }
+
+    #[tokio::test]
+    async fn upload_preserves_editorial_meta_accepts_image_jpg_and_supports_case_rename() {
+        let dir = TempDir::new().unwrap();
+        let svc = test_service(&dir);
+
+        // `image/jpg` alias is normalized cleanly to `image/jpeg`.
+        let uploaded = svc
+            .upload("heroes/Banner.jpg", make_jpeg(640, 480), Some("image/jpg"))
+            .await
+            .unwrap();
+        assert_eq!(uploaded.meta.as_ref().unwrap().mime, "image/jpeg");
+
+        // Save editorial metadata.
+        svc.update_meta(
+            "heroes/Banner.jpg",
+            AssetMetaUpdate::new()
+                .with_alt(Some("Editorial Alt"))
+                .with_credit(Some("Studio"))
+                .with_focal_point([0.2, 0.8]),
+        )
+        .await
+        .unwrap();
+
+        // Re-uploading a replacement image preserves editorial metadata while refreshing dimensions.
+        let replaced = svc
+            .upload("heroes/Banner.jpg", make_jpeg(1280, 720), Some("image/jpeg"))
+            .await
+            .unwrap();
+        let meta = replaced.meta.unwrap();
+        assert_eq!(meta.alt.as_deref(), Some("Editorial Alt"));
+        assert_eq!(meta.credit.as_deref(), Some("Studio"));
+        assert_eq!(meta.focal_point, [0.2, 0.8]);
+        assert_eq!(meta.width, Some(1280));
+        assert_eq!(meta.height, Some(720));
+
+        // Case-only rename succeeds cleanly even on case-insensitive filesystems (macOS APFS).
+        let renamed = svc
+            .rename("heroes/Banner.jpg", "heroes/banner.jpg", None, false)
+            .await
+            .unwrap();
+        assert_eq!(renamed.path, "heroes/banner.jpg");
+        assert_eq!(
+            renamed.meta.as_ref().unwrap().alt.as_deref(),
+            Some("Editorial Alt")
+        );
+        assert!(svc.disk().exists("heroes/banner.jpg").await.unwrap());
+        let listed = svc.list_folder("heroes", false).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].path, "heroes/banner.jpg");
+
+        // Lowering `max_upload_bytes` does not block renaming existing older assets.
+        let strict_cfg = MediaConfig {
+            max_upload_bytes: 4,
+            ..Default::default()
+        };
+        let stricter_svc =
+            MediaService::new("public", Arc::clone(svc.disk()), strict_cfg);
+        let moved = stricter_svc
+            .rename("heroes/banner.jpg", "heroes/banner-final.jpg", None, false)
+            .await
+            .unwrap();
+        assert_eq!(moved.path, "heroes/banner-final.jpg");
     }
 }
