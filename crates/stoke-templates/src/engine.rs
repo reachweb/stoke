@@ -1,0 +1,1755 @@
+//! CMS-owned MiniJinja [`TemplateEngine`], `SafePath`-validated loader, [`RenderScope`] RAII
+//! guard, structured [`ValidationDiagnostic`] mapping, and debounced hot-reload [`TemplateWatcher`]
+//! (`T2.2`).
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::fmt;
+use std::io::ErrorKind as IoErrorKind;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use minijinja::{AutoEscape, Environment, ErrorKind as MiniJinjaErrorKind, UndefinedBehavior, Value};
+use notify::{EventKind, PathOp, RecommendedWatcher};
+use notify_debouncer_full::{
+    DebounceEventResult, Debouncer, RecommendedCache, new_debouncer,
+};
+use serde::Serialize;
+
+use stoke_core::fs::{SafePath, SafePathError};
+use stoke_core::store::ContentGraph;
+use stoke_core::validation::{
+    DiagnosticCategory, DiagnosticSeverity, ValidationDiagnostic, truncate_actual,
+};
+
+use crate::filters::{DefaultMediaUrlResolver, MediaUrlResolver, register_filters};
+use crate::functions::register_functions;
+
+/// Default MiniJinja VM recursion limit locked by `R2.1 §4.3`.
+pub const DEFAULT_RECURSION_LIMIT: usize = 64;
+
+/// Default template hot-reload filesystem debounce duration.
+pub const DEFAULT_WATCHER_DEBOUNCE: Duration = Duration::from_millis(100);
+
+/// Allowed template file extensions scanned and served by [`TemplateEngine`].
+pub const ALLOWED_TEMPLATE_EXTENSIONS: &[&str] = &[
+    "html", "htm", "jinja", "jinja2", "j2", "xml", "txt", "json",
+];
+
+/// Maximum template file size read by the loader (4 MiB).
+const MAX_TEMPLATE_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+// =============================================================================
+// RenderScope & RAII Thread-Local Guard
+// =============================================================================
+
+/// Request-scoped content context bound during synchronous [`TemplateEngine::render_with_graph`]
+/// calls so global template functions (`collection()`, `entry_by_id()`, `nav()`, `taxonomy()`,
+/// `global()`, and `absolute_url`) read a consistent immutable [`ContentGraph`] snapshot.
+#[derive(Debug, Clone)]
+pub struct RenderScope {
+    /// Immutable content graph snapshot for this render.
+    pub graph: Arc<ContentGraph>,
+    /// Active site handle (e.g. `"default"`, `"en"`, `"fr"`).
+    pub site: String,
+    /// Active normalized request path used for `nav()` `is_current` / `is_parent` flags.
+    pub current_path: String,
+    /// Whether draft and future-dated entries are visible during this render.
+    pub include_drafts: bool,
+    /// Optional explicit clock override for deterministic tests / previews (`Utc::now()` if `None`).
+    pub now: Option<DateTime<Utc>>,
+}
+
+impl RenderScope {
+    /// Creates a public [`RenderScope`] (`include_drafts = false`, live clock).
+    #[must_use]
+    pub fn new(
+        graph: Arc<ContentGraph>,
+        site: impl Into<String>,
+        current_path: impl Into<String>,
+    ) -> Self {
+        Self {
+            graph,
+            site: site.into(),
+            current_path: current_path.into(),
+            include_drafts: false,
+            now: None,
+        }
+    }
+
+    /// Sets whether draft and future-dated entries are visible during this render.
+    #[must_use]
+    pub const fn with_include_drafts(mut self, include_drafts: bool) -> Self {
+        self.include_drafts = include_drafts;
+        self
+    }
+
+    /// Overrides the reference UTC clock for publication visibility checks.
+    #[must_use]
+    pub const fn with_now(mut self, now: DateTime<Utc>) -> Self {
+        self.now = Some(now);
+        self
+    }
+
+    /// Returns the effective UTC timestamp for this render.
+    #[must_use]
+    pub fn effective_now(&self) -> DateTime<Utc> {
+        self.now.unwrap_or_else(Utc::now)
+    }
+}
+
+thread_local! {
+    static ACTIVE_RENDER_SCOPE: RefCell<Option<RenderScope>> = const { RefCell::new(None) };
+}
+
+struct RenderScopeGuard {
+    previous: Option<RenderScope>,
+}
+
+impl RenderScopeGuard {
+    fn enter(scope: RenderScope) -> Self {
+        let previous = ACTIVE_RENDER_SCOPE.with(|slot| slot.borrow_mut().replace(scope));
+        Self { previous }
+    }
+}
+
+impl Drop for RenderScopeGuard {
+    fn drop(&mut self) {
+        let prev = self.previous.take();
+        ACTIVE_RENDER_SCOPE.with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
+
+/// Runs `f` against the active thread-local [`RenderScope`], returning a MiniJinja error if
+/// called outside [`TemplateEngine::render_with_graph`].
+pub(crate) fn with_render_scope<R>(
+    f: impl FnOnce(&RenderScope) -> R,
+) -> Result<R, minijinja::Error> {
+    ACTIVE_RENDER_SCOPE.with(|slot| {
+        let borrow = slot.borrow();
+        let Some(scope) = borrow.as_ref() else {
+            return Err(minijinja::Error::new(
+                MiniJinjaErrorKind::InvalidOperation,
+                "template graph function requires an active RenderScope (call render_with_graph)",
+            ));
+        };
+        Ok(f(scope))
+    })
+}
+
+/// Runs `f` against the active thread-local [`RenderScope`] if one is bound.
+pub(crate) fn with_optional_render_scope<R>(f: impl FnOnce(&RenderScope) -> R) -> Option<R> {
+    ACTIVE_RENDER_SCOPE.with(|slot| slot.borrow().as_ref().map(f))
+}
+
+/// Returns the active [`RenderScope`] site's configured canonical base URL, if available.
+pub(crate) fn current_render_scope_site_url() -> Option<String> {
+    with_optional_render_scope(|scope| {
+        scope
+            .graph
+            .config
+            .site(&scope.site)
+            .or_else(|| scope.graph.config.default_site())
+            .map(|s| s.url.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    })
+    .flatten()
+}
+
+// =============================================================================
+// Configuration & Errors
+// =============================================================================
+
+/// Configuration for [`TemplateEngine`].
+#[derive(Clone)]
+pub struct TemplateEngineConfig {
+    /// MiniJinja VM recursion limit (default `64` per `R2.1 §4.3`).
+    pub recursion_limit: usize,
+    /// Undefined variable policy (default [`UndefinedBehavior::Chainable`] for public runtime;
+    /// switch to [`UndefinedBehavior::Strict`] or [`UndefinedBehavior::SemiStrict`] for `stoke validate`).
+    pub undefined_behavior: UndefinedBehavior,
+    /// When `true`, `render_blocks()` errors on missing block partials instead of emitting an HTML comment.
+    pub strict_missing_blocks: bool,
+    /// Whether MiniJinja attaches source snippets / debug info to runtime errors.
+    pub debug_info: bool,
+    /// Decoupled media URL resolver for `| image(...)` and `picture(...)`.
+    pub media_resolver: Arc<dyn MediaUrlResolver>,
+}
+
+impl Default for TemplateEngineConfig {
+    fn default() -> Self {
+        Self {
+            recursion_limit: DEFAULT_RECURSION_LIMIT,
+            undefined_behavior: UndefinedBehavior::Chainable,
+            strict_missing_blocks: false,
+            debug_info: cfg!(debug_assertions),
+            media_resolver: Arc::new(DefaultMediaUrlResolver),
+        }
+    }
+}
+
+impl TemplateEngineConfig {
+    /// Returns a strict configuration preset suitable for `stoke validate`.
+    #[must_use]
+    pub fn for_validation() -> Self {
+        Self {
+            recursion_limit: DEFAULT_RECURSION_LIMIT,
+            undefined_behavior: UndefinedBehavior::Strict,
+            strict_missing_blocks: true,
+            debug_info: true,
+            media_resolver: Arc::new(DefaultMediaUrlResolver),
+        }
+    }
+
+    /// Sets the VM recursion limit.
+    #[must_use]
+    pub const fn with_recursion_limit(mut self, limit: usize) -> Self {
+        self.recursion_limit = limit;
+        self
+    }
+
+    /// Sets the MiniJinja [`UndefinedBehavior`].
+    #[must_use]
+    pub const fn with_undefined_behavior(mut self, behavior: UndefinedBehavior) -> Self {
+        self.undefined_behavior = behavior;
+        self
+    }
+
+    /// Sets whether `render_blocks()` fails strictly on missing block partials.
+    #[must_use]
+    pub const fn with_strict_missing_blocks(mut self, strict: bool) -> Self {
+        self.strict_missing_blocks = strict;
+        self
+    }
+
+    /// Enables or disables MiniJinja debug info capture on errors.
+    #[must_use]
+    pub const fn with_debug_info(mut self, enabled: bool) -> Self {
+        self.debug_info = enabled;
+        self
+    }
+
+    /// Sets a custom [`MediaUrlResolver`] (e.g. an HMAC-signing resolver from `stoke-media`).
+    #[must_use]
+    pub fn with_media_resolver(mut self, resolver: Arc<dyn MediaUrlResolver>) -> Self {
+        self.media_resolver = resolver;
+        self
+    }
+}
+
+impl fmt::Debug for TemplateEngineConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TemplateEngineConfig")
+            .field("recursion_limit", &self.recursion_limit)
+            .field("undefined_behavior", &self.undefined_behavior)
+            .field("strict_missing_blocks", &self.strict_missing_blocks)
+            .field("debug_info", &self.debug_info)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Errors produced by [`TemplateEngine`] during compilation, rendering, loading, or watching.
+#[derive(Debug, thiserror::Error)]
+pub enum TemplateError {
+    /// Failed to render a template.
+    #[error("template render error in '{template}': {source}")]
+    Render {
+        /// Relative template name.
+        template: String,
+        /// Underlying MiniJinja error.
+        #[source]
+        source: minijinja::Error,
+    },
+
+    /// Failed to compile a template during load or `compile_check_all()`.
+    #[error("template compilation error in '{template}': {source}")]
+    Compile {
+        /// Relative template name.
+        template: String,
+        /// Underlying MiniJinja error.
+        #[source]
+        source: minijinja::Error,
+    },
+
+    /// Rejected an unsafe or escaping template path.
+    #[error("unsafe template path '{path}': {message}")]
+    UnsafePath {
+        /// Offending raw path.
+        path: String,
+        /// Rejection reason.
+        message: String,
+    },
+
+    /// Filesystem I/O failure accessing templates directory or files.
+    #[error("template I/O error at '{path}': {source}")]
+    Io {
+        /// Offending path.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// Failed to initialize or update the template filesystem watcher.
+    #[error("template watcher error: {0}")]
+    Watcher(String),
+
+    /// Internal `RwLock` poisoned by a panicked thread.
+    #[error("template engine lock poisoned")]
+    LockPoisoned,
+}
+
+impl TemplateError {
+    /// Returns formatted MiniJinja debug info (including source context and line markers) for
+    /// dev-mode error pages and CLI stderr output. Never expose this to anonymous public traffic.
+    #[must_use]
+    pub fn debug_info(&self) -> Option<String> {
+        match self {
+            Self::Render { source, .. } | Self::Compile { source, .. } => {
+                Some(source.display_debug_info().to_string())
+            }
+            _ => None,
+        }
+    }
+
+    /// Maps this error into a structured [`ValidationDiagnostic`] (`DiagnosticCategory::Template`),
+    /// walking `err.source()` to locate the deepest root [`minijinja::Error`] and computing exact
+    /// 1-based `(line, col)` coordinates (`R2.1 §4.4`).
+    #[must_use]
+    pub fn to_validation_diagnostic(&self) -> ValidationDiagnostic {
+        match self {
+            Self::Render { template, source } | Self::Compile { template, source } => {
+                minijinja_error_to_diagnostic(template, source)
+            }
+            Self::UnsafePath { path, message } => ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                category: DiagnosticCategory::Template,
+                file: prefix_templates_path(path),
+                field_path: None,
+                rule: "template_unsafe_path".to_owned(),
+                expected: "Safe relative template path inside templates/".to_owned(),
+                actual: truncate_actual(path),
+                message: format!("Unsafe template path '{path}': {message}"),
+                fix_hint: "Use a relative path without '..', leading '/', dotfiles, or escaping symlinks."
+                    .to_owned(),
+            },
+            Self::Io { path, source } => ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                category: DiagnosticCategory::Template,
+                file: path.display().to_string(),
+                field_path: None,
+                rule: "template_io".to_owned(),
+                expected: "Readable UTF-8 template file".to_owned(),
+                actual: truncate_actual(&source.to_string()),
+                message: format!("Failed to read template '{}': {source}", path.display()),
+                fix_hint: "Ensure the template file exists, is valid UTF-8, and is readable."
+                    .to_owned(),
+            },
+            Self::Watcher(msg) => ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                category: DiagnosticCategory::Template,
+                file: "templates".to_owned(),
+                field_path: None,
+                rule: "template_watcher".to_owned(),
+                expected: "Active filesystem watcher on templates/".to_owned(),
+                actual: truncate_actual(msg),
+                message: format!("Template watcher error: {msg}"),
+                fix_hint: "Verify that the templates/ directory exists and OS watcher limits are not exceeded."
+                    .to_owned(),
+            },
+            Self::LockPoisoned => ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                category: DiagnosticCategory::Template,
+                file: "templates".to_owned(),
+                field_path: None,
+                rule: "template_lock_poisoned".to_owned(),
+                expected: "Healthy TemplateEngine lock".to_owned(),
+                actual: "poisoned".to_owned(),
+                message: "Template engine internal lock was poisoned.".to_owned(),
+                fix_hint: "Restart the process or inspect earlier panics.".to_owned(),
+            },
+        }
+    }
+}
+
+// =============================================================================
+// TemplateEngine
+// =============================================================================
+
+/// CMS-owned MiniJinja template engine with `SafePath`-sandboxed loading, XSS auto-escaping,
+/// recursion limits, custom filters/functions, `compile_check_all()`, and hot reload.
+#[derive(Clone)]
+pub struct TemplateEngine {
+    env: Arc<RwLock<Environment<'static>>>,
+    templates_root: PathBuf,
+    config: TemplateEngineConfig,
+}
+
+impl fmt::Debug for TemplateEngine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TemplateEngine")
+            .field("templates_root", &self.templates_root)
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TemplateEngine {
+    /// Creates a new [`TemplateEngine`] rooted at `templates_root` with default runtime settings
+    /// (`recursion_limit = 64`, `UndefinedBehavior::Chainable`, `AutoEscape::Html` for `.html`/`.jinja`).
+    pub fn new(templates_root: impl Into<PathBuf>) -> Result<Self, TemplateError> {
+        Self::with_config(templates_root, TemplateEngineConfig::default())
+    }
+
+    /// Creates a new [`TemplateEngine`] with explicit [`TemplateEngineConfig`].
+    pub fn with_config(
+        templates_root: impl Into<PathBuf>,
+        config: TemplateEngineConfig,
+    ) -> Result<Self, TemplateError> {
+        let raw_root = templates_root.into();
+        let normalized_root = if raw_root.exists() {
+            std::fs::canonicalize(&raw_root).map_err(|source| TemplateError::Io {
+                path: raw_root.clone(),
+                source,
+            })?
+        } else {
+            raw_root
+        };
+
+        let env = build_environment(&normalized_root, &config);
+        Ok(Self {
+            env: Arc::new(RwLock::new(env)),
+            templates_root: normalized_root,
+            config,
+        })
+    }
+
+    /// Returns the configured templates root directory.
+    #[must_use]
+    pub fn templates_root(&self) -> &Path {
+        &self.templates_root
+    }
+
+    /// Returns the active [`TemplateEngineConfig`].
+    #[must_use]
+    pub const fn config(&self) -> &TemplateEngineConfig {
+        &self.config
+    }
+
+    /// Returns `true` if `name` is a valid, safe relative template path that exists inside
+    /// `templates_root`.
+    #[must_use]
+    pub fn has_template(&self, name: &str) -> bool {
+        if validate_template_name(name).is_err() {
+            return false;
+        }
+        SafePath::resolve(&self.templates_root, name)
+            .is_ok_and(|safe| safe.as_path().is_file())
+    }
+
+    /// Renders `name` with any `Serialize` context.
+    pub fn render_template(
+        &self,
+        name: &str,
+        ctx: impl Serialize,
+    ) -> Result<String, TemplateError> {
+        self.render_template_value(name, Value::from_serialize(ctx))
+    }
+
+    /// Renders `name` with a pre-built [`minijinja::Value`] (such as [`crate::lazy_entry::LazyCascadeContext`]).
+    pub fn render_template_value(
+        &self,
+        name: &str,
+        ctx: Value,
+    ) -> Result<String, TemplateError> {
+        if let Err(reason) = validate_template_name(name) {
+            return Err(TemplateError::UnsafePath {
+                path: name.to_owned(),
+                message: reason,
+            });
+        }
+
+        let guard = self.env.read().map_err(|_| TemplateError::LockPoisoned)?;
+        let tmpl = guard
+            .get_template(name)
+            .map_err(|source| TemplateError::Render {
+                template: name.to_owned(),
+                source,
+            })?;
+        tmpl.render(ctx).map_err(|source| TemplateError::Render {
+            template: name.to_owned(),
+            source,
+        })
+    }
+
+    /// Renders `name` with a [`minijinja::Value`] while binding `scope` on the current thread
+    /// via an RAII guard so `collection()`, `entry_by_id()`, `nav()`, `taxonomy()`, `global()`,
+    /// and `absolute_url` access the snapshot cleanly (restoring any prior scope on drop/panic).
+    pub fn render_with_graph(
+        &self,
+        name: &str,
+        ctx: Value,
+        scope: RenderScope,
+    ) -> Result<String, TemplateError> {
+        let _guard = RenderScopeGuard::enter(scope);
+        self.render_template_value(name, ctx)
+    }
+
+    /// Rebuilds the internal MiniJinja [`Environment`] from scratch and swaps it atomically
+    /// under the write lock so template edits on disk take effect immediately.
+    pub fn reload(&self) -> Result<(), TemplateError> {
+        let fresh_env = build_environment(&self.templates_root, &self.config);
+        let mut guard = self.env.write().map_err(|_| TemplateError::LockPoisoned)?;
+        *guard = fresh_env;
+        Ok(())
+    }
+
+    /// Scans `templates_root` recursively for all allowed template files and compiles each one
+    /// in a fresh debug-enabled environment, returning all compilation/path/I/O errors found.
+    #[must_use]
+    pub fn compile_check_all(&self) -> Vec<TemplateError> {
+        let names = match discover_template_names(&self.templates_root) {
+            Ok(list) => list,
+            Err(err) => return vec![err],
+        };
+
+        let check_config = self.config.clone().with_debug_info(true);
+        let env = build_environment(&self.templates_root, &check_config);
+        let mut errors = Vec::new();
+
+        for name in names {
+            if let Err(source) = env.get_template(&name) {
+                errors.push(TemplateError::Compile {
+                    template: name,
+                    source,
+                });
+            }
+        }
+
+        errors
+    }
+
+    /// Returns static AST undeclared variables referenced by template `name` (supporting `T2.8`
+    /// template linting).
+    pub fn template_undeclared_variables(
+        &self,
+        name: &str,
+        nested: bool,
+    ) -> Result<HashSet<String>, TemplateError> {
+        if let Err(reason) = validate_template_name(name) {
+            return Err(TemplateError::UnsafePath {
+                path: name.to_owned(),
+                message: reason,
+            });
+        }
+        let guard = self.env.read().map_err(|_| TemplateError::LockPoisoned)?;
+        let tmpl = guard
+            .get_template(name)
+            .map_err(|source| TemplateError::Compile {
+                template: name.to_owned(),
+                source,
+            })?;
+        Ok(tmpl.undeclared_variables(nested))
+    }
+
+    /// Starts a debounced recursive filesystem watcher (`notify` 9.0 + `notify-debouncer-full` 0.8)
+    /// on `templates_root` that automatically calls [`Self::reload`] on template creates, edits,
+    /// renames, and deletes.
+    pub fn watch(&self) -> Result<TemplateWatcher, TemplateError> {
+        self.watch_with_debounce(DEFAULT_WATCHER_DEBOUNCE)
+    }
+
+    /// Starts a [`TemplateWatcher`] with a custom debounce duration.
+    pub fn watch_with_debounce(
+        &self,
+        debounce: Duration,
+    ) -> Result<TemplateWatcher, TemplateError> {
+        TemplateWatcher::start(self.clone(), debounce)
+    }
+}
+
+// =============================================================================
+// Environment Builder & SafePath Loader
+// =============================================================================
+
+fn build_environment(templates_root: &Path, config: &TemplateEngineConfig) -> Environment<'static> {
+    let mut env = Environment::new();
+    env.set_recursion_limit(config.recursion_limit);
+    env.set_undefined_behavior(config.undefined_behavior);
+    env.set_debug(config.debug_info);
+
+    // Explicit auto-escape callback (`R2.1 §4.1`): bare `.jinja` MUST use `AutoEscape::Html`.
+    env.set_auto_escape_callback(|name| {
+        match name
+            .rsplit('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "html" | "htm" | "jinja" | "jinja2" | "j2" | "xml" => AutoEscape::Html,
+            "json" => AutoEscape::Json,
+            _ => AutoEscape::None,
+        }
+    });
+
+    // Custom formatter (`R2.1 §4.2`): render `Value::from(())` (`None`) as empty string instead of
+    // literal `"None"` across all `UndefinedBehavior` modes.
+    env.set_formatter(|out, state, value| {
+        if value.is_none() {
+            return Ok(());
+        }
+        minijinja::escape_formatter(out, state, value)
+    });
+
+    register_filters(&mut env, Arc::clone(&config.media_resolver));
+    register_functions(
+        &mut env,
+        templates_root.to_path_buf(),
+        config.strict_missing_blocks,
+        Arc::clone(&config.media_resolver),
+    );
+
+    let root = templates_root.to_path_buf();
+    env.set_loader(move |name| load_template_safe(&root, name));
+
+    env
+}
+
+fn load_template_safe(root: &Path, name: &str) -> Result<Option<String>, minijinja::Error> {
+    validate_template_name(name).map_err(|reason| {
+        minijinja::Error::new(
+            MiniJinjaErrorKind::InvalidOperation,
+            format!("unsafe template path {name:?}: {reason}"),
+        )
+    })?;
+
+    if !root.is_dir() {
+        return Ok(None);
+    }
+
+    let safe = match SafePath::resolve(root, name) {
+        Ok(s) => s,
+        Err(
+            err @ (SafePathError::EmptyPath
+            | SafePathError::NullByte
+            | SafePathError::InvalidSeparatorOrPrefix { .. }
+            | SafePathError::AbsolutePath { .. }
+            | SafePathError::PathTraversal { .. }
+            | SafePathError::SymlinkEscape { .. }
+            | SafePathError::SymlinkLoop { .. }),
+        ) => {
+            return Err(minijinja::Error::new(
+                MiniJinjaErrorKind::InvalidOperation,
+                format!("unsafe template path {name:?}: {err}"),
+            ));
+        }
+        Err(SafePathError::InvalidRoot { .. } | SafePathError::RootNotDirectory { .. }) => {
+            return Ok(None);
+        }
+        Err(SafePathError::Io { source, .. }) if source.kind() == IoErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(err) => {
+            return Err(minijinja::Error::new(
+                MiniJinjaErrorKind::InvalidOperation,
+                format!("failed to resolve template {name:?}: {err}"),
+            ));
+        }
+    };
+
+    let metadata = match std::fs::metadata(safe.as_path()) {
+        Ok(m) => m,
+        Err(err) if err.kind() == IoErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(minijinja::Error::new(
+                MiniJinjaErrorKind::InvalidOperation,
+                format!("failed to inspect template {name:?}: {err}"),
+            ));
+        }
+    };
+
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+
+    if metadata.len() > MAX_TEMPLATE_FILE_BYTES {
+        return Err(minijinja::Error::new(
+            MiniJinjaErrorKind::InvalidOperation,
+            format!(
+                "template {name:?} exceeds maximum allowed size ({MAX_TEMPLATE_FILE_BYTES} bytes)"
+            ),
+        ));
+    }
+
+    match std::fs::read_to_string(safe.as_path()) {
+        Ok(contents) => Ok(Some(contents)),
+        Err(err) if err.kind() == IoErrorKind::NotFound => Ok(None),
+        Err(err) => Err(minijinja::Error::new(
+            MiniJinjaErrorKind::InvalidOperation,
+            format!("failed to read template {name:?}: {err}"),
+        )),
+    }
+}
+
+/// Validates a relative template path against Stoke's security rules:
+/// rejects empty paths, NUL bytes, backslashes, Windows drive prefixes / colons, leading or
+/// trailing slashes, `.` / `..`, hidden dotfile segments, control chars, and disallowed extensions.
+pub(crate) fn validate_template_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("template name must not be empty".to_owned());
+    }
+    if name.contains('\0') {
+        return Err("template name must not contain NUL bytes".to_owned());
+    }
+    if name.contains('\\') || has_windows_drive_prefix(name) || name.contains(':') {
+        return Err("template name contains disallowed separator or drive prefix".to_owned());
+    }
+    if name.starts_with('/') || name.ends_with('/') {
+        return Err("template name must be relative without leading or trailing '/'".to_owned());
+    }
+    if name.chars().any(char::is_control) {
+        return Err("template name must not contain control characters".to_owned());
+    }
+
+    let mut segment_count = 0usize;
+    let mut last_segment = "";
+    for seg in name.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(format!("disallowed path segment {seg:?}"));
+        }
+        if seg.starts_with('.') {
+            return Err(format!("hidden/dotfile template segment {seg:?} is forbidden"));
+        }
+        segment_count += 1;
+        last_segment = seg;
+    }
+
+    if segment_count == 0 {
+        return Err("template name must contain at least one segment".to_owned());
+    }
+
+    let ext = last_segment
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if !ALLOWED_TEMPLATE_EXTENSIONS.contains(&ext.as_str()) {
+        return Err(format!(
+            "unsupported template extension '.{ext}' (allowed: {})",
+            ALLOWED_TEMPLATE_EXTENSIONS.join(", ")
+        ));
+    }
+
+    Ok(())
+}
+
+fn has_windows_drive_prefix(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn discover_template_names(root: &Path) -> Result<Vec<String>, TemplateError> {
+    if !root.exists() {
+        return Ok(Vec::new());
+    }
+
+    let canonical_root = std::fs::canonicalize(root).map_err(|source| TemplateError::Io {
+        path: root.to_path_buf(),
+        source,
+    })?;
+    if !canonical_root.is_dir() {
+        return Err(TemplateError::Io {
+            path: canonical_root,
+            source: std::io::Error::new(
+                IoErrorKind::InvalidInput,
+                "templates root is not a directory",
+            ),
+        });
+    }
+
+    let mut out = Vec::new();
+    walk_template_dir(&canonical_root, &canonical_root, &mut out)?;
+    out.sort();
+    Ok(out)
+}
+
+fn walk_template_dir(
+    canonical_root: &Path,
+    dir: &Path,
+    out: &mut Vec<String>,
+) -> Result<(), TemplateError> {
+    let entries = std::fs::read_dir(dir).map_err(|source| TemplateError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+
+    for entry_res in entries {
+        let entry = entry_res.map_err(|source| TemplateError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') {
+            continue;
+        }
+
+        let path = entry.path();
+        let Ok(rel) = path.strip_prefix(canonical_root) else {
+            continue;
+        };
+        let rel_posix = path_to_posix(rel);
+
+        // Enforce `SafePath::resolve` on every discovered file/directory so symlink escapes are skipped.
+        let Ok(safe) = SafePath::resolve(canonical_root, &rel_posix) else {
+            tracing::warn!(
+                path = %rel_posix,
+                "skipping unsafe or symlink-escaping entry in templates directory"
+            );
+            continue;
+        };
+
+        let Ok(meta) = std::fs::metadata(safe.as_path()) else {
+            continue;
+        };
+
+        if meta.is_dir() {
+            walk_template_dir(canonical_root, safe.as_path(), out)?;
+        } else if meta.is_file() && validate_template_name(&rel_posix).is_ok() {
+            out.push(rel_posix);
+        }
+    }
+
+    Ok(())
+}
+
+fn path_to_posix(path: &Path) -> String {
+    path.components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+// =============================================================================
+// Error -> ValidationDiagnostic Mapping (`R2.1 §4.4`)
+// =============================================================================
+
+/// Computes 1-based `(line, col)` from a UTF-8 `source` string and `byte_offset`.
+#[must_use]
+fn compute_line_col(source: &str, byte_offset: usize) -> (usize, usize) {
+    let mut clamped = byte_offset.min(source.len());
+    while clamped > 0 && !source.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    let prefix = &source[..clamped];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let col = match prefix.rfind('\n') {
+        Some(pos) => prefix[pos + 1..].chars().count() + 1,
+        None => prefix.chars().count() + 1,
+    };
+    (line, col)
+}
+
+/// Walks `std::error::Error::source()` to extract the deepest [`minijinja::Error`] root cause
+/// (critical when `BadInclude` wraps `InvalidOperation("recursion limit exceeded")` or `TemplateNotFound`).
+fn root_minijinja_error(err: &minijinja::Error) -> &minijinja::Error {
+    let mut deepest = err;
+    let mut cur: &dyn std::error::Error = err;
+    while let Some(src) = cur.source() {
+        if let Some(mj) = src.downcast_ref::<minijinja::Error>() {
+            deepest = mj;
+        }
+        cur = src;
+    }
+    deepest
+}
+
+fn minijinja_error_to_diagnostic(
+    fallback_template: &str,
+    err: &minijinja::Error,
+) -> ValidationDiagnostic {
+    let root = root_minijinja_error(err);
+    let template_name = root.name().or_else(|| err.name()).unwrap_or(fallback_template);
+    let file = prefix_templates_path(template_name);
+
+    let (field_path, actual_snippet) = if let (Some(src), Some(range)) =
+        (root.template_source(), root.range())
+    {
+        let (line, col) = compute_line_col(src, range.start);
+        let snippet = slice_char_safe(src, range.start, range.end);
+        (Some(format!("line {line}, col {col}")), snippet)
+    } else if let Some(line) = root.line().or_else(|| err.line()) {
+        (Some(format!("line {line}")), String::new())
+    } else {
+        (None, String::new())
+    };
+
+    let detail_text = root.detail().unwrap_or("");
+    let is_recursion_limit = detail_text.contains("recursion limit")
+        || err.to_string().contains("recursion limit");
+
+    let (rule, expected, fix_hint) = if is_recursion_limit {
+        (
+            "template_recursion_limit",
+            "Bounded template include/macro/block nesting depth",
+            "Break the recursive {% include %}, {% macro %}, or render_blocks() cycle.",
+        )
+    } else {
+        match root.kind() {
+            MiniJinjaErrorKind::SyntaxError => (
+                "template_syntax",
+                "Valid Jinja2/MiniJinja template syntax",
+                "Fix the Jinja2 template syntax at the indicated line/column.",
+            ),
+            MiniJinjaErrorKind::TemplateNotFound => (
+                "template_not_found",
+                "Existing template file inside templates/",
+                "Create the referenced template or fix the template path.",
+            ),
+            MiniJinjaErrorKind::UndefinedError => (
+                "template_undefined",
+                "Defined template variable or Blueprint field handle",
+                "Check for typos or guard optional variables with 'is defined' or '| default(...)'.",
+            ),
+            MiniJinjaErrorKind::UnknownFilter => (
+                "template_unknown_filter",
+                "Registered MiniJinja or Stoke template filter",
+                "Check the filter name spelling or verify the filter is registered.",
+            ),
+            MiniJinjaErrorKind::UnknownFunction => (
+                "template_unknown_function",
+                "Registered MiniJinja or Stoke global function",
+                "Check the function name spelling or verify the function is registered.",
+            ),
+            MiniJinjaErrorKind::BadInclude => (
+                "template_bad_include",
+                "Valid included template partial",
+                "Inspect the included partial for syntax errors, missing files, or cycles.",
+            ),
+            MiniJinjaErrorKind::InvalidOperation => (
+                "template_invalid_operation",
+                "Valid template operation and argument types",
+                "Verify the types and arguments passed to the expression, filter, or function.",
+            ),
+            _ => (
+                "template_error",
+                "Valid MiniJinja template execution",
+                "Inspect the template error message and referenced variables at the reported location.",
+            ),
+        }
+    };
+
+    let actual_raw = if !actual_snippet.is_empty() {
+        actual_snippet
+    } else if !detail_text.is_empty() {
+        detail_text.to_owned()
+    } else {
+        root.kind().to_string()
+    };
+
+    ValidationDiagnostic {
+        severity: DiagnosticSeverity::Error,
+        category: DiagnosticCategory::Template,
+        file,
+        field_path,
+        rule: rule.to_owned(),
+        expected: expected.to_owned(),
+        actual: truncate_actual(&actual_raw),
+        message: root.to_string(),
+        fix_hint: fix_hint.to_owned(),
+    }
+}
+
+fn slice_char_safe(src: &str, start: usize, end: usize) -> String {
+    let mut s = start.min(src.len());
+    while s > 0 && !src.is_char_boundary(s) {
+        s -= 1;
+    }
+    let mut e = end.min(src.len()).max(s);
+    while e > s && !src.is_char_boundary(e) {
+        e -= 1;
+    }
+    src[s..e].trim().to_owned()
+}
+
+fn prefix_templates_path(name: &str) -> String {
+    if name.starts_with("templates/") {
+        name.to_owned()
+    } else {
+        format!("templates/{name}")
+    }
+}
+
+// =============================================================================
+// Debounced Template Hot-Reload Watcher (`notify 9.0` + `notify-debouncer-full 0.8`)
+// =============================================================================
+
+type SharedDebouncer = Arc<Mutex<Option<Debouncer<RecommendedWatcher, RecommendedCache>>>>;
+
+enum WatcherSignal {
+    Batch(DebounceEventResult),
+    Shutdown,
+}
+
+/// Active debounced filesystem watcher that automatically calls [`TemplateEngine::reload`]
+/// whenever template files inside `templates_root` are created, modified, renamed, or deleted.
+///
+/// Dropping [`TemplateWatcher`] stops the debouncer non-blockingly and signals the worker thread
+/// to exit cleanly. Call [`TemplateWatcher::stop`] for a synchronous orderly shutdown that waits
+/// for the debouncer and worker thread to finish.
+#[derive(Debug)]
+pub struct TemplateWatcher {
+    debouncer: SharedDebouncer,
+    signal_tx: Option<mpsc::Sender<WatcherSignal>>,
+    worker_handle: Option<JoinHandle<()>>,
+    watched_root: PathBuf,
+}
+
+impl TemplateWatcher {
+    fn start(engine: TemplateEngine, debounce: Duration) -> Result<Self, TemplateError> {
+        let raw_root = engine.templates_root().to_path_buf();
+        let canonical_root =
+            std::fs::canonicalize(&raw_root).map_err(|source| TemplateError::Io {
+                path: raw_root.clone(),
+                source,
+            })?;
+        if !canonical_root.is_dir() {
+            return Err(TemplateError::Io {
+                path: canonical_root,
+                source: std::io::Error::new(
+                    IoErrorKind::InvalidInput,
+                    "templates watch root is not a directory",
+                ),
+            });
+        }
+
+        let debounce = debounce.max(Duration::from_millis(1));
+        let tick_rate = if debounce < Duration::from_millis(4) {
+            Some(debounce)
+        } else {
+            None
+        };
+
+        let (signal_tx, signal_rx) = mpsc::channel::<WatcherSignal>();
+        let callback_tx = signal_tx.clone();
+        let mut debouncer = new_debouncer(debounce, tick_rate, move |res: DebounceEventResult| {
+            let _ = callback_tx.send(WatcherSignal::Batch(res));
+        })
+        .map_err(|err| TemplateError::Watcher(err.to_string()))?;
+
+        debouncer
+            .update_paths(vec![PathOp::watch_recursive(canonical_root.clone())])
+            .map_err(|err| TemplateError::Watcher(err.source.to_string()))?;
+
+        let watched_root = canonical_root.clone();
+        let worker_handle = thread::Builder::new()
+            .name("stoke-template-watcher".to_owned())
+            .spawn(move || run_template_watcher_loop(engine, canonical_root, signal_rx))
+            .map_err(|err| TemplateError::Watcher(err.to_string()))?;
+
+        Ok(Self {
+            debouncer: Arc::new(Mutex::new(Some(debouncer))),
+            signal_tx: Some(signal_tx),
+            worker_handle: Some(worker_handle),
+            watched_root,
+        })
+    }
+
+    /// Returns the canonical filesystem directory being watched.
+    #[must_use]
+    pub fn watched_root(&self) -> &Path {
+        &self.watched_root
+    }
+
+    /// Gracefully stops the OS debouncer and joins the background reload thread.
+    pub fn stop(mut self) {
+        let debouncer = self
+            .debouncer
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(d) = debouncer {
+            d.stop();
+        }
+        if let Some(tx) = self.signal_tx.take() {
+            let _ = tx.send(WatcherSignal::Shutdown);
+        }
+        if let Some(handle) = self.worker_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for TemplateWatcher {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.debouncer.lock() {
+            drop(guard.take());
+        }
+        if let Some(tx) = self.signal_tx.take() {
+            let _ = tx.send(WatcherSignal::Shutdown);
+        }
+    }
+}
+
+fn run_template_watcher_loop(
+    engine: TemplateEngine,
+    canonical_root: PathBuf,
+    signal_rx: mpsc::Receiver<WatcherSignal>,
+) {
+    while let Ok(signal) = signal_rx.recv() {
+        match signal {
+            WatcherSignal::Shutdown => {
+                tracing::debug!(root = %canonical_root.display(), "template watcher shutting down");
+                break;
+            }
+            WatcherSignal::Batch(Ok(events)) => {
+                let mut should_reload = false;
+                for debounced in events {
+                    if matches!(debounced.event.kind, EventKind::Access(_)) {
+                        continue;
+                    }
+                    if debounced.event.need_rescan() {
+                        should_reload = true;
+                        break;
+                    }
+                    for path in &debounced.event.paths {
+                        if is_relevant_template_watch_path(path, &canonical_root) {
+                            should_reload = true;
+                            break;
+                        }
+                    }
+                    if should_reload {
+                        break;
+                    }
+                }
+
+                if should_reload {
+                    if let Err(err) = engine.reload() {
+                        tracing::warn!(
+                            error = %err,
+                            root = %canonical_root.display(),
+                            "failed to reload templates after filesystem change"
+                        );
+                    } else {
+                        tracing::debug!(
+                            root = %canonical_root.display(),
+                            "reloaded MiniJinja templates after filesystem change"
+                        );
+                    }
+                }
+            }
+            WatcherSignal::Batch(Err(errors)) => {
+                for err in errors {
+                    tracing::warn!(error = %err, "template watcher reported OS error");
+                }
+            }
+        }
+    }
+}
+
+fn is_relevant_template_watch_path(path: &Path, canonical_root: &Path) -> bool {
+    // Handle direct prefix match, canonicalized existing path, or deleted file under canonical parent
+    // (needed on macOS where `/var` -> `/private/var`).
+    let rel_buf = if let Ok(stripped) = path.strip_prefix(canonical_root) {
+        stripped.to_path_buf()
+    } else if let Ok(canon) = std::fs::canonicalize(path)
+        && let Ok(stripped) = canon.strip_prefix(canonical_root)
+    {
+        stripped.to_path_buf()
+    } else if let (Some(parent), Some(fname)) = (path.parent(), path.file_name())
+        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+        && let Ok(stripped) = canon_parent.join(fname).strip_prefix(canonical_root)
+    {
+        stripped.to_path_buf()
+    } else {
+        return false;
+    };
+
+    for comp in rel_buf.components() {
+        if let Component::Normal(seg) = comp {
+            let Some(s) = seg.to_str() else {
+                return false;
+            };
+            if s.starts_with('.') {
+                return false;
+            }
+        }
+    }
+
+    let Some(filename) = rel_buf.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+
+    if filename.ends_with(".swp")
+        || filename.ends_with(".swo")
+        || filename.ends_with(".swx")
+        || filename.ends_with(".tmp")
+        || filename.ends_with('~')
+        || (filename.starts_with('#') && filename.ends_with('#'))
+    {
+        return false;
+    }
+
+    // Reload on any allowed template extension OR directory creation/removal.
+    let ext = filename
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    ALLOWED_TEMPLATE_EXTENSIONS.contains(&ext.as_str()) || path.is_dir()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    use chrono::{TimeZone, Utc};
+    use indexmap::IndexMap;
+    use minijinja::{UndefinedBehavior, Value, context};
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    use stoke_core::config::{SiteConfig, StokeConfig};
+    use stoke_core::models::Entry;
+    use stoke_core::schema::{
+        Blueprint, BlueprintFieldEntry, BlueprintSection, EntryStatus, FieldDefinition, FieldType,
+        FieldValue, SectionPlacement,
+    };
+    use stoke_core::store::ContentGraph;
+
+    use super::*;
+    use crate::lazy_entry::{LazyCascadeContext, LazyEntry};
+
+    async fn build_rich_graph(root: &Path) -> Arc<ContentGraph> {
+        let config = StokeConfig {
+            sites: vec![
+                SiteConfig {
+                    handle: "en".to_owned(),
+                    name: "English".to_owned(),
+                    locale: "en".to_owned(),
+                    url_prefix: "/".to_owned(),
+                    url: "https://example.com".to_owned(),
+                    default: true,
+                    fallback_site: None,
+                },
+                SiteConfig {
+                    handle: "fr".to_owned(),
+                    name: "Français".to_owned(),
+                    locale: "fr".to_owned(),
+                    url_prefix: "/fr".to_owned(),
+                    url: "https://example.com".to_owned(),
+                    default: false,
+                    fallback_site: Some("en".to_owned()),
+                },
+            ],
+            ..StokeConfig::default()
+        };
+
+        let mut graph = ContentGraph::build(root, config).await.unwrap();
+
+        let make_field = |handle: &str, ft: FieldType, localizable: bool| FieldDefinition {
+            handle: handle.to_owned(),
+            display: handle.to_owned(),
+            field_type: ft,
+            required: false,
+            instructions: None,
+            default: None,
+            localizable,
+            width: 100,
+            show_when: None,
+            hide_when: None,
+            validate: Vec::new(),
+            config: IndexMap::new(),
+        };
+
+        let mut related_field = make_field("related", FieldType::Entries, false);
+        related_field
+            .config
+            .insert("collections".to_owned(), json!(["articles"]));
+
+        let mut author_field = make_field("author", FieldType::Entries, false);
+        author_field
+            .config
+            .insert("collections".to_owned(), json!(["articles"]));
+        author_field.config.insert("max_items".to_owned(), json!(1));
+
+        let mut sections = IndexMap::new();
+        sections.insert(
+            "main".to_owned(),
+            BlueprintSection {
+                display: "Main".to_owned(),
+                placement: SectionPlacement::Main,
+                fields: vec![
+                    BlueprintFieldEntry::Inline(make_field("title", FieldType::Text, true)),
+                    BlueprintFieldEntry::Inline(make_field("subtitle", FieldType::Text, true)),
+                    BlueprintFieldEntry::Inline(make_field("summary_md", FieldType::Markdown, true)),
+                    BlueprintFieldEntry::Inline(author_field),
+                    BlueprintFieldEntry::Inline(related_field),
+                ],
+            },
+        );
+        let bp = Arc::new(Blueprint {
+            handle: "article".to_owned(),
+            namespace: "collections/articles".to_owned(),
+            title: "Article".to_owned(),
+            description: None,
+            icon: None,
+            color: None,
+            sections,
+        });
+        graph.blueprints.insert(bp.key(), bp);
+
+        let now = Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap();
+
+        let mk = |id: &str,
+                  site: &str,
+                  origin_id: Option<&str>,
+                  slug: &str,
+                  title: Option<&str>,
+                  summary_md: Option<&str>,
+                  body: Option<&str>,
+                  author: Option<&str>,
+                  related: Vec<&str>| {
+            let mut data = IndexMap::new();
+            if let Some(t) = title {
+                data.insert("title".to_owned(), FieldValue::String(t.to_owned()));
+            }
+            if let Some(md) = summary_md {
+                data.insert("summary_md".to_owned(), FieldValue::String(md.to_owned()));
+            }
+            if let Some(a) = author {
+                data.insert("author".to_owned(), FieldValue::String(a.to_owned()));
+            }
+            if !related.is_empty() {
+                data.insert(
+                    "related".to_owned(),
+                    FieldValue::List(
+                        related
+                            .into_iter()
+                            .map(|r| FieldValue::String(r.to_owned()))
+                            .collect(),
+                    ),
+                );
+            }
+            Arc::new(Entry {
+                id: id.to_owned(),
+                collection: "articles".to_owned(),
+                blueprint: "article".to_owned(),
+                site: site.to_owned(),
+                origin_id: origin_id.map(str::to_owned),
+                slug: slug.to_owned(),
+                uri: Some(format!("/articles/{slug}")),
+                status: EntryStatus::Published,
+                published_at: Some(now),
+                updated_at: now,
+                updated_by: None,
+                data,
+                body_markdown: body.map(str::to_owned),
+                source_path: PathBuf::from(format!("content/collections/articles/{id}.md")),
+                content_hash: id.to_owned(),
+            })
+        };
+
+        // Cycle: cyc_a <-> cyc_b
+        let cyc_a = mk("cyc_a", "en", None, "cyc-a", Some("Cycle A"), None, None, None, vec!["cyc_b"]);
+        let cyc_b = mk("cyc_b", "en", None, "cyc-b", Some("Cycle B"), None, None, None, vec!["cyc_a"]);
+
+        // Diamond DAG: dia_a -> {dia_b, dia_c} -> dia_d
+        let dia_d = mk("dia_d", "en", None, "dia-d", Some("Diamond D"), Some("**Deep**"), None, None, vec![]);
+        let dia_b = mk("dia_b", "en", None, "dia-b", Some("Diamond B"), None, None, None, vec!["dia_d"]);
+        let dia_c = mk("dia_c", "en", None, "dia-c", Some("Diamond C"), None, None, None, vec!["dia_d"]);
+        let dia_a = mk("dia_a", "en", None, "dia-a", Some("Diamond A"), None, None, None, vec!["dia_b", "dia_c"]);
+
+        // Depth-4 chain: c0 -> c1 -> c2 -> c3 -> c4
+        let c4 = mk("c4", "en", None, "c4", Some("Chain 4"), None, None, None, vec![]);
+        let c3 = mk("c3", "en", None, "c3", Some("Chain 3"), None, None, None, vec!["c4"]);
+        let c2 = mk("c2", "en", None, "c2", Some("Chain 2"), None, None, None, vec!["c3"]);
+        let c1 = mk("c1", "en", None, "c1", Some("Chain 1"), None, None, None, vec!["c2"]);
+        let c0 = mk("c0", "en", None, "c0", Some("Chain 0"), None, None, None, vec!["c1"]);
+
+        // Multi-site origin_id inheritance: art_en <- art_fr (non-localizable author ignores FR override)
+        let author_en = mk("auth_en", "en", None, "author-en", Some("Root Author"), None, None, None, vec![]);
+        let author_wrong = mk("auth_wrong", "en", None, "author-wrong", Some("Wrong Author"), None, None, None, vec![]);
+        let art_en = mk(
+            "art_en",
+            "en",
+            None,
+            "hello",
+            Some("English Title"),
+            Some("Hello **bold** <script>alert(1)</script>"),
+            Some("# Heading\n\nBody **content** with <script>evil()</script>."),
+            Some("auth_en"),
+            vec![],
+        );
+        let art_fr = mk(
+            "art_fr",
+            "fr",
+            Some("art_en"),
+            "bonjour",
+            Some("Titre Français"),
+            None,
+            None,
+            Some("auth_wrong"),
+            vec![],
+        );
+
+        for e in [
+            cyc_a, cyc_b, dia_d, dia_b, dia_c, dia_a, c4, c3, c2, c1, c0, author_en, author_wrong,
+            art_en, art_fr,
+        ] {
+            graph.entries_by_id.insert(e.id.clone(), e);
+        }
+
+        graph.rebuild_indexes_and_validation();
+        Arc::new(graph)
+    }
+
+    #[tokio::test]
+    async fn lazy_entry_cycles_diamond_dag_depth_multisite_raw_and_none_contract() {
+        let dir = TempDir::new().unwrap();
+        let tpl_dir = dir.path().join("templates");
+        fs::create_dir_all(&tpl_dir).unwrap();
+
+        fs::write(
+            tpl_dir.join("inspect.jinja"),
+            r#"TITLE:{{ entry.title }}|SUB:{{ entry.subtitle }}|BODY:{{ entry.body_html }}|SUM:{{ entry.summary_md.html }}|WC:{{ entry.word_count }}|RAW_MD:{{ entry.raw.summary_md }}|RAW_BODY:{{ entry.raw.body_markdown }}|RAW_DEF:{{ entry.raw is defined }}|AUTH:{{ entry.author.title }}|RAW_AUTH:{{ entry.raw.author }}"#,
+        )
+        .unwrap();
+        fs::write(
+            tpl_dir.join("cycle.html"),
+            "{{ entry.related[0].id }}->{{ entry.related[0].related[0].id }}:trunc={{ entry.related[0].related[0].truncated }}",
+        )
+        .unwrap();
+        fs::write(
+            tpl_dir.join("diamond.html"),
+            "{{ entry.related[0].related[0].summary_md.html }}|{{ entry.related[1].related[0].summary_md.html }}",
+        )
+        .unwrap();
+        fs::write(
+            tpl_dir.join("depth.html"),
+            "{{ entry.related[0].related[0].related[0].id }}|d4_trunc={{ entry.related[0].related[0].related[0].related[0].truncated }}",
+        )
+        .unwrap();
+        fs::write(tpl_dir.join("json_out.html"), "{{ entry | tojson }}").unwrap();
+
+        let graph = build_rich_graph(dir.path()).await;
+        let engine = TemplateEngine::new(&tpl_dir).unwrap();
+
+        // 1. Multi-site + XSS escaping on bare .jinja + Ammonia safe HTML + None formatter.
+        let fr = graph.entry("art_fr").unwrap().clone();
+        let lazy_fr = Value::from_object(LazyEntry::new(Arc::clone(&graph), fr));
+        let out = engine
+            .render_template_value("inspect.jinja", context! { entry => lazy_fr })
+            .unwrap();
+        assert!(out.contains("TITLE:Titre Français|"), "got: {out}");
+        // Unset optional `subtitle` renders empty string, NOT literal "None"!
+        assert!(out.contains("SUB:|"), "got: {out}");
+        assert!(!out.contains("None"), "must never leak literal None: {out}");
+        // Inherited body_markdown renders sanitized HTML (safe string, script stripped).
+        assert!(out.contains("<strong>content</strong>"), "got: {out}");
+        assert!(!out.contains("<script>"), "got: {out}");
+        // summary_md shares parse with reading_metrics and renders safe HTML.
+        assert!(out.contains("<strong>bold</strong>"), "got: {out}");
+        // entry.raw.<field> returns raw unrendered markdown and honors non-localizable origin author.
+        assert!(out.contains("RAW_DEF:True|"), "got: {out}");
+        assert!(out.contains("AUTH:Root Author|"), "got: {out}");
+        assert!(out.contains("RAW_AUTH:auth_en"), "got: {out}");
+        // Untrusted `<script>` inside raw markdown is HTML-escaped on bare `.jinja`!
+        assert!(out.contains("&lt;script&gt;alert(1)&lt;&#x2f;script&gt;"), "got: {out}");
+
+        // 2. Cycle terminates with LazyEntrySummary { truncated: true }.
+        let cyc = Value::from_object(LazyEntry::new(
+            Arc::clone(&graph),
+            graph.entry("cyc_a").unwrap().clone(),
+        ));
+        let cyc_out = engine
+            .render_template_value("cycle.html", context! { entry => cyc })
+            .unwrap();
+        assert_eq!(cyc_out, "cyc_b->cyc_a:trunc=True");
+
+        // 3. Diamond DAG hydrates D fully along both branches.
+        let dia = Value::from_object(LazyEntry::new(
+            Arc::clone(&graph),
+            graph.entry("dia_a").unwrap().clone(),
+        ));
+        let dia_out = engine
+            .render_template_value("diamond.html", context! { entry => dia })
+            .unwrap();
+        assert_eq!(dia_out, "<p><strong>Deep</strong></p>\n|<p><strong>Deep</strong></p>\n");
+
+        // 4. Depth-4 chain hydrates c3 as full LazyEntry and truncates c4.
+        let chain = Value::from_object(LazyEntry::new(
+            Arc::clone(&graph),
+            graph.entry("c0").unwrap().clone(),
+        ));
+        let chain_out = engine
+            .render_template_value("depth.html", context! { entry => chain })
+            .unwrap();
+        assert_eq!(chain_out, "c3|d4_trunc=True");
+
+        // 5. `tojson` omits `"raw"` and terminates cleanly on cycles.
+        let cyc_json_entry = Value::from_object(LazyEntry::new(
+            Arc::clone(&graph),
+            graph.entry("cyc_a").unwrap().clone(),
+        ));
+        let json_out = engine
+            .render_template_value("json_out.html", context! { entry => cyc_json_entry })
+            .unwrap();
+        assert!(!json_out.contains("\"raw\""), "tojson must omit raw: {json_out}");
+        assert!(json_out.contains("\"truncated\":true"), "got: {json_out}");
+
+        // 6. Strict mode: declared optional Blueprint field (`subtitle`) succeeds, typo fails.
+        let strict_engine = TemplateEngine::with_config(
+            &tpl_dir,
+            TemplateEngineConfig::for_validation(),
+        )
+        .unwrap();
+        fs::write(tpl_dir.join("strict_ok.html"), "{{ entry.subtitle }}").unwrap();
+        fs::write(tpl_dir.join("strict_typo.html"), "{{ entry.typo_field }}").unwrap();
+
+        let art_en_lazy = Value::from_object(LazyEntry::new(
+            Arc::clone(&graph),
+            graph.entry("art_en").unwrap().clone(),
+        ));
+        assert_eq!(
+            strict_engine
+                .render_template_value("strict_ok.html", context! { entry => art_en_lazy.clone() })
+                .unwrap(),
+            ""
+        );
+        let typo_err = strict_engine
+            .render_template_value("strict_typo.html", context! { entry => art_en_lazy })
+            .unwrap_err();
+        let diag = typo_err.to_validation_diagnostic();
+        assert_eq!(diag.category, DiagnosticCategory::Template);
+        assert_eq!(diag.rule, "template_undefined");
+    }
+
+    #[tokio::test]
+    async fn lazy_cascade_context_precedence_and_protected_namespaces() {
+        let dir = TempDir::new().unwrap();
+        let tpl_dir = dir.path().join("templates");
+        fs::create_dir_all(&tpl_dir).unwrap();
+        fs::write(
+            tpl_dir.join("cascade.html"),
+            "{{ title }}|{{ subtitle }}|{{ site.name }}|{{ request.path }}|{{ entry.slug }}",
+        )
+        .unwrap();
+
+        let graph = build_rich_graph(dir.path()).await;
+        let entry = Arc::new(LazyEntry::new(
+            Arc::clone(&graph),
+            graph.entry("art_en").unwrap().clone(),
+        ));
+
+        let mut base = IndexMap::new();
+        base.insert("title".to_owned(), Value::from("Base Title"));
+        base.insert("subtitle".to_owned(), Value::from("Inherited Subtitle"));
+        base.insert("site".to_owned(), context! { name => "Stoke Site" });
+        base.insert("request".to_owned(), context! { path => "/articles/hello" });
+
+        let ctx = Value::from_object(LazyCascadeContext::new(base, Some(entry)));
+        let engine = TemplateEngine::new(&tpl_dir).unwrap();
+        let out = engine.render_template_value("cascade.html", ctx).unwrap();
+        // `title` promoted from entry overrides base; unset optional `subtitle` preserves inherited default.
+        assert_eq!(
+            out,
+            "English Title|Inherited Subtitle|Stoke Site|&#x2f;articles&#x2f;hello|hello"
+        );
+    }
+
+    #[test]
+    fn layout_inheritance_includes_and_recursion_limit_diagnostics() {
+        let dir = TempDir::new().unwrap();
+        let tpl_dir = dir.path().join("templates");
+        fs::create_dir_all(tpl_dir.join("layouts")).unwrap();
+        fs::create_dir_all(tpl_dir.join("partials")).unwrap();
+
+        fs::write(
+            tpl_dir.join("layouts/base.html"),
+            "<!doctype html><html><body>{% include 'partials/nav.html' %}{% block content %}{% endblock %}</body></html>",
+        )
+        .unwrap();
+        fs::write(tpl_dir.join("partials/nav.html"), "<nav>NAV</nav>").unwrap();
+        fs::write(
+            tpl_dir.join("home.html"),
+            "{% extends 'layouts/base.html' %}{% block content %}<h1>{{ heading }}</h1>{% endblock %}",
+        )
+        .unwrap();
+        fs::write(
+            tpl_dir.join("inf_macro.html"),
+            "{% macro boom(n) %}{{ boom(n + 1) }}{% endmacro %}{{ boom(0) }}",
+        )
+        .unwrap();
+        fs::write(
+            tpl_dir.join("self_inc.html"),
+            "{% include 'self_inc.html' %}",
+        )
+        .unwrap();
+        fs::write(
+            tpl_dir.join("broken.html"),
+            "line1\nline2\n   {{ unclosed_expr\n",
+        )
+        .unwrap();
+
+        let engine = TemplateEngine::with_config(
+            &tpl_dir,
+            TemplateEngineConfig::default().with_debug_info(true),
+        )
+        .unwrap();
+
+        let home = engine
+            .render_template("home.html", context! { heading => "Welcome <Stoke>" })
+            .unwrap();
+        assert_eq!(
+            home,
+            "<!doctype html><html><body><nav>NAV</nav><h1>Welcome &lt;Stoke&gt;</h1></body></html>"
+        );
+
+        // Recursive macro hits recursion limit 64.
+        let macro_err = engine.render_template("inf_macro.html", context! {}).unwrap_err();
+        let macro_diag = macro_err.to_validation_diagnostic();
+        assert_eq!(macro_diag.rule, "template_recursion_limit");
+
+        // Self-including template wraps recursion limit in BadInclude; diagnostic walks `.source()`.
+        let inc_err = engine.render_template("self_inc.html", context! {}).unwrap_err();
+        let inc_diag = inc_err.to_validation_diagnostic();
+        assert_eq!(inc_diag.rule, "template_recursion_limit");
+
+        // `compile_check_all` finds `broken.html` with exact line/col diagnostic.
+        let compile_errors = engine.compile_check_all();
+        assert_eq!(compile_errors.len(), 1);
+        let diag = compile_errors[0].to_validation_diagnostic();
+        assert_eq!(diag.category, DiagnosticCategory::Template);
+        assert_eq!(diag.rule, "template_syntax");
+        assert_eq!(diag.file, "templates/broken.html");
+        assert!(
+            diag.field_path.as_deref().unwrap_or("").starts_with("line 3"),
+            "expected line 3, got: {:?}",
+            diag.field_path
+        );
+    }
+
+    #[test]
+    fn loader_rejects_traversal_dotfiles_nul_drive_prefixes_and_symlink_escapes() {
+        let outer = TempDir::new().unwrap();
+        let secret = outer.path().join("secret.html");
+        fs::write(&secret, "TOP SECRET").unwrap();
+
+        let tpl_dir = outer.path().join("templates");
+        fs::create_dir_all(&tpl_dir).unwrap();
+        fs::write(tpl_dir.join(".hidden.html"), "HIDDEN").unwrap();
+        fs::write(tpl_dir.join("notes.rs"), "RUST").unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&secret, tpl_dir.join("escape.html")).unwrap();
+
+        let engine = TemplateEngine::new(&tpl_dir).unwrap();
+
+        for bad in [
+            "../secret.html",
+            ".hidden.html",
+            "sub/.env.html",
+            "bad\0.html",
+            "C:\\Windows\\win.html",
+            "C:evil.html",
+            "/etc/passwd.html",
+            "notes.rs",
+        ] {
+            assert!(
+                engine.render_template(bad, context! {}).is_err(),
+                "expected unsafe path {bad:?} to be rejected"
+            );
+        }
+
+        #[cfg(unix)]
+        assert!(
+            engine.render_template("escape.html", context! {}).is_err(),
+            "expected symlink escape to be rejected"
+        );
+    }
+
+    #[test]
+    fn hot_reload_watcher_reloads_on_template_edit() {
+        let dir = TempDir::new().unwrap();
+        let tpl_dir = dir.path().join("templates");
+        fs::create_dir_all(&tpl_dir).unwrap();
+
+        let page = tpl_dir.join("live.html");
+        fs::write(&page, "v1: {{ name }}").unwrap();
+
+        let engine = TemplateEngine::new(&tpl_dir).unwrap();
+        assert_eq!(
+            engine
+                .render_template("live.html", context! { name => "Stoke" })
+                .unwrap(),
+            "v1: Stoke"
+        );
+
+        let watcher = engine.watch_with_debounce(Duration::from_millis(25)).unwrap();
+
+        // Give OS watcher a brief moment to attach before modifying file.
+        thread::sleep(Duration::from_millis(50));
+        fs::write(&page, "v2: {{ name }}!").unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut updated = false;
+        while Instant::now() < deadline {
+            if let Ok(rendered) = engine.render_template("live.html", context! { name => "Stoke" })
+                && rendered == "v2: Stoke!"
+            {
+                updated = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+
+        watcher.stop();
+        assert!(updated, "expected TemplateWatcher to hot-reload live.html to v2");
+    }
+
+    #[test]
+    fn undefined_behavior_matrix_matches_r2_1() {
+        let dir = TempDir::new().unwrap();
+        let tpl_dir = dir.path().join("templates");
+        fs::create_dir_all(&tpl_dir).unwrap();
+        fs::write(tpl_dir.join("missing.html"), "{{ missing.a.b }}").unwrap();
+        fs::write(tpl_dir.join("if_missing.html"), "{% if missing %}Y{% else %}N{% endif %}").unwrap();
+
+        let chainable = TemplateEngine::with_config(
+            &tpl_dir,
+            TemplateEngineConfig::default().with_undefined_behavior(UndefinedBehavior::Chainable),
+        )
+        .unwrap();
+        assert_eq!(chainable.render_template("missing.html", context! {}).unwrap(), "");
+        assert_eq!(chainable.render_template("if_missing.html", context! {}).unwrap(), "N");
+
+        let semi = TemplateEngine::with_config(
+            &tpl_dir,
+            TemplateEngineConfig::default().with_undefined_behavior(UndefinedBehavior::SemiStrict),
+        )
+        .unwrap();
+        assert!(semi.render_template("missing.html", context! {}).is_err());
+        assert_eq!(semi.render_template("if_missing.html", context! {}).unwrap(), "N");
+
+        let strict = TemplateEngine::with_config(
+            &tpl_dir,
+            TemplateEngineConfig::default().with_undefined_behavior(UndefinedBehavior::Strict),
+        )
+        .unwrap();
+        assert!(strict.render_template("missing.html", context! {}).is_err());
+        assert!(strict.render_template("if_missing.html", context! {}).is_err());
+    }
+}

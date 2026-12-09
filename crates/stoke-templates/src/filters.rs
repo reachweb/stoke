@@ -1,0 +1,888 @@
+//! Custom MiniJinja filters and decoupled media URL resolver (`T2.3`).
+//!
+//! Registers Stoke's built-in template filters:
+//! - `markdown` — Markdown -> Ammonia-sanitized safe HTML (`Value::from_safe_string`)
+//! - `date_format(fmt)` — formats RFC 3339, `NaiveDateTime`, or `NaiveDate` strings via `chrono`
+//! - `widont` — prevents typographic orphans with Unicode `\u{00A0}` (auto-escape safe)
+//! - `truncate_words(n, suffix?)` — truncates prose to at most `n` words
+//! - `reading_time(wpm?)` — whole-minute reading time estimate (default 200 WPM)
+//! - `slugify` — URL-safe lowercase ASCII slug
+//! - `absolute_url(base_url?)` — joins relative paths with base URL from arg / context / active scope
+//! - `image(preset=..., w=..., h=..., fit=..., fm=..., q=..., focal=...)` — delegates to [`MediaUrlResolver`]
+//!
+//! Also defines [`MediaUrlResolver`], [`ImageTransformRequest`], [`ResolvedImageMeta`], and
+//! [`DefaultMediaUrlResolver`] with **zero** crate dependency on `stoke-media`.
+
+use std::fmt::Write as _;
+use std::path::Path;
+use std::sync::Arc;
+
+use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use minijinja::value::{Kwargs, ValueKind};
+use minijinja::{Environment, Error, ErrorKind, State, Value};
+use serde::{Deserialize, Serialize};
+use stoke_core::augment::render_markdown;
+
+use crate::engine::current_render_scope_site_url;
+
+/// Default reading speed in words per minute used by the `reading_time` filter.
+const DEFAULT_READING_WPM: usize = 200;
+
+/// Decoupled image transform parameters passed to [`MediaUrlResolver::resolve_url`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ImageTransformRequest {
+    /// Optional target width in pixels.
+    pub width: Option<u32>,
+    /// Optional target height in pixels.
+    pub height: Option<u32>,
+    /// Optional named preset from `config/stoke.yaml` (e.g. `"hero"`, `"card"`, `"thumb"`, `"og"`).
+    pub preset: Option<String>,
+    /// Optional fit mode (`"cover"`, `"contain"`, `"crop"`, `"inside"`, `"scale"`).
+    pub fit: Option<String>,
+    /// Optional output format (`"webp"`, `"avif"`, `"jpeg"`, `"png"`).
+    pub format: Option<String>,
+    /// Optional encoder quality (`1..=100`).
+    pub quality: Option<u8>,
+    /// Optional normalized focal point `[x, y]` in `0.0..=1.0`.
+    pub focal_point: Option<[f32; 2]>,
+}
+
+impl ImageTransformRequest {
+    /// Returns `true` when any explicit transform override other than `preset` is specified.
+    #[must_use]
+    pub const fn has_custom_params(&self) -> bool {
+        self.width.is_some()
+            || self.height.is_some()
+            || self.fit.is_some()
+            || self.format.is_some()
+            || self.quality.is_some()
+            || self.focal_point.is_some()
+    }
+}
+
+/// Optional intrinsic image metadata returned by [`MediaUrlResolver::resolve_metadata`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ResolvedImageMeta {
+    /// Intrinsic pixel width.
+    pub width: Option<u32>,
+    /// Intrinsic pixel height.
+    pub height: Option<u32>,
+    /// Alternative text from asset sidecar metadata.
+    pub alt: Option<String>,
+    /// Optional normalized focal point `[x, y]`.
+    pub focal_point: Option<[f32; 2]>,
+}
+
+/// Decoupled resolver turning asset paths + [`ImageTransformRequest`] into served image URLs.
+///
+/// The host application (`stoke` / `stoke-media`) injects an HMAC-signing implementation via
+/// [`crate::engine::TemplateEngineConfig::with_media_resolver`] without introducing a circular
+/// dependency from `stoke-templates` onto `stoke-media`.
+pub trait MediaUrlResolver: Send + Sync {
+    /// Resolves a transform URL for `asset_path` and `request`.
+    fn resolve_url(&self, asset_path: &str, request: &ImageTransformRequest) -> String;
+
+    /// Optionally resolves intrinsic dimensions, alt text, and focal point for `asset_path`.
+    fn resolve_metadata(&self, _asset_path: &str) -> Option<ResolvedImageMeta> {
+        None
+    }
+}
+
+/// Default unsigned URL resolver used when no custom HMAC signer is attached.
+///
+/// Emits `/img/{preset}/{clean_path}` for pure presets or `/img/custom/{clean_path}?...`
+/// with deterministic query parameter ordering for custom transforms.
+#[derive(Debug, Clone, Default)]
+pub struct DefaultMediaUrlResolver;
+
+impl MediaUrlResolver for DefaultMediaUrlResolver {
+    fn resolve_url(&self, asset_path: &str, request: &ImageTransformRequest) -> String {
+        let Some(clean_path) = sanitize_asset_path(asset_path) else {
+            return String::new();
+        };
+
+        if let Some(preset) = request.preset.as_deref()
+            && !request.has_custom_params()
+            && is_safe_url_token(preset)
+        {
+            return format!("/img/{preset}/{clean_path}");
+        }
+
+        let mut params: Vec<String> = Vec::new();
+        if let Some(preset) = request.preset.as_deref()
+            && is_safe_url_token(preset)
+        {
+            params.push(format!("preset={preset}"));
+        }
+        if let Some(w) = request.width {
+            params.push(format!("w={w}"));
+        }
+        if let Some(h) = request.height {
+            params.push(format!("h={h}"));
+        }
+        if let Some(fit) = request.fit.as_deref()
+            && is_safe_url_token(fit)
+        {
+            params.push(format!("fit={}", fit.to_ascii_lowercase()));
+        }
+        if let Some(fm) = request.format.as_deref()
+            && is_safe_url_token(fm)
+        {
+            params.push(format!("fm={}", fm.to_ascii_lowercase()));
+        }
+        if let Some(q) = request.quality {
+            params.push(format!("q={}", q.clamp(1, 100)));
+        }
+        if let Some([fx, fy]) = request.focal_point
+            && fx.is_finite()
+            && fy.is_finite()
+        {
+            params.push(format!(
+                "focal={},{}",
+                format_focal_coord(fx),
+                format_focal_coord(fy)
+            ));
+        }
+
+        if params.is_empty() {
+            format!("/img/custom/{clean_path}")
+        } else {
+            format!("/img/custom/{clean_path}?{}", params.join("&"))
+        }
+    }
+}
+
+/// Registers all Stoke custom filters on `env`.
+pub(crate) fn register_filters(
+    env: &mut Environment<'static>,
+    media_resolver: Arc<dyn MediaUrlResolver>,
+) {
+    env.add_filter("markdown", filter_markdown);
+    env.add_filter("date_format", filter_date_format);
+    env.add_filter("widont", filter_widont);
+    env.add_filter("truncate_words", filter_truncate_words);
+    env.add_filter("reading_time", filter_reading_time);
+    env.add_filter("slugify", filter_slugify);
+    env.add_filter("absolute_url", filter_absolute_url);
+
+    env.add_filter("image", move |value: Value, kwargs: Kwargs| {
+        filter_image(value, kwargs, media_resolver.as_ref())
+    });
+}
+
+// =============================================================================
+// Filter Implementations
+// =============================================================================
+
+/// Renders Markdown string to Ammonia-sanitized safe HTML (`Value::from_safe_string`).
+fn filter_markdown(value: Value) -> Result<Value, Error> {
+    if value.is_undefined() || value.is_none() {
+        return Ok(Value::from_safe_string(String::new()));
+    }
+    let text = value_to_string(&value);
+    if text.trim().is_empty() {
+        return Ok(Value::from_safe_string(String::new()));
+    }
+    let rendered = render_markdown(&text);
+    Ok(Value::from_safe_string(rendered.html))
+}
+
+/// Formats an RFC 3339 / ISO `DateTime`, `NaiveDateTime`, or `NaiveDate` string using `chrono` strftime.
+fn filter_date_format(value: Value, fmt: &str) -> Result<String, Error> {
+    if value.is_undefined() || value.is_none() {
+        return Ok(String::new());
+    }
+    let raw = value_to_string(&value);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+
+    // 1. RFC 3339 / ISO 8601 with timezone offset or Z.
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        let mut out = String::new();
+        write!(&mut out, "{}", dt.format(fmt)).map_err(|_| {
+            Error::new(
+                ErrorKind::InvalidOperation,
+                format!("invalid date_format specifier {fmt:?}"),
+            )
+        })?;
+        return Ok(out);
+    }
+
+    // 2. NaiveDateTime formats.
+    for pattern in [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M",
+    ] {
+        if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, pattern) {
+            let utc_dt = Utc.from_utc_datetime(&ndt);
+            let mut out = String::new();
+            write!(&mut out, "{}", utc_dt.format(fmt)).map_err(|_| {
+                Error::new(
+                    ErrorKind::InvalidOperation,
+                    format!("invalid date_format specifier {fmt:?}"),
+                )
+            })?;
+            return Ok(out);
+        }
+    }
+
+    // 3. Calendar date `YYYY-MM-DD`.
+    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        let mut out = String::new();
+        if write!(&mut out, "{}", date.format(fmt)).is_ok() {
+            return Ok(out);
+        }
+        // Retry with midnight UTC in case `fmt` includes time specifiers like `%H:%M`.
+        if let Some(ndt) = date.and_hms_opt(0, 0, 0) {
+            let utc_dt = Utc.from_utc_datetime(&ndt);
+            out.clear();
+            write!(&mut out, "{}", utc_dt.format(fmt)).map_err(|_| {
+                Error::new(
+                    ErrorKind::InvalidOperation,
+                    format!("invalid date_format specifier {fmt:?}"),
+                )
+            })?;
+            return Ok(out);
+        }
+    }
+
+    Err(Error::new(
+        ErrorKind::InvalidOperation,
+        format!("unable to parse date/timestamp value {trimmed:?} for date_format"),
+    ))
+}
+
+/// Replaces the final whitespace run before the last word with `\u{00A0}` (non-breaking space).
+///
+/// Returned as a plain (auto-escaped) string so HTML special characters remain protected.
+fn filter_widont(value: Value) -> Result<String, Error> {
+    if value.is_undefined() || value.is_none() {
+        return Ok(String::new());
+    }
+    let text = value_to_string(&value);
+    Ok(apply_widont(&text))
+}
+
+pub(crate) fn apply_widont(text: &str) -> String {
+    let trimmed_end = text.trim_end();
+    let trailing_ws = &text[trimmed_end.len()..];
+
+    let Some(last_ws_end) = trimmed_end.rfind(char::is_whitespace) else {
+        return text.to_owned();
+    };
+
+    // Find the start of the contiguous whitespace run ending at `last_ws_end`.
+    let before_word = &trimmed_end[..=last_ws_end];
+    let last_word = &trimmed_end[last_ws_end + trimmed_end[last_ws_end..].chars().next().map_or(1, char::len_utf8)..];
+
+    let prefix_trimmed = before_word.trim_end();
+    if prefix_trimmed.is_empty() {
+        // Leading whitespace before a single word — do not replace with NBSP.
+        return text.to_owned();
+    }
+
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push_str(prefix_trimmed);
+    out.push('\u{00A0}');
+    out.push_str(last_word);
+    out.push_str(trailing_ws);
+    out
+}
+
+/// Truncates `value` to at most `n` whitespace-delimited words, appending `suffix` (default `"..."`).
+fn filter_truncate_words(
+    value: Value,
+    n: usize,
+    suffix: Option<&str>,
+) -> Result<String, Error> {
+    if value.is_undefined() || value.is_none() {
+        return Ok(String::new());
+    }
+    let text = value_to_string(&value);
+    if n == 0 {
+        return Ok(String::new());
+    }
+    let mut words = text.split_whitespace();
+    let mut kept = Vec::with_capacity(n);
+    for _ in 0..n {
+        if let Some(w) = words.next() {
+            kept.push(w);
+        } else {
+            return Ok(text);
+        }
+    }
+    if words.next().is_some() {
+        let end = suffix.unwrap_or("...");
+        Ok(format!("{}{end}", kept.join(" ")))
+    } else {
+        Ok(text)
+    }
+}
+
+/// Computes estimated reading time in whole minutes (`0` for empty, `>= 1` for non-empty).
+fn filter_reading_time(value: Value, wpm: Option<usize>) -> Result<usize, Error> {
+    if value.is_undefined() || value.is_none() {
+        return Ok(0);
+    }
+    let text = if value.kind() == ValueKind::Map {
+        value
+            .get_attr("plain_text")
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_else(|| value_to_string(&value))
+    } else {
+        value_to_string(&value)
+    };
+
+    let words = text.split_whitespace().count();
+    if words == 0 {
+        return Ok(0);
+    }
+    let rate = wpm.unwrap_or(DEFAULT_READING_WPM).max(1);
+    Ok(words.div_ceil(rate))
+}
+
+/// Converts text into a URL-safe lowercase ASCII slug.
+fn filter_slugify(value: Value) -> Result<String, Error> {
+    if value.is_undefined() || value.is_none() {
+        return Ok(String::new());
+    }
+    let text = value_to_string(&value);
+    Ok(slugify_str(&text))
+}
+
+/// Converts `text` into a URL-safe lowercase ASCII slug with common Latin diacritic folding.
+#[must_use]
+pub(crate) fn slugify_str(text: &str) -> String {
+    let mut slug = String::with_capacity(text.len());
+    let mut prev_dash = false;
+
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if let Some(folded) = fold_latin_char(ch) {
+            slug.push_str(folded);
+            prev_dash = false;
+        } else if matches!(ch, '\'' | '\u{2018}' | '\u{2019}') {
+            // Elide apostrophes (e.g. "don't" -> "dont", "Stoke's" -> "stokes").
+        } else if !slug.is_empty() && !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    slug
+}
+
+/// Joins a relative path with a base URL from explicit arg, context `site.url`, or active `RenderScope`.
+///
+/// Absolute `http://` and `https://` URLs are returned untouched.
+fn filter_absolute_url(
+    state: &State<'_, '_>,
+    value: Value,
+    base_url: Option<&str>,
+) -> Result<String, Error> {
+    if value.is_undefined() || value.is_none() {
+        return Ok(String::new());
+    }
+    let raw = value_to_string(&value);
+    let trimmed = raw.trim();
+
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Ok(trimmed.to_owned());
+    }
+
+    let resolved_base = base_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            state
+                .lookup("site")
+                .and_then(|site| site.get_attr("url").ok())
+                .and_then(|u| u.as_str().map(str::trim).map(str::to_owned))
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(current_render_scope_site_url);
+
+    let Some(base) = resolved_base else {
+        return Ok(trimmed.to_owned());
+    };
+
+    let base_clean = base.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Ok(base_clean.to_owned());
+    }
+    if trimmed.starts_with('/') {
+        Ok(format!("{base_clean}{trimmed}"))
+    } else {
+        Ok(format!("{base_clean}/{trimmed}"))
+    }
+}
+
+/// Resolves an image transform URL via [`MediaUrlResolver`].
+fn filter_image(
+    value: Value,
+    kwargs: Kwargs,
+    media_resolver: &dyn MediaUrlResolver,
+) -> Result<String, Error> {
+    let preset: Option<String> = kwargs.get("preset")?;
+    let w: Option<u32> = kwargs.get("w")?;
+    let width_kw: Option<u32> = kwargs.get("width")?;
+    let h: Option<u32> = kwargs.get("h")?;
+    let height_kw: Option<u32> = kwargs.get("height")?;
+    let fit: Option<String> = kwargs.get("fit")?;
+    let fm: Option<String> = kwargs.get("fm")?;
+    let format_kw: Option<String> = kwargs.get("format")?;
+    let q: Option<u8> = kwargs.get("q")?;
+    let quality_kw: Option<u8> = kwargs.get("quality")?;
+    let focal_kw: Option<Value> = kwargs.get("focal")?;
+    kwargs.assert_all_used()?;
+
+    if value.is_undefined() || value.is_none() {
+        return Ok(String::new());
+    }
+
+    let extracted = extract_asset_input(&value);
+    let Some(asset_path) = extracted.path else {
+        return Ok(String::new());
+    };
+
+    let focal_point = focal_kw
+        .as_ref()
+        .and_then(parse_focal_point_value)
+        .or(extracted.focal_point);
+
+    let request = ImageTransformRequest {
+        width: w.or(width_kw),
+        height: h.or(height_kw),
+        preset,
+        fit,
+        format: fm.or(format_kw),
+        quality: q.or(quality_kw),
+        focal_point,
+    };
+
+    Ok(media_resolver.resolve_url(&asset_path, &request))
+}
+
+// =============================================================================
+// Shared Asset & Value Extraction Helpers (used by filters & functions)
+// =============================================================================
+
+#[derive(Debug, Default)]
+pub(crate) struct ExtractedAsset {
+    pub path: Option<String>,
+    pub alt: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub focal_point: Option<[f32; 2]>,
+}
+
+pub(crate) fn extract_asset_input(value: &Value) -> ExtractedAsset {
+    if let Some(s) = value.as_str() {
+        let trimmed = s.trim();
+        return ExtractedAsset {
+            path: (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+            ..ExtractedAsset::default()
+        };
+    }
+
+    if value.kind() == ValueKind::Map {
+        let path = value
+            .get_attr("path")
+            .ok()
+            .and_then(|v| v.as_str().map(str::trim).map(str::to_owned))
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                value
+                    .get_attr("url")
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::trim).map(str::to_owned))
+                    .filter(|s| !s.is_empty())
+            });
+        let alt = value
+            .get_attr("alt")
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned));
+        let width = value
+            .get_attr("width")
+            .ok()
+            .and_then(|v| u32::try_from(v.as_i64()?).ok());
+        let height = value
+            .get_attr("height")
+            .ok()
+            .and_then(|v| u32::try_from(v.as_i64()?).ok());
+        let focal_point = value
+            .get_attr("focal_point")
+            .ok()
+            .and_then(|v| parse_focal_point_value(&v));
+
+        return ExtractedAsset {
+            path,
+            alt,
+            width,
+            height,
+            focal_point,
+        };
+    }
+
+    ExtractedAsset::default()
+}
+
+pub(crate) fn parse_focal_point_value(val: &Value) -> Option<[f32; 2]> {
+    if val.is_undefined() || val.is_none() {
+        return None;
+    }
+
+    if let Some(s) = val.as_str() {
+        let parts: Vec<&str> = s.split([',', '-']).collect();
+        if parts.len() >= 2 {
+            let x = parts[0].trim().parse::<f32>().ok()?;
+            let y = parts[1].trim().parse::<f32>().ok()?;
+            if x.is_finite() && y.is_finite() {
+                return Some([x, y]);
+            }
+        }
+        return None;
+    }
+
+    if val.kind() == ValueKind::Seq {
+        let items: Vec<Value> = val.try_iter().ok()?.collect();
+        if items.len() == 2 {
+            let x = value_as_f32(&items[0])?;
+            let y = value_as_f32(&items[1])?;
+            if x.is_finite() && y.is_finite() {
+                return Some([x, y]);
+            }
+        }
+        return None;
+    }
+
+    if val.kind() == ValueKind::Map {
+        let x = value_as_f32(&val.get_attr("x").ok()?)?;
+        let y = value_as_f32(&val.get_attr("y").ok()?)?;
+        if x.is_finite() && y.is_finite() {
+            return Some([x, y]);
+        }
+    }
+
+    None
+}
+
+fn value_as_f32(val: &Value) -> Option<f32> {
+    if let Ok(f) = f64::try_from(val.clone()) {
+        #[allow(clippy::cast_possible_truncation)]
+        return Some(f as f32);
+    }
+    if let Some(i) = val.as_i64() {
+        #[allow(clippy::cast_precision_loss)]
+        return Some(i as f32);
+    }
+    val.as_str()?.trim().parse::<f32>().ok()
+}
+
+pub(crate) fn sanitize_asset_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches('/');
+    if trimmed.is_empty()
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+
+    let mut segments = Vec::new();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                let s = seg.to_str()?;
+                if s.is_empty() || s.contains(':') || s.starts_with('.') {
+                    return None;
+                }
+                segments.push(s);
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return None,
+        }
+    }
+
+    if segments.is_empty() {
+        None
+    } else {
+        Some(segments.join("/"))
+    }
+}
+
+fn is_safe_url_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn format_focal_coord(v: f32) -> String {
+    let formatted = format!("{v:.2}");
+    let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "-0" {
+        "0".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn value_to_string(value: &Value) -> String {
+    if let Some(s) = value.as_str() {
+        s.to_owned()
+    } else {
+        value.to_string()
+    }
+}
+
+fn fold_latin_char(ch: char) -> Option<&'static str> {
+    match ch {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' => Some("a"),
+        'æ' | 'Æ' => Some("ae"),
+        'ç' | 'Ç' => Some("c"),
+        'è' | 'é' | 'ê' | 'ë' | 'È' | 'É' | 'Ê' | 'Ë' => Some("e"),
+        'ì' | 'í' | 'î' | 'ï' | 'Ì' | 'Í' | 'Î' | 'Ï' => Some("i"),
+        'ñ' | 'Ñ' => Some("n"),
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' => Some("o"),
+        'œ' | 'Œ' => Some("oe"),
+        'ß' => Some("ss"),
+        'ù' | 'ú' | 'û' | 'ü' | 'Ù' | 'Ú' | 'Û' | 'Ü' => Some("u"),
+        'ý' | 'ÿ' | 'Ý' | 'Ÿ' => Some("y"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use minijinja::{AutoEscape, context};
+
+    struct MockSignedResolver;
+
+    impl MediaUrlResolver for MockSignedResolver {
+        fn resolve_url(&self, asset_path: &str, request: &ImageTransformRequest) -> String {
+            let base = DefaultMediaUrlResolver.resolve_url(asset_path, request);
+            if base.contains("/img/custom/") {
+                let sep = if base.contains('?') { '&' } else { '?' };
+                format!("{base}{sep}s=deadbeef")
+            } else {
+                base
+            }
+        }
+    }
+
+    fn test_env(resolver: Arc<dyn MediaUrlResolver>) -> Environment<'static> {
+        let mut env = Environment::new();
+        env.set_auto_escape_callback(|_| AutoEscape::Html);
+        register_filters(&mut env, resolver);
+        env
+    }
+
+    #[test]
+    fn markdown_filter_sanitizes_xss_and_marks_safe() {
+        let env = test_env(Arc::new(DefaultMediaUrlResolver));
+        let rendered = env
+            .render_str(
+                "{{ md | markdown }}",
+                context! { md => "**Hello** <script>alert(1)</script>" },
+            )
+            .unwrap();
+        assert!(rendered.contains("<strong>Hello</strong>"));
+        assert!(!rendered.contains("<script>"));
+        assert!(!rendered.contains("&lt;strong&gt;"));
+    }
+
+    #[test]
+    fn date_format_filter_supports_rfc3339_naive_datetime_and_date() {
+        let env = test_env(Arc::new(DefaultMediaUrlResolver));
+
+        let rfc = env
+            .render_str(
+                "{{ dt | date_format('%B %d, %Y') }}",
+                context! { dt => "2026-12-09T14:30:00Z" },
+            )
+            .unwrap();
+        assert_eq!(rfc, "December 09, 2026");
+
+        let naive = env
+            .render_str(
+                "{{ dt | date_format('%Y/%m/%d %H:%M') }}",
+                context! { dt => "2026-04-15 09:45:00" },
+            )
+            .unwrap();
+        assert_eq!(naive, "2026&#x2f;04&#x2f;15 09:45");
+
+        let date_only = env
+            .render_str(
+                "{{ d | date_format('%Y-%m-%d') }}",
+                context! { d => "2026-01-05" },
+            )
+            .unwrap();
+        assert_eq!(date_only, "2026-01-05");
+    }
+
+    #[test]
+    fn widont_filter_inserts_nbsp_and_stays_auto_escaped() {
+        let env = test_env(Arc::new(DefaultMediaUrlResolver));
+        let out = env
+            .render_str(
+                "{{ t | widont }}",
+                context! { t => "Prevent typographic <b>orphans</b>" },
+            )
+            .unwrap();
+        assert_eq!(out, "Prevent typographic\u{00A0}&lt;b&gt;orphans&lt;&#x2f;b&gt;");
+
+        let single = env
+            .render_str("{{ t | widont }}", context! { t => "Single" })
+            .unwrap();
+        assert_eq!(single, "Single");
+    }
+
+    #[test]
+    fn truncate_words_filter_truncates_with_default_and_custom_suffix() {
+        let env = test_env(Arc::new(DefaultMediaUrlResolver));
+        let truncated = env
+            .render_str(
+                "{{ s | truncate_words(3) }}",
+                context! { s => "one two three four five" },
+            )
+            .unwrap();
+        assert_eq!(truncated, "one two three...");
+
+        let custom = env
+            .render_str(
+                "{{ s | truncate_words(2, ' [...]') }}",
+                context! { s => "alpha beta gamma" },
+            )
+            .unwrap();
+        assert_eq!(custom, "alpha beta [...]");
+
+        let untouched = env
+            .render_str(
+                "{{ s | truncate_words(5) }}",
+                context! { s => "short text" },
+            )
+            .unwrap();
+        assert_eq!(untouched, "short text");
+    }
+
+    #[test]
+    fn reading_time_filter_handles_empty_short_and_custom_wpm() {
+        let env = test_env(Arc::new(DefaultMediaUrlResolver));
+        assert_eq!(
+            env.render_str("{{ '' | reading_time }}", context! {})
+                .unwrap(),
+            "0"
+        );
+        assert_eq!(
+            env.render_str("{{ 'just a few words' | reading_time }}", context! {})
+                .unwrap(),
+            "1"
+        );
+        let words_401 = "word ".repeat(401);
+        assert_eq!(
+            env.render_str("{{ t | reading_time }}", context! { t => words_401.clone() })
+                .unwrap(),
+            "3"
+        );
+        assert_eq!(
+            env.render_str("{{ t | reading_time(100) }}", context! { t => words_401 })
+                .unwrap(),
+            "5"
+        );
+    }
+
+    #[test]
+    fn slugify_filter_produces_ascii_slugs() {
+        let env = test_env(Arc::new(DefaultMediaUrlResolver));
+        let out = env
+            .render_str(
+                "{{ s | slugify }}",
+                context! { s => "  Café & Résumé: Stoke's 2026 Release!  " },
+            )
+            .unwrap();
+        assert_eq!(out, "cafe-resume-stokes-2026-release");
+    }
+
+    #[test]
+    fn absolute_url_filter_resolves_explicit_and_site_context_urls() {
+        let env = test_env(Arc::new(DefaultMediaUrlResolver));
+
+        assert_eq!(
+            env.render_str(
+                "{{ '/articles/hello' | absolute_url }}",
+                context! { site => context! { url => "https://stoke.dev/" } },
+            )
+            .unwrap(),
+            "https:&#x2f;&#x2f;stoke.dev&#x2f;articles&#x2f;hello"
+        );
+
+        assert_eq!(
+            env.render_str(
+                "{{ 'about' | absolute_url('https://example.org') }}",
+                context! {},
+            )
+            .unwrap(),
+            "https:&#x2f;&#x2f;example.org&#x2f;about"
+        );
+
+        assert_eq!(
+            env.render_str(
+                "{{ 'https://cdn.example.com/a.png' | absolute_url('https://stoke.dev') }}",
+                context! {},
+            )
+            .unwrap(),
+            "https:&#x2f;&#x2f;cdn.example.com&#x2f;a.png"
+        );
+    }
+
+    #[test]
+    fn image_filter_supports_presets_custom_params_asset_refs_and_custom_resolver() {
+        let default_env = test_env(Arc::new(DefaultMediaUrlResolver));
+        let preset_url = default_env
+            .render_str(
+                "{{ 'heroes/cover.jpg' | image(preset='hero') }}",
+                context! {},
+            )
+            .unwrap();
+        assert_eq!(preset_url, "&#x2f;img&#x2f;hero&#x2f;heroes&#x2f;cover.jpg");
+
+        let custom_url = default_env
+            .render_str(
+                "{{ asset | image(w=800, h=450, fit='cover', fm='webp', q=85) }}",
+                context! {
+                    asset => context! {
+                        path => "heroes/cover.jpg",
+                        focal_point => vec![0.25, 0.75],
+                    }
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            custom_url,
+            "&#x2f;img&#x2f;custom&#x2f;heroes&#x2f;cover.jpg?w=800&amp;h=450&amp;fit=cover&amp;fm=webp&amp;q=85&amp;focal=0.25,0.75"
+        );
+
+        let signed_env = test_env(Arc::new(MockSignedResolver));
+        let signed = signed_env
+            .render_str("{{ 'a.png' | image(w=400, fm='avif') }}", context! {})
+            .unwrap();
+        assert!(signed.contains("s=deadbeef"));
+    }
+}

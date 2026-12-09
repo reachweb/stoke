@@ -9,10 +9,13 @@ license.workspace = true
 chrono.workspace = true
 indexmap.workspace = true
 minijinja.workspace = true
+notify.workspace = true
+notify-debouncer-full.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 stoke-core.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
