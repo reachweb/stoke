@@ -1,10 +1,13 @@
-//! Pure-Rust media disk abstraction, sidecar `.meta/*.yaml` metadata, and upload security.
+//! Pure-Rust media disk abstraction, sidecar `.meta/*.yaml` metadata, upload security,
+//! HMAC URL signing, and on-the-fly responsive image transformation pipeline.
 
 mod backlinks;
 pub mod disk;
 pub mod metadata;
+pub mod signer;
 mod sniff;
 mod svg;
+pub mod transform;
 
 pub use disk::{
     AssetItem, BoxFuture, LocalMediaDisk, MediaDisk, MediaError, MediaService, StoredObjectMeta,
@@ -15,6 +18,16 @@ pub use metadata::{
     AssetMeta, AssetMetaUpdate, DEFAULT_FOCAL_POINT, MAX_SIDECAR_BYTES, SIDECAR_DIR_NAME,
     is_sidecar_path, parse_sidecar_yaml, serialize_sidecar_yaml, sidecar_parse_options,
     sidecar_path_for, sidecar_serializer_options, validate_focal_point,
+};
+pub use signer::{
+    DEFAULT_TRANSFORM_QUALITY, OutputFormat, TransformParams, preset_url, sign_transform,
+    signed_custom_url, verify_transform,
+};
+pub use transform::{
+    ComputedGeometry, DEFAULT_MAX_DECODE_PIXELS, HARD_MAX_DECODE_PIXELS, ImageTransformer,
+    MAX_AVIF_PIXELS, MAX_DECODER_ALLOC_BYTES, OG_MAX_BYTES, ResizedPixels,
+    SEMAPHORE_ACQUIRE_TIMEOUT, TransformError, TransformedImage, compute_geometry,
+    decode_raster_safe, encode_pixels, resize_color_correct,
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

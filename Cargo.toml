@@ -21,6 +21,11 @@ arc-swap = "1"
 axum = "0.8"
 blake3 = "1"
 chrono = { version = "0.4", features = ["serde"] }
+fast_image_resize = { version = "6.2", features = ["image", "rayon"] }
+hex = "0.4"
+hmac = "0.13"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "avif", "rayon"] }
+image-webp = "0.2"
 imagesize = { version = "0.15", default-features = false, features = ["jpeg", "png", "gif", "webp", "heif", "ico", "bmp"] }
 indexmap = { version = "2", features = ["serde"] }
 jsonschema = { version = "0.64", default-features = false, features = ["idna"] }
@@ -36,10 +41,12 @@ minijinja = { version = "2.24", features = ["preserve_order", "json", "loader", 
 notify = "9.0"
 notify-debouncer-full = "0.8"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html", "simd"] }
+ravif = { version = "0.13", default-features = false, features = ["asm", "threading"] }
 regex = "1.13"
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize", "serialize"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.11"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
 tempfile = "3.27"
 thiserror = "2"
@@ -87,6 +94,7 @@ laravel-rust.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 
 stoke-core.workspace = true
 stoke-templates.workspace = true

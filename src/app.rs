@@ -26,6 +26,7 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
     });
     let config = (*state.config).clone();
     let cp_prefix = config.brand.cp_prefix.clone();
+    let media_transform_state = state.media_transform_state.clone();
 
     Application::configure()
         .with_migrations(laravel::db::migrations!("database/migrations"))
@@ -34,6 +35,7 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
         })
         .with_services(move |services| {
             services.instance(config);
+            services.instance(media_transform_state);
             services.instance(state);
         })
         .with_routing(move |routing, _| {
