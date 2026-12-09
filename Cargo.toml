@@ -18,7 +18,6 @@ license = "MIT"
 [workspace.dependencies]
 ammonia = "4.2"
 arc-swap = "1"
-axum = "0.8"
 blake3 = "1"
 chrono = { version = "0.4", features = ["serde"] }
 fast_image_resize = { version = "6.2", features = ["image", "rayon"] }
@@ -89,12 +88,14 @@ name = "cp_inertia_smoke"
 path = "tests/integration/cp_inertia_smoke.rs"
 
 [dependencies]
+blake3.workspace = true
 chrono.workspace = true
 laravel-rust.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+ulid.workspace = true
 
 stoke-core.workspace = true
 stoke-templates.workspace = true

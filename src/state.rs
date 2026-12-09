@@ -1,8 +1,11 @@
-use std::fs;
+use std::fs::File;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use laravel::config::app::Environment;
+use laravel::config::{Config, Env};
 use stoke_core::config::{ConfigError, MediaConfig, MediaFit, StokeConfig};
 use stoke_core::fs::SafePath;
 use stoke_media::{
@@ -17,12 +20,68 @@ use stoke_templates::{
 
 use crate::http::handlers::media::MediaTransformState;
 
-/// Fallback development signing key used only when neither `STOKE_MEDIA_SIGNING_KEY` nor `APP_KEY`
-/// is configured in the environment.
-const DEV_FALLBACK_MEDIA_SIGNING_KEY: &[u8] =
-    b"stoke-dev-media-signing-key-configure-app-key-in-production";
+/// Generates a 256-bit cryptographically random per-process key (used only in local/testing
+/// environments when neither `STOKE_MEDIA_SIGNING_KEY` nor `APP_KEY` is configured).
+#[must_use]
+pub fn generate_ephemeral_signing_key() -> Arc<[u8]> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"stoke-ephemeral-media-signing-key-v1");
+    for _ in 0..4 {
+        hasher.update(&ulid::Ulid::new().to_bytes());
+    }
+    Arc::from(hasher.finalize().as_bytes().as_slice())
+}
 
-/// Resolves the HMAC-SHA256 signing key used for `/img/custom/...` transforms.
+fn process_ephemeral_signing_key() -> Arc<[u8]> {
+    static EPHEMERAL_KEY: OnceLock<Arc<[u8]>> = OnceLock::new();
+    Arc::clone(EPHEMERAL_KEY.get_or_init(generate_ephemeral_signing_key))
+}
+
+/// Resolves the HMAC-SHA256 signing key from booted Laravel Rust [`Config`] and [`Env`]
+/// (after `.env` has been loaded).
+///
+/// Priority:
+/// 1. `STOKE_MEDIA_SIGNING_KEY`
+/// 2. `APP_KEY` (`config.app.key`)
+/// 3. In `local` or `testing` environments only: a per-process CSPRNG ephemeral key with warning.
+/// 4. Outside `local`/`testing`: returns `Err(...)` (fail-closed; never falls back to a static key).
+pub fn resolve_media_signing_key_from_config(
+    config: &Config,
+    env: &Env,
+) -> Result<Arc<[u8]>, String> {
+    if let Some(val) = env.get::<String>("STOKE_MEDIA_SIGNING_KEY") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Ok(Arc::from(trimmed.as_bytes()));
+        }
+    }
+
+    if let Some(key) = config.app.key.as_deref() {
+        let trimmed = key.trim();
+        if !trimmed.is_empty() {
+            return Ok(Arc::from(trimmed.as_bytes()));
+        }
+    }
+
+    if matches!(config.app.env, Environment::Local | Environment::Testing) {
+        tracing::warn!(
+            app_env = config.app.env.as_str(),
+            "neither STOKE_MEDIA_SIGNING_KEY nor APP_KEY is set; using ephemeral per-process media signing key"
+        );
+        return Ok(process_ephemeral_signing_key());
+    }
+
+    Err(format!(
+        "STOKE_MEDIA_SIGNING_KEY or APP_KEY must be configured when APP_ENV={} (refusing to use an ephemeral or fallback media signing key)",
+        config.app.env.as_str()
+    ))
+}
+
+/// Resolves the media signing key directly from process environment variables (used by standalone
+/// `AppState::load_from_root` / `AppState::from_config` callers outside `laravel::Application`).
+///
+/// Outside `cfg!(test)` or `APP_ENV=local|testing`, returns an empty key (`&[]`) so
+/// `verify_transform` fails closed rather than ever falling back to a hardcoded public key.
 #[must_use]
 pub fn resolve_media_signing_key() -> Arc<[u8]> {
     for var in ["STOKE_MEDIA_SIGNING_KEY", "APP_KEY"] {
@@ -33,7 +92,23 @@ pub fn resolve_media_signing_key() -> Arc<[u8]> {
             }
         }
     }
-    Arc::from(DEV_FALLBACK_MEDIA_SIGNING_KEY)
+
+    let is_dev_or_test = cfg!(test)
+        || std::env::var("APP_ENV")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "local" | "testing"))
+            .unwrap_or(false);
+
+    if is_dev_or_test {
+        tracing::warn!(
+            "neither STOKE_MEDIA_SIGNING_KEY nor APP_KEY is set in process env; using ephemeral per-process media signing key"
+        );
+        process_ephemeral_signing_key()
+    } else {
+        tracing::error!(
+            "STOKE_MEDIA_SIGNING_KEY and APP_KEY are unset outside local/testing; custom image signing will fail closed (403)"
+        );
+        Arc::from(&[][..])
+    }
 }
 
 /// Decoupled [`MediaUrlResolver`] implementation bridging `stoke-media` HMAC signing and sidecar
@@ -63,6 +138,10 @@ impl SignedMediaUrlResolver {
 
 impl MediaUrlResolver for SignedMediaUrlResolver {
     fn resolve_url(&self, asset_path: &str, request: &ImageTransformRequest) -> String {
+        let Some(clean_path) = sanitize_asset_rel_path(asset_path) else {
+            return String::new();
+        };
+
         let has_overrides = request.width.is_some()
             || request.height.is_some()
             || request.fit.is_some()
@@ -71,23 +150,49 @@ impl MediaUrlResolver for SignedMediaUrlResolver {
             || request.focal_point.is_some();
 
         if let Some(preset) = request.preset.as_deref()
-            && !preset.is_empty()
+            && is_safe_preset_name(preset)
+            && preset != "custom"
             && !has_overrides
         {
-            return preset_url(preset, asset_path);
+            return preset_url(preset, &clean_path);
         }
 
         let base_preset = request
             .preset
             .as_deref()
+            .filter(|name| *name != "custom")
             .and_then(|name| self.media_config.presets.get(name));
 
-        let w = request
-            .width
-            .or_else(|| base_preset.and_then(|p| p.width));
-        let h = request
-            .height
-            .or_else(|| base_preset.and_then(|p| p.height));
+        let (raw_w, raw_h) = match (request.width, request.height) {
+            (Some(w), Some(h)) => (Some(w), Some(h)),
+            (Some(w), None) => {
+                // When overriding only width on a fixed-aspect preset, scale height proportionally
+                // rather than inheriting the raw preset height (which would distort aspect ratio).
+                let scaled_h = base_preset.and_then(|p| match (p.width, p.height) {
+                    (Some(pw), Some(ph)) if pw > 0 && ph > 0 => Some(scale_dim(w, ph, pw)),
+                    _ => None,
+                });
+                (Some(w), scaled_h)
+            }
+            (None, Some(h)) => {
+                let scaled_w = base_preset.and_then(|p| match (p.width, p.height) {
+                    (Some(pw), Some(ph)) if pw > 0 && ph > 0 => Some(scale_dim(h, pw, ph)),
+                    _ => None,
+                });
+                (scaled_w, Some(h))
+            }
+            (None, None) => (
+                base_preset.and_then(|p| p.width),
+                base_preset.and_then(|p| p.height),
+            ),
+        };
+
+        let w = raw_w
+            .filter(|&v| v > 0)
+            .map(|v| v.min(self.media_config.max_width.max(1)));
+        let h = raw_h
+            .filter(|&v| v > 0)
+            .map(|v| v.min(self.media_config.max_height.max(1)));
 
         let fit = request
             .fit
@@ -111,26 +216,44 @@ impl MediaUrlResolver for SignedMediaUrlResolver {
             .unwrap_or_else(|| base_preset.map_or(DEFAULT_TRANSFORM_QUALITY, |p| p.quality))
             .clamp(1, 100);
 
+        let focal = request.focal_point.filter(|&[fx, fy]| {
+            fx.is_finite()
+                && fy.is_finite()
+                && (0.0..=1.0).contains(&fx)
+                && (0.0..=1.0).contains(&fy)
+        });
+
         let params = TransformParams {
             w,
             h,
             fit,
             fm,
             q,
-            focal: request.focal_point,
+            focal,
         };
 
-        signed_custom_url(&self.signing_key, asset_path, &params)
+        signed_custom_url(&self.signing_key, &clean_path, &params)
     }
 
     fn resolve_metadata(&self, asset_path: &str) -> Option<ResolvedImageMeta> {
-        let sidecar_rel = sidecar_path_for(asset_path).ok()?;
+        let clean = sanitize_asset_rel_path(asset_path)?;
+        let sidecar_rel = sidecar_path_for(&clean).ok()?;
         let resolved = SafePath::resolve(&self.asset_root, &sidecar_rel).ok()?;
-        let meta_fs = fs::metadata(resolved.as_path()).ok()?;
+
+        // Read bounded bytes directly from the open file handle (closes metadata-to-read TOCTOU).
+        let file = File::open(resolved.as_path()).ok()?;
+        let meta_fs = file.metadata().ok()?;
         if !meta_fs.is_file() || meta_fs.len() > MAX_SIDECAR_BYTES as u64 {
             return None;
         }
-        let raw_yaml = fs::read_to_string(resolved.as_path()).ok()?;
+        let mut buf = Vec::with_capacity(usize::try_from(meta_fs.len()).unwrap_or(0).min(MAX_SIDECAR_BYTES));
+        file.take((MAX_SIDECAR_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .ok()?;
+        if buf.len() > MAX_SIDECAR_BYTES {
+            return None;
+        }
+        let raw_yaml = String::from_utf8(buf).ok()?;
         let asset_meta = parse_sidecar_yaml(&raw_yaml).ok()?;
         Some(ResolvedImageMeta {
             width: asset_meta.width,
@@ -139,6 +262,59 @@ impl MediaUrlResolver for SignedMediaUrlResolver {
             focal_point: Some(asset_meta.focal_point),
         })
     }
+
+    fn preset_dimensions(&self, preset: &str) -> Option<(Option<u32>, Option<u32>)> {
+        self.media_config
+            .presets
+            .get(preset)
+            .map(|p| (p.width, p.height))
+    }
+}
+
+fn scale_dim(primary: u32, numerator: u32, denominator: u32) -> u32 {
+    if denominator == 0 {
+        return primary.max(1);
+    }
+    let scaled = (f64::from(primary) * f64::from(numerator)) / f64::from(denominator);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    {
+        scaled.round().clamp(1.0, f64::from(u32::MAX)) as u32
+    }
+}
+
+fn sanitize_asset_rel_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches('/');
+    if trimmed.is_empty()
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let mut segments = Vec::new();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                let s = seg.to_str()?;
+                if s.is_empty() || s.contains(':') || s.starts_with('.') {
+                    return None;
+                }
+                segments.push(s);
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    (!segments.is_empty()).then(|| segments.join("/"))
+}
+
+fn is_safe_preset_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
 fn parse_media_fit(raw: &str) -> Option<MediaFit> {
@@ -192,9 +368,18 @@ impl AppState {
 
     /// Build application state from an already-loaded [`StokeConfig`].
     pub fn from_config(root_dir: impl Into<PathBuf>, config: StokeConfig) -> Self {
+        let signing_key = resolve_media_signing_key();
+        Self::from_config_with_signing_key(root_dir, config, signing_key)
+    }
+
+    /// Build application state with an explicit HMAC-SHA256 media signing key.
+    pub fn from_config_with_signing_key(
+        root_dir: impl Into<PathBuf>,
+        config: StokeConfig,
+        signing_key: Arc<[u8]>,
+    ) -> Self {
         let root_dir = root_dir.into();
         let brand_name: Arc<str> = Arc::from(config.brand.name.as_str());
-        let signing_key = resolve_media_signing_key();
 
         let asset_root = root_dir.join(&config.storage.asset_root);
         let cache_dir = root_dir.join(&config.storage.image_cache_dir);
@@ -304,7 +489,7 @@ mod tests {
 
         fs::write(
             tpl_root.join("media.html"),
-            "PRESET={{ 'heroes/cover.jpg' | image(preset='hero') }}\nCUSTOM={{ 'heroes/cover.jpg' | image(w=400, fm='webp', q=80) }}\nPIC={{ picture('heroes/cover.jpg', preset='card') }}",
+            "PRESET={{ 'heroes/cover.jpg' | image(preset='hero') }}\nCUSTOM={{ 'heroes/cover.jpg' | image(w=400, fm='webp', q=80) }}\nPIC={{ picture('/heroes/cover.jpg', preset='card') }}\nSCALED={{ 'heroes/cover.jpg' | image(preset='hero', w=640) }}",
         )
         .unwrap();
 
@@ -323,13 +508,52 @@ mod tests {
             "got: {rendered}"
         );
         assert!(rendered.contains("&amp;s="), "expected signed URL: {rendered}");
+        // Pure preset fallback inside `picture(..., preset='card')` stays `/img/card/...` (not forced to /img/custom),
+        // resolves leading `/` metadata cleanly, and emits preset dimensions `800x600` (not source `1600x900`).
         assert!(
-            rendered.contains(r#"type="image/avif""#)
+            rendered.contains(r#"src="/img/card/heroes/cover.jpg""#)
+                && rendered.contains(r#"type="image/avif""#)
                 && rendered.contains(r#"type="image/webp""#)
                 && rendered.contains(r#"alt="Mountain sunrise""#)
-                && rendered.contains(r#"width="1600""#)
-                && rendered.contains(r#"height="900""#),
-            "expected picture with AVIF/WebP and sidecar metadata: {rendered}"
+                && rendered.contains(r#"width="800""#)
+                && rendered.contains(r#"height="600""#),
+            "expected picture with pure preset fallback, AVIF/WebP, sidecar alt, and preset dims: {rendered}"
         );
+        // Single-axis width override on `hero` (1920x1080) scales height proportionally to 360 (not 1080).
+        assert!(
+            rendered.contains("SCALED=&#x2f;img&#x2f;custom&#x2f;heroes&#x2f;cover.jpg?w=640&amp;h=360&amp;"),
+            "expected proportional height 360: {rendered}"
+        );
+    }
+
+    #[test]
+    fn resolve_media_signing_key_from_config_fails_closed_in_production_and_prefers_env() {
+        let mut prod_cfg = Config::default();
+        prod_cfg.app.env = Environment::Production;
+        prod_cfg.app.key = None;
+        let empty_env = Env::default();
+        assert!(
+            resolve_media_signing_key_from_config(&prod_cfg, &empty_env).is_err(),
+            "missing key in production must fail closed"
+        );
+
+        prod_cfg.app.key = Some("base64:prod-app-key-secret".to_owned());
+        let from_app_key = resolve_media_signing_key_from_config(&prod_cfg, &empty_env).unwrap();
+        assert_eq!(from_app_key.as_ref(), b"base64:prod-app-key-secret");
+
+        let mut env_with_dedicated = Env::default();
+        env_with_dedicated.set(vec![(
+            "STOKE_MEDIA_SIGNING_KEY".to_owned(),
+            "dedicated-media-secret".to_owned(),
+        )]);
+        let from_dedicated =
+            resolve_media_signing_key_from_config(&prod_cfg, &env_with_dedicated).unwrap();
+        assert_eq!(from_dedicated.as_ref(), b"dedicated-media-secret");
+
+        let mut local_cfg = Config::default();
+        local_cfg.app.env = Environment::Local;
+        local_cfg.app.key = None;
+        let ephemeral = resolve_media_signing_key_from_config(&local_cfg, &empty_env).unwrap();
+        assert_eq!(ephemeral.len(), 32);
     }
 }

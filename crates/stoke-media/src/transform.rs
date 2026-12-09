@@ -656,9 +656,35 @@ pub fn decode_raster_safe(
     }
     reader.limits(limits);
 
-    // Layer 4: Frame-1 only decode + EXIF orientation applied (metadata stripped on output).
+    // Layer 4: Frame-1 only decode + parser-differential / EXIF orientation dimension checks.
     let mut decoder = reader.into_decoder().map_err(map_image_error)?;
+    let (dec_w, dec_h) = decoder.dimensions();
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let swaps_axes = matches!(
+        orientation,
+        Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH
+    );
+    let (eff_w, eff_h) = if swaps_axes {
+        (dec_h, dec_w)
+    } else {
+        (dec_w, dec_h)
+    };
+    let dec_area = u64::from(dec_w).saturating_mul(u64::from(dec_h));
+    if dec_w == 0
+        || dec_h == 0
+        || eff_w > config.max_width
+        || eff_h > config.max_height
+        || dec_area > effective_pixel_cap
+    {
+        return Err(TransformError::DecompressionBomb(format!(
+            "decoded image {eff_w}x{eff_h} ({dec_area} px) exceeds limits ({}x{}, max {effective_pixel_cap} px)",
+            config.max_width, config.max_height
+        )));
+    }
+
     let mut img = DynamicImage::from_decoder(decoder).map_err(map_image_error)?;
     img.apply_orientation(orientation);
 
@@ -1221,20 +1247,37 @@ impl ImageTransformer {
                 Err(err) => return Err(TransformError::Storage(err.to_string())),
             };
 
+            let meta = match fs::metadata(safe.as_path()) {
+                Ok(m) => m,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(TransformError::Io(err)),
+            };
+            if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_DECODER_ALLOC_BYTES {
+                tracing::warn!(
+                    cache_key = %key,
+                    size = meta.len(),
+                    "ignoring empty, non-file, or oversized image cache entry"
+                );
+                return Ok(None);
+            }
+
             let bytes = match fs::read(safe.as_path()) {
                 Ok(bytes) => bytes,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
                 Err(err) => return Err(TransformError::Io(err)),
             };
 
-            let (width, height) = imagesize::blob_size(&bytes)
-                .ok()
-                .and_then(|d| {
-                    let w = u32::try_from(d.width).ok()?;
-                    let h = u32::try_from(d.height).ok()?;
-                    Some((w, h))
-                })
-                .unwrap_or((0, 0));
+            let Some((width, height)) = imagesize::blob_size(&bytes).ok().and_then(|d| {
+                let w = u32::try_from(d.width).ok()?;
+                let h = u32::try_from(d.height).ok()?;
+                (w > 0 && h > 0).then_some((w, h))
+            }) else {
+                tracing::warn!(
+                    cache_key = %key,
+                    "ignoring corrupt image cache entry; recomputing derivative"
+                );
+                return Ok(None);
+            };
 
             Ok(Some(TransformedImage {
                 bytes,
@@ -1264,18 +1307,14 @@ impl ImageTransformer {
             None => self.load_source_bytes(normalized_path).await?,
         };
 
-        // Acquire two-tier concurrency permits with bounded timeout.
-        let _general_permit = tokio::time::timeout(
-            self.acquire_timeout,
-            Arc::clone(&self.general_semaphore).acquire_owned(),
-        )
-        .await
-        .map_err(|_| TransformError::Busy)?
-        .map_err(|_| TransformError::Busy)?;
+        // Acquire two-tier concurrency permits under a single shared deadline.
+        // Acquire `avif_semaphore` FIRST for AVIF so queued AVIF jobs never hold general permits
+        // and starve fast WebP/JPEG/PNG transforms (`R2.2`).
+        let deadline = tokio::time::Instant::now() + self.acquire_timeout;
 
-        let _avif_permit = if params.fm == OutputFormat::Avif {
-            let permit = tokio::time::timeout(
-                self.acquire_timeout,
+        let avif_permit = if params.fm == OutputFormat::Avif {
+            let permit = tokio::time::timeout_at(
+                deadline,
                 Arc::clone(&self.avif_semaphore).acquire_owned(),
             )
             .await
@@ -1285,6 +1324,14 @@ impl ImageTransformer {
         } else {
             None
         };
+
+        let general_permit = tokio::time::timeout_at(
+            deadline,
+            Arc::clone(&self.general_semaphore).acquire_owned(),
+        )
+        .await
+        .map_err(|_| TransformError::Busy)?
+        .map_err(|_| TransformError::Busy)?;
 
         let file_name = normalized_path
             .rsplit('/')
@@ -1298,7 +1345,11 @@ impl ImageTransformer {
         let rel_cache = rel_cache_path.to_owned();
         let key_owned = cache_key.to_owned();
 
+        // Move both semaphore permits INTO the `spawn_blocking` closure so dropping the HTTP future
+        // on client disconnect cannot release permits while the uncancellable CPU job continues.
         tokio::task::spawn_blocking(move || {
+            let (_general_permit, _avif_permit) = (general_permit, avif_permit);
+
             let img = decode_raster_safe(&source_bytes, &file_name, &config, max_decode_pixels)?;
             let focal = params_owned.focal.unwrap_or(DEFAULT_FOCAL_POINT);
             let geom = compute_geometry(
@@ -1310,16 +1361,38 @@ impl ImageTransformer {
                 focal,
             );
 
+            // Enforce output bounds for ALL formats BEFORE allocating resize/encode buffers
+            // (prevents OOM when single-axis `Cover`/`Contain` scales extreme aspect-ratio strips).
+            let effective_pixel_cap = max_decode_pixels.clamp(1, HARD_MAX_DECODE_PIXELS);
+            let out_area = u64::from(geom.dst_width).saturating_mul(u64::from(geom.dst_height));
+            if geom.dst_width == 0
+                || geom.dst_height == 0
+                || geom.dst_width > config.max_width
+                || geom.dst_height > config.max_height
+                || out_area > effective_pixel_cap
+            {
+                return Err(TransformError::InvalidParams(format!(
+                    "computed output dimensions {}x{} ({out_area} px) exceed configured limits ({}x{}, max {effective_pixel_cap} px)",
+                    geom.dst_width, geom.dst_height, config.max_width, config.max_height
+                )));
+            }
+
+            if params_owned.fm == OutputFormat::Webp
+                && (geom.dst_width > 16_383 || geom.dst_height > 16_383)
+            {
+                return Err(TransformError::InvalidParams(format!(
+                    "webp output dimensions {}x{} exceed WebP maximum 16383x16383",
+                    geom.dst_width, geom.dst_height
+                )));
+            }
+
             // Reject AVIF requests exceeding 1920x1080 BEFORE allocating resize/encode buffers.
-            if params_owned.fm == OutputFormat::Avif {
-                let area = u64::from(geom.dst_width).saturating_mul(u64::from(geom.dst_height));
-                if area > MAX_AVIF_PIXELS {
-                    return Err(TransformError::AvifDimensionsExceeded {
-                        width: geom.dst_width,
-                        height: geom.dst_height,
-                        max_pixels: MAX_AVIF_PIXELS,
-                    });
-                }
+            if params_owned.fm == OutputFormat::Avif && out_area > MAX_AVIF_PIXELS {
+                return Err(TransformError::AvifDimensionsExceeded {
+                    width: geom.dst_width,
+                    height: geom.dst_height,
+                    max_pixels: MAX_AVIF_PIXELS,
+                });
             }
 
             let resized = resize_color_correct(img, geom)?;
@@ -1914,5 +1987,54 @@ mod tests {
                 Err(TransformError::InvalidPath(_))
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn single_axis_extreme_aspect_ratio_and_corrupt_disk_cache_are_handled_safely() {
+        let (dir, media_service, transformer) = setup_transformer();
+
+        // Valid tiny 2x2000 strip (4,000 px) passes decode limits, but asking for w=4096 with h=None
+        // in Cover/Contain would scale height to 4,096,000 px without an output dimension guard.
+        media_service
+            .upload("strips/tall.png", make_rgb_png(2, 2000), Some("image/png"))
+            .await
+            .unwrap();
+        let params = TransformParams {
+            w: Some(4096),
+            h: None,
+            fit: MediaFit::Cover,
+            fm: OutputFormat::Webp,
+            q: 80,
+            focal: None,
+        };
+        let err = transformer
+            .transform_custom("strips/tall.png", params)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TransformError::InvalidParams(_)),
+            "expected InvalidParams on unbounded derived height, got: {err:?}"
+        );
+
+        // Corrupt 0-byte disk cache file must be treated as cache miss and recomputed cleanly.
+        media_service
+            .upload("cache/photo.png", make_rgb_png(64, 64), Some("image/png"))
+            .await
+            .unwrap();
+        let first = transformer
+            .transform_preset("thumb", "cache/photo.png")
+            .await
+            .unwrap();
+        let cache_rel = format!("{}/{}.webp", &first.cache_key[..2], first.cache_key);
+        let cache_file = dir.path().join("cache").join(&cache_rel);
+        fs::write(&cache_file, b"").unwrap();
+
+        let recovered = transformer
+            .transform_preset("thumb", "cache/photo.png")
+            .await
+            .unwrap();
+        assert!(!recovered.cache_hit, "corrupt 0-byte cache file must not be served as HIT");
+        assert!(!recovered.bytes.is_empty());
+        assert_eq!((recovered.width, recovered.height), (320, 320));
     }
 }

@@ -553,4 +553,65 @@ mod tests {
             Some(&HeaderValue::from_static("2"))
         );
     }
+
+    #[tokio::test]
+    async fn signed_media_url_resolver_urls_round_trip_through_serve_image_including_spaces() {
+        use stoke_templates::{ImageTransformRequest, MediaUrlResolver};
+
+        let dir = TempDir::new().unwrap();
+        let asset_root = dir.path().join("assets");
+        let cache_dir = dir.path().join("cache");
+        let media_config = MediaConfig::default();
+
+        let disk = Arc::new(LocalMediaDisk::new(&asset_root));
+        let media_service = Arc::new(MediaService::new("public", disk, media_config.clone()));
+        media_service
+            .upload(
+                "heroes/my cover photo.png",
+                build_solid_png(120, 80, [40, 120, 200]),
+                Some("image/png"),
+            )
+            .await
+            .unwrap();
+
+        let transformer = Arc::new(ImageTransformer::new(
+            media_service,
+            cache_dir,
+            media_config.clone(),
+        ));
+        let handler_state = MediaTransformState::new(transformer, TEST_SIGNING_KEY);
+        let resolver = crate::state::SignedMediaUrlResolver::new(
+            &asset_root,
+            Arc::new(media_config),
+            Arc::from(TEST_SIGNING_KEY),
+        );
+
+        let app = Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_services(move |services| {
+                services.instance(handler_state);
+            })
+            .with_routing(|routing, _| {
+                routing.routes(|route| {
+                    route.get("/img/{preset}/{*path}", serve_image);
+                });
+            })
+            .create();
+
+        let url = resolver.resolve_url(
+            "/heroes/my cover photo.png",
+            &ImageTransformRequest {
+                preset: Some("hero".to_owned()),
+                width: Some(64),
+                format: Some("webp".to_owned()),
+                ..ImageTransformRequest::default()
+            },
+        );
+        assert!(url.contains("w=64&h=36&"), "expected scaled hero height 36: {url}");
+        app.get(&url)
+            .await
+            .assert_ok()
+            .assert_header("content-type", "image/webp")
+            .assert_header("cache-control", IMMUTABLE_CACHE_CONTROL);
+    }
 }

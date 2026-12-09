@@ -369,10 +369,10 @@ pub fn verify_transform(
 /// Builds a public URL for a named preset transform: `/img/{preset}/{normalized_path}`.
 #[must_use]
 pub fn preset_url(preset: &str, asset_path: &str) -> String {
-    let clean_preset = preset.trim_matches('/');
+    let encoded_preset = encode_url_segment(preset.trim().trim_matches('/'));
     let normalized = normalize_signing_path(asset_path);
     let encoded_path = encode_url_segments(&normalized);
-    format!("/img/{clean_preset}/{encoded_path}")
+    format!("/img/{encoded_preset}/{encoded_path}")
 }
 
 /// Builds an HMAC-signed custom transform URL:
@@ -401,19 +401,25 @@ pub(crate) fn normalize_signing_path(asset_path: &str) -> String {
         .join("/")
 }
 
+fn encode_url_segment(segment: &str) -> String {
+    let mut encoded = String::with_capacity(segment.len());
+    for &byte in segment.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            let _ = write!(&mut encoded, "%{byte:02X}");
+        }
+    }
+    encoded
+}
+
 fn encode_url_segments(relative_path: &str) -> String {
     let mut encoded = String::with_capacity(relative_path.len());
     for (idx, segment) in relative_path.split('/').enumerate() {
         if idx > 0 {
             encoded.push('/');
         }
-        for &byte in segment.as_bytes() {
-            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-                encoded.push(byte as char);
-            } else {
-                let _ = write!(&mut encoded, "%{byte:02X}");
-            }
-        }
+        encoded.push_str(&encode_url_segment(segment));
     }
     encoded
 }

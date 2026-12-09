@@ -1,12 +1,64 @@
 use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 
 use laravel::Application;
-use laravel::foundation::ApplicationBuilder;
+use laravel::config::{Config, Env};
+use laravel::container::{Container, Registrar};
+use laravel::foundation::{ApplicationBuilder, ServiceProvider};
 use laravel::model::Users;
+use stoke_core::config::StokeConfig;
 
 use crate::models::User;
 use crate::routes;
-use crate::state::AppState;
+use crate::state::{AppState, resolve_media_signing_key_from_config};
+
+/// Service provider that resolves the media HMAC signing key AFTER `laravel-rust` loads `.env`
+/// (ensuring `STOKE_MEDIA_SIGNING_KEY` and `APP_KEY` from `.env` are honored and failing closed
+/// outside `local`/`testing` environments).
+struct StokeCoreProvider {
+    root_dir: PathBuf,
+    stoke_config: StokeConfig,
+    resolved_key: Arc<OnceLock<Result<Arc<[u8]>, String>>>,
+}
+
+impl StokeCoreProvider {
+    fn new(root_dir: PathBuf, stoke_config: StokeConfig) -> Self {
+        Self {
+            root_dir,
+            stoke_config,
+            resolved_key: Arc::new(OnceLock::new()),
+        }
+    }
+}
+
+impl ServiceProvider for StokeCoreProvider {
+    fn config(&self, config: &mut Config, env: &Env) {
+        let resolved = resolve_media_signing_key_from_config(config, env);
+        let _ = self.resolved_key.set(resolved);
+    }
+
+    fn register(&self, app: &mut Registrar) {
+        let signing_key = match self.resolved_key.get() {
+            Some(Ok(key)) => Arc::clone(key),
+            _ => Arc::from(&[][..]),
+        };
+        let state = AppState::from_config_with_signing_key(
+            self.root_dir.clone(),
+            self.stoke_config.clone(),
+            signing_key,
+        );
+        app.instance(self.stoke_config.clone());
+        app.instance(state.media_transform_state.clone());
+        app.instance(state);
+    }
+
+    async fn boot(&self, _app: &Container) -> laravel::Result<()> {
+        if let Some(Err(msg)) = self.resolved_key.get() {
+            return Err(std::io::Error::other(msg.clone()).into());
+        }
+        Ok(())
+    }
+}
 
 /// Configure the Stoke Laravel Rust application anchored to the current working directory.
 pub fn configure() -> ApplicationBuilder {
@@ -16,27 +68,25 @@ pub fn configure() -> ApplicationBuilder {
 
 /// Configure the Stoke Laravel Rust application anchored to an explicit workspace root.
 ///
-/// Loads `config/stoke.yaml` once at boot, registers both `StokeConfig` and `AppState`
-/// in the service container (eliminating per-request disk I/O), mounts public routes
-/// statelessly via `routing.routes(...)`, and mounts the Control Panel at
-/// `config.brand.cp_prefix` inside `routing.web(...)`.
+/// Loads `config/stoke.yaml` once at boot, registers [`StokeCoreProvider`] so `AppState` and
+/// `MediaTransformState` initialize AFTER `laravel-rust` loads `.env` (`APP_KEY` /
+/// `STOKE_MEDIA_SIGNING_KEY`), mounts public routes statelessly via `routing.routes(...)`, and
+/// mounts the Control Panel at `config.brand.cp_prefix` inside `routing.web(...)`.
 pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
-    let state = AppState::load_from_root(root_dir).unwrap_or_else(|err| {
+    let root_dir = root_dir.into();
+    let config_path = root_dir.join("config/stoke.yaml");
+    let stoke_config = StokeConfig::load_from_file_or_default(&config_path).unwrap_or_else(|err| {
         panic!("invalid Stoke configuration: {err}");
     });
-    let config = (*state.config).clone();
-    let cp_prefix = config.brand.cp_prefix.clone();
-    let media_transform_state = state.media_transform_state.clone();
+    let cp_prefix = stoke_config.brand.cp_prefix.clone();
 
     Application::configure()
         .with_migrations(laravel::db::migrations!("database/migrations"))
         .with_auth(|auth, _| {
             auth.session::<Users<User>>();
         })
-        .with_services(move |services| {
-            services.instance(config);
-            services.instance(media_transform_state);
-            services.instance(state);
+        .with_providers(move |providers| {
+            providers.add(StokeCoreProvider::new(root_dir, stoke_config));
         })
         .with_routing(move |routing, _| {
             routing
