@@ -14,12 +14,12 @@ Update counts and statuses as tasks are completed. Pick the first unchecked task
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | **Phase 0** | Project Setup, Workspace Architecture & Laravel Rust Beta Validation | `2R + 6T` | 8 | `8 / 8` | `Complete` |
 | **Phase 1** | Core Flat-File Content Engine, Blueprints, Validator & Query Builder | `1R + 10T` | 11 | `11 / 11` | `Complete` |
-| **Phase 2** | Templating, Public Routing, Media Pipeline & SEO | `2R + 9T` | 11 | `4 / 11` | `In Progress` |
+| **Phase 2** | Templating, Public Routing, Media Pipeline & SEO | `2R + 9T` | 11 | `7 / 11` | `In Progress` |
 | **Phase 3** | Embedded Rust MCP Server (`stdio` + Streamable HTTP) & Agent Skills | `1R + 8T` | 9 | `0 / 9` | `Not Started` |
 | **Phase 4** | Control Panel Design System & Authoring MVP | `1R + 11T` | 12 | `0 / 12` | `Not Started` |
 | **Phase 5** | Split-Screen Live Preview (Reverb), Durable Workflows, Git & Polish | `1R + 8T` | 9 | `0 / 9` | `Not Started` |
 | **Phase 6** | End-to-End Agent Benchmark, Security Hardening & Production Readiness | `1R + 5T` | 6 | `0 / 6` | `Not Started` |
-| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`23 / 66`** | **`In Progress`** |
+| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`26 / 66`** | **`In Progress`** |
 
 ---
 
@@ -1295,7 +1295,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Resolve the target template in fallback order: `entry.template` override -> `collection.template` -> `{collection}/show.html` -> `default.html`.
   - **Verification:** `cargo test -p stoke-templates router:: cascade::` verifies multi-site URI resolution, structured nested URLs, taxonomy archives, and cascade override precedence.
 
-- [ ] **T2.2 — Build CMS-Owned MiniJinja Template Engine with Lazy `Object` Context, Hot Reload & Sandboxing**
+- [x] **T2.2 — Build CMS-Owned MiniJinja Template Engine with Lazy `Object` Context, Hot Reload & Sandboxing**
   - **Depends on:** T0.5, R2.1, T2.1
   - **Files:** `crates/stoke-templates/src/engine.rs`, `crates/stoke-templates/src/lazy_entry.rs`
   - **Steps:**
@@ -1305,7 +1305,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     4. Attach a `notify` watcher on `templates/` in development mode so template edits take effect immediately with zero Rust recompilation, and expose `render_template(name, ctx)` + `compile_check_all() -> Vec<TemplateError>`.
   - **Verification:** `cargo test -p stoke-templates engine::` verifies lazy field evaluation, layout inheritance (`{% extends %}`), partials (`{% include %}`), hot-reload on temp file modification, and recursion limit enforcement.
 
-- [ ] **T2.3 — Implement MiniJinja Custom Filters & Template Query Functions**
+- [x] **T2.3 — Implement MiniJinja Custom Filters & Template Query Functions**
   - **Depends on:** R2.1, T2.2
   - **Files:** `crates/stoke-templates/src/filters.rs`, `crates/stoke-templates/src/functions.rs`
   - **Steps:**
@@ -1332,7 +1332,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Inspect uploaded image headers (`imagesize` / `image`) to populate intrinsic `width`/`height` and validate allowed MIME types + magic bytes (preventing disguised executable uploads and sanitizing or sandboxing SVG uploads).
   - **Verification:** `cargo test -p stoke-media disk:: metadata::` verifies upload, MIME magic-byte validation, sidecar `.meta/*.yaml` round-trip, and focal point persistence.
 
-- [ ] **T2.6 — Build On-the-Fly Responsive Image Transform Pipeline (`fast_image_resize`, WebP/AVIF, HMAC Signing)**
+- [x] **T2.6 — Build On-the-Fly Responsive Image Transform Pipeline (`fast_image_resize`, WebP/AVIF, HMAC Signing)**
   - **Depends on:** R2.2, T2.5
   - **Files:** `crates/stoke-media/src/transform.rs`, `crates/stoke-media/src/signer.rs`, `src/http/handlers/media.rs`
   - **Steps:**
