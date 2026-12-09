@@ -34,7 +34,8 @@ use stoke_core::schema::{
 use stoke_core::store::ContentGraph;
 
 use crate::cascade::DataCascade;
-use crate::router::normalize_safe_template_path;
+use crate::engine::with_optional_render_scope;
+use crate::router::{is_entry_visible, normalize_safe_template_path};
 
 /// Average reading speed in words per minute used for `reading_time_minutes`.
 const WORDS_PER_MINUTE: usize = 200;
@@ -422,6 +423,14 @@ impl LazyEntry {
             return Some(self.hydrate_field_value(&raw_val, None, None));
         }
 
+        // Support undeclared fields inherited via `origin_id` (e.g. zero-config localized entries).
+        if self.entry.origin_id.is_some() {
+            let raw_val = self.graph.resolve_entry_field(&self.entry, key);
+            if !matches!(raw_val, FieldValue::Null) {
+                return Some(self.hydrate_field_value(&raw_val, None, None));
+            }
+        }
+
         None
     }
 
@@ -660,15 +669,17 @@ impl LazyEntry {
         match value {
             FieldValue::String(reference) => {
                 self.hydrate_single_entry_ref(reference, allowed_collections)
+                    .unwrap_or_else(|| Value::from(()))
             }
             FieldValue::List(items) => Value::from(
                 items
                     .iter()
-                    .map(|item| match item {
+                    .filter_map(|item| match item {
                         FieldValue::String(reference) => {
                             self.hydrate_single_entry_ref(reference, allowed_collections)
                         }
-                        other => self.hydrate_untyped_value(other),
+                        FieldValue::Null => None,
+                        other => Some(self.hydrate_untyped_value(other)),
                     })
                     .collect::<Vec<Value>>(),
             ),
@@ -680,26 +691,39 @@ impl LazyEntry {
         &self,
         reference: &str,
         allowed_collections: &[String],
-    ) -> Value {
+    ) -> Option<Value> {
         let Some(target) = self.resolve_related_entry(reference, allowed_collections) else {
-            return Value::from(reference);
+            return Some(Value::from(reference));
         };
 
+        // Enforce draft/future visibility when rendering inside a public RenderScope.
+        let hidden = with_optional_render_scope(|scope| {
+            !is_entry_visible(&target, scope.include_drafts, scope.effective_now())
+        })
+        .unwrap_or(false);
+        if hidden {
+            return None;
+        }
+
         if self.ancestors.iter().any(|id| id == &target.id) || self.depth >= self.max_depth {
-            return Value::from_object(LazyEntrySummary::from_entry(&self.graph, &target, true));
+            return Some(Value::from_object(LazyEntrySummary::from_entry(
+                &self.graph,
+                &target,
+                true,
+            )));
         }
 
         let mut child_ancestors = Vec::with_capacity(self.ancestors.len() + 1);
         child_ancestors.extend(self.ancestors.iter().cloned());
         child_ancestors.push(target.id.clone());
 
-        Value::from_object(Self::child(
+        Some(Value::from_object(Self::child(
             Arc::clone(&self.graph),
             target,
             self.depth + 1,
             self.max_depth,
             Arc::new(child_ancestors),
-        ))
+        )))
     }
 
     fn resolve_related_entry(
@@ -945,7 +969,16 @@ impl Object for LazyEntry {
             "reading_time_minutes" => {
                 Some(Value::from(self.reading_metrics().reading_time_minutes))
             }
-            "excerpt" => Some(Value::from(self.reading_metrics().excerpt.as_str())),
+            "excerpt" => {
+                // Fast path: when an explicit `excerpt` field is set, avoid running full
+                // `reading_metrics()` (Markdown/Bard/Replicator parsing) on archive cards.
+                if let FieldValue::String(s) = self.graph.resolve_entry_field(&self.entry, "excerpt")
+                    && !s.trim().is_empty()
+                {
+                    return Some(Value::from(normalize_whitespace(&s)));
+                }
+                Some(Value::from(self.reading_metrics().excerpt.as_str()))
+            }
             other => {
                 if let Ok(guard) = self.field_cache.read()
                     && let Some(cached) = guard.get(other)
@@ -1077,6 +1110,12 @@ impl Object for LazyRawEntry {
                         .any(|rf| rf.field.handle == other)
                     || self.entry.data.contains_key(other);
                 if !is_declared {
+                    if self.entry.origin_id.is_some() {
+                        let resolved = self.graph.resolve_entry_field(&self.entry, other);
+                        if !matches!(resolved, FieldValue::Null) {
+                            return Some(raw_field_value_to_minijinja(&resolved));
+                        }
+                    }
                     return None;
                 }
                 let resolved = self.graph.resolve_entry_field(&self.entry, other);
@@ -1315,8 +1354,14 @@ impl Object for LazyCascadeContext {
             }
 
             // Unset optional Blueprint fields (`None` not explicitly set in `entry.data`)
-            // preserve inherited cascade defaults when `base` defines the key.
-            if val.is_none()
+            // preserve inherited cascade defaults when `base` defines the key, EXCEPT for
+            // non-inheritable system metadata owned exclusively by the entry itself.
+            let is_non_inheritable_system_key = matches!(
+                key,
+                "body_html" | "uri" | "published_at" | "origin_id" | "updated_by"
+            );
+            if !is_non_inheritable_system_key
+                && val.is_none()
                 && !entry.entry.data.contains_key(key)
                 && let Some(inherited) = self.base.get(key)
             {

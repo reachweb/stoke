@@ -10,24 +10,23 @@
 //! - `render_blocks(blocks)` — 4-layer hardened block partial dispatcher (`R2.1 §5.2–5.4`)
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
 use minijinja::value::{Kwargs, ValueKind};
-use minijinja::{Environment, Error, ErrorKind, State, Value, context};
+use minijinja::{Environment, Error, ErrorKind, State, Value};
 use serde_json::Value as JsonValue;
 
 use stoke_core::config::SiteConfig;
 use stoke_core::fs::SafePath;
-use stoke_core::models::{NavNode, SortDirection, Term};
+use stoke_core::models::{Entry, SortDirection, Term};
 use stoke_core::query::EntryQuery;
-use stoke_core::schema::FieldValue;
-use stoke_core::store::{ContentGraph, normalize_uri};
+use stoke_core::schema::{FieldType, FieldValue};
+use stoke_core::store::ContentGraph;
 
-use crate::cascade::ResolvedNavNode;
+use crate::cascade::{ResolvedNavNode, resolve_nav_node};
 use crate::engine::{RenderScope, with_optional_render_scope, with_render_scope};
 use crate::filters::{
     ImageTransformRequest, MediaUrlResolver, extract_asset_input, parse_focal_point_value,
@@ -37,9 +36,6 @@ use crate::router::{is_entry_visible, normalize_request_path};
 
 /// Maximum nested `render_blocks()` recursion depth enforced across fresh MiniJinja `Vm` stacks (`R2.1 §5.2`).
 pub const MAX_BLOCK_RENDER_DEPTH: usize = 8;
-
-/// Maximum navigation nesting depth walked by `nav()`.
-const MAX_NAV_DEPTH: usize = 32;
 
 /// Default page size when `collection(..., page=N)` is called without `per_page`.
 const DEFAULT_PER_PAGE: usize = 10;
@@ -279,17 +275,9 @@ fn fn_taxonomy(_state: &State<'_, '_>, handle: &str) -> Result<Value, Error> {
         }
 
         let mut term_values: Vec<Value> = Vec::with_capacity(terms_by_slug.len());
+        let counts_by_slug = count_visible_entries_by_term(scope, handle, &terms_by_slug);
         for term in terms_by_slug.values() {
-            let mut count_query = EntryQuery::new(&scope.graph)
-                .site(&scope.site)
-                .where_taxonomy(handle, &term.slug);
-            if scope.include_drafts {
-                count_query = count_query.include_drafts().include_future();
-            }
-            if let Some(now) = scope.now {
-                count_query = count_query.as_of(now);
-            }
-            let entry_count = count_query.count();
+            let entry_count = counts_by_slug.get(&term.slug).copied().unwrap_or(0);
 
             let base_term = term_to_value(term);
             let mut pairs: Vec<(String, Value)> = Vec::new();
@@ -413,34 +401,53 @@ fn fn_picture(
     };
 
     let resolved_meta = media_resolver.resolve_metadata(&asset_path);
-    let preset_dims = preset.as_deref().and_then(lookup_preset_dimensions);
+    let preset_dims = preset.as_deref().and_then(|name| {
+        media_resolver
+            .preset_dimensions(name)
+            .or_else(|| lookup_preset_dimensions(name))
+    });
 
-    let explicit_w = w.or(width_kw);
-    let explicit_h = h.or(height_kw);
+    let explicit_w = w.or(width_kw).filter(|&v| v > 0);
+    let explicit_h = h.or(height_kw).filter(|&v| v > 0);
 
-    let intrinsic_width = explicit_w
-        .or(extracted.width)
+    let src_w = extracted
+        .width
         .or_else(|| resolved_meta.as_ref().and_then(|m| m.width))
-        .or_else(|| preset_dims.and_then(|(pw, _)| pw));
-
-    let intrinsic_height = explicit_h
-        .or(extracted.height)
+        .filter(|&v| v > 0);
+    let src_h = extracted
+        .height
         .or_else(|| resolved_meta.as_ref().and_then(|m| m.height))
-        .or_else(|| preset_dims.and_then(|(_, ph)| ph));
+        .filter(|&v| v > 0);
+
+    let (intrinsic_width, intrinsic_height) =
+        compute_picture_intrinsic_dims(explicit_w, explicit_h, preset_dims, src_w, src_h);
 
     let alt_text = alt_kw
         .or(extracted.alt)
         .or_else(|| resolved_meta.as_ref().and_then(|m| m.alt.clone()))
         .unwrap_or_default();
 
+    // Only pass explicit focal point overrides (from kwarg or AssetRef) in the transform request;
+    // when using a named preset without explicit overrides, let the server-side transform pipeline
+    // read the live sidecar `.meta/*.yaml` focal point so pure presets stay on `/img/{preset}/...`.
     let focal_point = focal_kw
         .as_ref()
         .and_then(parse_focal_point_value)
         .or(extracted.focal_point)
-        .or_else(|| resolved_meta.as_ref().and_then(|m| m.focal_point));
+        .or_else(|| {
+            if preset.is_some() {
+                None
+            } else {
+                resolved_meta.as_ref().and_then(|m| m.focal_point)
+            }
+        });
 
     let quality = q.or(quality_kw);
     let widths = parse_widths_list(widths_val.as_ref())?;
+    let target_aspect = match (intrinsic_width, intrinsic_height) {
+        (Some(tw), Some(th)) if tw > 0 && th > 0 => Some((tw, th)),
+        _ => None,
+    };
 
     let base_request = ImageTransformRequest {
         width: explicit_w,
@@ -452,18 +459,38 @@ fn fn_picture(
         focal_point,
     };
 
-    let avif_srcset = build_srcset(&asset_path, &base_request, "avif", &widths, media_resolver);
-    let webp_srcset = build_srcset(&asset_path, &base_request, "webp", &widths, media_resolver);
     let fallback_src = media_resolver.resolve_url(&asset_path, &base_request);
+    if fallback_src.is_empty() {
+        return Ok(Value::from_safe_string(String::new()));
+    }
+
+    let avif_srcset = build_srcset(
+        &asset_path,
+        &base_request,
+        "avif",
+        &widths,
+        target_aspect,
+        media_resolver,
+    );
+    let webp_srcset = build_srcset(
+        &asset_path,
+        &base_request,
+        "webp",
+        &widths,
+        target_aspect,
+        media_resolver,
+    );
     let fallback_srcset = if widths.is_empty() {
         None
     } else {
-        Some(build_srcset_unformatted(
+        let s = build_srcset_unformatted(
             &asset_path,
             &base_request,
             &widths,
+            target_aspect,
             media_resolver,
-        ))
+        );
+        (!s.is_empty()).then_some(s)
     };
 
     let loading_attr = loading.as_deref().unwrap_or("lazy");
@@ -473,26 +500,30 @@ fn fn_picture(
     html.push_str("<picture>");
 
     // AVIF source
-    html.push_str("<source type=\"image/avif\" srcset=\"");
-    push_escaped_attr(&mut html, &avif_srcset);
-    html.push('"');
-    if let Some(sizes_attr) = sizes.as_deref() {
-        html.push_str(" sizes=\"");
-        push_escaped_attr(&mut html, sizes_attr);
+    if !avif_srcset.is_empty() {
+        html.push_str("<source type=\"image/avif\" srcset=\"");
+        push_escaped_attr(&mut html, &avif_srcset);
         html.push('"');
+        if let Some(sizes_attr) = sizes.as_deref() {
+            html.push_str(" sizes=\"");
+            push_escaped_attr(&mut html, sizes_attr);
+            html.push('"');
+        }
+        html.push('>');
     }
-    html.push('>');
 
     // WebP source
-    html.push_str("<source type=\"image/webp\" srcset=\"");
-    push_escaped_attr(&mut html, &webp_srcset);
-    html.push('"');
-    if let Some(sizes_attr) = sizes.as_deref() {
-        html.push_str(" sizes=\"");
-        push_escaped_attr(&mut html, sizes_attr);
+    if !webp_srcset.is_empty() {
+        html.push_str("<source type=\"image/webp\" srcset=\"");
+        push_escaped_attr(&mut html, &webp_srcset);
         html.push('"');
+        if let Some(sizes_attr) = sizes.as_deref() {
+            html.push_str(" sizes=\"");
+            push_escaped_attr(&mut html, sizes_attr);
+            html.push('"');
+        }
+        html.push('>');
     }
-    html.push('>');
 
     // Fallback <img>
     html.push_str("<img src=\"");
@@ -537,11 +568,112 @@ fn fn_picture(
     Ok(Value::from_safe_string(html))
 }
 
+fn scale_proportional_dim(primary: u32, numerator: u32, denominator: u32) -> u32 {
+    if denominator == 0 {
+        return primary.max(1);
+    }
+    let scaled = (f64::from(primary) * f64::from(numerator)) / f64::from(denominator);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    {
+        scaled.round().clamp(1.0, f64::from(u32::MAX)) as u32
+    }
+}
+
+fn compute_picture_intrinsic_dims(
+    explicit_w: Option<u32>,
+    explicit_h: Option<u32>,
+    preset_dims: Option<(Option<u32>, Option<u32>)>,
+    src_w: Option<u32>,
+    src_h: Option<u32>,
+) -> (Option<u32>, Option<u32>) {
+    let derive_from_aspect = |w_opt: Option<u32>, h_opt: Option<u32>| -> (Option<u32>, Option<u32>) {
+        match (w_opt, h_opt) {
+            (Some(w), Some(h)) => (Some(w), Some(h)),
+            (Some(w), None) => {
+                if let (Some(pw), Some(ph)) = preset_dims.unwrap_or((None, None))
+                    && pw > 0
+                    && ph > 0
+                {
+                    (Some(w), Some(scale_proportional_dim(w, ph, pw)))
+                } else if let (Some(sw), Some(sh)) = (src_w, src_h) {
+                    (Some(w), Some(scale_proportional_dim(w, sh, sw)))
+                } else {
+                    (Some(w), None)
+                }
+            }
+            (None, Some(h)) => {
+                if let (Some(pw), Some(ph)) = preset_dims.unwrap_or((None, None))
+                    && pw > 0
+                    && ph > 0
+                {
+                    (Some(scale_proportional_dim(h, pw, ph)), Some(h))
+                } else if let (Some(sw), Some(sh)) = (src_w, src_h) {
+                    (Some(scale_proportional_dim(h, sw, sh)), Some(h))
+                } else {
+                    (None, Some(h))
+                }
+            }
+            (None, None) => (None, None),
+        }
+    };
+
+    if explicit_w.is_some() || explicit_h.is_some() {
+        return derive_from_aspect(explicit_w, explicit_h);
+    }
+
+    if let Some((pw, ph)) = preset_dims
+        && (pw.is_some() || ph.is_some())
+    {
+        return match (pw, ph) {
+            (Some(w), Some(h)) => (Some(w), Some(h)),
+            (Some(w), None) => {
+                let h = match (src_w, src_h) {
+                    (Some(sw), Some(sh)) => Some(scale_proportional_dim(w, sh, sw)),
+                    _ => None,
+                };
+                (Some(w), h)
+            }
+            (None, Some(h)) => {
+                let w = match (src_w, src_h) {
+                    (Some(sw), Some(sh)) => Some(scale_proportional_dim(h, sw, sh)),
+                    _ => None,
+                };
+                (w, Some(h))
+            }
+            (None, None) => (src_w, src_h),
+        };
+    }
+
+    (src_w, src_h)
+}
+
+fn build_srcset_request(
+    base: &ImageTransformRequest,
+    width: u32,
+    format: Option<&str>,
+    target_aspect: Option<(u32, u32)>,
+) -> ImageTransformRequest {
+    let mut req = base.clone();
+    req.width = Some(width);
+    if base.height.is_some() || base.preset.is_some() {
+        if let Some((tw, th)) = target_aspect {
+            req.height = Some(scale_proportional_dim(width, th, tw));
+        } else {
+            req.height = None;
+        }
+    }
+    if let Some(fmt) = format {
+        req.format = Some(fmt.to_owned());
+    }
+    req
+}
+
 fn build_srcset(
     asset_path: &str,
     base: &ImageTransformRequest,
     format: &str,
     widths: &[u32],
+    target_aspect: Option<(u32, u32)>,
     resolver: &dyn MediaUrlResolver,
 ) -> String {
     if widths.is_empty() {
@@ -552,11 +684,10 @@ fn build_srcset(
 
     widths
         .iter()
-        .map(|&w| {
-            let mut req = base.clone();
-            req.width = Some(w);
-            req.format = Some(format.to_owned());
-            format!("{} {w}w", resolver.resolve_url(asset_path, &req))
+        .filter_map(|&w| {
+            let req = build_srcset_request(base, w, Some(format), target_aspect);
+            let url = resolver.resolve_url(asset_path, &req);
+            (!url.is_empty()).then(|| format!("{url} {w}w"))
         })
         .collect::<Vec<_>>()
         .join(", ")
@@ -566,14 +697,15 @@ fn build_srcset_unformatted(
     asset_path: &str,
     base: &ImageTransformRequest,
     widths: &[u32],
+    target_aspect: Option<(u32, u32)>,
     resolver: &dyn MediaUrlResolver,
 ) -> String {
     widths
         .iter()
-        .map(|&w| {
-            let mut req = base.clone();
-            req.width = Some(w);
-            format!("{} {w}w", resolver.resolve_url(asset_path, &req))
+        .filter_map(|&w| {
+            let req = build_srcset_request(base, w, None, target_aspect);
+            let url = resolver.resolve_url(asset_path, &req);
+            (!url.is_empty()).then(|| format!("{url} {w}w"))
         })
         .collect::<Vec<_>>()
         .join(", ")
@@ -621,6 +753,12 @@ fn lookup_preset_dimensions(preset: &str) -> Option<(Option<u32>, Option<u32>)> 
             .map(|p| (p.width, p.height))
     })
     .flatten()
+    .or_else(|| {
+        stoke_core::config::MediaConfig::default()
+            .presets
+            .get(preset)
+            .map(|p| (p.width, p.height))
+    })
 }
 
 fn push_escaped_attr(out: &mut String, raw: &str) {
@@ -730,10 +868,33 @@ pub(crate) fn render_blocks_impl(
             .filter(|v| !v.is_undefined() && !v.is_none())
             .unwrap_or_else(|| block.clone());
 
-        let rendered = tmpl.render(context! {
-            block => block,
-            values => values,
-        })?;
+        // Forward parent Data Cascade namespaces so block partials can access `site`, `globals`,
+        // `nav`, `entry`, `request`, etc. cleanly under both `Chainable` and `Strict` modes.
+        const CASCADE_NAMESPACES: &[&str] = &[
+            "config",
+            "site",
+            "globals",
+            "nav",
+            "navs",
+            "collection",
+            "taxonomy",
+            "term",
+            "ancestors",
+            "entry",
+            "request",
+        ];
+        let mut ctx_pairs: Vec<(String, Value)> = Vec::with_capacity(CASCADE_NAMESPACES.len() + 2);
+        for &ns in CASCADE_NAMESPACES {
+            if let Some(v) = state.lookup(ns)
+                && !v.is_undefined()
+            {
+                ctx_pairs.push((ns.to_owned(), v));
+            }
+        }
+        ctx_pairs.push(("block".to_owned(), block));
+        ctx_pairs.push(("values".to_owned(), values));
+
+        let rendered = tmpl.render(Value::from_iter(ctx_pairs))?;
         html.push_str(&rendered);
     }
 
@@ -893,114 +1054,115 @@ fn active_site_config(scope: &RenderScope) -> SiteConfig {
         .unwrap_or_default()
 }
 
-fn resolve_nav_node(
-    graph: &ContentGraph,
-    site: &SiteConfig,
-    node: &NavNode,
-    matched_path: &str,
-    include_drafts: bool,
-    now: DateTime<Utc>,
-    depth: usize,
-) -> Option<ResolvedNavNode> {
-    let resolved_url = if let Some(id) = node.entry_id.as_deref() {
-        if let Some(entry) = graph.entry(id) {
-            if !is_entry_visible(entry, include_drafts, now) {
-                return None;
+fn count_visible_entries_by_term(
+    scope: &RenderScope,
+    taxonomy: &str,
+    terms_by_slug: &BTreeMap<String, Arc<Term>>,
+) -> HashMap<String, usize> {
+    let mut counts: HashMap<String, usize> = HashMap::with_capacity(terms_by_slug.len());
+    if terms_by_slug.is_empty() {
+        return counts;
+    }
+
+    // Build reverse token -> canonical slug lookup (matching slug and all site-chain term IDs).
+    let mut token_to_slug: HashMap<String, String> = HashMap::new();
+    let site_chain = scope.graph.resolve_site_fallback_chain(&scope.site);
+    for (slug, term) in terms_by_slug {
+        token_to_slug.insert(slug.clone(), slug.clone());
+        token_to_slug.insert(term.id.clone(), slug.clone());
+        for candidate_site in &site_chain {
+            if let Some(site_term) = scope.graph.term_by_slug(taxonomy, candidate_site, slug) {
+                token_to_slug.insert(site_term.id.clone(), slug.clone());
             }
-            entry
-                .uri
-                .as_deref()
-                .map(|uri| prefix_site_url(&site.url_prefix, uri))
-                .or_else(|| node.url.clone())
-        } else {
-            node.url.clone()
         }
-    } else {
-        node.url.clone()
-    };
+    }
 
-    let is_current = resolved_url
-        .as_deref()
-        .is_some_and(|url| nav_url_matches_path(url, &site.url_prefix, matched_path));
+    let mut base_query = EntryQuery::new(&scope.graph).site(&scope.site);
+    if scope.include_drafts {
+        base_query = base_query.include_drafts().include_future();
+    }
+    if let Some(now) = scope.now {
+        base_query = base_query.as_of(now);
+    }
 
-    let children = if depth < MAX_NAV_DEPTH {
-        node.children
-            .iter()
-            .filter_map(|child| {
-                resolve_nav_node(
-                    graph,
-                    site,
-                    child,
-                    matched_path,
-                    include_drafts,
-                    now,
-                    depth + 1,
-                )
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    for entry in base_query.get() {
+        let handles = taxonomy_field_handles_for_entry(&scope.graph, &entry, taxonomy);
+        if handles.is_empty() {
+            continue;
+        }
+        let mut matched_slugs: HashSet<String> = HashSet::new();
+        for field_handle in handles {
+            let val = scope.graph.resolve_entry_field(&entry, &field_handle);
+            collect_term_matches(&val, &scope.graph, taxonomy, &token_to_slug, &mut matched_slugs);
+        }
+        for slug in matched_slugs {
+            *counts.entry(slug).or_insert(0) += 1;
+        }
+    }
 
-    let is_parent = children.iter().any(|c| c.is_current || c.is_parent);
-
-    let data: IndexMap<String, JsonValue> = node
-        .data
-        .iter()
-        .map(|(k, v)| (k.clone(), v.to_json_value().unwrap_or(JsonValue::Null)))
-        .collect();
-
-    Some(ResolvedNavNode {
-        id: node.id.clone(),
-        title: node.title.clone(),
-        url: resolved_url,
-        entry_id: node.entry_id.clone(),
-        target: node.target.clone(),
-        data,
-        is_current,
-        is_parent,
-        children,
-    })
+    counts
 }
 
-fn prefix_site_url(site_url_prefix: &str, entry_uri: &str) -> String {
-    let normalized_prefix = normalize_uri(site_url_prefix);
-    let normalized_uri = normalize_uri(entry_uri);
-    if normalized_prefix == "/" {
-        normalized_uri
-    } else if normalized_uri == "/" {
-        normalized_prefix
-    } else {
-        format!("{normalized_prefix}{normalized_uri}")
+fn taxonomy_field_handles_for_entry(
+    graph: &ContentGraph,
+    entry: &Entry,
+    taxonomy: &str,
+) -> Vec<String> {
+    let mut handles: Vec<String> = Vec::new();
+    if let Some(bp) = graph.blueprint_for_entry(entry)
+        && let Ok(fields) = bp.resolve_fields(&graph.fieldsets, &graph.blocks)
+    {
+        for rf in fields {
+            if rf.field.field_type != FieldType::Terms {
+                continue;
+            }
+            let allowed: Vec<&str> = rf
+                .field
+                .config
+                .get("taxonomies")
+                .and_then(JsonValue::as_array)
+                .map(|arr| arr.iter().filter_map(JsonValue::as_str).collect())
+                .unwrap_or_default();
+            if allowed.is_empty() || allowed.contains(&taxonomy) {
+                handles.push(rf.field.handle);
+            }
+        }
     }
+    if !handles.iter().any(|h| h == taxonomy) {
+        handles.push(taxonomy.to_owned());
+    }
+    handles
 }
 
-fn nav_url_matches_path(url: &str, site_url_prefix: &str, matched_path: &str) -> bool {
-    let trimmed = url.trim();
-    if !trimmed.starts_with('/') || trimmed.starts_with("//") {
-        return false;
-    }
-
-    let normalized_url = normalize_request_path(trimmed);
-    let normalized_matched = normalize_uri(matched_path);
-    if normalized_url == normalized_matched {
-        return true;
-    }
-
-    let normalized_prefix = normalize_uri(site_url_prefix);
-    if normalized_prefix != "/" {
-        if normalized_url == normalized_prefix && normalized_matched == "/" {
-            return true;
-        }
-        if let Some(rest) = normalized_url.strip_prefix(&normalized_prefix)
-            && rest.starts_with('/')
-            && normalize_uri(rest) == normalized_matched
+fn collect_term_matches(
+    val: &FieldValue,
+    graph: &ContentGraph,
+    taxonomy: &str,
+    token_to_slug: &HashMap<String, String>,
+    matched: &mut HashSet<String>,
+) {
+    let mut check_ref = |raw_ref: &str| {
+        if let Some(slug) = token_to_slug.get(raw_ref) {
+            matched.insert(slug.clone());
+        } else if let Some(term) = graph.term(raw_ref)
+            && term.taxonomy == taxonomy
+            && let Some(slug) = token_to_slug.get(&term.slug)
         {
-            return true;
+            matched.insert(slug.clone());
         }
-    }
+    };
 
-    false
+    match val {
+        FieldValue::String(s) => check_ref(s),
+        FieldValue::List(items) => {
+            for item in items {
+                if let FieldValue::String(s) = item {
+                    check_ref(s);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]
@@ -1393,8 +1555,9 @@ GLOB:{{ g.tagline }}/{{ g.copyright }}
         assert!(html.contains("<source type=\"image/webp\""), "got: {html}");
         assert!(html.contains("400w"), "got: {html}");
         assert!(html.contains("800w"), "got: {html}");
-        assert!(html.contains("width=\"1600\""), "got: {html}");
-        assert!(html.contains("height=\"900\""), "got: {html}");
+        assert!(html.contains("width=\"1920\""), "got: {html}");
+        assert!(html.contains("height=\"1080\""), "got: {html}");
+        assert!(html.contains("src=\"/img/hero/heroes/meta.jpg\""), "got: {html}");
         assert!(
             html.contains("alt=\"Meta &quot;quoted&quot; &lt;alt&gt;\""),
             "got: {html}"
@@ -1508,6 +1671,66 @@ GLOB:{{ g.tagline }}/{{ g.copyright }}
                 .to_string()
                 .contains("render_blocks recursion depth limit"),
             "expected explicit depth-limit error"
+        );
+    }
+
+    #[test]
+    fn picture_proportional_dims_preset_precedence_empty_rejection_and_render_blocks_cascade() {
+        let dir = TempDir::new().unwrap();
+        let tpl_dir = dir.path().join("templates");
+        let blocks_dir = tpl_dir.join("blocks");
+        fs::create_dir_all(&blocks_dir).unwrap();
+
+        fs::write(
+            blocks_dir.join("banner.html"),
+            "<div data-site=\"{{ site.name }}\">{{ values.label }}</div>",
+        )
+        .unwrap();
+        fs::write(
+            tpl_dir.join("check.html"),
+            "SINGLE={{ picture('heroes/meta.jpg', w=400) }}\nPRESET={{ picture('heroes/meta.jpg', preset='thumb') }}\nWIDTHS={{ picture('heroes/meta.jpg', preset='card', widths=[400, 800]) }}\nBAD={{ picture('../secret.jpg') }}\nBLK={{ render_blocks(blocks) }}",
+        )
+        .unwrap();
+
+        let cfg = TemplateEngineConfig::default().with_media_resolver(Arc::new(MetaStubResolver));
+        let engine = TemplateEngine::with_config(&tpl_dir, cfg).unwrap();
+        let out = engine
+            .render_template(
+                "check.html",
+                context! {
+                    site => context! { name => "Stoke Journal" },
+                    blocks => vec![context! {
+                        block_type => "banner",
+                        values => context! { label => "Launch" }
+                    }],
+                },
+            )
+            .unwrap();
+
+        // Single-axis w=400 on 1600x900 derives proportional height 225 (not 900).
+        assert!(
+            out.contains(r#"SINGLE=<picture>"#)
+                && out.contains(r#"width="400" height="225""#),
+            "expected 400x225 single-axis dims: {out}"
+        );
+        // Named preset `thumb` (320x320) wins over source 1600x900 dims.
+        assert!(
+            out.contains(r#"PRESET=<picture>"#)
+                && out.contains(r#"width="320" height="320""#),
+            "expected preset 320x320 dims: {out}"
+        );
+        // `widths=[400, 800]` on `card` (800x600 -> 4:3) scales height proportionally per candidate (`h=300`, `h=600`).
+        assert!(
+            out.contains("w=400&amp;h=300&amp;fm=avif 400w, /img/custom/heroes/meta.jpg?w=800&amp;h=600&amp;fm=avif 800w")
+                || out.contains("w=400&h=300&fm=avif 400w, /img/custom/heroes/meta.jpg?w=800&h=600&fm=avif 800w"),
+            "expected proportional srcset heights: {out}"
+        );
+        // Rejected path emits empty string (no broken `<img src="">`).
+        assert!(out.contains("BAD=\n"), "expected empty BAD output: {out}");
+        // `render_blocks` forwards parent `site` cascade namespace.
+        assert!(
+            out.contains(r#"BLK=<div data-site="Stoke Journal">Launch</div>"#),
+            "expected forwarded site namespace in block: {out}"
         );
     }
 }

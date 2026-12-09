@@ -86,6 +86,11 @@ pub trait MediaUrlResolver: Send + Sync {
     fn resolve_metadata(&self, _asset_path: &str) -> Option<ResolvedImageMeta> {
         None
     }
+
+    /// Optionally resolves target `(width, height)` dimensions for a named preset.
+    fn preset_dimensions(&self, _preset: &str) -> Option<(Option<u32>, Option<u32>)> {
+        None
+    }
 }
 
 /// Default unsigned URL resolver used when no custom HMAC signer is attached.
@@ -100,24 +105,25 @@ impl MediaUrlResolver for DefaultMediaUrlResolver {
         let Some(clean_path) = sanitize_asset_path(asset_path) else {
             return String::new();
         };
+        let encoded_path = percent_encode_path_segments(&clean_path);
 
         if let Some(preset) = request.preset.as_deref()
+            && preset != "custom"
             && !request.has_custom_params()
             && is_safe_url_token(preset)
         {
-            return format!("/img/{preset}/{clean_path}");
+            return format!("/img/{preset}/{encoded_path}");
         }
 
         let mut params: Vec<String> = Vec::new();
-        if let Some(preset) = request.preset.as_deref()
-            && is_safe_url_token(preset)
+        if let Some(w) = request.width
+            && w > 0
         {
-            params.push(format!("preset={preset}"));
-        }
-        if let Some(w) = request.width {
             params.push(format!("w={w}"));
         }
-        if let Some(h) = request.height {
+        if let Some(h) = request.height
+            && h > 0
+        {
             params.push(format!("h={h}"));
         }
         if let Some(fit) = request.fit.as_deref()
@@ -136,18 +142,20 @@ impl MediaUrlResolver for DefaultMediaUrlResolver {
         if let Some([fx, fy]) = request.focal_point
             && fx.is_finite()
             && fy.is_finite()
+            && (0.0..=1.0).contains(&fx)
+            && (0.0..=1.0).contains(&fy)
         {
             params.push(format!(
-                "focal={},{}",
+                "fp={},{}",
                 format_focal_coord(fx),
                 format_focal_coord(fy)
             ));
         }
 
         if params.is_empty() {
-            format!("/img/custom/{clean_path}")
+            format!("/img/custom/{encoded_path}")
         } else {
-            format!("/img/custom/{clean_path}?{}", params.join("&"))
+            format!("/img/custom/{encoded_path}?{}", params.join("&"))
         }
     }
 }
@@ -273,13 +281,20 @@ pub(crate) fn apply_widont(text: &str) -> String {
     let trimmed_end = text.trim_end();
     let trailing_ws = &text[trimmed_end.len()..];
 
-    let Some(last_ws_end) = trimmed_end.rfind(char::is_whitespace) else {
+    let Some(last_ws_idx) = trimmed_end.rfind(char::is_whitespace) else {
         return text.to_owned();
     };
 
-    // Find the start of the contiguous whitespace run ending at `last_ws_end`.
-    let before_word = &trimmed_end[..=last_ws_end];
-    let last_word = &trimmed_end[last_ws_end + trimmed_end[last_ws_end..].chars().next().map_or(1, char::len_utf8)..];
+    let Some(last_ws_char) = trimmed_end[last_ws_idx..].chars().next() else {
+        return text.to_owned();
+    };
+    if matches!(last_ws_char, '\n' | '\r') {
+        return text.to_owned();
+    }
+
+    // Slice exclusively at `last_ws_idx` (valid UTF-8 char boundary even for multi-byte NBSP/em-space).
+    let before_word = &trimmed_end[..last_ws_idx];
+    let last_word = &trimmed_end[last_ws_idx + last_ws_char.len_utf8()..];
 
     let prefix_trimmed = before_word.trim_end();
     if prefix_trimmed.is_empty() {
@@ -309,7 +324,7 @@ fn filter_truncate_words(
         return Ok(String::new());
     }
     let mut words = text.split_whitespace();
-    let mut kept = Vec::with_capacity(n);
+    let mut kept = Vec::with_capacity(n.min(256));
     for _ in 0..n {
         if let Some(w) = words.next() {
             kept.push(w);
@@ -330,6 +345,12 @@ fn filter_reading_time(value: Value, wpm: Option<usize>) -> Result<usize, Error>
     if value.is_undefined() || value.is_none() {
         return Ok(0);
     }
+    if value.kind() == ValueKind::Map && wpm.is_none()
+        && let Ok(rt) = value.get_attr("reading_time_minutes")
+        && let Some(mins) = rt.as_usize()
+    {
+        return Ok(mins);
+    }
     let text = if value.kind() == ValueKind::Map {
         value
             .get_attr("plain_text")
@@ -340,12 +361,34 @@ fn filter_reading_time(value: Value, wpm: Option<usize>) -> Result<usize, Error>
         value_to_string(&value)
     };
 
-    let words = text.split_whitespace().count();
+    let words = count_plain_words(&text);
     if words == 0 {
         return Ok(0);
     }
     let rate = wpm.unwrap_or(DEFAULT_READING_WPM).max(1);
     Ok(words.div_ceil(rate))
+}
+
+fn count_plain_words(input: &str) -> usize {
+    if !input.contains('<') {
+        return input.split_whitespace().count();
+    }
+    let mut plain = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                plain.push(' ');
+            }
+            '>' if in_tag => {
+                in_tag = false;
+            }
+            _ if !in_tag => plain.push(ch),
+            _ => {}
+        }
+    }
+    plain.split_whitespace().count()
 }
 
 /// Converts text into a URL-safe lowercase ASCII slug.
@@ -397,9 +440,22 @@ fn filter_absolute_url(
     }
     let raw = value_to_string(&value);
     let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
 
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("tel:")
+    {
         return Ok(trimmed.to_owned());
+    }
+
+    if trimmed.starts_with("//")
+        || lower.starts_with("javascript:")
+        || lower.starts_with("data:")
+        || lower.starts_with("vbscript:")
+    {
+        return Ok(String::new());
     }
 
     let resolved_base = base_url
@@ -545,14 +601,20 @@ pub(crate) fn parse_focal_point_value(val: &Value) -> Option<[f32; 2]> {
         return None;
     }
 
+    let validate = |x: f32, y: f32| -> Option<[f32; 2]> {
+        if x.is_finite() && y.is_finite() && (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) {
+            Some([if x == 0.0 { 0.0 } else { x }, if y == 0.0 { 0.0 } else { y }])
+        } else {
+            None
+        }
+    };
+
     if let Some(s) = val.as_str() {
         let parts: Vec<&str> = s.split([',', '-']).collect();
-        if parts.len() >= 2 {
+        if parts.len() == 2 {
             let x = parts[0].trim().parse::<f32>().ok()?;
             let y = parts[1].trim().parse::<f32>().ok()?;
-            if x.is_finite() && y.is_finite() {
-                return Some([x, y]);
-            }
+            return validate(x, y);
         }
         return None;
     }
@@ -562,9 +624,7 @@ pub(crate) fn parse_focal_point_value(val: &Value) -> Option<[f32; 2]> {
         if items.len() == 2 {
             let x = value_as_f32(&items[0])?;
             let y = value_as_f32(&items[1])?;
-            if x.is_finite() && y.is_finite() {
-                return Some([x, y]);
-            }
+            return validate(x, y);
         }
         return None;
     }
@@ -572,9 +632,7 @@ pub(crate) fn parse_focal_point_value(val: &Value) -> Option<[f32; 2]> {
     if val.kind() == ValueKind::Map {
         let x = value_as_f32(&val.get_attr("x").ok()?)?;
         let y = value_as_f32(&val.get_attr("y").ok()?)?;
-        if x.is_finite() && y.is_finite() {
-            return Some([x, y]);
-        }
+        return validate(x, y);
     }
 
     None
@@ -631,6 +689,25 @@ fn is_safe_url_token(s: &str) -> bool {
         && s.len() <= 64
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn percent_encode_path_segments(path: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(path.len());
+    for (idx, segment) in path.split('/').enumerate() {
+        if idx > 0 {
+            out.push('/');
+        }
+        for &byte in segment.as_bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+                out.push(char::from(byte));
+            } else {
+                let _ = write!(out, "%{byte:02X}");
+            }
+        }
+    }
+    out
 }
 
 fn format_focal_coord(v: f32) -> String {
@@ -876,7 +953,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             custom_url,
-            "&#x2f;img&#x2f;custom&#x2f;heroes&#x2f;cover.jpg?w=800&amp;h=450&amp;fit=cover&amp;fm=webp&amp;q=85&amp;focal=0.25,0.75"
+            "&#x2f;img&#x2f;custom&#x2f;heroes&#x2f;cover.jpg?w=800&amp;h=450&amp;fit=cover&amp;fm=webp&amp;q=85&amp;fp=0.25,0.75"
         );
 
         let signed_env = test_env(Arc::new(MockSignedResolver));
@@ -884,5 +961,70 @@ mod tests {
             .render_str("{{ 'a.png' | image(w=400, fm='avif') }}", context! {})
             .unwrap();
         assert!(signed.contains("s=deadbeef"));
+    }
+
+    #[test]
+    fn regression_widont_utf8_whitespace_and_filter_hardening() {
+        // Multi-byte UTF-8 whitespace (NBSP, em-space, ideographic space) and double widont must never panic.
+        assert_eq!(apply_widont("Bonjour\u{00A0}monde"), "Bonjour\u{00A0}monde");
+        assert_eq!(apply_widont("Alpha\u{2003}Beta"), "Alpha\u{00A0}Beta");
+        assert_eq!(apply_widont("日本語\u{3000}テスト"), "日本語\u{00A0}テスト");
+        assert_eq!(apply_widont(&apply_widont("One two three")), "One two\u{00A0}three");
+        assert_eq!(apply_widont("Line one\nWord"), "Line one\nWord");
+
+        let env = test_env(Arc::new(DefaultMediaUrlResolver));
+
+        // DefaultMediaUrlResolver percent-encodes spaces/commas to prevent srcset injection and drops out-of-range focal.
+        let encoded = DefaultMediaUrlResolver.resolve_url(
+            "heroes/my file 2x, evil.png",
+            &ImageTransformRequest {
+                width: Some(400),
+                focal_point: Some([50.0, 50.0]),
+                ..ImageTransformRequest::default()
+            },
+        );
+        assert_eq!(
+            encoded,
+            "/img/custom/heroes/my%20file%202x%2C%20evil.png?w=400"
+        );
+        assert_eq!(
+            DefaultMediaUrlResolver.resolve_url(
+                "heroes/a.png",
+                &ImageTransformRequest {
+                    preset: Some("custom".to_owned()),
+                    ..ImageTransformRequest::default()
+                },
+            ),
+            "/img/custom/heroes/a.png"
+        );
+
+        // absolute_url handles uppercase schemes, mailto/tel, and rejects protocol-relative + javascript:.
+        assert_eq!(
+            env.render_str("{{ 'HTTPS://CDN.EXAMPLE/a.png' | absolute_url('https://stoke.dev') }}", context! {}).unwrap(),
+            "HTTPS:&#x2f;&#x2f;CDN.EXAMPLE&#x2f;a.png"
+        );
+        assert_eq!(
+            env.render_str("{{ 'mailto:hi@stoke.dev' | absolute_url('https://stoke.dev') }}", context! {}).unwrap(),
+            "mailto:hi@stoke.dev"
+        );
+        assert_eq!(
+            env.render_str("{{ '//evil.example/x' | absolute_url('https://stoke.dev') }}", context! {}).unwrap(),
+            ""
+        );
+        assert_eq!(
+            env.render_str("{{ 'javascript:alert(1)' | absolute_url }}", context! {}).unwrap(),
+            ""
+        );
+
+        // truncate_words handles huge n safely without OOM, and reading_time ignores HTML tags.
+        assert_eq!(
+            env.render_str("{{ 'short text' | truncate_words(999999999) }}", context! {}).unwrap(),
+            "short text"
+        );
+        let html_two_words = "<div class=\"a b c d e f\"><p data-x=\"1 2 3\">Hello <strong>world</strong></p></div>";
+        assert_eq!(
+            env.render_str("{{ h | reading_time(1) }}", context! { h => html_two_words }).unwrap(),
+            "2"
+        );
     }
 }

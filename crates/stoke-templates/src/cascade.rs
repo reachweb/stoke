@@ -616,7 +616,7 @@ fn collect_resolved_navs(
     nav_map
 }
 
-fn resolve_nav_node(
+pub(crate) fn resolve_nav_node(
     graph: &ContentGraph,
     site: &SiteConfig,
     node: &NavNode,
@@ -686,7 +686,7 @@ fn resolve_nav_node(
     })
 }
 
-fn prefix_site_url(site_url_prefix: &str, entry_uri: &str) -> String {
+pub(crate) fn prefix_site_url(site_url_prefix: &str, entry_uri: &str) -> String {
     let normalized_prefix = normalize_uri(site_url_prefix);
     let normalized_uri = normalize_uri(entry_uri);
     if normalized_prefix == "/" {
@@ -698,7 +698,7 @@ fn prefix_site_url(site_url_prefix: &str, entry_uri: &str) -> String {
     }
 }
 
-fn nav_url_matches_path(url: &str, site_url_prefix: &str, matched_path: &str) -> bool {
+pub(crate) fn nav_url_matches_path(url: &str, site_url_prefix: &str, matched_path: &str) -> bool {
     let trimmed = url.trim();
     if !trimmed.starts_with('/') || trimmed.starts_with("//") {
         return false;
@@ -712,13 +712,18 @@ fn nav_url_matches_path(url: &str, site_url_prefix: &str, matched_path: &str) ->
 
     let normalized_prefix = normalize_uri(site_url_prefix);
     if normalized_prefix != "/" {
-        if normalized_url == normalized_prefix && normalized_matched == "/" {
-            return true;
-        }
-        if let Some(rest) = normalized_url.strip_prefix(&normalized_prefix)
-            && rest.starts_with('/')
-            && normalize_uri(rest) == normalized_matched
-        {
+        let strip_prefix = |p: &str| -> String {
+            if p == normalized_prefix {
+                "/".to_owned()
+            } else if let Some(rest) = p.strip_prefix(&normalized_prefix)
+                && rest.starts_with('/')
+            {
+                normalize_uri(rest)
+            } else {
+                p.to_owned()
+            }
+        };
+        if strip_prefix(&normalized_url) == strip_prefix(&normalized_matched) {
             return true;
         }
     }

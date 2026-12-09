@@ -385,7 +385,7 @@ impl TemplateError {
 /// recursion limits, custom filters/functions, `compile_check_all()`, and hot reload.
 #[derive(Clone)]
 pub struct TemplateEngine {
-    env: Arc<RwLock<Environment<'static>>>,
+    env: Arc<RwLock<Arc<Environment<'static>>>>,
     templates_root: PathBuf,
     config: TemplateEngineConfig,
 }
@@ -423,7 +423,7 @@ impl TemplateEngine {
 
         let env = build_environment(&normalized_root, &config);
         Ok(Self {
-            env: Arc::new(RwLock::new(env)),
+            env: Arc::new(RwLock::new(Arc::new(env))),
             templates_root: normalized_root,
             config,
         })
@@ -474,8 +474,14 @@ impl TemplateEngine {
             });
         }
 
-        let guard = self.env.read().map_err(|_| TemplateError::LockPoisoned)?;
-        let tmpl = guard
+        // Clone the `Arc<Environment>` and release the `RwLock` read guard BEFORE rendering
+        // so slow renders or re-entrant `render_with_graph` calls can never contend with or
+        // deadlock against `reload()` acquiring the write lock.
+        let env = {
+            let guard = self.env.read().map_err(|_| TemplateError::LockPoisoned)?;
+            Arc::clone(&guard)
+        };
+        let tmpl = env
             .get_template(name)
             .map_err(|source| TemplateError::Render {
                 template: name.to_owned(),
@@ -503,7 +509,7 @@ impl TemplateEngine {
     /// Rebuilds the internal MiniJinja [`Environment`] from scratch and swaps it atomically
     /// under the write lock so template edits on disk take effect immediately.
     pub fn reload(&self) -> Result<(), TemplateError> {
-        let fresh_env = build_environment(&self.templates_root, &self.config);
+        let fresh_env = Arc::new(build_environment(&self.templates_root, &self.config));
         let mut guard = self.env.write().map_err(|_| TemplateError::LockPoisoned)?;
         *guard = fresh_env;
         Ok(())
@@ -754,6 +760,8 @@ fn has_windows_drive_prefix(raw: &str) -> bool {
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
+const MAX_TEMPLATE_WALK_DEPTH: usize = 64;
+
 fn discover_template_names(root: &Path) -> Result<Vec<String>, TemplateError> {
     if !root.exists() {
         return Ok(Vec::new());
@@ -774,16 +782,30 @@ fn discover_template_names(root: &Path) -> Result<Vec<String>, TemplateError> {
     }
 
     let mut out = Vec::new();
-    walk_template_dir(&canonical_root, &canonical_root, &mut out)?;
+    let mut visited_dirs = std::collections::HashSet::new();
+    visited_dirs.insert(canonical_root.clone());
+    walk_template_dir(&canonical_root, &canonical_root, 0, &mut visited_dirs, &mut out)?;
     out.sort();
+    out.dedup();
     Ok(out)
 }
 
 fn walk_template_dir(
     canonical_root: &Path,
     dir: &Path,
+    depth: usize,
+    visited_dirs: &mut std::collections::HashSet<PathBuf>,
     out: &mut Vec<String>,
 ) -> Result<(), TemplateError> {
+    if depth >= MAX_TEMPLATE_WALK_DEPTH {
+        tracing::warn!(
+            dir = %dir.display(),
+            max_depth = MAX_TEMPLATE_WALK_DEPTH,
+            "skipping deeply nested template directory"
+        );
+        return Ok(());
+    }
+
     let entries = std::fs::read_dir(dir).map_err(|source| TemplateError::Io {
         path: dir.to_path_buf(),
         source,
@@ -822,7 +844,11 @@ fn walk_template_dir(
         };
 
         if meta.is_dir() {
-            walk_template_dir(canonical_root, safe.as_path(), out)?;
+            // Guard against cyclic or duplicate in-sandbox directory symlinks.
+            let canon_dir = safe.as_path().to_path_buf();
+            if visited_dirs.insert(canon_dir.clone()) {
+                walk_template_dir(canonical_root, &canon_dir, depth + 1, visited_dirs, out)?;
+            }
         } else if meta.is_file() && validate_template_name(&rel_posix).is_ok() {
             out.push(rel_posix);
         }
@@ -1123,8 +1149,17 @@ fn run_template_watcher_loop(
                         should_reload = true;
                         break;
                     }
+                    let is_remove_or_rename = matches!(
+                        debounced.event.kind,
+                        EventKind::Remove(_)
+                            | EventKind::Modify(notify::event::ModifyKind::Name(_))
+                    );
                     for path in &debounced.event.paths {
-                        if is_relevant_template_watch_path(path, &canonical_root) {
+                        if is_relevant_template_watch_path(
+                            path,
+                            &canonical_root,
+                            is_remove_or_rename,
+                        ) {
                             should_reload = true;
                             break;
                         }
@@ -1158,7 +1193,11 @@ fn run_template_watcher_loop(
     }
 }
 
-fn is_relevant_template_watch_path(path: &Path, canonical_root: &Path) -> bool {
+fn is_relevant_template_watch_path(
+    path: &Path,
+    canonical_root: &Path,
+    is_remove_or_rename: bool,
+) -> bool {
     // Handle direct prefix match, canonicalized existing path, or deleted file under canonical parent
     // (needed on macOS where `/var` -> `/private/var`).
     let rel_buf = if let Ok(stripped) = path.strip_prefix(canonical_root) {
@@ -1201,12 +1240,15 @@ fn is_relevant_template_watch_path(path: &Path, canonical_root: &Path) -> bool {
         return false;
     }
 
-    // Reload on any allowed template extension OR directory creation/removal.
+    // Reload on any allowed template extension, existing directory, or removed/renamed extensionless
+    // directory (which no longer exists on disk so `path.is_dir()` would return `false`).
     let ext = filename
         .rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase())
         .unwrap_or_default();
-    ALLOWED_TEMPLATE_EXTENSIONS.contains(&ext.as_str()) || path.is_dir()
+    ALLOWED_TEMPLATE_EXTENSIONS.contains(&ext.as_str())
+        || path.is_dir()
+        || (is_remove_or_rename && ext.is_empty())
 }
 
 #[cfg(test)]
@@ -1751,5 +1793,94 @@ mod tests {
         .unwrap();
         assert!(strict.render_template("missing.html", context! {}).is_err());
         assert!(strict.render_template("if_missing.html", context! {}).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compile_check_all_terminates_cleanly_on_in_sandbox_directory_symlink_cycle() {
+        let dir = TempDir::new().unwrap();
+        let tpl_dir = dir.path().join("templates");
+        let sub_dir = tpl_dir.join("sub");
+        fs::create_dir_all(&sub_dir).unwrap();
+        fs::write(tpl_dir.join("ok.html"), "<p>OK</p>").unwrap();
+        std::os::unix::fs::symlink(&tpl_dir, sub_dir.join("loop")).unwrap();
+
+        let engine = TemplateEngine::new(&tpl_dir).unwrap();
+        let errors = engine.compile_check_all();
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+    }
+
+    #[tokio::test]
+    async fn lazy_entry_hides_draft_relations_inherits_undeclared_origin_fields_and_blocks_system_key_fallback() {
+        let dir = TempDir::new().unwrap();
+        let tpl_dir = dir.path().join("templates");
+        fs::create_dir_all(&tpl_dir).unwrap();
+        fs::write(
+            tpl_dir.join("check.html"),
+            "REL:{% for r in entry.related %}{{ r.id }},{% endfor %}|EXT:{{ entry.extra_origin }}|RAW_EXT:{{ entry.raw.extra_origin }}|PUB:{{ published_at }}",
+        )
+        .unwrap();
+
+        let base_graph = build_rich_graph(dir.path()).await;
+        let mut graph = (*base_graph).clone();
+        let now = Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap();
+
+        // Add an undeclared field on `art_en` and a draft related entry on `art_fr`.
+        let draft_rel = Arc::new(Entry {
+            id: "draft_rel".to_owned(),
+            collection: "articles".to_owned(),
+            blueprint: "article".to_owned(),
+            site: "en".to_owned(),
+            origin_id: None,
+            slug: "secret-rel".to_owned(),
+            uri: Some("/articles/secret-rel".to_owned()),
+            status: EntryStatus::Draft,
+            published_at: None,
+            updated_at: now,
+            updated_by: None,
+            data: IndexMap::from([("title".to_owned(), FieldValue::String("Secret".to_owned()))]),
+            body_markdown: None,
+            source_path: PathBuf::from("content/collections/articles/draft_rel.md"),
+            content_hash: "draft_rel".to_owned(),
+        });
+        graph.entries_by_id.insert(draft_rel.id.clone(), draft_rel);
+
+        let mut en_clone = (*graph.entries_by_id["art_en"]).clone();
+        en_clone.data.insert(
+            "extra_origin".to_owned(),
+            FieldValue::String("inherited-val".to_owned()),
+        );
+        en_clone.data.insert(
+            "related".to_owned(),
+            FieldValue::List(vec![
+                FieldValue::String("draft_rel".to_owned()),
+                FieldValue::String("auth_en".to_owned()),
+            ]),
+        );
+        graph.entries_by_id.insert(en_clone.id.clone(), Arc::new(en_clone));
+
+        let mut fr_clone = (*graph.entries_by_id["art_fr"]).clone();
+        fr_clone.published_at = None;
+        graph.entries_by_id.insert(fr_clone.id.clone(), Arc::new(fr_clone));
+        graph.rebuild_indexes_and_validation();
+        let graph = Arc::new(graph);
+
+        let lazy_fr = Arc::new(LazyEntry::new(
+            Arc::clone(&graph),
+            graph.entry("art_fr").unwrap().clone(),
+        ));
+        let mut base = IndexMap::new();
+        base.insert("published_at".to_owned(), Value::from("1999-01-01T00:00:00Z"));
+        let ctx = Value::from_object(LazyCascadeContext::new(base, Some(lazy_fr)));
+
+        let engine = TemplateEngine::new(&tpl_dir).unwrap();
+        let public_scope = RenderScope::new(Arc::clone(&graph), "fr", "/fr/bonjour").with_now(now);
+        let out = engine
+            .render_with_graph("check.html", ctx, public_scope)
+            .unwrap();
+
+        // `draft_rel` must be omitted from public renders; undeclared `extra_origin` inherited via origin_id;
+        // unset `published_at` must NOT inherit ancestor/base `1999-01-01`.
+        assert_eq!(out, "REL:auth_en,|EXT:inherited-val|RAW_EXT:inherited-val|PUB:");
     }
 }
