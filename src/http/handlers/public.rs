@@ -20,19 +20,24 @@ use hmac::{Hmac, KeyInit, Mac};
 use indexmap::IndexMap;
 use laravel::container::Inject;
 use laravel::http::header::{
-    ALLOW, CACHE_CONTROL, CONTENT_TYPE, ETAG, HOST, HeaderName, HeaderValue, IF_NONE_MATCH,
+    ALLOW, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ETAG, HeaderName, HeaderValue,
     X_CONTENT_TYPE_OPTIONS,
 };
 use laravel::http::{IntoResponse, Method, Request, Response, StatusCode};
-use minijinja::value::{Enumerator, Object, ObjectRepr};
-use minijinja::{Error as MiniJinjaError, ErrorKind as MiniJinjaErrorKind, State as MiniJinjaState, Value as MiniJinjaValue};
+use minijinja::Value as MiniJinjaValue;
 use sha2::Sha256;
 use stoke_core::augment::Augmenter;
 use stoke_core::models::Entry;
 use stoke_core::store::{ContentGraph, normalize_uri};
-use stoke_templates::{CascadeRequest, DataCascade, LazyCascadeContext, LazyEntry, RenderScope, RouteMatch};
+use stoke_templates::{
+    CascadeRequest, DataCascade, LazyCascadeContext, LazyEntry, RenderScope, RouteMatch, SiteRouter,
+};
 
+use crate::http::handlers::http_utils::{extract_host, if_none_match_matches};
 use crate::state::{AppState, PreviewOverlay};
+
+/// Default `Cache-Control` directive for public cache-validatable HTML responses carrying `ETag`.
+const PUBLIC_HTML_CACHE_CONTROL: &str = "public, max-age=0, must-revalidate";
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -297,7 +302,8 @@ pub async fn resolve(state: Inject<AppState>, request: Request) -> Response {
         &cascade_req,
         preview_token.as_deref(),
         now,
-    );
+    )
+    .await;
 
     match &resolved.route_match {
         RouteMatch::NotFound { .. } => render_not_found_response(
@@ -319,7 +325,7 @@ struct ResolvedRequestContext {
     is_preview: bool,
 }
 
-fn resolve_request_context(
+async fn resolve_request_context(
     state: &AppState,
     base_graph: &Arc<ContentGraph>,
     cascade_req: &CascadeRequest,
@@ -346,7 +352,7 @@ fn resolve_request_context(
     if let Some(token_id) = verify_preview_overlay_token(state.signing_key(), token, now) {
         if let Some(overlay) = state.preview_store.get(token_id, now)
             && let Some(resolved_overlay) =
-                try_resolve_overlay(state, base_graph, cascade_req, &overlay, now)
+                try_resolve_overlay(state, base_graph, cascade_req, &overlay, now).await
         {
             return resolved_overlay;
         }
@@ -407,22 +413,49 @@ fn resolve_request_context(
     }
 }
 
-fn try_resolve_overlay(
+async fn try_resolve_overlay(
     state: &AppState,
     base_graph: &Arc<ContentGraph>,
     cascade_req: &CascadeRequest,
     overlay: &PreviewOverlay,
     now: DateTime<Utc>,
 ) -> Option<ResolvedRequestContext> {
+    // O(1) scope pre-check BEFORE cloning any ContentGraph so out-of-scope requests carrying a
+    // valid preview token cannot amplify CPU/memory load on the server.
+    let (req_site, req_local_path) =
+        SiteRouter::resolve_site(base_graph, &cascade_req.host, &cascade_req.path);
+    let normalized_req_path = normalize_uri(&req_local_path);
+
     if let Some(overlay_entry) = &overlay.entry {
-        let (overlaid_graph, effective_uri) =
-            apply_preview_overlay_to_graph(base_graph, overlay_entry, overlay.uri.as_deref());
         let allowed_site = overlay
             .site
             .as_deref()
             .unwrap_or(overlay_entry.site.as_str());
-        let allowed_uri = effective_uri?;
+        if req_site.handle != allowed_site {
+            return None;
+        }
 
+        let expected_uri = base_graph
+            .compute_preview_uri(overlay_entry)
+            .or_else(|| overlay.uri.as_deref().map(normalize_uri))?;
+        if normalized_req_path != expected_uri {
+            return None;
+        }
+
+        // Offload the targeted single-entry graph clone + index patch to the blocking pool
+        // (zero full-repository re-validation on every preview render).
+        let graph_for_overlay = Arc::clone(base_graph);
+        let entry_for_overlay = Arc::clone(overlay_entry);
+        let explicit_uri = overlay.uri.clone();
+        let (overlaid_graph, effective_uri) = tokio::task::spawn_blocking(move || {
+            let (patched, uri) = graph_for_overlay
+                .with_transient_entry_overlay(entry_for_overlay, explicit_uri.as_deref());
+            (Arc::new(patched), uri)
+        })
+        .await
+        .ok()?;
+
+        let allowed_uri = effective_uri?;
         let candidate_match = state.site_router.resolve_request_at(
             &overlaid_graph,
             &cascade_req.host,
@@ -448,6 +481,9 @@ fn try_resolve_overlay(
     // Overlay without a replacement entry still requires explicit `(site, uri)` scope.
     let allowed_site = overlay.site.as_deref()?;
     let allowed_uri = normalize_uri(overlay.uri.as_deref()?);
+    if req_site.handle != allowed_site || normalized_req_path != allowed_uri {
+        return None;
+    }
 
     let candidate_match = state.site_router.resolve_request_at(
         base_graph,
@@ -469,47 +505,6 @@ fn try_resolve_overlay(
     }
 
     None
-}
-
-fn apply_preview_overlay_to_graph(
-    base_graph: &ContentGraph,
-    overlay_entry: &Arc<Entry>,
-    explicit_uri: Option<&str>,
-) -> (Arc<ContentGraph>, Option<String>) {
-    let mut cloned = base_graph.clone();
-    cloned
-        .entries_by_id
-        .insert(overlay_entry.id.clone(), Arc::clone(overlay_entry));
-    cloned.rebuild_indexes_and_validation();
-
-    let computed_uri = cloned
-        .entries_by_id
-        .get(&overlay_entry.id)
-        .and_then(|entry| entry.uri.as_deref())
-        .map(normalize_uri);
-
-    let effective_uri = match computed_uri {
-        Some(uri) => {
-            cloned.entries_by_uri.insert(
-                (overlay_entry.site.clone(), uri.clone()),
-                overlay_entry.id.clone(),
-            );
-            Some(uri)
-        }
-        None => explicit_uri.map(|raw_uri| {
-            let norm = normalize_uri(raw_uri);
-            if let Some(entry_arc) = cloned.entries_by_id.get_mut(&overlay_entry.id) {
-                Arc::make_mut(entry_arc).uri = Some(norm.clone());
-            }
-            cloned.entries_by_uri.insert(
-                (overlay_entry.site.clone(), norm.clone()),
-                overlay_entry.id.clone(),
-            );
-            norm
-        }),
-    };
-
-    (Arc::new(cloned), effective_uri)
 }
 
 fn render_matched_response(
@@ -539,14 +534,6 @@ fn render_matched_response(
     };
 
     let augmenter = Augmenter::new(&resolved.graph);
-    let cascade = DataCascade::assemble_with_options(
-        &augmenter,
-        &resolved.route_match,
-        cascade_req,
-        resolved.include_drafts,
-        now,
-    );
-
     let lazy_entry = match &resolved.route_match {
         RouteMatch::Entry { entry, .. } => Some(Arc::new(LazyEntry::new(
             Arc::clone(&resolved.graph),
@@ -555,7 +542,30 @@ fn render_matched_response(
         _ => None,
     };
 
-    let mut base_vars = cascade_to_minijinja_map(&cascade);
+    // Skip eager Layer 6 entry augmentation whenever `LazyEntry` handles field hydration on demand.
+    let cascade = if lazy_entry.is_some() {
+        DataCascade::assemble_lazy_base_with_options(
+            &augmenter,
+            &resolved.route_match,
+            cascade_req,
+            resolved.include_drafts,
+            now,
+        )
+    } else {
+        DataCascade::assemble_with_options(
+            &augmenter,
+            &resolved.route_match,
+            cascade_req,
+            resolved.include_drafts,
+            now,
+        )
+    };
+
+    let mut base_vars: IndexMap<String, MiniJinjaValue> = cascade
+        .variables()
+        .iter()
+        .map(|(k, v)| (k.clone(), MiniJinjaValue::from_serialize(v)))
+        .collect();
     base_vars.insert(
         "is_preview".to_owned(),
         MiniJinjaValue::from(resolved.is_preview),
@@ -605,10 +615,15 @@ fn render_matched_response(
         if let Ok(etag_hdr) = HeaderValue::from_str(&quoted_etag) {
             headers.insert(ETAG, etag_hdr);
         }
+        headers.insert(
+            CACHE_CONTROL,
+            HeaderValue::from_static(PUBLIC_HTML_CACHE_CONTROL),
+        );
         headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
         return resp;
     }
 
+    let body_len = html.len();
     let mut resp = if is_head {
         StatusCode::OK.into_response()
     } else {
@@ -619,6 +634,9 @@ fn render_matched_response(
         CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
+    if is_head && let Ok(len_hdr) = HeaderValue::from_str(&body_len.to_string()) {
+        headers.insert(CONTENT_LENGTH, len_hdr);
+    }
     if let Ok(etag_hdr) = HeaderValue::from_str(&quoted_etag) {
         headers.insert(ETAG, etag_hdr);
     }
@@ -631,6 +649,11 @@ fn render_matched_response(
         headers.insert(
             HEADER_X_ROBOTS_TAG,
             HeaderValue::from_static("noindex, nofollow"),
+        );
+    } else {
+        headers.insert(
+            CACHE_CONTROL,
+            HeaderValue::from_static(PUBLIC_HTML_CACHE_CONTROL),
         );
     }
     resp
@@ -711,7 +734,11 @@ fn render_error_template(
     let augmenter = Augmenter::new(base_graph);
     let cascade =
         DataCascade::assemble_with_options(&augmenter, route_match, cascade_req, false, now);
-    let mut base_vars = cascade_to_minijinja_map(&cascade);
+    let mut base_vars: IndexMap<String, MiniJinjaValue> = cascade
+        .variables()
+        .iter()
+        .map(|(k, v)| (k.clone(), MiniJinjaValue::from_serialize(v)))
+        .collect();
     base_vars.insert("http_status".to_owned(), MiniJinjaValue::from(http_status));
     base_vars.insert("seo_noindex".to_owned(), MiniJinjaValue::from(true));
     base_vars.insert("is_preview".to_owned(), MiniJinjaValue::from(false));
@@ -744,6 +771,7 @@ fn render_error_template(
 }
 
 fn build_error_html_response(status: StatusCode, html: String, is_head: bool) -> Response {
+    let body_len = html.len();
     let mut resp = if is_head {
         status.into_response()
     } else {
@@ -754,6 +782,9 @@ fn build_error_html_response(status: StatusCode, html: String, is_head: bool) ->
         CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
+    if is_head && let Ok(len_hdr) = HeaderValue::from_str(&body_len.to_string()) {
+        headers.insert(CONTENT_LENGTH, len_hdr);
+    }
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(
         HEADER_X_ROBOTS_TAG,
@@ -780,120 +811,6 @@ fn select_existing_template<'a>(state: &AppState, candidates: &'a [String]) -> O
         .iter()
         .map(String::as_str)
         .find(|cand| state.templates.has_template(cand))
-}
-
-/// Dual-purpose MiniJinja `Object` wrapping a Data Cascade namespace map (`collection`,
-/// `taxonomy`, `nav`) so templates can both read its properties (`{{ collection.title }}`,
-/// `{{ nav.main }}`) and call the identically named built-in global query function
-/// (`collection("articles")`, `taxonomy("tags")`, `nav("main")`) without context shadowing.
-#[derive(Debug)]
-struct CallableCascadeMap {
-    global_name: &'static str,
-    inner: MiniJinjaValue,
-}
-
-impl Object for CallableCascadeMap {
-    fn repr(self: &Arc<Self>) -> ObjectRepr {
-        ObjectRepr::Map
-    }
-
-    fn is_true(self: &Arc<Self>) -> bool {
-        self.inner.is_true()
-    }
-
-    fn get_value(self: &Arc<Self>, key: &MiniJinjaValue) -> Option<MiniJinjaValue> {
-        self.inner
-            .get_item(key)
-            .ok()
-            .filter(|v| !v.is_undefined())
-    }
-
-    fn enumerate(self: &Arc<Self>) -> Enumerator {
-        match self.inner.try_iter() {
-            Ok(iter) => Enumerator::Values(iter.collect()),
-            Err(_) => Enumerator::Empty,
-        }
-    }
-
-    fn call(
-        self: &Arc<Self>,
-        state: &MiniJinjaState<'_, '_>,
-        args: &[MiniJinjaValue],
-    ) -> Result<MiniJinjaValue, MiniJinjaError> {
-        let Some((_, global_fn)) = state
-            .env()
-            .globals()
-            .find(|(name, _)| *name == self.global_name)
-        else {
-            return Err(MiniJinjaError::new(
-                MiniJinjaErrorKind::InvalidOperation,
-                format!("global function '{}' is not registered", self.global_name),
-            ));
-        };
-        global_fn.call(state, args)
-    }
-}
-
-fn cascade_to_minijinja_map(cascade: &DataCascade) -> IndexMap<String, MiniJinjaValue> {
-    cascade
-        .variables()
-        .iter()
-        .map(|(k, v)| {
-            let mj_val = MiniJinjaValue::from_serialize(v);
-            let wrapped = match k.as_str() {
-                "collection" => MiniJinjaValue::from_object(CallableCascadeMap {
-                    global_name: "collection",
-                    inner: mj_val,
-                }),
-                "taxonomy" => MiniJinjaValue::from_object(CallableCascadeMap {
-                    global_name: "taxonomy",
-                    inner: mj_val,
-                }),
-                "nav" => MiniJinjaValue::from_object(CallableCascadeMap {
-                    global_name: "nav",
-                    inner: mj_val,
-                }),
-                _ => mj_val,
-            };
-            (k.clone(), wrapped)
-        })
-        .collect()
-}
-
-fn extract_host(request: &Request) -> &str {
-    request
-        .headers()
-        .get(HOST)
-        .and_then(|v| v.to_str().ok())
-        .or_else(|| request.uri().authority().map(|a| a.as_str()))
-        .unwrap_or("")
-}
-
-fn if_none_match_matches(request: &Request, current_etag_unquoted: &str) -> bool {
-    for header_val in request.headers().get_all(IF_NONE_MATCH) {
-        let Ok(raw) = header_val.to_str() else {
-            continue;
-        };
-        for candidate in raw.split(',') {
-            let trimmed = candidate.trim();
-            if trimmed == "*" {
-                return true;
-            }
-            let stripped = trimmed
-                .strip_prefix("W/")
-                .or_else(|| trimmed.strip_prefix("w/"))
-                .unwrap_or(trimmed)
-                .trim();
-            let unquoted = stripped
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .unwrap_or(stripped);
-            if !unquoted.is_empty() && unquoted == current_etag_unquoted {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 #[cfg(test)]

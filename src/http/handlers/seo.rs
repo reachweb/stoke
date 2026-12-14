@@ -1,62 +1,98 @@
-//! Stateless SEO HTTP handlers (`/sitemap.xml`, `/robots.txt`, `/rss/{collection_xml}`) (`T2.7`).
+//! Stateless SEO HTTP handlers (`/sitemap.xml`, `/robots.txt`, `/rss/{collection_xml}`,
+//! and `/{site_prefix}/rss/{collection_xml}`) (`T2.7`).
 //!
 //! Designed for stateless registration under `routing.routes(...)` (zero session, zero CSRF,
 //! zero Inertia JS overhead):
-//! - `GET /sitemap.xml` — generation-keyed cached XML sitemap with BLAKE3 `ETag` & `304`.
-//! - `GET /robots.txt` — dynamic `robots.txt` reflecting `config.brand.cp_prefix` & default site.
-//! - `GET /rss/{collection_xml}` — RSS 2.0 feed for dated collections enforcing the `.xml` suffix
-//!   in-handler per `laravel-rust v0.1.5` segment-tail parameter rules (`R0.1`).
+//! - `GET /sitemap.xml` — host-scoped, generation- & schedule-aware cached XML sitemap with
+//!   BLAKE3 `ETag` & `304 Not Modified`.
+//! - `GET /robots.txt` — dynamic `robots.txt` reflecting `config.brand.cp_prefix` & request host.
+//! - `GET /rss/{collection_xml}` and `GET /{site_prefix}/rss/{collection_xml}` — RSS 2.0 feeds
+//!   for dated collections enforcing the `.xml` suffix in-handler per `laravel-rust v0.1.5`
+//!   segment-tail parameter rules (`R0.1`).
 
 use std::sync::Arc;
 
-use chrono::Utc;
+use chrono::{Duration, Utc};
 use laravel::container::Inject;
 use laravel::http::header::{
-    CACHE_CONTROL, CONTENT_TYPE, ETAG, HOST, HeaderValue, IF_NONE_MATCH, X_CONTENT_TYPE_OPTIONS,
+    CACHE_CONTROL, CONTENT_TYPE, ETAG, HeaderValue, X_CONTENT_TYPE_OPTIONS,
 };
 use laravel::http::{IntoResponse, Request, Response, StatusCode};
 use laravel::routing::Params;
-use stoke_core::store::ContentGraph;
-use stoke_templates::seo::{generate_robots_txt, generate_rss_xml, generate_sitemap_xml};
+use stoke_core::store::{ContentGraph, normalize_uri};
+use stoke_templates::normalize_host;
+use stoke_templates::seo::{
+    generate_robots_txt_for_host, generate_rss_xml, generate_sitemap_xml_for_host,
+    next_sitemap_scheduled_publish_at,
+};
 
+use crate::http::handlers::http_utils::{extract_host, if_none_match_matches};
+use crate::http::handlers::public;
 use crate::state::{AppState, CachedSitemap};
 
 const SITEMAP_CACHE_CONTROL: &str = "public, max-age=300";
+const SITEMAP_CACHE_TTL_SECS: i64 = 300;
+const MAX_CACHED_SITEMAP_HOSTS: usize = 64;
 const ROBOTS_CACHE_CONTROL: &str = "public, max-age=3600";
 const RSS_CACHE_CONTROL: &str = "public, max-age=300";
 
 /// Stateless HTTP handler for `GET /sitemap.xml`.
 ///
 /// Loads the lock-free [`ContentGraph`] snapshot, serves from [`AppState::sitemap_cache`] keyed
-/// by `graph.generation` (rebuilding XML + strong BLAKE3 `ETag` on miss), honors `If-None-Match`
-/// with `304 Not Modified`, and sets `application/xml; charset=utf-8` + `nosniff`.
+/// by `(normalized_host, graph.generation)` with automatic expiry on both TTL (300s) and the
+/// earliest future scheduled `published_at`, honors `If-None-Match` with `304 Not Modified`, and
+/// sets `application/xml; charset=utf-8` + `nosniff`.
 pub async fn sitemap(state: Inject<AppState>, request: Request) -> Response {
+    let now = Utc::now();
     let graph = state.content_store.load();
+    let raw_host = extract_host(&request);
+    let normalized_host = normalize_host(raw_host);
+
+    // Bucket cache key by normalized host when it matches a configured site, else `"*"`.
+    let matched_host_opt = (!normalized_host.is_empty()
+        && graph.config.sites.iter().any(|s| {
+            let configured = normalize_host(&s.url);
+            !configured.is_empty() && configured == normalized_host
+        }))
+    .then_some(normalized_host.as_str());
+    let cache_key = matched_host_opt.unwrap_or("*");
 
     let (xml, etag) = {
         let cached_hit = state
             .sitemap_cache
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .filter(|entry| entry.generation == graph.generation)
+            .get(cache_key)
+            .filter(|entry| entry.generation == graph.generation && now < entry.expires_at)
             .map(|entry| (Arc::clone(&entry.xml), Arc::clone(&entry.etag)));
 
         if let Some(hit) = cached_hit {
             hit
         } else {
-            let generated = Arc::new(generate_sitemap_xml(&graph, Utc::now()));
+            let generated = Arc::new(generate_sitemap_xml_for_host(&graph, matched_host_opt, now));
             let digest = blake3::hash(generated.as_bytes()).to_hex();
             let etag: Arc<str> = Arc::from(digest.as_str());
+            let ttl_expiry = now + Duration::seconds(SITEMAP_CACHE_TTL_SECS);
+            let expires_at = next_sitemap_scheduled_publish_at(&graph, now)
+                .map_or(ttl_expiry, |next_pub| next_pub.min(ttl_expiry));
+
             let mut guard = state
                 .sitemap_cache
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *guard = Some(CachedSitemap {
-                generation: graph.generation,
-                xml: Arc::clone(&generated),
-                etag: Arc::clone(&etag),
-            });
+            guard.retain(|_, v| v.generation == graph.generation && v.expires_at > now);
+            if guard.len() >= MAX_CACHED_SITEMAP_HOSTS && !guard.contains_key(cache_key) {
+                guard.clear();
+            }
+            guard.insert(
+                cache_key.to_owned(),
+                CachedSitemap {
+                    generation: graph.generation,
+                    expires_at,
+                    xml: Arc::clone(&generated),
+                    etag: Arc::clone(&etag),
+                },
+            );
             (generated, etag)
         }
     };
@@ -82,10 +118,12 @@ pub async fn sitemap(state: Inject<AppState>, request: Request) -> Response {
 
 /// Stateless HTTP handler for `GET /robots.txt`.
 ///
-/// Dynamically reflects `config.brand.cp_prefix` and the configured default site's `Sitemap:` URL.
-pub async fn robots(state: Inject<AppState>) -> Response {
+/// Dynamically reflects `config.brand.cp_prefix` and the request host's matching site `Sitemap:`
+/// URL (falling back to the configured default site).
+pub async fn robots(state: Inject<AppState>, request: Request) -> Response {
     let config = state.content_store.config();
-    let body = generate_robots_txt(&config);
+    let host = extract_host(&request);
+    let body = generate_robots_txt_for_host(&config, (!host.is_empty()).then_some(host));
 
     let mut resp = (StatusCode::OK, body).into_response();
     let headers = resp.headers_mut();
@@ -108,6 +146,43 @@ pub async fn rss(
     state: Inject<AppState>,
     request: Request,
 ) -> Response {
+    let graph = state.content_store.load();
+    let site_handle = resolve_site_handle_from_request(&graph, &request, None);
+    render_rss_response(&graph, &collection_xml, site_handle.as_deref(), &request)
+}
+
+/// Stateless HTTP handler for prefix-scoped multi-site feeds (`GET /{site_prefix}/rss/{collection_xml}`).
+///
+/// If `/{site_prefix}` matches a configured non-root `SiteConfig::url_prefix` (e.g. `/fr`),
+/// serves that site's dated RSS 2.0 feed (enforcing `.xml` suffix). Otherwise transparently
+/// delegates to [`public::resolve`] so regular CMS pages under `/{segment}/rss/...` are never
+/// shadowed.
+pub async fn rss_prefixed(
+    Params((site_prefix, collection_xml)): Params<(String, String)>,
+    state: Inject<AppState>,
+    request: Request,
+) -> Response {
+    let graph = state.content_store.load();
+    let normalized_prefix = normalize_uri(&format!("/{site_prefix}"));
+    if let Some(site_handle) =
+        resolve_site_handle_from_request(&graph, &request, Some(&normalized_prefix))
+    {
+        return render_rss_response(&graph, &collection_xml, Some(&site_handle), &request);
+    }
+
+    public::resolve(state, request).await
+}
+
+// =============================================================================
+// Internal HTTP Helpers
+// =============================================================================
+
+fn render_rss_response(
+    graph: &ContentGraph,
+    collection_xml: &str,
+    site_handle: Option<&str>,
+    request: &Request,
+) -> Response {
     let Some(collection_handle) = collection_xml.strip_suffix(".xml") else {
         return not_found_response();
     };
@@ -115,11 +190,7 @@ pub async fn rss(
         return not_found_response();
     }
 
-    let graph = state.content_store.load();
-    let site_handle = resolve_site_handle_from_request(&graph, &request);
-
-    let Some(xml) = generate_rss_xml(&graph, collection_handle, site_handle.as_deref(), Utc::now())
-    else {
+    let Some(xml) = generate_rss_xml(graph, collection_handle, site_handle, Utc::now()) else {
         return not_found_response();
     };
 
@@ -127,7 +198,7 @@ pub async fn rss(
     let clean_etag = digest.as_str();
     let quoted_etag = format!("\"{clean_etag}\"");
 
-    if if_none_match_matches(&request, clean_etag) {
+    if if_none_match_matches(request, clean_etag) {
         return not_modified_response(&quoted_etag, RSS_CACHE_CONTROL);
     }
 
@@ -145,10 +216,6 @@ pub async fn rss(
     resp
 }
 
-// =============================================================================
-// Internal HTTP Helpers
-// =============================================================================
-
 fn is_safe_collection_handle(handle: &str) -> bool {
     !handle.is_empty()
         && handle.len() <= 64
@@ -157,14 +224,35 @@ fn is_safe_collection_handle(handle: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-fn resolve_site_handle_from_request(graph: &ContentGraph, request: &Request) -> Option<String> {
-    let raw_host = request
-        .headers()
-        .get(HOST)
-        .and_then(|v| v.to_str().ok())
-        .or_else(|| request.uri().host())?;
+fn resolve_site_handle_from_request(
+    graph: &ContentGraph,
+    request: &Request,
+    required_prefix: Option<&str>,
+) -> Option<String> {
+    let req_host = normalize_host(extract_host(request));
 
-    let req_host = normalize_host(raw_host);
+    if let Some(prefix) = required_prefix {
+        // Match sites whose normalized `url_prefix` equals `prefix` (non-root), preferring host match.
+        let mut matches: Vec<(usize, bool, &stoke_core::config::SiteConfig)> = graph
+            .config
+            .sites
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| normalize_uri(&s.url_prefix) == prefix && prefix != "/")
+            .map(|(idx, s)| {
+                let host_matches = !req_host.is_empty() && normalize_host(&s.url) == req_host;
+                (idx, host_matches, s)
+            })
+            .collect();
+
+        if matches.is_empty() {
+            return None;
+        }
+        // Prefer matching host, then default site, then declaration order.
+        matches.sort_by_key(|(idx, host_matches, s)| (!*host_matches, !s.default, *idx));
+        return matches.first().map(|(_, _, s)| s.handle.clone());
+    }
+
     if req_host.is_empty() {
         return None;
     }
@@ -193,39 +281,6 @@ fn resolve_site_handle_from_request(graph: &ContentGraph, request: &Request) -> 
     matches.first().map(|(_, s)| s.handle.clone())
 }
 
-fn normalize_host(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let without_scheme = trimmed
-        .split_once("://")
-        .map_or(trimmed, |(_, rest)| rest);
-    let authority = without_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("");
-    let host_port = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, rest)| rest);
-
-    let host_only = if let Some(bracketed) = host_port.strip_prefix('[') {
-        bracketed
-            .split_once(']')
-            .map_or(host_port, |(ipv6, _)| ipv6)
-    } else if let Some((h, port)) = host_port.rsplit_once(':') {
-        if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
-            h
-        } else {
-            host_port
-        }
-    } else {
-        host_port
-    };
-
-    host_only.trim_end_matches('.').to_ascii_lowercase()
-}
-
 fn not_modified_response(quoted_etag: &str, cache_control: &'static str) -> Response {
     let mut resp = StatusCode::NOT_MODIFIED.into_response();
     let headers = resp.headers_mut();
@@ -246,31 +301,4 @@ fn not_found_response() -> Response {
     );
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     resp
-}
-
-fn if_none_match_matches(request: &Request, current_etag_unquoted: &str) -> bool {
-    for header_val in request.headers().get_all(IF_NONE_MATCH) {
-        let Ok(raw) = header_val.to_str() else {
-            continue;
-        };
-        for candidate in raw.split(',') {
-            let trimmed = candidate.trim();
-            if trimmed == "*" {
-                return true;
-            }
-            let stripped = trimmed
-                .strip_prefix("W/")
-                .or_else(|| trimmed.strip_prefix("w/"))
-                .unwrap_or(trimmed)
-                .trim();
-            let unquoted = stripped
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .unwrap_or(stripped);
-            if !unquoted.is_empty() && unquoted == current_etag_unquoted {
-                return true;
-            }
-        }
-    }
-    false
 }

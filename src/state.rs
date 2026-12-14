@@ -11,7 +11,7 @@ use laravel::config::{Config, Env};
 use stoke_core::config::{ConfigError, MediaConfig, MediaFit, StokeConfig};
 use stoke_core::fs::SafePath;
 use stoke_core::models::Entry;
-use stoke_core::store::ContentStore;
+use stoke_core::store::{ContentStore, StoreError};
 use stoke_media::{
     DEFAULT_TRANSFORM_QUALITY, ImageTransformer, LocalMediaDisk, MAX_SIDECAR_BYTES, MediaService,
     OutputFormat, TransformParams, parse_sidecar_yaml, preset_url, sidecar_path_for,
@@ -109,11 +109,14 @@ impl PreviewOverlayStore {
     }
 }
 
-/// Generation-keyed cached XML response (used for `/sitemap.xml`).
+/// Generation- and time-bounded cached XML response (used per-host for `/sitemap.xml`).
 #[derive(Debug, Clone)]
 pub struct CachedSitemap {
     /// [`stoke_core::store::ContentGraph::generation`] this XML payload was built from.
     pub generation: u64,
+    /// UTC timestamp after which this cached entry must be rebuilt (capped at TTL and the
+    /// earliest scheduled future `published_at` timestamp).
+    pub expires_at: DateTime<Utc>,
     /// Rendered XML body.
     pub xml: Arc<String>,
     /// Unquoted BLAKE3 ETag digest for `If-None-Match` conditional requests.
@@ -123,24 +126,33 @@ pub struct CachedSitemap {
 /// Opens a [`ContentStore`] synchronously in a dedicated current-thread Tokio runtime so
 /// synchronous `ServiceProvider::register` and unit/integration test constructors never deadlock
 /// or panic when already running inside a single-threaded or multi-threaded Tokio runtime.
-fn open_content_store_sync(root_dir: PathBuf, config: StokeConfig) -> Arc<ContentStore> {
+fn try_open_content_store_sync(
+    root_dir: PathBuf,
+    config: StokeConfig,
+) -> Result<Arc<ContentStore>, StoreError> {
     let handle = std::thread::Builder::new()
         .name("stoke-content-store-init".to_owned())
         .spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("failed to build Tokio runtime for ContentStore initialization");
+                .map_err(|source| StoreError::Io {
+                    path: root_dir.clone(),
+                    source,
+                })?;
             rt.block_on(ContentStore::open(root_dir, config))
         })
-        .expect("failed to spawn thread for ContentStore initialization");
+        .map_err(|source| StoreError::Io {
+            path: PathBuf::from("."),
+            source,
+        })?;
 
-    let store = handle
-        .join()
-        .expect("ContentStore initialization thread panicked")
-        .unwrap_or_else(|err| panic!("failed to initialize Stoke ContentStore: {err}"));
+    let store = handle.join().map_err(|_| StoreError::Io {
+        path: PathBuf::from("."),
+        source: std::io::Error::other("ContentStore initialization thread panicked"),
+    })??;
 
-    Arc::new(store)
+    Ok(Arc::new(store))
 }
 
 /// Generates a 256-bit cryptographically random per-process key (used only in local/testing
@@ -476,8 +488,8 @@ pub struct AppState {
     pub media_transform_state: MediaTransformState,
     /// CMS-owned MiniJinja template engine wired with [`SignedMediaUrlResolver`].
     pub templates: Arc<TemplateEngine>,
-    /// Generation-keyed in-memory cache for `/sitemap.xml` responses.
-    pub sitemap_cache: Arc<RwLock<Option<CachedSitemap>>>,
+    /// Generation- and host-keyed in-memory cache for `/sitemap.xml` responses.
+    pub sitemap_cache: Arc<RwLock<HashMap<String, CachedSitemap>>>,
 }
 
 impl AppState {
@@ -503,12 +515,25 @@ impl AppState {
         Self::from_config_with_signing_key(root_dir, config, signing_key)
     }
 
-    /// Build application state with an explicit HMAC-SHA256 media signing key.
+    /// Build application state with an explicit HMAC-SHA256 media signing key, panicking if
+    /// [`ContentStore`] or [`TemplateEngine`] initialization fails.
     pub fn from_config_with_signing_key(
         root_dir: impl Into<PathBuf>,
         config: StokeConfig,
         signing_key: Arc<[u8]>,
     ) -> Self {
+        Self::try_from_config_with_signing_key(root_dir, config, signing_key).unwrap_or_else(
+            |err| panic!("failed to initialize Stoke AppState: {err}"),
+        )
+    }
+
+    /// Fallible constructor for [`AppState`] used by `StokeCoreProvider` so initialization errors
+    /// propagate cleanly through `ServiceProvider::boot` rather than panicking at startup.
+    pub fn try_from_config_with_signing_key(
+        root_dir: impl Into<PathBuf>,
+        config: StokeConfig,
+        signing_key: Arc<[u8]>,
+    ) -> Result<Self, String> {
         let root_dir = root_dir.into();
         let brand_name: Arc<str> = Arc::from(config.brand.name.as_str());
 
@@ -543,17 +568,16 @@ impl AppState {
         let template_config = TemplateEngineConfig::default().with_media_resolver(media_resolver);
         let templates = Arc::new(
             TemplateEngine::with_config(root_dir.join("templates"), template_config)
-                .unwrap_or_else(|err| {
-                    panic!("failed to initialize Stoke template engine: {err}");
-                }),
+                .map_err(|err| format!("failed to initialize Stoke template engine: {err}"))?,
         );
 
-        let content_store = open_content_store_sync(root_dir.clone(), config.clone());
+        let content_store = try_open_content_store_sync(root_dir.clone(), config.clone())
+            .map_err(|err| format!("failed to initialize Stoke ContentStore: {err}"))?;
         let site_router = Arc::new(SiteRouter::new());
         let preview_store = Arc::new(PreviewOverlayStore::new());
-        let sitemap_cache = Arc::new(RwLock::new(None));
+        let sitemap_cache = Arc::new(RwLock::new(HashMap::new()));
 
-        Self {
+        Ok(Self {
             root_dir: Arc::new(root_dir),
             config: Arc::new(config),
             brand_name,
@@ -565,7 +589,7 @@ impl AppState {
             media_transform_state,
             templates,
             sitemap_cache,
-        }
+        })
     }
 
     /// Build application state with an explicit workspace root directory and brand name (tests).

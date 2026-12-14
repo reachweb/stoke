@@ -308,6 +308,10 @@ async fn renders_homepage_entry_collection_archive_and_taxonomy_term_with_etag_3
         "published public entry should not emit X-Robots-Tag: noindex"
     );
 
+    assert_eq!(
+        entry.header("cache-control"),
+        Some("public, max-age=0, must-revalidate")
+    );
     let etag = entry
         .header("etag")
         .expect("200 HTML response must include strong ETag")
@@ -328,6 +332,10 @@ async fn renders_homepage_entry_collection_archive_and_taxonomy_term_with_etag_3
         .await;
     not_mod.assert_not_modified();
     assert_eq!(not_mod.header("etag"), Some(etag.as_str()));
+    assert_eq!(
+        not_mod.header("cache-control"),
+        Some("public, max-age=0, must-revalidate")
+    );
     assert!(not_mod.text().is_empty());
 
     // Weak `W/"..."` and multi-tag comma-separated `If-None-Match` -> 304 Not Modified
@@ -364,6 +372,16 @@ async fn renders_homepage_entry_collection_archive_and_taxonomy_term_with_etag_3
     assert_eq!(
         head_resp.header("content-type"),
         Some("text/html; charset=utf-8")
+    );
+    let expected_len = entry.text().len().to_string();
+    assert_eq!(
+        head_resp.header("content-length"),
+        Some(expected_len.as_str()),
+        "HEAD response must report Content-Length matching GET body length"
+    );
+    assert_eq!(
+        head_resp.header("cache-control"),
+        Some("public, max-age=0, must-revalidate")
     );
     assert_eq!(head_resp.header("etag"), Some(etag.as_str()));
     assert_eq!(head_resp.header("x-content-type-options"), Some("nosniff"));

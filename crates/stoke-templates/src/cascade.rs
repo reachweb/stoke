@@ -214,6 +214,34 @@ impl DataCascade {
         include_drafts: bool,
         now: DateTime<Utc>,
     ) -> Self {
+        Self::assemble_internal(augmenter, resolved, request, include_drafts, now, true)
+    }
+
+    /// Assembles Layers 1–5 and Layer 7 of the Data Cascade without running eager Layer 6 entry
+    /// augmentation (`augmenter.augment(entry)`).
+    ///
+    /// Intended for callers pairing the base cascade with [`crate::lazy_entry::LazyCascadeContext`]
+    /// and [`crate::lazy_entry::LazyEntry`] so entry fields, Markdown, and relations hydrate
+    /// strictly on demand without paying double augmentation cost on every public page request.
+    #[must_use]
+    pub fn assemble_lazy_base_with_options(
+        augmenter: &Augmenter<'_>,
+        resolved: &RouteMatch,
+        request: &CascadeRequest,
+        include_drafts: bool,
+        now: DateTime<Utc>,
+    ) -> Self {
+        Self::assemble_internal(augmenter, resolved, request, include_drafts, now, false)
+    }
+
+    fn assemble_internal(
+        augmenter: &Augmenter<'_>,
+        resolved: &RouteMatch,
+        request: &CascadeRequest,
+        include_drafts: bool,
+        now: DateTime<Utc>,
+        include_entry_layer: bool,
+    ) -> Self {
         let graph = augmenter.graph;
         let site = resolved.site();
         let site_chain = graph.resolve_site_fallback_chain(&site.handle);
@@ -361,28 +389,30 @@ impl DataCascade {
             }
             variables.insert("ancestors".to_owned(), Value::Array(ancestor_values));
 
-            // Layer 6: Augmented `entry`
-            let augmented = augmenter.augment(entry);
-            let raw_map = build_resolved_raw_entry_map(graph, entry, &augmented);
-            let entry_val = build_augmented_entry_value(&augmented, Some(raw_map));
-            variables.insert("entry".to_owned(), entry_val);
+            // Layer 6: Augmented `entry` (skipped when caller pairs base cascade with `LazyEntry`).
+            if include_entry_layer {
+                let augmented = augmenter.augment(entry);
+                let raw_map = build_resolved_raw_entry_map(graph, entry, &augmented);
+                let entry_val = build_augmented_entry_value(&augmented, Some(raw_map));
+                variables.insert("entry".to_owned(), entry_val);
 
-            // Promote augmented entry fields to top-level (overriding globals, collection
-            // defaults, and ancestor values). Skip `AugmentedValue::Null` unless explicitly
-            // present in `entry.data` so unset optional blueprint fields preserve inherited
-            // cascade defaults.
-            for (k, aug_val) in &augmented.fields {
-                if is_protected_namespace_key(k) {
-                    continue;
+                // Promote augmented entry fields to top-level (overriding globals, collection
+                // defaults, and ancestor values). Skip `AugmentedValue::Null` unless explicitly
+                // present in `entry.data` so unset optional blueprint fields preserve inherited
+                // cascade defaults.
+                for (k, aug_val) in &augmented.fields {
+                    if is_protected_namespace_key(k) {
+                        continue;
+                    }
+                    if matches!(aug_val, AugmentedValue::Null) && !entry.data.contains_key(k) {
+                        continue;
+                    }
+                    promote_safe_field(&mut variables, k, augmented_value_to_json(aug_val));
                 }
-                if matches!(aug_val, AugmentedValue::Null) && !entry.data.contains_key(k) {
-                    continue;
-                }
-                promote_safe_field(&mut variables, k, augmented_value_to_json(aug_val));
+
+                // Promote core entry metadata to top-level.
+                promote_core_entry_metadata(&mut variables, &augmented);
             }
-
-            // Promote core entry metadata to top-level.
-            promote_core_entry_metadata(&mut variables, &augmented);
         }
 
         // ---------------------------------------------------------------------

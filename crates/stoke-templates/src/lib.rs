@@ -23,11 +23,13 @@ pub use functions::{MAX_BLOCK_RENDER_DEPTH, is_valid_block_handle};
 pub use lazy_entry::{LazyCascadeContext, LazyEntry, LazyEntrySummary, LazyRawEntry};
 pub use router::{
     CustomRoute, RouteMatch, SiteRouter, entry_template_candidates,
-    entry_template_candidates_in_graph, select_template,
+    entry_template_candidates_in_graph, normalize_host, select_template,
 };
 pub use seo::{
-    escape_html_attr, escape_xml, format_og_locale, generate_robots_txt, generate_rss_xml,
-    generate_sitemap_xml, normalize_bcp47_locale, serialize_json_ld_safe,
+    escape_html_attr, escape_xml, format_og_locale, generate_robots_txt,
+    generate_robots_txt_for_host, generate_rss_xml, generate_sitemap_xml,
+    generate_sitemap_xml_for_host, next_sitemap_scheduled_publish_at, normalize_bcp47_locale,
+    serialize_json_ld_safe,
 };
 
 /// Crate version identifier for diagnostics.

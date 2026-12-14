@@ -276,6 +276,95 @@ impl ContentGraph {
         Ok(graph)
     }
 
+    /// Computes the normalized URI for an unsaved preview [`Entry`] overlay in O(1) without
+    /// cloning or re-validating the graph.
+    #[must_use]
+    pub fn compute_preview_uri(&self, entry: &Entry) -> Option<String> {
+        if let Some(uri) = entry.uri.as_deref().filter(|u| !u.trim().is_empty()) {
+            return Some(normalize_uri(uri));
+        }
+        let col = self.collections.get(&entry.collection)?;
+        let pattern = col.route.as_deref()?;
+        let parent_uri = self
+            .tree_meta_by_entry_id
+            .get(&entry.id)
+            .and_then(|meta| meta.parent_id.as_deref())
+            .and_then(|pid| self.tree_meta_by_entry_id.get(pid))
+            .map(|pm| pm.resolved_uri.as_str())
+            .unwrap_or("");
+        Some(substitute_entry_route(pattern, entry, parent_uri))
+    }
+
+    /// Returns a cloned [`ContentGraph`] with a single transient in-memory [`Entry`] overlaid
+    /// into its entry/URI/collection/slug indexes without touching disk or running full-repo
+    /// re-validation.
+    #[must_use]
+    pub fn with_transient_entry_overlay(
+        &self,
+        overlay_entry: Arc<Entry>,
+        explicit_uri: Option<&str>,
+    ) -> (Self, Option<String>) {
+        let effective_uri = self
+            .compute_preview_uri(&overlay_entry)
+            .or_else(|| explicit_uri.map(normalize_uri));
+
+        let mut cloned = self.clone();
+
+        // Remove stale URI/collection mappings if an existing entry with this ID moved.
+        if let Some(prev) = cloned.entries_by_id.get(&overlay_entry.id).cloned() {
+            if let Some(prev_uri) = prev.uri.as_deref() {
+                let prev_key = (prev.site.clone(), normalize_uri(prev_uri));
+                if cloned.entries_by_uri.get(&prev_key).map(String::as_str)
+                    == Some(overlay_entry.id.as_str())
+                {
+                    cloned.entries_by_uri.remove(&prev_key);
+                }
+            }
+            if prev.collection != overlay_entry.collection
+                && let Some(ids) = cloned.entries_by_collection.get_mut(&prev.collection)
+            {
+                ids.retain(|id| id != &overlay_entry.id);
+            }
+        }
+
+        let mut updated = (*overlay_entry).clone();
+        updated.uri = effective_uri.clone();
+        let entry_arc = Arc::new(updated);
+
+        cloned
+            .entries_by_id
+            .insert(entry_arc.id.clone(), Arc::clone(&entry_arc));
+
+        if let Some(ref uri) = effective_uri {
+            cloned
+                .entries_by_uri
+                .insert((entry_arc.site.clone(), uri.clone()), entry_arc.id.clone());
+        }
+
+        let col_ids = cloned
+            .entries_by_collection
+            .entry(entry_arc.collection.clone())
+            .or_default();
+        if !col_ids.iter().any(|id| id == &entry_arc.id) {
+            col_ids.push(entry_arc.id.clone());
+        }
+
+        cloned.entries_by_slug.insert(
+            (
+                entry_arc.site.clone(),
+                entry_arc.collection.clone(),
+                entry_arc.slug.clone(),
+            ),
+            entry_arc.id.clone(),
+        );
+        cloned.entries_by_site_slug.insert(
+            (entry_arc.site.clone(), entry_arc.slug.clone()),
+            entry_arc.id.clone(),
+        );
+
+        (cloned, effective_uri)
+    }
+
     /// Recomputes Tier-2 coercions, tree metadata, URIs, secondary indexes, backlinks,
     /// and full project + lineage validation diagnostics in place.
     ///

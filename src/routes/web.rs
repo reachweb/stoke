@@ -12,13 +12,14 @@ use crate::http::middleware::inertia::HandleInertiaRequests;
 /// Register stateless public site routes (zero session, zero CSRF, zero Inertia JS).
 ///
 /// Mounted inside `routing.routes(...)` in [`crate::app::configure_with_root`]:
-/// - `/sitemap.xml`, `/robots.txt`, `/rss/{collection_xml}` (SEO dynamic endpoints)
+/// - `/sitemap.xml`, `/robots.txt`, `/rss/{collection_xml}`, `/{site_prefix}/rss/{collection_xml}` (SEO dynamic endpoints)
 /// - `/img/custom/{*path}` and `/img/{preset}/{*path}` (signed/preset media transforms)
 /// - `.fallback(public::resolve)` (catch-all zero-JS MiniJinja public page delivery)
 pub fn public_routes(route: &mut Router) {
     route.get("/sitemap.xml", seo::sitemap);
     route.get("/robots.txt", seo::robots);
     route.get("/rss/{collection_xml}", seo::rss);
+    route.get("/{site_prefix}/rss/{collection_xml}", seo::rss_prefixed);
     route.get(
         "/img/custom/{*path}",
         async |Params(path): Params<String>, state: Inject<MediaTransformState>, request: Request| {

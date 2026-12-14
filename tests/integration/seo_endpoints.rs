@@ -193,6 +193,8 @@ Hallo aus Deutschland.
                 route.get("/sitemap.xml", seo::sitemap);
                 route.get("/robots.txt", seo::robots);
                 route.get("/rss/{collection_xml}", seo::rss);
+                route.get("/{site_prefix}/rss/{collection_xml}", seo::rss_prefixed);
+                route.fallback(app::http::handlers::public::resolve);
             });
         })
         .create();
@@ -277,6 +279,48 @@ async fn sitemap_xml_returns_valid_xml_honors_etag_304_and_invalidates_on_genera
     let new_etag = refreshed.header("etag").expect("new ETag").to_owned();
     assert_ne!(new_etag, etag);
     assert!(refreshed.text().contains("https://example.com/articles/fresh-release"));
+
+    // Host-scoped sitemap (`Host: de.example.com`) lists only `de.example.com` `<loc>` URLs
+    // while keeping cross-host `<xhtml:link>` alternates; `Host: example.com` lists `example.com`.
+    let de_sitemap = app
+        .get("/sitemap.xml")
+        .header("host", "de.example.com")
+        .await;
+    de_sitemap.assert_ok();
+    let de_xml = de_sitemap.text();
+    assert!(de_xml.contains("<loc>https://de.example.com/articles/rust-magazin</loc>"));
+    assert!(!de_xml.contains("<loc>https://example.com/"));
+
+    let en_sitemap = app
+        .get("/sitemap.xml")
+        .header("host", "example.com")
+        .await;
+    en_sitemap.assert_ok();
+    let en_xml = en_sitemap.text();
+    assert!(en_xml.contains("<loc>https://example.com/articles/rust-cms</loc>"));
+    assert!(en_xml.contains("<loc>https://example.com/fr/articles/cms-rust</loc>"));
+    assert!(!en_xml.contains("<loc>https://de.example.com/"));
+
+    // Simulate scheduled publication expiry: backdating `expires_at` forces cache rebuild without
+    // bumping `ContentGraph::generation`.
+    {
+        let mut cache = state.sitemap_cache.write().unwrap();
+        let entry = cache.get_mut("example.com").expect("cached example.com sitemap");
+        entry.expires_at = Utc::now() - chrono::Duration::seconds(1);
+    }
+    let after_expiry = app
+        .get("/sitemap.xml")
+        .header("host", "example.com")
+        .await;
+    after_expiry.assert_ok();
+    {
+        let cache = state.sitemap_cache.read().unwrap();
+        let entry = cache.get("example.com").expect("rebuilt example.com sitemap");
+        assert!(
+            entry.expires_at > Utc::now(),
+            "expired sitemap cache entry must refresh expires_at on next request"
+        );
+    }
 }
 
 #[tokio::test]
@@ -300,6 +344,18 @@ async fn robots_txt_reflects_custom_cp_prefix_and_is_stateless() {
     assert!(body.contains("Disallow: /api/\n"));
     assert!(body.contains("Allow: /img/\n"));
     assert!(body.contains("Sitemap: https://example.com/sitemap.xml\n"));
+
+    // Secondary domain `Host: de.example.com` advertises its own sitemap origin.
+    let de_robots = app
+        .get("/robots.txt")
+        .header("host", "de.example.com")
+        .await;
+    de_robots.assert_ok();
+    assert!(
+        de_robots
+            .text()
+            .contains("Sitemap: https://de.example.com/sitemap.xml\n")
+    );
 }
 
 #[tokio::test]
@@ -368,6 +424,41 @@ async fn rss_endpoint_enforces_xml_suffix_dated_collections_host_routing_and_eta
     assert!(de_xml.contains("<title>Deutsches Rust Magazin</title>"));
     assert!(de_xml.contains("https://de.example.com/rss/articles.xml"));
     assert!(!de_xml.contains("Building a Rust CMS"));
+
+    // Prefix-scoped multi-site RSS feed (`/fr/rss/articles.xml`) resolves to the French site.
+    let fr_resp = app
+        .get("/fr/rss/articles.xml")
+        .header("host", "example.com")
+        .await;
+    fr_resp.assert_ok();
+    assert_eq!(
+        fr_resp.header("content-type"),
+        Some("application/rss+xml; charset=utf-8")
+    );
+    let fr_xml = fr_resp.text();
+    assert!(fr_xml.contains("<title>Journal Stoke — Articles</title>"));
+    assert!(fr_xml.contains(
+        "<atom:link href=\"https://example.com/fr/rss/articles.xml\" rel=\"self\" type=\"application/rss+xml\" />"
+    ));
+    assert!(fr_xml.contains("<title>Construire un CMS Rust</title>"));
+    assert!(!fr_xml.contains("Building a Rust CMS"));
+
+    // Prefix-scoped RSS still enforces `.xml` suffix (`404` without `.xml`).
+    app.get("/fr/rss/articles")
+        .header("host", "example.com")
+        .await
+        .assert_not_found();
+
+    // Non-site prefix under `/{segment}/rss/{file}` delegates cleanly to `public::resolve` (HTML 404).
+    let non_site = app.get("/docs/rss/guide").await;
+    non_site.assert_not_found();
+    assert!(
+        non_site
+            .header("content-type")
+            .unwrap_or("")
+            .contains("text/html"),
+        "non-site prefix should fall through to public::resolve HTML 404"
+    );
 }
 
 #[tokio::test]

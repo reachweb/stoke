@@ -14,11 +14,13 @@ use crate::state::{AppState, resolve_media_signing_key_from_config};
 
 /// Service provider that resolves the media HMAC signing key AFTER `laravel-rust` loads `.env`
 /// (ensuring `STOKE_MEDIA_SIGNING_KEY` and `APP_KEY` from `.env` are honored and failing closed
-/// outside `local`/`testing` environments).
+/// outside `local`/`testing` environments) and propagates [`AppState`] initialization errors
+/// cleanly through [`ServiceProvider::boot`] instead of panicking.
 struct StokeCoreProvider {
     root_dir: PathBuf,
     stoke_config: StokeConfig,
     resolved_key: Arc<OnceLock<Result<Arc<[u8]>, String>>>,
+    init_error: Arc<OnceLock<String>>,
 }
 
 impl StokeCoreProvider {
@@ -27,6 +29,7 @@ impl StokeCoreProvider {
             root_dir,
             stoke_config,
             resolved_key: Arc::new(OnceLock::new()),
+            init_error: Arc::new(OnceLock::new()),
         }
     }
 }
@@ -42,18 +45,27 @@ impl ServiceProvider for StokeCoreProvider {
             Some(Ok(key)) => Arc::clone(key),
             _ => Arc::from(&[][..]),
         };
-        let state = AppState::from_config_with_signing_key(
+        app.instance(self.stoke_config.clone());
+        match AppState::try_from_config_with_signing_key(
             self.root_dir.clone(),
             self.stoke_config.clone(),
             signing_key,
-        );
-        app.instance(self.stoke_config.clone());
-        app.instance(state.media_transform_state.clone());
-        app.instance(state);
+        ) {
+            Ok(state) => {
+                app.instance(state.media_transform_state.clone());
+                app.instance(state);
+            }
+            Err(err) => {
+                let _ = self.init_error.set(err);
+            }
+        }
     }
 
     async fn boot(&self, _app: &Container) -> laravel::Result<()> {
         if let Some(Err(msg)) = self.resolved_key.get() {
+            return Err(std::io::Error::other(msg.clone()).into());
+        }
+        if let Some(msg) = self.init_error.get() {
             return Err(std::io::Error::other(msg.clone()).into());
         }
         Ok(())

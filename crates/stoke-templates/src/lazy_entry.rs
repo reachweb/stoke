@@ -20,6 +20,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use chrono::SecondsFormat;
 use indexmap::IndexMap;
 use minijinja::value::{Enumerator, Object, ObjectRepr, Value};
+use minijinja::{Error as MiniJinjaError, ErrorKind as MiniJinjaErrorKind, State as MiniJinjaState};
 use serde_json::Value as JsonValue;
 
 use stoke_core::augment::{
@@ -1248,6 +1249,81 @@ impl Object for LazyEntrySummary {
 // LazyCascadeContext (Lazy Top-Level Field Promotion)
 // =============================================================================
 
+/// Dual-purpose MiniJinja `Object` wrapping a Data Cascade namespace map (`collection`,
+/// `taxonomy`, `nav`) so templates can both read its properties (`{{ collection.title }}`,
+/// `{{ nav.main }}`) and call the identically named built-in global query function
+/// (`collection("articles")`, `taxonomy("tags")`, `nav("main")`) without context shadowing.
+#[derive(Debug)]
+struct CallableCascadeMap {
+    global_name: &'static str,
+    inner: Value,
+}
+
+impl Object for CallableCascadeMap {
+    fn repr(self: &Arc<Self>) -> ObjectRepr {
+        ObjectRepr::Map
+    }
+
+    fn is_true(self: &Arc<Self>) -> bool {
+        self.inner.is_true()
+    }
+
+    fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
+        self.inner
+            .get_item(key)
+            .ok()
+            .filter(|v| !v.is_undefined())
+    }
+
+    fn enumerate(self: &Arc<Self>) -> Enumerator {
+        match self.inner.try_iter() {
+            Ok(iter) => Enumerator::Values(iter.collect()),
+            Err(_) => Enumerator::Empty,
+        }
+    }
+
+    fn call(
+        self: &Arc<Self>,
+        state: &MiniJinjaState<'_, '_>,
+        args: &[Value],
+    ) -> Result<Value, MiniJinjaError> {
+        let Some((_, global_fn)) = state
+            .env()
+            .globals()
+            .find(|(name, _)| *name == self.global_name)
+        else {
+            return Err(MiniJinjaError::new(
+                MiniJinjaErrorKind::InvalidOperation,
+                format!("global function '{}' is not registered", self.global_name),
+            ));
+        };
+        global_fn.call(state, args)
+    }
+}
+
+fn wrap_callable_cascade_namespaces(base: IndexMap<String, Value>) -> IndexMap<String, Value> {
+    base.into_iter()
+        .map(|(k, v)| {
+            let wrapped = match k.as_str() {
+                "collection" => Value::from_object(CallableCascadeMap {
+                    global_name: "collection",
+                    inner: v,
+                }),
+                "taxonomy" => Value::from_object(CallableCascadeMap {
+                    global_name: "taxonomy",
+                    inner: v,
+                }),
+                "nav" => Value::from_object(CallableCascadeMap {
+                    global_name: "nav",
+                    inner: v,
+                }),
+                _ => v,
+            };
+            (k, wrapped)
+        })
+        .collect()
+}
+
 /// Lazy MiniJinja root context combining a base [`IndexMap<String, Value>`] Data Cascade with
 /// an optional [`Arc<LazyEntry>`] so promoted `entry.*` fields stay lazy without triggering
 /// eager augmentation or MiniJinja's `#[serde(flatten)]` + `VALUE_HANDLE_MARKER` pitfall.
@@ -1268,9 +1344,16 @@ pub struct LazyCascadeContext {
 
 impl LazyCascadeContext {
     /// Creates a [`LazyCascadeContext`] wrapping base cascade variables and an optional [`LazyEntry`].
+    ///
+    /// Automatically wraps `"collection"`, `"taxonomy"`, and `"nav"` cascade namespaces so templates
+    /// can both read their map properties (`{{ collection.title }}`) and invoke the identically
+    /// named global query functions (`collection("articles")`, `taxonomy("tags")`, `nav("main")`).
     #[must_use]
-    pub const fn new(base: IndexMap<String, Value>, entry: Option<Arc<LazyEntry>>) -> Self {
-        Self { base, entry }
+    pub fn new(base: IndexMap<String, Value>, entry: Option<Arc<LazyEntry>>) -> Self {
+        Self {
+            base: wrap_callable_cascade_namespaces(base),
+            entry,
+        }
     }
 
     /// Creates a [`LazyCascadeContext`] from an existing [`DataCascade`] and an optional [`LazyEntry`].
@@ -1281,7 +1364,7 @@ impl LazyCascadeContext {
             .iter()
             .map(|(k, v)| (k.clone(), Value::from_serialize(v)))
             .collect();
-        Self { base, entry }
+        Self::new(base, entry)
     }
 
     /// Returns the base cascade variable map.

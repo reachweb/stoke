@@ -281,6 +281,14 @@ impl SiteRouter {
         &self.custom_routes
     }
 
+    /// Resolves only the active [`SiteConfig`] and site-local normalized path for `(host, path)`
+    /// without scanning entries, archives, or custom routes.
+    #[must_use]
+    pub fn resolve_site(graph: &ContentGraph, host: &str, path: &str) -> (SiteConfig, String) {
+        let normalized_path = normalize_request_path(path);
+        resolve_site_and_local_path(graph, host, &normalized_path)
+    }
+
     /// Resolves `(host, path)` against `graph` using `Utc::now()` for publication visibility.
     #[must_use]
     pub fn resolve(
@@ -570,7 +578,7 @@ pub(crate) fn normalize_safe_template_path(raw: &str) -> Option<String> {
 
 /// Normalizes a request `Host` header value (lowercase, strips optional scheme and `:port`).
 #[must_use]
-pub(crate) fn normalize_host(raw: &str) -> String {
+pub fn normalize_host(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();

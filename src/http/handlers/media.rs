@@ -9,11 +9,13 @@ use std::sync::Arc;
 
 use laravel::container::Inject;
 use laravel::http::header::{
-    CACHE_CONTROL, CONTENT_TYPE, ETAG, HeaderName, HeaderValue, IF_NONE_MATCH, RETRY_AFTER,
+    CACHE_CONTROL, CONTENT_TYPE, ETAG, HeaderName, HeaderValue, RETRY_AFTER,
     X_CONTENT_TYPE_OPTIONS,
 };
 use laravel::http::{IntoResponse, Request, Response, StatusCode};
 use stoke_media::{ImageTransformer, TransformError, TransformParams, verify_transform};
+
+use crate::http::handlers::http_utils::if_none_match_matches;
 
 const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 const HEADER_IMAGE_CACHE: HeaderName = HeaderName::from_static("x-image-cache");
@@ -179,34 +181,6 @@ fn error_response(status: StatusCode, message: &str) -> Response {
     );
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     resp
-}
-
-fn if_none_match_matches(request: &Request, current_etag_unquoted: &str) -> bool {
-    for header_val in request.headers().get_all(IF_NONE_MATCH) {
-        let Ok(raw) = header_val.to_str() else {
-            continue;
-        };
-        for candidate in raw.split(',') {
-            let trimmed = candidate.trim();
-            if trimmed == "*" {
-                return true;
-            }
-            // Strip optional weak validator prefix (`W/` or `w/`) and surrounding quotes.
-            let stripped = trimmed
-                .strip_prefix("W/")
-                .or_else(|| trimmed.strip_prefix("w/"))
-                .unwrap_or(trimmed)
-                .trim();
-            let unquoted = stripped
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .unwrap_or(stripped);
-            if !unquoted.is_empty() && unquoted == current_etag_unquoted {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 fn decode_query_pairs(raw_query: &str) -> Result<Vec<(String, String)>, String> {
