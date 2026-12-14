@@ -1,24 +1,147 @@
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
+use chrono::{DateTime, Utc};
 use laravel::config::app::Environment;
 use laravel::config::{Config, Env};
 use stoke_core::config::{ConfigError, MediaConfig, MediaFit, StokeConfig};
 use stoke_core::fs::SafePath;
+use stoke_core::models::Entry;
+use stoke_core::store::ContentStore;
 use stoke_media::{
     DEFAULT_TRANSFORM_QUALITY, ImageTransformer, LocalMediaDisk, MAX_SIDECAR_BYTES, MediaService,
     OutputFormat, TransformParams, parse_sidecar_yaml, preset_url, sidecar_path_for,
     signed_custom_url,
 };
 use stoke_templates::{
-    ImageTransformRequest, MediaUrlResolver, ResolvedImageMeta, TemplateEngine,
+    ImageTransformRequest, MediaUrlResolver, ResolvedImageMeta, SiteRouter, TemplateEngine,
     TemplateEngineConfig,
 };
 
 use crate::http::handlers::media::MediaTransformState;
+
+/// Maximum number of concurrent transient draft preview overlays retained in memory.
+const MAX_PREVIEW_OVERLAYS: usize = 1024;
+
+/// Transient in-memory draft preview overlay stored in [`PreviewOverlayStore`].
+///
+/// Never touches disk or mutates the live `ArcSwap<ContentGraph>` inside [`ContentStore`].
+#[derive(Debug, Clone)]
+pub struct PreviewOverlay {
+    /// Unique preview session token identifier.
+    pub token_id: String,
+    /// Optional site handle scope (defaults to the overlay entry's site when present).
+    pub site: Option<String>,
+    /// Optional normalized URI this preview token authorizes.
+    pub uri: Option<String>,
+    /// Optional transient in-memory [`Entry`] merged into a cloned graph during preview renders.
+    pub entry: Option<Arc<Entry>>,
+    /// UTC expiration timestamp after which this overlay is invalid.
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Thread-safe, bounded in-memory registry of transient draft preview overlays.
+#[derive(Debug, Default)]
+pub struct PreviewOverlayStore {
+    overlays: RwLock<HashMap<String, PreviewOverlay>>,
+}
+
+impl PreviewOverlayStore {
+    /// Creates an empty [`PreviewOverlayStore`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inserts or replaces a transient preview overlay, pruning expired records and bounding memory.
+    pub fn insert(&self, overlay: PreviewOverlay) {
+        let now = Utc::now();
+        let mut guard = self
+            .overlays
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|_, existing| existing.expires_at > now);
+        if guard.len() >= MAX_PREVIEW_OVERLAYS
+            && !guard.contains_key(&overlay.token_id)
+            && let Some(evict_key) = guard
+                .iter()
+                .min_by_key(|(_, item)| item.expires_at)
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&evict_key);
+        }
+        guard.insert(overlay.token_id.clone(), overlay);
+    }
+
+    /// Looks up a non-expired [`PreviewOverlay`] by `token_id` at `now`.
+    #[must_use]
+    pub fn get(&self, token_id: &str, now: DateTime<Utc>) -> Option<PreviewOverlay> {
+        let guard = self
+            .overlays
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .get(token_id)
+            .filter(|overlay| overlay.expires_at > now)
+            .cloned()
+    }
+
+    /// Removes and returns a stored preview overlay by `token_id`.
+    pub fn remove(&self, token_id: &str) -> Option<PreviewOverlay> {
+        let mut guard = self
+            .overlays
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove(token_id)
+    }
+
+    /// Removes all stored preview overlays.
+    pub fn clear(&self) {
+        let mut guard = self
+            .overlays
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.clear();
+    }
+}
+
+/// Generation-keyed cached XML response (used for `/sitemap.xml`).
+#[derive(Debug, Clone)]
+pub struct CachedSitemap {
+    /// [`stoke_core::store::ContentGraph::generation`] this XML payload was built from.
+    pub generation: u64,
+    /// Rendered XML body.
+    pub xml: Arc<String>,
+    /// Unquoted BLAKE3 ETag digest for `If-None-Match` conditional requests.
+    pub etag: Arc<str>,
+}
+
+/// Opens a [`ContentStore`] synchronously in a dedicated current-thread Tokio runtime so
+/// synchronous `ServiceProvider::register` and unit/integration test constructors never deadlock
+/// or panic when already running inside a single-threaded or multi-threaded Tokio runtime.
+fn open_content_store_sync(root_dir: PathBuf, config: StokeConfig) -> Arc<ContentStore> {
+    let handle = std::thread::Builder::new()
+        .name("stoke-content-store-init".to_owned())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("failed to build Tokio runtime for ContentStore initialization");
+            rt.block_on(ContentStore::open(root_dir, config))
+        })
+        .expect("failed to spawn thread for ContentStore initialization");
+
+    let store = handle
+        .join()
+        .expect("ContentStore initialization thread panicked")
+        .unwrap_or_else(|err| panic!("failed to initialize Stoke ContentStore: {err}"));
+
+    Arc::new(store)
+}
 
 /// Generates a 256-bit cryptographically random per-process key (used only in local/testing
 /// environments when neither `STOKE_MEDIA_SIGNING_KEY` nor `APP_KEY` is configured).
@@ -339,6 +462,12 @@ pub struct AppState {
     pub config: Arc<StokeConfig>,
     /// Brand name synced from `config.brand.name`.
     pub brand_name: Arc<str>,
+    /// Lock-free in-memory flat-file content store (`ArcSwap<ContentGraph>`).
+    pub content_store: Arc<ContentStore>,
+    /// Multi-site URI pattern router for stateless public delivery.
+    pub site_router: Arc<SiteRouter>,
+    /// In-memory transient draft preview overlay registry (zero disk writes).
+    pub preview_store: Arc<PreviewOverlayStore>,
     /// Asset storage and sidecar metadata service.
     pub media_service: Arc<MediaService>,
     /// On-the-fly responsive image transform & BLAKE3 disk cache pipeline.
@@ -347,6 +476,8 @@ pub struct AppState {
     pub media_transform_state: MediaTransformState,
     /// CMS-owned MiniJinja template engine wired with [`SignedMediaUrlResolver`].
     pub templates: Arc<TemplateEngine>,
+    /// Generation-keyed in-memory cache for `/sitemap.xml` responses.
+    pub sitemap_cache: Arc<RwLock<Option<CachedSitemap>>>,
 }
 
 impl AppState {
@@ -417,14 +548,23 @@ impl AppState {
                 }),
         );
 
+        let content_store = open_content_store_sync(root_dir.clone(), config.clone());
+        let site_router = Arc::new(SiteRouter::new());
+        let preview_store = Arc::new(PreviewOverlayStore::new());
+        let sitemap_cache = Arc::new(RwLock::new(None));
+
         Self {
             root_dir: Arc::new(root_dir),
             config: Arc::new(config),
             brand_name,
+            content_store,
+            site_router,
+            preview_store,
             media_service,
             image_transformer,
             media_transform_state,
             templates,
+            sitemap_cache,
         }
     }
 
@@ -436,6 +576,26 @@ impl AppState {
         config.brand.name = brand_name.to_string();
 
         Self::from_config(root_dir, config)
+    }
+
+    /// Returns the raw HMAC-SHA256 signing key bytes shared across media transforms and draft preview tokens.
+    #[must_use]
+    pub fn signing_key(&self) -> &[u8] {
+        self.media_transform_state.signing_key()
+    }
+
+    /// Overrides the [`SiteRouter`] instance (e.g. to register custom routes in tests or apps).
+    #[must_use]
+    pub fn with_site_router(mut self, router: SiteRouter) -> Self {
+        self.site_router = Arc::new(router);
+        self
+    }
+
+    /// Overrides the [`ContentStore`] instance (useful in integration tests).
+    #[must_use]
+    pub fn with_content_store(mut self, content_store: Arc<ContentStore>) -> Self {
+        self.content_store = content_store;
+        self
     }
 
     /// Convenience accessor for the workspace root path.

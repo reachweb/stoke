@@ -87,12 +87,21 @@ path = "tests/integration/migrations_test.rs"
 name = "cp_inertia_smoke"
 path = "tests/integration/cp_inertia_smoke.rs"
 
+[[test]]
+name = "public_delivery"
+path = "tests/integration/public_delivery.rs"
+
 [dependencies]
 blake3.workspace = true
 chrono.workspace = true
+hex.workspace = true
+hmac.workspace = true
+indexmap.workspace = true
 laravel-rust.workspace = true
+minijinja.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 ulid.workspace = true

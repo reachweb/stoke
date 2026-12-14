@@ -1,18 +1,28 @@
 use laravel::container::Inject;
+use laravel::http::Request;
 use laravel::inertia::{self, Page, props};
 use laravel::prelude::*;
+use laravel::routing::Params;
 
 use crate::compat::inertia::render_cp;
-use crate::http::handlers::media;
+use crate::http::handlers::media::{self, MediaTransformState};
+use crate::http::handlers::public;
 use crate::http::middleware::inertia::HandleInertiaRequests;
-use crate::state::AppState;
 
 /// Register stateless public site routes (zero session, zero CSRF, zero Inertia JS).
+///
+/// Mounted inside `routing.routes(...)` in [`crate::app::configure_with_root`]:
+/// - `/img/custom/{*path}` and `/img/{preset}/{*path}` (signed/preset media transforms)
+/// - `.fallback(public::resolve)` (catch-all zero-JS MiniJinja public page delivery)
 pub fn public_routes(route: &mut Router) {
-    route.get("/", async |state: Inject<AppState>| {
-        format!("{} CMS", state.brand_name)
-    });
+    route.get(
+        "/img/custom/{*path}",
+        async |Params(path): Params<String>, state: Inject<MediaTransformState>, request: Request| {
+            media::serve_image(Params(("custom".to_owned(), path)), state, request).await
+        },
+    );
     route.get("/img/{preset}/{*path}", media::serve_image);
+    route.fallback(public::resolve);
 }
 
 /// Register Control Panel routes under `cp_prefix` with CP-scoped Inertia v3 middleware.
