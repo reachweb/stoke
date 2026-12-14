@@ -14,12 +14,12 @@ Update counts and statuses as tasks are completed. Pick the first unchecked task
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | **Phase 0** | Project Setup, Workspace Architecture & Laravel Rust Beta Validation | `2R + 6T` | 8 | `8 / 8` | `Complete` |
 | **Phase 1** | Core Flat-File Content Engine, Blueprints, Validator & Query Builder | `1R + 10T` | 11 | `11 / 11` | `Complete` |
-| **Phase 2** | Templating, Public Routing, Media Pipeline & SEO | `2R + 9T` | 11 | `7 / 11` | `In Progress` |
+| **Phase 2** | Templating, Public Routing, Media Pipeline & SEO | `2R + 9T` | 11 | `9 / 11` | `In Progress` |
 | **Phase 3** | Embedded Rust MCP Server (`stdio` + Streamable HTTP) & Agent Skills | `1R + 8T` | 9 | `0 / 9` | `Not Started` |
 | **Phase 4** | Control Panel Design System & Authoring MVP | `1R + 11T` | 12 | `0 / 12` | `Not Started` |
 | **Phase 5** | Split-Screen Live Preview (Reverb), Durable Workflows, Git & Polish | `1R + 8T` | 9 | `0 / 9` | `Not Started` |
 | **Phase 6** | End-to-End Agent Benchmark, Security Hardening & Production Readiness | `1R + 5T` | 6 | `0 / 6` | `Not Started` |
-| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`26 / 66`** | **`In Progress`** |
+| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`28 / 66`** | **`In Progress`** |
 
 ---
 
@@ -1313,7 +1313,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     2. Register global MiniJinja query functions bound to the current `Arc<ContentGraph>`: `collection(handle, sort=..., limit=..., page=..., where=...)`, `entry_by_id(id)`, `nav(handle)`, `taxonomy(handle)`, `global(handle)`, `picture(asset, preset=..., sizes=..., class=..., loading=...)` (emits responsive `<picture>` with AVIF + WebP `<source>`, fallback `<img>`, intrinsic `width`/`height`, and `alt`), and `render_blocks(blocks)` (safely dispatches each Replicator/Bard block to `templates/blocks/{type}.html`).
   - **Verification:** `cargo test -p stoke-templates filters:: functions::` renders fixture templates exercising every filter, `collection()`, `nav()`, `render_blocks()`, and responsive `picture()` HTML output.
 
-- [ ] **T2.4 — Wire Catch-All Public Delivery Handler in Laravel Rust with Draft Preview Overlay**
+- [x] **T2.4 — Wire Catch-All Public Delivery Handler in Laravel Rust with Draft Preview Overlay**
   - **Depends on:** T0.2, T2.1, T2.3
   - **Files:** `src/http/handlers/public.rs`, `src/routes/web.rs`
   - **Steps:**
@@ -1342,7 +1342,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     4. Cache derivatives content-addressed by `blake3(source_hash + params)` under `storage/cache/images/` and serve with `Cache-Control: public, max-age=31536000, immutable`.
   - **Verification:** `cargo test -p stoke-media transform:: signer::` verifies focal-point crop accuracy, transparent alpha resize fidelity, WebP/AVIF output validity, cache hit speedup, and 403 on forged signatures.
 
-- [ ] **T2.7 — Implement Zero-Plugin SEO Engine (`seo_head()`, Open Graph, JSON-LD, Sitemap, RSS, Robots)**
+- [x] **T2.7 — Implement Zero-Plugin SEO Engine (`seo_head()`, Open Graph, JSON-LD, Sitemap, RSS, Robots)**
   - **Depends on:** R2.2, T2.3, T2.6
   - **Files:** `crates/stoke-templates/src/seo.rs`, `src/http/handlers/seo.rs`
   - **Steps:**
