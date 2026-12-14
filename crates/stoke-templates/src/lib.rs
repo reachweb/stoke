@@ -9,6 +9,7 @@ pub mod filters;
 pub mod functions;
 pub mod lazy_entry;
 pub mod router;
+pub mod seo;
 
 pub use cascade::{CascadeRequest, DataCascade, ResolvedNavNode, augmented_value_to_json};
 pub use engine::{
@@ -23,6 +24,10 @@ pub use lazy_entry::{LazyCascadeContext, LazyEntry, LazyEntrySummary, LazyRawEnt
 pub use router::{
     CustomRoute, RouteMatch, SiteRouter, entry_template_candidates,
     entry_template_candidates_in_graph, select_template,
+};
+pub use seo::{
+    escape_html_attr, escape_xml, format_og_locale, generate_robots_txt, generate_rss_xml,
+    generate_sitemap_xml, normalize_bcp47_locale, serialize_json_ld_safe,
 };
 
 /// Crate version identifier for diagnostics.

@@ -27,6 +27,7 @@ use stoke_core::validation::{
 
 use crate::filters::{DefaultMediaUrlResolver, MediaUrlResolver, register_filters};
 use crate::functions::register_functions;
+use crate::seo::register_seo_function;
 
 /// Default MiniJinja VM recursion limit locked by `R2.1 §4.3`.
 pub const DEFAULT_RECURSION_LIMIT: usize = 64;
@@ -620,6 +621,7 @@ fn build_environment(templates_root: &Path, config: &TemplateEngineConfig) -> En
         config.strict_missing_blocks,
         Arc::clone(&config.media_resolver),
     );
+    register_seo_function(&mut env, Arc::clone(&config.media_resolver));
 
     let root = templates_root.to_path_buf();
     env.set_loader(move |name| load_template_safe(&root, name));

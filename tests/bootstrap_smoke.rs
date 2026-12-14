@@ -17,7 +17,9 @@ async fn api_version_injects_app_state(app: Application) {
 #[laravel::test]
 async fn public_root_is_stateless_and_excludes_inertia(app: Application) {
     let response = app.get("/").header("X-Inertia", "true").await;
-    response.assert_ok();
+    // The bare repository root has no `content/` homepage yet, so `public::resolve` returns
+    // a stateless zero-JS 404 HTML page (never running Inertia or setting session cookies).
+    response.assert_not_found();
     assert!(
         response.header("X-Inertia").is_none(),
         "public `/` must never run Inertia middleware"
@@ -26,7 +28,29 @@ async fn public_root_is_stateless_and_excludes_inertia(app: Application) {
         response.header("set-cookie").is_none(),
         "public `/` must stay stateless with no session cookies"
     );
-    assert_eq!(response.text(), "Stoke CMS");
+    let content_type = response
+        .header("content-type")
+        .expect("public fallback must emit Content-Type");
+    assert!(
+        content_type.contains("text/html"),
+        "expected text/html content-type, got: {content_type}"
+    );
+    let html = response.text();
+    assert!(
+        !html.contains("<script"),
+        "public `/` fallback must never inject SPA/Inertia scripts"
+    );
+
+    // Stateless SEO endpoints are also mounted on the default application router.
+    let robots = app.get("/robots.txt").await;
+    robots.assert_ok();
+    assert!(robots.header("set-cookie").is_none());
+    assert!(robots.text().contains("Disallow: /cp/"));
+
+    let sitemap = app.get("/sitemap.xml").await;
+    sitemap.assert_ok();
+    assert!(sitemap.header("set-cookie").is_none());
+    assert!(sitemap.text().contains("<urlset "));
 }
 
 #[laravel::test]

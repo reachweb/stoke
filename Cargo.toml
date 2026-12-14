@@ -91,6 +91,10 @@ path = "tests/integration/cp_inertia_smoke.rs"
 name = "public_delivery"
 path = "tests/integration/public_delivery.rs"
 
+[[test]]
+name = "seo_endpoints"
+path = "tests/integration/seo_endpoints.rs"
+
 [dependencies]
 blake3.workspace = true
 chrono.workspace = true
