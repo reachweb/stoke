@@ -417,12 +417,14 @@ impl LinkChecker {
                     continue;
                 }
 
-                if is_external_or_inline_img_src(&raw_src) {
+                let local_img_src =
+                    resolve_internal_img_src(&raw_src, site_origin_url.as_ref());
+                let Some(local_src) = local_img_src else {
                     continue;
-                }
+                };
 
                 let resolved_asset = extract_local_asset_path_from_src(
-                    &raw_src,
+                    &local_src,
                     &route.uri,
                     &disk_url_prefixes,
                 );
@@ -792,13 +794,35 @@ impl TokenSink for HtmlLinkSink {
                             "alt" => {
                                 has_alt = true;
                             }
-                            _ => {}
+                            "style" | "xmp" | "iframe" | "noembed" | "noframes" => {
+                    return TokenSinkResult::RawData(html5ever::tokenizer::states::RawKind::Rawtext);
+                }
+                "textarea" | "title" => {
+                    return TokenSinkResult::RawData(html5ever::tokenizer::states::RawKind::Rcdata);
+                }
+                "script" => {
+                    return TokenSinkResult::RawData(
+                        html5ever::tokenizer::states::RawKind::ScriptData,
+                    );
+                }
+                _ => {}
                         }
                     }
                     self.extracted
                         .borrow_mut()
                         .images
                         .push(HtmlImageTag { src, has_alt });
+                }
+                "style" | "xmp" | "iframe" | "noembed" | "noframes" => {
+                    return TokenSinkResult::RawData(html5ever::tokenizer::states::RawKind::Rawtext);
+                }
+                "textarea" | "title" => {
+                    return TokenSinkResult::RawData(html5ever::tokenizer::states::RawKind::Rcdata);
+                }
+                "script" => {
+                    return TokenSinkResult::RawData(
+                        html5ever::tokenizer::states::RawKind::ScriptData,
+                    );
                 }
                 _ => {}
             }
@@ -983,13 +1007,32 @@ fn is_valid_rss_collection_file(
         .is_some_and(|col| col.dated && collection_allows_site(col, site_handle))
 }
 
-fn is_external_or_inline_img_src(src: &str) -> bool {
-    let lower = src.to_ascii_lowercase();
-    src.starts_with("//")
-        || lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("data:")
-        || lower.starts_with("blob:")
+fn resolve_internal_img_src(src: &str, site_origin: Option<&Url>) -> Option<String> {
+    let trimmed = src.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("data:") || lower.starts_with("blob:") {
+        return None;
+    }
+
+    if trimmed.starts_with("//") || lower.starts_with("http://") || lower.starts_with("https://") {
+        let parsed = if trimmed.starts_with("//") {
+            let scheme = site_origin.map_or("https", Url::scheme);
+            Url::parse(&format!("{scheme}:{trimmed}")).ok()?
+        } else {
+            Url::parse(trimmed).ok()?
+        };
+        let site_url = site_origin?;
+        if same_origin(&parsed, site_url) {
+            return Some(parsed.path().to_owned());
+        }
+        return None;
+    }
+
+    if has_uri_scheme(trimmed) {
+        return None;
+    }
+
+    Some(trimmed.to_owned())
 }
 
 fn collect_local_disk_url_prefixes(graph: &ContentGraph) -> Vec<String> {
@@ -1504,6 +1547,37 @@ sites:
                     && d.severity == DiagnosticSeverity::Error),
             "expected template render error diagnostic: {:#?}",
             err_report.diagnostics
+        );
+    }
+
+    #[test]
+    fn html5_tokenizer_ignores_fake_tags_inside_rawtext_and_checks_same_origin_images() {
+        let html = r#"<!doctype html>
+<html>
+<head>
+  <title><a href="/not-a-link">Title</a></title>
+  <style>.x::after { content: "<a href='/fake-css'><img src='/fake.png'>"; }</style>
+  <script>const s = '<a href="/fake-js"><img src="/fake-js.png">';</script>
+</head>
+<body>
+  <textarea><a href="/fake-ta"><img src="/fake-ta.png"></textarea>
+  <a href="/real">Real</a>
+  <img src="https://example.com/img/hero/missing.jpg" alt="Hero">
+  <img src="https://cdn.other.com/external.jpg" alt="External">
+</body>
+</html>"#;
+        let extracted = extract_html_links_and_images(html);
+        assert_eq!(extracted.links, vec!["/real".to_owned()]);
+        assert_eq!(extracted.images.len(), 2);
+
+        let origin = Url::parse("https://example.com").unwrap();
+        assert_eq!(
+            resolve_internal_img_src("https://example.com/img/hero/missing.jpg", Some(&origin)),
+            Some("/img/hero/missing.jpg".to_owned())
+        );
+        assert_eq!(
+            resolve_internal_img_src("https://cdn.other.com/external.jpg", Some(&origin)),
+            None
         );
     }
 }

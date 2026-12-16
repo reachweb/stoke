@@ -33,8 +33,8 @@ use stoke_core::models::{Entry, GlobalSet, NavNode, SortDirection, Term};
 use stoke_core::query::EntryQuery;
 use stoke_core::schema::{EntryStatus, FieldValue};
 use stoke_core::search::{
-    SearchToken, extract_searchable_entry_fields_in_graph, sanitize_search_tokens,
-    sanitize_snippet_with_sentinels,
+    MAX_SEARCH_QUERY_CHARS, SearchToken, extract_searchable_entry_fields_in_graph,
+    sanitize_search_tokens, sanitize_snippet_with_sentinels,
 };
 use stoke_core::store::ContentGraph;
 
@@ -559,12 +559,14 @@ pub async fn search_content(state: Inject<AppState>, request: Request) -> Respon
     let graph = state.content_store.load();
     let query_params = parse_query_params(&request);
 
-    let raw_query = query_params
+    let raw_query: String = query_params
         .get("q")
         .map(String::as_str)
         .unwrap_or("")
         .trim()
-        .to_owned();
+        .chars()
+        .take(MAX_SEARCH_QUERY_CHARS)
+        .collect();
     let limit = query_params
         .get("limit")
         .and_then(|v| v.parse::<usize>().ok())
@@ -718,13 +720,18 @@ fn api_json_response(status: StatusCode, payload: Value) -> Response {
 }
 
 fn api_error_response(status: StatusCode, code: &str, message: String) -> Response {
-    api_json_response(
+    let mut resp = (
         status,
-        json!({
+        Json(json!({
             "error": code,
             "message": message,
-        }),
+        })),
     )
+        .into_response();
+    let headers = resp.headers_mut();
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    resp
 }
 
 fn augment_global_values(
@@ -852,7 +859,7 @@ fn sanitize_augmented_value(
         }
         AugmentedValue::Asset(asset) => serde_json::to_value(asset).ok(),
         AugmentedValue::Link(link) => {
-            if link.kind == "entry" {
+            if link.kind.eq_ignore_ascii_case("entry") {
                 let eid = link.entry_id.as_deref()?;
                 let visible = graph
                     .entry(eid)

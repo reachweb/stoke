@@ -101,6 +101,10 @@ impl CachedHtmlResponse {
 struct CacheInner {
     entries: HashMap<CacheKey, CachedHtmlResponse>,
     tag_index: HashMap<String, HashSet<CacheKey>>,
+    /// Highest graph generation that performed a global `clear()`.
+    cleared_generation: u64,
+    /// Per-tag highest invalidated graph generation (prevents render-vs-invalidation TOCTOU races).
+    tag_invalidated_generation: HashMap<String, u64>,
     next_seq: u64,
 }
 
@@ -240,15 +244,53 @@ impl StaticHtmlCache {
         &self,
         site: impl Into<String>,
         uri: impl Into<String>,
-        mut entry: CachedHtmlResponse,
+        entry: CachedHtmlResponse,
     ) {
+        self.insert_internal(site.into(), uri.into(), entry, None);
+    }
+
+    /// Inserts `entry` only if neither a global clear nor any of `entry.tags` has been
+    /// invalidated at a graph generation strictly newer than `snapshot_generation`.
+    ///
+    /// Returns `true` if inserted, or `false` if rejected as stale/oversized/expired.
+    pub fn insert_for_generation(
+        &self,
+        site: impl Into<String>,
+        uri: impl Into<String>,
+        entry: CachedHtmlResponse,
+        snapshot_generation: u64,
+    ) -> bool {
+        self.insert_internal(site.into(), uri.into(), entry, Some(snapshot_generation))
+    }
+
+    fn insert_internal(
+        &self,
+        site: String,
+        uri: String,
+        mut entry: CachedHtmlResponse,
+        snapshot_generation: Option<u64>,
+    ) -> bool {
         let now = Utc::now();
         if !entry.is_fresh_at(now) || entry.body.len() > self.max_body_bytes {
-            return;
+            return false;
         }
 
-        let key = (site.into(), normalize_uri(&uri.into()));
+        let key = (site, normalize_uri(&uri));
         let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+
+        if let Some(gen_id) = snapshot_generation {
+            if guard.cleared_generation > gen_id {
+                return false;
+            }
+            if entry.tags.iter().any(|tag| {
+                guard
+                    .tag_invalidated_generation
+                    .get(tag)
+                    .is_some_and(|&inv_gen| inv_gen > gen_id)
+            }) {
+                return false;
+            }
+        }
 
         // Remove any previous entry and its reverse-tag references for this key.
         let _ = guard.remove_key(&key);
@@ -281,6 +323,7 @@ impl StaticHtmlCache {
                 .insert(key.clone());
         }
         guard.entries.insert(key, entry);
+        true
     }
 
     /// Invalidates every cached entry carrying `tag` in O(affected keys), returning the
@@ -300,14 +343,30 @@ impl StaticHtmlCache {
         removed
     }
 
-    /// Invalidates all entries matching any of `tags`, returning the total evicted count.
-    pub fn invalidate_tags<'a, I>(&self, tags: I) -> usize
+    /// Invalidates all entries matching any of `tags`, recording an optional graph generation
+    /// watermark so concurrent stale renders cannot re-insert invalidated pages.
+    fn invalidate_tags_at_generation<'a, I>(&self, tags: I, generation: Option<u64>) -> usize
     where
         I: IntoIterator<Item = &'a str>,
     {
         let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
         let mut affected: HashSet<CacheKey> = HashSet::new();
         for tag in tags {
+            if let Some(gen_id) = generation {
+                // Keep watermark map bounded so high-cardinality entry IDs cannot grow unboundedly.
+                if guard.tag_invalidated_generation.len() >= self.max_entries * 4
+                    && !guard.tag_invalidated_generation.contains_key(tag)
+                {
+                    guard.tag_invalidated_generation.clear();
+                    guard.cleared_generation = guard.cleared_generation.max(gen_id);
+                } else {
+                    let slot = guard
+                        .tag_invalidated_generation
+                        .entry(tag.to_owned())
+                        .or_insert(0);
+                    *slot = (*slot).max(gen_id);
+                }
+            }
             if let Some(keys) = guard.tag_index.remove(tag) {
                 affected.extend(keys);
             }
@@ -322,9 +381,25 @@ impl StaticHtmlCache {
         removed
     }
 
+    /// Invalidates all entries matching any of `tags`, returning the total evicted count.
+    pub fn invalidate_tags<'a, I>(&self, tags: I) -> usize
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        self.invalidate_tags_at_generation(tags, None)
+    }
+
     /// Removes all entries and clears the reverse tag index, returning the count removed.
     pub fn clear(&self) -> usize {
+        self.clear_at_generation(None)
+    }
+
+    fn clear_at_generation(&self, generation: Option<u64>) -> usize {
         let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(gen_id) = generation {
+            guard.cleared_generation = guard.cleared_generation.max(gen_id);
+        }
+        guard.tag_invalidated_generation.clear();
         let count = guard.entries.len();
         guard.entries.clear();
         guard.tag_index.clear();
@@ -338,28 +413,52 @@ impl StaticHtmlCache {
             StoreEvent::EntryUpserted {
                 entry_id,
                 collection,
+                generation,
                 ..
             }
             | StoreEvent::EntryDeleted {
                 entry_id,
                 collection,
+                generation,
                 ..
             } => {
                 let entry_tag = format!("entry:{entry_id}");
                 let collection_tag = format!("collection:{collection}");
-                self.invalidate_tags([entry_tag.as_str(), collection_tag.as_str()])
+                self.invalidate_tags_at_generation(
+                    [entry_tag.as_str(), collection_tag.as_str()],
+                    Some(*generation),
+                )
             }
-            StoreEvent::GlobalSaved { .. } => self.invalidate_tag("globals"),
-            StoreEvent::NavigationSaved { .. } => self.invalidate_tag("navs"),
-            StoreEvent::CollectionSaved { handle, .. } => {
+            StoreEvent::GlobalSaved { generation, .. } => {
+                self.invalidate_tags_at_generation(["globals"], Some(*generation))
+            }
+            StoreEvent::NavigationSaved { generation, .. } => {
+                self.invalidate_tags_at_generation(["navs"], Some(*generation))
+            }
+            StoreEvent::CollectionSaved {
+                handle, generation, ..
+            } => {
                 let collection_tag = format!("collection:{handle}");
-                self.invalidate_tags([collection_tag.as_str(), "navs"])
+                self.invalidate_tags_at_generation(
+                    [collection_tag.as_str(), "navs"],
+                    Some(*generation),
+                )
             }
-            StoreEvent::TreeSaved { collection, .. } => {
+            StoreEvent::TreeSaved {
+                collection,
+                generation,
+                ..
+            } => {
                 let collection_tag = format!("collection:{collection}");
-                self.invalidate_tags([collection_tag.as_str(), "navs"])
+                self.invalidate_tags_at_generation(
+                    [collection_tag.as_str(), "navs"],
+                    Some(*generation),
+                )
             }
-            StoreEvent::BlueprintSaved { .. } | StoreEvent::GraphReloaded { .. } => self.clear(),
+            StoreEvent::BlueprintSaved { generation, .. }
+            | StoreEvent::GraphReloaded { generation } => {
+                self.clear_at_generation(Some(*generation))
+            }
         }
     }
 }
@@ -726,7 +825,12 @@ impl Middleware for StaticHtmlCacheMiddleware {
                 expires_at,
                 tags,
             );
-            deps.cache.insert(site.handle, normalized_uri, cached);
+            let _ = deps.cache.insert_for_generation(
+                site.handle,
+                normalized_uri,
+                cached,
+                start_graph.generation,
+            );
         }
 
         parts
@@ -927,5 +1031,34 @@ mod tests {
             1
         );
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn insert_for_generation_rejects_stale_render_after_concurrent_invalidation() {
+        let cache = StaticHtmlCache::new(true, 600);
+        let now = Utc::now();
+        let exp = now + Duration::seconds(300);
+
+        // Concurrent mutation invalidates `entry:e1` at generation 2 before render from gen 1 inserts.
+        cache.invalidate_for_event(&StoreEvent::EntryUpserted {
+            entry_id: "e1".to_owned(),
+            collection: "articles".to_owned(),
+            site: "default".to_owned(),
+            generation: 2,
+        });
+
+        let stale = make_entry("stale", &["entry:e1", "collection:articles", "globals"], now, exp);
+        assert!(
+            !cache.insert_for_generation("default", "/articles/e1", stale, 1),
+            "stale render from generation 1 must be rejected after generation 2 invalidation"
+        );
+        assert!(cache.get("default", "/articles/e1").is_none());
+
+        let fresh = make_entry("fresh", &["entry:e1", "collection:articles", "globals"], now, exp);
+        assert!(
+            cache.insert_for_generation("default", "/articles/e1", fresh, 2),
+            "fresh render from generation 2 must be accepted"
+        );
+        assert!(cache.get("default", "/articles/e1").is_some());
     }
 }

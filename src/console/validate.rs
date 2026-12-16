@@ -212,8 +212,13 @@ pub async fn run_workspace_validation(
             let mut diagnostics = ProjectValidator::validate_yaml_files(root);
 
             let err_text = store_err.to_string();
-            let already_covered_by_yaml_scan = diagnostics.iter().any(|d| d.rule == "yaml_syntax");
-            if !already_covered_by_yaml_scan {
+            let config_yaml_syntax_covered = matches!(
+                store_err,
+                stoke_core::store::StoreError::Config(stoke_core::config::ConfigError::YamlParse(_))
+            ) && diagnostics
+                .iter()
+                .any(|d| d.file == "config/stoke.yaml" && d.rule == "yaml_syntax");
+            if !config_yaml_syntax_covered {
                 diagnostics.push(ValidationDiagnostic {
                     severity: DiagnosticSeverity::Error,
                     category: DiagnosticCategory::Schema,

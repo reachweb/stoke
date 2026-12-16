@@ -294,11 +294,13 @@ impl ProjectValidator {
             return diagnostics;
         };
 
-        // `config/stoke.yaml` (if present).
-        if let Ok(safe_cfg) = SafePath::resolve(&canonical_root, "config/stoke.yaml")
-            && safe_cfg.as_path().is_file()
-        {
-            check_yaml_file(safe_cfg.as_path(), "config/stoke.yaml", &mut diagnostics);
+        // `config/stoke.yaml` and `config/webhooks.yaml` (if present).
+        for cfg_rel in ["config/stoke.yaml", "config/webhooks.yaml"] {
+            if let Ok(safe_cfg) = SafePath::resolve(&canonical_root, cfg_rel)
+                && safe_cfg.as_path().is_file()
+            {
+                check_yaml_file(safe_cfg.as_path(), cfg_rel, &mut diagnostics);
+            }
         }
 
         // Schema & content directories.

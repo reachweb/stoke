@@ -55,6 +55,9 @@ pub const DEFAULT_WEBHOOK_MAX_RETRIES: u32 = 3;
 /// Default base delay for exponential backoff (`base_backoff * 2^attempt`).
 pub const DEFAULT_WEBHOOK_BASE_BACKOFF: Duration = Duration::from_millis(500);
 
+/// Maximum number of concurrent background webhook delivery tasks spawned by [`WebhookDispatcher::spawn_listener`].
+pub const DEFAULT_MAX_CONCURRENT_WEBHOOK_DELIVERIES: usize = 32;
+
 // =============================================================================
 // Error Types
 // =============================================================================
@@ -127,7 +130,7 @@ const fn default_enabled() -> bool {
 }
 
 /// Configured outgoing webhook subscription endpoint.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WebhookEndpoint {
     /// Unique endpoint identifier (e.g. `"vercel-rebuild"`).
@@ -148,6 +151,20 @@ pub struct WebhookEndpoint {
     /// Optional per-endpoint maximum retry count override.
     #[serde(default)]
     pub max_retries: Option<u32>,
+}
+
+impl std::fmt::Debug for WebhookEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebhookEndpoint")
+            .field("id", &self.id)
+            .field("url", &self.url)
+            .field("secret", &"[REDACTED]")
+            .field("events", &self.events)
+            .field("enabled", &self.enabled)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("max_retries", &self.max_retries)
+            .finish()
+    }
 }
 
 impl WebhookEndpoint {
@@ -338,13 +355,14 @@ pub fn is_blocked_ip(ip: IpAddr, allow_loopback: bool) -> bool {
             }
 
             let segs = v6.segments();
-            // NAT64 well-known prefix 64:ff9b::/96 embeds an IPv4 address in the final 32 bits.
-            if segs[0] == 0x0064
-                && segs[1] == 0xff9b
+            // Deprecated IPv4-compatible IPv6 `::a.b.c.d` (`0:0:0:0:0:0:xxxx:xxxx`, excluding `::` and `::1`).
+            if segs[0] == 0
+                && segs[1] == 0
                 && segs[2] == 0
                 && segs[3] == 0
                 && segs[4] == 0
                 && segs[5] == 0
+                && (segs[6] != 0 || segs[7] > 1)
             {
                 let embedded = Ipv4Addr::new(
                     (segs[6] >> 8) as u8,
@@ -353,6 +371,21 @@ pub fn is_blocked_ip(ip: IpAddr, allow_loopback: bool) -> bool {
                     (segs[7] & 0xff) as u8,
                 );
                 return is_blocked_ipv4(embedded, allow_loopback);
+            }
+            // NAT64 well-known prefix 64:ff9b::/96 and RFC 8215 local-use NAT64 64:ff9b:1::/48.
+            if segs[0] == 0x0064 && segs[1] == 0xff9b {
+                if segs[2] == 0x0001 {
+                    return true;
+                }
+                if segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0 {
+                    let embedded = Ipv4Addr::new(
+                        (segs[6] >> 8) as u8,
+                        (segs[6] & 0xff) as u8,
+                        (segs[7] >> 8) as u8,
+                        (segs[7] & 0xff) as u8,
+                    );
+                    return is_blocked_ipv4(embedded, allow_loopback);
+                }
             }
 
             if v6.is_unspecified() {
@@ -413,6 +446,10 @@ fn is_blocked_ipv4(v4: Ipv4Addr, allow_loopback: bool) -> bool {
     }
     // 100.64.0.0/10 (RFC 6598 shared / CGNAT)
     if a == 100 && (64..=127).contains(&b) {
+        return true;
+    }
+    // 198.18.0.0/15 (RFC 2544 benchmarking / internal testing)
+    if a == 198 && (18..=19).contains(&b) {
         return true;
     }
     // 224.0.0.0/4 (multicast) and 240.0.0.0/4 (reserved + broadcast)
@@ -930,7 +967,7 @@ impl WebhookDispatcher {
     }
 
     /// Spawns a background Tokio task subscribing to [`ContentStore::subscribe`] and dispatching
-    /// outgoing webhooks asynchronously for every matching [`StoreEvent`].
+    /// outgoing webhooks asynchronously for every matching [`StoreEvent`] with bounded concurrency.
     pub fn spawn_listener(
         dispatcher: Arc<Self>,
         store: Arc<ContentStore>,
@@ -938,6 +975,9 @@ impl WebhookDispatcher {
         let mut rx = store.subscribe();
         let store_weak = Arc::downgrade(&store);
         drop(store);
+        let concurrency = Arc::new(tokio::sync::Semaphore::new(
+            DEFAULT_MAX_CONCURRENT_WEBHOOK_DELIVERIES,
+        ));
         tokio::spawn(async move {
             loop {
                 match rx.recv().await {
@@ -945,8 +985,12 @@ impl WebhookDispatcher {
                         let Some(st) = store_weak.upgrade() else {
                             break;
                         };
+                        let Ok(permit) = Arc::clone(&concurrency).acquire_owned().await else {
+                            break;
+                        };
                         let disp = Arc::clone(&dispatcher);
                         tokio::spawn(async move {
+                            let _permit = permit;
                             let outcomes = disp.dispatch_store_event(&event, &st).await;
                             for outcome in outcomes {
                                 match outcome {
@@ -1015,15 +1059,18 @@ pub struct DeliverWebhookJob {
 #[laravel::queue::job(queue = "webhooks", tries = 3)]
 impl DeliverWebhookJob {
     async fn handle(self) -> laravel::Result<()> {
-        let dispatcher = laravel::resolve::<WebhookDispatcher>()
+        let mut cfg = laravel::resolve::<WebhookDispatcher>()
             .await
-            .map(|d| (*d).clone())
-            .unwrap_or_else(|_| {
-                WebhookDispatcher::new(Vec::new(), WebhookDispatcherConfig::default())
-            });
+            .map(|d| d.config().clone())
+            .unwrap_or_default();
+        // Queue worker owns job retries (`tries = 3`); avoid multiplicative in-job retry loops.
+        cfg.default_max_retries = 0;
+        let dispatcher = WebhookDispatcher::new(Vec::new(), cfg);
+        let mut single_attempt_endpoint = self.endpoint;
+        single_attempt_endpoint.max_retries = Some(0);
 
         dispatcher
-            .deliver_to_endpoint(&self.endpoint, &self.event, &self.data)
+            .deliver_to_endpoint(&single_attempt_endpoint, &self.event, &self.data)
             .await
             .map(|_| ())
             .map_err(|err| std::io::Error::other(err.to_string()).into())
@@ -1064,8 +1111,13 @@ mod tests {
             IpAddr::V6("::ffff:10.0.0.1".parse().unwrap()),
             IpAddr::V6("::ffff:172.16.0.1".parse().unwrap()),
             IpAddr::V6("::ffff:192.168.1.1".parse().unwrap()),
-            // NAT64 well-known prefix embedding metadata IP
+            // NAT64 well-known prefix & local-use NAT64 + IPv4-compatible IPv6 + RFC 2544 benchmark
             IpAddr::V6("64:ff9b::169.254.169.254".parse().unwrap()),
+            IpAddr::V6("64:ff9b:1::1".parse().unwrap()),
+            IpAddr::V6("::169.254.169.254".parse().unwrap()),
+            IpAddr::V6("::10.0.0.1".parse().unwrap()),
+            IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(198, 19, 255, 254)),
         ];
 
         for &ip in always_blocked {
@@ -1187,5 +1239,24 @@ endpoints:
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn webhook_endpoint_debug_redacts_secret() {
+        let ep = WebhookEndpoint {
+            id: "prod".to_owned(),
+            url: "https://hooks.example.com/deploy".to_owned(),
+            secret: "whsec_live_do_not_log_me".to_owned(),
+            events: vec!["entry.published".to_owned()],
+            enabled: true,
+            timeout_ms: None,
+            max_retries: None,
+        };
+        let rendered = format!("{ep:?}");
+        assert!(
+            !rendered.contains("whsec_live_do_not_log_me"),
+            "Debug output leaked webhook secret: {rendered}"
+        );
+        assert!(rendered.contains("[REDACTED]"));
     }
 }
