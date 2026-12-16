@@ -8,6 +8,8 @@ pub mod engine;
 pub mod filters;
 pub mod functions;
 pub mod lazy_entry;
+pub mod links;
+pub mod lint;
 pub mod router;
 pub mod seo;
 
@@ -21,6 +23,10 @@ pub use filters::{
 };
 pub use functions::{MAX_BLOCK_RENDER_DEPTH, is_valid_block_handle};
 pub use lazy_entry::{LazyCascadeContext, LazyEntry, LazyEntrySummary, LazyRawEntry};
+pub use links::{
+    BrokenImage, BrokenLink, LinkCheckOptions, LinkCheckReport, LinkChecker, MissingAltImage,
+};
+pub use lint::{AssetChecker, FilesystemAssetChecker, ProjectValidator, ValidationReport};
 pub use router::{
     CustomRoute, RouteMatch, SiteRouter, entry_template_candidates,
     entry_template_candidates_in_graph, normalize_host, select_template,

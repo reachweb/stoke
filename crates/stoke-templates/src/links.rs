@@ -1,0 +1,1509 @@
+//! In-memory HTML rendering and `html5ever`-based internal link, image, and alt-text checker
+//! (`T2.8`).
+//!
+//! Renders every published route (entries, collection archives, taxonomy archives, and static
+//! custom routes) across all configured sites in memory via [`TemplateEngine::render_with_graph`],
+//! tokenizes the resulting HTML5 with [`html5ever`], and reports:
+//!
+//! - Broken internal `<a href="...">` links (`rule: "broken_internal_link"`, `Error`)
+//! - Missing or empty local `<img src="...">` assets (`rule: "missing_local_image"`, `Error`)
+//! - Missing `alt` attributes on `<img>` tags (`rule: "missing_image_alt"`, `Warning`; `alt=""`
+//!   is accepted for decorative images)
+
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+use html5ever::tendril::StrTendril;
+use html5ever::tokenizer::{
+    BufferQueue, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
+};
+use indexmap::IndexMap;
+use minijinja::Value as MiniJinjaValue;
+use serde::{Deserialize, Serialize};
+use stoke_core::augment::Augmenter;
+use stoke_core::config::SiteConfig;
+use stoke_core::models::{CollectionConfig, TaxonomyConfig, Term};
+use stoke_core::store::{ContentGraph, ContentStore, normalize_uri};
+use stoke_core::validation::{
+    DiagnosticCategory, DiagnosticSeverity, ValidationDiagnostic, truncate_actual,
+};
+use url::Url;
+
+use crate::cascade::{CascadeRequest, DataCascade};
+use crate::engine::{RenderScope, TemplateEngine};
+use crate::lazy_entry::{LazyCascadeContext, LazyEntry};
+use crate::lint::{AssetChecker, FilesystemAssetChecker, path_to_posix};
+use crate::router::{RouteMatch, SiteRouter, is_entry_visible, normalize_host};
+
+// =============================================================================
+// Public Report & Option Types
+// =============================================================================
+
+/// Unresolved internal `<a href="...">` link discovered during in-memory HTML checking.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrokenLink {
+    /// Public route URI where the broken link appeared (e.g. `"/articles/hello"`).
+    pub source_uri: String,
+    /// Workspace-relative POSIX source file or route identifier.
+    pub source_file: String,
+    /// Site handle where the link was rendered.
+    pub site: String,
+    /// Raw `href` attribute value as emitted in HTML.
+    pub href: String,
+    /// Normalized site-relative URI resolved from `href` against `source_uri`.
+    pub resolved_uri: String,
+    /// Human-readable reason why the link target failed resolution.
+    pub reason: String,
+}
+
+/// Broken or missing local `<img src="...">` discovered during in-memory HTML checking.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrokenImage {
+    /// Public route URI where the broken image appeared.
+    pub source_uri: String,
+    /// Workspace-relative POSIX source file or route identifier.
+    pub source_file: String,
+    /// Site handle where the image was rendered.
+    pub site: String,
+    /// Raw `src` attribute value as emitted in HTML.
+    pub src: String,
+    /// Extracted asset-relative path checked against [`AssetChecker`], if derivable.
+    pub resolved_asset: Option<String>,
+    /// Human-readable failure reason.
+    pub reason: String,
+}
+
+/// `<img>` element completely lacking an `alt` attribute (`alt=""` is considered valid).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissingAltImage {
+    /// Public route URI where the image appeared.
+    pub source_uri: String,
+    /// Workspace-relative POSIX source file or route identifier.
+    pub source_file: String,
+    /// Site handle where the image was rendered.
+    pub site: String,
+    /// Raw `src` attribute value as emitted in HTML (empty string if omitted).
+    pub src: String,
+}
+
+/// Configuration options controlling [`LinkChecker::check_all_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct LinkCheckOptions {
+    /// When `true`, renders and resolves draft and future-dated entries (default `false`).
+    pub include_drafts: bool,
+    /// Optional deterministic UTC clock override (`Utc::now()` when `None`).
+    pub now: Option<DateTime<Utc>>,
+}
+
+impl LinkCheckOptions {
+    /// Sets whether draft and future-dated entries are included in link checks.
+    #[must_use]
+    pub const fn with_include_drafts(mut self, include_drafts: bool) -> Self {
+        self.include_drafts = include_drafts;
+        self
+    }
+
+    /// Overrides the reference UTC clock used for publication visibility checks.
+    #[must_use]
+    pub const fn with_now(mut self, now: DateTime<Utc>) -> Self {
+        self.now = Some(now);
+        self
+    }
+
+    /// Returns the effective reference timestamp.
+    #[must_use]
+    pub fn effective_now(&self) -> DateTime<Utc> {
+        self.now.unwrap_or_else(Utc::now)
+    }
+}
+
+/// Structured output returned by [`LinkChecker`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkCheckReport {
+    /// Number of routes rendered and inspected in memory.
+    pub checked_routes: usize,
+    /// Deterministically sorted list of broken internal links.
+    pub broken_links: Vec<BrokenLink>,
+    /// Deterministically sorted list of missing or invalid local images.
+    pub broken_images: Vec<BrokenImage>,
+    /// Deterministically sorted list of `<img>` tags missing an `alt` attribute.
+    pub missing_alt_images: Vec<MissingAltImage>,
+    /// Structured [`ValidationDiagnostic`] records for every link/image/template finding.
+    pub diagnostics: Vec<ValidationDiagnostic>,
+}
+
+// =============================================================================
+// LinkChecker
+// =============================================================================
+
+/// In-memory HTML5 link, local image, and accessibility alt-attribute checker.
+pub struct LinkChecker;
+
+impl LinkChecker {
+    /// Renders all published routes in `store` via `templates` and verifies internal links,
+    /// local images, and `<img>` `alt` attributes using default options (`include_drafts = false`).
+    #[must_use]
+    pub fn check_all(store: &ContentStore, templates: &TemplateEngine) -> LinkCheckReport {
+        Self::check_all_with_options(store, templates, None, None, &LinkCheckOptions::default())
+    }
+
+    /// Renders routes in `store` via `templates` using an optional custom [`SiteRouter`],
+    /// [`AssetChecker`], and [`LinkCheckOptions`].
+    #[must_use]
+    pub fn check_all_with_options(
+        store: &ContentStore,
+        templates: &TemplateEngine,
+        router: Option<&SiteRouter>,
+        media: Option<&dyn AssetChecker>,
+        options: &LinkCheckOptions,
+    ) -> LinkCheckReport {
+        let graph = store.load();
+        Self::check_graph_with_options(store.root(), graph, templates, router, media, options)
+    }
+
+    /// Renders routes in an explicit `(root, graph)` snapshot using `templates`.
+    #[must_use]
+    pub fn check_graph_with_options(
+        root: &Path,
+        graph: Arc<ContentGraph>,
+        templates: &TemplateEngine,
+        router: Option<&SiteRouter>,
+        media: Option<&dyn AssetChecker>,
+        options: &LinkCheckOptions,
+    ) -> LinkCheckReport {
+        let default_router = SiteRouter::new();
+        let active_router = router.unwrap_or(&default_router);
+        let default_checker =
+            FilesystemAssetChecker::new(root.join(&graph.config.storage.asset_root));
+        let asset_checker: &dyn AssetChecker = media.unwrap_or(&default_checker);
+        let now = options.effective_now();
+
+        let disk_url_prefixes = collect_local_disk_url_prefixes(&graph);
+        let routes = collect_target_routes(&graph, templates, active_router, options, now);
+
+        let mut checked_routes = 0usize;
+        let mut broken_links = Vec::new();
+        let mut broken_images = Vec::new();
+        let mut missing_alt_images = Vec::new();
+        let mut diagnostics = Vec::new();
+
+        for route in routes {
+            let route_match = active_router.resolve_request_at(
+                &graph,
+                &route.host,
+                &route.uri,
+                options.include_drafts,
+                now,
+            );
+
+            if route_match.is_not_found() {
+                continue;
+            }
+
+            let source_file = source_file_for_route_match(&route_match, &route.uri);
+            let Some(template) = route_match
+                .template_candidates()
+                .iter()
+                .find(|candidate| templates.has_template(candidate))
+            else {
+                if matches!(route_match, RouteMatch::Entry { .. }) {
+                    diagnostics.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        category: DiagnosticCategory::Template,
+                        file: source_file,
+                        field_path: None,
+                        rule: "missing_template".to_owned(),
+                        expected: format!(
+                            "One of candidate templates [{}]",
+                            route_match.template_candidates().join(", ")
+                        ),
+                        actual: "no matching template found in templates/".to_owned(),
+                        message: format!(
+                            "Route '{}' could not be rendered because none of its candidate templates [{}] exist.",
+                            route.uri,
+                            route_match.template_candidates().join(", ")
+                        ),
+                        fix_hint: format!(
+                            "Create '{}' (or 'templates/default.html') so route '{}' can render.",
+                            route_match.template(),
+                            route.uri
+                        ),
+                    });
+                }
+                continue;
+            };
+
+            let cascade_req = CascadeRequest::from_uri(&route.host, &route.uri);
+            let augmenter = Augmenter::new(&graph);
+            let lazy_entry = match &route_match {
+                RouteMatch::Entry { entry, .. } => {
+                    Some(Arc::new(LazyEntry::new(Arc::clone(&graph), Arc::clone(entry))))
+                }
+                _ => None,
+            };
+
+            let cascade = if lazy_entry.is_some() {
+                DataCascade::assemble_lazy_base_with_options(
+                    &augmenter,
+                    &route_match,
+                    &cascade_req,
+                    options.include_drafts,
+                    now,
+                )
+            } else {
+                DataCascade::assemble_with_options(
+                    &augmenter,
+                    &route_match,
+                    &cascade_req,
+                    options.include_drafts,
+                    now,
+                )
+            };
+
+            let base_vars: IndexMap<String, MiniJinjaValue> = cascade
+                .variables()
+                .iter()
+                .map(|(k, v)| (k.clone(), MiniJinjaValue::from_serialize(v)))
+                .collect();
+            let ctx = LazyCascadeContext::new(base_vars, lazy_entry);
+            let scope = RenderScope::new(
+                Arc::clone(&graph),
+                route_match.site().handle.clone(),
+                route_match.matched_path().to_owned(),
+            )
+            .with_include_drafts(options.include_drafts)
+            .with_now(now);
+
+            checked_routes += 1;
+
+            let html = match templates.render_with_graph(
+                template,
+                MiniJinjaValue::from_object(ctx),
+                scope,
+            ) {
+                Ok(rendered) => rendered,
+                Err(err) => {
+                    diagnostics.push(err.to_validation_diagnostic());
+                    continue;
+                }
+            };
+
+            let extracted = extract_html_links_and_images(&html);
+            let site_cfg = route_match.site();
+            let site_origin_url = Url::parse(site_cfg.url.trim()).ok();
+
+            // Check every `<a href="...">`.
+            for raw_href in extracted.links {
+                let Some(resolved_uri) =
+                    resolve_internal_href(&raw_href, &route.uri, site_origin_url.as_ref())
+                else {
+                    continue;
+                };
+
+                if !is_valid_internal_target(
+                    &graph,
+                    active_router,
+                    asset_checker,
+                    site_cfg,
+                    &route.host,
+                    &resolved_uri,
+                    &disk_url_prefixes,
+                    options.include_drafts,
+                    now,
+                ) {
+                    let reason = format!(
+                        "Resolved path '{resolved_uri}' does not match any published route, built-in feed, or local asset."
+                    );
+                    diagnostics.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        category: DiagnosticCategory::Link,
+                        file: source_file.clone(),
+                        field_path: Some(format!(
+                            "html.a[href=\"{}\"]",
+                            truncate_actual(&raw_href)
+                        )),
+                        rule: "broken_internal_link".to_owned(),
+                        expected: "Existing published route, feed, or local asset".to_owned(),
+                        actual: truncate_actual(&resolved_uri),
+                        message: format!(
+                            "Broken internal link '{raw_href}' (resolved to '{resolved_uri}') on route '{}'.",
+                            route.uri
+                        ),
+                        fix_hint: format!(
+                            "Update the link target '{raw_href}' in '{source_file}' (or its template) to a valid published URI."
+                        ),
+                    });
+                    broken_links.push(BrokenLink {
+                        source_uri: route.uri.clone(),
+                        source_file: source_file.clone(),
+                        site: site_cfg.handle.clone(),
+                        href: raw_href,
+                        resolved_uri,
+                        reason,
+                    });
+                }
+            }
+
+            // Check every `<img ...>` for `alt` presence and local `src` existence.
+            for img in extracted.images {
+                let raw_src = img.src.as_deref().unwrap_or("").trim().to_owned();
+
+                if !img.has_alt {
+                    let src_label = if raw_src.is_empty() {
+                        "<missing src>".to_owned()
+                    } else {
+                        raw_src.clone()
+                    };
+                    diagnostics.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Warning,
+                        category: DiagnosticCategory::Link,
+                        file: source_file.clone(),
+                        field_path: Some(format!(
+                            "html.img[src=\"{}\"].alt",
+                            truncate_actual(&src_label)
+                        )),
+                        rule: "missing_image_alt".to_owned(),
+                        expected:
+                            "alt attribute on <img> element (use alt=\"\" for decorative images)"
+                                .to_owned(),
+                        actual: truncate_actual(&format!("<img src=\"{src_label}\">")),
+                        message: format!(
+                            "Image '{}' on route '{}' is missing an 'alt' attribute.",
+                            truncate_actual(&src_label),
+                            route.uri
+                        ),
+                        fix_hint:
+                            "Add a descriptive alt=\"...\" attribute (or alt=\"\" if purely decorative) for accessibility."
+                                .to_owned(),
+                    });
+                    missing_alt_images.push(MissingAltImage {
+                        source_uri: route.uri.clone(),
+                        source_file: source_file.clone(),
+                        site: site_cfg.handle.clone(),
+                        src: raw_src.clone(),
+                    });
+                }
+
+                if raw_src.is_empty() {
+                    let reason = "Image element has an empty or missing 'src' attribute.".to_owned();
+                    diagnostics.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        category: DiagnosticCategory::Link,
+                        file: source_file.clone(),
+                        field_path: Some("html.img.src".to_owned()),
+                        rule: "missing_local_image".to_owned(),
+                        expected: "Non-empty image src pointing to an existing asset or external URL"
+                            .to_owned(),
+                        actual: "<empty>".to_owned(),
+                        message: format!(
+                            "Image element on route '{}' has an empty or missing 'src' attribute.",
+                            route.uri
+                        ),
+                        fix_hint: format!(
+                            "Set a valid 'src' attribute on the <img> element rendered for '{source_file}'."
+                        ),
+                    });
+                    broken_images.push(BrokenImage {
+                        source_uri: route.uri.clone(),
+                        source_file: source_file.clone(),
+                        site: site_cfg.handle.clone(),
+                        src: raw_src,
+                        resolved_asset: None,
+                        reason,
+                    });
+                    continue;
+                }
+
+                if is_external_or_inline_img_src(&raw_src) {
+                    continue;
+                }
+
+                let resolved_asset = extract_local_asset_path_from_src(
+                    &raw_src,
+                    &route.uri,
+                    &disk_url_prefixes,
+                );
+
+                let exists = resolved_asset
+                    .as_deref()
+                    .is_some_and(|rel| asset_checker.asset_exists(rel));
+
+                if !exists {
+                    let reason = match resolved_asset.as_deref() {
+                        Some(rel) => format!("Local image asset '{rel}' does not exist."),
+                        None => format!("Local image src '{raw_src}' is not a valid asset path."),
+                    };
+                    diagnostics.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        category: DiagnosticCategory::Link,
+                        file: source_file.clone(),
+                        field_path: Some(format!(
+                            "html.img[src=\"{}\"]",
+                            truncate_actual(&raw_src)
+                        )),
+                        rule: "missing_local_image".to_owned(),
+                        expected: "Existing local asset file".to_owned(),
+                        actual: truncate_actual(resolved_asset.as_deref().unwrap_or(&raw_src)),
+                        message: format!(
+                            "Missing local image '{}' on route '{}': {reason}",
+                            truncate_actual(&raw_src),
+                            route.uri
+                        ),
+                        fix_hint: format!(
+                            "Upload or place the missing image asset for '{}' in the configured asset root, or fix the <img> src.",
+                            truncate_actual(&raw_src)
+                        ),
+                    });
+                    broken_images.push(BrokenImage {
+                        source_uri: route.uri.clone(),
+                        source_file: source_file.clone(),
+                        site: site_cfg.handle.clone(),
+                        src: raw_src,
+                        resolved_asset,
+                        reason,
+                    });
+                }
+            }
+        }
+
+        broken_links.sort_by(|a, b| {
+            a.source_uri
+                .cmp(&b.source_uri)
+                .then_with(|| a.href.cmp(&b.href))
+                .then_with(|| a.resolved_uri.cmp(&b.resolved_uri))
+        });
+        broken_images.sort_by(|a, b| {
+            a.source_uri
+                .cmp(&b.source_uri)
+                .then_with(|| a.src.cmp(&b.src))
+        });
+        missing_alt_images.sort_by(|a, b| {
+            a.source_uri
+                .cmp(&b.source_uri)
+                .then_with(|| a.src.cmp(&b.src))
+        });
+        diagnostics.sort_by(|a, b| {
+            a.file
+                .cmp(&b.file)
+                .then_with(|| a.field_path.cmp(&b.field_path))
+                .then_with(|| a.rule.cmp(&b.rule))
+                .then_with(|| a.message.cmp(&b.message))
+        });
+
+        LinkCheckReport {
+            checked_routes,
+            broken_links,
+            broken_images,
+            missing_alt_images,
+            diagnostics,
+        }
+    }
+}
+
+// =============================================================================
+// Route Discovery
+// =============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct TargetRoute {
+    site: String,
+    host: String,
+    uri: String,
+}
+
+fn collect_target_routes(
+    graph: &ContentGraph,
+    templates: &TemplateEngine,
+    router: &SiteRouter,
+    options: &LinkCheckOptions,
+    now: DateTime<Utc>,
+) -> Vec<TargetRoute> {
+    let mut routes: BTreeSet<TargetRoute> = BTreeSet::new();
+
+    let sites: Vec<SiteConfig> = if graph.config.sites.is_empty() {
+        vec![SiteConfig::default()]
+    } else {
+        graph.config.sites.clone()
+    };
+
+    for site in &sites {
+        let host = normalize_host(&site.url);
+
+        // 1. Published entries in this site (or visible when `include_drafts == true`).
+        for entry in graph.entries_by_id.values() {
+            if entry.site != site.handle {
+                continue;
+            }
+            if let Some(col) = graph.collections.get(&entry.collection)
+                && !collection_allows_site(col, &site.handle)
+            {
+                continue;
+            }
+            if !is_entry_visible(entry, options.include_drafts, now) {
+                continue;
+            }
+            if let Some(local_uri) = entry.uri.as_deref() {
+                routes.insert(TargetRoute {
+                    site: site.handle.clone(),
+                    host: host.clone(),
+                    uri: join_site_prefix(&site.url_prefix, local_uri),
+                });
+            }
+        }
+
+        // 2. Collection archives that have a matching template in `templates/`.
+        for col in graph.collections.values() {
+            if !collection_allows_site(col, &site.handle) {
+                continue;
+            }
+            let Some(route_pattern) = col.route.as_deref() else {
+                continue;
+            };
+            let Some(archive_local) = static_prefix_before_placeholder(route_pattern) else {
+                continue;
+            };
+            let full_uri = join_site_prefix(&site.url_prefix, &archive_local);
+            let matched =
+                router.resolve_request_at(graph, &host, &full_uri, options.include_drafts, now);
+            if matches!(matched, RouteMatch::CollectionArchive { .. })
+                && matched
+                    .template_candidates()
+                    .iter()
+                    .any(|c| templates.has_template(c))
+            {
+                routes.insert(TargetRoute {
+                    site: site.handle.clone(),
+                    host: host.clone(),
+                    uri: full_uri,
+                });
+            }
+        }
+
+        // 3. Taxonomy index & term archives that have a matching template in `templates/`.
+        for tax in graph.taxonomies.values() {
+            if !taxonomy_allows_site(tax, &site.handle) {
+                continue;
+            }
+            let index_local = match tax.route.as_deref() {
+                Some(pattern) => {
+                    let expanded = pattern.replace("{taxonomy}", &tax.handle);
+                    static_prefix_before_placeholder(&expanded)
+                }
+                None => Some(format!("/{}", tax.handle)),
+            };
+            if let Some(local_path) = index_local {
+                let full_uri = join_site_prefix(&site.url_prefix, &local_path);
+                let matched =
+                    router.resolve_request_at(graph, &host, &full_uri, options.include_drafts, now);
+                if matches!(matched, RouteMatch::TaxonomyIndex { .. })
+                    && matched
+                        .template_candidates()
+                        .iter()
+                        .any(|c| templates.has_template(c))
+                {
+                    routes.insert(TargetRoute {
+                        site: site.handle.clone(),
+                        host: host.clone(),
+                        uri: full_uri,
+                    });
+                }
+            }
+
+            for term in graph.terms_by_id.values() {
+                if term.taxonomy != tax.handle || term.site != site.handle {
+                    continue;
+                }
+                let local_path = term_resolved_uri(tax, term);
+                let full_uri = join_site_prefix(&site.url_prefix, &local_path);
+                let matched =
+                    router.resolve_request_at(graph, &host, &full_uri, options.include_drafts, now);
+                if matches!(matched, RouteMatch::TaxonomyTerm { .. })
+                    && matched
+                        .template_candidates()
+                        .iter()
+                        .any(|c| templates.has_template(c))
+                {
+                    routes.insert(TargetRoute {
+                        site: site.handle.clone(),
+                        host: host.clone(),
+                        uri: full_uri,
+                    });
+                }
+            }
+        }
+
+        // 4. Static custom routes without `{param}` placeholders whose template exists.
+        for custom in router.custom_routes() {
+            if !custom.sites.is_empty() && !custom.sites.iter().any(|s| s == &site.handle) {
+                continue;
+            }
+            if custom.pattern.contains('{') || custom.pattern.contains('}') {
+                continue;
+            }
+            if !templates.has_template(&custom.template) {
+                continue;
+            }
+            let full_uri = join_site_prefix(&site.url_prefix, &custom.pattern);
+            routes.insert(TargetRoute {
+                site: site.handle.clone(),
+                host: host.clone(),
+                uri: full_uri,
+            });
+        }
+    }
+
+    routes.into_iter().collect()
+}
+
+fn source_file_for_route_match(route_match: &RouteMatch, fallback_uri: &str) -> String {
+    match route_match {
+        RouteMatch::Entry { entry, .. } => path_to_posix(&entry.source_path),
+        RouteMatch::CollectionArchive { collection, .. } => {
+            format!("content/collections/{}/collection.yaml", collection.handle)
+        }
+        RouteMatch::TaxonomyIndex { taxonomy, .. } => {
+            format!("content/taxonomies/{}/taxonomy.yaml", taxonomy.handle)
+        }
+        RouteMatch::TaxonomyTerm { term, .. } => path_to_posix(&term.source_path),
+        RouteMatch::Custom { route, .. } => format!("templates/{}", route.template),
+        RouteMatch::NotFound { .. } => fallback_uri.to_owned(),
+    }
+}
+
+fn join_site_prefix(url_prefix: &str, local_uri: &str) -> String {
+    let norm_prefix = normalize_uri(url_prefix);
+    let norm_local = normalize_uri(local_uri);
+    if norm_prefix == "/" {
+        norm_local
+    } else if norm_local == "/" {
+        norm_prefix
+    } else {
+        normalize_uri(&format!("{norm_prefix}{norm_local}"))
+    }
+}
+
+fn collection_allows_site(col: &CollectionConfig, site_handle: &str) -> bool {
+    col.sites.is_empty() || col.sites.iter().any(|s| s == site_handle)
+}
+
+fn taxonomy_allows_site(tax: &TaxonomyConfig, site_handle: &str) -> bool {
+    tax.sites.is_empty() || tax.sites.iter().any(|s| s == site_handle)
+}
+
+fn static_prefix_before_placeholder(pattern: &str) -> Option<String> {
+    let normalized = normalize_uri(pattern);
+    if normalized == "/" {
+        return None;
+    }
+
+    let mut static_segments = Vec::new();
+    for seg in normalized.trim_start_matches('/').split('/') {
+        if seg.contains('{') || seg.contains('}') {
+            break;
+        }
+        if !seg.is_empty() {
+            static_segments.push(seg);
+        }
+    }
+
+    if static_segments.is_empty() {
+        None
+    } else {
+        Some(format!("/{}", static_segments.join("/")))
+    }
+}
+
+fn term_resolved_uri(taxonomy: &TaxonomyConfig, term: &Term) -> String {
+    if let Some(uri) = term.uri.as_deref() {
+        return normalize_uri(uri);
+    }
+    let clean_slug = term.slug.trim_matches('/');
+    match taxonomy.route.as_deref() {
+        Some(pattern) => {
+            let substituted = pattern
+                .replace("{slug}", clean_slug)
+                .replace("{taxonomy}", &term.taxonomy)
+                .replace("{site}", &term.site)
+                .replace("{id}", &term.id);
+            normalize_uri(&substituted)
+        }
+        None => normalize_uri(&format!("/{}/{clean_slug}", taxonomy.handle)),
+    }
+}
+
+// =============================================================================
+// HTML5 Tokenization via `html5ever`
+// =============================================================================
+
+#[derive(Debug, Default)]
+struct HtmlImageTag {
+    src: Option<String>,
+    has_alt: bool,
+}
+
+#[derive(Debug, Default)]
+struct ExtractedHtml {
+    links: Vec<String>,
+    images: Vec<HtmlImageTag>,
+}
+
+struct HtmlLinkSink {
+    extracted: RefCell<ExtractedHtml>,
+}
+
+impl HtmlLinkSink {
+    fn new() -> Self {
+        Self {
+            extracted: RefCell::new(ExtractedHtml::default()),
+        }
+    }
+}
+
+impl TokenSink for HtmlLinkSink {
+    type Handle = ();
+
+    fn process_token(&self, token: Token, _line_number: u64) -> TokenSinkResult<Self::Handle> {
+        if let Token::TagToken(tag) = token
+            && tag.kind == TagKind::StartTag
+        {
+            match &*tag.name {
+                "a" => {
+                    for attr in &tag.attrs {
+                        if &*attr.name.local == "href" {
+                            self.extracted
+                                .borrow_mut()
+                                .links
+                                .push(attr.value.to_string());
+                            break;
+                        }
+                    }
+                }
+                "img" => {
+                    let mut src: Option<String> = None;
+                    let mut has_alt = false;
+                    for attr in &tag.attrs {
+                        match &*attr.name.local {
+                            "src" if src.is_none() => {
+                                src = Some(attr.value.to_string());
+                            }
+                            "alt" => {
+                                has_alt = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    self.extracted
+                        .borrow_mut()
+                        .images
+                        .push(HtmlImageTag { src, has_alt });
+                }
+                _ => {}
+            }
+        }
+        TokenSinkResult::Continue
+    }
+}
+
+fn extract_html_links_and_images(html: &str) -> ExtractedHtml {
+    let sink = HtmlLinkSink::new();
+    let tokenizer = Tokenizer::new(sink, TokenizerOpts::default());
+    let buffer = BufferQueue::default();
+    buffer.push_back(StrTendril::from(html));
+    let _ = tokenizer.feed(&buffer);
+    tokenizer.end();
+    tokenizer.sink.extracted.into_inner()
+}
+
+// =============================================================================
+// URL & Asset Target Resolution
+// =============================================================================
+
+/// Resolves an HTML `<a href="...">` value into a normalized internal URI, or returns `None`
+/// when `href` is empty, fragment-only, non-HTTP scheme, or external to `site_origin`.
+fn resolve_internal_href(
+    raw_href: &str,
+    current_uri: &str,
+    site_origin: Option<&Url>,
+) -> Option<String> {
+    let trimmed = raw_href.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    for skip_scheme in [
+        "mailto:",
+        "tel:",
+        "javascript:",
+        "data:",
+        "sms:",
+        "blob:",
+        "about:",
+    ] {
+        if lower.starts_with(skip_scheme) {
+            return None;
+        }
+    }
+
+    // Protocol-relative `//host/path` or absolute `http://` / `https://`.
+    if trimmed.starts_with("//") || lower.starts_with("http://") || lower.starts_with("https://") {
+        let parsed = if trimmed.starts_with("//") {
+            let scheme = site_origin.map_or("https", Url::scheme);
+            Url::parse(&format!("{scheme}:{trimmed}")).ok()?
+        } else {
+            Url::parse(trimmed).ok()?
+        };
+
+        let site_url = site_origin?;
+        if same_origin(&parsed, site_url) {
+            return Some(normalize_uri(parsed.path()));
+        }
+        return None;
+    }
+
+    // Skip any other URI scheme (e.g. `ftp:`, `vscode:`, `urn:`) appearing before `/`, `?`, `#`.
+    if has_uri_scheme(trimmed) {
+        return None;
+    }
+
+    // Resolve site-relative or page-relative hrefs cleanly via RFC 3986 URL joining.
+    let base_uri = normalize_uri(current_uri);
+    let base = Url::parse(&format!("http://stoke.internal{base_uri}")).ok()?;
+    let joined = base.join(trimmed).ok()?;
+    Some(normalize_uri(joined.path()))
+}
+
+fn same_origin(a: &Url, b: &Url) -> bool {
+    a.host_str()
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|ha| {
+            b.host_str()
+                .map(str::to_ascii_lowercase)
+                .is_some_and(|hb| ha == hb)
+        })
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+fn has_uri_scheme(raw: &str) -> bool {
+    let mut chars = raw.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() {
+        return false;
+    }
+    for ch in chars {
+        if ch == ':' {
+            return true;
+        }
+        if !(ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.')) {
+            return false;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn is_valid_internal_target(
+    graph: &ContentGraph,
+    router: &SiteRouter,
+    asset_checker: &dyn AssetChecker,
+    site: &SiteConfig,
+    host: &str,
+    resolved_uri: &str,
+    disk_url_prefixes: &[String],
+    include_drafts: bool,
+    now: DateTime<Utc>,
+) -> bool {
+    // 1. Dynamic CMS route match (entries, collection archives, taxonomy archives, custom routes).
+    if !router
+        .resolve_request_at(graph, host, resolved_uri, include_drafts, now)
+        .is_not_found()
+    {
+        return true;
+    }
+
+    // 2. Built-in public SEO/feed routes (`/sitemap.xml`, `/robots.txt`, `/rss/{col}.xml`, `/{prefix}/rss/{col}.xml`).
+    if is_builtin_public_route(graph, site, resolved_uri) {
+        return true;
+    }
+
+    // 3. Local image transform or asset URL (`/img/{preset}/{*path}`, `/assets/{*path}`, etc.).
+    if let Some(asset_rel) = extract_asset_path_from_uri(resolved_uri, disk_url_prefixes)
+        && asset_checker.asset_exists(&asset_rel)
+    {
+        return true;
+    }
+
+    false
+}
+
+fn is_builtin_public_route(graph: &ContentGraph, site: &SiteConfig, resolved_uri: &str) -> bool {
+    if resolved_uri == "/sitemap.xml" || resolved_uri == "/robots.txt" {
+        return true;
+    }
+
+    // `/rss/{collection}.xml`
+    if let Some(rest) = resolved_uri.strip_prefix("/rss/") {
+        return is_valid_rss_collection_file(graph, &site.handle, rest);
+    }
+
+    // `/{site_prefix}/rss/{collection}.xml` across any configured site prefix.
+    for configured_site in &graph.config.sites {
+        let prefix = normalize_uri(&configured_site.url_prefix);
+        if prefix == "/" {
+            continue;
+        }
+        let rss_prefix = format!("{prefix}/rss/");
+        if let Some(rest) = resolved_uri.strip_prefix(&rss_prefix) {
+            return is_valid_rss_collection_file(graph, &configured_site.handle, rest);
+        }
+    }
+
+    false
+}
+
+fn is_valid_rss_collection_file(
+    graph: &ContentGraph,
+    site_handle: &str,
+    collection_xml: &str,
+) -> bool {
+    let Some(handle) = collection_xml.strip_suffix(".xml") else {
+        return false;
+    };
+    if handle.is_empty() || handle.contains('/') {
+        return false;
+    }
+    graph
+        .collections
+        .get(handle)
+        .is_some_and(|col| col.dated && collection_allows_site(col, site_handle))
+}
+
+fn is_external_or_inline_img_src(src: &str) -> bool {
+    let lower = src.to_ascii_lowercase();
+    src.starts_with("//")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("data:")
+        || lower.starts_with("blob:")
+}
+
+fn collect_local_disk_url_prefixes(graph: &ContentGraph) -> Vec<String> {
+    let mut prefixes = Vec::new();
+    for disk in graph.config.storage.disks.values() {
+        if let Some(url) = disk.url.as_deref() {
+            let trimmed = url.trim();
+            if trimmed.starts_with('/') {
+                let norm = normalize_uri(trimmed);
+                if norm != "/" && !prefixes.contains(&norm) {
+                    prefixes.push(norm);
+                }
+            }
+        }
+    }
+    if !prefixes.iter().any(|p| p == "/assets") {
+        prefixes.push("/assets".to_owned());
+    }
+    // Sort longest prefix first so more specific prefixes match before shorter ones.
+    prefixes.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    prefixes
+}
+
+/// Extracts an asset-relative path from an `/img/...` or configured disk URL prefix URI.
+fn extract_asset_path_from_uri(uri_path: &str, disk_url_prefixes: &[String]) -> Option<String> {
+    let without_query = strip_query_and_fragment(uri_path);
+    let normalized = normalize_uri(without_query);
+
+    // `/img/{preset}/{*path}` or `/img/custom/{*path}`
+    if let Some(rest) = normalized.strip_prefix("/img/") {
+        let (preset, asset_part) = rest.split_once('/')?;
+        if preset.is_empty() || asset_part.is_empty() {
+            return None;
+        }
+        return percent_decode_utf8(asset_part);
+    }
+
+    // Configured asset disk URL prefixes (e.g. `/assets/{*path}`, `/media/{*path}`).
+    for prefix in disk_url_prefixes {
+        let with_slash = format!("{prefix}/");
+        if let Some(asset_part) = normalized.strip_prefix(&with_slash)
+            && !asset_part.is_empty()
+        {
+            return percent_decode_utf8(asset_part);
+        }
+    }
+
+    None
+}
+
+/// Extracts an asset-relative path from a local `<img src="...">` attribute value.
+fn extract_local_asset_path_from_src(
+    raw_src: &str,
+    current_uri: &str,
+    disk_url_prefixes: &[String],
+) -> Option<String> {
+    let without_query = strip_query_and_fragment(raw_src).trim();
+    if without_query.is_empty() {
+        return None;
+    }
+
+    if without_query.starts_with('/') {
+        if let Some(mapped) = extract_asset_path_from_uri(without_query, disk_url_prefixes) {
+            return Some(mapped);
+        }
+        let trimmed = without_query.trim_start_matches('/');
+        if trimmed.is_empty() {
+            return None;
+        }
+        return percent_decode_utf8(trimmed);
+    }
+
+    // Relative local image path (e.g. `hero.jpg` or `images/hero.jpg`).
+    // First try treating it directly as an asset-relative path, or resolve against current URI.
+    if !without_query.contains("..") {
+        return percent_decode_utf8(without_query);
+    }
+
+    let base_uri = normalize_uri(current_uri);
+    let base = Url::parse(&format!("http://stoke.internal{base_uri}")).ok()?;
+    let joined = base.join(without_query).ok()?;
+    let joined_path = joined.path();
+    if let Some(mapped) = extract_asset_path_from_uri(joined_path, disk_url_prefixes) {
+        return Some(mapped);
+    }
+    let trimmed = joined_path.trim_start_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    percent_decode_utf8(trimmed)
+}
+
+fn strip_query_and_fragment(raw: &str) -> &str {
+    let without_frag = raw.split_once('#').map_or(raw, |(before, _)| before);
+    without_frag
+        .split_once('?')
+        .map_or(without_frag, |(before, _)| before)
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_val(bytes[i + 1])?;
+            let lo = hex_val(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+
+    String::from_utf8(out).ok()
+}
+
+const fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+// =============================================================================
+// Unit Tests
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn write_file(root: &Path, rel: &str, content: &str) {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create parent dirs");
+        }
+        fs::write(&path, content).expect("write fixture file");
+    }
+
+    fn build_links_fixture(article_template: &str) -> TempDir {
+        let dir = TempDir::new().expect("temp dir");
+        let root = dir.path();
+
+        write_file(
+            root,
+            "config/stoke.yaml",
+            r#"
+brand:
+  name: Stoke Links Test
+sites:
+  - handle: default
+    name: Default
+    locale: en
+    url_prefix: /
+    url: https://example.com
+    default: true
+"#,
+        );
+
+        write_file(
+            root,
+            "content/collections/pages/collection.yaml",
+            r#"
+title: Pages
+route: /{slug}
+template: pages/show.html
+"#,
+        );
+
+        write_file(
+            root,
+            "content/collections/articles/collection.yaml",
+            r#"
+title: Articles
+route: /articles/{slug}
+template: articles/show.html
+dated: true
+"#,
+        );
+
+        write_file(
+            root,
+            "content/collections/pages/about.md",
+            r#"---
+id: page_about
+slug: about
+status: published
+title: About
+---
+
+About page.
+"#,
+        );
+
+        write_file(
+            root,
+            "content/collections/articles/2026-12-01.hello.md",
+            r#"---
+id: art_hello
+slug: hello
+status: published
+title: Hello World
+---
+
+Hello article body.
+"#,
+        );
+
+        write_file(
+            root,
+            "content/collections/articles/2026-12-02.draft-post.md",
+            r#"---
+id: art_draft
+slug: draft-post
+status: draft
+title: Secret Draft
+---
+
+Not yet published.
+"#,
+        );
+
+        write_file(
+            root,
+            "storage/app/public/assets/hero.jpg",
+            "fake-jpeg-bytes",
+        );
+        write_file(
+            root,
+            "storage/app/public/assets/team photo.png",
+            "fake-png-bytes",
+        );
+
+        write_file(
+            root,
+            "templates/pages/show.html",
+            "<!doctype html><html><body><h1>{{ title }}</h1><a href=\"/articles/hello\">Articles</a></body></html>",
+        );
+        write_file(root, "templates/articles/show.html", article_template);
+
+        dir
+    }
+
+    #[tokio::test]
+    async fn clean_links_images_and_builtin_routes_pass() {
+        let dir = build_links_fixture(
+            r##"<!doctype html>
+<html>
+<body>
+  <a href="/about">About</a>
+  <a href="/about?ref=nav#top">About with query</a>
+  <a href="https://example.com/about">Same-origin absolute</a>
+  <a href="https://external.org/anything">External link</a>
+  <a href="#section-1">Fragment</a>
+  <a href="mailto:hello@example.com">Email</a>
+  <a href="tel:+1234567890">Phone</a>
+  <a href="javascript:void(0)">JS</a>
+  <a href="/sitemap.xml">Sitemap</a>
+  <a href="/robots.txt">Robots</a>
+  <a href="/rss/articles.xml">RSS</a>
+  <a href="/assets/hero.jpg">Direct Asset</a>
+  <img src="/img/hero/hero.jpg" alt="Hero photo">
+  <img src="/img/custom/team%20photo.png?w=600&sig=abc" alt="">
+  <img src="/assets/hero.jpg" alt="Asset direct">
+  <img src="https://cdn.external.org/banner.webp" alt="External CDN">
+  <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" alt="">
+</body>
+</html>"##,
+        );
+
+        let store = ContentStore::open_from_disk(dir.path())
+            .await
+            .expect("open store");
+        let templates = TemplateEngine::new(dir.path().join("templates")).expect("templates");
+
+        let report = LinkChecker::check_all(&store, &templates);
+        assert_eq!(report.checked_routes, 2); // `/about` and `/articles/hello` (draft skipped)
+        assert!(
+            report.broken_links.is_empty(),
+            "unexpected broken links: {:#?}",
+            report.broken_links
+        );
+        assert!(
+            report.broken_images.is_empty(),
+            "unexpected broken images: {:#?}",
+            report.broken_images
+        );
+        assert!(
+            report.missing_alt_images.is_empty(),
+            "unexpected missing alt images: {:#?}",
+            report.missing_alt_images
+        );
+        assert!(
+            report.diagnostics.is_empty(),
+            "unexpected diagnostics: {:#?}",
+            report.diagnostics
+        );
+    }
+
+    #[tokio::test]
+    async fn detects_broken_internal_links_same_origin_and_draft_targets() {
+        let dir = build_links_fixture(
+            r#"<!doctype html>
+<html>
+<body>
+  <a href="/does-not-exist">Missing path</a>
+  <a href="https://example.com/missing-same-origin">Same-origin broken</a>
+  <a href="/articles/draft-post">Link to unpublished draft</a>
+  <a href="../missing-relative">Relative broken</a>
+  <a href="/rss/pages.xml">Undated collection RSS</a>
+</body>
+</html>"#,
+        );
+
+        let store = ContentStore::open_from_disk(dir.path())
+            .await
+            .expect("open store");
+        let templates = TemplateEngine::new(dir.path().join("templates")).expect("templates");
+
+        let report = LinkChecker::check_all(&store, &templates);
+        assert_eq!(report.broken_links.len(), 5, "got: {:#?}", report.broken_links);
+
+        let broken_targets: Vec<&str> = report
+            .broken_links
+            .iter()
+            .map(|b| b.resolved_uri.as_str())
+            .collect();
+        assert!(broken_targets.contains(&"/does-not-exist"));
+        assert!(broken_targets.contains(&"/missing-same-origin"));
+        assert!(broken_targets.contains(&"/articles/draft-post"));
+        assert!(broken_targets.contains(&"/missing-relative"));
+        assert!(broken_targets.contains(&"/rss/pages.xml"));
+
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .all(|d| d.severity == DiagnosticSeverity::Error
+                    && d.category == DiagnosticCategory::Link
+                    && d.rule == "broken_internal_link")
+        );
+    }
+
+    #[tokio::test]
+    async fn detects_broken_local_images_and_missing_alt_attributes() {
+        let dir = build_links_fixture(
+            r#"<!doctype html>
+<html>
+<body>
+  <img src="/img/hero/missing.jpg" alt="Missing preset image">
+  <img src="/img/custom/nope.png?w=400" alt="Missing custom image">
+  <img src="/assets/not-there.webp" alt="Missing direct asset">
+  <img src="" alt="Empty src">
+  <img src="/img/hero/hero.jpg">
+  <img src="/img/hero/hero.jpg" alt="">
+</body>
+</html>"#,
+        );
+
+        let store = ContentStore::open_from_disk(dir.path())
+            .await
+            .expect("open store");
+        let templates = TemplateEngine::new(dir.path().join("templates")).expect("templates");
+
+        let report = LinkChecker::check_all(&store, &templates);
+        assert_eq!(report.broken_images.len(), 4, "got: {:#?}", report.broken_images);
+        assert_eq!(
+            report.missing_alt_images.len(),
+            1,
+            "only the <img> without an alt attribute should warn (alt=\"\" is valid): {:#?}",
+            report.missing_alt_images
+        );
+        assert_eq!(report.missing_alt_images[0].src, "/img/hero/hero.jpg");
+
+        let missing_img_diags = report
+            .diagnostics
+            .iter()
+            .filter(|d| d.rule == "missing_local_image" && d.severity == DiagnosticSeverity::Error)
+            .count();
+        let missing_alt_diags = report
+            .diagnostics
+            .iter()
+            .filter(|d| d.rule == "missing_image_alt" && d.severity == DiagnosticSeverity::Warning)
+            .count();
+        assert_eq!(missing_img_diags, 4);
+        assert_eq!(missing_alt_diags, 1);
+    }
+
+    #[tokio::test]
+    async fn checks_collection_archives_when_template_exists() {
+        let dir = build_links_fixture(
+            r#"<!doctype html><html><body><a href="/articles">Archive</a></body></html>"#,
+        );
+        write_file(
+            dir.path(),
+            "templates/articles/index.html",
+            r#"<!doctype html><html><body><a href="/articles/broken-on-archive">Bad</a></body></html>"#,
+        );
+
+        let store = ContentStore::open_from_disk(dir.path())
+            .await
+            .expect("open store");
+        let templates = TemplateEngine::new(dir.path().join("templates")).expect("templates");
+
+        let report = LinkChecker::check_all(&store, &templates);
+        assert_eq!(report.checked_routes, 3); // `/about`, `/articles`, `/articles/hello`
+        assert_eq!(report.broken_links.len(), 1);
+        assert_eq!(report.broken_links[0].source_uri, "/articles");
+        assert_eq!(
+            report.broken_links[0].resolved_uri,
+            "/articles/broken-on-archive"
+        );
+    }
+
+    #[tokio::test]
+    async fn checks_taxonomy_archives_multisite_prefixes_and_render_errors() {
+        let dir = TempDir::new().expect("temp dir");
+        let root = dir.path();
+
+        write_file(
+            root,
+            "config/stoke.yaml",
+            r#"
+brand:
+  name: MultiSite Links
+sites:
+  - handle: en
+    name: English
+    locale: en
+    url_prefix: /
+    url: https://example.com
+    default: true
+  - handle: fr
+    name: French
+    locale: fr
+    url_prefix: /fr
+    url: https://example.com
+    default: false
+"#,
+        );
+        write_file(
+            root,
+            "content/collections/articles/collection.yaml",
+            "title: Articles\nroute: /articles/{slug}\ntemplate: articles/show.html\ndated: true\n",
+        );
+        write_file(
+            root,
+            "content/taxonomies/tags/taxonomy.yaml",
+            "title: Tags\nroute: /tags/{slug}\n",
+        );
+        write_file(
+            root,
+            "content/taxonomies/tags/rust.yaml",
+            "title: Rust\n",
+        );
+        write_file(
+            root,
+            "content/collections/articles/en/2026-12-01.hello.md",
+            "---\nid: art_en\nslug: hello\nstatus: published\ntitle: Hello\n---\n\nHi.\n",
+        );
+        write_file(
+            root,
+            "content/collections/articles/fr/2026-12-01.bonjour.md",
+            "---\nid: art_fr\nslug: bonjour\nstatus: published\ntitle: Bonjour\n---\n\nSalut.\n",
+        );
+        write_file(
+            root,
+            "templates/articles/show.html",
+            r#"<!doctype html><html><body><a href="/fr/rss/articles.xml">FR RSS</a><a href="/tags/rust">Rust Tag</a></body></html>"#,
+        );
+        write_file(
+            root,
+            "templates/tags/show.html",
+            r#"<!doctype html><html><body><a href="/articles/hello">OK</a><a href="/tags/missing">Broken</a></body></html>"#,
+        );
+
+        let store = ContentStore::open_from_disk(root).await.expect("open store");
+        let templates = TemplateEngine::new(root.join("templates")).expect("templates");
+
+        let report = LinkChecker::check_all(&store, &templates);
+        // `/articles/hello`, `/fr/articles/bonjour`, `/tags/rust`
+        assert_eq!(report.checked_routes, 3);
+        assert_eq!(report.broken_links.len(), 1);
+        assert_eq!(report.broken_links[0].source_uri, "/tags/rust");
+        assert_eq!(report.broken_links[0].resolved_uri, "/tags/missing");
+
+        // Now break template rendering at runtime and ensure a Template diagnostic is emitted.
+        write_file(
+            root,
+            "templates/articles/show.html",
+            "{{ title | nonexistent_filter }}",
+        );
+        templates.reload().expect("reload templates");
+        let err_report = LinkChecker::check_all(&store, &templates);
+        assert!(
+            err_report
+                .diagnostics
+                .iter()
+                .any(|d| d.category == DiagnosticCategory::Template
+                    && d.severity == DiagnosticSeverity::Error),
+            "expected template render error diagnostic: {:#?}",
+            err_report.diagnostics
+        );
+    }
+}
