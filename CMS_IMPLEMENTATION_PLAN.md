@@ -15,11 +15,11 @@ Update counts and statuses as tasks are completed. Pick the first unchecked task
 | **Phase 0** | Project Setup, Workspace Architecture & Laravel Rust Beta Validation | `2R + 6T` | 8 | `8 / 8` | `Complete` |
 | **Phase 1** | Core Flat-File Content Engine, Blueprints, Validator & Query Builder | `1R + 10T` | 11 | `11 / 11` | `Complete` |
 | **Phase 2** | Templating, Public Routing, Media Pipeline & SEO | `2R + 9T` | 11 | `11 / 11` | `Complete` |
-| **Phase 3** | Embedded Rust MCP Server (`stdio` + Streamable HTTP) & Agent Skills | `1R + 8T` | 9 | `0 / 9` | `Not Started` |
+| **Phase 3** | Embedded Rust MCP Server (`stdio` + Streamable HTTP) & Agent Skills | `1R + 8T` | 9 | `2 / 9` | `In Progress` |
 | **Phase 4** | Control Panel Design System & Authoring MVP | `1R + 11T` | 12 | `0 / 12` | `Not Started` |
 | **Phase 5** | Split-Screen Live Preview (Reverb), Durable Workflows, Git & Polish | `1R + 8T` | 9 | `0 / 9` | `Not Started` |
 | **Phase 6** | End-to-End Agent Benchmark, Security Hardening & Production Readiness | `1R + 5T` | 6 | `0 / 6` | `Not Started` |
-| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`30 / 66`** | **`In Progress`** |
+| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`32 / 66`** | **`In Progress`** |
 
 ---
 
@@ -1374,7 +1374,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
 
 ### Phase 3: Embedded Rust MCP Server (`stdio` + Streamable HTTP) & Agent Skills (9 Tasks: 1 Research + 8 Build)
 
-- [ ] **R3.1 — [Research] Audit `rmcp` Crate APIs, MCP Streamable HTTP Security (`Origin` Validation) & Cross-Agent Skills Format**
+- [x] **R3.1 — [Research] Audit `rmcp` Crate APIs, MCP Streamable HTTP Security (`Origin` Validation) & Cross-Agent Skills Format**
   - **Depends on:** R0.2
   - **Files:** `docs/research/R3.1_rmcp_and_agent_skills_spec.md`
   - **Steps:**
@@ -1383,7 +1383,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Audit cross-agent conventions for `AGENTS.md`, `CLAUDE.md`, `.mcp.json`, and `.agents/skills/*/SKILL.md` (Claude Code, Cursor, Codex, Windsurf, Antigravity) to guarantee zero incompatible frontmatter fields or path assumptions.
   - **Verification:** `docs/research/R3.1_rmcp_and_agent_skills_spec.md` lists exact verified `rmcp` signatures, a tool-annotation matrix for all 16 tools, and an `Origin`-validation checklist.
 
-- [ ] **T3.1 — Scaffold `stoke-mcp` Crate with `rmcp` Dual-Transport Core (`stdio` + Streamable HTTP)**
+- [x] **T3.1 — Scaffold `stoke-mcp` Crate with `rmcp` Dual-Transport Core (`stdio` + Streamable HTTP)**
   - **Depends on:** R3.1, T1.7, T2.2, T2.5
   - **Files:** `crates/stoke-mcp/Cargo.toml`, `crates/stoke-mcp/src/lib.rs`, `crates/stoke-mcp/src/server.rs`, `crates/stoke-mcp/src/error.rs`, `crates/stoke-mcp/src/auth.rs`, `src/routes/console.rs`
   - **Steps:**
