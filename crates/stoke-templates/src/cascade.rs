@@ -366,14 +366,23 @@ impl DataCascade {
         if let RouteMatch::Entry { entry, .. } = resolved {
             // Layer 5: Ancestor tree entries (root -> direct parent) using shallow depth
             // to avoid exponential transitive relation hydration on deep page trees.
-            let ancestor_entries = collect_ancestor_entries(graph, entry);
+            let visibility = CascadeVisibility {
+                graph,
+                include_drafts,
+                now,
+            };
+            let ancestor_entries = collect_ancestor_entries(graph, entry, include_drafts, now);
             let ancestor_augmenter = augmenter.clone().with_max_depth(augmenter.max_depth.min(1));
             let mut ancestor_values = Vec::with_capacity(ancestor_entries.len());
 
             for ancestor in &ancestor_entries {
                 let ancestor_aug = ancestor_augmenter.augment(ancestor);
                 let ancestor_summary = ancestor_augmenter.entry_summary(ancestor, false);
-                ancestor_values.push(build_ancestor_value(&ancestor_summary, &ancestor_aug));
+                ancestor_values.push(build_ancestor_value(
+                    &ancestor_summary,
+                    &ancestor_aug,
+                    Some(&visibility),
+                ));
 
                 // Promote non-null ancestor fields in root -> direct-parent order so closer
                 // ancestors override further ancestors and global/collection defaults.
@@ -384,7 +393,11 @@ impl DataCascade {
                     {
                         continue;
                     }
-                    promote_safe_field(&mut variables, k, augmented_value_to_json(v));
+                    let json_val = augmented_value_to_json_filtered(v, Some(&visibility));
+                    if json_val.is_null() {
+                        continue;
+                    }
+                    promote_safe_field(&mut variables, k, json_val);
                 }
             }
             variables.insert("ancestors".to_owned(), Value::Array(ancestor_values));
@@ -393,7 +406,8 @@ impl DataCascade {
             if include_entry_layer {
                 let augmented = augmenter.augment(entry);
                 let raw_map = build_resolved_raw_entry_map(graph, entry, &augmented);
-                let entry_val = build_augmented_entry_value(&augmented, Some(raw_map));
+                let entry_val =
+                    build_augmented_entry_value(&augmented, Some(raw_map), Some(&visibility));
                 variables.insert("entry".to_owned(), entry_val);
 
                 // Promote augmented entry fields to top-level (overriding globals, collection
@@ -407,7 +421,11 @@ impl DataCascade {
                     if matches!(aug_val, AugmentedValue::Null) && !entry.data.contains_key(k) {
                         continue;
                     }
-                    promote_safe_field(&mut variables, k, augmented_value_to_json(aug_val));
+                    promote_safe_field(
+                        &mut variables,
+                        k,
+                        augmented_value_to_json_filtered(aug_val, Some(&visibility)),
+                    );
                 }
 
                 // Promote core entry metadata to top-level.
@@ -880,7 +898,12 @@ fn promote_term_fields(variables: &mut IndexMap<String, Value>, term: &Term) {
     );
 }
 
-fn collect_ancestor_entries<'a>(graph: &'a ContentGraph, entry: &Entry) -> Vec<&'a Arc<Entry>> {
+fn collect_ancestor_entries<'a>(
+    graph: &'a ContentGraph,
+    entry: &Entry,
+    include_drafts: bool,
+    now: DateTime<Utc>,
+) -> Vec<&'a Arc<Entry>> {
     let mut ancestors = Vec::new();
     let mut visited: HashSet<&str> = HashSet::new();
     visited.insert(entry.id.as_str());
@@ -899,7 +922,9 @@ fn collect_ancestor_entries<'a>(graph: &'a ContentGraph, entry: &Entry) -> Vec<&
         let Some(parent_entry) = graph.entries_by_id.get(parent_id) else {
             break;
         };
-        ancestors.push(parent_entry);
+        if crate::router::is_entry_visible(parent_entry, include_drafts, now) {
+            ancestors.push(parent_entry);
+        }
         current_id = parent_entry.id.as_str();
     }
 
@@ -911,11 +936,12 @@ fn collect_ancestor_entries<'a>(graph: &'a ContentGraph, entry: &Entry) -> Vec<&
 fn build_ancestor_value(
     summary: &stoke_core::augment::AugmentedEntrySummary,
     augmented: &AugmentedEntry,
+    visibility: Option<&CascadeVisibility<'_>>,
 ) -> Value {
     let mut obj = Map::new();
     let mut fields_map = Map::new();
     for (k, v) in &augmented.fields {
-        let json_val = augmented_value_to_json(v);
+        let json_val = augmented_value_to_json_filtered(v, visibility);
         obj.insert(k.clone(), json_val.clone());
         fields_map.insert(k.clone(), json_val);
     }
@@ -978,12 +1004,13 @@ fn build_resolved_raw_entry_map(
 fn build_augmented_entry_value(
     aug: &AugmentedEntry,
     raw_map: Option<Map<String, Value>>,
+    visibility: Option<&CascadeVisibility<'_>>,
 ) -> Value {
     let mut obj = Map::new();
     let mut fields_map = Map::new();
 
     for (k, v) in &aug.fields {
-        let json_val = augmented_value_to_json(v);
+        let json_val = augmented_value_to_json_filtered(v, visibility);
         obj.insert(k.clone(), json_val.clone());
         fields_map.insert(k.clone(), json_val);
     }
@@ -1139,10 +1166,35 @@ fn is_ancestor_non_inherited_key(key: &str) -> bool {
 // Untagged Template-Friendly JSON Conversions
 // =============================================================================
 
+struct CascadeVisibility<'a> {
+    graph: &'a ContentGraph,
+    include_drafts: bool,
+    now: DateTime<Utc>,
+}
+
+impl CascadeVisibility<'_> {
+    fn is_entry_id_visible(&self, entry_id: &str) -> bool {
+        if self.include_drafts {
+            return true;
+        }
+        self.graph
+            .entries_by_id
+            .get(entry_id)
+            .is_some_and(|e| crate::router::is_entry_visible(e, false, self.now))
+    }
+}
+
 /// Converts an [`AugmentedValue`] into a clean, untagged [`serde_json::Value`] suitable for
 /// direct MiniJinja template access (e.g. `{{ title }}`, `{{ hero.url }}`, `{{ author.title }}`).
 #[must_use]
 pub fn augmented_value_to_json(val: &AugmentedValue) -> Value {
+    augmented_value_to_json_filtered(val, None)
+}
+
+fn augmented_value_to_json_filtered(
+    val: &AugmentedValue,
+    visibility: Option<&CascadeVisibility<'_>>,
+) -> Value {
     match val {
         AugmentedValue::Null => Value::Null,
         AugmentedValue::Bool(b) => Value::Bool(*b),
@@ -1153,23 +1205,64 @@ pub fn augmented_value_to_json(val: &AugmentedValue) -> Value {
         AugmentedValue::DateTime(dt) => Value::String(dt.to_rfc3339()),
         AugmentedValue::String(s) => Value::String(s.clone()),
         AugmentedValue::Markdown(md) => rendered_markdown_to_json(md),
-        AugmentedValue::Bard(bard) => rendered_bard_to_json(bard),
-        AugmentedValue::Replicator(blocks) => {
-            Value::Array(blocks.iter().map(augmented_block_to_json).collect())
+        AugmentedValue::Bard(bard) => rendered_bard_to_json(bard, visibility),
+        AugmentedValue::Replicator(blocks) => Value::Array(
+            blocks
+                .iter()
+                .map(|b| augmented_block_to_json(b, visibility))
+                .collect(),
+        ),
+        AugmentedValue::Entry(entry) => {
+            if visibility.is_some_and(|vis| !vis.is_entry_id_visible(&entry.id)) {
+                Value::Null
+            } else {
+                build_augmented_entry_value(entry, None, visibility)
+            }
         }
-        AugmentedValue::Entry(entry) => build_augmented_entry_value(entry, None),
         AugmentedValue::EntrySummary(summary) => {
-            serde_json::to_value(summary).unwrap_or(Value::Null)
+            if visibility.is_some_and(|vis| !vis.is_entry_id_visible(&summary.id)) {
+                Value::Null
+            } else {
+                serde_json::to_value(summary).unwrap_or(Value::Null)
+            }
         }
         AugmentedValue::Term(term) => build_term_value(term),
         AugmentedValue::Asset(asset) => serde_json::to_value(asset).unwrap_or(Value::Null),
-        AugmentedValue::Link(link) => serde_json::to_value(link).unwrap_or(Value::Null),
-        AugmentedValue::List(items) => {
-            Value::Array(items.iter().map(augmented_value_to_json).collect())
+        AugmentedValue::Link(link) => {
+            if link.kind == "entry"
+                && let Some(vis) = visibility
+                && link
+                    .entry_id
+                    .as_deref()
+                    .is_some_and(|id| !vis.is_entry_id_visible(id))
+            {
+                Value::Null
+            } else {
+                serde_json::to_value(link).unwrap_or(Value::Null)
+            }
         }
+        AugmentedValue::List(items) => Value::Array(
+            items
+                .iter()
+                .filter_map(|item| {
+                    let was_entry_ref = matches!(
+                        item,
+                        AugmentedValue::Entry(_)
+                            | AugmentedValue::EntrySummary(_)
+                            | AugmentedValue::Link(_)
+                    );
+                    let json = augmented_value_to_json_filtered(item, visibility);
+                    if was_entry_ref && json.is_null() {
+                        None
+                    } else {
+                        Some(json)
+                    }
+                })
+                .collect(),
+        ),
         AugmentedValue::Map(map) => Value::Object(
             map.iter()
-                .map(|(k, v)| (k.clone(), augmented_value_to_json(v)))
+                .map(|(k, v)| (k.clone(), augmented_value_to_json_filtered(v, visibility)))
                 .collect(),
         ),
     }
@@ -1189,12 +1282,20 @@ fn rendered_markdown_to_json(md: &RenderedMarkdown) -> Value {
     Value::Object(obj)
 }
 
-fn rendered_bard_to_json(bard: &RenderedBard) -> Value {
+fn rendered_bard_to_json(
+    bard: &RenderedBard,
+    visibility: Option<&CascadeVisibility<'_>>,
+) -> Value {
     let mut obj = Map::new();
     obj.insert("html".to_owned(), Value::String(bard.html.clone()));
     obj.insert(
         "blocks".to_owned(),
-        Value::Array(bard.blocks.iter().map(augmented_block_to_json).collect()),
+        Value::Array(
+            bard.blocks
+                .iter()
+                .map(|b| augmented_block_to_json(b, visibility))
+                .collect(),
+        ),
     );
     obj.insert(
         "plain_text".to_owned(),
@@ -1203,11 +1304,14 @@ fn rendered_bard_to_json(bard: &RenderedBard) -> Value {
     Value::Object(obj)
 }
 
-fn augmented_block_to_json(block: &AugmentedBlock) -> Value {
+fn augmented_block_to_json(
+    block: &AugmentedBlock,
+    visibility: Option<&CascadeVisibility<'_>>,
+) -> Value {
     let mut obj = Map::new();
     let mut values_map = Map::new();
     for (k, v) in &block.values {
-        let json_val = augmented_value_to_json(v);
+        let json_val = augmented_value_to_json_filtered(v, visibility);
         obj.insert(k.clone(), json_val.clone());
         values_map.insert(k.clone(), json_val);
     }
@@ -1919,5 +2023,124 @@ tree:
         let req = CascadeRequest::new("example.com", "/about", q);
         assert_eq!(req.query_params.len(), 1);
         assert_eq!(req.query_params.get("ok").map(String::as_str), Some("yes"));
+    }
+
+    #[tokio::test]
+    async fn public_cascade_hides_draft_and_future_ancestors_and_relations() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = stoke_core::config::StokeConfig::default();
+
+        write_file(
+            dir.path(),
+            "blueprints/collections/pages/page.yaml",
+            r#"
+handle: page
+namespace: collections/pages
+title: Page
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+      - handle: secret_banner
+        display: Secret Banner
+        type: text
+      - handle: related
+        display: Related
+        type: entries
+        config:
+          collections: [pages]
+      - handle: cta
+        display: CTA
+        type: link
+        config:
+          collections: [pages]
+"#,
+        );
+        write_file(
+            dir.path(),
+            "content/collections/pages/collection.yaml",
+            "title: Pages\nroute: /{parent_uri}/{slug}\nstructured: true\ndefault_blueprint: collections/pages/page\n",
+        );
+        write_file(
+            dir.path(),
+            "content/collections/pages/parent-draft.md",
+            "---\nid: p_draft\nslug: draft-parent\ntitle: Confidential Parent\nsecret_banner: TOP_SECRET\nstatus: draft\n---\n",
+        );
+        write_file(
+            dir.path(),
+            "content/collections/pages/child-pub.md",
+            r#"---
+id: p_child
+slug: public-child
+title: Public Child
+status: published
+published_at: 2025-01-01T00:00:00Z
+related:
+  - p_draft
+cta:
+  kind: entry
+  entry_id: p_draft
+  label: Draft Link
+---
+"#,
+        );
+        write_file(
+            dir.path(),
+            "content/trees/collections/pages.yaml",
+            r#"
+tree:
+  - entry: p_draft
+    children:
+      - entry: p_child
+"#,
+        );
+
+        let graph = ContentGraph::build(dir.path(), config).await.unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+        let child_uri = graph.entries_by_id["p_child"].uri.clone().unwrap();
+
+        let route_match = SiteRouter::resolve_at(&graph, "example.com", &child_uri, false, now);
+        let req = CascadeRequest::from_uri("example.com", &child_uri);
+        let cascade = DataCascade::assemble_with_options(
+            &Augmenter::new(&graph),
+            &route_match,
+            &req,
+            false,
+            now,
+        );
+
+        // Draft ancestor must NOT appear in `ancestors` or promote fields to top-level.
+        assert_eq!(cascade.get("ancestors").unwrap().as_array().unwrap().len(), 0);
+        assert!(cascade.get("secret_banner").is_none());
+
+        // Draft relations and entry links must be stripped on public cascades.
+        assert_eq!(cascade.get("related").unwrap().as_array().unwrap().len(), 0);
+        assert!(cascade.get("cta").unwrap().is_null());
+
+        // Also verify LazyEntry::hydrate_link strips draft entry links inside a public RenderScope.
+        let tpl_dir = dir.path().join("templates");
+        std::fs::create_dir_all(&tpl_dir).unwrap();
+        std::fs::write(
+            tpl_dir.join("child.html"),
+            "CTA={{ cta.url | default('NONE') }}|REL={{ related | length }}",
+        )
+        .unwrap();
+        let engine = crate::TemplateEngine::new(&tpl_dir).unwrap();
+        let graph_arc = std::sync::Arc::new(graph);
+        let lazy_entry = std::sync::Arc::new(crate::LazyEntry::new(
+            std::sync::Arc::clone(&graph_arc),
+            std::sync::Arc::clone(&graph_arc.entries_by_id["p_child"]),
+        ));
+        let ctx = crate::LazyCascadeContext::new(IndexMap::new(), Some(lazy_entry));
+        let scope = crate::RenderScope::new(std::sync::Arc::clone(&graph_arc), "default", &child_uri)
+            .with_include_drafts(false)
+            .with_now(now);
+        let rendered = engine
+            .render_with_graph("child.html", minijinja::Value::from_object(ctx), scope)
+            .unwrap();
+        assert_eq!(rendered, "CTA=NONE|REL=0");
     }
 }

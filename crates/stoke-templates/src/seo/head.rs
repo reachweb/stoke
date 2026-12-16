@@ -525,6 +525,15 @@ impl<'a> SeoContext<'a> {
                     && let Ok(iter) = anc_val.try_iter()
                 {
                     for anc in iter {
+                        // Defense-in-depth: never leak unpublished/draft ancestors into public
+                        // BreadcrumbList JSON-LD unless rendering a preview/draft scope.
+                        if !self.is_preview
+                            && !self.scope.as_ref().is_some_and(|sc| sc.include_drafts)
+                            && let Some(status) = get_string_attr(&anc, "status")
+                            && !status.eq_ignore_ascii_case("published")
+                        {
+                            continue;
+                        }
                         let anc_title =
                             get_string_attr(&anc, "title").or_else(|| get_string_attr(&anc, "slug"));
                         let anc_uri = get_string_attr(&anc, "uri");

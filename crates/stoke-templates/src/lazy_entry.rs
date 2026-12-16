@@ -508,8 +508,9 @@ impl LazyEntry {
                     if let FieldValue::Map(map) = value {
                         let allowed_collections =
                             extract_string_array_config(&def.config, "collections");
-                        let link = self.hydrate_link(map, &allowed_collections);
-                        return Value::from_serialize(&link);
+                        return self
+                            .hydrate_link(map, &allowed_collections)
+                            .map_or_else(|| Value::from(()), |link| Value::from_serialize(&link));
                     }
                 }
                 FieldType::Group => {
@@ -846,7 +847,7 @@ impl LazyEntry {
         &self,
         map: &IndexMap<String, FieldValue>,
         allowed_collections: &[String],
-    ) -> AugmentedLink {
+    ) -> Option<AugmentedLink> {
         let kind = match map.get("kind") {
             Some(FieldValue::String(s)) => s.clone(),
             _ => "url".to_owned(),
@@ -870,11 +871,24 @@ impl LazyEntry {
         };
 
         let url = match kind.as_str() {
-            "entry" => entry_id
-                .as_deref()
-                .and_then(|ref_id| self.resolve_related_entry(ref_id, allowed_collections))
-                .and_then(|target| target.uri.clone())
-                .or(explicit_url),
+            "entry" => {
+                let resolved_target = entry_id
+                    .as_deref()
+                    .and_then(|ref_id| self.resolve_related_entry(ref_id, allowed_collections));
+                if let Some(target) = resolved_target {
+                    // Enforce draft/future visibility when rendering inside a public RenderScope.
+                    let hidden = with_optional_render_scope(|scope| {
+                        !is_entry_visible(&target, scope.include_drafts, scope.effective_now())
+                    })
+                    .unwrap_or(false);
+                    if hidden {
+                        return None;
+                    }
+                    target.uri.clone().or(explicit_url)
+                } else {
+                    explicit_url
+                }
+            }
             "email" => email
                 .as_deref()
                 .map(|addr| format!("mailto:{addr}"))
@@ -882,14 +896,14 @@ impl LazyEntry {
             _ => explicit_url,
         };
 
-        AugmentedLink {
+        Some(AugmentedLink {
             kind,
             url,
             label,
             new_tab,
             entry_id,
             email,
-        }
+        })
     }
 }
 
