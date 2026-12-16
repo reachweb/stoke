@@ -14,12 +14,12 @@ Update counts and statuses as tasks are completed. Pick the first unchecked task
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | **Phase 0** | Project Setup, Workspace Architecture & Laravel Rust Beta Validation | `2R + 6T` | 8 | `8 / 8` | `Complete` |
 | **Phase 1** | Core Flat-File Content Engine, Blueprints, Validator & Query Builder | `1R + 10T` | 11 | `11 / 11` | `Complete` |
-| **Phase 2** | Templating, Public Routing, Media Pipeline & SEO | `2R + 9T` | 11 | `9 / 11` | `In Progress` |
+| **Phase 2** | Templating, Public Routing, Media Pipeline & SEO | `2R + 9T` | 11 | `11 / 11` | `Complete` |
 | **Phase 3** | Embedded Rust MCP Server (`stdio` + Streamable HTTP) & Agent Skills | `1R + 8T` | 9 | `0 / 9` | `Not Started` |
 | **Phase 4** | Control Panel Design System & Authoring MVP | `1R + 11T` | 12 | `0 / 12` | `Not Started` |
 | **Phase 5** | Split-Screen Live Preview (Reverb), Durable Workflows, Git & Polish | `1R + 8T` | 9 | `0 / 9` | `Not Started` |
 | **Phase 6** | End-to-End Agent Benchmark, Security Hardening & Production Readiness | `1R + 5T` | 6 | `0 / 6` | `Not Started` |
-| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`28 / 66`** | **`In Progress`** |
+| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`30 / 66`** | **`In Progress`** |
 
 ---
 
@@ -1351,7 +1351,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Implement dynamic `/sitemap.xml` (listing all published indexable entries with `lastmod` and `xhtml:link` alternates), `/robots.txt`, and `/rss/{collection}.xml` (Atom/RSS 2.0 feed for dated collections).
   - **Verification:** `cargo test -p stoke-templates seo::` parses emitted HTML/JSON-LD/XML and asserts valid JSON-LD schema, `</script>` escaping, canonical URLs, and exclusion of drafts and `seo_noindex` entries from `/sitemap.xml`.
 
-- [ ] **T2.8 — Build Project & Template Static Validator (`stoke validate`, Broken Links & Unused Fields)**
+- [x] **T2.8 — Build Project & Template Static Validator (`stoke validate`, Broken Links & Unused Fields)**
   - **Depends on:** T1.3, T2.2, T2.7
   - **Files:** `crates/stoke-templates/src/lint.rs`, `crates/stoke-templates/src/links.rs`, `src/routes/console.rs`
   - **Steps:**
@@ -1360,7 +1360,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Expose via `#[laravel::console::command]` as `stoke validate [--strict] [--json]` returning exit code `0` on clean pass and `1` on errors (ready for CI pipelines).
   - **Verification:** `cargo test -p stoke-templates lint:: links::` verifies detection of broken internal hrefs, syntax-broken templates, invalid frontmatter, and missing image `alt` tags.
 
-- [ ] **T2.9 — Implement Optional Static HTML Response Cache, Public Read-Only Content API & Webhooks**
+- [x] **T2.9 — Implement Optional Static HTML Response Cache, Public Read-Only Content API & Webhooks**
   - **Depends on:** T2.4, T2.8
   - **Files:** `src/http/middleware/html_cache.rs`, `src/http/handlers/content_api.rs`, `src/services/webhooks.rs`, `src/routes/api.rs`
   - **Steps:**
