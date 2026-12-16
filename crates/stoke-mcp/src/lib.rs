@@ -1,5 +1,26 @@
 //! Embedded Rust MCP server (`stdio` and Streamable HTTP) exposing Stoke CMS tools & resources.
+//!
+//! Built on `rmcp v3.15.0` as a standalone pure-Rust crate so local `stoke mcp` CLI
+//! invocations and unit tests run without a web framework while Streamable HTTP middleware in the
+//! host application injects per-request [`auth::McpCallerContext`] via `http::request::Parts`.
 
+pub mod auth;
+pub mod error;
+pub mod server;
+
+pub use auth::{
+    BoxFuture, EditorialReviewReceipt, EditorialReviewRequest, EditorialReviewSink,
+    McpAuditRecord, McpAuditSink, McpCallerContext, McpPolicy, McpScope, McpTransport,
+    NoopAuditSink, NoopEditorialReviewSink, ParseMcpScopeError,
+};
+pub use error::{
+    BLUEPRINT_VALIDATION_FAILED, BROKEN_REFERENCE, CONFLICT_ETAG_MISMATCH, DRAFT_POLICY_ENFORCED,
+    INTERNAL_ERROR, McpErrorBody, McpErrorDetail, McpErrorEnvelope, McpToolError, NOT_FOUND,
+    NOT_IMPLEMENTED, PATH_TRAVERSAL_BLOCKED, TEMPLATE_COMPILE_ERROR, UNAUTHORIZED_SCOPE,
+};
+pub use server::{StokeMcpServer, ToolStubParams};
+
+/// Crate version identifier advertised in MCP `ServerConfig` `serverInfo`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg(test)]
