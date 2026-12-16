@@ -228,38 +228,45 @@ impl McpToolError {
     }
 
     /// Converts Stoke [`ValidationDiagnostic`]s into a self-healing [`BLUEPRINT_VALIDATION_FAILED`]
-    /// error carrying `schema_resource: Some("stoke://blueprints/<blueprint_key>/schema.json")`.
+    /// error carrying `schema_resource: Some("stoke://blueprints/<blueprint_key>/schema.json")`
+    /// when `blueprint_key` is non-empty.
     #[must_use]
     pub fn from_validation_diagnostics(
         blueprint_key: &str,
         diagnostics: &[ValidationDiagnostic],
     ) -> Self {
+        let normalized_key = blueprint_key.trim().trim_matches('/');
         let details: Vec<McpErrorDetail> = diagnostics.iter().map(McpErrorDetail::from).collect();
+        let display_key = if normalized_key.is_empty() {
+            "<unknown>"
+        } else {
+            normalized_key
+        };
         let message = match details.len() {
-            0 => format!("Blueprint validation failed for '{blueprint_key}'."),
+            0 => format!("Blueprint validation failed for '{display_key}'."),
             1 => format!(
-                "Blueprint validation failed for '{blueprint_key}': {}",
+                "Blueprint validation failed for '{display_key}': {}",
                 diagnostics[0].message
             ),
             count => {
-                format!("Blueprint validation failed for '{blueprint_key}' with {count} errors.")
+                format!("Blueprint validation failed for '{display_key}' with {count} errors.")
             }
         };
+        let schema_resource = (!normalized_key.is_empty())
+            .then(|| format!("stoke://blueprints/{normalized_key}/schema.json"));
 
-        Self::blueprint_validation_failed(
-            message,
-            details,
-            Some(format!("stoke://blueprints/{blueprint_key}/schema.json")),
-        )
+        Self::blueprint_validation_failed(message, details, schema_resource)
     }
 
-    /// Serializes this error into its canonical [`McpErrorEnvelope`] JSON string.
+    /// Serializes this error into its canonical [`McpErrorEnvelope`] JSON string without cloning.
     #[must_use]
     pub fn to_json_envelope(&self) -> String {
-        serde_json::to_string(&McpErrorEnvelope {
-            error: self.0.clone(),
-        })
-        .unwrap_or_else(|_| {
+        #[derive(Serialize)]
+        struct McpErrorEnvelopeRef<'a> {
+            error: &'a McpErrorBody,
+        }
+
+        serde_json::to_string(&McpErrorEnvelopeRef { error: &self.0 }).unwrap_or_else(|_| {
             r#"{"error":{"code":"INTERNAL_ERROR","message":"failed to serialize tool error"}}"#
                 .to_owned()
         })
@@ -352,6 +359,18 @@ mod tests {
         let raw = err.to_json_envelope();
         let roundtrip: McpErrorEnvelope = serde_json::from_str(&raw).expect("roundtrip");
         assert_eq!(roundtrip.error, *err.body());
+
+        // Trims stray slashes and omits schema_resource when blueprint_key is empty.
+        let trimmed = McpToolError::from_validation_diagnostics(
+            " /collections/articles/article/ ",
+            &diagnostics,
+        );
+        assert_eq!(
+            trimmed.body().schema_resource.as_deref(),
+            Some("stoke://blueprints/collections/articles/article/schema.json")
+        );
+        let empty_key = McpToolError::from_validation_diagnostics(" / ", &diagnostics);
+        assert!(empty_key.body().schema_resource.is_none());
     }
 
     #[test]

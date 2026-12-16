@@ -185,6 +185,23 @@ impl McpCallerContext {
         }
     }
 
+    /// Constructs a fail-closed unauthenticated Streamable HTTP caller context with zero scopes.
+    ///
+    /// Used whenever a Streamable HTTP request lacks an authenticated [`McpCallerContext`]
+    /// extension so HTTP handlers never fall back to local `stdio` privileges.
+    #[must_use]
+    pub fn unauthenticated_http() -> Self {
+        Self {
+            actor_type: "mcp_agent".to_owned(),
+            actor_id: "unauthenticated_http".to_owned(),
+            token_id: None,
+            user_id: None,
+            transport: McpTransport::StreamableHttp,
+            scopes: Vec::new(),
+            draft_only: true,
+        }
+    }
+
     /// Constructs a Streamable HTTP caller context from an authenticated Personal Access Token.
     #[must_use]
     pub fn from_token(
@@ -253,10 +270,18 @@ impl McpCallerContext {
         self.draft_only || policy.read_only || policy.draft_only_policy
     }
 
+    /// Returns `true` only when the caller holds `mcp:publish` AND neither caller nor server
+    /// enforces read-only or draft-only mode.
+    #[must_use]
+    pub fn can_publish(&self, policy: &McpPolicy) -> bool {
+        !self.effective_draft_only(policy) && self.has_scope(McpScope::Publish.as_str())
+    }
+
     /// Enforces `required` scope against both server `policy` and caller grants.
     ///
-    /// Blocks all non-read scopes when `policy.read_only` is `true`, and blocks any caller
-    /// lacking `required`, returning [`McpToolError::unauthorized_scope`].
+    /// - Blocks all non-read scopes when `policy.read_only` is `true` ([`UNAUTHORIZED_SCOPE`]).
+    /// - Blocks [`McpScope::Publish`] when draft-only policy is active ([`DRAFT_POLICY_ENFORCED`]).
+    /// - Blocks any caller lacking `required` ([`UNAUTHORIZED_SCOPE`]).
     pub fn require_scope(
         &self,
         policy: &McpPolicy,
@@ -267,6 +292,12 @@ impl McpCallerContext {
                 "MCP server is running in read-only mode; scope '{}' is not permitted.",
                 required.as_str()
             )));
+        }
+
+        if required == McpScope::Publish && self.effective_draft_only(policy) {
+            return Err(McpToolError::draft_policy_enforced(
+                "Draft-only policy is active; direct publishing ('mcp:publish') is not permitted.",
+            ));
         }
 
         if !self.has_scope(required.as_str()) {
@@ -410,7 +441,7 @@ impl EditorialReviewSink for NoopEditorialReviewSink {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::UNAUTHORIZED_SCOPE;
+    use crate::error::{DRAFT_POLICY_ENFORCED, UNAUTHORIZED_SCOPE};
 
     #[test]
     fn scope_display_and_from_str_roundtrip() {
@@ -566,6 +597,61 @@ mod tests {
         assert_eq!(
             token_caller
                 .require_scope(&ro_policy, McpScope::Publish)
+                .unwrap_err()
+                .code(),
+            UNAUTHORIZED_SCOPE
+        );
+        assert!(!token_caller.can_publish(&ro_policy));
+    }
+
+    #[test]
+    fn draft_only_policy_blocks_publish_even_when_token_grants_publish_scope() {
+        let token_draft_only = McpCallerContext::from_token(
+            10,
+            Some(2),
+            "mcp_token:10",
+            vec!["mcp:read".to_owned(), "mcp:write".to_owned(), "mcp:publish".to_owned()],
+            true,
+        );
+        let default_policy = McpPolicy::default();
+        assert!(!token_draft_only.can_publish(&default_policy));
+        assert_eq!(
+            token_draft_only
+                .require_scope(&default_policy, McpScope::Publish)
+                .unwrap_err()
+                .code(),
+            DRAFT_POLICY_ENFORCED
+        );
+
+        let token_full = McpCallerContext::from_token(
+            11,
+            Some(2),
+            "mcp_token:11",
+            vec!["mcp:*".to_owned()],
+            false,
+        );
+        let server_draft_policy = McpPolicy {
+            read_only: false,
+            draft_only_policy: true,
+        };
+        assert!(token_full.can_publish(&default_policy));
+        assert!(!token_full.can_publish(&server_draft_policy));
+        assert_eq!(
+            token_full
+                .require_scope(&server_draft_policy, McpScope::Publish)
+                .unwrap_err()
+                .code(),
+            DRAFT_POLICY_ENFORCED
+        );
+
+        let unauth = McpCallerContext::unauthenticated_http();
+        assert_eq!(unauth.transport, McpTransport::StreamableHttp);
+        assert!(unauth.scopes.is_empty());
+        assert!(unauth.draft_only);
+        assert!(!unauth.can_publish(&default_policy));
+        assert_eq!(
+            unauth
+                .require_scope(&default_policy, McpScope::Read)
                 .unwrap_err()
                 .code(),
             UNAUTHORIZED_SCOPE

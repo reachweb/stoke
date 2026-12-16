@@ -5,7 +5,7 @@
 //! both transports as a pure-Rust crate, and exposes ergonomic transport runners.
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rmcp::handler::server::common::reject_cursor;
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -175,17 +175,43 @@ impl StokeMcpServer {
     ///
     /// Over Streamable HTTP, `rmcp` injects `http::request::Parts` into `context.extensions`,
     /// carrying the [`McpCallerContext`] inserted by Bearer PAT authentication middleware.
-    /// Over `stdio`, no HTTP `Parts` exist and this cleanly falls back to `self.default_caller`.
+    /// If `http::request::Parts` is present without an authenticated [`McpCallerContext`],
+    /// this **fails closed** to [`McpCallerContext::unauthenticated_http`] (never falling back
+    /// to ambient `stdio` privileges). Over `stdio`, no HTTP `Parts` exist and this cleanly
+    /// falls back to `self.default_caller`.
     #[must_use]
     pub fn resolve_caller<'a>(
         &'a self,
         context: &'a RequestContext<RoleServer>,
     ) -> &'a McpCallerContext {
-        context
-            .extensions
-            .get::<http::request::Parts>()
-            .and_then(|parts| parts.extensions.get::<McpCallerContext>())
-            .unwrap_or(&self.default_caller)
+        static UNAUTHENTICATED_HTTP: OnceLock<McpCallerContext> = OnceLock::new();
+
+        if let Some(parts) = context.extensions.get::<http::request::Parts>() {
+            parts
+                .extensions
+                .get::<McpCallerContext>()
+                .unwrap_or_else(|| {
+                    UNAUTHENTICATED_HTTP.get_or_init(McpCallerContext::unauthenticated_http)
+                })
+        } else {
+            &self.default_caller
+        }
+    }
+
+    /// Enforces `mcp:read` for MCP resource discovery and read operations.
+    fn require_resource_read(&self, context: &RequestContext<RoleServer>) -> Result<(), ErrorData> {
+        if let Err(err) = self
+            .resolve_caller(context)
+            .require_scope(&self.policy, McpScope::Read)
+        {
+            let message = err.body().message.clone();
+            let data = serde_json::to_value(McpErrorEnvelope {
+                error: err.into_body(),
+            })
+            .ok();
+            return Err(ErrorData::invalid_request(message, data));
+        }
+        Ok(())
     }
 
     /// Serves this MCP server over `stdin`/`stdout` using `rmcp::transport::stdio_pipes()`.
@@ -210,11 +236,15 @@ impl StokeMcpServer {
     }
 
     /// Wraps this server in a [`StreamableHttpService`] backed by [`LocalSessionManager`].
+    ///
+    /// Automatically replaces `default_caller` with [`McpCallerContext::unauthenticated_http`]
+    /// so Streamable HTTP requests fail closed if authentication middleware is ever bypassed.
     #[must_use]
     pub fn into_streamable_http_service(
-        self,
+        mut self,
         config: StreamableHttpServerConfig,
     ) -> StreamableHttpService<Self, LocalSessionManager> {
+        self.default_caller = McpCallerContext::unauthenticated_http();
         StreamableHttpService::new(
             move || Ok(self.clone()),
             Arc::new(LocalSessionManager::default()),
@@ -582,8 +612,9 @@ impl ServerHandler for StokeMcpServer {
     async fn list_resources(
         &self,
         request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
+        self.require_resource_read(&context)?;
         reject_cursor(request.as_ref())?;
         Ok(ListResourcesResult::with_all_items(vec![
             Resource::new("stoke://site/map", "site-map")
@@ -604,8 +635,9 @@ impl ServerHandler for StokeMcpServer {
     async fn list_resource_templates(
         &self,
         request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, ErrorData> {
+        self.require_resource_read(&context)?;
         reject_cursor(request.as_ref())?;
         Ok(ListResourceTemplatesResult::with_all_items(vec![
             ResourceTemplate::new("stoke://blueprints/{namespace}/{handle}", "blueprint-yaml")
@@ -631,17 +663,7 @@ impl ServerHandler for StokeMcpServer {
         request: ReadResourceRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
-        if let Err(err) = self
-            .resolve_caller(&context)
-            .require_scope(&self.policy, McpScope::Read)
-        {
-            let message = err.body().message.clone();
-            let data = serde_json::to_value(McpErrorEnvelope {
-                error: err.into_body(),
-            })
-            .ok();
-            return Err(ErrorData::invalid_request(message, data));
-        }
+        self.require_resource_read(&context)?;
 
         Err(ErrorData::resource_not_found(
             format!("Resource '{}' is not yet implemented.", request.uri),
@@ -1108,12 +1130,42 @@ mod tests {
         assert_eq!(resolved_default.transport, McpTransport::Stdio);
 
         // 2. HTTP Parts containing McpCallerContext -> returns HTTP token caller
-        let mut http_ctx = RequestContext::new(rmcp::model::NumberOrString::Number(2), peer);
+        let mut http_ctx =
+            RequestContext::new(rmcp::model::NumberOrString::Number(2), peer.clone());
         http_ctx.extensions.insert(parts);
         let resolved_http = server.resolve_caller(&http_ctx);
         assert_eq!(resolved_http, &http_caller);
         assert_eq!(resolved_http.transport, McpTransport::StreamableHttp);
         assert_eq!(resolved_http.token_id, Some(42));
+
+        // 3. HTTP Parts WITHOUT McpCallerContext -> fails closed to unauthenticated HTTP caller
+        let unauth_req = http::Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .body(())
+            .expect("build unauthenticated http request");
+        let (unauth_parts, ()) = unauth_req.into_parts();
+        let mut unauth_ctx = RequestContext::new(rmcp::model::NumberOrString::Number(3), peer);
+        unauth_ctx.extensions.insert(unauth_parts);
+        let resolved_unauth = server.resolve_caller(&unauth_ctx);
+        assert_eq!(resolved_unauth.transport, McpTransport::StreamableHttp);
+        assert!(resolved_unauth.scopes.is_empty());
+        assert!(resolved_unauth.draft_only);
+        assert_eq!(
+            resolved_unauth
+                .require_scope(&server.policy(), McpScope::Read)
+                .unwrap_err()
+                .code(),
+            UNAUTHORIZED_SCOPE
+        );
+        // Resource listing must also reject unauthenticated HTTP callers.
+        assert!(server.list_resources(None, unauth_ctx.clone()).await.is_err());
+        assert!(
+            server
+                .list_resource_templates(None, unauth_ctx)
+                .await
+                .is_err()
+        );
 
         drop(client_write);
         drop(reader);

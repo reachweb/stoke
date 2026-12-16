@@ -28,26 +28,28 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    args.into_iter()
-        .skip(1)
-        .find_map(|arg| {
-            let text = arg.as_ref().to_str()?;
-            if text.starts_with('-') {
-                None
-            } else {
-                Some(text == "mcp" || text == "stoke:mcp")
-            }
-        })
-        .unwrap_or(false)
+    for arg in args.into_iter().skip(1) {
+        let Some(text) = arg.as_ref().to_str() else {
+            return false;
+        };
+        if text.starts_with('-') {
+            continue;
+        }
+        return text == "mcp" || text == "stoke:mcp";
+    }
+    false
 }
 
 /// Initializes a process-global `tracing_subscriber` writing strictly to `std::io::stderr`
 /// with ANSI escape codes disabled.
 ///
+/// Respects `RUST_LOG`, falling back to `LOG_LEVEL`, then `"warn"`.
 /// Idempotent via `try_init()` so repeated calls (from `main.rs`, `McpCommand`, or tests)
 /// never panic if a subscriber is already installed.
 pub fn init_stderr_tracing() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
+    let filter = EnvFilter::try_from_default_env()
+        .or_else(|_| EnvFilter::try_from_env("LOG_LEVEL"))
+        .unwrap_or_else(|_| EnvFilter::new("warn"));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
@@ -128,23 +130,35 @@ impl McpCommand {
 
 /// Builds a [`StokeMcpServer`] backed by an already-initialized [`AppState`].
 ///
-/// Uses an in-memory [`SqliteFts5Search`] index hydrated from the live [`stoke_core::store::ContentGraph`]
-/// snapshot so `stdio` sessions remain completely isolated from `storage/stoke.sqlite` file locks
-/// and perform zero disk writes under `--read-only`.
+/// Enforces `config.mcp.enabled` and uses an in-memory [`SqliteFts5Search`] index hydrated from
+/// the live [`stoke_core::store::ContentGraph`] snapshot (with a reactive `StoreEvent` sync
+/// listener holding only a `Weak<ContentStore>`) so `stdio` sessions remain completely isolated
+/// from `storage/stoke.sqlite` file locks, stay up to date across mutations, and perform zero
+/// disk writes under `--read-only`.
 pub async fn build_mcp_server_from_state(
     state: &AppState,
     read_only: bool,
     draft_only: bool,
 ) -> Result<StokeMcpServer, String> {
-    let fts = SqliteFts5Search::in_memory()
-        .await
-        .map_err(|err| format!("failed to initialize in-memory FTS5 search index: {err}"))?;
+    if !state.config.mcp.enabled {
+        return Err(
+            "Stoke MCP server is disabled in configuration (mcp.enabled = false / STOKE_MCP_ENABLED=false)."
+                .to_owned(),
+        );
+    }
+
+    let fts = Arc::new(
+        SqliteFts5Search::in_memory()
+            .await
+            .map_err(|err| format!("failed to initialize in-memory FTS5 search index: {err}"))?,
+    );
+    let _sync_task = Arc::clone(&fts).spawn_sync_listener(Arc::clone(&state.content_store));
     let graph = state.content_store.load();
     fts.rebuild_all(&graph)
         .await
         .map_err(|err| format!("failed to hydrate FTS5 search index from content graph: {err}"))?;
 
-    let search_index: Arc<dyn SearchIndex> = Arc::new(fts);
+    let search_index: Arc<dyn SearchIndex> = fts;
     let policy = McpPolicy::from_config(&state.config.mcp, read_only, draft_only);
 
     Ok(StokeMcpServer::new(
@@ -273,6 +287,18 @@ mod tests {
                 .default_caller()
                 .has_scope(McpScope::Publish.as_str())
         );
+
+        // Config-level `mcp.enabled: false` must fail closed.
+        let disabled_dir = build_mcp_fixture(false);
+        write_file(
+            disabled_dir.path(),
+            "config/stoke.yaml",
+            "brand:\n  name: Disabled MCP\nmcp:\n  enabled: false\nsites:\n  - handle: default\n    name: Default\n    locale: en\n    url_prefix: /\n    url: https://example.com\n    default: true\n",
+        );
+        let disabled_err = build_mcp_server_for_workspace(disabled_dir.path(), false, false)
+            .await
+            .expect_err("disabled MCP config must refuse to boot");
+        assert!(disabled_err.contains("disabled"));
     }
 
     #[tokio::test]
