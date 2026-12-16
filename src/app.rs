@@ -8,8 +8,10 @@ use laravel::foundation::{ApplicationBuilder, ServiceProvider};
 use laravel::model::Users;
 use stoke_core::config::StokeConfig;
 
+use crate::http::middleware::html_cache::spawn_store_invalidation_listener;
 use crate::models::User;
 use crate::routes;
+use crate::services::webhooks::{WebhookDispatcher, WebhookDispatcherConfig, WebhooksConfig};
 use crate::state::{AppState, resolve_media_signing_key_from_config};
 
 /// Service provider that resolves the media HMAC signing key AFTER `laravel-rust` loads `.env`
@@ -61,12 +63,40 @@ impl ServiceProvider for StokeCoreProvider {
         }
     }
 
-    async fn boot(&self, _app: &Container) -> laravel::Result<()> {
+    async fn boot(&self, app: &Container) -> laravel::Result<()> {
         if let Some(Err(msg)) = self.resolved_key.get() {
             return Err(std::io::Error::other(msg.clone()).into());
         }
         if let Some(msg) = self.init_error.get() {
             return Err(std::io::Error::other(msg.clone()).into());
+        }
+        if let Ok(state) = app.resolve::<AppState>().await {
+            let _html_cache_task = spawn_store_invalidation_listener(
+                Arc::clone(&state.html_cache),
+                &state.content_store,
+            );
+
+            let webhooks_path = state.root().join("config/webhooks.yaml");
+            match WebhooksConfig::load_from_file_or_default(&webhooks_path) {
+                Ok(webhooks_cfg) if webhooks_cfg.endpoints.iter().any(|ep| ep.enabled) => {
+                    let dispatcher = Arc::new(WebhookDispatcher::from_config(
+                        webhooks_cfg,
+                        WebhookDispatcherConfig::default(),
+                    ));
+                    let _webhook_task = WebhookDispatcher::spawn_listener(
+                        dispatcher,
+                        Arc::clone(&state.content_store),
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    return Err(std::io::Error::other(format!(
+                        "failed to load {}: {err}",
+                        webhooks_path.display()
+                    ))
+                    .into());
+                }
+            }
         }
         Ok(())
     }
@@ -99,6 +129,9 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
         })
         .with_providers(move |providers| {
             providers.add(StokeCoreProvider::new(root_dir, stoke_config));
+        })
+        .with_commands(|commands, _| {
+            routes::console::register(commands);
         })
         .with_routing(move |routing, _| {
             routing

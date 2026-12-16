@@ -23,6 +23,7 @@ use stoke_templates::{
 };
 
 use crate::http::handlers::media::MediaTransformState;
+use crate::http::middleware::html_cache::StaticHtmlCache;
 
 /// Maximum number of concurrent transient draft preview overlays retained in memory.
 const MAX_PREVIEW_OVERLAYS: usize = 1024;
@@ -490,6 +491,8 @@ pub struct AppState {
     pub templates: Arc<TemplateEngine>,
     /// Generation- and host-keyed in-memory cache for `/sitemap.xml` responses.
     pub sitemap_cache: Arc<RwLock<HashMap<String, CachedSitemap>>>,
+    /// Tag-indexed in-memory static HTML response cache for anonymous public pages.
+    pub html_cache: Arc<StaticHtmlCache>,
 }
 
 impl AppState {
@@ -576,6 +579,7 @@ impl AppState {
         let site_router = Arc::new(SiteRouter::new());
         let preview_store = Arc::new(PreviewOverlayStore::new());
         let sitemap_cache = Arc::new(RwLock::new(HashMap::new()));
+        let html_cache = Arc::new(StaticHtmlCache::from_config(&config.cache));
 
         Ok(Self {
             root_dir: Arc::new(root_dir),
@@ -589,6 +593,7 @@ impl AppState {
             media_transform_state,
             templates,
             sitemap_cache,
+            html_cache,
         })
     }
 
@@ -619,6 +624,13 @@ impl AppState {
     #[must_use]
     pub fn with_content_store(mut self, content_store: Arc<ContentStore>) -> Self {
         self.content_store = content_store;
+        self
+    }
+
+    /// Overrides the [`StaticHtmlCache`] instance (useful in integration tests).
+    #[must_use]
+    pub fn with_html_cache(mut self, html_cache: Arc<StaticHtmlCache>) -> Self {
+        self.html_cache = html_cache;
         self
     }
 

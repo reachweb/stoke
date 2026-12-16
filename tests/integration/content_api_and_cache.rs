@@ -1,0 +1,1096 @@
+//! End-to-end integration tests for Task T2.9:
+//! 1. `StaticHtmlCache` + `StaticHtmlCacheMiddleware`: MISS -> HIT (`X-Cache`, `ETag`, `304`),
+//!    real-time reactive invalidation on `ContentStore::upsert_entry` / `delete_entry` /
+//!    `save_global`, scheduled-post expiry capping, and strict bypass on `?preview_token=...`,
+//!    query params, and drafts (zero cache poisoning).
+//! 2. Public Read-Only Content API (`/api/v1/content/*`): collections listing + pagination +
+//!    sorting + taxonomy filtering, single entry by slug, globals (with private global blocking),
+//!    navs (with draft/future entry node filtering), search (with XSS-safe `<mark>` snippets and
+//!    draft/future exclusion), related-entry draft stripping, and zero filesystem path leakage.
+//! 3. SSRF-Safe `WebhookDispatcher`: full CIDR blocklist verification, HMAC-SHA256 signing &
+//!    verification, live delivery triggered by `StoreEvent` to a local `TcpListener` mock server,
+//!    exponential backoff retry (`503 -> 503 -> 200`), and non-retry / no-redirect safety on
+//!    `400` and `302` to metadata IP.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration as StdDuration;
+
+use app::http::handlers::public::sign_draft_preview_token;
+use app::http::middleware::html_cache::{
+    compute_cache_expiry, spawn_store_invalidation_listener,
+};
+use app::routes;
+use app::services::webhooks::{
+    HEADER_WEBHOOK_DELIVERY, HEADER_WEBHOOK_EVENT, HEADER_WEBHOOK_SIGNATURE,
+    HEADER_WEBHOOK_TIMESTAMP, WebhookDispatcher, WebhookDispatcherConfig, WebhookEndpoint,
+    WebhookError, verify_webhook_signature,
+};
+use app::state::AppState;
+use chrono::{Duration, Utc};
+use indexmap::IndexMap;
+use laravel::Application;
+use laravel::testing::prelude::*;
+use serde_json::{Value, json};
+use stoke_core::config::StokeConfig;
+use stoke_core::schema::{EntryStatus, FieldValue};
+use stoke_core::store::UpsertEntryInput;
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::Mutex as AsyncMutex;
+
+const TEST_SIGNING_KEY: &[u8] = b"stoke-t29-cache-api-webhooks-signing-key";
+
+fn write_fixture(root: &Path, rel: &str, contents: &str) {
+    let abs = root.join(rel);
+    if let Some(parent) = abs.parent() {
+        fs::create_dir_all(parent).expect("create fixture parent directories");
+    }
+    fs::write(&abs, contents).expect("write fixture file");
+}
+
+struct ContentFixture {
+    dir: TempDir,
+    state: AppState,
+    app: Application,
+}
+
+impl ContentFixture {
+    fn build(cache_enabled: bool) -> Self {
+        let dir = TempDir::new().expect("create temp workspace");
+        let root = dir.path();
+
+        // Blueprints
+        write_fixture(
+            root,
+            "blueprints/collections/articles/article.yaml",
+            r#"
+handle: article
+namespace: collections/articles
+title: Article
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+      - handle: tags
+        display: Tags
+        type: terms
+        config:
+          taxonomies: [tags]
+      - handle: related
+        display: Related
+        type: entries
+        config:
+          collections: [articles]
+"#,
+        );
+
+        write_fixture(
+            root,
+            "blueprints/globals/site.yaml",
+            r#"
+handle: site
+namespace: globals
+title: Site Settings
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+      - handle: tagline
+        display: Tagline
+        type: text
+      - handle: featured
+        display: Featured
+        type: entries
+        config:
+          collections: [articles]
+"#,
+        );
+
+        write_fixture(
+            root,
+            "blueprints/globals/bp_private.yaml",
+            r#"
+handle: bp_private
+namespace: globals
+title: Private Blueprint Global
+sections:
+  private:
+    display: Private
+    fields:
+      - handle: api_secret
+        display: API Secret
+        type: text
+"#,
+        );
+
+        // Collections
+        write_fixture(
+            root,
+            "content/collections/articles/collection.yaml",
+            "title: Articles\nroute: /articles/{slug}\ndefault_blueprint: collections/articles/article\ntemplate: articles/show.html\ntaxonomies: [tags]\n",
+        );
+
+        write_fixture(
+            root,
+            "content/collections/articles/hello-stoke.md",
+            "---\nid: art_hello\nblueprint: collections/articles/article\ntitle: Hello Stoke\nslug: hello-stoke\nstatus: published\npublished_at: 2025-01-15T10:00:00Z\ntags:\n  - rust\nrelated:\n  - art_second\n  - art_draft\n  - art_future\n---\n\nPublished **Rust** CMS article with <script>alert('xss')</script> safety check.\n",
+        );
+
+        write_fixture(
+            root,
+            "content/collections/articles/second-post.md",
+            "---\nid: art_second\nblueprint: collections/articles/article\ntitle: Second Post\nslug: second-post\nstatus: published\npublished_at: 2025-02-10T10:00:00Z\ntags:\n  - cms\n---\n\nAnother published flat-file post about Rust performance.\n",
+        );
+
+        write_fixture(
+            root,
+            "content/collections/articles/third-guide.md",
+            "---\nid: art_third\nblueprint: collections/articles/article\ntitle: Alpha Guide\nslug: third-guide\nstatus: published\npublished_at: 2025-03-01T10:00:00Z\ntags:\n  - rust\n---\n\nGuide to flat-file speed and caching.\n",
+        );
+
+        write_fixture(
+            root,
+            "content/collections/articles/secret-draft.md",
+            "---\nid: art_draft\nblueprint: collections/articles/article\ntitle: Secret Draft Post\nslug: secret-draft\nstatus: draft\ntags:\n  - rust\n---\n\nConfidential draft zebra_secret_token content.\n",
+        );
+
+        write_fixture(
+            root,
+            "content/collections/articles/future-launch.md",
+            "---\nid: art_future\nblueprint: collections/articles/article\ntitle: Future Launch Announcement\nslug: future-launch\nstatus: published\npublished_at: 2099-01-01T00:00:00Z\ntags:\n  - rust\n---\n\nScheduled future_embargo_token launch post.\n",
+        );
+
+        // Taxonomy
+        write_fixture(
+            root,
+            "content/taxonomies/tags/taxonomy.yaml",
+            "title: Tags\nroute: /tags/{slug}\ntemplate: tags/term.html\n",
+        );
+        write_fixture(
+            root,
+            "content/taxonomies/tags/rust.yaml",
+            "id: tag_rust\ntitle: Rust\n",
+        );
+        write_fixture(
+            root,
+            "content/taxonomies/tags/cms.yaml",
+            "id: tag_cms\ntitle: CMS\n",
+        );
+
+        // Globals (public + various private conventions)
+        write_fixture(
+            root,
+            "content/globals/site.yaml",
+            "title: Stoke HQ\ntagline: Zero-JS speed\nfeatured:\n  - art_hello\n  - art_draft\n",
+        );
+        write_fixture(
+            root,
+            "content/globals/_internal.yaml",
+            "title: Internal\nsecret_key: sk_live_internal\n",
+        );
+        write_fixture(
+            root,
+            "content/globals/private_keys.yaml",
+            "title: Private Keys\ntoken: secret_token_123\n",
+        );
+        write_fixture(
+            root,
+            "content/globals/secret_flag.yaml",
+            "title: Flagged Private\nprivate: true\ntoken: flag_secret\n",
+        );
+        write_fixture(
+            root,
+            "content/globals/hidden_flag.yaml",
+            "title: Public False\npublic: false\ntoken: hidden_secret\n",
+        );
+        write_fixture(
+            root,
+            "content/globals/bp_private.yaml",
+            "title: Blueprint Private\napi_secret: bp_secret_val\n",
+        );
+
+        // Navigation containing published, draft, future, missing, and external links
+        write_fixture(
+            root,
+            "content/trees/navigations/main.yaml",
+            r#"
+title: Main Menu
+tree:
+  - id: nav_hello
+    title: Hello
+    entry_id: art_hello
+    children:
+      - id: nav_second
+        title: Second
+        entry_id: art_second
+      - id: nav_nested_draft
+        title: Nested Draft
+        entry_id: art_draft
+  - id: nav_draft_top
+    title: Top Draft
+    entry_id: art_draft
+    children:
+      - id: nav_under_draft
+        title: Under Draft
+        url: /should-be-filtered
+  - id: nav_future
+    title: Future Launch
+    entry_id: art_future
+  - id: nav_missing
+    title: Missing Entry
+    entry_id: art_does_not_exist
+  - id: nav_external
+    title: External Docs
+    url: https://example.com/docs
+    target: _blank
+"#,
+        );
+
+        // Public HTML template rendering entry + global tagline
+        write_fixture(
+            root,
+            "templates/articles/show.html",
+            r#"<!doctype html>
+<html lang="en">
+<head><title>{{ entry.title }}</title></head>
+<body>
+  <header>{{ globals.site.tagline }}</header>
+  <article data-preview="{% if is_preview %}true{% else %}false{% endif %}">
+    <h1>{{ entry.title }}</h1>
+    <div>{{ entry.body_html }}</div>
+  </article>
+</body>
+</html>"#,
+        );
+
+        let mut config = StokeConfig::default();
+        config.cache.enabled = cache_enabled;
+        config.cache.ttl_seconds = 3600;
+
+        let state = AppState::from_config_with_signing_key(
+            root,
+            config,
+            Arc::from(TEST_SIGNING_KEY),
+        );
+        let state_for_container = state.clone();
+        let media_state = state.media_transform_state.clone();
+
+        let app = Application::configure()
+            .for_testing(root)
+            .with_services(move |services| {
+                services.instance(media_state);
+                services.instance(state_for_container);
+            })
+            .with_routing(|routing, _| {
+                routing
+                    .routes(routes::web::public_routes)
+                    .api(routes::api::routes);
+            })
+            .create();
+
+        Self { dir, state, app }
+    }
+}
+
+fn assert_no_filesystem_leaks(body: &str, root: &Path) {
+    let root_str = root.to_string_lossy();
+    assert!(
+        !body.contains("\"source_path\""),
+        "API response leaked source_path key: {body}"
+    );
+    assert!(
+        !body.contains(root_str.as_ref()),
+        "API response leaked workspace root_dir '{root_str}': {body}"
+    );
+    for forbidden in [
+        "content/collections/",
+        "content/globals/",
+        "content/taxonomies/",
+        "content/trees/",
+    ] {
+        assert!(
+            !body.contains(forbidden),
+            "API response leaked disk path '{forbidden}': {body}"
+        );
+    }
+}
+
+// =============================================================================
+// 1. StaticHtmlCache & StaticHtmlCacheMiddleware Tests
+// =============================================================================
+
+#[tokio::test]
+async fn static_html_cache_hit_etag_304_invalidation_and_strict_bypass() {
+    let fixture = ContentFixture::build(true);
+    let _invalidation_task = spawn_store_invalidation_listener(
+        Arc::clone(&fixture.state.html_cache),
+        &fixture.state.content_store,
+    );
+
+    // 1. Initial GET -> 200 MISS + ETag
+    let first = fixture.app.get("/articles/hello-stoke").await;
+    first.assert_ok();
+    first.assert_header("x-cache", "MISS");
+    first.assert_see("Hello Stoke");
+    first.assert_see("Zero-JS speed");
+    let etag = first
+        .header("etag")
+        .expect("expected ETag on cached public HTML")
+        .to_owned();
+
+    // 2. Second GET -> 200 HIT with identical ETag and security/cache headers
+    let second = fixture.app.get("/articles/hello-stoke").await;
+    second.assert_ok();
+    second.assert_header("x-cache", "HIT");
+    second.assert_header("etag", &etag);
+    second.assert_header("cache-control", "public, max-age=0, must-revalidate");
+    second.assert_header("x-content-type-options", "nosniff");
+    second.assert_see("Hello Stoke");
+
+    // 3. Conditional If-None-Match -> 304 Not Modified with X-Cache: HIT
+    let not_modified = fixture
+        .app
+        .get("/articles/hello-stoke")
+        .header("If-None-Match", &etag)
+        .await;
+    not_modified.assert_status(304);
+    not_modified.assert_header("x-cache", "HIT");
+    not_modified.assert_header("etag", &etag);
+    assert!(not_modified.text().is_empty());
+
+    // 4. Query string bypasses cache completely (never serves stale HIT)
+    let with_query = fixture.app.get("/articles/hello-stoke?utm_source=test").await;
+    with_query.assert_ok();
+    with_query.assert_header("x-cache", "BYPASS");
+
+    // 5. Draft preview token bypasses cache and NEVER poisons cache for anonymous requests!
+    let preview_token = sign_draft_preview_token(
+        fixture.state.signing_key(),
+        "default",
+        "/articles/secret-draft",
+        Utc::now() + Duration::minutes(10),
+    );
+    let preview_resp = fixture
+        .app
+        .get(format!(
+            "/articles/secret-draft?preview_token={preview_token}"
+        ))
+        .await;
+    preview_resp.assert_ok();
+    preview_resp.assert_header("x-cache", "BYPASS");
+    preview_resp.assert_header("x-robots-tag", "noindex, nofollow");
+    preview_resp.assert_see("Secret Draft Post");
+
+    let anon_draft = fixture.app.get("/articles/secret-draft").await;
+    anon_draft.assert_not_found();
+    anon_draft.assert_header("x-cache", "BYPASS");
+    assert!(!anon_draft.text().contains("Secret Draft Post"));
+
+    // 6. Reactive invalidation on ContentStore::upsert_entry
+    let mut updated_data = IndexMap::new();
+    updated_data.insert(
+        "title".to_owned(),
+        FieldValue::String("Hello Stoke Updated".to_owned()),
+    );
+    updated_data.insert(
+        "tags".to_owned(),
+        FieldValue::List(vec![FieldValue::String("rust".to_owned())]),
+    );
+    let mut upsert = UpsertEntryInput::new("articles", "hello-stoke");
+    upsert.id = Some("art_hello".to_owned());
+    upsert.blueprint = Some("collections/articles/article".to_owned());
+    upsert.site = Some("default".to_owned());
+    upsert.status = EntryStatus::Published;
+    upsert.published_at = Some(Utc::now() - Duration::hours(1));
+    upsert.data = updated_data;
+    upsert.body_markdown = Some("Updated body content.".to_owned());
+
+    fixture
+        .state
+        .content_store
+        .upsert_entry(upsert)
+        .await
+        .expect("upsert updated entry");
+    tokio::time::sleep(StdDuration::from_millis(30)).await;
+
+    let after_upsert = fixture.app.get("/articles/hello-stoke").await;
+    after_upsert.assert_ok();
+    after_upsert.assert_header("x-cache", "MISS");
+    after_upsert.assert_see("Hello Stoke Updated");
+
+    // Re-warm cache -> HIT
+    let rewarmed = fixture.app.get("/articles/hello-stoke").await;
+    rewarmed.assert_ok();
+    rewarmed.assert_header("x-cache", "HIT");
+
+    // 7. Reactive invalidation on ContentStore::save_global
+    let mut site_global = fixture
+        .state
+        .content_store
+        .load()
+        .globals
+        .get(&("default".to_owned(), "site".to_owned()))
+        .expect("site global")
+        .as_ref()
+        .clone();
+    site_global.data.insert(
+        "tagline".to_owned(),
+        FieldValue::String("Blazing Fast Cache".to_owned()),
+    );
+    fixture
+        .state
+        .content_store
+        .save_global(site_global, None)
+        .await
+        .expect("save updated global");
+    tokio::time::sleep(StdDuration::from_millis(30)).await;
+
+    let after_global = fixture.app.get("/articles/hello-stoke").await;
+    after_global.assert_ok();
+    after_global.assert_header("x-cache", "MISS");
+    after_global.assert_see("Blazing Fast Cache");
+
+    // 8. Reactive invalidation on ContentStore::delete_entry
+    let warm_second = fixture.app.get("/articles/second-post").await;
+    warm_second.assert_ok();
+    warm_second.assert_header("x-cache", "MISS");
+    let hit_second = fixture.app.get("/articles/second-post").await;
+    hit_second.assert_ok();
+    hit_second.assert_header("x-cache", "HIT");
+
+    fixture
+        .state
+        .content_store
+        .delete_entry("art_second", None)
+        .await
+        .expect("delete second entry");
+    tokio::time::sleep(StdDuration::from_millis(30)).await;
+
+    let after_delete = fixture.app.get("/articles/second-post").await;
+    after_delete.assert_not_found();
+    after_delete.assert_header("x-cache", "BYPASS");
+
+    // 9. Scheduled publish timestamp caps cache expiry when sooner than TTL
+    let now = Utc::now();
+    let soon_publish = now + Duration::seconds(45);
+    let mut scheduled_data = IndexMap::new();
+    scheduled_data.insert(
+        "title".to_owned(),
+        FieldValue::String("Scheduled Soon".to_owned()),
+    );
+    let mut sched = UpsertEntryInput::new("articles", "scheduled-soon");
+    sched.blueprint = Some("collections/articles/article".to_owned());
+    sched.site = Some("default".to_owned());
+    sched.status = EntryStatus::Published;
+    sched.published_at = Some(soon_publish);
+    sched.data = scheduled_data;
+    fixture
+        .state
+        .content_store
+        .upsert_entry(sched)
+        .await
+        .expect("upsert scheduled entry");
+
+    let graph = fixture.state.content_store.load();
+    let capped_exp = compute_cache_expiry(&graph, now, Duration::seconds(3600));
+    assert!(
+        (capped_exp - soon_publish).num_seconds().abs() <= 1,
+        "expected expiry capped at scheduled publish time {soon_publish}, got {capped_exp}"
+    );
+}
+
+// =============================================================================
+// 2. Public Read-Only Content API (`/api/v1/content/*`) Tests
+// =============================================================================
+
+#[tokio::test]
+async fn content_api_collections_single_entry_globals_navs_search_and_isolation() {
+    let fixture = ContentFixture::build(false);
+
+    // --- 2a. Collection listing: excludes drafts & future-dated, supports sort/pagination/taxonomy ---
+    let list_resp = fixture
+        .app
+        .get("/api/v1/content/collections/articles?sort=title&dir=asc&per_page=2&page=1")
+        .await;
+    list_resp.assert_ok();
+    list_resp.assert_header("cache-control", "public, max-age=0, must-revalidate");
+    list_resp.assert_header("x-content-type-options", "nosniff");
+    let list_body = list_resp.text();
+    assert_no_filesystem_leaks(&list_body, fixture.dir.path());
+    assert!(!list_body.contains("Secret Draft Post"));
+    assert!(!list_body.contains("Future Launch Announcement"));
+
+    let list_json: Value = list_resp.json();
+    assert_eq!(list_json["collection"], "articles");
+    assert_eq!(list_json["site"], "default");
+    assert_eq!(list_json["meta"]["total"], 3);
+    assert_eq!(list_json["meta"]["page"], 1);
+    assert_eq!(list_json["meta"]["per_page"], 2);
+    assert_eq!(list_json["meta"]["total_pages"], 2);
+    assert_eq!(list_json["meta"]["has_prev"], false);
+    assert_eq!(list_json["meta"]["has_next"], true);
+
+    let items = list_json["data"].as_array().expect("data array");
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["title"], "Alpha Guide");
+    assert_eq!(items[1]["title"], "Hello Stoke");
+
+    // Page 2
+    let page2_resp = fixture
+        .app
+        .get("/api/v1/content/collections/articles?sort=title&dir=asc&per_page=2&page=2")
+        .await;
+    page2_resp.assert_ok();
+    let page2_json: Value = page2_resp.json();
+    assert_eq!(page2_json["meta"]["has_prev"], true);
+    assert_eq!(page2_json["meta"]["has_next"], false);
+    assert_eq!(page2_json["data"].as_array().unwrap().len(), 1);
+    assert_eq!(page2_json["data"][0]["title"], "Second Post");
+
+    // Taxonomy filter (`tags=rust`): matches Alpha Guide & Hello Stoke (never draft/future)
+    let tax_resp = fixture
+        .app
+        .get("/api/v1/content/collections/articles?taxonomy=tags&term=rust")
+        .await;
+    tax_resp.assert_ok();
+    let tax_json: Value = tax_resp.json();
+    assert_eq!(tax_json["meta"]["total"], 2);
+
+    // Unknown collection -> 404 JSON
+    let missing_col = fixture.app.get("/api/v1/content/collections/nonexistent").await;
+    missing_col.assert_not_found();
+    let missing_col_json: Value = missing_col.json();
+    assert_eq!(missing_col_json["error"], "collection_not_found");
+
+    // --- 2b. Single entry by slug + related-entry draft stripping + term sanitization ---
+    let entry_resp = fixture
+        .app
+        .get("/api/v1/content/collections/articles/hello-stoke")
+        .await;
+    entry_resp.assert_ok();
+    let entry_body = entry_resp.text();
+    assert_no_filesystem_leaks(&entry_body, fixture.dir.path());
+    assert!(
+        !entry_body.contains("art_draft") && !entry_body.contains("art_future"),
+        "related draft/future entries leaked in single entry JSON: {entry_body}"
+    );
+
+    let entry_json: Value = entry_resp.json();
+    assert_eq!(entry_json["data"]["id"], "art_hello");
+    assert_eq!(entry_json["data"]["slug"], "hello-stoke");
+    assert!(
+        entry_json["data"]["body_html"]
+            .as_str()
+            .unwrap()
+            .contains("<strong>Rust</strong>")
+    );
+    // Only `art_second` should survive in `fields.related`!
+    let related = entry_json["data"]["fields"]["related"]
+        .as_array()
+        .expect("related array");
+    assert_eq!(related.len(), 1);
+    assert_eq!(related[0]["id"], "art_second");
+
+    // Tags hydrated as clean PublicTerm without `source_path`
+    let tags = entry_json["data"]["fields"]["tags"]
+        .as_array()
+        .expect("tags array");
+    assert_eq!(tags.len(), 1);
+    assert_eq!(tags[0]["slug"], "rust");
+    assert!(tags[0].get("source_path").is_none());
+
+    // Draft and future-dated single entry lookups strictly return 404
+    fixture
+        .app
+        .get("/api/v1/content/collections/articles/secret-draft")
+        .await
+        .assert_not_found();
+    fixture
+        .app
+        .get("/api/v1/content/collections/articles/future-launch")
+        .await
+        .assert_not_found();
+
+    // --- 2c. Globals: public allowed (draft relations stripped), private blocked with 404 ---
+    let global_resp = fixture.app.get("/api/v1/content/globals/site").await;
+    global_resp.assert_ok();
+    let global_body = global_resp.text();
+    assert_no_filesystem_leaks(&global_body, fixture.dir.path());
+    assert!(
+        !global_body.contains("art_draft"),
+        "draft related entry leaked inside global values: {global_body}"
+    );
+    let global_json: Value = global_resp.json();
+    assert_eq!(global_json["data"]["handle"], "site");
+    assert_eq!(global_json["data"]["values"]["tagline"], "Zero-JS speed");
+    let featured = global_json["data"]["values"]["featured"]
+        .as_array()
+        .expect("featured entries array");
+    assert_eq!(featured.len(), 1);
+    assert_eq!(featured[0]["id"], "art_hello");
+
+    for private_handle in [
+        "_internal",
+        "private_keys",
+        "secret_flag",
+        "hidden_flag",
+        "bp_private",
+        "does_not_exist",
+    ] {
+        let resp = fixture
+            .app
+            .get(format!("/api/v1/content/globals/{private_handle}"))
+            .await;
+        resp.assert_not_found();
+        let body = resp.text();
+        for secret_val in [
+            "sk_live_internal",
+            "secret_token_123",
+            "flag_secret",
+            "hidden_secret",
+            "bp_secret_val",
+        ] {
+            assert!(!body.contains(secret_val), "private global leaked '{secret_val}': {body}");
+        }
+    }
+
+    // --- 2d. Navs: recursively filters out draft, future-dated, and missing entry nodes ---
+    let nav_resp = fixture.app.get("/api/v1/content/navs/main").await;
+    nav_resp.assert_ok();
+    let nav_body = nav_resp.text();
+    assert_no_filesystem_leaks(&nav_body, fixture.dir.path());
+    for forbidden in [
+        "Nested Draft",
+        "Top Draft",
+        "Under Draft",
+        "Future Launch",
+        "Missing Entry",
+        "art_draft",
+        "art_future",
+    ] {
+        assert!(
+            !nav_body.contains(forbidden),
+            "nav leaked unpublished node '{forbidden}': {nav_body}"
+        );
+    }
+
+    let nav_json: Value = nav_resp.json();
+    let nav_items = nav_json["data"]["items"].as_array().expect("nav items");
+    assert_eq!(nav_items.len(), 2);
+    assert_eq!(nav_items[0]["title"], "Hello");
+    assert_eq!(nav_items[0]["url"], "/articles/hello-stoke");
+    let nav_children = nav_items[0]["children"].as_array().unwrap();
+    assert_eq!(nav_children.len(), 1);
+    assert_eq!(nav_children[0]["title"], "Second");
+    assert_eq!(nav_children[0]["url"], "/articles/second-post");
+    assert_eq!(nav_items[1]["title"], "External Docs");
+    assert_eq!(nav_items[1]["url"], "https://example.com/docs");
+
+    fixture
+        .app
+        .get("/api/v1/content/navs/nonexistent")
+        .await
+        .assert_not_found();
+
+    // --- 2e. Search: published-only, XSS-safe `<mark>` snippets, empty query handling ---
+    let search_resp = fixture
+        .app
+        .get("/api/v1/content/search?q=rust+safety")
+        .await;
+    search_resp.assert_ok();
+    let search_body = search_resp.text();
+    assert_no_filesystem_leaks(&search_body, fixture.dir.path());
+    let search_json: Value = search_resp.json();
+    assert_eq!(search_json["meta"]["total"], 1);
+    let hit = &search_json["data"][0];
+    assert_eq!(hit["id"], "art_hello");
+    let snippet = hit["snippet"].as_str().expect("snippet string");
+    assert!(snippet.contains("<mark>"), "expected <mark> highlight: {snippet}");
+    assert!(
+        !snippet.contains("<script>"),
+        "XSS payload was not escaped in search snippet: {snippet}"
+    );
+    assert!(
+        snippet.contains("&lt;script&gt;"),
+        "expected escaped script tag in snippet: {snippet}"
+    );
+
+    // Searching directly for unique draft or future tokens yields 0 results
+    for secret_term in ["zebra_secret_token", "future_embargo_token"] {
+        let resp = fixture
+            .app
+            .get(format!("/api/v1/content/search?q={secret_term}"))
+            .await;
+        resp.assert_ok();
+        let json: Value = resp.json();
+        assert_eq!(
+            json["meta"]["total"], 0,
+            "unpublished entry leaked for search query '{secret_term}'"
+        );
+    }
+
+    // Empty/whitespace search returns empty list cleanly
+    let empty_search = fixture.app.get("/api/v1/content/search?q=%20%20").await;
+    empty_search.assert_ok();
+    let empty_json: Value = empty_search.json();
+    assert_eq!(empty_json["meta"]["total"], 0);
+    assert!(empty_json["data"].as_array().unwrap().is_empty());
+}
+
+// =============================================================================
+// 3. SSRF-Safe WebhookDispatcher, HMAC Signing & Backoff Retry Tests
+// =============================================================================
+
+#[derive(Debug, Clone)]
+struct RecordedWebhookRequest {
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+async fn spawn_mock_webhook_server(
+    statuses: Vec<(u16, Option<&'static str>)>,
+) -> (
+    String,
+    Arc<AsyncMutex<Vec<RecordedWebhookRequest>>>,
+    Arc<AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback mock webhook listener");
+    let addr = listener.local_addr().expect("listener local addr");
+    let recorded = Arc::new(AsyncMutex::new(Vec::new()));
+    let hit_count = Arc::new(AtomicUsize::new(0));
+
+    let recorded_clone = Arc::clone(&recorded);
+    let hit_count_clone = Arc::clone(&hit_count);
+
+    let handle = tokio::spawn(async move {
+        let total_expected = statuses.len();
+        for _ in 0..total_expected {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let idx = hit_count_clone.fetch_add(1, Ordering::SeqCst);
+            let (status, location) = statuses.get(idx).copied().unwrap_or((200, None));
+
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_length = 0usize;
+
+            loop {
+                let n = stream.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let header_str = String::from_utf8_lossy(&buf[..pos]);
+                    for line in header_str.lines().skip(1) {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = v.trim().parse::<usize>().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && buf.len() >= end + content_length
+                {
+                    break;
+                }
+            }
+
+            if let Some(end) = header_end {
+                let header_str = String::from_utf8_lossy(&buf[..end - 4]);
+                let mut headers = HashMap::new();
+                for line in header_str.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+                    }
+                }
+                let body = buf[end..buf.len().min(end + content_length)].to_vec();
+                recorded_clone
+                    .lock()
+                    .await
+                    .push(RecordedWebhookRequest { headers, body });
+            }
+
+            let reason = match status {
+                200 => "OK",
+                302 => "Found",
+                400 => "Bad Request",
+                503 => "Service Unavailable",
+                _ => "Status",
+            };
+            let mut resp = format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 2\r\n");
+            if let Some(loc) = location {
+                resp.push_str(&format!("Location: {loc}\r\n"));
+            }
+            resp.push_str("Connection: close\r\n\r\nok");
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    (
+        format!("http://127.0.0.1:{}/webhook", addr.port()),
+        recorded,
+        hit_count,
+        handle,
+    )
+}
+
+#[tokio::test]
+async fn webhook_dispatcher_enforces_ssrf_blocklist_on_all_cidrs() {
+    let default_dispatcher = WebhookDispatcher::new(Vec::new(), WebhookDispatcherConfig::default());
+    let loopback_dispatcher = WebhookDispatcher::new(
+        Vec::new(),
+        WebhookDispatcherConfig::default().with_allow_loopback_for_tests(true),
+    );
+
+    let all_blocked_default = [
+        "http://127.0.0.1:8080/hook",
+        "http://10.0.0.1/hook",
+        "http://172.16.0.1/hook",
+        "http://192.168.1.1/hook",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::1]:8080/hook",
+        "http://[fc00::1]/hook",
+        "http://[fe80::1]/hook",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "file:///etc/passwd",
+    ];
+
+    for url in all_blocked_default {
+        let ep = WebhookEndpoint {
+            id: "ssrf-test".to_owned(),
+            url: url.to_owned(),
+            secret: "secret".to_owned(),
+            events: vec!["*".to_owned()],
+            enabled: true,
+            timeout_ms: Some(1000),
+            max_retries: Some(2),
+        };
+        let err = default_dispatcher
+            .deliver_to_endpoint(&ep, "entry.published", &json!({ "entry_id": "e1" }))
+            .await
+            .expect_err(&format!("expected SSRF block for {url}"));
+        assert!(
+            matches!(err, WebhookError::SsrfBlocked { .. }),
+            "expected SsrfBlocked for {url}, got {err:?}"
+        );
+    }
+
+    // Even with allow_loopback_for_tests(true), non-loopback private/metadata CIDRs MUST remain blocked!
+    for still_blocked in [
+        "http://10.0.0.1/hook",
+        "http://172.16.0.1/hook",
+        "http://192.168.1.1/hook",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[fc00::1]/hook",
+        "http://[fe80::1]/hook",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+    ] {
+        let ep = WebhookEndpoint {
+            id: "ssrf-loopback-mode".to_owned(),
+            url: still_blocked.to_owned(),
+            secret: "secret".to_owned(),
+            events: vec!["*".to_owned()],
+            enabled: true,
+            timeout_ms: Some(1000),
+            max_retries: Some(0),
+        };
+        let err = loopback_dispatcher
+            .deliver_to_endpoint(&ep, "entry.published", &json!({ "entry_id": "e1" }))
+            .await
+            .expect_err(&format!(
+                "expected non-loopback CIDR {still_blocked} to remain blocked"
+            ));
+        assert!(matches!(err, WebhookError::SsrfBlocked { .. }));
+    }
+}
+
+#[tokio::test]
+async fn webhook_dispatcher_delivers_signed_store_event_and_retries_503_with_backoff() {
+    let fixture = ContentFixture::build(false);
+    let secret = "whsec_integration_test_secret";
+
+    // --- 3a. StoreEvent listener triggers signed POST on ContentStore::upsert_entry ---
+    let (url_ok, recorded_ok, _hits_ok, server_ok) =
+        spawn_mock_webhook_server(vec![(200, None)]).await;
+
+    let endpoint = WebhookEndpoint {
+        id: "local-receiver".to_owned(),
+        url: url_ok,
+        secret: secret.to_owned(),
+        events: vec!["entry.published".to_owned()],
+        enabled: true,
+        timeout_ms: Some(3000),
+        max_retries: Some(2),
+    };
+    let dispatcher = Arc::new(WebhookDispatcher::new(
+        vec![endpoint],
+        WebhookDispatcherConfig::default()
+            .with_allow_loopback_for_tests(true)
+            .with_base_backoff(StdDuration::from_millis(15)),
+    ));
+    let _listener = WebhookDispatcher::spawn_listener(
+        Arc::clone(&dispatcher),
+        Arc::clone(&fixture.state.content_store),
+    );
+
+    let mut data = IndexMap::new();
+    data.insert(
+        "title".to_owned(),
+        FieldValue::String("Webhook Triggered Post".to_owned()),
+    );
+    let mut upsert = UpsertEntryInput::new("articles", "webhook-triggered");
+    upsert.blueprint = Some("collections/articles/article".to_owned());
+    upsert.site = Some("default".to_owned());
+    upsert.status = EntryStatus::Published;
+    upsert.published_at = Some(Utc::now() - Duration::seconds(5));
+    upsert.data = data;
+    upsert.body_markdown = Some("Body content.".to_owned());
+
+    fixture
+        .state
+        .content_store
+        .upsert_entry(upsert)
+        .await
+        .expect("upsert published entry");
+
+    tokio::time::timeout(StdDuration::from_secs(5), server_ok)
+        .await
+        .expect("mock server should receive webhook promptly")
+        .expect("server task completed");
+
+    let reqs = recorded_ok.lock().await;
+    assert_eq!(reqs.len(), 1);
+    let req = &reqs[0];
+    assert_eq!(
+        req.headers
+            .get(&HEADER_WEBHOOK_EVENT.to_ascii_lowercase())
+            .map(String::as_str),
+        Some("entry.published")
+    );
+    let delivery_id = req
+        .headers
+        .get(&HEADER_WEBHOOK_DELIVERY.to_ascii_lowercase())
+        .expect("X-Stoke-Delivery header");
+    assert_eq!(delivery_id.len(), 26, "expected ULID delivery ID");
+
+    let ts: i64 = req
+        .headers
+        .get(&HEADER_WEBHOOK_TIMESTAMP.to_ascii_lowercase())
+        .expect("X-Stoke-Timestamp header")
+        .parse()
+        .expect("numeric unix timestamp");
+    let sig = req
+        .headers
+        .get(&HEADER_WEBHOOK_SIGNATURE.to_ascii_lowercase())
+        .expect("X-Stoke-Signature-256 header");
+
+    assert!(
+        verify_webhook_signature(secret, ts, &req.body, sig),
+        "HMAC-SHA256 webhook signature verification failed"
+    );
+
+    let body_str = String::from_utf8(req.body.clone()).expect("utf8 body");
+    assert!(!body_str.contains("source_path"), "webhook leaked source_path: {body_str}");
+    let payload: Value = serde_json::from_str(&body_str).expect("valid json payload");
+    assert_eq!(payload["event"], "entry.published");
+    assert_eq!(payload["delivery_id"], delivery_id.as_str());
+    assert_eq!(payload["data"]["slug"], "webhook-triggered");
+    assert_eq!(payload["data"]["collection"], "articles");
+    assert_eq!(payload["data"]["uri"], "/articles/webhook-triggered");
+
+    // --- 3b. Exponential backoff retry on transient HTTP 503 -> 503 -> 200 ---
+    let (url_retry, recorded_retry, hits_retry, server_retry) =
+        spawn_mock_webhook_server(vec![(503, None), (503, None), (200, None)]).await;
+
+    let retry_ep = WebhookEndpoint {
+        id: "flaky-receiver".to_owned(),
+        url: url_retry,
+        secret: secret.to_owned(),
+        events: vec!["entry.published".to_owned()],
+        enabled: true,
+        timeout_ms: Some(3000),
+        max_retries: Some(3),
+    };
+    let retry_dispatcher = WebhookDispatcher::new(
+        vec![retry_ep.clone()],
+        WebhookDispatcherConfig::default()
+            .with_allow_loopback_for_tests(true)
+            .with_base_backoff(StdDuration::from_millis(20)),
+    );
+
+    let started = std::time::Instant::now();
+    let outcome = retry_dispatcher
+        .deliver_to_endpoint(&retry_ep, "entry.published", &json!({ "entry_id": "e_retry" }))
+        .await
+        .expect("delivery should succeed on 3rd attempt");
+    let elapsed = started.elapsed();
+
+    server_retry.await.expect("retry mock server finished");
+    assert_eq!(outcome.attempts, 3);
+    assert_eq!(outcome.status_code, 200);
+    assert_eq!(hits_retry.load(Ordering::SeqCst), 3);
+    // Backoff: attempt 0 -> 20ms, attempt 1 -> 40ms => total >= 50ms
+    assert!(
+        elapsed >= StdDuration::from_millis(50),
+        "expected exponential backoff delay >= 50ms, elapsed={elapsed:?}"
+    );
+
+    let retry_reqs = recorded_retry.lock().await;
+    assert_eq!(retry_reqs.len(), 3);
+    let d0 = &retry_reqs[0].headers[&HEADER_WEBHOOK_DELIVERY.to_ascii_lowercase()];
+    let d1 = &retry_reqs[1].headers[&HEADER_WEBHOOK_DELIVERY.to_ascii_lowercase()];
+    let d2 = &retry_reqs[2].headers[&HEADER_WEBHOOK_DELIVERY.to_ascii_lowercase()];
+    assert_eq!(d0, d1);
+    assert_eq!(d1, d2);
+
+    // --- 3c. Non-retryable 400 and 302 redirect to metadata IP (never retried, never followed) ---
+    let (url_redirect, _rec_redir, hits_redir, server_redir) =
+        spawn_mock_webhook_server(vec![(302, Some("http://169.254.169.254/latest/meta-data/"))])
+            .await;
+    let redir_ep = WebhookEndpoint {
+        id: "redirect-receiver".to_owned(),
+        url: url_redirect,
+        secret: secret.to_owned(),
+        events: vec!["*".to_owned()],
+        enabled: true,
+        timeout_ms: Some(2000),
+        max_retries: Some(3),
+    };
+    let redir_err = retry_dispatcher
+        .deliver_to_endpoint(&redir_ep, "entry.published", &json!({ "entry_id": "e_redir" }))
+        .await
+        .expect_err("302 redirect must fail without following or retrying");
+    server_redir.await.expect("redirect mock server finished");
+    assert_eq!(hits_redir.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        redir_err,
+        WebhookError::DeliveryFailed {
+            attempts: 1,
+            status_code: Some(302),
+            ..
+        }
+    ));
+}

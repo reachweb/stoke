@@ -98,6 +98,10 @@ path = "tests/integration/public_delivery.rs"
 name = "seo_endpoints"
 path = "tests/integration/seo_endpoints.rs"
 
+[[test]]
+name = "content_api_and_cache"
+path = "tests/integration/content_api_and_cache.rs"
+
 [dependencies]
 blake3.workspace = true
 chrono.workspace = true

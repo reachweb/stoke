@@ -1,0 +1,931 @@
+//! Bounded, tag-indexed static HTML response cache and middleware (`T2.9`).
+//!
+//! Caches anonymous public `GET` HTML responses keyed by `(site, normalized_uri)` with:
+//! - O(affected keys) reverse-tag invalidation (`entry:{id}`, `collection:{handle}`,
+//!   `taxonomy:{handle}`, `site:{handle}`, `globals`, `navs`).
+//! - Automatic expiry capped at both configured TTL and the earliest upcoming scheduled
+//!   `published_at` timestamp so scheduled posts appear on time.
+//! - Reactive invalidation via `StoreEvent` broadcast subscription (`spawn_store_invalidation_listener`).
+//! - Strict safety invariants: drafts, `?preview_token=...` (and ANY query string), non-`GET`,
+//!   non-`200`, non-HTML, `Set-Cookie`, `Cache-Control: no-store|private`, `X-Robots-Tag: noindex`,
+//!   `/cp`, `/api`, `/img`, `/sitemap.xml`, `/robots.txt`, and `/rss/*` are NEVER cached.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
+
+use chrono::{DateTime, Duration, Utc};
+use laravel::axum::body::{Body, HttpBody as _, to_bytes};
+use laravel::axum::http as axum_http;
+use laravel::http::header::{
+    CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ETAG, HeaderName, HeaderValue, SET_COOKIE,
+    X_CONTENT_TYPE_OPTIONS,
+};
+use laravel::http::{IntoResponse, Method, Middleware, Next, Request, Response, StatusCode};
+use stoke_core::config::CacheConfig;
+use stoke_core::schema::EntryStatus;
+use stoke_core::store::{ContentGraph, ContentStore, StoreEvent, normalize_uri};
+use stoke_templates::{RouteMatch, SiteRouter};
+use tokio::sync::broadcast::error::RecvError;
+
+use crate::http::handlers::http_utils::{extract_host, if_none_match_matches};
+use crate::state::AppState;
+
+/// Default maximum number of HTML responses retained in [`StaticHtmlCache`].
+pub const DEFAULT_MAX_CACHE_ENTRIES: usize = 4096;
+
+/// Default maximum HTML body size eligible for caching (4 MiB).
+pub const DEFAULT_MAX_CACHED_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Custom response header indicating static HTML cache disposition (`HIT`, `MISS`, `BYPASS`).
+pub const HEADER_X_CACHE: HeaderName = HeaderName::from_static("x-cache");
+
+/// HTTP header carrying search engine indexing directives (`X-Robots-Tag`).
+const HEADER_X_ROBOTS_TAG: HeaderName = HeaderName::from_static("x-robots-tag");
+
+/// Default `Cache-Control` directive for cached public HTML responses carrying `ETag`.
+const PUBLIC_HTML_CACHE_CONTROL: &str = "public, max-age=0, must-revalidate";
+
+/// Cache entry key: `(site_handle, normalized_uri)`.
+pub type CacheKey = (String, String);
+
+/// Single cached public HTML response stored inside [`StaticHtmlCache`].
+#[derive(Debug, Clone)]
+pub struct CachedHtmlResponse {
+    /// Cached HTML payload bytes.
+    pub body: Arc<[u8]>,
+    /// Unquoted strong ETag digest (e.g. BLAKE3 hex).
+    pub etag: Arc<str>,
+    /// Response `Content-Type` header value (e.g. `"text/html; charset=utf-8"`).
+    pub content_type: Arc<str>,
+    /// UTC timestamp when this response was inserted into the cache.
+    pub cached_at: DateTime<Utc>,
+    /// UTC timestamp after which this entry must be treated as expired.
+    pub expires_at: DateTime<Utc>,
+    /// Dependency invalidation tags attached to this entry.
+    pub tags: HashSet<String>,
+    /// Monotonic sequence number for deterministic oldest-entry eviction.
+    seq: u64,
+}
+
+impl CachedHtmlResponse {
+    /// Constructs a new [`CachedHtmlResponse`].
+    #[must_use]
+    pub fn new(
+        body: Arc<[u8]>,
+        etag: Arc<str>,
+        content_type: Arc<str>,
+        cached_at: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+        tags: HashSet<String>,
+    ) -> Self {
+        Self {
+            body,
+            etag,
+            content_type,
+            cached_at,
+            expires_at,
+            tags,
+            seq: 0,
+        }
+    }
+
+    /// Returns `true` if this entry is still valid at `now`.
+    #[must_use]
+    pub fn is_fresh_at(&self, now: DateTime<Utc>) -> bool {
+        now < self.expires_at
+    }
+}
+
+#[derive(Debug, Default)]
+struct CacheInner {
+    entries: HashMap<CacheKey, CachedHtmlResponse>,
+    tag_index: HashMap<String, HashSet<CacheKey>>,
+    next_seq: u64,
+}
+
+impl CacheInner {
+    fn remove_key(&mut self, key: &CacheKey) -> Option<CachedHtmlResponse> {
+        let removed = self.entries.remove(key)?;
+        for tag in &removed.tags {
+            if let Some(bucket) = self.tag_index.get_mut(tag) {
+                bucket.remove(key);
+                if bucket.is_empty() {
+                    self.tag_index.remove(tag);
+                }
+            }
+        }
+        Some(removed)
+    }
+
+    fn prune_expired(&mut self, now: DateTime<Utc>) -> usize {
+        let expired_keys: Vec<CacheKey> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| !entry.is_fresh_at(now))
+            .map(|(k, _)| k.clone())
+            .collect();
+        let count = expired_keys.len();
+        for key in expired_keys {
+            self.remove_key(&key);
+        }
+        count
+    }
+}
+
+/// Thread-safe, bounded, tag-indexed in-memory cache for anonymous public HTML responses.
+#[derive(Debug, Clone)]
+pub struct StaticHtmlCache {
+    enabled: Arc<AtomicBool>,
+    ttl: Duration,
+    max_entries: usize,
+    max_body_bytes: usize,
+    inner: Arc<RwLock<CacheInner>>,
+}
+
+impl StaticHtmlCache {
+    /// Creates a new [`StaticHtmlCache`] with explicit enable flag and TTL in seconds.
+    #[must_use]
+    pub fn new(enabled: bool, ttl_seconds: u64) -> Self {
+        let clamped_secs = i64::try_from(ttl_seconds).unwrap_or(i64::MAX / 2).max(1);
+        Self {
+            enabled: Arc::new(AtomicBool::new(enabled)),
+            ttl: Duration::seconds(clamped_secs),
+            max_entries: DEFAULT_MAX_CACHE_ENTRIES,
+            max_body_bytes: DEFAULT_MAX_CACHED_BODY_BYTES,
+            inner: Arc::new(RwLock::new(CacheInner::default())),
+        }
+    }
+
+    /// Creates a [`StaticHtmlCache`] configured from [`CacheConfig`].
+    #[must_use]
+    pub fn from_config(config: &CacheConfig) -> Self {
+        Self::new(config.enabled, config.ttl_seconds)
+    }
+
+    /// Overrides the maximum number of cached responses (clamped to at least 1).
+    #[must_use]
+    pub fn with_capacity(mut self, max_entries: usize) -> Self {
+        self.max_entries = max_entries.max(1);
+        self
+    }
+
+    /// Overrides the maximum response body size in bytes eligible for caching.
+    #[must_use]
+    pub fn with_max_body_bytes(mut self, max_body_bytes: usize) -> Self {
+        self.max_body_bytes = max_body_bytes;
+        self
+    }
+
+    /// Returns whether caching is currently enabled.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    /// Dynamically toggles cache enablement (primarily for runtime toggles and tests).
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Returns the configured maximum TTL for cached responses.
+    #[must_use]
+    pub const fn ttl(&self) -> Duration {
+        self.ttl
+    }
+
+    /// Returns the maximum cached response body size in bytes.
+    #[must_use]
+    pub const fn max_body_bytes(&self) -> usize {
+        self.max_body_bytes
+    }
+
+    /// Returns the current number of entries stored in the cache.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries
+            .len()
+    }
+
+    /// Returns `true` when the cache holds zero entries.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Looks up a fresh cached response for `(site, uri)` at `Utc::now()`.
+    #[must_use]
+    pub fn get(&self, site: &str, uri: &str) -> Option<CachedHtmlResponse> {
+        self.get_at(site, uri, Utc::now())
+    }
+
+    /// Looks up a fresh cached response for `(site, uri)` at explicit timestamp `now`.
+    #[must_use]
+    pub fn get_at(&self, site: &str, uri: &str, now: DateTime<Utc>) -> Option<CachedHtmlResponse> {
+        let key = (site.to_owned(), normalize_uri(uri));
+        let guard = self.inner.read().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .entries
+            .get(&key)
+            .filter(|entry| entry.is_fresh_at(now))
+            .cloned()
+    }
+
+    /// Inserts or replaces a cached HTML response, maintaining the reverse tag index and
+    /// bounded capacity (evicting expired entries first, then oldest).
+    pub fn insert(
+        &self,
+        site: impl Into<String>,
+        uri: impl Into<String>,
+        mut entry: CachedHtmlResponse,
+    ) {
+        let now = Utc::now();
+        if !entry.is_fresh_at(now) || entry.body.len() > self.max_body_bytes {
+            return;
+        }
+
+        let key = (site.into(), normalize_uri(&uri.into()));
+        let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+
+        // Remove any previous entry and its reverse-tag references for this key.
+        let _ = guard.remove_key(&key);
+
+        if guard.entries.len() >= self.max_entries {
+            guard.prune_expired(now);
+            while guard.entries.len() >= self.max_entries {
+                let oldest_key = guard
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, item)| (item.cached_at, item.seq))
+                    .map(|(k, _)| k.clone());
+                match oldest_key {
+                    Some(k) => {
+                        let _ = guard.remove_key(&k);
+                    }
+                    None => break,
+                }
+            }
+        }
+
+        guard.next_seq = guard.next_seq.wrapping_add(1);
+        entry.seq = guard.next_seq;
+
+        for tag in &entry.tags {
+            guard
+                .tag_index
+                .entry(tag.clone())
+                .or_default()
+                .insert(key.clone());
+        }
+        guard.entries.insert(key, entry);
+    }
+
+    /// Invalidates every cached entry carrying `tag` in O(affected keys), returning the
+    /// number of evicted entries.
+    pub fn invalidate_tag(&self, tag: &str) -> usize {
+        let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        let Some(keys) = guard.tag_index.remove(tag) else {
+            return 0;
+        };
+
+        let mut removed = 0;
+        for key in keys {
+            if guard.remove_key(&key).is_some() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    /// Invalidates all entries matching any of `tags`, returning the total evicted count.
+    pub fn invalidate_tags<'a, I>(&self, tags: I) -> usize
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        let mut affected: HashSet<CacheKey> = HashSet::new();
+        for tag in tags {
+            if let Some(keys) = guard.tag_index.remove(tag) {
+                affected.extend(keys);
+            }
+        }
+
+        let mut removed = 0;
+        for key in affected {
+            if guard.remove_key(&key).is_some() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    /// Removes all entries and clears the reverse tag index, returning the count removed.
+    pub fn clear(&self) -> usize {
+        let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        let count = guard.entries.len();
+        guard.entries.clear();
+        guard.tag_index.clear();
+        count
+    }
+
+    /// Applies deterministic tag invalidation for a [`StoreEvent`], returning the count of
+    /// evicted cache entries.
+    pub fn invalidate_for_event(&self, event: &StoreEvent) -> usize {
+        match event {
+            StoreEvent::EntryUpserted {
+                entry_id,
+                collection,
+                ..
+            }
+            | StoreEvent::EntryDeleted {
+                entry_id,
+                collection,
+                ..
+            } => {
+                let entry_tag = format!("entry:{entry_id}");
+                let collection_tag = format!("collection:{collection}");
+                self.invalidate_tags([entry_tag.as_str(), collection_tag.as_str()])
+            }
+            StoreEvent::GlobalSaved { .. } => self.invalidate_tag("globals"),
+            StoreEvent::NavigationSaved { .. } => self.invalidate_tag("navs"),
+            StoreEvent::CollectionSaved { handle, .. } => {
+                let collection_tag = format!("collection:{handle}");
+                self.invalidate_tags([collection_tag.as_str(), "navs"])
+            }
+            StoreEvent::TreeSaved { collection, .. } => {
+                let collection_tag = format!("collection:{collection}");
+                self.invalidate_tags([collection_tag.as_str(), "navs"])
+            }
+            StoreEvent::BlueprintSaved { .. } | StoreEvent::GraphReloaded { .. } => self.clear(),
+        }
+    }
+}
+
+/// Spawns a background Tokio task subscribing to [`ContentStore::subscribe`] and invalidating
+/// `cache` in real time on every [`StoreEvent`].
+///
+/// Clears the entire cache defensively if the broadcast receiver lags (`RecvError::Lagged`).
+pub fn spawn_store_invalidation_listener(
+    cache: Arc<StaticHtmlCache>,
+    store: &ContentStore,
+) -> tokio::task::JoinHandle<()> {
+    let mut rx = store.subscribe();
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(event) => {
+                    let evicted = cache.invalidate_for_event(&event);
+                    tracing::debug!(?event, evicted, "static HTML cache invalidated for StoreEvent");
+                }
+                Err(RecvError::Lagged(skipped)) => {
+                    let cleared = cache.clear();
+                    tracing::warn!(
+                        skipped,
+                        cleared,
+                        "static HTML cache cleared after broadcast receiver lagged"
+                    );
+                }
+                Err(RecvError::Closed) => break,
+            }
+        }
+    })
+}
+
+/// Computes cache invalidation tags for a matched public route.
+#[must_use]
+pub fn compute_cache_tags(route_match: &RouteMatch, graph: &ContentGraph) -> HashSet<String> {
+    let mut tags = HashSet::with_capacity(6);
+    tags.insert("globals".to_owned());
+    tags.insert("navs".to_owned());
+    tags.insert(format!("site:{}", route_match.site().handle));
+
+    match route_match {
+        RouteMatch::Entry { entry, .. } => {
+            tags.insert(format!("entry:{}", entry.id));
+            tags.insert(format!("collection:{}", entry.collection));
+        }
+        RouteMatch::CollectionArchive { collection, .. } => {
+            tags.insert(format!("collection:{}", collection.handle));
+        }
+        RouteMatch::TaxonomyIndex { taxonomy, .. }
+        | RouteMatch::TaxonomyTerm { taxonomy, .. } => {
+            tags.insert(format!("taxonomy:{}", taxonomy.handle));
+            for col in graph.collections.values() {
+                if col.taxonomies.iter().any(|t| t == &taxonomy.handle) {
+                    tags.insert(format!("collection:{}", col.handle));
+                }
+            }
+        }
+        RouteMatch::Custom { .. } | RouteMatch::NotFound { .. } => {}
+    }
+
+    tags
+}
+
+/// Returns the earliest upcoming scheduled publication timestamp (`published_at > now`) among
+/// all [`EntryStatus::Published`] entries in `graph`.
+#[must_use]
+pub fn next_scheduled_publish_at(
+    graph: &ContentGraph,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    graph
+        .entries_by_id
+        .values()
+        .filter(|entry| entry.status == EntryStatus::Published)
+        .filter_map(|entry| entry.published_at)
+        .filter(|&dt| dt > now)
+        .min()
+}
+
+/// Computes the effective cache expiration timestamp capped at both `now + ttl` and the earliest
+/// upcoming scheduled entry publication time.
+#[must_use]
+pub fn compute_cache_expiry(
+    graph: &ContentGraph,
+    now: DateTime<Utc>,
+    ttl: Duration,
+) -> DateTime<Utc> {
+    let ttl_expiry = now + ttl;
+    next_scheduled_publish_at(graph, now)
+        .map_or(ttl_expiry, |scheduled| scheduled.min(ttl_expiry))
+}
+
+/// Returns `true` when `path` belongs to a non-HTML or dynamic endpoint that must NEVER be
+/// served from or stored in [`StaticHtmlCache`].
+#[must_use]
+pub fn is_bypass_path(path: &str, cp_prefix: &str) -> bool {
+    let cp = cp_prefix.trim_end_matches('/');
+    if !cp.is_empty() && (path == cp || path.starts_with(&format!("{cp}/"))) {
+        return true;
+    }
+
+    path == "/cp"
+        || path.starts_with("/cp/")
+        || path == "/api"
+        || path.starts_with("/api/")
+        || path == "/img"
+        || path.starts_with("/img/")
+        || path == "/sitemap.xml"
+        || path == "/robots.txt"
+        || path.starts_with("/rss/")
+        || (path.ends_with(".xml") && path.contains("/rss/"))
+        || path == "/up"
+}
+
+fn is_response_cacheable(response: &Response) -> bool {
+    if response.status() != StatusCode::OK {
+        return false;
+    }
+
+    let headers = response.headers();
+    if headers.contains_key(SET_COOKIE) {
+        return false;
+    }
+
+    let is_html = headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.trim().to_ascii_lowercase().starts_with("text/html"));
+    if !is_html {
+        return false;
+    }
+
+    for val in headers.get_all(CACHE_CONTROL) {
+        if let Ok(raw) = val.to_str() {
+            let lower = raw.to_ascii_lowercase();
+            if lower.contains("no-store") || lower.contains("private") {
+                return false;
+            }
+        }
+    }
+
+    for val in headers.get_all(HEADER_X_ROBOTS_TAG) {
+        if let Ok(raw) = val.to_str()
+            && raw.to_ascii_lowercase().contains("noindex")
+        {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn extract_unquoted_etag(headers: &laravel::http::HeaderMap) -> Option<String> {
+    let raw = headers.get(ETAG)?.to_str().ok()?.trim();
+    let stripped = raw
+        .strip_prefix("W/")
+        .or_else(|| raw.strip_prefix("w/"))
+        .unwrap_or(raw)
+        .trim();
+    let unquoted = stripped
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(stripped);
+    (!unquoted.is_empty()).then(|| unquoted.to_owned())
+}
+
+fn build_cache_hit_response(request: &Request, cached: &CachedHtmlResponse) -> Response {
+    let quoted_etag = format!("\"{}\"", cached.etag);
+    if if_none_match_matches(request, &cached.etag) {
+        let mut resp = StatusCode::NOT_MODIFIED.into_response();
+        let headers = resp.headers_mut();
+        headers.insert(
+            CACHE_CONTROL,
+            HeaderValue::from_static(PUBLIC_HTML_CACHE_CONTROL),
+        );
+        if let Ok(etag_hdr) = HeaderValue::from_str(&quoted_etag) {
+            headers.insert(ETAG, etag_hdr);
+        }
+        headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+        headers.insert(HEADER_X_CACHE, HeaderValue::from_static("HIT"));
+        return resp;
+    }
+
+    let mut resp = (StatusCode::OK, cached.body.as_ref().to_vec()).into_response();
+    let headers = resp.headers_mut();
+    let ct = HeaderValue::from_str(&cached.content_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("text/html; charset=utf-8"));
+    headers.insert(CONTENT_TYPE, ct);
+    headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static(PUBLIC_HTML_CACHE_CONTROL),
+    );
+    if let Ok(etag_hdr) = HeaderValue::from_str(&quoted_etag) {
+        headers.insert(ETAG, etag_hdr);
+    }
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(HEADER_X_CACHE, HeaderValue::from_static("HIT"));
+    resp
+}
+
+#[derive(Clone)]
+struct ExplicitCacheDeps {
+    cache: Arc<StaticHtmlCache>,
+    store: Arc<ContentStore>,
+    router: Arc<SiteRouter>,
+    cp_prefix: Arc<str>,
+}
+
+/// Laravel Rust HTTP middleware wrapping stateless public routes with [`StaticHtmlCache`].
+///
+/// Construct via [`StaticHtmlCacheMiddleware::new()`] to resolve [`AppState`] lazily from the
+/// Laravel Rust service container, or via [`StaticHtmlCacheMiddleware::with_components`] to bind
+/// explicit cache/store/router instances directly.
+#[derive(Clone, Default)]
+pub struct StaticHtmlCacheMiddleware {
+    deps: Option<ExplicitCacheDeps>,
+}
+
+impl StaticHtmlCacheMiddleware {
+    /// Creates a middleware instance that resolves [`AppState`] from the service container.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { deps: None }
+    }
+
+    /// Creates a middleware instance wired to explicit cache, store, and router components.
+    #[must_use]
+    pub fn with_components(
+        cache: Arc<StaticHtmlCache>,
+        store: Arc<ContentStore>,
+        router: Arc<SiteRouter>,
+    ) -> Self {
+        let cp_prefix: Arc<str> = Arc::from(store.config().brand.cp_prefix.as_str());
+        Self {
+            deps: Some(ExplicitCacheDeps {
+                cache,
+                store,
+                router,
+                cp_prefix,
+            }),
+        }
+    }
+
+    async fn resolve_deps(&self) -> Option<ExplicitCacheDeps> {
+        if let Some(deps) = &self.deps {
+            return Some(deps.clone());
+        }
+
+        let state = laravel::resolve::<AppState>().await.ok()?;
+        Some(ExplicitCacheDeps {
+            cache: Arc::clone(&state.html_cache),
+            store: Arc::clone(&state.content_store),
+            router: Arc::clone(&state.site_router),
+            cp_prefix: Arc::from(state.config.brand.cp_prefix.as_str()),
+        })
+    }
+}
+
+impl Middleware for StaticHtmlCacheMiddleware {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let Some(deps) = self.resolve_deps().await else {
+            return Ok(next.run(request).await);
+        };
+
+        if !deps.cache.is_enabled() {
+            return Ok(next.run(request).await);
+        }
+
+        let method = request.method().clone();
+        let has_query = request.uri().query().is_some();
+        let path = request.uri().path().to_owned();
+        let host = extract_host(&request).to_owned();
+
+        // Strict safety bypass: non-GET, ANY query string (including ?preview_token=...),
+        // or reserved/non-HTML paths NEVER hit or populate the cache.
+        if method != Method::GET || has_query || is_bypass_path(&path, &deps.cp_prefix) {
+            let mut resp = next.run(request).await;
+            resp.headers_mut()
+                .insert(HEADER_X_CACHE, HeaderValue::from_static("BYPASS"));
+            return Ok(resp);
+        }
+
+        let now = Utc::now();
+        let start_graph = deps.store.load();
+        let (site, normalized_uri) = SiteRouter::resolve_site(&start_graph, &host, &path);
+
+        if let Some(cached) = deps.cache.get_at(&site.handle, &normalized_uri, now) {
+            return Ok(build_cache_hit_response(&request, &cached));
+        }
+
+        // Cache MISS: invoke downstream handler.
+        let mut response = next.run(request).await;
+
+        if !is_response_cacheable(&response) {
+            response
+                .headers_mut()
+                .insert(HEADER_X_CACHE, HeaderValue::from_static("BYPASS"));
+            return Ok(response);
+        }
+
+        let max_bytes = deps.cache.max_body_bytes();
+        let content_len_too_large = response
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<usize>().ok())
+            .is_some_and(|len| len > max_bytes);
+
+        let size_hint = response.body().size_hint();
+        let body_eligible = !content_len_too_large
+            && size_hint.lower() <= max_bytes as u64
+            && size_hint
+                .exact()
+                .is_some_and(|exact| exact <= max_bytes as u64);
+
+        if !body_eligible {
+            response
+                .headers_mut()
+                .insert(HEADER_X_CACHE, HeaderValue::from_static("BYPASS"));
+            return Ok(response);
+        }
+
+        let (mut parts, body) = response.into_http().into_parts();
+        let bytes = match to_bytes(body, max_bytes).await {
+            Ok(b) => b,
+            Err(err) => {
+                return Err(std::io::Error::other(format!(
+                    "failed to buffer HTML response body for cache: {err}"
+                ))
+                .into());
+            }
+        };
+
+        let end_graph = deps.store.load();
+        if end_graph.generation == start_graph.generation && bytes.len() <= max_bytes {
+            let etag: Arc<str> = extract_unquoted_etag(&parts.headers)
+                .map(Arc::from)
+                .unwrap_or_else(|| {
+                    let digest = blake3::hash(&bytes).to_hex();
+                    Arc::from(digest.as_str())
+                });
+            let content_type: Arc<str> = parts
+                .headers
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map_or_else(
+                    || Arc::from("text/html; charset=utf-8"),
+                    Arc::from,
+                );
+
+            let route_match =
+                deps.router
+                    .resolve_request_at(&end_graph, &host, &path, false, now);
+            let tags = compute_cache_tags(&route_match, &end_graph);
+            let expires_at = compute_cache_expiry(&end_graph, now, deps.cache.ttl());
+
+            let cached = CachedHtmlResponse::new(
+                Arc::from(bytes.as_ref()),
+                etag,
+                content_type,
+                now,
+                expires_at,
+                tags,
+            );
+            deps.cache.insert(site.handle, normalized_uri, cached);
+        }
+
+        parts
+            .headers
+            .insert(HEADER_X_CACHE, HeaderValue::from_static("MISS"));
+        Ok(Response::from_http(axum_http::Response::from_parts(
+            parts,
+            Body::from(bytes),
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_entry(
+        body: &str,
+        tags: &[&str],
+        cached_at: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> CachedHtmlResponse {
+        let digest = blake3::hash(body.as_bytes()).to_hex();
+        CachedHtmlResponse::new(
+            Arc::from(body.as_bytes()),
+            Arc::from(digest.as_str()),
+            Arc::from("text/html; charset=utf-8"),
+            cached_at,
+            expires_at,
+            tags.iter().map(|t| (*t).to_owned()).collect(),
+        )
+    }
+
+    #[test]
+    fn reverse_tag_index_invalidates_only_affected_keys_and_cleans_up() {
+        let cache = StaticHtmlCache::new(true, 3600);
+        let now = Utc::now();
+        let exp = now + Duration::seconds(600);
+
+        cache.insert(
+            "default",
+            "/articles/one",
+            make_entry(
+                "<h1>One</h1>",
+                &["globals", "navs", "site:default", "entry:e1", "collection:articles"],
+                now,
+                exp,
+            ),
+        );
+        cache.insert(
+            "default",
+            "/articles/two",
+            make_entry(
+                "<h1>Two</h1>",
+                &["globals", "navs", "site:default", "entry:e2", "collection:articles"],
+                now,
+                exp,
+            ),
+        );
+        cache.insert(
+            "default",
+            "/about",
+            make_entry(
+                "<h1>About</h1>",
+                &["globals", "navs", "site:default", "entry:p1", "collection:pages"],
+                now,
+                exp,
+            ),
+        );
+
+        assert_eq!(cache.len(), 3);
+
+        // Single entry tag invalidation leaves siblings intact.
+        assert_eq!(cache.invalidate_tag("entry:e1"), 1);
+        assert!(cache.get_at("default", "/articles/one", now).is_none());
+        assert!(cache.get_at("default", "/articles/two", now).is_some());
+        assert!(cache.get_at("default", "/about", now).is_some());
+
+        // EntryUpserted invalidates entry + collection, leaving other collections intact.
+        let evicted = cache.invalidate_for_event(&StoreEvent::EntryUpserted {
+            entry_id: "e2".to_owned(),
+            collection: "articles".to_owned(),
+            site: "default".to_owned(),
+            generation: 2,
+        });
+        assert_eq!(evicted, 1);
+        assert!(cache.get_at("default", "/articles/two", now).is_none());
+        assert!(cache.get_at("default", "/about", now).is_some());
+
+        // GlobalSaved invalidates remaining page carrying `"globals"`.
+        let evicted = cache.invalidate_for_event(&StoreEvent::GlobalSaved {
+            handle: "site".to_owned(),
+            site: "default".to_owned(),
+            generation: 3,
+        });
+        assert_eq!(evicted, 1);
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn bounded_capacity_evicts_expired_then_oldest() {
+        let cache = StaticHtmlCache::new(true, 600).with_capacity(2);
+        let now = Utc::now();
+
+        cache.insert(
+            "default",
+            "/expired",
+            make_entry("expired", &["globals"], now - Duration::seconds(20), now + Duration::seconds(1)),
+        );
+        cache.insert(
+            "default",
+            "/oldest",
+            make_entry("oldest", &["globals"], now - Duration::seconds(10), now + Duration::seconds(300)),
+        );
+        // Both fit within capacity 2.
+        assert_eq!(cache.len(), 2);
+
+        // Inserting a third entry evicts the oldest (`/expired` has earliest `cached_at`).
+        cache.insert(
+            "default",
+            "/newest",
+            make_entry("newest", &["globals"], now, now + Duration::seconds(300)),
+        );
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get_at("default", "/expired", now).is_none());
+        assert!(cache.get_at("default", "/oldest", now).is_some());
+        assert!(cache.get_at("default", "/newest", now).is_some());
+    }
+
+    #[test]
+    fn bypass_path_rules_protect_cp_api_img_and_seo_routes() {
+        for path in [
+            "/cp",
+            "/cp/entries",
+            "/admin",
+            "/admin/users",
+            "/api",
+            "/api/v1/content/collections/articles",
+            "/img/hero/cover.jpg",
+            "/sitemap.xml",
+            "/robots.txt",
+            "/rss/articles.xml",
+            "/fr/rss/articles.xml",
+            "/up",
+        ] {
+            assert!(
+                is_bypass_path(path, "/admin"),
+                "expected {path} to bypass HTML cache"
+            );
+        }
+
+        for path in ["/", "/articles", "/articles/hello-stoke", "/tags/rust", "/about"] {
+            assert!(
+                !is_bypass_path(path, "/admin"),
+                "expected {path} to be eligible for HTML cache"
+            );
+        }
+    }
+
+    #[test]
+    fn store_event_invalidation_handles_navs_collections_trees_blueprints_and_reload() {
+        let cache = StaticHtmlCache::new(true, 600);
+        let now = Utc::now();
+        let exp = now + Duration::seconds(300);
+
+        cache.insert("default", "/a", make_entry("a", &["navs"], now, exp));
+        assert_eq!(
+            cache.invalidate_for_event(&StoreEvent::NavigationSaved {
+                handle: "main".to_owned(),
+                site: "default".to_owned(),
+                generation: 1,
+            }),
+            1
+        );
+
+        cache.insert("default", "/b", make_entry("b", &["collection:docs"], now, exp));
+        assert_eq!(
+            cache.invalidate_for_event(&StoreEvent::TreeSaved {
+                collection: "docs".to_owned(),
+                site: "default".to_owned(),
+                generation: 2,
+            }),
+            1
+        );
+
+        cache.insert("default", "/c", make_entry("c", &["site:default"], now, exp));
+        assert_eq!(
+            cache.invalidate_for_event(&StoreEvent::BlueprintSaved {
+                key: "collections/docs/doc".to_owned(),
+                generation: 3,
+            }),
+            1
+        );
+
+        cache.insert("default", "/d", make_entry("d", &["site:default"], now, exp));
+        assert_eq!(
+            cache.invalidate_for_event(&StoreEvent::GraphReloaded { generation: 4 }),
+            1
+        );
+        assert!(cache.is_empty());
+    }
+}

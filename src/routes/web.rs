@@ -7,6 +7,7 @@ use laravel::routing::Params;
 use crate::compat::inertia::render_cp;
 use crate::http::handlers::media::{self, MediaTransformState};
 use crate::http::handlers::{public, seo};
+use crate::http::middleware::html_cache::StaticHtmlCacheMiddleware;
 use crate::http::middleware::inertia::HandleInertiaRequests;
 
 /// Register stateless public site routes (zero session, zero CSRF, zero Inertia JS).
@@ -27,7 +28,9 @@ pub fn public_routes(route: &mut Router) {
         },
     );
     route.get("/img/{preset}/{*path}", media::serve_image);
-    route.fallback(public::resolve);
+    route
+        .fallback(public::resolve)
+        .middleware(StaticHtmlCacheMiddleware::new());
 }
 
 /// Register Control Panel routes under `cp_prefix` with CP-scoped Inertia v3 middleware.
