@@ -5348,7 +5348,9 @@ dependencies = [
  "indexmap",
  "laravel-rust",
  "minijinja",
+ "reqwest",
  "serde",
+ "serde-saphyr",
  "serde_json",
  "sha2",
  "stoke-core",
@@ -5360,6 +5362,7 @@ dependencies = [
  "tokio",
  "tracing",
  "ulid",
+ "url",
 ]
 
 [[package]]
@@ -5425,17 +5428,21 @@ name = "stoke-templates"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "html5ever",
  "indexmap",
  "minijinja",
  "notify",
  "notify-debouncer-full",
+ "regex",
  "serde",
+ "serde-saphyr",
  "serde_json",
  "stoke-core",
  "tempfile",
  "thiserror",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]

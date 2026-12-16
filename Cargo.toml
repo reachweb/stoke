@@ -23,6 +23,7 @@ chrono = { version = "0.4", features = ["serde"] }
 fast_image_resize = { version = "6.2", features = ["image", "rayon"] }
 hex = "0.4"
 hmac = "0.13"
+html5ever = "0.40"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "avif", "rayon"] }
 image-webp = "0.2"
 imagesize = { version = "0.15", default-features = false, features = ["jpeg", "png", "gif", "webp", "heif", "ico", "bmp"] }
@@ -42,6 +43,7 @@ notify-debouncer-full = "0.8"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html", "simd"] }
 ravif = { version = "0.13", default-features = false, features = ["asm", "threading"] }
 regex = "1.13"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize", "serialize"] }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -52,6 +54,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 ulid = { version = "1", features = ["serde"] }
+url = "2"
 
 stoke-core = { path = "crates/stoke-core" }
 stoke-templates = { path = "crates/stoke-templates" }
@@ -103,12 +106,15 @@ hmac.workspace = true
 indexmap.workspace = true
 laravel-rust.workspace = true
 minijinja.workspace = true
+reqwest.workspace = true
 serde.workspace = true
+serde-saphyr.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 ulid.workspace = true
+url.workspace = true
 
 stoke-core.workspace = true
 stoke-templates.workspace = true
