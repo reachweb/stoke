@@ -7,6 +7,7 @@ pub mod fs;
 pub mod loader;
 pub mod models;
 pub mod query;
+pub mod scaffold;
 pub mod schema;
 pub mod search;
 pub mod store;

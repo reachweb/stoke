@@ -113,6 +113,14 @@ path = "tests/integration/content_api_and_cache.rs"
 name = "mcp_http_transport"
 path = "tests/integration/mcp_http_transport.rs"
 
+[[test]]
+name = "stoke_init_test"
+path = "tests/integration/stoke_init_test.rs"
+
+[[test]]
+name = "skills_consistency"
+path = "tests/integration/skills_consistency.rs"
+
 [dependencies]
 base64.workspace = true
 blake3.workspace = true
@@ -142,4 +150,5 @@ stoke-mcp.workspace = true
 stoke-git.workspace = true
 
 [dev-dependencies]
+regex.workspace = true
 tempfile.workspace = true

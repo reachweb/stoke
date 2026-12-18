@@ -1,0 +1,173 @@
+---
+name: stoke-architecture
+description: Orient in a Stoke CMS workspace, configure config/stoke.yaml, run CLI commands, or debug routing, ArcSwap reloads, flat-file vs SQL boundaries, and stdio or Streamable HTTP MCP connections. Use when first exploring a Stoke repository, changing site/brand/MCP settings, or diagnosing project-wide failures.
+---
+
+# Stoke CMS Architecture & Operations
+
+Stoke is a compiled Rust flat-file CMS built on `laravel-rust`. Content, schemas, and public templates live as deterministic Git-friendly text files; operational state lives in SQLite (default) or PostgreSQL.
+
+## Flat-File vs. SQL Storage Boundary
+
+| Layer | Location | Format | Managed By |
+| :--- | :--- | :--- | :--- |
+| Brand, sites, media, MCP config | `config/stoke.yaml` | YAML 1.2 | Human / Git |
+| Blueprints, fieldsets, blocks | `blueprints/`, `fieldsets/`, `blocks/` | YAML 1.2 | MCP (`create_blueprint`) / Git |
+| Collections, entries, terms, globals, navs | `content/` | Markdown + YAML 1.2 | MCP / CP / Git |
+| Public server-rendered templates | `templates/` | MiniJinja HTML | MCP (`scaffold_template`) / Git |
+| Uploaded assets & sidecar metadata | `storage/app/public/assets/` | Binary + `.meta/*.yaml` | `MediaService` / Git |
+| Users, sessions, RBAC, PATs, audit, reviews, FTS5 | SQLite / Postgres | SQL tables | Stoke runtime (never hand-edit) |
+
+## Canonical Workspace Layout
+
+```text
+<project-root>/
+├── AGENTS.md                        # Always-loaded agent entry point & skill routing table
+├── CLAUDE.md                        # Thin @AGENTS.md bridge + safety invariants
+├── .mcp.json                        # Portable stdio MCP client config (`stoke mcp`)
+├── .agents/skills/stoke-*/SKILL.md  # Progressive-disclosure domain skills
+├── config/stoke.yaml                # Brand, sites, storage, media presets, git, cache, mcp
+├── blueprints/
+│   ├── collections/<col>/<bp>.yaml  # Collection entry schemas
+│   ├── taxonomies/<tax>/<bp>.yaml   # Taxonomy term schemas
+│   └── globals/<handle>.yaml        # Global set schemas
+├── fieldsets/<handle>.yaml          # Reusable imported field groups
+├── blocks/<handle>.yaml             # Global Replicator & Bard block schemas
+├── content/
+│   ├── collections/<col>/           # collection.yaml + <slug>.md (or <site>/<slug>.md)
+│   ├── taxonomies/<tax>/            # taxonomy.yaml + <slug>.yaml
+│   ├── globals/<handle>.yaml        # Global variable values
+│   └── trees/
+│       ├── collections/<col>.yaml   # Structured collection hierarchy
+│       └── navigations/<nav>.yaml   # Navigation menu trees
+├── templates/                       # Zero-JS public MiniJinja templates
+└── storage/app/public/assets/       # Public media files + .meta/<file>.yaml sidecars
+```
+
+## Runtime Reload & Determinism Contract
+
+- **Lock-free reads (`ArcSwap<ContentGraph>`):** `ContentStore` serves all public, API, and MCP reads from an immutable in-memory graph snapshot. Writes execute through `SafePath` (blocking `..` traversal, NUL bytes, and escaping symlinks) + atomic temp-file/`fsync`/`rename`, then immediately swap the snapshot and emit `StoreEvent` (refreshing FTS5 search, static HTML cache tags, and webhooks).
+- **Zero-diff round-trips:** Frontmatter preserves `IndexMap` key order (`id`, `blueprint`, `title`, `slug`, `status`, `published_at`, then Blueprint field order).
+- **YAML 1.2 strictness:** Stoke parses YAML exclusively with `serde-saphyr` (`strict_booleans: true`, no duplicate keys, no merge keys `<<`, no anchors/aliases in schemas or frontmatter). Unquoted `yes`/`no`/`on`/`off` stay strings; booleans must be `true` or `false`.
+- **Template hot reload:** Editing files in `templates/` updates the CMS-owned MiniJinja environment automatically in development without restarting Rust.
+
+## `config/stoke.yaml` Reference
+
+String values support `${ENV_VAR}` and `${ENV_VAR:-default}` interpolation. Environment overrides (`STOKE_*`) apply after YAML load. Every section uses `deny_unknown_fields`.
+
+```yaml
+brand:
+  name: Stoke Studio
+  accent_hex: "#C84E1D"
+  cp_prefix: /cp
+sites:
+  - handle: default
+    name: Default
+    locale: en
+    url_prefix: /
+    url: http://localhost:8000
+    default: true
+storage:
+  default_disk: public
+  asset_root: storage/app/public/assets
+  image_cache_dir: storage/cache/images
+  html_cache_dir: storage/cache/html
+media:
+  max_width: 4096
+  max_height: 4096
+  presets:
+    thumb:
+      width: 320
+      height: 240
+      fit: cover
+      quality: 80
+    hero:
+      width: 1600
+      height: 900
+      fit: cover
+      quality: 82
+      format: webp
+git:
+  enabled: false
+  auto_commit: false
+  branch: main
+  commit_template: "content({collection}): {action} {slug}"
+cache:
+  enabled: false
+  ttl_seconds: 3600
+mcp:
+  enabled: true
+  http_path: /mcp
+  allowed_origins:
+    - http://127.0.0.1:8000
+    - http://localhost:8000
+  draft_only_policy: false
+  rate_limit_rpm: 120
+```
+
+## Public Request Routing Order
+
+`SiteRouter` resolves incoming `(Host, path)` requests in strict precedence:
+
+1. **Site selection:** Matched `sites[].url` host + longest segment-aligned `url_prefix`, falling back to the single `default: true` site.
+2. **Exact entry URI (`entries_by_uri`):** Published entries with `published_at <= now` (drafts return `404` publicly unless a signed preview token is supplied).
+3. **Collection archive:** Static route prefix (e.g., `/articles` for `/articles/{slug}`) when `{collection}/index.html` exists.
+4. **Taxonomy routes:** Term URI (`/tags/{slug}`) then taxonomy index (`/tags`).
+5. **Custom routes** and built-in endpoints (`/sitemap.xml`, `/robots.txt`, `/rss/{collection}.xml`, `/img/*`, `/api/v1/content/*`, `/mcp`).
+6. **`404 Not Found`:** `templates/errors/404.html` -> `templates/404.html` -> built-in fallback.
+
+## CLI Command Reference
+
+| Command | Purpose |
+| :--- | :--- |
+| `stoke init [--name "..."] [--preset minimal\|editorial\|agency] [--force] [--path <dir>]` | Scaffold starter config, blueprints, content, Zero-JS templates, `.mcp.json`, `AGENTS.md`, `CLAUDE.md`, and skills, then auto-run `stoke validate`. |
+| `stoke validate [--strict] [--json] [--skip-links] [--path <dir>]` | Validate YAML syntax, Blueprints, content, templates, partials, relations, assets, and rendered links/alt text. Exits `0` on pass, `1` on failure. |
+| `stoke mcp [--read-only] [--draft-only]` | Start the embedded `rmcp` server over `stdio` (all logs routed strictly to `stderr`; `stdout` carries only JSON-RPC). |
+| `stoke token:create --name "<name>" --scopes "<csv>" [--draft-only] [--rate-limit <rpm>] [--expires-days <n>]` | Mint a scoped Personal Access Token (`stoke_pat_...`) for Streamable HTTP `/mcp`; prints plaintext once to `stdout`. |
+| `stoke skills:sync [--check] [--path <dir>]` | Refresh the 6 Stoke-managed `.agents/skills/stoke-*/SKILL.md` files from the binary after upgrades. |
+| `laravel dev` | Run the local Rust web server and Vite dev server together. |
+
+## Embedded MCP Server (Tools, Resources & Security)
+
+Prefer MCP tools over manual file edits so schema validation, atomic writes, graph reloads, and audit logging happen automatically.
+
+### Transports & Fail-Closed Guardrails
+
+- **Local `stdio` (`.mcp.json`):** Zero-config command `["mcp"]`. Pass `--read-only` (only `mcp:read`) or `--draft-only` (omits `mcp:publish`) to restrict privileges.
+- **Remote Streamable HTTP (`/mcp`):** Mounted statelessly (bypassing session cookies and CSRF). Enforces `Origin` + `Host` allowlists (DNS-rebinding defense -> `403`), constant-time SHA-256 `Authorization: Bearer stoke_pat_...` verification (`401`), `Mcp-Session-Id` token binding (`403`), and per-token sliding-window rate limits (`429`).
+  ```json
+  {
+    "mcpServers": {
+      "stoke-remote": {
+        "type": "http",
+        "url": "https://cms.example.com/mcp",
+        "headers": {
+          "Authorization": "Bearer ${STOKE_MCP_TOKEN}"
+        }
+      }
+    }
+  }
+  ```
+- **Scopes:** `mcp:read`, `mcp:schema`, `mcp:write`, `mcp:publish`. When `draft_only_policy: true` or `mcp:publish` is missing, `upsert_entry` downgrades `published` writes to `in_review`, returns `policy_downgraded_to_draft: true`, and logs an `editorial_reviews` record.
+
+### Complete Tool & Resource Index
+
+- **Introspection (`mcp:read`):** `get_site_map`, `list_blueprints`, `get_blueprint_json_schema`, `query_entries`, `get_entry`, `list_assets`.
+- **Authoring & Scaffolding (`mcp:schema` / `mcp:write` / `mcp:publish`):** `create_collection`, `create_blueprint`, `upsert_entry`, `delete_entry`, `upsert_global`, `upsert_navigation`, `scaffold_template`.
+- **Verification (`mcp:read`):** `validate_project`, `render_route_preview`, `check_broken_links`.
+- **Resources (`mcp:read`):** `stoke://site/map`, `stoke://blueprints/{namespace}/{handle}`, `stoke://blueprints/{namespace}/{handle}/schema.json`, `stoke://content/{collection}/{slug}`, `stoke://templates/{path}`, `stoke://validation/report`.
+
+## Sibling Skills
+
+- Blueprints, fieldtypes, validation, and blocks -> `.agents/skills/stoke-blueprints/SKILL.md`
+- Public MiniJinja templates and Data Cascade -> `.agents/skills/stoke-templating/SKILL.md`
+- Collections, taxonomies, globals, navs, and localization -> `.agents/skills/stoke-content-modeling/SKILL.md`
+- Media transforms, sidecar metadata, and SEO -> `.agents/skills/stoke-media-seo/SKILL.md`
+- Control Panel React/Inertia, design tokens, and workflows -> `.agents/skills/stoke-control-panel/SKILL.md`
+
+## Anti-Patterns
+
+- Never edit `storage/stoke.sqlite` directly; use CLI commands, CP routes, or MCP tools.
+- Never assume a manual YAML edit is valid without running `validate_project` or `stoke validate --strict`.
+- Never write non-JSON-RPC output to `stdout` when invoking `stoke mcp`.
+- Never configure wildcard origins (`*`) in `mcp.allowed_origins`; always list explicit scheme, host, and port.

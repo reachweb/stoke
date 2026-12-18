@@ -1,0 +1,106 @@
+---
+name: stoke-media-seo
+description: Manage Stoke CMS media assets, sidecar .meta/*.yaml metadata, focal points, responsive image transforms, seo_head() metadata, JSON-LD, Open Graph, hreflang, sitemaps, and RSS feeds. Use when configuring image presets, wiring responsive pictures, overriding SEO tags, or troubleshooting /img/* 403 errors, missing alt warnings, or sitemap visibility.
+---
+
+# Stoke Media Pipeline & Zero-Plugin SEO
+
+Stoke ships a pure-Rust responsive image transform pipeline (`fast_image_resize` + WebP/AVIF + HMAC URL signing) and a zero-plugin SEO engine directly inside the binary.
+
+## Asset Storage & Sidecar `.meta/*.yaml` Contract
+
+- **Disk root:** Default public assets live in `storage/app/public/assets/` (configured via `storage.asset_root` in `config/stoke.yaml`).
+- **Upload security:** `MediaService` inspects magic bytes against `media.allowed_mime_types`, caps dimensions (`media.max_width` / `media.max_height`), enforces `media.max_upload_bytes`, and strips scripts/event handlers from SVGs via an allowlist sanitizer.
+- **Sidecar metadata:** Stored next to each asset at `<dir>/.meta/<filename>.yaml` in Git-friendly YAML 1.2 (max 64 KiB).
+
+### Valid Sidecar Metadata Example (`storage/app/public/assets/hero/.meta/studio.webp.yaml`)
+
+```yaml
+alt: Minimalist architectural studio desk bathed in morning light
+caption: Main editorial studio workspace
+credit: Photo by Stoke Studio
+focal_point:
+  - 0.5
+  - 0.35
+width: 1920
+height: 1280
+mime_type: image/webp
+bytes: 184320
+```
+
+- `focal_point`: `[x, y]` normalized in `0.0..=1.0` (default `[0.5, 0.5]`); controls focal-aware crops for `fit: cover`.
+- `mime_type`: Canonical key written by `stoke-media` (legacy `mime` alias accepted on read).
+- Discover available assets, dimensions, alt text, focal points, and preset names with the `list_assets` MCP tool.
+
+## Responsive Image Transforms (`/img/*`)
+
+Stoke serves two transform routes backed by content-addressed BLAKE3 caching (`storage/cache/images/`, `Cache-Control: public, max-age=31536000, immutable`):
+
+| Route | Signing Requirement | Use Case |
+| :--- | :--- | :--- |
+| `/img/{preset}/{path}` | Unsigned (preset locked in `config/stoke.yaml`) | Standard named presets (`thumb`, `card`, `hero`, `og`) |
+| `/img/custom/{path}?w=800&fm=webp&q=82&s=<hmac>` | **Mandatory HMAC-SHA256 signature** (`403` if missing/tampered) | Ad-hoc dimensions emitted automatically by `\| image(...)` and `picture()` |
+
+### Template Helpers (Preferred Over Raw `/storage/...` Paths)
+
+```html
+{# 1. Responsive <picture> with AVIF + WebP <source>, fallback <img>, intrinsic width/height, and sidecar alt #}
+{{ picture(entry.featured_image, preset="hero", sizes="(min-width: 1024px) 1200px, 100vw", class="hero-img", loading="eager") }}
+
+{# 2. Direct signed transform URL via the image filter #}
+<img
+  src="{{ entry.featured_image | image(preset='card') }}"
+  alt="{{ entry.title }}"
+  loading="lazy"
+  decoding="async"
+>
+```
+
+Never hand-construct `/img/custom/...` URLs without the `| image(...)` filter or `picture()` function — unsigned custom transforms always return `403 Forbidden`.
+
+## Zero-Plugin SEO Engine (`seo_head()`)
+
+Place `{{ seo_head() }}` inside `<head>` in `templates/layouts/base.html` (see `.agents/skills/stoke-templating/SKILL.md`). It automatically emits:
+
+- `<title>` (entry title + site suffix; omits duplicate suffix on homepage `/`)
+- `<meta name="description">` (precedence: kwarg -> `seo_description` -> `excerpt` -> truncated Markdown body -> `globals.seo` default, capped at 160 chars)
+- `<link rel="canonical">` (validates safe `http(s)://` or site-relative URL; rejects `javascript:`/`data:`)
+- `<meta name="robots" content="noindex, nofollow">` automatically on drafts, preview sessions, 4xx/5xx error pages, and entries with `seo_noindex: true`
+- **Open Graph & Twitter Cards:** `og:title`, `og:description`, `og:type`, `og:url`, `og:locale`, `og:image` (precedence: kwarg -> `seo_image` -> `featured_image` -> `image` -> `globals.seo.default_og_image`, auto-transformed via the `1200x630` `og` preset), `twitter:card`, `twitter:site`, `twitter:creator`
+- **Multi-site reciprocal `hreflang`:** Automatically links published, indexable sibling translations sharing `origin_id`, plus `x-default`
+- **2026-compliant JSON-LD `@graph`:** Escaped via `serialize_json_ld_safe` (prevents `</script>` and `<!--` breakout). Emits `WebSite` + `Organization` + `WebPage` (homepage), `BlogPosting`/`Article` (dated entries), `CollectionPage` (archives), and `BreadcrumbList` (structured ancestors).
+
+### Per-Entry `seo` Fieldset & Global `seo` Overrides
+
+Import `fieldsets/seo.yaml` with `prefix: seo_` in any Blueprint to unlock per-entry overrides read directly by `seo_head()`:
+
+| Resolved Field Handle | Effect |
+| :--- | :--- |
+| `seo_title` | Overrides `<title>` and `og:title` |
+| `seo_description` | Overrides `<meta name="description">` and `og:description` |
+| `seo_image` | Overrides `og:image` and Twitter image |
+| `seo_noindex` | Emits `robots: noindex` and excludes entry from `/sitemap.xml`, RSS, and `hreflang` clusters (inherited across sites if non-localizable) |
+| `seo_canonical` | Overrides canonical URL (external canonicals auto-exclude entry from `/sitemap.xml` and `hreflang`) |
+| `seo_schema_type` | Optional JSON-LD `@type` override (e.g., `Article`, `NewsArticle`, `WebPage`) |
+
+Optional `content/globals/seo.yaml` keys recognized automatically: `default_og_image`, `organization_logo`, `same_as` (social profile URL list), `twitter_site`, `twitter_creator`.
+
+## Built-In SEO Endpoints
+
+| Endpoint | Behavior |
+| :--- | :--- |
+| `/sitemap.xml` | Lists all published, non-future, indexable entries with `lastmod` and `xhtml:link` multi-site alternates. Excludes drafts, `seo_noindex`, and external canonicals. |
+| `/robots.txt` | Emits crawler rules and canonical `Sitemap:` URL for the active host. |
+| `/rss/{collection}.xml` | RSS 2.0 feed for dated collections (up to 50 recent published, non-`seo_noindex` entries, safe CDATA escaping). |
+
+## Verification Workflow
+
+- Call `render_route_preview(uri=...)` to inspect resolved `<title>`, `meta_description`, and full `seo_head()` markup.
+- Call `check_broken_links(check_images=true)` to detect broken local image paths and `<img>` elements missing `alt` attributes.
+
+## Anti-Patterns
+
+- Never hardcode raw `<title>`, `og:*`, or hand-written JSON-LD `<script>` tags alongside `seo_head()` (causes duplicate meta tags).
+- Never bypass `| image(...)` or `picture()` with unoptimized 5 MB raw uploads in hero sections.
+- Never omit `alt` on `<img>` tags; populate `.meta/*.yaml` `alt` on uploaded assets and use `alt=""` only for purely decorative images.
+- Never link directly to draft or `seo_noindex` assets/entries expecting them in `/sitemap.xml`.

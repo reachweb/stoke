@@ -1,0 +1,82 @@
+---
+name: stoke-control-panel
+description: Extend or modify Stoke CMS Control Panel pages, React 19 + Inertia v3 + shadcn/ui components, three-layer Tailwind v4 design tokens, Reverb WebSocket channels, or Durable Workflows. Use when editing resources/, src/http/handlers/cp/, src/compat/, or adding custom CP fieldtypes, live props, or editorial workflows.
+---
+
+# Stoke Control Panel, Design System & Laravel Rust Integration
+
+The Control Panel (`/cp/*`) is a React 19 + TypeScript + Tailwind CSS v4 + `shadcn/ui` + TipTap SPA served over Laravel Rust's native Inertia v3 protocol. Public delivery stays strictly Zero-JS.
+
+## Strict Route & Middleware Isolation
+
+- **Control Panel (`/cp/*`):** Mounted inside `routing.web(...)` with session, CSRF (`PreventRequestForgery`), auth/RBAC middleware, and `inertia::Middleware`.
+- **Stateless routes (public delivery, `/img/*`, `/sitemap.xml`, `/robots.txt`, `/rss/*`, `/api/v1/content/*`, `/mcp`):** Mounted inside `routing.routes(...)` with **zero** session, CSRF, or Inertia overhead.
+- **Routing syntax (`laravel-rust v0.1.5`):** Use `{*path}` for catch-all wildcards; path params must terminate their segment; `Router` has no `nest_service` (use `route.on(&[Method::GET, Method::POST, Method::DELETE], path, handler)`).
+
+## Three-Layer Design Token Architecture (`resources/css/app.css`)
+
+Stoke follows the **"Warm Studio Atelier"** visual system: warm stone light mode, deep obsidian dark mode, Stoke Ember primary accent (`#C84E1D` light / `#F07542` dark, WCAG AA >= 4.5:1), and AI Violet (`#6D5CE7` / `#9A8DF7`) reserved exclusively for MCP/agent activity.
+
+1. **Layer 1 — Primitives (`--p-*`):** Raw stone, obsidian, ember, status, and font family scales inside `:root`.
+2. **Layer 2 — Semantics:** Theme-aware variables (`--surface`, `--surface-elevated`, `--ink`, `--ink-muted`, `--border`, `--accent-primary`, `--ai-accent`) switched cleanly between light and `.dark`.
+3. **Layer 3 — Component / Tailwind v4 (`@theme inline`):** Maps semantic tokens to Tailwind utilities (`bg-surface`, `text-ink`, `border-border`, `bg-accent`).
+4. **White-label brand override:** `config/stoke.yaml` `brand.accent_hex` injects via `<style nonce="{{ csp_nonce() }}">` in `resources/views/app.html`.
+
+**Token rule:** Never hardcode hex/RGB colors inside `resources/js/` React components. Always reference semantic Tailwind classes backed by Layer 2/3 tokens.
+
+## Mandatory `src/compat/` Adapters (`laravel-rust v0.1.5`)
+
+Isolate CP handlers and services from `0.1.x` beta framework churn by routing through `src/compat/`:
+
+| Adapter | Purpose & Key Symbols |
+| :--- | :--- |
+| `src/compat/inertia.rs` | `FieldError`, `normalize_field_path` (converts `data.blocks[1].cta_url` -> `data.blocks.1.cta_url` for Inertia error bags), page rendering, `defer`, and Reverb live props (`live_on_private`, `live_on_event`). |
+| `src/compat/workflow.rs` | `WorkflowRunStatus`, nanosecond-exact `chrono_to_jiff` / `jiff_to_chrono` (`chrono::DateTime<Utc>` <-> `laravel::time::Timestamp`), `review_token`, and `WorkflowController`. |
+| `src/compat/storage.rs` | `StokeDisk` async trait, `LaravelStorageDisk` (uses `get_with_limit`, bypassing `Disk::get()`'s 8 MiB cap), and `LocalFsDisk` (context-free for `stoke-media` & `stoke mcp`). |
+
+### Critical Inertia & Context Invariants
+
+- **Never name an Inertia prop `head`:** `laravel-rust`'s Inertia serializer reserves `head` for document metadata; naming a prop `head` collides with page rendering.
+- **Propagate `laravel::context::Context` into spawned tasks:** Background tasks spawned via `tokio::spawn` do not inherit task-local `Context`. Capture `laravel::context::Context::current()` before spawning and execute DB/event calls inside `ctx.clone().scope(async move { ... }).await`.
+- **Keep domain crates context-free:** `crates/stoke-*` must never depend on `laravel-rust` or require a booted `Context`.
+
+## Reverb Real-Time Channels & Events
+
+| Channel | Type | Purpose / Event |
+| :--- | :--- | :--- |
+| `cp.ai.inbox` | Private | Broadcasts `McpActionLogged` (event name `mcp.action.logged`, `immediately`) whenever an MCP tool or resource call completes, powering `.live()` AI/MCP Inbox props. |
+| `cp.preview.{token}` | Private | Pushes instant split-screen Live Preview HTML/reload notifications from editor drafts without writing to disk. |
+| `cp.entry.{collection}.{id}` | Presence | Tracks active editors and soft-lock indicators on open entries. |
+
+Authorize private and presence channels in `src/routes/channels.rs` checking authenticated CP user permissions before returning `true`.
+
+## Durable Editorial Workflows
+
+- Persist editorial approval state (`in_review`, `approved`, `rejected`, `notes`, `author_id`) in the SQL `editorial_reviews` table (never in flat-file frontmatter).
+- Use `src/compat/workflow.rs` (`chrono_to_jiff`) whenever passing scheduled `published_at` timestamps into `#[workflow]` `run.sleep_until(...)` or `#[model]` columns.
+- Keep workflow steps idempotent: approval endpoints update `editorial_reviews` in SQL and resume or advance workflow runs through `WorkflowController`.
+
+## Custom CP Fieldtype & Form Binding Pattern
+
+1. Every Blueprint compiles to **JSON Schema Draft 2020-12** on the server (`stoke-core::schema::json_schema`).
+2. Control Panel entry forms bind `react-hook-form` + `ajv` directly to that compiled schema and render fields via a typed `FieldRegistry` keyed by the 18 `FieldType` names (see `.agents/skills/stoke-blueprints/SKILL.md`).
+3. Structured `bard` fields render inline `BardNode::Set` blocks as TipTap React NodeViews while serializing losslessly back to `Vec<BardNode>`.
+4. Server-side Blueprint validation errors map through `src/compat/inertia.rs` (`normalize_field_path`) so nested block errors (`data.blocks.1.cta_url`) highlight the exact field in `react-hook-form`.
+
+## Verification Commands
+
+Always run both Rust and frontend checks when changing CP backend handlers or `resources/`:
+
+```bash
+npm run typecheck && npm run build
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+## Anti-Patterns
+
+- Never mount Inertia middleware globally or inside `routing.routes(...)` (leaks JS/CSRF onto public routes or `/mcp`).
+- Never name an Inertia prop `head`.
+- Never use raw `chrono::DateTime` directly on `#[model]` structs or `Run::sleep_until` without `src/compat/workflow.rs`.
+- Never call `laravel::storage::disk(...)` inside `crates/stoke-*` or exceed the 8 MiB `Disk::get()` ceiling without `StokeDisk`.
+- Never hardcode hex colors in `resources/js/` components; use Layer 2/3 semantic tokens.

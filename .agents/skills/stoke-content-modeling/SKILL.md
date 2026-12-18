@@ -1,0 +1,132 @@
+---
+name: stoke-content-modeling
+description: Design Stoke CMS information architecture and author Collections, Taxonomies, Globals, Navigation Trees, Structured Page Trees, and multi-site entries. Use when deciding between Collection vs Taxonomy vs Global vs Nav, configuring route tokens, authoring Markdown entries, or calling upsert_entry, create_collection, upsert_global, or upsert_navigation.
+---
+
+# Stoke Content Modeling & Flat-File Authoring
+
+Model site content with clear boundaries between repeatable entries, classification terms, singleton settings, and ordered hierarchies. For fieldtype and Blueprint YAML syntax, see `.agents/skills/stoke-blueprints/SKILL.md`.
+
+## Information Architecture Decision Matrix
+
+| Need | Stoke Primitive | Disk Path | URI / Archive Behavior |
+| :--- | :--- | :--- | :--- |
+| Repeatable pages, posts, case studies, authors | **Collection** | `content/collections/<handle>/` | Pattern `route:` + optional archive `{handle}/index.html` |
+| Root homepage (`/`) | **Single-route Collection (`home`)** | `content/collections/home/` | `route: /`, `template: pages/home.html` |
+| Nested pages with parent URLs (`/docs/guides/intro`) | **Structured Collection** (`structured: true`) | `content/collections/<handle>/` + `content/trees/collections/<handle>.yaml` | `route: /{parent_uri}/{slug}`, exposes `ancestors` in Data Cascade |
+| Dated posts / RSS feeds | **Dated Collection** (`dated: true`) | `YYYY-MM-DD.<slug>.md` under collection dir | Supports `{year}`, `{month}`, `{day}`, auto `/rss/{collection}.xml` |
+| Cross-cutting tags, topics, industries | **Taxonomy** | `content/taxonomies/<handle>/` | `route: /tags/{slug}` + index `/tags` |
+| Site-wide singleton settings (brand, footer, SEO defaults) | **Global Set** | `content/globals/<handle>.yaml` | No standalone URI; injected as `globals.<handle>` |
+| Header/footer menus & nested links | **Navigation Tree** | `content/trees/navigations/<handle>.yaml` | Resolved via `nav('<handle>')` with `is_current` / `is_parent` |
+
+## Route Tokens & Collection Configuration
+
+Supported tokens in `collection.yaml` `route:`:
+- `{parent_uri}` — slash-joined ancestor slugs for `structured: true` collections (empty for root nodes)
+- `{slug}` — entry slug
+- `{year}`, `{month}`, `{day}` — formatted from `published_at` (`%Y`, `%m`, `%d`)
+- `{collection}`, `{site}`, `{id}` — entry metadata
+
+Supported tokens in `taxonomy.yaml` `route:`: `{slug}`, `{taxonomy}`, `{site}`, `{id}`.
+
+### Collection Config (`content/collections/articles/collection.yaml`)
+
+```yaml
+title: Articles
+route: /articles/{slug}
+template: articles/show.html
+layout: layouts/base.html
+dated: true
+structured: false
+sort_field: published_at
+sort_dir: desc
+default_blueprint: collections/articles/article
+taxonomies:
+  - tags
+```
+
+### Taxonomy Config (`content/taxonomies/tags/taxonomy.yaml`)
+
+```yaml
+title: Tags
+route: /tags/{slug}
+template: tags/term.html
+default_blueprint: taxonomies/tags/tag
+```
+
+### Structured Collection Tree (`content/trees/collections/pages.yaml`)
+
+```yaml
+tree:
+  - entry: 01JFA000000000000000000002
+    children: []
+```
+
+### Navigation Tree (`content/trees/navigations/main.yaml`)
+
+```yaml
+title: Main Navigation
+max_depth: 2
+tree:
+  - title: Home
+    url: /
+  - title: Articles
+    url: /articles
+  - title: About
+    entry_id: 01JFA000000000000000000002
+```
+
+### Global Set (`content/globals/site.yaml`)
+
+```yaml
+blueprint: globals/site
+site_name: Stoke Studio
+tagline: Fast flat-file publishing in Rust.
+```
+
+## Deterministic Entry Frontmatter Format
+
+Stoke writes Markdown entries with `SYSTEM_KEYS` first (`id`, `blueprint`, `title`, `slug`, `status`, `published_at`), followed by fields in exact Blueprint declaration order, then a blank line and LF-normalized Markdown body.
+
+Valid `status` values: `draft`, `in_review`, `scheduled`, `published`, `archived`.
+
+```yaml
+id: 01JFA000000000000000000010
+blueprint: collections/articles/article
+title: Building Fast Flat-File Sites with Stoke
+slug: building-fast-flat-file-sites
+status: published
+published_at: 2026-12-01T09:00:00Z
+excerpt: How deterministic YAML and Rust ArcSwap snapshots power sub-millisecond reads.
+featured: true
+category: engineering
+seo_title: Building Fast Flat-File Sites
+seo_description: Deterministic YAML and lock-free Rust snapshots in Stoke CMS.
+seo_noindex: false
+```
+
+## Multi-Site Localization
+
+1. Declare multiple entries in `config/stoke.yaml` under `sites:` (exactly one `default: true`; secondary sites may specify `fallback_site: <handle>`).
+2. Store site-specific entries under `content/collections/<col>/<site>/<slug>.md`, globals under `content/globals/<site>/<handle>.yaml`, and navs under `content/trees/navigations/<site>/<handle>.yaml`.
+3. Link translations with `origin_id: <origin_entry_id>`. Any Blueprint field with `localizable: false` (default) automatically inherits from the origin entry; fields with `localizable: true` override per site.
+
+## MCP Authoring Workflow & Safety Guardrails
+
+1. **Discover topology first:** Call `get_site_map` to see existing collections, routes, taxonomies, globals, and navigations.
+2. **Create collections:** Call `create_collection` (`mcp:schema`) — creates `collection.yaml`, optional tree file, and default blueprint if absent.
+3. **Query & inspect:** Call `query_entries` (supports FTS5 `search`, `where` filters, `status`, `sort_by`, `limit`/`offset`) and `get_entry` (returns raw `data`, `body_markdown`, `etag`, and `backlinks`).
+4. **Author safely with `upsert_entry` (`mcp:write`):**
+   - Pass `expected_etag` when updating existing entries to prevent lost updates (`CONFLICT_ETAG_MISMATCH`).
+   - Convenience Markdown strings passed to `bard` fields automatically convert into valid `Vec<BardNode>` ProseMirror JSON.
+   - If `draft_only_policy` is enabled or `mcp:publish` is missing, `status: "published"` automatically downgrades to `in_review` with `policy_downgraded_to_draft: true` and records an `editorial_reviews` row.
+5. **Update singletons & menus:** Use `upsert_global` and `upsert_navigation` (validates every `entry_id` and rejects unsafe `javascript:`/`data:` URLs; requires `mcp:publish` when draft-only policy is active because globals/navs render live).
+6. **Delete with backlink protection:** `delete_entry` blocks deletion with `BROKEN_REFERENCE` if other entries or navigation trees reference the target entry unless `force: true` is passed, and blocks deleting published entries under draft-only policy.
+7. **Always verify:** Finish mutations with `validate_project` and `check_broken_links`.
+
+## Anti-Patterns
+
+- Never place a homepage entry with `slug: home` inside `route: /{parent_uri}/{slug}` and expect `/` — that resolves to `/home`. Use a dedicated `home` collection with `route: /`.
+- Never write `status: published` expecting instant live visibility when operating under `--draft-only` or a token lacking `mcp:publish`; check `policy_downgraded_to_draft` in the response.
+- Never delete an entry blindly without inspecting `backlinks` returned by `get_entry`.
+- Never manually construct duplicate entry `id` values across files (`ContentGraph` flags duplicate IDs during validation).

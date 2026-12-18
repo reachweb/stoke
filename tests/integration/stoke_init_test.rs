@@ -1,0 +1,236 @@
+//! Integration tests for `stoke init` (`T3.7`) and `stoke skills:sync` (`T3.8`).
+
+use std::fs;
+use std::path::Path;
+
+use app::console::ValidateCommandReport;
+use laravel::Application;
+use laravel::testing::prelude::*;
+use stoke_core::scaffold::ScaffoldPreset;
+use stoke_core::scaffold::skills::EMBEDDED_SKILLS;
+use tempfile::TempDir;
+
+fn build_cli_app(root: &Path) -> Application {
+    app::app::configure_with_root(root)
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("APP_URL", "http://localhost:8000"),
+        ])
+        .create()
+}
+
+#[tokio::test]
+async fn stoke_init_all_three_presets_pass_strict_validate_with_zero_errors_and_warnings() {
+    let host_dir = TempDir::new().expect("host temp dir");
+    let app = build_cli_app(host_dir.path());
+
+    for preset in ScaffoldPreset::ALL {
+        let workspace = TempDir::new().expect("target workspace");
+        let init_cmd = format!(
+            "init --name \"Acme {} Studio\" --preset {} --path {}",
+            preset,
+            preset,
+            workspace.path().display()
+        );
+        let init_res = app.command(&init_cmd).await;
+        init_res
+            .assert_successful()
+            .assert_error_output_contains("Automatic stoke validate PASSED");
+
+        // Run `stoke validate --strict --json` explicitly and assert exit 0, 0 errors, 0 warnings.
+        let validate_cmd = format!(
+            "validate --strict --json --path {}",
+            workspace.path().display()
+        );
+        let val_res = app.command(&validate_cmd).await;
+        val_res.assert_successful();
+
+        let report: ValidateCommandReport =
+            serde_json::from_str(val_res.output()).expect("valid validate --json output");
+        assert!(
+            report.valid,
+            "preset {preset} failed strict validation: {:#?}",
+            report.diagnostics
+        );
+        assert_eq!(report.error_count, 0, "preset {preset} errors: {:#?}", report.diagnostics);
+        assert_eq!(
+            report.warning_count, 0,
+            "preset {preset} warnings: {:#?}",
+            report.diagnostics
+        );
+        assert!(report.broken_links.is_empty());
+        assert!(report.broken_images.is_empty());
+        assert!(report.missing_alt_images.is_empty());
+        assert!(
+            report.checked_routes >= 4,
+            "preset {preset} should render home, about, articles archive, and article show"
+        );
+
+        // Required core files from T3.7 + T3.8 must exist.
+        let required_paths = [
+            "config/stoke.yaml",
+            "blueprints/collections/pages/page.yaml",
+            "blueprints/collections/articles/article.yaml",
+            "blueprints/globals/site.yaml",
+            "fieldsets/seo.yaml",
+            "blocks/hero.yaml",
+            "blocks/callout.yaml",
+            "templates/layouts/base.html",
+            "templates/pages/home.html",
+            "templates/articles/show.html",
+            "templates/blocks/hero.html",
+            "templates/blocks/callout.html",
+            ".mcp.json",
+            "AGENTS.md",
+            "CLAUDE.md",
+        ];
+        for rel in required_paths {
+            assert!(
+                workspace.path().join(rel).is_file(),
+                "preset {preset} missing required file {rel}"
+            );
+        }
+
+        // Verify Zero-JS public layout invariant.
+        let base_html =
+            fs::read_to_string(workspace.path().join("templates/layouts/base.html")).unwrap();
+        assert!(
+            !base_html.to_ascii_lowercase().contains("<script"),
+            "starter public layout must remain Zero-JS"
+        );
+        assert!(base_html.contains("{{ seo_head() }}"));
+
+        // Verify portable .mcp.json (`R3.1 §5.4`), AGENTS.md (<=150 lines), CLAUDE.md (<=30 lines).
+        let mcp_json: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(workspace.path().join(".mcp.json")).unwrap(),
+        )
+        .expect("valid .mcp.json");
+        assert_eq!(mcp_json["mcpServers"]["stoke"]["command"], "stoke");
+        assert_eq!(mcp_json["mcpServers"]["stoke"]["args"][0], "mcp");
+        assert!(mcp_json["mcpServers"]["stoke"].get("type").is_none());
+
+        let agents_md = fs::read_to_string(workspace.path().join("AGENTS.md")).unwrap();
+        assert!(agents_md.lines().count() <= 150);
+        assert!(agents_md.contains("validate_project"));
+        assert!(agents_md.contains("render_route_preview"));
+
+        let claude_md = fs::read_to_string(workspace.path().join("CLAUDE.md")).unwrap();
+        assert!(claude_md.starts_with("@AGENTS.md"));
+        assert!(claude_md.lines().count() <= 30);
+
+        for skill in EMBEDDED_SKILLS {
+            assert!(
+                workspace.path().join(skill.rel_path).is_file(),
+                "preset {preset} missing skill {}",
+                skill.rel_path
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn stoke_init_is_non_destructive_by_default_and_overwrites_only_with_force() {
+    let host_dir = TempDir::new().expect("host temp dir");
+    let app = build_cli_app(host_dir.path());
+    let workspace = TempDir::new().expect("target workspace");
+
+    let sentinel = "# Custom Project AGENTS.md — Do Not Overwrite\n";
+    fs::write(workspace.path().join("AGENTS.md"), sentinel).unwrap();
+
+    // Without `--force`, existing AGENTS.md must remain intact.
+    let first = app
+        .command(&format!(
+            "init --name \"Safe Site\" --preset minimal --path {}",
+            workspace.path().display()
+        ))
+        .await;
+    first.assert_successful();
+    assert_eq!(
+        fs::read_to_string(workspace.path().join("AGENTS.md")).unwrap(),
+        sentinel
+    );
+
+    // With `--force`, AGENTS.md is overwritten with the generated template.
+    let forced = app
+        .command(&format!(
+            "init --name \"Safe Site\" --preset minimal --force --path {}",
+            workspace.path().display()
+        ))
+        .await;
+    forced.assert_successful();
+    let updated = fs::read_to_string(workspace.path().join("AGENTS.md")).unwrap();
+    assert_ne!(updated, sentinel);
+    assert!(updated.contains("Safe Site"));
+
+    // Invalid preset fails cleanly with exit code 1.
+    let bad = app
+        .command(&format!(
+            "init --preset invalid_preset --path {}",
+            workspace.path().display()
+        ))
+        .await;
+    bad.assert_exit_code(1);
+}
+
+#[tokio::test]
+async fn skills_sync_checks_refreshes_outdated_skills_and_preserves_custom_skills() {
+    let host_dir = TempDir::new().expect("host temp dir");
+    let app = build_cli_app(host_dir.path());
+    let workspace = TempDir::new().expect("target workspace");
+
+    // 1. Fresh workspace: `--check` detects missing skills and exits 1.
+    let check_missing = app
+        .command(&format!(
+            "skills:sync --check --path {}",
+            workspace.path().display()
+        ))
+        .await;
+    check_missing.assert_exit_code(1);
+
+    // 2. Sync creates all 6 skills and preserves custom user skills.
+    let custom_path = workspace.path().join(".agents/skills/my-custom/SKILL.md");
+    fs::create_dir_all(custom_path.parent().unwrap()).unwrap();
+    fs::write(
+        &custom_path,
+        "---\nname: my-custom\ndescription: Custom team skill.\n---\n# Custom\n",
+    )
+    .unwrap();
+
+    let synced = app
+        .command(&format!("skills:sync --path {}", workspace.path().display()))
+        .await;
+    synced.assert_successful();
+
+    // 3. `--check` now exits 0.
+    let check_clean = app
+        .command(&format!(
+            "skills:sync --check --path {}",
+            workspace.path().display()
+        ))
+        .await;
+    check_clean.assert_successful();
+
+    // 4. Modify one Stoke skill -> `--check` exits 1, then `skills:sync` restores it.
+    let target_skill = workspace.path().join(EMBEDDED_SKILLS[0].rel_path);
+    fs::write(&target_skill, "outdated skill body\n").unwrap();
+
+    let check_stale = app
+        .command(&format!(
+            "skills:sync --check --path {}",
+            workspace.path().display()
+        ))
+        .await;
+    check_stale.assert_exit_code(1);
+
+    let refreshed = app
+        .command(&format!("skills:sync --path {}", workspace.path().display()))
+        .await;
+    refreshed.assert_successful();
+    assert_eq!(
+        fs::read_to_string(&target_skill).unwrap(),
+        EMBEDDED_SKILLS[0].content
+    );
+    assert!(custom_path.is_file(), "custom user skill must remain untouched");
+}

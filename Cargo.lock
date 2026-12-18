@@ -5530,6 +5530,7 @@ dependencies = [
  "indexmap",
  "laravel-rust",
  "minijinja",
+ "regex",
  "reqwest",
  "serde",
  "serde-saphyr",
