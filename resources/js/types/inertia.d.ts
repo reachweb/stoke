@@ -4,10 +4,91 @@ export interface SharedBrand {
     name: string;
     accentHex: string;
     cpPrefix: string;
+    version?: string;
+}
+
+export interface SharedUser {
+    id: number;
+    name: string;
+    email: string;
+    initials: string;
+    isSuperAdmin: boolean;
+    roles: string[];
+    primaryRole: string;
+    permissions: string[];
+}
+
+export interface SharedAuth {
+    user: SharedUser | null;
+}
+
+export interface SharedNavCollection {
+    handle: string;
+    title: string;
+    entryCount: number;
+    routePattern?: string | null;
+}
+
+export interface SharedNavTaxonomy {
+    handle: string;
+    title: string;
+    termCount: number;
+}
+
+export interface SharedNavGlobal {
+    handle: string;
+    title: string;
+}
+
+export interface SharedGitSummary {
+    enabled: boolean;
+    branch: string;
+    ahead: number;
+    syncedLabel: string;
+}
+
+export interface SharedNav {
+    collections: SharedNavCollection[];
+    taxonomies: SharedNavTaxonomy[];
+    globals: SharedNavGlobal[];
+    navigationsCount: number;
+    assetsCount: number;
+    git: SharedGitSummary;
+}
+
+export interface SharedSite {
+    handle: string;
+    name: string;
+    locale: string;
+    urlPrefix: string;
+    domain: string;
+    monogram: string;
+    isDefault: boolean;
+}
+
+export interface SharedFlashToast {
+    title: string;
+    description?: string;
+    variant?: 'default' | 'success' | 'error' | 'warning';
+}
+
+export interface SharedFlash {
+    success?: string | null;
+    error?: string | null;
+    info?: string | null;
+    warning?: string | null;
+    toast?: SharedFlashToast | null;
 }
 
 export interface SharedPageProps {
     brand: SharedBrand;
+    auth: SharedAuth;
+    nav: SharedNav;
+    sites: SharedSite[];
+    activeSite: SharedSite;
+    flash: SharedFlash;
+    aiPendingCount: number;
+    errors: Record<string, string>;
     [key: string]: unknown;
 }
 

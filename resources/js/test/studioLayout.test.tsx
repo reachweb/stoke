@@ -1,0 +1,206 @@
+import { fireEvent, render, screen } from '@testing-library/react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { Button } from '@/components/ui/button';
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { TooltipProvider } from '@/components/ui/tooltip';
+import { setTheme } from '@/hooks/useTheme';
+import { StudioLayout } from '@/layouts/StudioLayout';
+import Dashboard from '@/pages/Dashboard';
+import type { SharedPageProps } from '@/types/inertia';
+
+const mockVisit = vi.fn();
+const mockPost = vi.fn();
+const mockReload = vi.fn();
+
+const mockSharedProps: SharedPageProps = {
+    brand: {
+        name: 'Stoke',
+        accentHex: '#C84E1D',
+        cpPrefix: '/cp',
+        version: '0.1.0',
+    },
+    auth: {
+        user: {
+            id: 1,
+            name: 'Theo Brennan',
+            email: 'theo@fieldnotes.dev',
+            initials: 'TB',
+            isSuperAdmin: true,
+            roles: ['admin'],
+            primaryRole: 'Admin',
+            permissions: ['*'],
+        },
+    },
+    nav: {
+        collections: [
+            { handle: 'articles', title: 'Articles', entryCount: 42, routePattern: '/blog/{year}/{slug}' },
+            { handle: 'pages', title: 'Pages', entryCount: 8, routePattern: '/{slug}' },
+            { handle: 'changelog', title: 'Changelog', entryCount: 12, routePattern: '/changelog/{slug}' },
+        ],
+        taxonomies: [{ handle: 'tags', title: 'Tags', termCount: 14 }],
+        globals: [{ handle: 'site', title: 'Site settings' }],
+        navigationsCount: 2,
+        assetsCount: 218,
+        git: { enabled: true, branch: 'main', ahead: 2, syncedLabel: 'synced 2m ago' },
+    },
+    sites: [
+        {
+            handle: 'default',
+            name: 'Fieldnotes Journal',
+            locale: 'en',
+            urlPrefix: '/',
+            domain: 'fieldnotes.dev',
+            monogram: 'FF',
+            isDefault: true,
+        },
+    ],
+    activeSite: {
+        handle: 'default',
+        name: 'Fieldnotes Journal',
+        locale: 'en',
+        urlPrefix: '/',
+        domain: 'fieldnotes.dev',
+        monogram: 'FF',
+        isDefault: true,
+    },
+    flash: {},
+    aiPendingCount: 3,
+    errors: {},
+};
+
+vi.mock('@inertiajs/react', () => ({
+    Head: ({ title }: { title?: string }) => <title>{title}</title>,
+    Link: ({
+        href,
+        children,
+        ...rest
+    }: {
+        href: string;
+        children: React.ReactNode;
+        [key: string]: unknown;
+    }) => (
+        <a href={href} {...rest}>
+            {children}
+        </a>
+    ),
+    usePage: () => ({ props: mockSharedProps }),
+    router: {
+        visit: (...args: unknown[]) => mockVisit(...args),
+        post: (...args: unknown[]) => mockPost(...args),
+        reload: (...args: unknown[]) => mockReload(...args),
+    },
+}));
+
+describe('T4.2 StudioLayout, Dashboard & StudioPortalContext', () => {
+    beforeEach(() => {
+        window.localStorage.clear();
+        document.documentElement.classList.remove('dark');
+        setTheme('light');
+        mockVisit.mockReset();
+        mockPost.mockReset();
+        mockReload.mockReset();
+    });
+
+    it('renders StudioLayout and Dashboard in light and dark modes with accessible landmarks', () => {
+        const { unmount } = render(
+            <TooltipProvider>
+                <Dashboard
+                    greeting="Good afternoon, Theo"
+                    dateLabel="FRIDAY, DECEMBER 18"
+                    health={{
+                        errors: 0,
+                        warnings: 2,
+                        brokenLinks: 2,
+                        branch: 'main',
+                        checkedLabel: '14 min ago',
+                    }}
+                    continueWriting={[
+                        {
+                            id: '1',
+                            title: 'Winter release notes: v0.1.0',
+                            collection: 'articles',
+                            collectionTitle: 'Articles',
+                            status: 'draft',
+                            updatedLabel: '12 min ago',
+                            url: '/cp/collections/articles/entries/1',
+                        },
+                    ]}
+                    waitingForReview={[
+                        {
+                            id: 1,
+                            entryId: '2',
+                            title: 'Shipping a CMS on a single SQLite file',
+                            collectionTitle: 'Articles',
+                            isMcp: true,
+                            mcpLabel: 'MCP Draft',
+                            actorSummary: 'Articles · drafted by an agent via MCP',
+                            updatedLabel: '2 h ago',
+                            url: '/cp/ai-inbox',
+                        },
+                    ]}
+                />
+            </TooltipProvider>,
+        );
+
+        expect(screen.getByRole('heading', { name: 'Good afternoon, Theo' })).toBeInTheDocument();
+        expect(screen.getByRole('navigation', { name: 'Primary studio navigation' })).toBeInTheDocument();
+        expect(screen.getByRole('navigation', { name: 'Breadcrumb' })).toBeInTheDocument();
+        expect(screen.getByText('Fieldnotes Journal')).toBeInTheDocument();
+        expect(screen.getByText('MCP Draft')).toBeInTheDocument();
+        expect(screen.getByText('Project health')).toBeInTheDocument();
+
+        unmount();
+
+        // Dark mode smoke render
+        setTheme('dark');
+        expect(document.documentElement.classList.contains('dark')).toBe(true);
+        render(
+            <TooltipProvider>
+                <StudioLayout breadcrumbs={[{ label: 'Home' }]} activeSection="home">
+                    <div>Dark studio content</div>
+                </StudioLayout>
+            </TooltipProvider>,
+        );
+        expect(screen.getByText('Dark studio content')).toBeInTheDocument();
+    });
+
+    it('opens the mobile slide-in navigation drawer with user info and theme switcher', () => {
+        render(
+            <TooltipProvider>
+                <StudioLayout breadcrumbs={[{ label: 'Articles' }]} activeSection="collections">
+                    <div>Entries</div>
+                </StudioLayout>
+            </TooltipProvider>,
+        );
+
+        const hamburger = screen.getByRole('button', { name: 'Open navigation menu' });
+        fireEvent.click(hamburger);
+
+        expect(screen.getByRole('dialog')).toBeInTheDocument();
+        expect(screen.getByText('Theo Brennan')).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Use Dark theme' })).toBeInTheDocument();
+    });
+
+    it('mounts PopoverContent inside active Dialog StudioPortalContext root', () => {
+        render(
+            <Dialog open>
+                <DialogContent>
+                    <DialogTitle>Nested Modal</DialogTitle>
+                    <DialogDescription>Tests portal containment</DialogDescription>
+                    <Popover open>
+                        <PopoverTrigger asChild>
+                            <Button type="button">Open Popover</Button>
+                        </PopoverTrigger>
+                        <PopoverContent>Inside modal portal</PopoverContent>
+                    </Popover>
+                </DialogContent>
+            </Dialog>,
+        );
+
+        const dialog = screen.getByRole('dialog', { name: 'Nested Modal' });
+        const portalRoot = dialog.querySelector('[data-stoke-portal-root]');
+        expect(portalRoot).not.toBeNull();
+        expect(portalRoot?.textContent).toContain('Inside modal portal');
+    });
+});

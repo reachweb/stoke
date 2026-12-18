@@ -95,6 +95,10 @@ impl ServiceProvider for StokeCoreProvider {
                 &state.content_store,
             );
 
+            if let Err(err) = state.search_index().await {
+                tracing::warn!(error = %err, "failed to pre-warm Control Panel FTS5 search index at boot");
+            }
+
             let webhooks_path = state.root().join("config/webhooks.yaml");
             match WebhooksConfig::load_from_file_or_default(&webhooks_path) {
                 Ok(webhooks_cfg) if webhooks_cfg.endpoints.iter().any(|ep| ep.enabled) => {

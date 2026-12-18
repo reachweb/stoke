@@ -1,14 +1,16 @@
 import { StrictMode, type CSSProperties } from 'react';
 import { createRoot } from 'react-dom/client';
 import { createInertiaApp, router, type ResolvedComponent } from '@inertiajs/react';
+import { AlertCircle, AlertTriangle, CheckCircle2, Info } from 'lucide-react';
 import { Toaster } from 'sonner';
+import { TooltipProvider } from '@/components/ui/tooltip';
 import {
     applyBrandAccent,
     applyThemeToDocument,
     getTheme,
     subscribeTheme,
     useTheme,
-} from '@/lib/theme';
+} from '@/hooks/useTheme';
 import type { SharedBrand } from '@/types/inertia';
 
 const TOASTER_STYLE = {
@@ -16,6 +18,7 @@ const TOASTER_STYLE = {
     '--normal-text': 'var(--fg-primary)',
     '--normal-border': 'var(--border-subtle)',
     '--border-radius': 'var(--p-radius-md)',
+    zIndex: 140,
 } as CSSProperties;
 
 function StudioToaster() {
@@ -26,6 +29,36 @@ function StudioToaster() {
             theme={resolvedTheme}
             position="bottom-right"
             style={TOASTER_STYLE}
+            icons={{
+                success: (
+                    <CheckCircle2
+                        className="h-4 w-4 text-status-published"
+                        strokeWidth={1.75}
+                        aria-hidden="true"
+                    />
+                ),
+                error: (
+                    <AlertCircle
+                        className="h-4 w-4 text-status-danger"
+                        strokeWidth={1.75}
+                        aria-hidden="true"
+                    />
+                ),
+                warning: (
+                    <AlertTriangle
+                        className="h-4 w-4 text-status-review"
+                        strokeWidth={1.75}
+                        aria-hidden="true"
+                    />
+                ),
+                info: (
+                    <Info
+                        className="h-4 w-4 text-status-info"
+                        strokeWidth={1.75}
+                        aria-hidden="true"
+                    />
+                ),
+            }}
             toastOptions={{
                 classNames: {
                     toast: 'bg-elevated text-ink border border-border shadow-md rounded-md font-sans',
@@ -94,8 +127,10 @@ if (typeof document !== 'undefined') {
 
             createRoot(el).render(
                 <StrictMode>
-                    <App {...props} />
-                    <StudioToaster />
+                    <TooltipProvider delayDuration={300}>
+                        <App {...props} />
+                        <StudioToaster />
+                    </TooltipProvider>
                 </StrictMode>,
             );
         },

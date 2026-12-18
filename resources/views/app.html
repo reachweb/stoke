@@ -25,6 +25,9 @@
                 } catch (_) {}
             })();
         </script>
+        {% if brand_accent_css %}
+        <style id="stoke-brand-accent"{% if nonce %} nonce="{{ nonce }}"{% endif %}>{{ brand_accent_css }}</style>
+        {% endif %}
         {{ vite_react_refresh() }}
         {{ vite("resources/css/app.css", "resources/js/app.tsx") }}
         {{ inertia_head }}

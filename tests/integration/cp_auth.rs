@@ -1,0 +1,405 @@
+//! Control Panel Authentication, First-Run Setup, CLI `user:create`, Shared Props & RBAC Tests (`T4.3`).
+
+use app::models::{Role, User};
+use laravel::Application;
+use laravel::db;
+use laravel::model::create;
+use laravel::testing::prelude::*;
+use serde_json::Value;
+
+fn cp_auth_app() -> Application {
+    app::testing::create()
+}
+
+// ---------------------------------------------------------------------------
+// 1. Unauthenticated redirect, First-Run Setup & Fail-Closed Lockout Once Seeded
+// ---------------------------------------------------------------------------
+
+#[laravel::test(app = cp_auth_app)]
+async fn unauthenticated_cp_redirects_to_login_and_empty_db_routes_to_first_run_setup(
+    app: Application,
+) -> laravel::Result<()> {
+    // Guest hitting /cp redirects to /cp/login.
+    let cp_resp = app.get("/cp").await;
+    cp_resp.assert_redirect();
+    let loc = cp_resp.header("location").expect("redirect location");
+    assert!(
+        loc.ends_with("/cp/login"),
+        "expected redirect to /cp/login, got: {loc}"
+    );
+
+    // With zero users in DB, GET /cp/login redirects to /cp/setup.
+    let login_resp = app.get("/cp/login").await;
+    login_resp.assert_redirect();
+    assert!(
+        login_resp
+            .header("location")
+            .unwrap_or_default()
+            .ends_with("/cp/setup")
+    );
+
+    // GET /cp/setup renders Auth/Setup cleanly.
+    let setup_page = app.get("/cp/setup").await;
+    setup_page.assert_ok();
+    setup_page.assert_inertia().component("Auth/Setup");
+
+    // POST /cp/setup creates the first super-admin, signs them in, and redirects to /cp.
+    let created_resp = app
+        .post("/cp/setup")
+        .form([
+            ("name", "Theo Brennan"),
+            ("email", "Theo@Fieldnotes.Dev"),
+            ("password", "CalmStudioPass2026!"),
+            ("password_confirmation", "CalmStudioPass2026!"),
+        ])
+        .await;
+    created_resp.assert_redirect();
+    assert!(
+        created_resp
+            .header("location")
+            .unwrap_or_default()
+            .ends_with("/cp")
+    );
+    created_resp.assert_authenticated();
+
+    // Verify stored user is normalized lowercase email and super-admin.
+    let admin = User::query()
+        .filter(User::email.eq("theo@fieldnotes.dev"))
+        .first()
+        .await?
+        .expect("super-admin created");
+    assert!(admin.is_super_admin);
+    assert_eq!(admin.name, "Theo Brennan");
+
+    // Authenticated session cookie from setup accesses /cp Dashboard with full shared props.
+    let dash = app.get("/cp").with_cookies_from(&created_resp).await;
+    dash.assert_ok();
+    let inertia_page = dash.assert_inertia();
+    inertia_page
+        .component("Dashboard")
+        .equals("brand.name", "Stoke")
+        .equals("auth.user.email", "theo@fieldnotes.dev")
+        .equals("auth.user.isSuperAdmin", true)
+        .equals("auth.user.primaryRole", "Admin")
+        .has("nav.collections")
+        .has("nav.taxonomies")
+        .has("nav.globals")
+        .has("sites")
+        .has("activeSite")
+        .has("flash")
+        .has("aiPendingCount")
+        .missing("auth.user.password")
+        .missing("auth.user.remember_token");
+
+    // Fail-closed check: once a user exists, guests can NO LONGER view or submit /cp/setup.
+    let setup_after = app.get("/cp/setup").await;
+    setup_after.assert_redirect();
+    assert!(
+        setup_after
+            .header("location")
+            .unwrap_or_default()
+            .ends_with("/cp/login")
+    );
+
+    let rogue_post = app
+        .post("/cp/setup")
+        .form([
+            ("name", "Attacker"),
+            ("email", "attacker@evil.test"),
+            ("password", "AttackerPass2026!"),
+            ("password_confirmation", "AttackerPass2026!"),
+        ])
+        .await;
+    rogue_post.assert_redirect();
+    assert!(
+        User::query()
+            .filter(User::email.eq("attacker@evil.test"))
+            .first()
+            .await?
+            .is_none(),
+        "second /cp/setup POST must never create an account"
+    );
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 2. Login, Wrong-Password Lockout Feedback & Logout Session Clearing
+// ---------------------------------------------------------------------------
+
+#[laravel::test(app = cp_auth_app)]
+async fn login_lockout_countdown_valid_session_and_logout(app: Application) -> laravel::Result<()> {
+    let user = create!(User {
+        name: "Theo Brennan",
+        email: "theo@fieldnotes.dev",
+        password: "CorrectHorseBattery2026!",
+        is_super_admin: true,
+    })
+    .await?;
+
+    // GET /cp/login renders Auth/Login once a user exists.
+    app.get("/cp/login")
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("Auth/Login");
+
+    // First failed password attempt flashes remaining-attempts countdown on `password`.
+    let fail_1 = app
+        .post("/cp/login")
+        .from("/cp/login")
+        .form([
+            ("email", "theo@fieldnotes.dev"),
+            ("password", "wrong-password-1"),
+        ])
+        .await;
+    fail_1.assert_redirect().assert_guest();
+
+    let login_after_fail = app
+        .get("/cp/login")
+        .with_cookies_from(&fail_1)
+        .await;
+    login_after_fail.assert_ok();
+    let err_1 = login_after_fail
+        .assert_inertia()
+        .page()
+        .props
+        .get("errors")
+        .and_then(|e| e.get("password"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    assert!(
+        err_1.contains("4 attempts left before a 15-minute lockout"),
+        "expected remaining-attempts message matching frame:z4z0csskqi, got: {err_1}"
+    );
+
+    // Exhaust remaining 4 attempts to trigger lockout on 6th attempt.
+    for attempt in 2..=5 {
+        let resp = app
+            .post("/cp/login")
+            .from("/cp/login")
+            .form([
+                ("email", "theo@fieldnotes.dev"),
+                ("password", &format!("wrong-password-{attempt}")),
+            ])
+            .await;
+        resp.assert_redirect().assert_guest();
+    }
+
+    // Even with the right password, locked-out client is rejected until lockout clears.
+    let locked_resp = app
+        .post("/cp/login")
+        .from("/cp/login")
+        .form([
+            ("email", "theo@fieldnotes.dev"),
+            ("password", "CorrectHorseBattery2026!"),
+        ])
+        .await;
+    locked_resp.assert_redirect().assert_guest();
+    let locked_page = app.get("/cp/login").with_cookies_from(&locked_resp).await;
+    let locked_msg = locked_page
+        .assert_inertia()
+        .page()
+        .props
+        .get("errors")
+        .and_then(|e| e.get("password"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    assert!(
+        locked_msg.contains("Too many failed sign-in attempts"),
+        "expected lockout error message, got: {locked_msg}"
+    );
+
+    // Travel forward 16 minutes -> lockout expires and valid login succeeds with session cookie.
+    app.travel(laravel::time::ToSpan::minutes(16));
+
+    let success = app
+        .post("/cp/login")
+        .form([
+            ("email", "THEO@FIELDNOTES.DEV"),
+            ("password", "CorrectHorseBattery2026!"),
+            ("remember", "true"),
+        ])
+        .await;
+    success
+        .assert_redirect()
+        .assert_authenticated_as(&user);
+
+    // Authenticated GET /cp succeeds with the returned session cookie.
+    let dash = app.get("/cp").with_cookies_from(&success).await;
+    dash.assert_ok()
+        .assert_inertia()
+        .component("Dashboard")
+        .equals("auth.user.email", "theo@fieldnotes.dev");
+
+    // POST /cp/logout invalidates the session; subsequent GET /cp redirects to /cp/login.
+    let logout_resp = app.post("/cp/logout").with_cookies_from(&success).await;
+    logout_resp.assert_redirect();
+    assert!(
+        logout_resp
+            .header("location")
+            .unwrap_or_default()
+            .ends_with("/cp/login")
+    );
+
+    let after_logout = app.get("/cp").with_cookies_from(&logout_resp).await;
+    after_logout.assert_redirect();
+    assert!(
+        after_logout
+            .header("location")
+            .unwrap_or_default()
+            .ends_with("/cp/login")
+    );
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 3. RBAC `RequirePermission` Enforcement & 403 `Errors/Forbidden` Rendering
+// ---------------------------------------------------------------------------
+
+#[laravel::test(app = cp_auth_app)]
+async fn rbac_middleware_enforces_403_for_non_privileged_roles_and_allows_permitted_roles(
+    app: Application,
+) -> laravel::Result<()> {
+    let super_admin = create!(User {
+        name: "Theo Brennan",
+        email: "theo@fieldnotes.dev",
+        password: "SuperAdminPassword2026!",
+        is_super_admin: true,
+    })
+    .await?;
+
+    let author = create!(User {
+        name: "Sofia Marchetti",
+        email: "sofia@fieldnotes.dev",
+        password: "AuthorPassword2026!",
+        is_super_admin: false,
+    })
+    .await?;
+
+    let author_role = create!(Role {
+        handle: "author",
+        title: "Author",
+        permissions: json!(["entries.view", "entries.edit:articles"]),
+    })
+    .await?;
+
+    let uid = author.id;
+    let rid = author_role.id;
+    db::query!("INSERT INTO user_roles (user_id, role_id) VALUES ({uid}, {rid})")
+        .insert()
+        .await?;
+
+    // Non-privileged Author accessing /cp/blueprints receives 403 + Inertia `Errors/Forbidden`.
+    let denied_html = app.get("/cp/blueprints").acting_as(&author).await;
+    denied_html.assert_status(403);
+    denied_html
+        .assert_inertia()
+        .component("Errors/Forbidden")
+        .equals("resource", "Blueprints")
+        .equals("permission", "blueprints.manage")
+        .equals("permissionLabel", "manage blueprints")
+        .equals("roleSummary", "Author")
+        .equals("lockedSection", "blueprints");
+
+    // Non-Inertia JSON client receives clean JSON 403 (fail-closed).
+    let denied_json = app
+        .get("/cp/blueprints")
+        .header("Accept", "application/json")
+        .acting_as(&author)
+        .await;
+    denied_json.assert_status(403);
+    let body: Value = denied_json.json();
+    assert_eq!(body["error"], "forbidden");
+    assert_eq!(body["permission"], "blueprints.manage");
+
+    // Super-admin accesses /cp/blueprints and /cp/settings cleanly (200 OK).
+    app.get("/cp/blueprints")
+        .acting_as(&super_admin)
+        .await
+        .assert_ok();
+    app.get("/cp/settings")
+        .acting_as(&super_admin)
+        .await
+        .assert_ok();
+
+    // User with explicit `blueprints.manage` role passes /cp/blueprints but is still 403 on /cp/settings.
+    let architect = create!(User {
+        name: "Linh Tran",
+        email: "linh@fieldnotes.dev",
+        password: "ArchitectPassword2026!",
+        is_super_admin: false,
+    })
+    .await?;
+    let architect_role = create!(Role {
+        handle: "schema-architect",
+        title: "Schema Architect",
+        permissions: json!(["blueprints.manage"]),
+    })
+    .await?;
+    let aid = architect.id;
+    let arid = architect_role.id;
+    db::query!("INSERT INTO user_roles (user_id, role_id) VALUES ({aid}, {arid})")
+        .insert()
+        .await?;
+
+    app.get("/cp/blueprints")
+        .acting_as(&architect)
+        .await
+        .assert_ok();
+    app.get("/cp/settings")
+        .acting_as(&architect)
+        .await
+        .assert_status(403)
+        .assert_inertia()
+        .component("Errors/Forbidden")
+        .equals("permission", "settings.manage");
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 4. CLI `stoke user:create --super` Command
+// ---------------------------------------------------------------------------
+
+#[laravel::test(app = cp_auth_app)]
+async fn cli_user_create_super_creates_authenticated_super_admin(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command(
+        "user:create --name \"CLI Admin\" --email \"CliAdmin@Fieldnotes.Dev\" --password \"VeryStrongCliPass2026!\" --super --json",
+    )
+    .await
+    .assert_successful()
+    .assert_output_contains("\"email\": \"cliadmin@fieldnotes.dev\"")
+    .assert_output_contains("\"is_super_admin\": true");
+
+    // Short password fails cleanly with exit code 1.
+    app.command("user:create --name \"Short\" --email \"short@fieldnotes.dev\" --password \"short\" --super")
+        .await
+        .assert_exit_code(1)
+        .assert_error_output_contains("at least 12 characters");
+
+    // Duplicate email fails cleanly with exit code 1.
+    app.command(
+        "user:create --name \"Dup\" --email \"cliadmin@fieldnotes.dev\" --password \"AnotherStrongPass2026!\"",
+    )
+    .await
+    .assert_exit_code(1)
+    .assert_error_output_contains("already exists");
+
+    // Created CLI user can log in via POST /cp/login immediately.
+    let login = app
+        .post("/cp/login")
+        .form([
+            ("email", "cliadmin@fieldnotes.dev"),
+            ("password", "VeryStrongCliPass2026!"),
+        ])
+        .await;
+    login.assert_redirect().assert_authenticated();
+
+    Ok(())
+}

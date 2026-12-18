@@ -352,4 +352,11 @@ async fn handle_inertia_requests_shares_custom_stoke_config_brand(app: Applicati
         .equals("brand.name", "Atelier CMS")
         .equals("brand.accentHex", "#A63D14")
         .equals("brand.cpPrefix", "/studio");
+
+    let html = response.text();
+    assert!(
+        html.contains(r#"<style id="stoke-brand-accent">"#)
+            && html.contains("--accent-primary:#A63D14;"),
+        "custom brand accent must inject first-byte <style id=\"stoke-brand-accent\"> override"
+    );
 }

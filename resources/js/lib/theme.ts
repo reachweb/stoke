@@ -9,11 +9,18 @@ export interface UseThemeResult {
     setTheme: (preference: ThemePreference) => ThemePreference;
 }
 
+export interface ResolvedBrandAccent {
+    primary: string;
+    hover: string;
+    soft: string;
+    onAccent: string;
+}
+
 const THEME_STORAGE_KEY = 'stoke-theme';
 const DARK_MEDIA_QUERY = '(prefers-color-scheme: dark)';
 const HEX_COLOR_PATTERN = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
 const DEFAULT_ACCENT_RGB: readonly [number, number, number] = [200, 78, 29];
-const STONE_50_LUMINANCE = 0.9617;
+const WHITE_LUMINANCE = 1.0;
 const OBSIDIAN_950_LUMINANCE = 0.0033;
 
 type ThemeListener = () => void;
@@ -183,18 +190,34 @@ export function useTheme(): UseThemeResult {
     };
 }
 
-function parseHexRgb(hex: string): readonly [number, number, number] {
-    if (hex.length === 4) {
-        const r = Number.parseInt(hex[1] + hex[1], 16);
-        const g = Number.parseInt(hex[2] + hex[2], 16);
-        const b = Number.parseInt(hex[3] + hex[3], 16);
+/**
+ * Strict hex color validator matching `#RGB` or `#RRGGBB` (blocks CSS injection).
+ */
+export function isValidHexColor(candidate?: string | null): candidate is string {
+    return typeof candidate === 'string' && HEX_COLOR_PATTERN.test(candidate.trim());
+}
+
+/**
+ * Parse a validated `#RGB` or `#RRGGBB` hex string into `[r, g, b]` bytes.
+ */
+export function parseHexRgb(hex: string): readonly [number, number, number] {
+    const trimmed = hex.trim();
+    if (trimmed.length === 4) {
+        const r = Number.parseInt(trimmed[1] + trimmed[1], 16);
+        const g = Number.parseInt(trimmed[2] + trimmed[2], 16);
+        const b = Number.parseInt(trimmed[3] + trimmed[3], 16);
         return [r, g, b];
     }
 
-    const r = Number.parseInt(hex.slice(1, 3), 16);
-    const g = Number.parseInt(hex.slice(3, 5), 16);
-    const b = Number.parseInt(hex.slice(5, 7), 16);
+    const r = Number.parseInt(trimmed.slice(1, 3), 16);
+    const g = Number.parseInt(trimmed.slice(3, 5), 16);
+    const b = Number.parseInt(trimmed.slice(5, 7), 16);
     return [r, g, b];
+}
+
+function formatHexRgb(r: number, g: number, b: number): string {
+    const toByte = (v: number) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0');
+    return `#${toByte(r)}${toByte(g)}${toByte(b)}`.toUpperCase();
 }
 
 function srgbChannelToLinear(channel: number): number {
@@ -204,7 +227,10 @@ function srgbChannelToLinear(channel: number): number {
         : ((normalized + 0.055) / 1.055) ** 2.4;
 }
 
-function relativeLuminance(r: number, g: number, b: number): number {
+/**
+ * WCAG 2.1 relative luminance for an sRGB triple.
+ */
+export function relativeLuminance(r: number, g: number, b: number): number {
     return (
         0.2126 * srgbChannelToLinear(r) +
         0.7152 * srgbChannelToLinear(g) +
@@ -212,8 +238,54 @@ function relativeLuminance(r: number, g: number, b: number): number {
     );
 }
 
+/**
+ * WCAG 2.1 contrast ratio between two hex colors (`#RGB` or `#RRGGBB`).
+ */
+export function contrastRatio(hexA: string, hexB: string): number {
+    const [r1, g1, b1] = parseHexRgb(hexA);
+    const [r2, g2, b2] = parseHexRgb(hexB);
+    const l1 = relativeLuminance(r1, g1, b1);
+    const l2 = relativeLuminance(r2, g2, b2);
+    const lighter = Math.max(l1, l2);
+    const darker = Math.min(l1, l2);
+    return (lighter + 0.05) / (darker + 0.05);
+}
+
+/**
+ * Compute derived semantic accent tokens for a custom white-label brand hex color.
+ * Returns `null` for invalid strings or the default Stoke Ember (`#C84E1D`) so built-in
+ * light/dark tokens remain untouched.
+ */
+export function resolveBrandAccentTokens(accentHex?: string | null): ResolvedBrandAccent | null {
+    if (!isValidHexColor(accentHex)) {
+        return null;
+    }
+
+    const [r, g, b] = parseHexRgb(accentHex);
+    if (
+        r === DEFAULT_ACCENT_RGB[0] &&
+        g === DEFAULT_ACCENT_RGB[1] &&
+        b === DEFAULT_ACCENT_RGB[2]
+    ) {
+        return null;
+    }
+
+    const primary = formatHexRgb(r, g, b);
+    const hover = formatHexRgb(r * 0.85, g * 0.85, b * 0.85);
+    const soft = `rgb(${r} ${g} ${b} / 0.12)`;
+
+    const accentLuminance = relativeLuminance(r, g, b);
+    const whiteContrast = (WHITE_LUMINANCE + 0.05) / (accentLuminance + 0.05);
+    const darkContrast = (accentLuminance + 0.05) / (OBSIDIAN_950_LUMINANCE + 0.05);
+    const onAccent = whiteContrast >= darkContrast ? '#FFFFFF' : 'var(--p-obsidian-950)';
+
+    return { primary, hover, soft, onAccent };
+}
+
 function clearCustomBrandAccent(style: CSSStyleDeclaration): void {
     style.removeProperty('--accent-primary');
+    style.removeProperty('--accent-primary-hover');
+    style.removeProperty('--accent-soft');
     style.removeProperty('--border-focus');
     style.removeProperty('--fg-on-accent');
 }
@@ -228,30 +300,16 @@ export function applyBrandAccent(accentHex?: string): void {
     }
 
     const rootStyle = document.documentElement.style;
-    const candidate = accentHex?.trim();
+    const resolved = resolveBrandAccentTokens(accentHex);
 
-    if (!candidate || !HEX_COLOR_PATTERN.test(candidate)) {
+    if (!resolved) {
         clearCustomBrandAccent(rootStyle);
         return;
     }
 
-    const [r, g, b] = parseHexRgb(candidate);
-    if (
-        r === DEFAULT_ACCENT_RGB[0] &&
-        g === DEFAULT_ACCENT_RGB[1] &&
-        b === DEFAULT_ACCENT_RGB[2]
-    ) {
-        clearCustomBrandAccent(rootStyle);
-        return;
-    }
-
-    const accentLuminance = relativeLuminance(r, g, b);
-    const lightContrast = (STONE_50_LUMINANCE + 0.05) / (accentLuminance + 0.05);
-    const darkContrast = (accentLuminance + 0.05) / (OBSIDIAN_950_LUMINANCE + 0.05);
-    const onAccentToken =
-        lightContrast >= darkContrast ? 'var(--p-stone-50)' : 'var(--p-obsidian-950)';
-
-    rootStyle.setProperty('--accent-primary', candidate);
-    rootStyle.setProperty('--border-focus', candidate);
-    rootStyle.setProperty('--fg-on-accent', onAccentToken);
+    rootStyle.setProperty('--accent-primary', resolved.primary);
+    rootStyle.setProperty('--accent-primary-hover', resolved.hover);
+    rootStyle.setProperty('--accent-soft', resolved.soft);
+    rootStyle.setProperty('--border-focus', resolved.primary);
+    rootStyle.setProperty('--fg-on-accent', resolved.onAccent);
 }

@@ -121,6 +121,14 @@ path = "tests/integration/stoke_init_test.rs"
 name = "skills_consistency"
 path = "tests/integration/skills_consistency.rs"
 
+[[test]]
+name = "cp_auth"
+path = "tests/integration/cp_auth.rs"
+
+[[test]]
+name = "cp_search"
+path = "tests/integration/cp_search.rs"
+
 [dependencies]
 base64.workspace = true
 blake3.workspace = true

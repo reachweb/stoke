@@ -1,0 +1,18 @@
+export {
+    applyBrandAccent,
+    applyThemeToDocument,
+    contrastRatio,
+    getResolvedTheme,
+    getTheme,
+    isValidHexColor,
+    parseHexRgb,
+    relativeLuminance,
+    resolveBrandAccentTokens,
+    setTheme,
+    subscribeTheme,
+    useTheme,
+    type ResolvedBrandAccent,
+    type ResolvedTheme,
+    type ThemePreference,
+    type UseThemeResult,
+} from '@/lib/theme';

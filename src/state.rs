@@ -11,7 +11,9 @@ use laravel::config::{Config, Env};
 use stoke_core::config::{ConfigError, MediaConfig, MediaFit, StokeConfig};
 use stoke_core::fs::SafePath;
 use stoke_core::models::Entry;
+use stoke_core::search::{SearchError, SearchIndex, SqliteFts5Search};
 use stoke_core::store::{ContentStore, StoreError};
+use tokio::sync::OnceCell;
 use stoke_media::{
     DEFAULT_TRANSFORM_QUALITY, ImageTransformer, LocalMediaDisk, MAX_SIDECAR_BYTES, MediaService,
     OutputFormat, TransformParams, parse_sidecar_yaml, preset_url, sidecar_path_for,
@@ -493,6 +495,8 @@ pub struct AppState {
     pub sitemap_cache: Arc<RwLock<HashMap<String, CachedSitemap>>>,
     /// Tag-indexed in-memory static HTML response cache for anonymous public pages.
     pub html_cache: Arc<StaticHtmlCache>,
+    /// Lazily initialized, auto-synced SQLite FTS5 search index backing `/cp/api/search`.
+    search_index: Arc<OnceCell<Arc<SqliteFts5Search>>>,
 }
 
 impl AppState {
@@ -580,6 +584,7 @@ impl AppState {
         let preview_store = Arc::new(PreviewOverlayStore::new());
         let sitemap_cache = Arc::new(RwLock::new(HashMap::new()));
         let html_cache = Arc::new(StaticHtmlCache::from_config(&config.cache));
+        let search_index = Arc::new(OnceCell::new());
 
         Ok(Self {
             root_dir: Arc::new(root_dir),
@@ -594,6 +599,7 @@ impl AppState {
             templates,
             sitemap_cache,
             html_cache,
+            search_index,
         })
     }
 
@@ -624,7 +630,25 @@ impl AppState {
     #[must_use]
     pub fn with_content_store(mut self, content_store: Arc<ContentStore>) -> Self {
         self.content_store = content_store;
+        self.search_index = Arc::new(OnceCell::new());
         self
+    }
+
+    /// Returns the shared, auto-synced [`SqliteFts5Search`] index for Control Panel search
+    /// (`GET /cp/api/search`), initializing and hydrating it on first use.
+    pub async fn search_index(&self) -> Result<Arc<SqliteFts5Search>, SearchError> {
+        let store = Arc::clone(&self.content_store);
+        let fts = self
+            .search_index
+            .get_or_try_init(|| async move {
+                let index = Arc::new(SqliteFts5Search::in_memory().await?);
+                let _sync_task = Arc::clone(&index).spawn_sync_listener(Arc::clone(&store));
+                let graph = store.load();
+                index.rebuild_all(&graph).await?;
+                Ok::<_, SearchError>(index)
+            })
+            .await?;
+        Ok(Arc::clone(fts))
     }
 
     /// Overrides the [`StaticHtmlCache`] instance (useful in integration tests).

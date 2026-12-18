@@ -2,6 +2,7 @@
 //! and APIs.
 
 pub mod content_api;
+pub mod cp;
 pub(crate) mod http_utils;
 pub mod media;
 pub mod public;

@@ -1,0 +1,437 @@
+//! Authenticated Control Panel Global Search Endpoint (`GET /cp/api/search?q=...`, `T4.4`).
+//!
+//! Powered by `SqliteFts5Search` (BM25 + Porter stemmer + prefix queries, <15ms warm latency)
+//! combined with in-memory `ContentGraph` collection/blueprint matching, `MediaService` asset
+//! matching, and contextual quick actions — strictly scoped to authenticated CP users and
+//! respecting RBAC permissions.
+
+use std::time::Instant;
+
+use laravel::auth::Authenticated;
+use laravel::container::Inject;
+use laravel::http::header::{CACHE_CONTROL, HeaderValue, X_CONTENT_TYPE_OPTIONS};
+use laravel::http::{IntoResponse, Json, Request, Response};
+use laravel::session::Session;
+use serde::Serialize;
+use stoke_core::schema::{EntryStatus, FieldValue};
+use stoke_core::search::{MAX_SEARCH_QUERY_CHARS, SearchIndex};
+use stoke_media::preset_url;
+
+use crate::http::handlers::cp::shared::ACTIVE_SITE_SESSION_KEY;
+use crate::models::User;
+use crate::state::AppState;
+
+const MAX_ENTRY_HITS: usize = 8;
+const MAX_COLLECTION_HITS: usize = 5;
+const MAX_BLUEPRINT_HITS: usize = 5;
+const MAX_ASSET_HITS: usize = 5;
+const MAX_ACTION_HITS: usize = 6;
+
+/// Entry search hit returned to `CommandPalette`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchEntryHit {
+    pub id: String,
+    pub title: String,
+    pub slug: String,
+    pub collection: String,
+    pub collection_title: String,
+    pub status: String,
+    pub url: String,
+    pub snippet: Option<String>,
+}
+
+/// Collection search hit returned to `CommandPalette`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchCollectionHit {
+    pub handle: String,
+    pub title: String,
+    pub entry_count: usize,
+    pub route_pattern: Option<String>,
+    pub url: String,
+}
+
+/// Blueprint search hit returned to `CommandPalette`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchBlueprintHit {
+    pub key: String,
+    pub handle: String,
+    pub namespace: String,
+    pub title: String,
+    pub url: String,
+}
+
+/// Asset search hit returned to `CommandPalette`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchAssetHit {
+    pub path: String,
+    pub filename: String,
+    pub dimensions: Option<String>,
+    pub size_label: Option<String>,
+    pub mime: Option<String>,
+    pub thumb_url: Option<String>,
+    pub url: String,
+}
+
+/// Quick action hit returned to `CommandPalette`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchActionHit {
+    pub id: String,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub icon: String,
+    pub shortcut: Option<String>,
+    pub url: String,
+}
+
+/// Grouped JSON payload returned by `GET /cp/api/search?q=...`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CpSearchResponse {
+    pub query: String,
+    pub took_ms: f64,
+    pub entries: Vec<SearchEntryHit>,
+    pub collections: Vec<SearchCollectionHit>,
+    pub blueprints: Vec<SearchBlueprintHit>,
+    pub assets: Vec<SearchAssetHit>,
+    pub actions: Vec<SearchActionHit>,
+}
+
+fn status_slug(status: EntryStatus) -> &'static str {
+    match status {
+        EntryStatus::Draft => "draft",
+        EntryStatus::InReview => "in_review",
+        EntryStatus::Scheduled => "scheduled",
+        EntryStatus::Published => "published",
+        EntryStatus::Archived => "archived",
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{} KB", (bytes + 512) / 1024)
+    } else {
+        #[allow(clippy::cast_precision_loss)]
+        let mb = bytes as f64 / (1024.0 * 1024.0);
+        format!("{mb:.1} MB")
+    }
+}
+
+fn is_previewable_image(mime: Option<&str>, filename: &str) -> bool {
+    if let Some(m) = mime {
+        return matches!(
+            m,
+            "image/jpeg" | "image/png" | "image/webp" | "image/avif" | "image/gif"
+        );
+    }
+    let lower = filename.to_ascii_lowercase();
+    lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".png")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".avif")
+        || lower.ends_with(".gif")
+}
+
+fn extract_query_param(request: &Request) -> String {
+    let raw = request.uri().query().unwrap_or("");
+    for (k, v) in url::form_urlencoded::parse(raw.as_bytes()) {
+        if k == "q" {
+            let trimmed = v.trim();
+            return trimmed.chars().take(MAX_SEARCH_QUERY_CHARS).collect();
+        }
+    }
+    String::new()
+}
+
+/// `GET /cp/api/search?q=...` — authenticated grouped instant search backed by `SqliteFts5Search`.
+pub async fn search(
+    Authenticated(user): Authenticated<User>,
+    state: Inject<AppState>,
+    session: Session,
+    request: Request,
+) -> laravel::Result<Response> {
+    let started = Instant::now();
+    let query = extract_query_param(&request);
+    let query_lower = query.to_ascii_lowercase();
+    let cp_prefix = state.config.brand.cp_prefix.trim_end_matches('/');
+    let active_site = session
+        .get::<String>(ACTIVE_SITE_SESSION_KEY)
+        .filter(|handle| state.config.sites.iter().any(|s| s.handle == *handle))
+        .unwrap_or_else(|| {
+            state
+                .config
+                .default_site()
+                .map_or_else(|| "default".to_owned(), |s| s.handle.clone())
+        });
+
+    let graph = state.content_store.load();
+
+    // 1. Entries via SQLite FTS5 BM25 + Porter stemmer + prefix matching.
+    let mut entries = Vec::new();
+    if !query.is_empty() {
+        let fts = state
+            .search_index()
+            .await
+            .map_err(|err| std::io::Error::other(format!("search index unavailable: {err}")))?;
+        let hits = fts
+            .search(&query, None, Some(&active_site), MAX_ENTRY_HITS)
+            .await
+            .map_err(|err| std::io::Error::other(format!("FTS5 search query failed: {err}")))?;
+
+        for hit in hits {
+            if let Some(entry) = graph.entries_by_id.get(&hit.entry_id) {
+                let col_title = graph
+                    .collections
+                    .get(&entry.collection)
+                    .map_or_else(|| entry.collection.clone(), |c| c.title.clone());
+                let title = entry
+                    .data
+                    .get("title")
+                    .and_then(|v| match v {
+                        FieldValue::String(s) if !s.trim().is_empty() => Some(s.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| hit.title.clone());
+                entries.push(SearchEntryHit {
+                    id: entry.id.clone(),
+                    title,
+                    slug: entry.slug.clone(),
+                    collection: entry.collection.clone(),
+                    collection_title: col_title,
+                    status: status_slug(entry.status).to_owned(),
+                    url: format!("{cp_prefix}/collections/{}/entries/{}", entry.collection, entry.id),
+                    snippet: (!hit.snippet.is_empty()).then_some(hit.snippet),
+                });
+            }
+        }
+    }
+
+    // 2. Collections matching query substring.
+    let mut collections = Vec::new();
+    if !query_lower.is_empty() {
+        let mut matched: Vec<_> = graph
+            .collections
+            .values()
+            .filter(|col| {
+                col.title.to_ascii_lowercase().contains(&query_lower)
+                    || col.handle.to_ascii_lowercase().contains(&query_lower)
+                    || col
+                        .route
+                        .as_deref()
+                        .is_some_and(|r| r.to_ascii_lowercase().contains(&query_lower))
+            })
+            .collect();
+        matched.sort_by(|a, b| a.title.cmp(&b.title));
+
+        for col in matched.into_iter().take(MAX_COLLECTION_HITS) {
+            let entry_count = graph
+                .entries_by_collection
+                .get(&col.handle)
+                .map(|ids| {
+                    ids.iter()
+                        .filter(|id| {
+                            graph
+                                .entries_by_id
+                                .get(*id)
+                                .is_some_and(|e| e.site == active_site)
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            collections.push(SearchCollectionHit {
+                handle: col.handle.clone(),
+                title: col.title.clone(),
+                entry_count,
+                route_pattern: col.route.clone(),
+                url: format!("{cp_prefix}/collections/{}", col.handle),
+            });
+        }
+    }
+
+    // 3. Blueprints (gated by RBAC permission check).
+    let can_blueprints = user.can("blueprints.manage", None).await.unwrap_or(false)
+        || user.can("blueprints.view", None).await.unwrap_or(false);
+    let mut blueprints = Vec::new();
+    if !query_lower.is_empty() && can_blueprints {
+        let mut matched: Vec<_> = graph
+            .blueprints
+            .iter()
+            .filter(|(key, bp)| {
+                bp.title.to_ascii_lowercase().contains(&query_lower)
+                    || bp.handle.to_ascii_lowercase().contains(&query_lower)
+                    || key.to_ascii_lowercase().contains(&query_lower)
+            })
+            .collect();
+        matched.sort_by_key(|(ka, _)| *ka);
+
+        for (key, bp) in matched.into_iter().take(MAX_BLUEPRINT_HITS) {
+            blueprints.push(SearchBlueprintHit {
+                key: key.clone(),
+                handle: bp.handle.clone(),
+                namespace: bp.namespace.clone(),
+                title: bp.title.clone(),
+                url: format!("{cp_prefix}/blueprints/{}/{}", bp.namespace, bp.handle),
+            });
+        }
+    }
+
+    // 4. Assets matching filename, relative path, or alt text (never leaking OS paths).
+    let mut assets = Vec::new();
+    if !query_lower.is_empty()
+        && let Ok(all_assets) = state.media_service.list_folder("", true).await
+    {
+        for item in all_assets {
+            if assets.len() >= MAX_ASSET_HITS {
+                break;
+            }
+            let filename = item
+                .path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&item.path)
+                .to_owned();
+            let alt_matches = item
+                .meta
+                .as_ref()
+                .and_then(|m| m.alt.as_deref())
+                .is_some_and(|alt| alt.to_ascii_lowercase().contains(&query_lower));
+
+            if filename.to_ascii_lowercase().contains(&query_lower)
+                || item.path.to_ascii_lowercase().contains(&query_lower)
+                || alt_matches
+            {
+                let dimensions = item.meta.as_ref().and_then(|m| match (m.width, m.height) {
+                    (Some(w), Some(h)) => Some(format!("{w}×{h}")),
+                    _ => None,
+                });
+                let size_label = item
+                    .meta
+                    .as_ref()
+                    .filter(|m| m.bytes > 0)
+                    .map(|m| format_bytes(m.bytes));
+                let mime = item.meta.as_ref().map(|m| m.mime.clone());
+                let thumb_url = is_previewable_image(mime.as_deref(), &filename)
+                    .then(|| preset_url("thumb", &item.path));
+
+                assets.push(SearchAssetHit {
+                    url: format!(
+                        "{cp_prefix}/assets?select={}",
+                        url::form_urlencoded::byte_serialize(item.path.as_bytes())
+                            .collect::<String>()
+                    ),
+                    path: item.path,
+                    filename,
+                    dimensions,
+                    size_label,
+                    mime,
+                    thumb_url,
+                });
+            }
+        }
+    }
+
+    // 5. Contextual Quick Actions (RBAC-aware).
+    let mut actions = Vec::new();
+    let can_settings = user.can("settings.manage", None).await.unwrap_or(false);
+    let mut all_actions: Vec<SearchActionHit> = Vec::new();
+
+    if !assets.is_empty() || "edit focal point".contains(&query_lower) {
+        all_actions.push(SearchActionHit {
+            id: "edit-focal-point".to_owned(),
+            title: "Edit focal point…".to_owned(),
+            subtitle: Some("Open Assets focal point editor".to_owned()),
+            icon: "crosshair".to_owned(),
+            shortcut: None,
+            url: format!("{cp_prefix}/assets"),
+        });
+    }
+
+    let mut sorted_cols: Vec<_> = graph.collections.values().collect();
+    sorted_cols.sort_by(|a, b| a.title.cmp(&b.title));
+    for (idx, col) in sorted_cols.into_iter().enumerate() {
+        let singular = col.title.strip_suffix('s').unwrap_or(&col.title);
+        all_actions.push(SearchActionHit {
+            id: format!("create-{}", col.handle),
+            title: format!("Create {singular}"),
+            subtitle: Some(format!("New entry in {}", col.title)),
+            icon: "plus".to_owned(),
+            shortcut: (idx == 0).then(|| "⌘N".to_owned()),
+            url: format!("{cp_prefix}/collections/{}/create", col.handle),
+        });
+    }
+
+    all_actions.push(SearchActionHit {
+        id: "open-ai-inbox".to_owned(),
+        title: "Open AI / MCP Inbox".to_owned(),
+        subtitle: Some("Review agent-authored drafts and tool calls".to_owned()),
+        icon: "sparkles".to_owned(),
+        shortcut: Some("G I".to_owned()),
+        url: format!("{cp_prefix}/ai-inbox"),
+    });
+
+    if can_blueprints {
+        all_actions.push(SearchActionHit {
+            id: "open-blueprints".to_owned(),
+            title: "Open Blueprints".to_owned(),
+            subtitle: Some("Manage YAML schemas and fieldsets".to_owned()),
+            icon: "layers".to_owned(),
+            shortcut: None,
+            url: format!("{cp_prefix}/blueprints"),
+        });
+    }
+    if can_settings {
+        all_actions.push(SearchActionHit {
+            id: "open-settings".to_owned(),
+            title: "Open Settings".to_owned(),
+            subtitle: Some("Site, brand, and validation settings".to_owned()),
+            icon: "compass".to_owned(),
+            shortcut: None,
+            url: format!("{cp_prefix}/settings"),
+        });
+    }
+
+    for action in all_actions {
+        if actions.len() >= MAX_ACTION_HITS {
+            break;
+        }
+        let matches_query = query_lower.is_empty()
+            || action.title.to_ascii_lowercase().contains(&query_lower)
+            || action
+                .subtitle
+                .as_deref()
+                .is_some_and(|sub| sub.to_ascii_lowercase().contains(&query_lower))
+            || action.id.starts_with("create-") && actions.len() < 2;
+        if matches_query {
+            actions.push(action);
+        }
+    }
+
+    let took_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let payload = CpSearchResponse {
+        query,
+        took_ms,
+        entries,
+        collections,
+        blueprints,
+        assets,
+        actions,
+    };
+
+    let mut response = Json(payload).into_response();
+    response.headers_mut().insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    response.headers_mut().insert(
+        X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    Ok(response)
+}

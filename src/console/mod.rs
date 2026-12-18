@@ -4,6 +4,7 @@ pub mod init;
 pub mod mcp;
 pub mod skills;
 pub mod token;
+pub mod user;
 pub mod validate;
 
 pub use init::InitCommand;
@@ -13,4 +14,5 @@ pub use mcp::{
 };
 pub use skills::SkillsSyncCommand;
 pub use token::TokenCreateCommand;
+pub use user::UserCreateCommand;
 pub use validate::{ValidateCommand, ValidateCommandReport, run_workspace_validation};

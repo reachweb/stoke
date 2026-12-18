@@ -1,4 +1,6 @@
+use app::models::User;
 use laravel::Application;
+use laravel::model::create;
 use laravel::testing::MakesHttpRequests;
 
 #[laravel::test]
@@ -54,8 +56,27 @@ async fn public_root_is_stateless_and_excludes_inertia(app: Application) {
 }
 
 #[laravel::test]
-async fn cp_route_serves_inertia_html_and_json(app: Application) {
-    let initial = app.get("/cp").await;
+async fn cp_route_serves_inertia_html_and_json(app: Application) -> laravel::Result<()> {
+    // Unauthenticated `/cp` fails closed and redirects to `/cp/login`.
+    let guest = app.get("/cp").await;
+    guest.assert_redirect();
+    assert!(
+        guest
+            .header("location")
+            .unwrap_or_default()
+            .ends_with("/cp/login"),
+        "expected unauthenticated /cp to redirect to /cp/login"
+    );
+
+    let admin = create!(User {
+        name: "Smoke Admin",
+        email: "smoke-admin@stoke.test",
+        password: "SmokeAdminPassword2026!",
+        is_super_admin: true,
+    })
+    .await?;
+
+    let initial = app.get("/cp").acting_as(&admin).await;
     initial.assert_ok();
     let page = initial.assert_inertia();
     page.component("Dashboard");
@@ -69,6 +90,7 @@ async fn cp_route_serves_inertia_html_and_json(app: Application) {
 
     let xhr = app
         .get("/cp")
+        .acting_as(&admin)
         .header("X-Inertia", "true")
         .header("X-Inertia-Version", &version)
         .await;
@@ -76,4 +98,6 @@ async fn cp_route_serves_inertia_html_and_json(app: Application) {
         .assert_header("X-Inertia", "true")
         .assert_json_path("component", "Dashboard")
         .assert_json_path("props.brand.name", "Stoke");
+
+    Ok(())
 }

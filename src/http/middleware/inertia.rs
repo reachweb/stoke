@@ -4,38 +4,100 @@
 //! public site delivery and `/mcp` remain zero-Inertia and zero-session.
 
 use laravel::http::Request;
-use laravel::inertia::{self, Props, RootPage, props};
+use laravel::inertia::{self, Props, RootPage};
 use laravel::view::Html;
-use serde::Serialize;
-use stoke_core::config::{BrandConfig, StokeConfig};
 
-use crate::state::AppState;
+pub use crate::http::handlers::cp::shared::SharedBrand;
+use crate::http::handlers::cp::shared::build_shared_props;
 
-/// Control Panel branding metadata shared with every Inertia page as `props.brand`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SharedBrand {
-    /// Display name shown in the Control Panel header and navigation.
-    pub name: String,
-    /// Primary brand accent hex color (`#RGB` or `#RRGGBB`).
-    pub accent_hex: String,
-    /// URL mount prefix for Control Panel routes (e.g., `"/cp"`).
-    pub cp_prefix: String,
+/// Default Stoke Ember light-mode RGB (`#C84E1D`). When `brand.accent_hex` matches this value,
+/// we omit inline CSS overrides so `resources/css/app.css`'s calibrated light (`#C84E1D`) and
+/// dark (`#F07542`) ember tokens remain active.
+const DEFAULT_ACCENT_RGB: (u8, u8, u8) = (200, 78, 29);
+
+/// Strictly parses a `#RGB` or `#RRGGBB` CSS hex color into `(r, g, b)` bytes.
+///
+/// Rejects every other input (whitespace-only, named colors, CSS functions, `;`, `}`, `<`, etc.)
+/// so downstream CSS generation is mathematically immune to CSS/HTML injection.
+#[must_use]
+pub fn parse_strict_hex_rgb(raw: &str) -> Option<(u8, u8, u8)> {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix('#')?;
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+
+    match hex.len() {
+        3 => {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()?;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()?;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()?;
+            Some((r * 17, g * 17, b * 17))
+        }
+        6 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            Some((r, g, b))
+        }
+        _ => None,
+    }
 }
 
-impl From<&BrandConfig> for SharedBrand {
-    fn from(brand: &BrandConfig) -> Self {
-        Self {
-            name: brand.name.clone(),
-            accent_hex: brand.accent_hex.clone(),
-            cp_prefix: brand.cp_prefix.clone(),
-        }
+fn srgb_channel_to_linear(channel: u8) -> f64 {
+    let normalized = f64::from(channel) / 255.0;
+    if normalized <= 0.03928 {
+        normalized / 12.92
+    } else {
+        ((normalized + 0.055) / 1.055).powf(2.4)
     }
+}
+
+fn relative_luminance(r: u8, g: u8, b: u8) -> f64 {
+    0.2126 * srgb_channel_to_linear(r)
+        + 0.7152 * srgb_channel_to_linear(g)
+        + 0.0722 * srgb_channel_to_linear(b)
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn scale_channel(channel: u8, factor: f64) -> u8 {
+    (f64::from(channel) * factor).round().clamp(0.0, 255.0) as u8
+}
+
+/// Builds a server-side first-byte CSS custom property override block for a custom white-label
+/// `brand.accent_hex`, validated strictly via [`parse_strict_hex_rgb`].
+///
+/// Returns `None` if `accent_hex` is invalid or matches the default Stoke Ember (`#C84E1D`).
+/// Every byte emitted in the returned CSS is formatted exclusively from parsed `u8` RGB channels.
+#[must_use]
+pub fn build_brand_accent_css(accent_hex: &str) -> Option<String> {
+    let (r, g, b) = parse_strict_hex_rgb(accent_hex)?;
+    if (r, g, b) == DEFAULT_ACCENT_RGB {
+        return None;
+    }
+
+    let hr = scale_channel(r, 0.85);
+    let hg = scale_channel(g, 0.85);
+    let hb = scale_channel(b, 0.85);
+
+    let lum = relative_luminance(r, g, b);
+    let white_contrast = (1.0 + 0.05) / (lum + 0.05);
+    let dark_contrast = (lum + 0.05) / (0.0033 + 0.05);
+    let on_accent = if white_contrast >= dark_contrast {
+        "#FFFFFF"
+    } else {
+        "#0C0C0E"
+    };
+
+    Some(format!(
+        ":root,.dark{{--accent-primary:#{r:02X}{g:02X}{b:02X};--accent-primary-hover:#{hr:02X}{hg:02X}{hb:02X};--accent-soft:rgb({r} {g} {b} / 0.12);--border-focus:#{r:02X}{g:02X}{b:02X};--fg-on-accent:{on_accent};}}"
+    ))
 }
 
 /// Handles Inertia v3 requests for the Stoke Control Panel.
 ///
-/// - Renders `resources/views/app.html` as the root document on initial visits.
+/// - Renders `resources/views/app.html` as the root document on initial visits, injecting a
+///   CSP-nonce-protected `<style id="stoke-brand-accent">` when a custom `brand.accent_hex` is set.
 /// - Delegates asset versioning (`None`) to `laravel-rust`'s built-in Vite manifest hash
 ///   (`public/build/.vite/manifest.json` or `public/build/manifest.json`).
 /// - Shares Control Panel `brand` (`name`, `accentHex`, `cpPrefix`) resolved from
@@ -43,23 +105,20 @@ impl From<&BrandConfig> for SharedBrand {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HandleInertiaRequests;
 
-impl HandleInertiaRequests {
-    async fn resolve_brand() -> SharedBrand {
-        if let Ok(config) = laravel::resolve::<StokeConfig>().await {
-            return SharedBrand::from(&config.brand);
-        }
-
-        if let Ok(state) = laravel::resolve::<AppState>().await {
-            return SharedBrand::from(&state.config.brand);
-        }
-
-        SharedBrand::from(&StokeConfig::default().brand)
-    }
-}
-
 impl inertia::Middleware for HandleInertiaRequests {
     fn root_view(&self, page: &RootPage<'_>) -> laravel::Result<Html> {
-        page.view("app").render()
+        let accent_hex = page
+            .page()
+            .props
+            .get("brand")
+            .and_then(|brand| brand.get("accentHex"))
+            .and_then(serde_json::Value::as_str);
+
+        let mut view = page.view("app");
+        if let Some(css) = accent_hex.and_then(build_brand_accent_css) {
+            view = view.with_html("brand_accent_css", Html::raw(css));
+        }
+        view.render()
     }
 
     /// Returning `None` delegates asset versioning to `laravel::inertia`'s Vite manifest hash
@@ -68,11 +127,59 @@ impl inertia::Middleware for HandleInertiaRequests {
         None
     }
 
-    async fn share(&self, _request: &Request) -> laravel::Result<Props> {
-        let brand = Self::resolve_brand().await;
+    fn configure(&self, config: inertia::Config) -> inertia::Config {
+        config.encrypt_history(true)
+    }
 
-        Ok(props! {
-            brand,
-        })
+    async fn share(&self, request: &Request) -> laravel::Result<Props> {
+        build_shared_props(request).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_brand_accent_css, parse_strict_hex_rgb};
+
+    #[test]
+    fn parse_strict_hex_rgb_accepts_valid_3_and_6_digit_hex_and_rejects_injections() {
+        assert_eq!(parse_strict_hex_rgb("#C84E1D"), Some((200, 78, 29)));
+        assert_eq!(parse_strict_hex_rgb(" #0f766e "), Some((15, 118, 110)));
+        assert_eq!(parse_strict_hex_rgb("#abc"), Some((170, 187, 204)));
+
+        // CSS / HTML injection attempts must be strictly rejected.
+        for malicious in [
+            "",
+            "red",
+            "#12345",
+            "#1234567",
+            "#C84E1D; } </style><script>alert(1)</script>",
+            "expression(alert(1))",
+            "rgb(200, 78, 29)",
+            "#GGGGGG",
+            "#123\n}",
+        ] {
+            assert_eq!(
+                parse_strict_hex_rgb(malicious),
+                None,
+                "expected `{malicious}` to be rejected"
+            );
+            assert_eq!(build_brand_accent_css(malicious), None);
+        }
+    }
+
+    #[test]
+    fn build_brand_accent_css_skips_default_and_formats_custom_colors_safely() {
+        assert_eq!(build_brand_accent_css("#C84E1D"), None);
+        assert_eq!(build_brand_accent_css("#c84e1d"), None);
+
+        let dark_accent_css = build_brand_accent_css("#0F766E").expect("custom accent CSS");
+        assert!(dark_accent_css.contains("--accent-primary:#0F766E;"));
+        assert!(dark_accent_css.contains("--border-focus:#0F766E;"));
+        assert!(dark_accent_css.contains("--fg-on-accent:#FFFFFF;"));
+        assert!(!dark_accent_css.contains('<'));
+
+        let bright_accent_css = build_brand_accent_css("#FBBF24").expect("bright accent CSS");
+        assert!(bright_accent_css.contains("--accent-primary:#FBBF24;"));
+        assert!(bright_accent_css.contains("--fg-on-accent:#0C0C0E;"));
     }
 }

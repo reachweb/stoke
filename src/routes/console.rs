@@ -3,7 +3,8 @@
 use laravel::console::Commands;
 
 use crate::console::{
-    InitCommand, McpCommand, SkillsSyncCommand, TokenCreateCommand, ValidateCommand,
+    InitCommand, McpCommand, SkillsSyncCommand, TokenCreateCommand, UserCreateCommand,
+    ValidateCommand,
 };
 
 /// Registers Stoke CLI console commands with the `laravel-rust` command registry.
@@ -13,4 +14,5 @@ pub fn register(commands: &mut Commands) {
     commands.add::<McpCommand>();
     commands.add::<TokenCreateCommand>();
     commands.add::<SkillsSyncCommand>();
+    commands.add::<UserCreateCommand>();
 }
