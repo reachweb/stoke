@@ -824,10 +824,18 @@ impl Middleware for McpBearerAuth {
         let token_id = token_row.id;
         if auth_state.should_touch_last_used(token_id) {
             let now_ts = laravel::now().timestamp();
-            let _ = update!(token_row {
+            if let Err(err) = update!(token_row {
                 last_used_at: Some(now_ts),
             })
-            .await;
+            .await
+            {
+                tracing::warn!(
+                    target: "stoke::mcp::http",
+                    token_id,
+                    error = %err,
+                    "failed to update mcp_tokens.last_used_at"
+                );
+            }
         }
 
         // 9. Attach verified McpCallerContext to request extensions for StokeMcpServer.

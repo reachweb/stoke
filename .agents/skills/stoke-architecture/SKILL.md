@@ -123,7 +123,7 @@ mcp:
 | `stoke init [--name "..."] [--preset minimal\|editorial\|agency] [--force] [--path <dir>]` | Scaffold starter config, blueprints, content, Zero-JS templates, `.mcp.json`, `AGENTS.md`, `CLAUDE.md`, and skills, then auto-run `stoke validate`. |
 | `stoke validate [--strict] [--json] [--skip-links] [--path <dir>]` | Validate YAML syntax, Blueprints, content, templates, partials, relations, assets, and rendered links/alt text. Exits `0` on pass, `1` on failure. |
 | `stoke mcp [--read-only] [--draft-only]` | Start the embedded `rmcp` server over `stdio` (all logs routed strictly to `stderr`; `stdout` carries only JSON-RPC). |
-| `stoke token:create --name "<name>" --scopes "<csv>" [--draft-only] [--rate-limit <rpm>] [--expires-days <n>]` | Mint a scoped Personal Access Token (`stoke_pat_...`) for Streamable HTTP `/mcp`; prints plaintext once to `stdout`. |
+| `stoke token:create --name "<name>" --scopes "<csv>" [--draft-only] [--rate-limit-rpm <rpm>] [--expires-in-days <n>] [--json]` | Mint a scoped Personal Access Token (`stoke_pat_...`) for Streamable HTTP `/mcp`; prints plaintext once to `stdout`. |
 | `stoke skills:sync [--check] [--path <dir>]` | Refresh the 6 Stoke-managed `.agents/skills/stoke-*/SKILL.md` files from the binary after upgrades. |
 | `laravel dev` | Run the local Rust web server and Vite dev server together. |
 

@@ -365,7 +365,9 @@ impl ServerHandler for StokeMcpServer {
             rec.target_path = Some(request.uri.clone());
             rec.diff_summary = Some(err.message.to_string());
             rec.duration_ms = i64::try_from(start.elapsed().as_millis()).ok();
-            let _ = self.audit_sink.record(rec).await;
+            if let Err(audit_err) = self.audit_sink.record(rec).await {
+                tracing::warn!(target: "stoke::mcp::audit", error = %audit_err, "failed to persist MCP resource audit record");
+            }
             return Err(err);
         }
 
@@ -374,7 +376,9 @@ impl ServerHandler for StokeMcpServer {
                 let mut rec = McpAuditRecord::for_caller(&caller, "mcp.resource.read", "ok");
                 rec.target_path = Some(request.uri);
                 rec.duration_ms = i64::try_from(start.elapsed().as_millis()).ok();
-                let _ = self.audit_sink.record(rec).await;
+                if let Err(audit_err) = self.audit_sink.record(rec).await {
+                    tracing::warn!(target: "stoke::mcp::audit", error = %audit_err, "failed to persist MCP resource audit record");
+                }
                 Ok(result.into())
             }
             Err(err) => {
@@ -382,7 +386,9 @@ impl ServerHandler for StokeMcpServer {
                 rec.target_path = Some(request.uri);
                 rec.diff_summary = Some(err.message.to_string());
                 rec.duration_ms = i64::try_from(start.elapsed().as_millis()).ok();
-                let _ = self.audit_sink.record(rec).await;
+                if let Err(audit_err) = self.audit_sink.record(rec).await {
+                    tracing::warn!(target: "stoke::mcp::audit", error = %audit_err, "failed to persist MCP resource audit record");
+                }
                 Err(err)
             }
         }

@@ -25,6 +25,7 @@ use stoke_core::schema::{
     FieldType, FieldValue, Fieldset, SectionPlacement, compile_blueprint_to_json_schema,
 };
 use stoke_core::store::{ContentGraph, UpsertEntryInput};
+use stoke_templates::validate_template_name;
 
 use crate::auth::{EditorialReviewRequest, McpScope};
 use crate::error::{McpErrorDetail, McpToolError};
@@ -330,9 +331,28 @@ impl StokeMcpServer {
                         .as_deref()
                         .unwrap_or(&format!("{handle}/show.html")),
                 );
+                if let Err(reason) = validate_template_name(&template) {
+                    return Err(McpToolError::path_traversal_blocked(format!(
+                        "Unsafe collection template '{template}': {reason}"
+                    )));
+                }
                 let layout = normalize_template_path_hint(
                     params.layout.as_deref().unwrap_or("layouts/base.html"),
                 );
+                if let Err(reason) = validate_template_name(&layout) {
+                    return Err(McpToolError::path_traversal_blocked(format!(
+                        "Unsafe collection layout '{layout}': {reason}"
+                    )));
+                }
+
+                // Pre-validate `default_blueprint` before writing `collection.yaml` so malformed
+                // or path-traversal blueprint keys can never leave partial state on disk.
+                let (bp_namespace_raw, bp_handle_raw) =
+                    split_blueprint_key(&default_blueprint, handle);
+                let validated_bp_namespace =
+                    normalize_and_validate_namespace(&bp_namespace_raw)?;
+                validate_safe_snake_handle("blueprint", "default_blueprint", &bp_handle_raw)?;
+                let default_blueprint = format!("{validated_bp_namespace}/{bp_handle_raw}");
 
                 let sort_field = params
                     .sort_field
@@ -368,14 +388,14 @@ impl StokeMcpServer {
                 };
 
                 let config_rel = format!("content/collections/{handle}/collection.yaml");
-                let before_hash = read_file_blake3(self.content_store().root(), &config_rel);
+                let before_hash = read_file_blake3(self.content_store().root(), &config_rel).await;
 
                 self.content_store()
                     .save_collection(config, None)
                     .await
                     .map_err(|err| map_store_error(err, None))?;
 
-                let after_hash = read_file_blake3(self.content_store().root(), &config_rel);
+                let after_hash = read_file_blake3(self.content_store().root(), &config_rel).await;
 
                 // Ensure optional structured tree file exists when `structured: true`.
                 let mut tree_path: Option<String> = None;
@@ -500,7 +520,7 @@ impl StokeMcpServer {
                         ))
                     })?;
 
-                let before_hash = read_file_blake3(self.content_store().root(), &rel_path);
+                let before_hash = read_file_blake3(self.content_store().root(), &rel_path).await;
                 if !params.overwrite
                     && params.expected_etag.is_none()
                     && safe_path.as_path().exists()
@@ -535,7 +555,8 @@ impl StokeMcpServer {
                     )
                     .map_err(|err| map_blueprint_error(err, Some(&schema_key)))?;
 
-                    let after_hash = read_file_blake3(self.content_store().root(), &rel_path);
+                    let after_hash =
+                        read_file_blake3(self.content_store().root(), &rel_path).await;
                     return ToolOutcome::json(&json!({
                         "key": schema_key,
                         "path": rel_path,
@@ -576,7 +597,7 @@ impl StokeMcpServer {
                 )
                 .map_err(|err| map_blueprint_error(err, Some(&schema_key)))?;
 
-                let after_hash = read_file_blake3(self.content_store().root(), &rel_path);
+                let after_hash = read_file_blake3(self.content_store().root(), &rel_path).await;
                 ToolOutcome::json(&json!({
                     "key": schema_key,
                     "path": rel_path,
@@ -1454,10 +1475,21 @@ fn is_safe_nav_url(url: &str) -> bool {
         || lower.starts_with("tel:")
 }
 
-fn read_file_blake3(root: &std::path::Path, rel: &str) -> Option<String> {
+async fn read_file_blake3(root: &std::path::Path, rel: &str) -> Option<String> {
+    const MAX_HASH_BYTES: u64 = 4 * 1024 * 1024;
     let safe = SafePath::resolve(root, rel).ok()?;
-    let bytes = std::fs::read(safe.as_path()).ok()?;
-    Some(blake3::hash(&bytes).to_hex().to_string())
+    let path = safe.as_path().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let meta = std::fs::metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() > MAX_HASH_BYTES {
+            return None;
+        }
+        let bytes = std::fs::read(&path).ok()?;
+        Some(blake3::hash(&bytes).to_hex().to_string())
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[cfg(test)]
@@ -1892,6 +1924,45 @@ mod tests {
         assert_eq!(resp["status"], "in_review");
         assert_eq!(resp["policy_downgraded_to_draft"], true);
         assert_eq!(fx.review_sink.snapshot()[0].author_id, Some(3));
+
+        // Path traversal in collection template / default_blueprint must fail before touching disk.
+        let (is_err, bad_tpl) = call_tool_via_mcp(
+            fx.server.clone(),
+            "create_collection",
+            json!({
+                "handle": "evil_tpl",
+                "title": "Evil Template",
+                "template": "../outside.html"
+            }),
+        )
+        .await;
+        assert!(is_err);
+        assert_eq!(bad_tpl["error"]["code"], PATH_TRAVERSAL_BLOCKED);
+        assert!(
+            !fx.dir
+                .path()
+                .join("content/collections/evil_tpl/collection.yaml")
+                .exists()
+        );
+
+        let (is_err, bad_bp) = call_tool_via_mcp(
+            fx.server.clone(),
+            "create_collection",
+            json!({
+                "handle": "evil_bp",
+                "title": "Evil Blueprint",
+                "default_blueprint": "../../etc/passwd"
+            }),
+        )
+        .await;
+        assert!(is_err);
+        assert_eq!(bad_bp["error"]["code"], PATH_TRAVERSAL_BLOCKED);
+        assert!(
+            !fx.dir
+                .path()
+                .join("content/collections/evil_bp/collection.yaml")
+                .exists()
+        );
 
         // Schema tool blocked for writer-only caller lacking `mcp:schema`.
         let (is_err, denied) = call_tool_via_mcp(

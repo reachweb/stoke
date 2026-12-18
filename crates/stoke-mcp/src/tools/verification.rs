@@ -279,11 +279,11 @@ impl StokeMcpServer {
                     .ok_or_else(|| McpToolError::not_found(format!("Site '{site_handle}' not found.")))?;
                 let host = extract_host_from_url(&site_cfg.url);
 
-                let normalized_uri = if raw_uri.starts_with('/') {
-                    raw_uri.to_owned()
-                } else {
-                    format!("/{raw_uri}")
-                };
+                let normalized_uri = apply_site_url_prefix(
+                    raw_uri,
+                    params.site.is_some(),
+                    &site_cfg.url_prefix,
+                );
 
                 let max_html_bytes = params
                     .max_html_bytes
@@ -530,6 +530,40 @@ fn render_preview_sync(
     }))
 }
 
+fn apply_site_url_prefix(raw_uri: &str, explicit_site: bool, site_url_prefix: &str) -> String {
+    let normalized = if raw_uri.starts_with('/') {
+        raw_uri.to_owned()
+    } else {
+        format!("/{raw_uri}")
+    };
+    if !explicit_site {
+        return normalized;
+    }
+
+    let prefix = format!("/{}", site_url_prefix.trim().trim_matches('/'));
+    if prefix == "/" {
+        return normalized;
+    }
+
+    let (path_only, query_suffix) = match normalized.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (normalized.as_str(), None),
+    };
+    if path_only == prefix || path_only.starts_with(&format!("{prefix}/")) {
+        return normalized;
+    }
+
+    let prefixed_path = if path_only == "/" {
+        prefix
+    } else {
+        format!("{prefix}{path_only}")
+    };
+    match query_suffix {
+        Some(q) => format!("{prefixed_path}?{q}"),
+        None => prefixed_path,
+    }
+}
+
 fn extract_host_from_url(raw_url: &str) -> String {
     Url::parse(raw_url.trim())
         .ok()
@@ -719,6 +753,20 @@ mod tests {
         assert!(!is_err);
         assert_eq!(trunc["truncated"], true);
         assert!(trunc["html"].as_str().unwrap().len() <= 256);
+    }
+
+    #[test]
+    fn apply_site_url_prefix_handles_multisite_prefixes_and_queries() {
+        use super::apply_site_url_prefix;
+        assert_eq!(apply_site_url_prefix("/about", true, "/fr"), "/fr/about");
+        assert_eq!(apply_site_url_prefix("/", true, "/fr"), "/fr");
+        assert_eq!(
+            apply_site_url_prefix("/about?ref=nav", true, "/fr"),
+            "/fr/about?ref=nav"
+        );
+        assert_eq!(apply_site_url_prefix("/fr/about", true, "/fr"), "/fr/about");
+        assert_eq!(apply_site_url_prefix("/about", false, "/fr"), "/about");
+        assert_eq!(apply_site_url_prefix("/about", true, "/"), "/about");
     }
 
     #[tokio::test]

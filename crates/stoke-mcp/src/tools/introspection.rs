@@ -8,6 +8,7 @@
 //! - `list_assets`
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use chrono::Utc;
 use rmcp::handler::server::wrapper::Parameters;
@@ -409,8 +410,16 @@ impl StokeMcpServer {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpToolError> {
         self.execute_tool(&context, "get_site_map", McpScope::Read, move |_| async move {
-            let payload =
-                build_site_map_json(self.content_store(), self.templates(), params.include_drafts);
+            let store = Arc::clone(self.content_store());
+            let templates = Arc::clone(self.templates());
+            let include_drafts = params.include_drafts;
+            let payload = tokio::task::spawn_blocking(move || {
+                build_site_map_json(&store, &templates, include_drafts)
+            })
+            .await
+            .map_err(|err| {
+                McpToolError::internal_error(format!("Site map task panicked: {err}"))
+            })?;
             Ok(ToolOutcome {
                 payload,
                 target_path: Some("stoke://site/map".to_owned()),

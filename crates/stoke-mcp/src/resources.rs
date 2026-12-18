@@ -86,7 +86,13 @@ pub async fn read_resource(
 ) -> Result<ReadResourceResult, ErrorData> {
     let trimmed = uri.trim();
     if trimmed == "stoke://site/map" {
-        let payload = build_site_map_json(server.content_store(), server.templates(), true);
+        let store = Arc::clone(server.content_store());
+        let templates = Arc::clone(server.templates());
+        let payload = tokio::task::spawn_blocking(move || {
+            build_site_map_json(&store, &templates, true)
+        })
+        .await
+        .map_err(|err| ErrorData::internal_error(format!("Site map task panicked: {err}"), None))?;
         let text = serde_json::to_string_pretty(&payload)
             .map_err(|err| ErrorData::internal_error(format!("JSON serialization failed: {err}"), None))?;
         return Ok(ReadResourceResult::new(vec![
@@ -107,15 +113,15 @@ pub async fn read_resource(
         if let Some(schema_key) = bp_rest.strip_suffix("/schema.json") {
             return read_blueprint_json_schema_resource(server, trimmed, schema_key);
         }
-        return read_blueprint_yaml_resource(server, trimmed, bp_rest);
+        return read_blueprint_yaml_resource(server, trimmed, bp_rest).await;
     }
 
     if let Some(content_rest) = trimmed.strip_prefix("stoke://content/") {
-        return read_content_entry_resource(server, trimmed, content_rest);
+        return read_content_entry_resource(server, trimmed, content_rest).await;
     }
 
     if let Some(tpl_path) = trimmed.strip_prefix("stoke://templates/") {
-        return read_template_resource(server, trimmed, tpl_path);
+        return read_template_resource(server, trimmed, tpl_path).await;
     }
 
     Err(ErrorData::resource_not_found(
@@ -180,7 +186,7 @@ fn read_blueprint_json_schema_resource(
     ]))
 }
 
-fn read_blueprint_yaml_resource(
+async fn read_blueprint_yaml_resource(
     server: &StokeMcpServer,
     full_uri: &str,
     raw_key: &str,
@@ -215,7 +221,7 @@ fn read_blueprint_yaml_resource(
         (format!("blueprints/{key}.yaml"), yaml)
     };
 
-    let yaml_text = match read_capped_safe_utf8(server.content_store().root(), &disk_rel) {
+    let yaml_text = match read_capped_safe_utf8(server.content_store().root(), &disk_rel).await {
         Ok(Some(raw)) => raw,
         Ok(None) => fallback_yaml.ok_or_else(|| {
             ErrorData::resource_not_found(format!("Blueprint file '{disk_rel}' not found."), None)
@@ -228,7 +234,7 @@ fn read_blueprint_yaml_resource(
     ]))
 }
 
-fn read_content_entry_resource(
+async fn read_content_entry_resource(
     server: &StokeMcpServer,
     full_uri: &str,
     rest: &str,
@@ -271,7 +277,8 @@ fn read_content_entry_resource(
         })?;
 
     let rel_path = posix_path(&entry.source_path);
-    let raw = read_capped_safe_utf8(server.content_store().root(), &rel_path)?
+    let raw = read_capped_safe_utf8(server.content_store().root(), &rel_path)
+        .await?
         .ok_or_else(|| {
             ErrorData::resource_not_found(
                 format!("Entry source file '{rel_path}' could not be read."),
@@ -290,7 +297,7 @@ fn read_content_entry_resource(
     ]))
 }
 
-fn read_template_resource(
+async fn read_template_resource(
     server: &StokeMcpServer,
     full_uri: &str,
     rel_path: &str,
@@ -302,7 +309,8 @@ fn read_template_resource(
         ));
     }
 
-    let raw = read_capped_safe_utf8(server.templates().templates_root(), rel_path)?
+    let raw = read_capped_safe_utf8(server.templates().templates_root(), rel_path)
+        .await?
         .ok_or_else(|| {
             ErrorData::resource_not_found(
                 format!("Template 'templates/{rel_path}' not found."),
@@ -334,7 +342,17 @@ fn reject_unsafe_uri_path(segment_path: &str, full_uri: &str) -> Result<(), Erro
     Ok(())
 }
 
-fn read_capped_safe_utf8(root: &Path, rel_path: &str) -> Result<Option<String>, ErrorData> {
+async fn read_capped_safe_utf8(root: &Path, rel_path: &str) -> Result<Option<String>, ErrorData> {
+    let root_owned = root.to_path_buf();
+    let rel_owned = rel_path.to_owned();
+    tokio::task::spawn_blocking(move || read_capped_safe_utf8_sync(&root_owned, &rel_owned))
+        .await
+        .map_err(|err| {
+            ErrorData::internal_error(format!("Resource read task panicked: {err}"), None)
+        })?
+}
+
+fn read_capped_safe_utf8_sync(root: &Path, rel_path: &str) -> Result<Option<String>, ErrorData> {
     let safe = SafePath::resolve(root, rel_path).map_err(|err| {
         ErrorData::invalid_params(format!("Unsafe resource path '{rel_path}': {err}"), None)
     })?;
