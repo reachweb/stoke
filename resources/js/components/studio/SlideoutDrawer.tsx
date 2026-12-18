@@ -163,6 +163,9 @@ function EntrySlideoutBody({
 
     const submitSave = React.useCallback(async (): Promise<boolean> => {
         if (!payload || !layer.jsonUrl || saving) return false;
+        if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('stoke:flush-editors'));
+        }
         let succeeded = false;
 
         await form.handleSubmit(async (validValues) => {

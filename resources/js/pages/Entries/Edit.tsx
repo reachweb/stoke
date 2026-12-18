@@ -226,7 +226,8 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                         f.handle === 'body' ||
                         f.handle === 'content' ||
                         f.type === 'markdown' ||
-                        f.type === 'bard',
+                        f.type === 'bard' ||
+                        f.type === 'replicator',
                 ),
             ),
         [mainSections],
@@ -412,6 +413,9 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
     const submitEntry = React.useCallback(
         (overrideStatus?: string): Promise<boolean> => {
             if (saving) return Promise.resolve(false);
+            if (typeof window !== 'undefined') {
+                window.dispatchEvent(new CustomEvent('stoke:flush-editors'));
+            }
 
             return new Promise<boolean>((resolve) => {
                 void form.handleSubmit(
@@ -1028,6 +1032,12 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
         );
     };
 
+    const activeMainSection =
+        mainSections.find((s) => s.key === activeTab) ?? mainSections[0] ?? null;
+    const isWideBuilderCanvas = Boolean(
+        activeMainSection?.fields.some((f) => f.type === 'replicator'),
+    );
+
     const promotedTitleError = promotedTitleField
         ? getErrorMessageAtPath(form.formState.errors, `data.${promotedTitleField.handle}`)
         : undefined;
@@ -1365,7 +1375,12 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                                 void submitEntry();
                             }}
                             noValidate
-                            className="mx-auto w-full max-w-[var(--editor-prose-max)] space-y-6"
+                            className={cn(
+                                'mx-auto w-full space-y-6',
+                                isWideBuilderCanvas
+                                    ? 'max-w-[880px]'
+                                    : 'max-w-[var(--editor-prose-max)]',
+                            )}
                         >
                             {/* Primary Section Eyebrow + Borderless Display Title (`frame:8b0s8m1xx1`, `dgj56fw6qs`) */}
                             {promotedTitleField &&

@@ -37,4 +37,23 @@ if (typeof window !== 'undefined') {
     if (!Element.prototype.releasePointerCapture) {
         Element.prototype.releasePointerCapture = () => {};
     }
+
+    // ProseMirror / TipTap v3 & Floating UI geometry shims for jsdom.
+    if (typeof Range !== 'undefined') {
+        if (!Range.prototype.getClientRects) {
+            Range.prototype.getClientRects = () =>
+                ({
+                    length: 0,
+                    item: () => null,
+                    [Symbol.iterator]: function* () {},
+                }) as unknown as DOMRectList;
+        }
+        if (!Range.prototype.getBoundingClientRect) {
+            Range.prototype.getBoundingClientRect = () => new DOMRect(0, 0, 0, 0);
+        }
+    }
+
+    if (typeof document !== 'undefined' && !document.elementFromPoint) {
+        document.elementFromPoint = () => null;
+    }
 }

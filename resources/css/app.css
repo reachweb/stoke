@@ -315,3 +315,195 @@
     --default-transition-duration: 0ms;
   }
 }
+
+/* ============================================================================
+   TIPTAP v3 / BARD EDITORIAL PROSE TYPOGRAPHY (Layer 2/3 Semantic Tokens Only)
+   ============================================================================ */
+.stoke-bard-prose {
+  color: var(--fg-primary);
+  font-family: var(--p-font-sans);
+  font-size: 0.96875rem;
+  line-height: 1.7;
+  caret-color: var(--accent-primary);
+}
+
+.stoke-bard-prose ::selection {
+  background-color: var(--accent-soft);
+  color: var(--fg-primary);
+}
+
+.stoke-bard-prose > * + * {
+  margin-top: 0.9rem;
+}
+
+.stoke-bard-prose h1 {
+  font-size: 1.625rem;
+  font-weight: 700;
+  line-height: 1.25;
+  letter-spacing: -0.02em;
+  margin-top: 1.75rem;
+}
+
+.stoke-bard-prose h2 {
+  font-size: 1.3125rem;
+  font-weight: 650;
+  line-height: 1.3;
+  letter-spacing: -0.015em;
+  margin-top: 1.5rem;
+}
+
+.stoke-bard-prose h3 {
+  font-size: 1.09375rem;
+  font-weight: 600;
+  line-height: 1.35;
+  margin-top: 1.25rem;
+}
+
+.stoke-bard-prose h4 {
+  font-size: 0.96875rem;
+  font-weight: 600;
+  line-height: 1.4;
+  margin-top: 1rem;
+}
+
+.stoke-bard-prose a {
+  color: var(--fg-primary);
+  font-weight: 550;
+  text-decoration: underline;
+  text-decoration-color: var(--border-strong);
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1.5px;
+}
+
+.stoke-bard-prose a:hover {
+  color: var(--accent-primary);
+  text-decoration-color: var(--accent-primary);
+}
+
+.stoke-bard-prose code {
+  font-family: var(--p-font-mono);
+  font-size: 0.8125rem;
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--p-radius-sm);
+  padding: 0.1rem 0.375rem;
+  color: var(--fg-primary);
+}
+
+.stoke-bard-prose pre {
+  font-family: var(--p-font-mono);
+  font-size: 0.8125rem;
+  line-height: 1.6;
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--p-radius-md);
+  padding: 0.875rem 1rem;
+  overflow-x: auto;
+}
+
+.stoke-bard-prose pre code {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  font-size: inherit;
+}
+
+.stoke-bard-prose blockquote {
+  border-left: 3px solid var(--accent-primary);
+  padding-left: 1rem;
+  color: var(--fg-secondary);
+  font-style: italic;
+}
+
+.stoke-bard-prose ul {
+  list-style-type: disc;
+  padding-left: 1.375rem;
+}
+
+.stoke-bard-prose ol {
+  list-style-type: decimal;
+  padding-left: 1.375rem;
+}
+
+.stoke-bard-prose li + li {
+  margin-top: 0.25rem;
+}
+
+.stoke-bard-prose hr {
+  border: 0;
+  border-top: 1px solid var(--border-subtle);
+  margin: 1.5rem 0;
+}
+
+.stoke-bard-prose img.stoke-bard-image {
+  max-width: 100%;
+  height: auto;
+  border-radius: var(--p-radius-md);
+  border: 1px solid var(--border-subtle);
+  margin: 1rem 0;
+}
+
+.stoke-bard-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--p-radius-md);
+  overflow: hidden;
+  font-size: 0.875rem;
+}
+
+.stoke-bard-prose th,
+.stoke-bard-prose td {
+  border: 1px solid var(--border-subtle);
+  padding: 0.5rem 0.75rem;
+  text-align: left;
+  vertical-align: top;
+}
+
+.stoke-bard-prose th {
+  background-color: var(--bg-subtle);
+  font-weight: 600;
+  color: var(--fg-primary);
+}
+
+.stoke-bard-prose p.is-editor-empty:first-child::before,
+.stoke-bard-prose .is-empty::before {
+  content: attr(data-placeholder);
+  color: var(--fg-muted);
+  float: left;
+  height: 0;
+  pointer-events: none;
+}
+
+.stoke-bard-prose .suggestion.is-empty::after {
+  content: ' Filter blocks…';
+  color: var(--fg-muted);
+  pointer-events: none;
+}
+
+/* Lowlight syntax tokens mapped strictly to Layer 2 semantic variables */
+.stoke-bard-prose .hljs-keyword,
+.stoke-bard-prose .hljs-selector-tag {
+  color: var(--accent-primary);
+  font-weight: 500;
+}
+
+.stoke-bard-prose .hljs-string,
+.stoke-bard-prose .hljs-attr {
+  color: var(--status-published);
+}
+
+.stoke-bard-prose .hljs-number,
+.stoke-bard-prose .hljs-literal {
+  color: var(--status-scheduled);
+}
+
+.stoke-bard-prose .hljs-comment {
+  color: var(--fg-muted);
+  font-style: italic;
+}
+
+.stoke-bard-prose .hljs-title,
+.stoke-bard-prose .hljs-function {
+  color: var(--status-ai);
+}

@@ -58,6 +58,15 @@ export type ValidationRuleDef =
     | { rule: 'max_items'; value: number }
     | { rule: 'min_items'; value: number };
 
+export interface ResolvedBlockDef {
+    handle: string;
+    title: string;
+    description?: string | null;
+    icon?: string | null;
+    color?: string | null;
+    fields: ResolvedFieldDef[];
+}
+
 export interface ResolvedFieldDef {
     handle: string;
     display: string;
@@ -78,6 +87,8 @@ export interface ResolvedFieldDef {
     config?: Record<string, unknown>;
     /** Nested child field definitions for `type: 'group'`. */
     fields?: ResolvedFieldDef[];
+    /** Allowed reusable block schemas for `type: 'bard'` (`sets`) and `type: 'replicator'` (`blocks`). */
+    blocks?: ResolvedBlockDef[];
 }
 
 export interface BlueprintSectionDef {
@@ -176,6 +187,7 @@ export interface CollectionMeta {
     createUrl: string;
     indexUrl: string;
     bulkUrl: string;
+    treeUrl?: string | null;
     blueprints: CollectionBlueprintOption[];
     sites: CollectionSiteOption[];
     permissions: CollectionPermissions;
@@ -341,4 +353,81 @@ export interface EntryFormValues {
     originId: string | null;
     data: Record<string, unknown>;
     bodyMarkdown: string;
+}
+
+/**
+ * Flattened modular block matching Rust `ReplicatorBlock` (`#[serde(flatten)]`).
+ * Block field values sit at the top level alongside `id`, `type`, and `enabled` —
+ * distinct from `BardNode::Set`, which nests values inside `values: { ... }`.
+ */
+export interface ReplicatorBlockValue {
+    id: string;
+    type: string;
+    enabled: boolean;
+    [fieldHandle: string]: unknown;
+}
+
+export interface NavItemDto {
+    id: string;
+    title: string;
+    entryId?: string | null;
+    url?: string | null;
+    target?: string | null;
+    resolvedPath: string;
+    isExternal: boolean;
+    visible: boolean;
+    data: Record<string, unknown>;
+    children: NavItemDto[];
+}
+
+export interface NavSummaryDto {
+    handle: string;
+    title: string;
+    itemCount: number;
+    editUrl: string;
+}
+
+export interface NavigationEditPayload {
+    navigation: {
+        handle: string;
+        title: string;
+        site: string;
+        maxDepth: number;
+        sourcePath: string;
+        fileName: string;
+        etag: string;
+        itemCount: number;
+        updatedLabel?: string | null;
+        saveUrl: string;
+    };
+    tree: NavItemDto[];
+    hydratedEntries: Record<string, ElementSummary>;
+    navigations: NavSummaryDto[];
+    canEdit: boolean;
+}
+
+export interface CollectionTreeNodeDto {
+    entryId: string;
+    title: string;
+    slug: string;
+    uri: string;
+    status: string;
+    blueprintTitle: string;
+    updatedLabel: string;
+    updatedRelative: string;
+    editUrl: string;
+    isOrphan?: boolean;
+    children: CollectionTreeNodeDto[];
+}
+
+export interface CollectionTreePayload {
+    collection: CollectionMeta;
+    site: string;
+    siteDomain: string;
+    routePattern: string;
+    maxDepth: number;
+    totalPages: number;
+    etag?: string | null;
+    saveUrl: string;
+    tree: CollectionTreeNodeDto[];
 }

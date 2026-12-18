@@ -202,6 +202,77 @@ function pruneAndNormalizeVisibleData(
                 errors,
                 fieldDisplayByPath,
             );
+        } else if (field.type === 'replicator' && Array.isArray(rawVal)) {
+            const blocksByHandle = new Map(
+                (field.blocks ?? []).map((blk) => [blk.handle, blk]),
+            );
+            pruned[field.handle] = rawVal.map((item, idx) => {
+                if (!item || typeof item !== 'object' || Array.isArray(item)) {
+                    return item;
+                }
+                const rec = item as Record<string, unknown>;
+                const blockType = typeof rec.type === 'string' ? rec.type : '';
+                const blockSchema = blocksByHandle.get(blockType);
+                if (!blockSchema) {
+                    return rec;
+                }
+                const blockValues: Record<string, unknown> = {};
+                for (const [k, v] of Object.entries(rec)) {
+                    if (k === 'id' || k === 'type' || k === 'enabled') continue;
+                    blockValues[k] = v;
+                }
+                const normalizedValues = pruneAndNormalizeVisibleData(
+                    blockSchema.fields,
+                    blockValues,
+                    rootData,
+                    `${fieldPath}.${idx}`,
+                    errors,
+                    fieldDisplayByPath,
+                );
+                return {
+                    id: rec.id,
+                    type: rec.type,
+                    enabled: typeof rec.enabled === 'boolean' ? rec.enabled : true,
+                    ...normalizedValues,
+                };
+            });
+        } else if (field.type === 'bard' && Array.isArray(rawVal)) {
+            const setsByHandle = new Map(
+                (field.blocks ?? []).map((blk) => [blk.handle, blk]),
+            );
+            pruned[field.handle] = rawVal.map((item, idx) => {
+                if (!item || typeof item !== 'object' || Array.isArray(item)) {
+                    return item;
+                }
+                const rec = item as Record<string, unknown>;
+                if (rec.kind !== 'set') {
+                    return rec;
+                }
+                const blockType = typeof rec.type === 'string' ? rec.type : '';
+                const blockSchema = setsByHandle.get(blockType);
+                const rawValues =
+                    rec.values && typeof rec.values === 'object' && !Array.isArray(rec.values)
+                        ? (rec.values as Record<string, unknown>)
+                        : {};
+                if (!blockSchema) {
+                    return rec;
+                }
+                const normalizedValues = pruneAndNormalizeVisibleData(
+                    blockSchema.fields,
+                    rawValues,
+                    rootData,
+                    `${fieldPath}.${idx}.values`,
+                    errors,
+                    fieldDisplayByPath,
+                );
+                return {
+                    kind: 'set',
+                    id: rec.id,
+                    type: rec.type,
+                    enabled: typeof rec.enabled === 'boolean' ? rec.enabled : true,
+                    values: normalizedValues,
+                };
+            });
         } else {
             pruned[field.handle] = rawVal;
         }

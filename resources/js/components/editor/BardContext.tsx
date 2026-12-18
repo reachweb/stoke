@@ -1,0 +1,55 @@
+import { createContext, useContext } from 'react';
+import type { FieldRenderContext } from '@/components/fields/types';
+import type { ResolvedBlockDef, ResolvedFieldDef } from '@/types/blueprint';
+
+export interface BardEditorContextValue {
+    /** Canonical RHF dot path of the owning Bard field (e.g. `data.body`). */
+    fieldPath: string;
+    /** Base DOM ID prefix for nested set inputs. */
+    fieldId: string;
+    /** Allowed inline block schemas indexed by handle. */
+    blocksByHandle: ReadonlyMap<string, ResolvedBlockDef>;
+    /** Root entry/global `data` map for `"root.*"` `show_when` evaluation. */
+    rootData: Record<string, unknown>;
+    /** Parent `FieldRenderContext` (relations, slideout opener, color presets). */
+    fieldContext?: FieldRenderContext;
+    /** Disables all inline set inputs and controls. */
+    disabled?: boolean;
+    /** Reads RHF / server validation error message at a dot-notation path. */
+    getErrorAtPath?: (path: string) => string | undefined;
+}
+
+const BardEditorContext = createContext<BardEditorContextValue>({
+    fieldPath: 'data.body',
+    fieldId: 'bard',
+    blocksByHandle: new Map(),
+    rootData: {},
+});
+
+export const BardEditorProvider = BardEditorContext.Provider;
+
+export function useBardEditorContext(): BardEditorContextValue {
+    return useContext(BardEditorContext);
+}
+
+/**
+ * Recursively checks whether any nested field under `prefix` has an active RHF/server error
+ * (used to auto-expand collapsed inline sets and Replicator block cards on validation failure).
+ */
+export function hasAnyNestedError(
+    fields: readonly ResolvedFieldDef[],
+    prefix: string,
+    getErrorAtPath?: (path: string) => string | undefined,
+): boolean {
+    if (!getErrorAtPath) return false;
+    for (const field of fields) {
+        const path = `${prefix}.${field.handle}`;
+        if (getErrorAtPath(path)) {
+            return true;
+        }
+        if (field.type === 'group' && field.fields && hasAnyNestedError(field.fields, path, getErrorAtPath)) {
+            return true;
+        }
+    }
+    return false;
+}

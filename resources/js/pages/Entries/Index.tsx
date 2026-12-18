@@ -9,6 +9,7 @@ import {
     Globe2,
     LayoutTemplate,
     Link2,
+    ListTree,
     Mail,
     MoreHorizontal,
     Pencil,
@@ -17,6 +18,7 @@ import {
     Send,
     SlidersHorizontal,
     Sparkles,
+    Table2,
     Trash2,
     X,
 } from 'lucide-react';
@@ -472,6 +474,25 @@ export default function EntriesIndex({
                     </div>
 
                     <div className="flex items-center gap-2 pt-3">
+                        {collection.structured && collection.treeUrl && (
+                            <div
+                                className="inline-flex h-8 items-center rounded-md border border-border bg-subtle p-0.5"
+                                role="group"
+                                aria-label="View mode"
+                            >
+                                <span className="inline-flex h-7 items-center gap-1.5 rounded-[5px] bg-surface px-2.5 text-xs font-medium text-ink shadow-xs">
+                                    <Table2 className="h-3.5 w-3.5 text-ink" aria-hidden="true" />
+                                    Table
+                                </span>
+                                <Link
+                                    href={collection.treeUrl}
+                                    className="inline-flex h-7 items-center gap-1.5 rounded-[5px] px-2.5 text-xs font-medium text-ink-secondary transition-colors hover:text-ink"
+                                >
+                                    <ListTree className="h-3.5 w-3.5" aria-hidden="true" />
+                                    Tree
+                                </Link>
+                            </div>
+                        )}
                         <Button asChild variant="outline" size="default" className="gap-1.5">
                             <Link href="/cp/blueprints">
                                 <SlidersHorizontal className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
@@ -727,6 +748,15 @@ export default function EntriesIndex({
                         {/* Mobile Horizontal Filter Chips & Sub-bar (`<1024px`, `frame:mnb9dpq99o`) */}
                         <div className="mb-3 space-y-2.5 lg:hidden">
                             <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                                {collection.structured && collection.treeUrl && (
+                                    <Link
+                                        href={collection.treeUrl}
+                                        className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-border bg-surface px-2.5 text-[13px] font-medium text-ink"
+                                    >
+                                        <ListTree className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
+                                        <span>Tree view</span>
+                                    </Link>
+                                )}
                                 <DropdownMenu>
                                     <DropdownMenuTrigger asChild>
                                         <button

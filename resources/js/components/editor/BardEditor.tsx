@@ -1,0 +1,666 @@
+import * as React from 'react';
+import { Node, type JSONContent } from '@tiptap/core';
+import CodeBlockLowlight from '@tiptap/extension-code-block-lowlight';
+import Image from '@tiptap/extension-image';
+import { TableKit } from '@tiptap/extension-table';
+import { Placeholder } from '@tiptap/extensions';
+import {
+    EditorContent,
+    ReactNodeViewRenderer,
+    useEditor,
+    type ReactNodeViewRendererOptions,
+} from '@tiptap/react';
+import StarterKit from '@tiptap/starter-kit';
+import { common, createLowlight } from 'lowlight';
+import { AlertCircle, Loader2, Upload } from 'lucide-react';
+import { toast } from 'sonner';
+import { ulid } from 'ulid';
+import {
+    BardEditorProvider,
+    type BardEditorContextValue,
+} from '@/components/editor/BardContext';
+import { BardSetNodeView } from '@/components/editor/BardSetNodeView';
+import { BubbleToolbar } from '@/components/editor/BubbleToolbar';
+import {
+    buildSlashCommandItems,
+    createSlashCommandExtension,
+    exitSlashSuggestion,
+    filterSlashCommandItems,
+    SlashCommandMenu,
+    type SlashMenuHandle,
+    type SlashMenuState,
+} from '@/components/editor/SlashCommandMenu';
+import type { FieldRenderContext } from '@/components/fields/types';
+import {
+    bardNodesToTiptapDoc,
+    isSafeLinkHref,
+    tiptapDocToBardNodes,
+    type BardNode,
+} from '@/lib/bardCodec';
+import { readCsrfToken } from '@/lib/csrf';
+import { cn } from '@/lib/utils';
+import type { ResolvedBlockDef } from '@/types/blueprint';
+
+declare module '@tiptap/core' {
+    interface Commands<ReturnType> {
+        stokeSet: {
+            insertStokeSet: (
+                blockType: string,
+                defaultValues?: Record<string, unknown>,
+            ) => ReturnType;
+        };
+    }
+}
+
+const lowlight = createLowlight(common);
+
+const ALLOWED_UPLOAD_IMAGE_MIMES = new Set([
+    'image/png',
+    'image/jpeg',
+    'image/webp',
+    'image/gif',
+    'image/avif',
+    'image/svg+xml',
+]);
+
+/**
+ * Custom TipTap v3 `stokeSet` atom node backed by `ReactNodeViewRenderer(BardSetNodeView)`:
+ * - `atom: true`, `isolating: true`, `selectable: true`, `draggable: true`
+ * - `stopEvent` allows ProseMirror drag ONLY from `[data-drag-handle]` and blocks ProseMirror
+ *   from intercepting keystrokes/clicks inside `[data-stoke-set-interactive]` (`R4.1 §1.2`).
+ * - `ignoreMutation: () => true` protects React-owned DOM from ProseMirror's MutationObserver.
+ */
+export const StokeSetExtension = Node.create({
+    name: 'stokeSet',
+    group: 'block',
+    atom: true,
+    selectable: true,
+    draggable: true,
+    isolating: true,
+
+    addAttributes() {
+        return {
+            id: { default: '' },
+            blockType: { default: '' },
+            enabled: { default: true },
+            values: { default: {} },
+        };
+    },
+
+    parseHTML() {
+        return [{ tag: 'div[data-stoke-set]' }];
+    },
+
+    renderHTML({ HTMLAttributes }) {
+        return ['div', { 'data-stoke-set': String(HTMLAttributes.blockType ?? '') }];
+    },
+
+    addCommands() {
+        return {
+            insertStokeSet:
+                (blockType: string, defaultValues: Record<string, unknown> = {}) =>
+                ({ commands }) => {
+                    const clonedValues =
+                        typeof structuredClone === 'function'
+                            ? structuredClone(defaultValues)
+                            : (JSON.parse(JSON.stringify(defaultValues)) as Record<string, unknown>);
+                    return commands.insertContent([
+                        {
+                            type: 'stokeSet',
+                            attrs: {
+                                id: ulid(),
+                                blockType,
+                                enabled: true,
+                                values: clonedValues,
+                            },
+                        },
+                        { type: 'paragraph' },
+                    ]);
+                },
+        };
+    },
+
+    addNodeView() {
+        const options: Partial<ReactNodeViewRendererOptions> = {
+            stopEvent: ({ event }) => {
+                const target = event.target instanceof Element ? event.target : null;
+                if (!target) return false;
+                if (target.closest('[data-drag-handle]')) return false;
+                return Boolean(target.closest('[data-stoke-set-interactive]'));
+            },
+            ignoreMutation: () => true,
+        };
+        return ReactNodeViewRenderer(BardSetNodeView, options);
+    },
+});
+
+export interface BardEditorProps {
+    id: string;
+    name: string;
+    value: readonly BardNode[] | string | null | undefined;
+    onChange: (nodes: BardNode[]) => void;
+    onBlur?: () => void;
+    blocks?: readonly ResolvedBlockDef[];
+    placeholder?: string;
+    disabled?: boolean;
+    hasError?: boolean;
+    rootData?: Record<string, unknown>;
+    context?: FieldRenderContext;
+    getErrorAtPath?: (path: string) => string | undefined;
+    /** Upload endpoint aligned with `T4.10` (`POST /cp/assets/upload` -> `{ url, path, alt }`). */
+    uploadUrl?: string;
+    className?: string;
+}
+
+interface ActiveUpload {
+    id: string;
+    fileName: string;
+}
+
+/**
+ * Ghost-inspired TipTap v3 Rich Text & Bard Block Editor (`T4.8`, Paraframe `frame:md5jaw9bkw` &
+ * `frame:5tkgplaq8s`):
+ * - `StarterKit` v3 (`codeBlock: false`, bundled `Link` with XSS protocol allowlist & `Underline`),
+ *   `Image`, `TableKit`, `Placeholder`, `CodeBlockLowlight`, `StokeSetExtension`, and `/`
+ *   `SlashCommandMenu` (`@tiptap/suggestion` + `@floating-ui/dom`).
+ * - `shouldRerenderOnTransaction: false` + `BubbleToolbar` via `useEditorState`.
+ * - Drag-and-drop & paste image uploads to `POST /cp/assets/upload` with inline skeleton progress.
+ * - Full compatibility inside stacked `SlideoutDrawer` portals (`StudioPortalContext` + 4-tier Escape).
+ */
+export function BardEditor({
+    id,
+    name,
+    value,
+    onChange,
+    onBlur,
+    blocks = [],
+    placeholder = 'Write your story, or type / to insert a block…',
+    disabled = false,
+    hasError = false,
+    rootData = {},
+    context,
+    getErrorAtPath,
+    uploadUrl = '/cp/assets/upload',
+    className,
+}: BardEditorProps) {
+    const fileInputRef = React.useRef<HTMLInputElement | null>(null);
+    const slashMenuHandleRef = React.useRef<SlashMenuHandle | null>(null);
+    const linkPopoverOpenRef = React.useRef(false);
+    const onChangeRef = React.useRef(onChange);
+    onChangeRef.current = onChange;
+
+    const onBlurRef = React.useRef(onBlur);
+    onBlurRef.current = onBlur;
+
+    const blocksRef = React.useRef<readonly ResolvedBlockDef[]>(blocks);
+    blocksRef.current = blocks;
+
+    const [slashState, setSlashState] = React.useState<SlashMenuState>({
+        open: false,
+        query: '',
+        items: [],
+        range: null,
+        clientRect: null,
+        command: null,
+    });
+    const slashOpenRef = React.useRef(false);
+    slashOpenRef.current = slashState.open;
+
+    const [activeUploads, setActiveUploads] = React.useState<ActiveUpload[]>([]);
+    const [uploadError, setUploadError] = React.useState<string | null>(null);
+    const [dragOverCanvas, setDragOverCanvas] = React.useState(false);
+
+    // Track last emitted serialized BardNode[] so external form resets sync cleanly without clobbering typing.
+    const initialDoc = React.useMemo(() => bardNodesToTiptapDoc(value), []); // eslint-disable-line react-hooks/exhaustive-deps
+    const lastSyncedSignatureRef = React.useRef<string>(
+        JSON.stringify(tiptapDocToBardNodes(initialDoc)),
+    );
+    const debounceTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+    const editorInstanceRef = React.useRef<ReturnType<typeof useEditor>>(null);
+
+    const flushEmit = React.useCallback((docJson: JSONContent) => {
+        if (debounceTimerRef.current) {
+            clearTimeout(debounceTimerRef.current);
+            debounceTimerRef.current = null;
+        }
+        const encoded = tiptapDocToBardNodes(docJson);
+        const signature = JSON.stringify(encoded);
+        if (signature !== lastSyncedSignatureRef.current) {
+            lastSyncedSignatureRef.current = signature;
+            onChangeRef.current(encoded);
+        }
+    }, []);
+
+    const scheduleEmit = React.useCallback(
+        (docJson: JSONContent) => {
+            if (debounceTimerRef.current) {
+                clearTimeout(debounceTimerRef.current);
+            }
+            debounceTimerRef.current = setTimeout(() => {
+                debounceTimerRef.current = null;
+                flushEmit(docJson);
+            }, 40);
+        },
+        [flushEmit],
+    );
+
+    React.useEffect(() => {
+        if (typeof window === 'undefined') return;
+        const onFlush = () => {
+            const ed = editorInstanceRef.current;
+            if (ed && !ed.isDestroyed) {
+                flushEmit(ed.getJSON());
+            }
+        };
+        window.addEventListener('stoke:flush-editors', onFlush);
+        return () => {
+            window.removeEventListener('stoke:flush-editors', onFlush);
+            if (debounceTimerRef.current) {
+                clearTimeout(debounceTimerRef.current);
+            }
+        };
+    }, [flushEmit]);
+
+    const uploadImageFiles = React.useCallback(
+        async (files: File[]) => {
+            const ed = editorInstanceRef.current;
+            if (!ed || ed.isDestroyed || disabled) return;
+
+            const imageFiles = files.filter(
+                (file) =>
+                    ALLOWED_UPLOAD_IMAGE_MIMES.has(file.type.toLowerCase()) ||
+                    /\.(png|jpe?g|webp|gif|avif|svg)$/i.test(file.name),
+            );
+            if (imageFiles.length === 0) {
+                setUploadError('Only image files (PNG, JPEG, WebP, GIF, AVIF, SVG) can be uploaded.');
+                return;
+            }
+
+            setUploadError(null);
+
+            for (const file of imageFiles) {
+                const uploadId = ulid();
+                setActiveUploads((prev) => [...prev, { id: uploadId, fileName: file.name }]);
+
+                try {
+                    const formData = new FormData();
+                    formData.append('file', file);
+
+                    const headers: Record<string, string> = {
+                        Accept: 'application/json',
+                        'X-Requested-With': 'XMLHttpRequest',
+                    };
+                    const { xsrfCookie, metaToken } = readCsrfToken();
+                    if (xsrfCookie) headers['X-XSRF-TOKEN'] = xsrfCookie;
+                    if (metaToken) headers['X-CSRF-TOKEN'] = metaToken;
+
+                    const resp = await fetch(uploadUrl, {
+                        method: 'POST',
+                        credentials: 'same-origin',
+                        headers,
+                        body: formData,
+                    });
+
+                    const payload = (await resp.json().catch(() => ({}))) as {
+                        url?: string;
+                        path?: string;
+                        alt?: string | null;
+                        message?: string;
+                    };
+
+                    if (!resp.ok || !payload.url) {
+                        throw new Error(
+                            payload.message || `Image upload failed (${resp.status}).`,
+                        );
+                    }
+
+                    if (!isSafeLinkHref(payload.url)) {
+                        throw new Error('Server returned an unsafe image URL.');
+                    }
+
+                    if (!ed.isDestroyed) {
+                        const fallbackAlt = file.name.replace(/\.[^.]+$/, '').replace(/[-_]+/g, ' ');
+                        ed.chain()
+                            .focus()
+                            .setImage({
+                                src: payload.url,
+                                alt: (payload.alt ?? '').trim() || fallbackAlt,
+                            })
+                            .run();
+                        flushEmit(ed.getJSON());
+                    }
+                } catch (err) {
+                    const msg =
+                        err instanceof Error ? err.message : `Failed to upload ${file.name}.`;
+                    setUploadError(msg);
+                    toast.error(msg);
+                } finally {
+                    setActiveUploads((prev) => prev.filter((item) => item.id !== uploadId));
+                }
+            }
+        },
+        [disabled, flushEmit, uploadUrl],
+    );
+
+    const uploadImageFilesRef = React.useRef(uploadImageFiles);
+    uploadImageFilesRef.current = uploadImageFiles;
+
+    const triggerFileInput = React.useCallback(() => {
+        if (disabled) return;
+        fileInputRef.current?.click();
+    }, [disabled]);
+
+    const slashExtension = React.useMemo(
+        () =>
+            createSlashCommandExtension({
+                getItems: (query) => {
+                    const catalog = buildSlashCommandItems(blocksRef.current, triggerFileInput);
+                    return filterSlashCommandItems(catalog, query);
+                },
+                onStateChange: (next) => setSlashState(next),
+                menuHandleRef: slashMenuHandleRef,
+            }),
+        [triggerFileInput],
+    );
+
+    const extensions = React.useMemo(
+        () => [
+            StarterKit.configure({
+                codeBlock: false,
+                link: {
+                    openOnClick: false,
+                    autolink: true,
+                    protocols: ['http', 'https', 'mailto', 'tel'],
+                    isAllowedUri: (url) => isSafeLinkHref(url),
+                    HTMLAttributes: {
+                        rel: 'noopener noreferrer',
+                    },
+                },
+                underline: {},
+            }),
+            Image.configure({
+                allowBase64: false,
+                HTMLAttributes: {
+                    class: 'stoke-bard-image',
+                },
+            }),
+            TableKit.configure({
+                table: {
+                    resizable: false,
+                },
+            }),
+            Placeholder.configure({
+                placeholder: ({ node }) => {
+                    if (node.type.name === 'heading') {
+                        return 'Heading…';
+                    }
+                    return placeholder;
+                },
+                showOnlyWhenEditable: true,
+                showOnlyCurrent: true,
+            }),
+            CodeBlockLowlight.configure({
+                lowlight,
+                defaultLanguage: 'plaintext',
+            }),
+            StokeSetExtension,
+            slashExtension,
+        ],
+        [placeholder, slashExtension],
+    );
+
+    const editor = useEditor({
+        extensions,
+        content: initialDoc,
+        editable: !disabled,
+        shouldRerenderOnTransaction: false,
+        immediatelyRender: true,
+        editorProps: {
+            attributes: {
+                id,
+                role: 'textbox',
+                'aria-multiline': 'true',
+                'aria-invalid': hasError ? 'true' : 'false',
+                'data-bard-editor': name,
+                class: 'stoke-bard-prose min-h-[220px] focus:outline-none',
+            },
+            handleKeyDown: (view, event) => {
+                // Tier 2 of 4-tier Escape chain (`R4.1 §2.2 Rule 4`):
+                // when a non-empty text selection is active (and slash/link popups aren't handling it),
+                // collapse selection to caret and stop propagation so a parent Slideout stays open.
+                if (
+                    event.key === 'Escape' &&
+                    !slashOpenRef.current &&
+                    !linkPopoverOpenRef.current &&
+                    !view.state.selection.empty
+                ) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    const { to } = view.state.selection;
+                    editorInstanceRef.current?.commands.setTextSelection(to);
+                    return true;
+                }
+                return false;
+            },
+            handleDrop: (_view, event, _slice, moved) => {
+                if (moved || disabled) return false;
+                const files = Array.from(event.dataTransfer?.files ?? []).filter((f) =>
+                    f.type.startsWith('image/'),
+                );
+                if (files.length === 0) return false;
+                event.preventDefault();
+                setDragOverCanvas(false);
+                void uploadImageFilesRef.current(files);
+                return true;
+            },
+            handlePaste: (_view, event) => {
+                if (disabled) return false;
+                const items = Array.from(event.clipboardData?.items ?? []);
+                const imageFiles = items
+                    .filter((item) => item.kind === 'file' && item.type.startsWith('image/'))
+                    .map((item) => item.getAsFile())
+                    .filter((file): file is File => Boolean(file));
+                if (imageFiles.length === 0) return false;
+                event.preventDefault();
+                void uploadImageFilesRef.current(imageFiles);
+                return true;
+            },
+        },
+        onUpdate: ({ editor: ed, transaction }) => {
+            // Flush structural block/set mutations synchronously; debounce pure prose keystrokes.
+            const hasSetNode = transaction.steps.length > 0 && ed.getJSON().content?.some((n) => n.type === 'stokeSet');
+            if (hasSetNode && !transaction.isGeneric) {
+                flushEmit(ed.getJSON());
+            } else {
+                scheduleEmit(ed.getJSON());
+            }
+        },
+        onBlur: ({ editor: ed }) => {
+            flushEmit(ed.getJSON());
+            onBlurRef.current?.();
+        },
+    });
+
+    editorInstanceRef.current = editor;
+
+    // Keep editable state synced if `disabled` toggles (e.g. while saving).
+    React.useEffect(() => {
+        if (editor && !editor.isDestroyed) {
+            editor.setEditable(!disabled);
+        }
+    }, [disabled, editor]);
+
+    // Sync external value changes (e.g. form.reset() / Discard changes / entry change).
+    React.useEffect(() => {
+        if (!editor || editor.isDestroyed) return;
+        const incomingDoc = bardNodesToTiptapDoc(value);
+        const incomingSig = JSON.stringify(tiptapDocToBardNodes(incomingDoc));
+        if (incomingSig === lastSyncedSignatureRef.current) {
+            return;
+        }
+        lastSyncedSignatureRef.current = incomingSig;
+        editor.commands.setContent(incomingDoc, { emitUpdate: false });
+    }, [editor, value]);
+
+    const blocksByHandle = React.useMemo(
+        () => new Map(blocks.map((blk) => [blk.handle, blk])),
+        [blocks],
+    );
+
+    const bardContextValue = React.useMemo<BardEditorContextValue>(
+        () => ({
+            fieldPath: name,
+            fieldId: id,
+            blocksByHandle,
+            rootData,
+            fieldContext: context,
+            disabled,
+            getErrorAtPath,
+        }),
+        [blocksByHandle, context, disabled, getErrorAtPath, id, name, rootData],
+    );
+
+    return (
+        <BardEditorProvider value={bardContextValue}>
+            <div
+                data-bard-container={name}
+                onDragOver={(e) => {
+                    if (disabled) return;
+                    if (Array.from(e.dataTransfer.types).includes('Files')) {
+                        e.preventDefault();
+                        setDragOverCanvas(true);
+                    }
+                }}
+                onDragLeave={(e) => {
+                    if (e.currentTarget === e.target) {
+                        setDragOverCanvas(false);
+                    }
+                }}
+                onDrop={(e) => {
+                    setDragOverCanvas(false);
+                    if (disabled || e.defaultPrevented) return;
+                    const files = Array.from(e.dataTransfer?.files ?? []).filter(
+                        (f) =>
+                            ALLOWED_UPLOAD_IMAGE_MIMES.has(f.type.toLowerCase()) ||
+                            /\.(png|jpe?g|webp|gif|avif|svg)$/i.test(f.name),
+                    );
+                    if (files.length === 0) return;
+                    e.preventDefault();
+                    void uploadImageFiles(files);
+                }}
+                className={cn(
+                    'relative rounded-md transition-colors',
+                    dragOverCanvas &&
+                        'ring-2 ring-accent/40 ring-offset-2 ring-offset-canvas bg-accent-soft/20',
+                    hasError && 'rounded-md border border-danger p-3 ring-3 ring-danger/15',
+                    className,
+                )}
+            >
+                {/* Hidden file input triggered by Slash menu "Image" command */}
+                <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp,image/gif,image/avif,image/svg+xml"
+                    className="sr-only"
+                    aria-hidden="true"
+                    tabIndex={-1}
+                    onChange={(e) => {
+                        const selected = Array.from(e.target.files ?? []);
+                        e.target.value = '';
+                        if (selected.length > 0) {
+                            void uploadImageFiles(selected);
+                        }
+                    }}
+                />
+
+                {/* ProseMirror Editor Canvas */}
+                <EditorContent editor={editor} />
+
+                {/* Inline Skeleton Upload Progress (`T4.8 Step 4`) */}
+                {activeUploads.length > 0 && (
+                    <div
+                        role="status"
+                        aria-live="polite"
+                        data-testid="bard-upload-skeleton"
+                        className="mt-3 space-y-2"
+                    >
+                        {activeUploads.map((upload) => (
+                            <div
+                                key={upload.id}
+                                className="flex items-center gap-3 rounded-md border border-dashed border-border-strong bg-subtle/60 px-3.5 py-2.5 text-xs text-ink-secondary"
+                            >
+                                <Loader2
+                                    className="h-4 w-4 shrink-0 animate-spin text-accent"
+                                    aria-hidden="true"
+                                />
+                                <div className="min-w-0 flex-1 space-y-1.5">
+                                    <div className="flex items-center justify-between gap-2">
+                                        <span className="truncate font-medium text-ink">
+                                            Uploading {upload.fileName}…
+                                        </span>
+                                        <Upload
+                                            className="h-3.5 w-3.5 shrink-0 text-ink-muted"
+                                            aria-hidden="true"
+                                        />
+                                    </div>
+                                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-border">
+                                        <div className="h-full w-2/3 animate-pulse rounded-full bg-accent" />
+                                    </div>
+                                </div>
+                            </div>
+                        ))}
+                    </div>
+                )}
+
+                {uploadError && (
+                    <div
+                        role="alert"
+                        className="mt-2 flex items-center justify-between gap-2 rounded-sm border border-danger-border bg-danger-soft px-3 py-2 text-xs font-medium text-danger"
+                    >
+                        <span className="flex items-center gap-1.5">
+                            <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            <span>{uploadError}</span>
+                        </span>
+                        <button
+                            type="button"
+                            onClick={() => setUploadError(null)}
+                            className="text-[11px] underline hover:opacity-80 cursor-pointer"
+                        >
+                            Dismiss
+                        </button>
+                    </div>
+                )}
+
+                {/* Floating Bubble Toolbar & Link Popover (`frame:5tkgplaq8s`) */}
+                <BubbleToolbar
+                    editor={editor}
+                    site={context?.site}
+                    disabled={disabled}
+                    onLinkPopoverOpenChange={(open) => {
+                        linkPopoverOpenRef.current = open;
+                    }}
+                />
+
+                {/* Floating `/` Slash Command Menu (`frame:md5jaw9bkw`) */}
+                <SlashCommandMenu
+                    state={slashState}
+                    handleRef={slashMenuHandleRef}
+                    onDismiss={() => {
+                        const ed = editorInstanceRef.current;
+                        if (ed && !ed.isDestroyed) {
+                            exitSlashSuggestion(ed.view);
+                        }
+                        setSlashState({
+                            open: false,
+                            query: '',
+                            items: [],
+                            range: null,
+                            clientRect: null,
+                            command: null,
+                        });
+                    }}
+                />
+            </div>
+        </BardEditorProvider>
+    );
+}

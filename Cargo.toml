@@ -133,6 +133,10 @@ path = "tests/integration/cp_search.rs"
 name = "cp_entries_index"
 path = "tests/integration/cp_entries_index.rs"
 
+[[test]]
+name = "cp_trees"
+path = "tests/integration/cp_trees.rs"
+
 [dependencies]
 base64.workspace = true
 blake3.workspace = true

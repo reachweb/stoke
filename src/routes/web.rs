@@ -5,8 +5,8 @@ use laravel::prelude::*;
 use laravel::routing::Params;
 
 use crate::http::handlers::cp::{
-    auth as cp_auth, dashboard as cp_dashboard, entries as cp_entries, search as cp_search,
-    taxonomies as cp_taxonomies,
+    auth as cp_auth, dashboard as cp_dashboard, entries as cp_entries,
+    navigations as cp_navigations, search as cp_search, taxonomies as cp_taxonomies,
 };
 use crate::http::handlers::media::{self, MediaTransformState};
 use crate::http::handlers::{public, seo};
@@ -64,9 +64,11 @@ pub fn cp_routes(route: &mut Router, cp_prefix: &str) {
                 route.get("/api/relations/terms", cp_taxonomies::search_relations);
                 route.post("/api/taxonomies/{handle}/terms", cp_taxonomies::store_term);
 
-                // Collections & Entry Editor (`T4.5`, `T4.6`, `T4.7`).
+                // Collections, Entry Editor & Structured Trees (`T4.5`, `T4.6`, `T4.7`, `T4.9`).
                 route.get("/collections/{handle}", cp_entries::index);
                 route.post("/collections/{handle}/bulk", cp_entries::bulk);
+                route.get("/collections/{handle}/tree", cp_entries::tree);
+                route.put("/collections/{handle}/tree", cp_entries::update_tree);
                 route.get("/collections/{handle}/create", cp_entries::create);
                 route.post("/collections/{handle}", cp_entries::store);
                 route.get("/collections/{handle}/entries/{id}", cp_entries::edit);
@@ -75,6 +77,11 @@ pub fn cp_routes(route: &mut Router, cp_prefix: &str) {
 
                 // Taxonomies (`T4.5`).
                 route.get("/taxonomies/{handle}", cp_taxonomies::index);
+
+                // Navigations (`T4.9`).
+                route.get("/navigations", cp_navigations::index);
+                route.get("/navigations/{handle}", cp_navigations::edit);
+                route.put("/navigations/{handle}", cp_navigations::update);
 
                 route
                     .get("/blueprints", cp_dashboard::blueprints_guard_placeholder)

@@ -1,4 +1,5 @@
-import { Image as ImageIcon, Layers, X } from 'lucide-react';
+import { Image as ImageIcon, X } from 'lucide-react';
+import { BardField } from '@/components/fields/BardField';
 import { CheckboxesField } from '@/components/fields/CheckboxesField';
 import { CodeField } from '@/components/fields/CodeField';
 import { ColorField } from '@/components/fields/ColorField';
@@ -9,6 +10,7 @@ import { GroupField } from '@/components/fields/GroupField';
 import { LinkField } from '@/components/fields/LinkField';
 import { MarkdownField } from '@/components/fields/MarkdownField';
 import { NumberField } from '@/components/fields/NumberField';
+import { ReplicatorField } from '@/components/fields/ReplicatorField';
 import { SelectField } from '@/components/fields/SelectField';
 import { SlugField } from '@/components/fields/SlugField';
 import { TermsRelationField } from '@/components/fields/TermsRelationField';
@@ -17,8 +19,8 @@ import { TextField } from '@/components/fields/TextField';
 import { ToggleField } from '@/components/fields/ToggleField';
 import type { FieldComponentProps } from '@/components/fields/types';
 import { Input } from '@/components/ui/input';
-import { Textarea } from '@/components/ui/textarea';
-import type { LinkFieldValue } from '@/types/blueprint';
+import type { BardNode } from '@/lib/bardCodec';
+import type { LinkFieldValue, ReplicatorBlockValue } from '@/types/blueprint';
 
 /**
  * Maps Stoke Blueprint `width` percentages (`25 | 33 | 50 | 66 | 75 | 100`) to a
@@ -120,111 +122,8 @@ function AssetFieldStub({
     );
 }
 
-function BardFieldStub({
-    field,
-    name,
-    id,
-    value,
-    onChange,
-    onBlur,
-    error,
-    disabled,
-}: FieldComponentProps<unknown>) {
-    if (Array.isArray(value)) {
-        const previewLines = value
-            .map((node) => {
-                if (!node || typeof node !== 'object') return '';
-                const rec = node as Record<string, unknown>;
-                if (typeof rec.text === 'string') return rec.text;
-                if (typeof rec.html === 'string') return rec.html;
-                if (typeof rec.set === 'string') return `[Block: ${rec.set}]`;
-                return '';
-            })
-            .filter(Boolean);
-
-        return (
-            <FieldWrapper
-                id={id}
-                name={name}
-                label={field.display}
-                handle={field.handle}
-                required={field.required}
-                instructions={field.instructions}
-                error={error}
-                headerMeta={<span>{value.length} nodes</span>}
-            >
-                <div className="rounded-md border border-border bg-surface p-3.5 text-sm leading-relaxed text-ink-secondary">
-                    {previewLines.length > 0 ? (
-                        <div className="space-y-2 whitespace-pre-wrap">{previewLines.join('\n')}</div>
-                    ) : (
-                        <p className="text-xs text-ink-muted">
-                            Structured rich-text blocks preserved ({value.length} nodes).
-                        </p>
-                    )}
-                </div>
-            </FieldWrapper>
-        );
-    }
-
-    return (
-        <FieldWrapper
-            id={id}
-            name={name}
-            label={field.display}
-            handle={field.handle}
-            required={field.required}
-            instructions={field.instructions}
-            error={error}
-        >
-            <Textarea
-                id={id}
-                name={name}
-                rows={8}
-                value={typeof value === 'string' ? value : ''}
-                onChange={(e) => onChange(e.target.value)}
-                onBlur={onBlur}
-                disabled={disabled}
-                placeholder="Write your story…"
-                aria-invalid={Boolean(error)}
-                className="font-sans text-[15px] leading-[1.65]"
-            />
-        </FieldWrapper>
-    );
-}
-
-function ReplicatorFieldStub({
-    field,
-    name,
-    id,
-    value,
-    error,
-}: FieldComponentProps<unknown>) {
-    const blocks = Array.isArray(value) ? value : [];
-    return (
-        <FieldWrapper
-            id={id}
-            name={name}
-            label={field.display}
-            handle={field.handle}
-            required={field.required}
-            instructions={field.instructions}
-            error={error}
-            headerMeta={<span>{blocks.length} {blocks.length === 1 ? 'block' : 'blocks'}</span>}
-        >
-            <div className="flex items-center gap-2.5 rounded-md border border-dashed border-border-strong bg-subtle/40 px-4 py-3 text-xs text-ink-muted">
-                <Layers className="h-4 w-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
-                <span>
-                    {blocks.length > 0
-                        ? `${blocks.length} replicator ${blocks.length === 1 ? 'block' : 'blocks'} preserved.`
-                        : 'No blocks added yet.'}
-                </span>
-            </div>
-        </FieldWrapper>
-    );
-}
-
 /**
- * Dynamic FieldRenderer (`T4.6` & `T4.7`) dispatching Stoke's Blueprint `FieldType`
+ * Dynamic FieldRenderer (`T4.6`, `T4.7`, `T4.8`, `T4.9`) dispatching Stoke's Blueprint `FieldType`
  * to its corresponding React control.
  */
 export function FieldRenderer(props: FieldComponentProps<unknown>) {
@@ -292,9 +191,17 @@ export function FieldRenderer(props: FieldComponentProps<unknown>) {
         case 'asset':
             return <AssetFieldStub {...props} />;
         case 'bard':
-            return <BardFieldStub {...props} />;
+            return (
+                <BardField
+                    {...(props as FieldComponentProps<BardNode[] | string | null | undefined>)}
+                />
+            );
         case 'replicator':
-            return <ReplicatorFieldStub {...props} />;
+            return (
+                <ReplicatorField
+                    {...(props as FieldComponentProps<ReplicatorBlockValue[] | null | undefined>)}
+                />
+            );
         default:
             return <TextField {...(props as FieldComponentProps<string | null | undefined>)} />;
     }

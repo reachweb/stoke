@@ -1,10 +1,13 @@
-//! Control Panel Collection Index, Bulk Actions, Entry Editor & Slideout JSON Handlers (`T4.5`, `T4.6`, `T4.7`).
+//! Control Panel Collection Index, Bulk Actions, Entry Editor, Slideout JSON & Structured Tree Handlers (`T4.5`, `T4.6`, `T4.7`, `T4.8`, `T4.9`).
 //!
 //! Endpoints:
 //! - `GET  /cp/collections/{handle}` — Paginated Collection Index with search, status/blueprint/site filters,
 //!   sorting, MCP origin badges, backlink metadata, and Inertia partial reload support (`only: ['entries', 'filters']`)
 //! - `POST /cp/collections/{handle}/bulk` — Bulk publish, move to draft, or delete (with RBAC, site isolation,
 //!   and fail-closed backlink guard + optional link stripping)
+//! - `GET  /cp/collections/{handle}/tree` — Hierarchical Page Tree view for structured collections (`T4.9`)
+//! - `PUT  /cp/collections/{handle}/tree` — Persist structured collection tree with cycle/depth/isolation checks
+//!   and immediate `{parent_uri}` URI recomputation (`T4.9`)
 //! - `GET  /cp/collections/{handle}/create` — Entry Editor in create mode with compiled Draft 2020-12 JSON Schema
 //! - `POST /cp/collections/{handle}` — Create entry (Inertia redirect or `201` JSON for Slideout create)
 //! - `GET  /cp/collections/{handle}/entries/{id}` — Entry Editor (Inertia page) OR JSON payload (`Accept: application/json`)
@@ -15,6 +18,7 @@
 //! - `GET  /cp/api/relations/entries` — Authenticated RBAC-scoped entry search for `EntriesRelationField` & `LinkField`
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -29,11 +33,13 @@ use laravel::routing::Params;
 use laravel::session::Session;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use stoke_core::models::{CollectionConfig, Entry, SortDirection};
+use stoke_core::models::{
+    CollectionConfig, CollectionTree, Entry, MAX_TREE_DEPTH, ModelError, SortDirection, TreeNode,
+};
 use stoke_core::query::EntryQuery;
 use stoke_core::schema::{
     Blueprint, BlueprintFieldEntry, CoercionOptions, EntryStatus, FieldDefinition, FieldType,
-    FieldValue, GraphSchemaHints, ResolvedField, SectionPlacement,
+    FieldValue, GraphSchemaHints, MAX_NESTING_DEPTH, ResolvedField, SectionPlacement,
     compile_blueprint_to_json_schema,
 };
 use stoke_core::search::{MAX_SEARCH_QUERY_CHARS, SearchIndex};
@@ -42,7 +48,7 @@ use stoke_media::preset_url;
 
 use crate::compat::inertia::{FieldError, render_cp, to_invalid_input};
 use crate::http::handlers::cp::shared::{
-    ACTIVE_SITE_SESSION_KEY, initials_for_name, project_shared_user,
+    ACTIVE_SITE_SESSION_KEY, extract_site_domain, initials_for_name, project_shared_user,
 };
 use crate::models::{AuditLog, EditorialReview, Role, User};
 use crate::state::AppState;
@@ -51,6 +57,7 @@ const DEFAULT_PER_PAGE: usize = 14;
 const MAX_PER_PAGE: usize = 100;
 const MAX_BULK_IDS: usize = 200;
 const MAX_RELATION_RESULTS: usize = 25;
+const MAX_TREE_NODES: usize = 2_000;
 
 /// Default warm-studio palette presets injected into `ColorField` so React components contain zero hardcoded hex literals.
 const DEFAULT_COLOR_PRESETS: &[&str] = &[
@@ -173,9 +180,23 @@ pub struct CollectionMetaDto {
     pub create_url: String,
     pub index_url: String,
     pub bulk_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tree_url: Option<String>,
     pub blueprints: Vec<CollectionBlueprintOptionDto>,
     pub sites: Vec<CollectionSiteOptionDto>,
     pub permissions: CollectionPermissionsDto,
+}
+
+/// Resolved global Block definition attached to `replicator` and `bard` fields (`T4.8`, `T4.9`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedBlockDto {
+    pub handle: String,
+    pub title: String,
+    pub description: Option<String>,
+    pub icon: Option<String>,
+    pub color: Option<String>,
+    pub fields: Vec<ResolvedFieldDto>,
 }
 
 /// Resolved field definition passed to `BlueprintForm` & `FieldRenderer`.
@@ -198,6 +219,8 @@ pub struct ResolvedFieldDto {
     pub config: Value,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<ResolvedFieldDto>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<ResolvedBlockDto>,
 }
 
 /// Blueprint section (tab or sidebar) passed to `BlueprintForm`.
@@ -321,6 +344,39 @@ pub struct EntryEditorPayloadDto {
     pub delete_url: Option<String>,
 }
 
+/// Structured Collection Tree node DTO rendered by `Entries/Tree.tsx` (`T4.9`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollectionTreeNodeDto {
+    pub entry_id: String,
+    pub title: String,
+    pub slug: String,
+    pub uri: String,
+    pub status: String,
+    pub blueprint_title: String,
+    pub updated_label: String,
+    pub updated_relative: String,
+    pub edit_url: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_orphan: bool,
+    pub children: Vec<CollectionTreeNodeDto>,
+}
+
+/// Complete Structured Collection Tree payload shared between Inertia & JSON (`T4.9`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollectionTreePayloadDto {
+    pub collection: CollectionMetaDto,
+    pub site: String,
+    pub site_domain: String,
+    pub route_pattern: String,
+    pub max_depth: usize,
+    pub total_pages: usize,
+    pub etag: Option<String>,
+    pub save_url: String,
+    pub tree: Vec<CollectionTreeNodeDto>,
+}
+
 // ============================================================================
 // Request Payloads
 // ============================================================================
@@ -373,11 +429,31 @@ struct DeleteEntryPayload {
     expected_etag: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateTreePayload {
+    #[serde(default)]
+    site: Option<String>,
+    #[serde(default, alias = "expected_etag")]
+    expected_etag: Option<String>,
+    #[serde(default)]
+    tree: Vec<IncomingTreeNode>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct IncomingTreeNode {
+    #[serde(alias = "entry_id", alias = "entryId")]
+    entry: String,
+    #[serde(default)]
+    children: Vec<IncomingTreeNode>,
+}
+
 // ============================================================================
 // Internal Helpers (RBAC, Formatting, Query Parsing, DTO Building)
 // ============================================================================
 
-async fn load_user_roles(user: &User) -> Vec<Role> {
+pub(crate) async fn load_user_roles(user: &User) -> Vec<Role> {
     if user.is_super_admin {
         return Vec::new();
     }
@@ -388,7 +464,12 @@ async fn load_user_roles(user: &User) -> Vec<Role> {
     }
 }
 
-fn roles_allow_permission(user: &User, roles: &[Role], permission: &str, scope: Option<&str>) -> bool {
+pub(crate) fn roles_allow_permission(
+    user: &User,
+    roles: &[Role],
+    permission: &str,
+    scope: Option<&str>,
+) -> bool {
     if user.is_super_admin {
         return true;
     }
@@ -398,19 +479,24 @@ fn roles_allow_permission(user: &User, roles: &[Role], permission: &str, scope: 
     })
 }
 
-fn roles_allow_any(user: &User, roles: &[Role], permissions: &[&str], scope: Option<&str>) -> bool {
+pub(crate) fn roles_allow_any(
+    user: &User,
+    roles: &[Role],
+    permissions: &[&str],
+    scope: Option<&str>,
+) -> bool {
     permissions
         .iter()
         .any(|perm| roles_allow_permission(user, roles, perm, scope))
 }
 
-fn wants_json_api(request: &Request) -> bool {
+pub(crate) fn wants_json_api(request: &Request) -> bool {
     let is_inertia = request.header("x-inertia").is_some();
     (request.wants_json() || request.expects_json()) && !is_inertia
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn forbidden_response(
+pub(crate) async fn forbidden_response(
     user: &User,
     request: &Request,
     cp_prefix: &str,
@@ -463,7 +549,7 @@ async fn forbidden_response(
         .into_response()
 }
 
-fn not_found_response(request: &Request, message: &str) -> Response {
+pub(crate) fn not_found_response(request: &Request, message: &str) -> Response {
     if wants_json_api(request) {
         return json_no_store(
             StatusCode::NOT_FOUND,
@@ -476,7 +562,7 @@ fn not_found_response(request: &Request, message: &str) -> Response {
     (StatusCode::NOT_FOUND, message.to_owned()).into_response()
 }
 
-fn json_no_store(status: StatusCode, body: impl Serialize) -> Response {
+pub(crate) fn json_no_store(status: StatusCode, body: impl Serialize) -> Response {
     let mut response = (status, Json(body)).into_response();
     response
         .headers_mut()
@@ -487,14 +573,14 @@ fn json_no_store(status: StatusCode, body: impl Serialize) -> Response {
     response
 }
 
-fn parse_query_map(request: &Request) -> HashMap<String, String> {
+pub(crate) fn parse_query_map(request: &Request) -> HashMap<String, String> {
     let raw = request.uri().query().unwrap_or("");
     url::form_urlencoded::parse(raw.as_bytes())
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect()
 }
 
-fn resolve_site(state: &AppState, session: &Session, requested: Option<&str>) -> String {
+pub(crate) fn resolve_site(state: &AppState, session: &Session, requested: Option<&str>) -> String {
     if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty())
         && state.config.sites.iter().any(|s| s.handle == req)
     {
@@ -821,13 +907,18 @@ fn build_collection_meta(
         create_url: format!("{cp_prefix}/collections/{}/create", collection.handle),
         index_url: format!("{cp_prefix}/collections/{}", collection.handle),
         bulk_url: format!("{cp_prefix}/collections/{}/bulk", collection.handle),
+        tree_url: if collection.structured {
+            Some(format!("{cp_prefix}/collections/{}/tree", collection.handle))
+        } else {
+            None
+        },
         blueprints: blueprints_for_collection(graph, collection),
         sites,
         permissions,
     }
 }
 
-fn build_element_summary(
+pub(crate) fn build_element_summary(
     graph: &ContentGraph,
     entry: &Entry,
     cp_prefix: &str,
@@ -889,14 +980,81 @@ fn extract_group_children_defs(field: &FieldDefinition) -> Vec<FieldDefinition> 
     Vec::new()
 }
 
-fn field_def_to_dto(field: &FieldDefinition) -> ResolvedFieldDto {
-    let children = if field.field_type == FieldType::Group {
+fn resolve_blocks_for_field(
+    field: &FieldDefinition,
+    config_key: &str,
+    graph: &ContentGraph,
+    depth: usize,
+    active_blocks: &mut HashSet<String>,
+) -> Vec<ResolvedBlockDto> {
+    if depth >= MAX_NESTING_DEPTH {
+        return Vec::new();
+    }
+
+    let handles: Vec<String> = match field.config.get(config_key) {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect(),
+        _ => {
+            let mut all: Vec<(&String, &Arc<Blueprint>)> = graph.blocks.iter().collect();
+            all.sort_by(|(ka, ba), (kb, bb)| ba.title.cmp(&bb.title).then_with(|| ka.cmp(kb)));
+            all.into_iter().map(|(k, _)| k.clone()).collect()
+        }
+    };
+
+    let mut out = Vec::with_capacity(handles.len());
+    for handle in handles {
+        if active_blocks.contains(&handle) {
+            continue;
+        }
+        let Some(block_bp) = graph.blocks.get(&handle) else {
+            continue;
+        };
+        active_blocks.insert(handle.clone());
+        let resolved_fields = block_bp
+            .resolve_fields(&graph.fieldsets, &graph.blocks)
+            .unwrap_or_default();
+        let fields = resolved_fields
+            .iter()
+            .map(|rf| field_def_to_dto(&rf.field, graph, depth + 1, active_blocks))
+            .collect();
+        active_blocks.remove(&handle);
+
+        out.push(ResolvedBlockDto {
+            handle: block_bp.handle.clone(),
+            title: block_bp.title.clone(),
+            description: block_bp.description.clone(),
+            icon: block_bp.icon.clone(),
+            color: block_bp.color.clone(),
+            fields,
+        });
+    }
+
+    out
+}
+
+fn field_def_to_dto(
+    field: &FieldDefinition,
+    graph: &ContentGraph,
+    depth: usize,
+    active_blocks: &mut HashSet<String>,
+) -> ResolvedFieldDto {
+    let children = if field.field_type == FieldType::Group && depth < MAX_NESTING_DEPTH {
         extract_group_children_defs(field)
             .iter()
-            .map(field_def_to_dto)
+            .map(|child| field_def_to_dto(child, graph, depth + 1, active_blocks))
             .collect()
     } else {
         Vec::new()
+    };
+
+    let blocks = match field.field_type {
+        FieldType::Replicator => {
+            resolve_blocks_for_field(field, "blocks", graph, depth, active_blocks)
+        }
+        FieldType::Bard => resolve_blocks_for_field(field, "sets", graph, depth, active_blocks),
+        _ => Vec::new(),
     };
 
     let config_map: Map<String, Value> = field
@@ -934,6 +1092,7 @@ fn field_def_to_dto(field: &FieldDefinition) -> ResolvedFieldDto {
             .and_then(|c| serde_json::to_value(c).ok()),
         config: Value::Object(config_map),
         fields: children,
+        blocks,
     }
 }
 
@@ -958,8 +1117,9 @@ fn resolve_blueprint_dto(graph: &ContentGraph, blueprint: &Blueprint) -> Resolve
         );
     }
 
+    let mut active_blocks = HashSet::new();
     for rf in &resolved_fields {
-        let dto = field_def_to_dto(&rf.field);
+        let dto = field_def_to_dto(&rf.field, graph, 0, &mut active_blocks);
         if let Some(sec) = sections_map.get_mut(&rf.section) {
             sec.fields.push(dto);
         } else {
@@ -1191,6 +1351,52 @@ fn hydrate_relations_for_data(
                     out_entries,
                     out_terms,
                 );
+            }
+            "replicator" => {
+                if let Some(items) = val.as_array() {
+                    for item in items {
+                        if let Some(block_type) = item.get("type").and_then(Value::as_str)
+                            && let Some(block_def) =
+                                field.blocks.iter().find(|b| b.handle == block_type)
+                        {
+                            hydrate_relations_for_data(
+                                graph,
+                                &block_def.fields,
+                                item,
+                                site,
+                                cp_prefix,
+                                user,
+                                roles,
+                                out_entries,
+                                out_terms,
+                            );
+                        }
+                    }
+                }
+            }
+            "bard" => {
+                if let Some(nodes) = val.as_array() {
+                    for node in nodes {
+                        if node.get("kind").and_then(Value::as_str) == Some("set")
+                            && let Some(set_type) = node.get("type").and_then(Value::as_str)
+                            && let Some(values) = node.get("values")
+                            && let Some(block_def) =
+                                field.blocks.iter().find(|b| b.handle == set_type)
+                        {
+                            hydrate_relations_for_data(
+                                graph,
+                                &block_def.fields,
+                                values,
+                                site,
+                                cp_prefix,
+                                user,
+                                roles,
+                                out_entries,
+                                out_terms,
+                            );
+                        }
+                    }
+                }
             }
             _ => {}
         }
@@ -1472,7 +1678,7 @@ fn build_editor_payload(
     }
 }
 
-async fn read_json_payload<T: for<'de> Deserialize<'de>>(
+pub(crate) async fn read_json_payload<T: for<'de> Deserialize<'de>>(
     request: &mut Request,
 ) -> laravel::Result<T> {
     request.load_input().await?;
@@ -1637,7 +1843,7 @@ fn strip_entry_refs_from_value(
     }
 }
 
-async fn record_cp_audit(
+pub(crate) async fn record_cp_audit(
     user: &User,
     action: &str,
     target_path: Option<String>,
@@ -3012,4 +3218,544 @@ pub async fn search_relations(
         .collect();
 
     Ok(json_no_store(StatusCode::OK, json!({ "items": items })))
+}
+
+// ============================================================================
+// Structured Collection Tree Handlers (`T4.9`)
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn build_tree_node_dto(
+    graph: &ContentGraph,
+    node: &TreeNode,
+    collection: &str,
+    site: &str,
+    cp_prefix: &str,
+    now: DateTime<Utc>,
+    seen: &mut HashSet<String>,
+) -> Option<CollectionTreeNodeDto> {
+    if !seen.insert(node.entry.clone()) {
+        return None;
+    }
+    let entry = graph.entries_by_id.get(&node.entry)?;
+    if entry.collection != collection || entry.site != site {
+        return None;
+    }
+
+    let bp_title = graph
+        .blueprints
+        .get(&entry.blueprint)
+        .or_else(|| {
+            let key = format!("collections/{}/{}", entry.collection, entry.blueprint);
+            graph.blueprints.get(&key)
+        })
+        .map_or_else(|| entry.blueprint.clone(), |b| b.title.clone());
+
+    let uri = entry
+        .uri
+        .clone()
+        .or_else(|| {
+            graph
+                .tree_meta_by_entry_id
+                .get(&entry.id)
+                .map(|m| m.resolved_uri.clone())
+        })
+        .unwrap_or_else(|| format!("/{}", entry.slug.trim_start_matches('/')));
+
+    let children: Vec<CollectionTreeNodeDto> = node
+        .children
+        .iter()
+        .filter_map(|child| {
+            build_tree_node_dto(graph, child, collection, site, cp_prefix, now, seen)
+        })
+        .collect();
+
+    Some(CollectionTreeNodeDto {
+        entry_id: entry.id.clone(),
+        title: entry_display_title(entry),
+        slug: entry.slug.clone(),
+        uri,
+        status: status_slug(entry.status).to_owned(),
+        blueprint_title: bp_title,
+        updated_label: format_table_timestamp(entry.updated_at, now),
+        updated_relative: format_relative_time(entry.updated_at, now),
+        edit_url: format!("{cp_prefix}/collections/{}/entries/{}", entry.collection, entry.id),
+        is_orphan: false,
+        children,
+    })
+}
+
+fn count_tree_dto_nodes(nodes: &[CollectionTreeNodeDto]) -> usize {
+    nodes
+        .iter()
+        .map(|n| 1 + count_tree_dto_nodes(&n.children))
+        .sum()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_and_convert_tree_nodes(
+    incoming: &[IncomingTreeNode],
+    graph: &ContentGraph,
+    collection: &str,
+    site: &str,
+    depth: usize,
+    total_nodes: &mut usize,
+    active_ancestors: &mut HashSet<String>,
+    seen: &mut HashSet<String>,
+    errors: &mut Vec<FieldError>,
+) -> Vec<TreeNode> {
+    if depth >= MAX_TREE_DEPTH && !incoming.is_empty() {
+        errors.push(FieldError::new(
+            "tree",
+            format!(
+                "Page tree exceeds maximum nesting depth of {MAX_TREE_DEPTH} levels."
+            ),
+        ));
+        return Vec::new();
+    }
+
+    let mut out = Vec::with_capacity(incoming.len());
+    for node in incoming {
+        *total_nodes += 1;
+        if *total_nodes > MAX_TREE_NODES {
+            errors.push(FieldError::new(
+                "tree",
+                format!("Page tree cannot contain more than {MAX_TREE_NODES} nodes."),
+            ));
+            return out;
+        }
+
+        let entry_id = node.entry.trim();
+        if entry_id.is_empty() {
+            errors.push(FieldError::new(
+                "tree",
+                "Tree node is missing an entry ID.",
+            ));
+            continue;
+        }
+        if active_ancestors.contains(entry_id) {
+            errors.push(FieldError::new(
+                "tree",
+                format!("Cycle detected in page tree at entry '{entry_id}'."),
+            ));
+            continue;
+        }
+        if !seen.insert(entry_id.to_owned()) {
+            errors.push(FieldError::new(
+                "tree",
+                format!("Duplicate entry '{entry_id}' appears more than once in the page tree."),
+            ));
+            continue;
+        }
+
+        match graph.entries_by_id.get(entry_id) {
+            Some(entry) if entry.collection == collection && entry.site == site => {}
+            Some(_) => {
+                errors.push(FieldError::new(
+                    "tree",
+                    format!(
+                        "Entry '{entry_id}' does not belong to collection '{collection}' in site '{site}'."
+                    ),
+                ));
+                continue;
+            }
+            None => {
+                errors.push(FieldError::new(
+                    "tree",
+                    format!("Entry '{entry_id}' was not found."),
+                ));
+                continue;
+            }
+        }
+
+        active_ancestors.insert(entry_id.to_owned());
+        let children = validate_and_convert_tree_nodes(
+            &node.children,
+            graph,
+            collection,
+            site,
+            depth + 1,
+            total_nodes,
+            active_ancestors,
+            seen,
+            errors,
+        );
+        active_ancestors.remove(entry_id);
+
+        out.push(TreeNode {
+            entry: entry_id.to_owned(),
+            children,
+        });
+    }
+    out
+}
+
+/// `GET /cp/collections/{handle}/tree` — Hierarchical Page Tree view for structured collections (`T4.9`).
+pub async fn tree(
+    Params(handle): Params<String>,
+    Authenticated(user): Authenticated<User>,
+    state: Inject<AppState>,
+    session: Session,
+    request: Request,
+) -> laravel::Result<Response> {
+    let cp_prefix = state.config.brand.cp_prefix.trim_end_matches('/');
+    let graph = state.content_store.load();
+
+    let Some(collection_cfg) = graph.collections.get(&handle) else {
+        return Ok(not_found_response(
+            &request,
+            &format!("Collection '{handle}' not found."),
+        ));
+    };
+
+    let roles = load_user_roles(&user).await;
+    if !roles_allow_any(
+        &user,
+        &roles,
+        &["entries.view", "entries.edit", "entries.publish", "entries.create"],
+        Some(&handle),
+    ) {
+        return Ok(forbidden_response(
+            &user,
+            &request,
+            cp_prefix,
+            "entries.view",
+            Some(&handle),
+            &collection_cfg.title,
+            &format!("view {} tree", collection_cfg.title),
+            Some("collections"),
+        )
+        .await);
+    }
+
+    if !collection_cfg.structured {
+        return Ok(not_found_response(
+            &request,
+            &format!("Collection '{handle}' is not a structured collection."),
+        ));
+    }
+
+    let query_params = parse_query_map(&request);
+    let mut site = resolve_site(&state, &session, query_params.get("site").map(String::as_str));
+    if !collection_cfg.sites.is_empty()
+        && !collection_cfg.sites.iter().any(|s| s == &site)
+        && let Some(first) = collection_cfg.sites.first()
+    {
+        site = first.clone();
+    }
+
+    let now = Utc::now();
+    let existing_tree = graph.trees.get(&(site.clone(), handle.clone()));
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut nodes: Vec<CollectionTreeNodeDto> = existing_tree
+        .map(|t| {
+            t.tree
+                .iter()
+                .filter_map(|n| {
+                    build_tree_node_dto(&graph, n, &handle, &site, cp_prefix, now, &mut seen)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Append any orphan collection entries in this site so every page is visible & draggable.
+    let mut orphans: Vec<Arc<Entry>> = EntryQuery::new(&graph)
+        .collection(&handle)
+        .site(&site)
+        .include_drafts()
+        .include_future()
+        .get()
+        .into_iter()
+        .filter(|entry| !seen.contains(&entry.id))
+        .collect();
+    orphans.sort_by(|a, b| {
+        let a_home = a.slug == "home" || a.uri.as_deref() == Some("/");
+        let b_home = b.slug == "home" || b.uri.as_deref() == Some("/");
+        b_home
+            .cmp(&a_home)
+            .then_with(|| entry_display_title(a).cmp(&entry_display_title(b)))
+            .then_with(|| a.slug.cmp(&b.slug))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    for entry in orphans {
+        let bp_title = graph
+            .blueprints
+            .get(&entry.blueprint)
+            .or_else(|| {
+                let key = format!("collections/{}/{}", entry.collection, entry.blueprint);
+                graph.blueprints.get(&key)
+            })
+            .map_or_else(|| entry.blueprint.clone(), |b| b.title.clone());
+        let uri = entry
+            .uri
+            .clone()
+            .unwrap_or_else(|| format!("/{}", entry.slug.trim_start_matches('/')));
+        nodes.push(CollectionTreeNodeDto {
+            entry_id: entry.id.clone(),
+            title: entry_display_title(&entry),
+            slug: entry.slug.clone(),
+            uri,
+            status: status_slug(entry.status).to_owned(),
+            blueprint_title: bp_title,
+            updated_label: format_table_timestamp(entry.updated_at, now),
+            updated_relative: format_relative_time(entry.updated_at, now),
+            edit_url: format!("{cp_prefix}/collections/{}/entries/{}", entry.collection, entry.id),
+            is_orphan: true,
+            children: Vec::new(),
+        });
+    }
+
+    let total_pages = count_tree_dto_nodes(&nodes);
+    let site_domain = state
+        .config
+        .site(&site)
+        .map(extract_site_domain)
+        .unwrap_or_else(|| "localhost".to_owned());
+    let route_pattern = collection_cfg
+        .route
+        .clone()
+        .unwrap_or_else(|| "/{parent_uri}/{slug}".to_owned());
+    let save_url = format!("{cp_prefix}/collections/{handle}/tree");
+    let etag = existing_tree.map(|t| t.content_hash.clone());
+    let collection_meta = build_collection_meta(&state, &graph, collection_cfg, &user, &roles);
+
+    let payload = CollectionTreePayloadDto {
+        collection: collection_meta,
+        site,
+        site_domain,
+        route_pattern,
+        max_depth: MAX_TREE_DEPTH,
+        total_pages,
+        etag,
+        save_url,
+        tree: nodes,
+    };
+
+    if wants_json_api(&request) {
+        return Ok(json_no_store(StatusCode::OK, payload));
+    }
+
+    Ok(render_cp(
+        "Entries/Tree",
+        props! {
+            collection => payload.collection,
+            site => payload.site,
+            siteDomain => payload.site_domain,
+            routePattern => payload.route_pattern,
+            maxDepth => payload.max_depth,
+            totalPages => payload.total_pages,
+            etag => payload.etag,
+            saveUrl => payload.save_url,
+            tree => payload.tree,
+        },
+    )
+    .into_response())
+}
+
+/// `PUT /cp/collections/{handle}/tree` — Save structured page hierarchy & recompute `{parent_uri}` URIs (`T4.9`).
+pub async fn update_tree(
+    Params(handle): Params<String>,
+    Authenticated(user): Authenticated<User>,
+    state: Inject<AppState>,
+    session: Session,
+    inertia: Inertia,
+    mut request: Request,
+) -> laravel::Result<Response> {
+    let cp_prefix = state.config.brand.cp_prefix.trim_end_matches('/');
+    let graph = state.content_store.load();
+
+    let Some(collection_cfg) = graph.collections.get(&handle) else {
+        return Ok(not_found_response(
+            &request,
+            &format!("Collection '{handle}' not found."),
+        ));
+    };
+
+    let roles = load_user_roles(&user).await;
+    if !roles_allow_permission(&user, &roles, "entries.edit", Some(&handle)) {
+        return Ok(forbidden_response(
+            &user,
+            &request,
+            cp_prefix,
+            "entries.edit",
+            Some(&handle),
+            &collection_cfg.title,
+            &format!("reorder {} tree", collection_cfg.title),
+            Some("collections"),
+        )
+        .await);
+    }
+
+    if !collection_cfg.structured {
+        return Err(to_invalid_input(
+            &[FieldError::new(
+                "collection",
+                format!("Collection '{handle}' is not configured as a structured collection."),
+            )],
+            None,
+        )
+        .into());
+    }
+
+    let payload: UpdateTreePayload = read_json_payload(&mut request).await?;
+    let site = if let Some(req_site) = payload
+        .site
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !state.config.sites.iter().any(|s| s.handle == req_site) {
+            return Err(to_invalid_input(
+                &[FieldError::new("site", format!("Unknown site '{req_site}'."))],
+                None,
+            )
+            .into());
+        }
+        if !collection_cfg.sites.is_empty()
+            && !collection_cfg.sites.iter().any(|s| s == req_site)
+        {
+            return Err(to_invalid_input(
+                &[FieldError::new(
+                    "site",
+                    format!(
+                        "Collection '{handle}' is not enabled for site '{req_site}'."
+                    ),
+                )],
+                None,
+            )
+            .into());
+        }
+        req_site.to_owned()
+    } else {
+        resolve_site(&state, &session, None)
+    };
+
+    let mut total_nodes = 0usize;
+    let mut active_ancestors = HashSet::new();
+    let mut seen = HashSet::new();
+    let mut errors = Vec::new();
+    let converted_nodes = validate_and_convert_tree_nodes(
+        &payload.tree,
+        &graph,
+        &handle,
+        &site,
+        0,
+        &mut total_nodes,
+        &mut active_ancestors,
+        &mut seen,
+        &mut errors,
+    );
+    if !errors.is_empty() {
+        return Err(to_invalid_input(&errors, None).into());
+    }
+
+    let before_hash = graph
+        .trees
+        .get(&(site.clone(), handle.clone()))
+        .map(|t| t.content_hash.clone());
+
+    let candidate_tree = CollectionTree {
+        collection: handle.clone(),
+        site: site.clone(),
+        tree: converted_nodes,
+        source_path: PathBuf::new(),
+        content_hash: String::new(),
+    };
+
+    let expected_etag = payload
+        .expected_etag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let saved = match state
+        .content_store
+        .save_tree(candidate_tree, expected_etag)
+        .await
+    {
+        Ok(tree) => tree,
+        Err(StoreError::EtagMismatch { expected, actual }) => {
+            if wants_json_api(&request) {
+                return Ok(json_no_store(
+                    StatusCode::CONFLICT,
+                    json!({
+                        "error": "etag_mismatch",
+                        "expected": expected,
+                        "actual": actual,
+                        "message": "This page tree was modified elsewhere. Reload to inspect the latest version.",
+                    }),
+                ));
+            }
+            return Err(to_invalid_input(
+                &[FieldError::new(
+                    "etag",
+                    "This page tree was modified elsewhere. Reload before saving.",
+                )],
+                None,
+            )
+            .into());
+        }
+        Err(StoreError::Model(err)) => {
+            let msg = match err {
+                ModelError::TreeCycle { entry_id, .. } => {
+                    format!("Cycle detected in page tree at entry '{entry_id}'.")
+                }
+                ModelError::DuplicateTreeEntry { entry_id, .. } => {
+                    format!("Duplicate entry '{entry_id}' appears in the page tree.")
+                }
+                ModelError::MaxTreeDepthExceeded { max_depth, .. } => {
+                    format!("Page tree exceeds maximum nesting depth of {max_depth}.")
+                }
+                ModelError::MissingTreeEntry { entry_id, .. } => {
+                    format!("Entry '{entry_id}' does not exist in collection '{handle}'.")
+                }
+                other => other.to_string(),
+            };
+            return Err(to_invalid_input(&[FieldError::new("tree", msg)], None).into());
+        }
+        Err(StoreError::InvalidInput { message }) => {
+            return Err(to_invalid_input(&[FieldError::new("tree", message)], None).into());
+        }
+        Err(err) => return Err(std::io::Error::other(err.to_string()).into()),
+    };
+
+    let source_path = saved.source_path.to_string_lossy().replace('\\', "/");
+    record_cp_audit(
+        &user,
+        "cp.trees.update",
+        Some(source_path.clone()),
+        Some(format!(
+            "Saved {} tree ({total_nodes} pages, site '{site}')",
+            collection_cfg.title
+        )),
+        before_hash,
+        Some(saved.content_hash.clone()),
+    )
+    .await;
+
+    let updated_graph = state.content_store.load();
+    let uris: HashMap<String, String> = updated_graph
+        .entries_by_id
+        .values()
+        .filter(|e| e.collection == handle && e.site == site)
+        .filter_map(|e| e.uri.clone().map(|u| (e.id.clone(), u)))
+        .collect();
+
+    if wants_json_api(&request) {
+        return Ok(json_no_store(
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "etag": saved.content_hash,
+                "sourcePath": source_path,
+                "nodeCount": total_nodes,
+                "uris": uris,
+                "message": format!("Saved {} tree.", collection_cfg.title),
+            }),
+        ));
+    }
+
+    inertia.flash("success", format!("Saved {} tree.", collection_cfg.title));
+    Ok(Redirect::to(format!("{cp_prefix}/collections/{handle}/tree")).into_response())
 }
