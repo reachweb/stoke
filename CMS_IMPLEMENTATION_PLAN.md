@@ -15,11 +15,11 @@ Update counts and statuses as tasks are completed. Pick the first unchecked task
 | **Phase 0** | Project Setup, Workspace Architecture & Laravel Rust Beta Validation | `2R + 6T` | 8 | `8 / 8` | `Complete` |
 | **Phase 1** | Core Flat-File Content Engine, Blueprints, Validator & Query Builder | `1R + 10T` | 11 | `11 / 11` | `Complete` |
 | **Phase 2** | Templating, Public Routing, Media Pipeline & SEO | `2R + 9T` | 11 | `11 / 11` | `Complete` |
-| **Phase 3** | Embedded Rust MCP Server (`stdio` + Streamable HTTP) & Agent Skills | `1R + 8T` | 9 | `5 / 9` | `In Progress` |
+| **Phase 3** | Embedded Rust MCP Server (`stdio` + Streamable HTTP) & Agent Skills | `1R + 8T` | 9 | `7 / 9` | `In Progress` |
 | **Phase 4** | Control Panel Design System & Authoring MVP | `1R + 11T` | 12 | `0 / 12` | `Not Started` |
 | **Phase 5** | Split-Screen Live Preview (Reverb), Durable Workflows, Git & Polish | `1R + 8T` | 9 | `0 / 9` | `Not Started` |
 | **Phase 6** | End-to-End Agent Benchmark, Security Hardening & Production Readiness | `1R + 5T` | 6 | `0 / 6` | `Not Started` |
-| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`35 / 66`** | **`In Progress`** |
+| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`37 / 66`** | **`In Progress`** |
 
 ---
 
@@ -1423,7 +1423,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Wire `check_broken_links(include_drafts, check_images)` to `LinkChecker::check_all`.
   - **Verification:** `cargo test -p stoke-mcp tools::verification` verifies end-to-end detection of intentionally broken links and accurate in-memory HTML rendering with microsecond timing.
 
-- [ ] **T3.5 — Implement MCP Resources (`stoke://...`) & Audit Event Hook**
+- [x] **T3.5 — Implement MCP Resources (`stoke://...`) & Audit Event Hook**
   - **Depends on:** T0.4, T3.2, T3.4
   - **Files:** `crates/stoke-mcp/src/resources.rs`, `crates/stoke-mcp/src/audit.rs`
   - **Steps:**
@@ -1431,7 +1431,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     2. Implement an `McpAuditSink` trait that records every tool call (`actor`, `transport`, `tool_name`, `target_path`, `duration_ms`, `outcome`, `before_hash`, `after_hash`) into the `audit_logs` SQL table and emits an event for the CP AI/MCP Inbox.
   - **Verification:** `cargo test -p stoke-mcp resources:: audit::` reads every `stoke://` resource URI and asserts audit records are emitted on write calls.
 
-- [ ] **T3.6 — Mount Authenticated Streamable HTTP `/mcp` Endpoint with Scoped PATs, `Origin` Protection & Rate Limiting**
+- [x] **T3.6 — Mount Authenticated Streamable HTTP `/mcp` Endpoint with Scoped PATs, `Origin` Protection & Rate Limiting**
   - **Depends on:** T0.4, R3.1, T3.1, T3.5
   - **Files:** `src/http/middleware/mcp_auth.rs`, `src/routes/api.rs`, `src/routes/console.rs`
   - **Steps:**
