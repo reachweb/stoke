@@ -229,9 +229,10 @@ pub async fn index(
         })
         .collect();
 
-    // Waiting for review: combine SQL `editorial_reviews` (in_review) + flat-file `InReview` entries.
+    // Waiting for review: combine SQL `editorial_reviews` (in_review, active site) + flat-file `InReview` entries.
     let reviews = EditorialReview::query()
         .filter(EditorialReview::status.eq("in_review"))
+        .filter(EditorialReview::site.eq(&active_site))
         .order_by(EditorialReview::created_at.desc())
         .limit(6)
         .get()

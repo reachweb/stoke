@@ -177,7 +177,7 @@ impl Middleware for RequirePermission {
         let Some(user): Option<User> = request.user().await? else {
             // Fail closed when unauthenticated.
             let is_inertia = request.header("x-inertia").is_some();
-            if request.wants_json() && !is_inertia {
+            if (request.wants_json() || request.expects_json()) && !is_inertia {
                 return Ok((
                     StatusCode::UNAUTHORIZED,
                     Json(json!({
@@ -188,7 +188,7 @@ impl Middleware for RequirePermission {
                     .into_response());
             }
             let config = resolve_stoke_config().await;
-            let login_url = format!("{}/login", config.brand.cp_prefix.trim_end_matches('/'));
+            let login_url = cp_url(&config.brand.cp_prefix, "login");
             return Ok(Redirect::to(login_url).into_response());
         };
 
@@ -214,7 +214,7 @@ impl Middleware for RequirePermission {
             .unwrap_or_else(|| self.permission.replace(['.', '_'], " "));
 
         let is_inertia = request.header("x-inertia").is_some();
-        if request.wants_json() && !is_inertia {
+        if (request.wants_json() || request.expects_json()) && !is_inertia {
             return Ok((
                 StatusCode::FORBIDDEN,
                 Json(json!({
@@ -254,5 +254,47 @@ impl Middleware for RequirePermission {
             format!("Forbidden: missing permission `{effective_permission}`."),
         )
             .into_response())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_cp_intended_url;
+
+    #[test]
+    fn sanitize_cp_intended_url_allows_safe_cp_paths_and_blocks_open_redirects() {
+        assert_eq!(
+            sanitize_cp_intended_url("/cp", "/cp"),
+            Some("/cp".to_owned())
+        );
+        assert_eq!(
+            sanitize_cp_intended_url("/cp/collections/articles?status=draft", "/cp"),
+            Some("/cp/collections/articles?status=draft".to_owned())
+        );
+        assert_eq!(
+            sanitize_cp_intended_url("/studio/blueprints", "/studio"),
+            Some("/studio/blueprints".to_owned())
+        );
+
+        for rejected in [
+            "",
+            "   ",
+            "https://evil.example/cp",
+            "//evil.example/cp",
+            "/\\evil.example/cp",
+            "/cp\\evil",
+            "/cp\r\nSet-Cookie: a=b",
+            "/cp-evil/settings",
+            "/other/page",
+            "/cp/login",
+            "/cp/login?next=/cp",
+            "/cp/setup",
+        ] {
+            assert_eq!(
+                sanitize_cp_intended_url(rejected, "/cp"),
+                None,
+                "expected `{rejected}` to be rejected"
+            );
+        }
     }
 }

@@ -78,6 +78,7 @@ export interface SharedFlash {
     info?: string | null;
     warning?: string | null;
     toast?: SharedFlashToast | null;
+    [key: string]: unknown;
 }
 
 export interface SharedPageProps {
@@ -95,5 +96,6 @@ export interface SharedPageProps {
 declare module '@inertiajs/core' {
     export interface InertiaConfig {
         sharedPageProps: SharedPageProps;
+        flashDataType: SharedFlash;
     }
 }

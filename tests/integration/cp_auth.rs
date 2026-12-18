@@ -38,10 +38,15 @@ async fn unauthenticated_cp_redirects_to_login_and_empty_db_routes_to_first_run_
             .ends_with("/cp/setup")
     );
 
-    // GET /cp/setup renders Auth/Setup cleanly.
+    // GET /cp/setup renders Auth/Setup cleanly and does NOT disclose internal nav/git metadata to guests.
     let setup_page = app.get("/cp/setup").await;
     setup_page.assert_ok();
-    setup_page.assert_inertia().component("Auth/Setup");
+    setup_page
+        .assert_inertia()
+        .component("Auth/Setup")
+        .has_count("nav.collections", 0)
+        .equals("nav.assetsCount", 0)
+        .equals("nav.git.branch", "");
 
     // POST /cp/setup creates the first super-admin, signs them in, and redirects to /cp.
     let created_resp = app
@@ -71,12 +76,14 @@ async fn unauthenticated_cp_redirects_to_login_and_empty_db_routes_to_first_run_
     assert!(admin.is_super_admin);
     assert_eq!(admin.name, "Theo Brennan");
 
-    // Authenticated session cookie from setup accesses /cp Dashboard with full shared props.
+    // Authenticated session cookie from setup accesses /cp Dashboard with full shared props
+    // and receives the Inertia v3 flashed welcome message.
     let dash = app.get("/cp").with_cookies_from(&created_resp).await;
     dash.assert_ok();
     let inertia_page = dash.assert_inertia();
     inertia_page
         .component("Dashboard")
+        .has_flash("success")
         .equals("brand.name", "Stoke")
         .equals("auth.user.email", "theo@fieldnotes.dev")
         .equals("auth.user.isSuperAdmin", true)
@@ -137,12 +144,14 @@ async fn login_lockout_countdown_valid_session_and_logout(app: Application) -> l
     })
     .await?;
 
-    // GET /cp/login renders Auth/Login once a user exists.
+    // GET /cp/login renders Auth/Login once a user exists and hides internal nav/git metadata from guests.
     app.get("/cp/login")
         .await
         .assert_ok()
         .assert_inertia()
-        .component("Auth/Login");
+        .component("Auth/Login")
+        .has_count("nav.collections", 0)
+        .equals("nav.git.branch", "");
 
     // First failed password attempt flashes remaining-attempts countdown on `password`.
     let fail_1 = app

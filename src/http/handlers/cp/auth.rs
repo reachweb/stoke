@@ -1,6 +1,6 @@
 //! Control Panel Authentication, First-Run Setup & Site Switcher Handlers (`T4.3`).
 //!
-//! - `GET /cp/login` (`show_login`, `#[laravel::auth::page(login)]`) — redirects to `/cp/setup` when zero users exist
+//! - `GET /cp/login` (`show_login`) — redirects to `/cp/setup` when zero users exist
 //! - `POST /cp/login` (`login`) — rate-limited (`5 attempts / 15 minutes`), constant-message credential validation
 //! - `POST /cp/logout` (`logout`) — clears session, invalidates remember tokens, clears Inertia history
 //! - `GET /cp/setup` (`show_setup`) & `POST /cp/setup` (`store_setup`) — fail-closed first-run super-admin creation
@@ -96,7 +96,7 @@ pub async fn login(
     login: ValidRequest<LoginInput>,
 ) -> laravel::Result<Redirect> {
     let limit = Limit::per(LOGIN_MAX_ATTEMPTS, LOGIN_LOCKOUT_MINUTES.minutes());
-    let key = format!("cp:login:{}|{}", login.email, login.request().ip());
+    let key = format!("cp:login:{}|{}", login.email.trim(), login.request().ip());
 
     if let Err(too_many) = rate_limit::check(&key, limit).await? {
         let retry_mins = too_many.retry_after().as_secs().div_ceil(60).max(1);

@@ -251,6 +251,52 @@ async fn cp_search_requires_auth_returns_grouped_fts5_results_and_runs_under_15m
             "author without blueprints permission must not receive blueprint search hits"
         );
 
+        // Collection-scoped user (`entries.view:pages`) must NEVER see `articles` drafts or collections.
+        let pages_only = create!(User {
+            name: "Pages Editor",
+            email: "pages@fieldnotes.dev",
+            password: "SearchTestPagesPass2026!",
+            is_super_admin: false,
+        })
+        .await?;
+        let pages_role = create!(Role {
+            handle: "pages-editor",
+            title: "Pages Editor",
+            permissions: json!(["entries.view:pages"]),
+        })
+        .await?;
+        let pid = pages_only.id;
+        let prid = pages_role.id;
+        db::query!("INSERT INTO user_roles (user_id, role_id) VALUES ({pid}, {prid})")
+            .insert()
+            .await?;
+
+        let scoped_resp = app
+            .get("/cp/api/search?q=foc")
+            .header("Accept", "application/json")
+            .acting_as(&pages_only)
+            .await;
+        scoped_resp.assert_ok();
+        let scoped_json: Value = scoped_resp.json();
+        assert_eq!(
+            scoped_json["entries"].as_array().unwrap().len(),
+            0,
+            "pages-only role must not see articles drafts/entries in /cp/api/search: {scoped_json}"
+        );
+
+        let scoped_col = app
+            .get("/cp/api/search?q=article")
+            .header("Accept", "application/json")
+            .acting_as(&pages_only)
+            .await;
+        scoped_col.assert_ok();
+        let scoped_col_json: Value = scoped_col.json();
+        assert_eq!(
+            scoped_col_json["collections"].as_array().unwrap().len(),
+            0,
+            "pages-only role must not see articles collection in /cp/api/search: {scoped_col_json}"
+        );
+
         // 4. Malicious / FTS5-operator query never crashes or causes SQL errors.
         let fts_injection = app
             .get("/cp/api/search?q=%22OR%20NEAR(focal)%20--%20%3B%20DROP%20TABLE%20users")

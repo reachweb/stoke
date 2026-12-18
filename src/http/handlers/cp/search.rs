@@ -18,7 +18,7 @@ use stoke_core::search::{MAX_SEARCH_QUERY_CHARS, SearchIndex};
 use stoke_media::preset_url;
 
 use crate::http::handlers::cp::shared::ACTIVE_SITE_SESSION_KEY;
-use crate::models::User;
+use crate::models::{Role, User};
 use crate::state::AppState;
 
 const MAX_ENTRY_HITS: usize = 8;
@@ -150,6 +150,33 @@ fn extract_query_param(request: &Request) -> String {
     String::new()
 }
 
+fn user_has_permission(
+    user: &User,
+    roles: &[Role],
+    permission: &str,
+    scope: Option<&str>,
+) -> bool {
+    if user.is_super_admin {
+        return true;
+    }
+    roles.iter().any(|role| {
+        role.permissions_iter()
+            .any(|granted| User::permission_matches(granted, permission, scope))
+    })
+}
+
+fn can_view_collection(user: &User, roles: &[Role], collection: &str) -> bool {
+    user_has_permission(user, roles, "entries.view", Some(collection))
+        || user_has_permission(user, roles, "entries.edit", Some(collection))
+        || user_has_permission(user, roles, "entries.publish", Some(collection))
+        || user_has_permission(user, roles, "entries.create", Some(collection))
+}
+
+fn can_create_collection(user: &User, roles: &[Role], collection: &str) -> bool {
+    user_has_permission(user, roles, "entries.create", Some(collection))
+        || user_has_permission(user, roles, "entries.edit", Some(collection))
+}
+
 /// `GET /cp/api/search?q=...` — authenticated grouped instant search backed by `SqliteFts5Search`.
 pub async fn search(
     Authenticated(user): Authenticated<User>,
@@ -171,22 +198,42 @@ pub async fn search(
                 .map_or_else(|| "default".to_owned(), |s| s.handle.clone())
         });
 
+    // Load the user's RBAC roles once up front to avoid per-hit DB queries.
+    let user_roles: Vec<Role> = if user.is_super_admin {
+        Vec::new()
+    } else if let Some(loaded) = user.roles.try_loaded() {
+        loaded.to_vec()
+    } else {
+        user.roles().get().await.unwrap_or_default()
+    };
+
     let graph = state.content_store.load();
 
-    // 1. Entries via SQLite FTS5 BM25 + Porter stemmer + prefix matching.
+    // 1. Entries via SQLite FTS5 BM25 + Porter stemmer + prefix matching (collection-RBAC scoped).
     let mut entries = Vec::new();
     if !query.is_empty() {
         let fts = state
             .search_index()
             .await
             .map_err(|err| std::io::Error::other(format!("search index unavailable: {err}")))?;
+        let fetch_limit = if user.is_super_admin {
+            MAX_ENTRY_HITS
+        } else {
+            MAX_ENTRY_HITS * 4
+        };
         let hits = fts
-            .search(&query, None, Some(&active_site), MAX_ENTRY_HITS)
+            .search(&query, None, Some(&active_site), fetch_limit)
             .await
             .map_err(|err| std::io::Error::other(format!("FTS5 search query failed: {err}")))?;
 
         for hit in hits {
+            if entries.len() >= MAX_ENTRY_HITS {
+                break;
+            }
             if let Some(entry) = graph.entries_by_id.get(&hit.entry_id) {
+                if !can_view_collection(&user, &user_roles, &entry.collection) {
+                    continue;
+                }
                 let col_title = graph
                     .collections
                     .get(&entry.collection)
@@ -213,19 +260,20 @@ pub async fn search(
         }
     }
 
-    // 2. Collections matching query substring.
+    // 2. Collections matching query substring (filtered by collection view permission).
     let mut collections = Vec::new();
     if !query_lower.is_empty() {
         let mut matched: Vec<_> = graph
             .collections
             .values()
             .filter(|col| {
-                col.title.to_ascii_lowercase().contains(&query_lower)
-                    || col.handle.to_ascii_lowercase().contains(&query_lower)
-                    || col
-                        .route
-                        .as_deref()
-                        .is_some_and(|r| r.to_ascii_lowercase().contains(&query_lower))
+                can_view_collection(&user, &user_roles, &col.handle)
+                    && (col.title.to_ascii_lowercase().contains(&query_lower)
+                        || col.handle.to_ascii_lowercase().contains(&query_lower)
+                        || col
+                            .route
+                            .as_deref()
+                            .is_some_and(|r| r.to_ascii_lowercase().contains(&query_lower)))
             })
             .collect();
         matched.sort_by(|a, b| a.title.cmp(&b.title));
@@ -256,8 +304,8 @@ pub async fn search(
     }
 
     // 3. Blueprints (gated by RBAC permission check).
-    let can_blueprints = user.can("blueprints.manage", None).await.unwrap_or(false)
-        || user.can("blueprints.view", None).await.unwrap_or(false);
+    let can_blueprints = user_has_permission(&user, &user_roles, "blueprints.manage", None)
+        || user_has_permission(&user, &user_roles, "blueprints.view", None);
     let mut blueprints = Vec::new();
     if !query_lower.is_empty() && can_blueprints {
         let mut matched: Vec<_> = graph
@@ -282,9 +330,18 @@ pub async fn search(
         }
     }
 
-    // 4. Assets matching filename, relative path, or alt text (never leaking OS paths).
+    // 4. Assets matching filename, relative path, or alt text (RBAC-aware, never leaking OS paths).
+    let can_any_collection = graph
+        .collections
+        .keys()
+        .any(|col| can_view_collection(&user, &user_roles, col));
+    let can_assets = user_has_permission(&user, &user_roles, "assets.view", None)
+        || user_has_permission(&user, &user_roles, "assets.upload", None)
+        || user_has_permission(&user, &user_roles, "assets.manage", None)
+        || can_any_collection;
     let mut assets = Vec::new();
     if !query_lower.is_empty()
+        && can_assets
         && let Ok(all_assets) = state.media_service.list_folder("", true).await
     {
         for item in all_assets {
@@ -339,10 +396,10 @@ pub async fn search(
 
     // 5. Contextual Quick Actions (RBAC-aware).
     let mut actions = Vec::new();
-    let can_settings = user.can("settings.manage", None).await.unwrap_or(false);
+    let can_settings = user_has_permission(&user, &user_roles, "settings.manage", None);
     let mut all_actions: Vec<SearchActionHit> = Vec::new();
 
-    if !assets.is_empty() || "edit focal point".contains(&query_lower) {
+    if can_assets && (!assets.is_empty() || "edit focal point".contains(&query_lower)) {
         all_actions.push(SearchActionHit {
             id: "edit-focal-point".to_owned(),
             title: "Edit focal point…".to_owned(),
@@ -353,7 +410,11 @@ pub async fn search(
         });
     }
 
-    let mut sorted_cols: Vec<_> = graph.collections.values().collect();
+    let mut sorted_cols: Vec<_> = graph
+        .collections
+        .values()
+        .filter(|col| can_create_collection(&user, &user_roles, &col.handle))
+        .collect();
     sorted_cols.sort_by(|a, b| a.title.cmp(&b.title));
     for (idx, col) in sorted_cols.into_iter().enumerate() {
         let singular = col.title.strip_suffix('s').unwrap_or(&col.title);

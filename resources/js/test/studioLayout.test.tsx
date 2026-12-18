@@ -12,40 +12,54 @@ import type { SharedPageProps } from '@/types/inertia';
 const mockVisit = vi.fn();
 const mockPost = vi.fn();
 const mockReload = vi.fn();
+const mockToastSuccess = vi.fn();
+let currentMockFlash: Record<string, unknown> = {};
+let currentMockUser = {
+    id: 1,
+    name: 'Theo Brennan',
+    email: 'theo@fieldnotes.dev',
+    initials: 'TB',
+    isSuperAdmin: true,
+    roles: ['admin'],
+    primaryRole: 'Admin',
+    permissions: ['*'],
+};
 
-const mockSharedProps: SharedPageProps = {
-    brand: {
-        name: 'Stoke',
-        accentHex: '#C84E1D',
-        cpPrefix: '/cp',
-        version: '0.1.0',
-    },
-    auth: {
-        user: {
-            id: 1,
-            name: 'Theo Brennan',
-            email: 'theo@fieldnotes.dev',
-            initials: 'TB',
-            isSuperAdmin: true,
-            roles: ['admin'],
-            primaryRole: 'Admin',
-            permissions: ['*'],
+function buildMockSharedProps(): SharedPageProps {
+    return {
+        brand: {
+            name: 'Stoke',
+            accentHex: '#C84E1D',
+            cpPrefix: '/cp',
+            version: '0.1.0',
         },
-    },
-    nav: {
-        collections: [
-            { handle: 'articles', title: 'Articles', entryCount: 42, routePattern: '/blog/{year}/{slug}' },
-            { handle: 'pages', title: 'Pages', entryCount: 8, routePattern: '/{slug}' },
-            { handle: 'changelog', title: 'Changelog', entryCount: 12, routePattern: '/changelog/{slug}' },
+        auth: {
+            user: currentMockUser,
+        },
+        nav: {
+            collections: [
+                { handle: 'articles', title: 'Articles', entryCount: 42, routePattern: '/blog/{year}/{slug}' },
+                { handle: 'pages', title: 'Pages', entryCount: 8, routePattern: '/{slug}' },
+                { handle: 'changelog', title: 'Changelog', entryCount: 12, routePattern: '/changelog/{slug}' },
+            ],
+            taxonomies: [{ handle: 'tags', title: 'Tags', termCount: 14 }],
+            globals: [{ handle: 'site', title: 'Site settings' }],
+            navigationsCount: 2,
+            assetsCount: 218,
+            git: { enabled: true, branch: 'main', ahead: 2, syncedLabel: 'synced 2m ago' },
+        },
+        sites: [
+            {
+                handle: 'default',
+                name: 'Fieldnotes Journal',
+                locale: 'en',
+                urlPrefix: '/',
+                domain: 'fieldnotes.dev',
+                monogram: 'FF',
+                isDefault: true,
+            },
         ],
-        taxonomies: [{ handle: 'tags', title: 'Tags', termCount: 14 }],
-        globals: [{ handle: 'site', title: 'Site settings' }],
-        navigationsCount: 2,
-        assetsCount: 218,
-        git: { enabled: true, branch: 'main', ahead: 2, syncedLabel: 'synced 2m ago' },
-    },
-    sites: [
-        {
+        activeSite: {
             handle: 'default',
             name: 'Fieldnotes Journal',
             locale: 'en',
@@ -54,20 +68,19 @@ const mockSharedProps: SharedPageProps = {
             monogram: 'FF',
             isDefault: true,
         },
-    ],
-    activeSite: {
-        handle: 'default',
-        name: 'Fieldnotes Journal',
-        locale: 'en',
-        urlPrefix: '/',
-        domain: 'fieldnotes.dev',
-        monogram: 'FF',
-        isDefault: true,
-    },
-    flash: {},
-    aiPendingCount: 3,
-    errors: {},
-};
+        flash: {},
+        aiPendingCount: 3,
+        errors: {},
+    };
+}
+
+vi.mock('sonner', () => ({
+    toast: Object.assign(vi.fn(), {
+        success: (...args: unknown[]) => mockToastSuccess(...args),
+        error: vi.fn(),
+        warning: vi.fn(),
+    }),
+}));
 
 vi.mock('@inertiajs/react', () => ({
     Head: ({ title }: { title?: string }) => <title>{title}</title>,
@@ -84,7 +97,7 @@ vi.mock('@inertiajs/react', () => ({
             {children}
         </a>
     ),
-    usePage: () => ({ props: mockSharedProps }),
+    usePage: () => ({ props: buildMockSharedProps(), flash: currentMockFlash }),
     router: {
         visit: (...args: unknown[]) => mockVisit(...args),
         post: (...args: unknown[]) => mockPost(...args),
@@ -100,6 +113,18 @@ describe('T4.2 StudioLayout, Dashboard & StudioPortalContext', () => {
         mockVisit.mockReset();
         mockPost.mockReset();
         mockReload.mockReset();
+        mockToastSuccess.mockReset();
+        currentMockFlash = {};
+        currentMockUser = {
+            id: 1,
+            name: 'Theo Brennan',
+            email: 'theo@fieldnotes.dev',
+            initials: 'TB',
+            isSuperAdmin: true,
+            roles: ['admin'],
+            primaryRole: 'Admin',
+            permissions: ['*'],
+        };
     });
 
     it('renders StudioLayout and Dashboard in light and dark modes with accessible landmarks', () => {
@@ -202,5 +227,35 @@ describe('T4.2 StudioLayout, Dashboard & StudioPortalContext', () => {
         const portalRoot = dialog.querySelector('[data-stoke-portal-root]');
         expect(portalRoot).not.toBeNull();
         expect(portalRoot?.textContent).toContain('Inside modal portal');
+    });
+
+    it('keeps unscoped admin nav items locked for collection-scoped wildcard grants and bridges Inertia v3 top-level flash', () => {
+        currentMockUser = {
+            id: 2,
+            name: 'Sofia Marchetti',
+            email: 'sofia@fieldnotes.dev',
+            initials: 'SM',
+            isSuperAdmin: false,
+            roles: ['Author'],
+            primaryRole: 'Author',
+            permissions: ['*:articles', 'blueprints.manage:articles'],
+        };
+        currentMockFlash = {
+            success: 'Welcome to Stoke, Sofia Marchetti!',
+        };
+
+        render(
+            <TooltipProvider>
+                <StudioLayout breadcrumbs={[{ label: 'Home' }]} activeSection="home">
+                    <div>Scoped author view</div>
+                </StudioLayout>
+            </TooltipProvider>,
+        );
+
+        const blueprintsLink = screen.getByRole('link', { name: /Blueprints/i });
+        const settingsLink = screen.getByRole('link', { name: /Settings/i });
+        expect(blueprintsLink).toHaveAttribute('title', 'Requires the blueprints.manage permission');
+        expect(settingsLink).toHaveAttribute('title', 'Requires the settings.manage permission');
+        expect(mockToastSuccess).toHaveBeenCalledWith('Welcome to Stoke, Sofia Marchetti!');
     });
 });

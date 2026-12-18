@@ -72,21 +72,38 @@ export interface StudioLayoutProps {
 
 const RAIL_COLLAPSED_KEY = 'stoke-rail-collapsed';
 
-function hasPermission(user: SharedUser | null | undefined, required: string): boolean {
+function hasPermission(
+    user: SharedUser | null | undefined,
+    required: string,
+    scope?: string,
+): boolean {
     if (!user) return false;
     if (user.isSuperAdmin) return true;
+    const reqTrimmed = required.trim();
+    if (!reqTrimmed) return false;
+    const reqColon = reqTrimmed.indexOf(':');
+    const reqAction = reqColon >= 0 ? reqTrimmed.slice(0, reqColon) : reqTrimmed;
+    const reqScope = scope ?? (reqColon >= 0 ? reqTrimmed.slice(reqColon + 1) : undefined);
+
     const perms = user.permissions ?? [];
-    for (const granted of perms) {
-        if (granted === '*' || granted === required) {
+    for (const rawGranted of perms) {
+        const granted = rawGranted.trim();
+        if (!granted) continue;
+        const colon = granted.indexOf(':');
+        const grantedAction = colon >= 0 ? granted.slice(0, colon) : granted;
+        const grantedScope = colon >= 0 ? granted.slice(colon + 1) : undefined;
+
+        const actionMatch =
+            grantedAction === '*' ||
+            grantedAction === reqAction ||
+            (grantedAction.endsWith('.*') && reqAction.startsWith(grantedAction.slice(0, -1)));
+        if (!actionMatch) continue;
+
+        // Mirror `User::permission_matches`: unscoped or wildcard scope matches any scope;
+        // a scoped grant only matches the exact requested scope.
+        if (grantedScope === undefined || grantedScope === '*' || grantedScope === reqScope) {
             return true;
         }
-        const [grantedAction] = granted.split(':');
-        if (grantedAction === '*') return true;
-        if (grantedAction.endsWith('.*')) {
-            const prefix = grantedAction.slice(0, -1);
-            if (required.startsWith(prefix)) return true;
-        }
-        if (grantedAction === required) return true;
     }
     return false;
 }
@@ -184,33 +201,52 @@ export function StudioLayout({
         });
     }, []);
 
-    // Bridge Inertia flash messages into Sonner toasts once per unique payload.
+    // Bridge both Inertia v3 top-level `page.flash` (`inertia.flash(...)`) and session-shared
+    // `page.props.flash` into Sonner toasts once per unique payload.
     const lastFlashRef = React.useRef<string>('');
     React.useEffect(() => {
-        const flash = page.props.flash;
-        if (!flash) return;
-        const signature = JSON.stringify(flash);
-        if (signature === '{}' || signature === lastFlashRef.current) return;
+        const nativeFlash = page.flash;
+        const propFlash = page.props.flash;
+        const merged = {
+            success: nativeFlash?.success ?? propFlash?.success ?? null,
+            error: nativeFlash?.error ?? propFlash?.error ?? null,
+            warning: nativeFlash?.warning ?? propFlash?.warning ?? null,
+            info: nativeFlash?.info ?? propFlash?.info ?? null,
+            toast: nativeFlash?.toast ?? propFlash?.toast ?? null,
+        };
+        if (
+            !merged.success &&
+            !merged.error &&
+            !merged.warning &&
+            !merged.info &&
+            !merged.toast
+        ) {
+            return;
+        }
+        const signature = JSON.stringify(merged);
+        if (signature === lastFlashRef.current) return;
         lastFlashRef.current = signature;
 
-        if (flash.toast?.title) {
-            const opts = flash.toast.description ? { description: flash.toast.description } : undefined;
-            if (flash.toast.variant === 'error') {
-                toast.error(flash.toast.title, opts);
-            } else if (flash.toast.variant === 'warning') {
-                toast.warning(flash.toast.title, opts);
-            } else if (flash.toast.variant === 'success') {
-                toast.success(flash.toast.title, opts);
+        if (merged.toast?.title) {
+            const opts = merged.toast.description
+                ? { description: merged.toast.description }
+                : undefined;
+            if (merged.toast.variant === 'error') {
+                toast.error(merged.toast.title, opts);
+            } else if (merged.toast.variant === 'warning') {
+                toast.warning(merged.toast.title, opts);
+            } else if (merged.toast.variant === 'success') {
+                toast.success(merged.toast.title, opts);
             } else {
-                toast(flash.toast.title, opts);
+                toast(merged.toast.title, opts);
             }
             return;
         }
-        if (flash.success) toast.success(flash.success);
-        if (flash.error) toast.error(flash.error);
-        if (flash.warning) toast.warning(flash.warning);
-        if (flash.info) toast(flash.info);
-    }, [page.props.flash]);
+        if (merged.success) toast.success(merged.success);
+        if (merged.error) toast.error(merged.error);
+        if (merged.warning) toast.warning(merged.warning);
+        if (merged.info) toast(merged.info);
+    }, [page.flash, page.props.flash]);
 
     const firstCollectionUrl =
         nav.collections.length > 0

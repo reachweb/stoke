@@ -288,8 +288,30 @@ pub async fn build_shared_props(request: &Request) -> laravel::Result<Props> {
             is_default: true,
         });
 
-    // Build live navigation metadata from `ContentStore` and `MediaService` when `AppState` is registered.
-    let nav = build_shared_nav(&config, &active_site.handle).await;
+    // Build live navigation metadata and full site roster strictly for authenticated CP users.
+    // Unauthenticated `/cp/login` and `/cp/setup` visits receive empty nav metadata and only
+    // the active public site branding so internal collection names, counts, and Git branches
+    // are never disclosed to guests.
+    let (nav, exposed_sites) = if auth.user.is_some() {
+        (build_shared_nav(&config, &active_site.handle).await, sites)
+    } else {
+        (
+            SharedNav {
+                collections: Vec::new(),
+                taxonomies: Vec::new(),
+                globals: Vec::new(),
+                navigations_count: 0,
+                assets_count: 0,
+                git: SharedGitSummary {
+                    enabled: false,
+                    branch: String::new(),
+                    ahead: 0,
+                    synced_label: String::new(),
+                },
+            },
+            vec![active_site.clone()],
+        )
+    };
 
     // Pull flashed messages from the session if present.
     let flash = request
@@ -319,7 +341,7 @@ pub async fn build_shared_props(request: &Request) -> laravel::Result<Props> {
         brand,
         auth,
         nav,
-        sites,
+        sites => exposed_sites,
         activeSite => active_site,
         flash,
         aiPendingCount => ai_pending_count,

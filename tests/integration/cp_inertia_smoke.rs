@@ -150,6 +150,17 @@ fn custom_brand_cp_app() -> Application {
                                 },
                             )
                         });
+
+                        route
+                            .get("/csp-brand", async || -> Page {
+                                render_cp(
+                                    "Dashboard",
+                                    props! {
+                                        version => stoke_core::VERSION,
+                                    },
+                                )
+                            })
+                            .middleware(TestCspNonceMiddleware("brand-csp-nonce-456"));
                     });
             });
         })
@@ -358,5 +369,15 @@ async fn handle_inertia_requests_shares_custom_stoke_config_brand(app: Applicati
         html.contains(r#"<style id="stoke-brand-accent">"#)
             && html.contains("--accent-primary:#A63D14;"),
         "custom brand accent must inject first-byte <style id=\"stoke-brand-accent\"> override"
+    );
+
+    // When a CSP nonce is active, the injected brand accent <style> tag carries the exact nonce.
+    let csp_response = app.get("/studio/csp-brand").await;
+    csp_response.assert_ok();
+    let csp_html = csp_response.text();
+    assert!(
+        csp_html.contains(r#"<style id="stoke-brand-accent" nonce="brand-csp-nonce-456">"#)
+            && csp_html.contains("--accent-primary:#A63D14;"),
+        "custom brand accent <style> tag must carry active CSP nonce, got:\n{csp_html}"
     );
 }
