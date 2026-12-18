@@ -242,13 +242,15 @@ pub async fn project_shared_user(user: &User) -> SharedUser {
     }
 }
 
-/// Resolves the active [`StokeConfig`] from the Laravel container, falling back to `AppState` or defaults.
+/// Resolves the active [`StokeConfig`] from the live `ContentStore` inside `AppState` (so
+/// runtime edits to `config/stoke.yaml` reflect immediately), falling back to container
+/// `StokeConfig` or defaults.
 pub async fn resolve_stoke_config() -> StokeConfig {
+    if let Ok(state) = laravel::resolve::<AppState>().await {
+        return (*state.content_store.config()).clone();
+    }
     if let Ok(config) = laravel::resolve::<StokeConfig>().await {
         return (*config).clone();
-    }
-    if let Ok(state) = laravel::resolve::<AppState>().await {
-        return (*state.config).clone();
     }
     StokeConfig::default()
 }

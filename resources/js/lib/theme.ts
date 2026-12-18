@@ -252,6 +252,36 @@ export function contrastRatio(hexA: string, hexB: string): number {
 }
 
 /**
+ * Evaluates WCAG 2.1 contrast of an accent hex color against white (`#FFFFFF`) for live
+ * Settings preview badges without scattering raw hex literals across React components.
+ */
+export function evaluateAccentContrast(hex: string): {
+    valid: boolean;
+    ratio: number;
+    ratioLabel: string;
+    passesAa: boolean;
+    passesAaLarge: boolean;
+} {
+    if (!isValidHexColor(hex)) {
+        return {
+            valid: false,
+            ratio: 0,
+            ratioLabel: 'Invalid',
+            passesAa: false,
+            passesAaLarge: false,
+        };
+    }
+    const ratio = contrastRatio(hex, '#FFFFFF');
+    return {
+        valid: true,
+        ratio,
+        ratioLabel: `${ratio.toFixed(1)}:1`,
+        passesAa: ratio >= 4.5,
+        passesAaLarge: ratio >= 3.0,
+    };
+}
+
+/**
  * Compute derived semantic accent tokens for a custom white-label brand hex color.
  * Returns `null` for invalid strings or the default Stoke Ember (`#C84E1D`) so built-in
  * light/dark tokens remain untouched.

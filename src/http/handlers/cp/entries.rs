@@ -326,6 +326,7 @@ pub struct EntryEditorDataDto {
 pub struct HydratedRelationsDto {
     pub entries: HashMap<String, ElementSummaryDto>,
     pub terms: HashMap<String, TermSummaryDto>,
+    pub assets: HashMap<String, crate::http::handlers::cp::assets::AssetItemDto>,
 }
 
 /// Complete Entry Editor payload shared between Inertia pages and JSON Slideout fetches.
@@ -1096,7 +1097,7 @@ fn field_def_to_dto(
     }
 }
 
-fn resolve_blueprint_dto(graph: &ContentGraph, blueprint: &Blueprint) -> ResolvedBlueprintDto {
+pub(crate) fn resolve_blueprint_dto(graph: &ContentGraph, blueprint: &Blueprint) -> ResolvedBlueprintDto {
     let resolved_fields: Vec<ResolvedField> = blueprint
         .resolve_fields(&graph.fieldsets, &graph.blocks)
         .unwrap_or_default();
@@ -1237,12 +1238,13 @@ fn resolve_blueprint_for_collection(
     fallback_default_blueprint(collection)
 }
 
-fn build_graph_hints(state: &AppState, graph: &ContentGraph) -> GraphSchemaHints {
+pub(crate) fn build_graph_hints(state: &AppState, graph: &ContentGraph) -> GraphSchemaHints {
+    let config = state.content_store.config();
     let mut collections: Vec<String> = graph.collections.keys().cloned().collect();
     collections.sort();
     let mut taxonomies: Vec<String> = graph.taxonomies.keys().cloned().collect();
     taxonomies.sort();
-    let mut disks: Vec<String> = state.config.storage.disks.keys().cloned().collect();
+    let mut disks: Vec<String> = config.storage.disks.keys().cloned().collect();
     disks.sort();
     GraphSchemaHints {
         collections,
@@ -1252,7 +1254,7 @@ fn build_graph_hints(state: &AppState, graph: &ContentGraph) -> GraphSchemaHints
 }
 
 #[allow(clippy::too_many_arguments)]
-fn hydrate_relations_for_data(
+pub(crate) fn hydrate_relations_for_data(
     graph: &ContentGraph,
     fields: &[ResolvedFieldDto],
     data: &Value,
@@ -1403,6 +1405,61 @@ fn hydrate_relations_for_data(
     }
 }
 
+/// Recursively collects all referenced asset relative paths inside a Blueprint's data payload
+/// so `AssetField` controls render thumbnails, dimensions, and focal points with zero extra fetches.
+pub(crate) fn collect_asset_paths_for_data(
+    fields: &[ResolvedFieldDto],
+    data: &Value,
+    out: &mut Vec<String>,
+) {
+    let Some(obj) = data.as_object() else {
+        return;
+    };
+    for field in fields {
+        let Some(val) = obj.get(&field.handle) else {
+            continue;
+        };
+        match field.field_type.as_str() {
+            "asset" => {
+                for r in extract_string_refs(val) {
+                    let trimmed = r.trim().trim_start_matches('/');
+                    if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                        out.push(trimmed.to_owned());
+                    }
+                }
+            }
+            "group" => collect_asset_paths_for_data(&field.fields, val, out),
+            "replicator" => {
+                if let Some(items) = val.as_array() {
+                    for item in items {
+                        if let Some(block_type) = item.get("type").and_then(Value::as_str)
+                            && let Some(block_def) =
+                                field.blocks.iter().find(|b| b.handle == block_type)
+                        {
+                            collect_asset_paths_for_data(&block_def.fields, item, out);
+                        }
+                    }
+                }
+            }
+            "aesop" => {
+                if let Some(nodes) = val.as_array() {
+                    for node in nodes {
+                        if node.get("kind").and_then(Value::as_str) == Some("set")
+                            && let Some(set_type) = node.get("type").and_then(Value::as_str)
+                            && let Some(values) = node.get("values")
+                            && let Some(block_def) =
+                                field.blocks.iter().find(|b| b.handle == set_type)
+                        {
+                            collect_asset_paths_for_data(&block_def.fields, values, out);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn extract_string_refs(val: &Value) -> Vec<String> {
     match val {
         Value::String(s) if !s.trim().is_empty() => vec![s.clone()],
@@ -1518,9 +1575,10 @@ fn build_locales_for_entry(
         .collect()
 }
 
-fn color_presets_from_config(state: &AppState) -> Vec<String> {
+pub(crate) fn color_presets_from_config(state: &AppState) -> Vec<String> {
+    let config = state.content_store.config();
     let mut presets = Vec::new();
-    let accent = state.config.brand.accent_hex.trim();
+    let accent = config.brand.accent_hex.trim();
     if !accent.is_empty() {
         presets.push(accent.to_owned());
     }
@@ -1532,7 +1590,7 @@ fn color_presets_from_config(state: &AppState) -> Vec<String> {
     presets
 }
 
-fn build_default_field_data(fields: &[ResolvedFieldDto]) -> Map<String, Value> {
+pub(crate) fn build_default_field_data(fields: &[ResolvedFieldDto]) -> Map<String, Value> {
     let mut out = Map::new();
     for field in fields {
         if let Some(def) = &field.default_value {
@@ -1554,7 +1612,7 @@ fn build_default_field_data(fields: &[ResolvedFieldDto]) -> Map<String, Value> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_editor_payload(
+async fn build_editor_payload(
     state: &AppState,
     graph: &ContentGraph,
     collection: &CollectionConfig,
@@ -1658,6 +1716,11 @@ fn build_editor_payload(
         &mut hydrated_entries,
         &mut hydrated_terms,
     );
+    let mut asset_paths = Vec::new();
+    collect_asset_paths_for_data(&all_fields, &entry_dto.data, &mut asset_paths);
+    let hydrated_assets =
+        crate::http::handlers::cp::assets::hydrate_assets_map(state, graph, &asset_paths, cp_prefix)
+            .await;
 
     let locales = build_locales_for_entry(state, graph, collection, site, entry_opt, cp_prefix);
 
@@ -1671,6 +1734,7 @@ fn build_editor_payload(
         hydrated_relations: HydratedRelationsDto {
             entries: hydrated_entries,
             terms: hydrated_terms,
+            assets: hydrated_assets,
         },
         color_presets: color_presets_from_config(state),
         submit_url,
@@ -1695,7 +1759,7 @@ pub(crate) async fn read_json_payload<T: for<'de> Deserialize<'de>>(
     })
 }
 
-fn map_store_error_to_field_errors(err: &StoreError, collection_title: &str, slug: &str) -> Option<Vec<FieldError>> {
+pub(crate) fn map_store_error_to_field_errors(err: &StoreError, collection_title: &str, slug: &str) -> Option<Vec<FieldError>> {
     match err {
         StoreError::ValidationFailed { diagnostics } => {
             let mut field_errors = Vec::with_capacity(diagnostics.len());
@@ -1734,7 +1798,7 @@ fn map_store_error_to_field_errors(err: &StoreError, collection_title: &str, slu
     }
 }
 
-fn json_map_to_field_values(
+pub(crate) fn json_map_to_field_values(
     raw: &Map<String, Value>,
 ) -> Result<IndexMap<String, FieldValue>, Vec<FieldError>> {
     let mut out = IndexMap::with_capacity(raw.len());
@@ -2507,7 +2571,8 @@ pub async fn create(
         &site,
         None,
         requested_bp,
-    );
+    )
+    .await;
 
     if wants_json_api(&request) {
         return Ok(json_no_store(StatusCode::OK, payload));
@@ -2758,7 +2823,8 @@ pub async fn edit(
         &entry.site,
         Some(entry),
         None,
-    );
+    )
+    .await;
 
     if wants_json_api(&request) {
         return Ok(json_no_store(StatusCode::OK, payload));

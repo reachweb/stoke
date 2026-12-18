@@ -1,0 +1,628 @@
+//! Control Panel Asset Manager, Upload Validation, Focal Point Metadata, Backlink Guard &
+//! `/img/thumb/...` Transform Integration Tests (`T4.10`).
+
+use std::fs;
+
+use app::models::{Role, User};
+use laravel::Application;
+use laravel::db;
+use laravel::http::client::Attachment;
+use laravel::inertia::AssertablePage;
+use laravel::model::create;
+use laravel::testing::prelude::*;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+const ARTICLE_ID: &str = "01JAST00000000000000000001";
+
+/// Pure-Rust valid RGB PNG builder (matches `src/http/handlers/media.rs`).
+fn build_solid_png(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
+    let mut png = Vec::new();
+    png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    push_png_chunk(&mut png, b"IHDR", &ihdr);
+
+    let row_len = 1 + (width as usize) * 3;
+    let mut row = Vec::with_capacity(row_len);
+    row.push(0);
+    for _ in 0..width {
+        row.extend_from_slice(&rgb);
+    }
+    let mut raw = Vec::with_capacity(row_len * (height as usize));
+    for _ in 0..height {
+        raw.extend_from_slice(&row);
+    }
+
+    let mut zlib = Vec::new();
+    zlib.push(0x78);
+    zlib.push(0x01);
+    let mut offset = 0;
+    while offset < raw.len() {
+        let chunk_len = (raw.len() - offset).min(65_535);
+        let is_final = offset + chunk_len == raw.len();
+        zlib.push(u8::from(is_final));
+        let len_u16 = chunk_len as u16;
+        zlib.extend_from_slice(&len_u16.to_le_bytes());
+        zlib.extend_from_slice(&(!len_u16).to_le_bytes());
+        zlib.extend_from_slice(&raw[offset..offset + chunk_len]);
+        offset += chunk_len;
+    }
+    let adler = adler32(&raw);
+    zlib.extend_from_slice(&adler.to_be_bytes());
+
+    push_png_chunk(&mut png, b"IDAT", &zlib);
+    push_png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+/// Minimal header-only PNG claiming massive dimensions (for decompression-bomb rejection test).
+fn build_oversized_header_png(width: u32, height: u32) -> Vec<u8> {
+    let mut png = Vec::new();
+    png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    push_png_chunk(&mut png, b"IHDR", &ihdr);
+    push_png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    let mut crc_input = Vec::with_capacity(4 + data.len());
+    crc_input.extend_from_slice(chunk_type);
+    crc_input.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+fn adler32(bytes: &[u8]) -> u32 {
+    const MOD_ADLER: u32 = 65_521;
+    let mut a: u32 = 1;
+    let mut b: u32 = 0;
+    for &byte in bytes {
+        a = (a + u32::from(byte)) % MOD_ADLER;
+        b = (b + a) % MOD_ADLER;
+    }
+    (b << 16) | a
+}
+
+fn build_assets_workspace(allow_svg: bool) -> TempDir {
+    let dir = TempDir::new().expect("temp workspace");
+    let root = dir.path();
+
+    fs::create_dir_all(root.join("config")).unwrap();
+    fs::create_dir_all(root.join("blueprints/collections/articles")).unwrap();
+    fs::create_dir_all(root.join("blueprints/globals")).unwrap();
+    fs::create_dir_all(root.join("content/collections/articles")).unwrap();
+    fs::create_dir_all(root.join("content/globals")).unwrap();
+    fs::create_dir_all(root.join("content/trees/navigations")).unwrap();
+    fs::create_dir_all(root.join("storage/app/public/assets")).unwrap();
+    fs::create_dir_all(root.join("templates")).unwrap();
+
+    let svg_line = if allow_svg {
+        "    - image/svg+xml\n"
+    } else {
+        ""
+    };
+
+    fs::write(
+        root.join("config/stoke.yaml"),
+        format!(
+            r##"
+brand:
+  name: Stoke
+  accent_hex: "#C84E1D"
+  cp_prefix: /cp
+sites:
+  - handle: default
+    name: Fieldnotes Journal
+    locale: en
+    url_prefix: /
+    url: https://fieldnotes.dev
+    default: true
+storage:
+  default_disk: public
+  asset_root: storage/app/public/assets
+  image_cache_dir: storage/cache/images
+  html_cache_dir: storage/cache/html
+  disks:
+    public:
+      driver: local
+      root: storage/app/public/assets
+      url: /assets
+      visibility: public
+media:
+  max_width: 4096
+  max_height: 4096
+  max_upload_bytes: 5242880
+  allowed_mime_types:
+    - image/png
+    - image/jpeg
+    - image/webp
+    - application/pdf
+{svg_line}  presets:
+    thumb:
+      width: 320
+      height: 320
+      fit: cover
+      quality: 80
+      format: webp
+    hero:
+      width: 1920
+      height: 1080
+      fit: cover
+      quality: 85
+      format: webp
+"##
+        ),
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("blueprints/collections/articles/article.yaml"),
+        r#"
+handle: article
+namespace: collections/articles
+title: Article
+sections:
+  main:
+    display: Content
+    placement: main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+      - handle: cover
+        display: Cover
+        type: asset
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("content/collections/articles/collection.yaml"),
+        r#"
+title: Articles
+route: /articles/{slug}
+default_blueprint: collections/articles/article
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("content/collections/articles/hello-assets.md"),
+        format!(
+            r#"---
+id: {ARTICLE_ID}
+blueprint: collections/articles/article
+slug: hello-assets
+status: published
+updated_at: 2026-12-18T10:00:00Z
+title: Hello Assets
+cover: images/2026/studio-desk.png
+---
+"#
+        ),
+    )
+    .unwrap();
+
+    dir
+}
+
+fn app_for_workspace(dir: &TempDir) -> Application {
+    app::app::configure_with_root(dir.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+        ])
+        .refresh_database()
+        .create()
+}
+
+async fn create_admin() -> laravel::Result<User> {
+    create!(User {
+        name: "Theo Brennan",
+        email: "theo@fieldnotes.dev",
+        password: "AdminPassword2026!",
+        is_super_admin: true,
+    })
+    .await
+}
+
+async fn create_user_with_perms(
+    name: &str,
+    email: &str,
+    role_handle: &str,
+    perms: Value,
+) -> laravel::Result<User> {
+    let user = create!(User {
+        name: name,
+        email: email,
+        password: "EditorPassword2026!",
+        is_super_admin: false,
+    })
+    .await?;
+    let role = create!(Role {
+        handle: role_handle,
+        title: role_handle,
+        permissions: perms,
+    })
+    .await?;
+    let uid = user.id;
+    let rid = role.id;
+    db::query!("INSERT INTO user_roles (user_id, role_id) VALUES ({uid}, {rid})")
+        .insert()
+        .await?;
+    Ok(user)
+}
+
+#[tokio::test]
+async fn upload_png_edit_focal_and_alt_writes_sidecar_and_renders_thumb_and_enforces_backlinks()
+-> laravel::Result<()> {
+    let dir = build_assets_workspace(true);
+    let app = app_for_workspace(&dir);
+
+    app.scope(async || {
+        let admin = create_admin().await?;
+
+        // 1. Create folder `images/2026` via POST /cp/assets/folders
+        let folder_resp = app
+            .post("/cp/assets/folders")
+            .header("Accept", "application/json")
+            .json(json!({ "name": "images" }))
+            .acting_as(&admin)
+            .await;
+        folder_resp.assert_status(201);
+        let folder_body: Value = folder_resp.json();
+        assert_eq!(folder_body["path"], "images");
+        assert_eq!(folder_body["name"], "images");
+
+        let sub_resp = app
+            .post("/cp/assets/folders")
+            .header("Accept", "application/json")
+            .json(json!({ "parent": "images", "name": "2026" }))
+            .acting_as(&admin)
+            .await;
+        sub_resp.assert_status(201);
+
+        // 2. Upload valid 160x100 PNG via multipart POST /cp/assets/upload
+        let png = build_solid_png(160, 100, [200, 78, 29]);
+        let upload_resp = app
+            .post("/cp/assets/upload")
+            .header("Accept", "application/json")
+            .attach(
+                "file",
+                Attachment::from_data(png, "studio-desk.png").mime("image/png"),
+            )
+            .form([("folder", "images/2026")])
+            .acting_as(&admin)
+            .await;
+        upload_resp.assert_status(201);
+        let uploaded: Value = upload_resp.json();
+        assert_eq!(uploaded["ok"], true);
+        assert_eq!(uploaded["path"], "images/2026/studio-desk.png");
+        assert!(
+            uploaded["url"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("/img/custom/images/2026/studio-desk.png?")
+        );
+        assert_eq!(
+            uploaded["thumbUrl"],
+            "/img/thumb/images/2026/studio-desk.png"
+        );
+        assert_eq!(uploaded["asset"]["width"], 160);
+        assert_eq!(uploaded["asset"]["height"], 100);
+        assert_eq!(uploaded["asset"]["missingAlt"], true);
+        assert_eq!(uploaded["asset"]["backlinkCount"], 1);
+
+        // 3. Edit focal point + alt + caption + credit via PUT /cp/assets/meta (clamped 0..=100)
+        let meta_resp = app
+            .put("/cp/assets/meta")
+            .header("Accept", "application/json")
+            .json(json!({
+                "path": "images/2026/studio-desk.png",
+                "alt": "Warm studio desk bathed in morning light",
+                "caption": "Fieldnotes studio, Lisbon",
+                "credit": "Photo: Mei Lin Wong",
+                "focalPoint": { "x": 25.0, "y": 140.0 }
+            }))
+            .acting_as(&admin)
+            .await;
+        meta_resp.assert_ok();
+        let meta_body: Value = meta_resp.json();
+        assert_eq!(meta_body["ok"], true);
+        assert_eq!(
+            meta_body["asset"]["alt"],
+            "Warm studio desk bathed in morning light"
+        );
+        assert_eq!(meta_body["asset"]["caption"], "Fieldnotes studio, Lisbon");
+        assert_eq!(meta_body["asset"]["credit"], "Photo: Mei Lin Wong");
+        assert_eq!(meta_body["asset"]["focalPoint"]["x"], 25.0);
+        assert_eq!(meta_body["asset"]["focalPoint"]["y"], 100.0);
+        assert_eq!(meta_body["asset"]["missingAlt"], false);
+
+        // Verify deterministic `.meta/studio-desk.png.yaml` sidecar on disk
+        let sidecar_path = dir
+            .path()
+            .join("storage/app/public/assets/images/2026/.meta/studio-desk.png.yaml");
+        let sidecar_yaml = fs::read_to_string(&sidecar_path).expect("sidecar written");
+        assert!(sidecar_yaml.contains("alt: Warm studio desk bathed in morning light"));
+        assert!(sidecar_yaml.contains("caption: Fieldnotes studio, Lisbon"));
+        assert!(sidecar_yaml.contains("credit: \"Photo: Mei Lin Wong\"") || sidecar_yaml.contains("credit: Photo: Mei Lin Wong"));
+        assert!(sidecar_yaml.contains("width: 160"));
+        assert!(sidecar_yaml.contains("height: 100"));
+        assert!(sidecar_yaml.contains("mime_type: image/png"));
+        let parsed = stoke_media::parse_sidecar_yaml(&sidecar_yaml).expect("valid sidecar YAML");
+        assert_eq!(parsed.focal_point, [0.25, 1.0]);
+
+        // 4. Render `/img/thumb/images/2026/studio-desk.png` directly (WebP transform)
+        let thumb_resp = app.get("/img/thumb/images/2026/studio-desk.png").await;
+        thumb_resp.assert_ok();
+        assert_eq!(thumb_resp.header("content-type"), Some("image/webp"));
+
+        // 5. GET /cp/assets returns Inertia `Assets/Index` AND JSON picker mode with filters
+        let page_resp = app
+            .get("/cp/assets?folder=images/2026")
+            .acting_as(&admin)
+            .await;
+        page_resp.assert_ok();
+        let inertia_page = AssertablePage::from_body(&page_resp.text());
+        assert_eq!(inertia_page.page().component, "Assets/Index");
+        inertia_page
+            .has_count("assets", 1)
+            .equals("assets.0.path", "images/2026/studio-desk.png")
+            .equals("assets.0.backlinkCount", 1);
+
+        let json_list = app
+            .get("/cp/assets?q=morning&mime=images")
+            .header("Accept", "application/json")
+            .acting_as(&admin)
+            .await;
+        json_list.assert_ok();
+        let list_body: Value = json_list.json();
+        assert_eq!(list_body["assets"].as_array().unwrap().len(), 1);
+        assert_eq!(list_body["folders"].as_array().unwrap().len(), 1);
+
+        // 6. DELETE /cp/assets without `force: true` is blocked with 409 because article references it
+        let blocked_del = app
+            .delete("/cp/assets")
+            .header("Accept", "application/json")
+            .json(json!({ "path": "images/2026/studio-desk.png" }))
+            .acting_as(&admin)
+            .await;
+        blocked_del.assert_status(409);
+        let blocked_body: Value = blocked_del.json();
+        assert_eq!(blocked_body["error"], "asset_referenced");
+        assert_eq!(blocked_body["backlinkCount"], 1);
+        assert!(
+            dir.path()
+                .join("storage/app/public/assets/images/2026/studio-desk.png")
+                .is_file()
+        );
+
+        // 7. DELETE /cp/assets with `force: true` removes both asset and sidecar
+        let forced_del = app
+            .delete("/cp/assets")
+            .header("Accept", "application/json")
+            .json(json!({ "path": "images/2026/studio-desk.png", "force": true }))
+            .acting_as(&admin)
+            .await;
+        forced_del.assert_ok();
+        assert!(
+            !dir.path()
+                .join("storage/app/public/assets/images/2026/studio-desk.png")
+                .exists()
+        );
+        assert!(!sidecar_path.exists());
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn asset_security_enforces_rbac_traversal_mime_spoof_pixel_cap_and_svg_sanitization()
+-> laravel::Result<()> {
+    let dir = build_assets_workspace(true);
+    let app = app_for_workspace(&dir);
+
+    app.scope(async || {
+        let admin = create_admin().await?;
+        let viewer = create_user_with_perms(
+            "Viewer User",
+            "viewer@fieldnotes.dev",
+            "asset-viewer",
+            json!(["assets.view"]),
+        )
+        .await?;
+        let outsider = create_user_with_perms(
+            "No Asset Access",
+            "outsider@fieldnotes.dev",
+            "no-assets",
+            json!(["entries.view:articles"]),
+        )
+        .await?;
+
+        // 1. Unauthenticated JSON caller receives 401
+        app.get("/cp/assets")
+            .header("Accept", "application/json")
+            .await
+            .assert_status(401);
+
+        // 2. Outsider without assets.* receives 403 on GET /cp/assets
+        app.get("/cp/assets")
+            .header("Accept", "application/json")
+            .acting_as(&outsider)
+            .await
+            .assert_status(403);
+
+        // 3. Viewer can GET /cp/assets, but receives 403 on upload / meta / delete
+        app.get("/cp/assets")
+            .header("Accept", "application/json")
+            .acting_as(&viewer)
+            .await
+            .assert_ok();
+
+        let png = build_solid_png(32, 32, [10, 20, 30]);
+        app.post("/cp/assets/upload")
+            .header("Accept", "application/json")
+            .attach(
+                "file",
+                Attachment::from_data(png.clone(), "blocked.png").mime("image/png"),
+            )
+            .acting_as(&viewer)
+            .await
+            .assert_status(403);
+
+        app.put("/cp/assets/meta")
+            .header("Accept", "application/json")
+            .json(json!({ "path": "blocked.png", "alt": "Nope" }))
+            .acting_as(&viewer)
+            .await
+            .assert_status(403);
+
+        app.delete("/cp/assets")
+            .header("Accept", "application/json")
+            .json(json!({ "path": "blocked.png" }))
+            .acting_as(&viewer)
+            .await
+            .assert_status(403);
+
+        // 4. Folder traversal rejected
+        app.post("/cp/assets/upload")
+            .header("Accept", "application/json")
+            .attach(
+                "file",
+                Attachment::from_data(png.clone(), "ok.png").mime("image/png"),
+            )
+            .form([("folder", "../../etc")])
+            .acting_as(&admin)
+            .await
+            .assert_status(400);
+
+        // 5. MIME spoofing (HTML disguised as PNG) rejected
+        app.post("/cp/assets/upload")
+            .header("Accept", "application/json")
+            .attach(
+                "file",
+                Attachment::from_data(b"<html><script>alert(1)</script></html>".to_vec(), "evil.png")
+                    .mime("image/png"),
+            )
+            .acting_as(&admin)
+            .await
+            .assert_status(422);
+
+        // 6. Oversized image dimensions / decompression bomb rejected before writing
+        let bomb_png = build_oversized_header_png(9600, 6000);
+        let bomb_resp = app
+            .post("/cp/assets/upload")
+            .header("Accept", "application/json")
+            .attach(
+                "file",
+                Attachment::from_data(bomb_png, "huge-banner.png").mime("image/png"),
+            )
+            .acting_as(&admin)
+            .await;
+        bomb_resp.assert_status(422);
+        let bomb_body: Value = bomb_resp.json();
+        assert_eq!(bomb_body["error"], "dimensions_exceeded");
+
+        // 7. Malicious SVG with <script> rejected; clean SVG sanitized & served with CSP sandbox
+        let evil_svg = br#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script><rect width="10" height="10"/></svg>"#;
+        let evil_svg_resp = app
+            .post("/cp/assets/upload")
+            .header("Accept", "application/json")
+            .attach(
+                "file",
+                Attachment::from_data(evil_svg.to_vec(), "evil.svg").mime("image/svg+xml"),
+            )
+            .acting_as(&admin)
+            .await;
+        evil_svg_resp.assert_status(422);
+        let evil_body: Value = evil_svg_resp.json();
+        assert_eq!(evil_body["error"], "unsafe_svg");
+
+        let clean_svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><!-- comment --><rect width="24" height="24" rx="4" fill="currentColor"/></svg>"#;
+        let clean_svg_resp = app
+            .post("/cp/assets/upload")
+            .header("Accept", "application/json")
+            .attach(
+                "file",
+                Attachment::from_data(clean_svg.to_vec(), "wordmark.svg")
+                    .mime("image/svg+xml"),
+            )
+            .acting_as(&admin)
+            .await;
+        clean_svg_resp.assert_status(201);
+        let clean_body: Value = clean_svg_resp.json();
+        assert_eq!(clean_body["asset"]["isSvg"], true);
+
+        let served_svg = app
+            .get("/cp/assets/file/wordmark.svg")
+            .acting_as(&admin)
+            .await;
+        served_svg.assert_ok();
+        assert_eq!(served_svg.header("x-content-type-options"), Some("nosniff"));
+        assert!(
+            served_svg
+                .header("content-security-policy")
+                .unwrap_or_default()
+                .contains("sandbox")
+        );
+        // Comment should have been stripped by allowlist SVG sanitizer
+        assert!(!served_svg.text().contains("<!-- comment -->"));
+
+        // 8. Accessing `.meta` sidecar via `/cp/assets/file/` is blocked (404)
+        app.get("/cp/assets/file/.meta/wordmark.svg.yaml")
+            .acting_as(&admin)
+            .await
+            .assert_status(404);
+
+        // 9. Upload-only user cannot overwrite existing asset via `replace_path` (requires `assets.edit`)
+        let uploader = create_user_with_perms(
+            "Upload Only",
+            "uploader@fieldnotes.dev",
+            "asset-uploader",
+            json!(["assets.view", "assets.upload"]),
+        )
+        .await?;
+        app.post("/cp/assets/upload")
+            .header("Accept", "application/json")
+            .attach(
+                "file",
+                Attachment::from_data(png.clone(), "overwrite.png").mime("image/png"),
+            )
+            .form([("replace_path", "wordmark.svg")])
+            .acting_as(&uploader)
+            .await
+            .assert_status(403);
+
+        Ok(())
+    })
+    .await
+}

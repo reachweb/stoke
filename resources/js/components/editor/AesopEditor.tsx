@@ -31,6 +31,7 @@ import {
     type SlashMenuState,
 } from '@/components/editor/SlashCommandMenu';
 import type { FieldRenderContext } from '@/components/fields/types';
+import { MediaPickerModal } from '@/components/media/MediaPickerModal';
 import {
     aesopNodesToTiptapDoc,
     isSafeLinkHref,
@@ -209,6 +210,7 @@ export function AesopEditor({
     const [activeUploads, setActiveUploads] = React.useState<ActiveUpload[]>([]);
     const [uploadError, setUploadError] = React.useState<string | null>(null);
     const [dragOverCanvas, setDragOverCanvas] = React.useState(false);
+    const [mediaPickerOpen, setMediaPickerOpen] = React.useState(false);
 
     // Track last emitted serialized AesopNode[] so external form resets sync cleanly without clobbering typing.
     const initialDoc = React.useMemo(() => aesopNodesToTiptapDoc(value), []); // eslint-disable-line react-hooks/exhaustive-deps
@@ -345,22 +347,22 @@ export function AesopEditor({
     const uploadImageFilesRef = React.useRef(uploadImageFiles);
     uploadImageFilesRef.current = uploadImageFiles;
 
-    const triggerFileInput = React.useCallback(() => {
+    const openImagePicker = React.useCallback(() => {
         if (disabled) return;
-        fileInputRef.current?.click();
+        setMediaPickerOpen(true);
     }, [disabled]);
 
     const slashExtension = React.useMemo(
         () =>
             createSlashCommandExtension({
                 getItems: (query) => {
-                    const catalog = buildSlashCommandItems(blocksRef.current, triggerFileInput);
+                    const catalog = buildSlashCommandItems(blocksRef.current, openImagePicker);
                     return filterSlashCommandItems(catalog, query);
                 },
                 onStateChange: (next) => setSlashState(next),
                 menuHandleRef: slashMenuHandleRef,
             }),
-        [triggerFileInput],
+        [openImagePicker],
     );
 
     const extensions = React.useMemo(
@@ -658,6 +660,37 @@ export function AesopEditor({
                             clientRect: null,
                             command: null,
                         });
+                    }}
+                />
+                {/* Reusable Visual Media Picker Modal triggered by `/` Image command (`T4.10`, `frame:7fnqylbs1z`) */}
+                <MediaPickerModal
+                    open={mediaPickerOpen}
+                    onOpenChange={setMediaPickerOpen}
+                    mode="single"
+                    acceptMime="images"
+                    title="Insert image"
+                    confirmLabel="Insert image"
+                    uploadUrl={uploadUrl}
+                    onSelect={(chosen) => {
+                        const selected = chosen[0];
+                        const ed = editorInstanceRef.current;
+                        if (!selected || !ed || ed.isDestroyed) return;
+                        if (!isSafeLinkHref(selected.url)) {
+                            toast.error('Selected asset returned an unsafe URL.');
+                            return;
+                        }
+                        const fallbackAlt = selected.filename
+                            .replace(/\.[^.]+$/, '')
+                            .replace(/[-_]+/g, ' ');
+                        ed.chain()
+                            .focus()
+                            .setImage({
+                                src: selected.url,
+                                alt: (selected.alt ?? '').trim() || fallbackAlt,
+                                title: selected.caption?.trim() || undefined,
+                            })
+                            .run();
+                        flushEmit(ed.getJSON());
                     }}
                 />
             </div>

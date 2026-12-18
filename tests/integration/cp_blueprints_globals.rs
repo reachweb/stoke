@@ -1,0 +1,735 @@
+//! Control Panel Blueprint Visual Builder, Globals Editor & Brand Settings
+//! Integration Tests (`T4.11`).
+
+use std::fs;
+
+use app::models::{Role, User};
+use laravel::Application;
+use laravel::db;
+use laravel::inertia::AssertablePage;
+use laravel::model::create;
+use laravel::testing::prelude::*;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+const ARTICLE_ID: &str = "01JBP000000000000000000001";
+
+fn build_workspace() -> TempDir {
+    let dir = TempDir::new().expect("temp workspace");
+    let root = dir.path();
+
+    fs::create_dir_all(root.join("config")).unwrap();
+    fs::create_dir_all(root.join("blueprints/collections/articles")).unwrap();
+    fs::create_dir_all(root.join("blueprints/globals")).unwrap();
+    fs::create_dir_all(root.join("fieldsets")).unwrap();
+    fs::create_dir_all(root.join("blocks")).unwrap();
+    fs::create_dir_all(root.join("content/collections/articles")).unwrap();
+    fs::create_dir_all(root.join("content/globals")).unwrap();
+    fs::create_dir_all(root.join("content/trees/navigations")).unwrap();
+    fs::create_dir_all(root.join("storage/app/public/assets")).unwrap();
+    fs::create_dir_all(root.join("templates")).unwrap();
+
+    fs::write(
+        root.join("config/stoke.yaml"),
+        r##"
+brand:
+  name: Fieldnotes Studio
+  accent_hex: "#C84E1D"
+  cp_prefix: /cp
+sites:
+  - handle: default
+    name: Fieldnotes Journal
+    locale: en
+    url_prefix: /
+    url: https://fieldnotes.dev
+    default: true
+storage:
+  default_disk: public
+  asset_root: storage/app/public/assets
+  image_cache_dir: storage/cache/images
+  html_cache_dir: storage/cache/html
+  disks:
+    public:
+      driver: local
+      root: storage/app/public/assets
+      url: /assets
+      visibility: public
+media:
+  max_width: 4096
+  max_height: 4096
+  max_upload_bytes: 5242880
+  allowed_mime_types:
+    - image/png
+    - image/jpeg
+    - image/webp
+  presets:
+    thumb:
+      width: 320
+      height: 320
+      fit: cover
+      quality: 80
+      format: webp
+"##,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("fieldsets/seo.yaml"),
+        r#"
+handle: seo
+title: SEO Metadata
+description: Shared search engine fields
+fields:
+  - handle: meta_title
+    display: Meta Title
+    type: text
+    localizable: true
+    width: 100
+  - handle: meta_description
+    display: Meta Description
+    type: textarea
+    localizable: true
+    width: 100
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("blocks/callout.yaml"),
+        r#"
+handle: callout
+namespace: blocks
+title: Callout
+description: Highlighted note card
+icon: alert-circle
+sections:
+  main:
+    display: Content
+    placement: main
+    fields:
+      - handle: heading
+        display: Heading
+        type: text
+        required: true
+        width: 100
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("blueprints/collections/articles/article.yaml"),
+        r#"
+handle: article
+namespace: collections/articles
+title: Article
+sections:
+  main:
+    display: Content
+    placement: main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+        width: 100
+      - handle: body
+        display: Body
+        type: aesop
+        width: 100
+        config:
+          sets:
+            - callout
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("blueprints/globals/site.yaml"),
+        r#"
+handle: site
+namespace: globals
+title: Site Settings
+sections:
+  identity:
+    display: Brand & Identity
+    placement: main
+    fields:
+      - handle: site_name
+        display: Site Name
+        type: text
+        required: true
+        width: 50
+      - handle: tagline
+        display: Tagline
+        type: text
+        width: 50
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("blueprints/globals/footer.yaml"),
+        r#"
+handle: footer
+namespace: globals
+title: Footer
+sections:
+  main:
+    display: Footer
+    placement: main
+    fields:
+      - handle: copyright
+        display: Copyright
+        type: text
+        width: 100
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("content/collections/articles/collection.yaml"),
+        r#"
+title: Articles
+route: /articles/{slug}
+default_blueprint: collections/articles/article
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("content/collections/articles/first-dispatch.md"),
+        format!(
+            r#"---
+id: {ARTICLE_ID}
+blueprint: collections/articles/article
+slug: first-dispatch
+status: published
+updated_at: 2026-12-18T10:00:00Z
+title: First Dispatch
+---
+"#
+        ),
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("content/globals/site.yaml"),
+        r#"blueprint: globals/site
+updated_at: 2026-12-18T10:00:00Z
+site_name: Fieldnotes Journal
+tagline: Slow essays on craft & technology
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("content/globals/footer.yaml"),
+        r#"blueprint: globals/footer
+updated_at: 2026-12-18T10:00:00Z
+copyright: "© 2026 Fieldnotes"
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("templates/layout.html"),
+        "<!doctype html><html><body>{% block content %}{% endblock %}</body></html>",
+    )
+    .unwrap();
+
+    dir
+}
+
+fn app_for_workspace(dir: &TempDir) -> Application {
+    app::app::configure_with_root(dir.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+        ])
+        .refresh_database()
+        .create()
+}
+
+async fn create_admin() -> laravel::Result<User> {
+    create!(User {
+        name: "Theo Brennan",
+        email: "theo@fieldnotes.dev",
+        password: "AdminPassword2026!",
+        is_super_admin: true,
+    })
+    .await
+}
+
+async fn create_user_with_perms(
+    name: &str,
+    email: &str,
+    role_handle: &str,
+    perms: Value,
+) -> laravel::Result<User> {
+    let user = create!(User {
+        name: name,
+        email: email,
+        password: "EditorPassword2026!",
+        is_super_admin: false,
+    })
+    .await?;
+    let role = create!(Role {
+        handle: role_handle,
+        title: role_handle,
+        permissions: perms,
+    })
+    .await?;
+    let uid = user.id;
+    let rid = role.id;
+    db::query!("INSERT INTO user_roles (user_id, role_id) VALUES ({uid}, {rid})")
+        .insert()
+        .await?;
+    Ok(user)
+}
+
+#[tokio::test]
+async fn blueprint_builder_round_trips_yaml_reloads_store_and_enforces_reserved_block_handles()
+-> laravel::Result<()> {
+    let dir = build_workspace();
+    let app = app_for_workspace(&dir);
+
+    app.scope(async || {
+        let admin = create_admin().await?;
+
+        // 1. GET /cp/blueprints renders Inertia `Blueprints/Index` + lists blueprints, fieldsets, blocks
+        let idx_html = app.get("/cp/blueprints").acting_as(&admin).await;
+        idx_html.assert_ok();
+        let page = AssertablePage::from_body(&idx_html.text());
+        assert_eq!(page.page().component, "Blueprints/Index");
+
+        let idx_json = app
+            .get("/cp/blueprints")
+            .header("Accept", "application/json")
+            .acting_as(&admin)
+            .await;
+        idx_json.assert_ok();
+        let idx_body: Value = idx_json.json();
+        assert_eq!(idx_body["counts"]["blueprints"], 3);
+        assert_eq!(idx_body["counts"]["fieldsets"], 1);
+        assert_eq!(idx_body["counts"]["blocks"], 1);
+
+        // 2. GET /cp/blueprints/collections/articles/article renders `Blueprints/Edit`
+        let edit_html = app
+            .get("/cp/blueprints/collections/articles/article")
+            .acting_as(&admin)
+            .await;
+        edit_html.assert_ok();
+        let edit_page = AssertablePage::from_body(&edit_html.text());
+        assert_eq!(edit_page.page().component, "Blueprints/Edit");
+
+        let edit_json = app
+            .get("/cp/blueprints/collections/articles/article")
+            .header("Accept", "application/json")
+            .acting_as(&admin)
+            .await;
+        edit_json.assert_ok();
+        let edit_body: Value = edit_json.json();
+        let etag = edit_body["schema"]["etag"].as_str().expect("etag").to_owned();
+        assert_eq!(edit_body["fieldTypes"].as_array().unwrap().len(), 18);
+
+        // 3. POST /cp/blueprints/preview validates & compiles YAML + JSON Schema without writing disk
+        let preview_resp = app
+            .post("/cp/blueprints/preview")
+            .header("Accept", "application/json")
+            .json(json!({
+                "kind": "blueprint",
+                "handle": "article",
+                "namespace": "collections/articles",
+                "title": "Article",
+                "sections": [
+                    {
+                        "key": "main",
+                        "display": "Content",
+                        "placement": "main",
+                        "fields": [
+                            {
+                                "handle": "title",
+                                "display": "Title",
+                                "type": "text",
+                                "required": true,
+                                "width": 100
+                            },
+                            {
+                                "handle": "reading_minutes",
+                                "display": "Reading Time",
+                                "type": "number",
+                                "width": 50
+                            }
+                        ]
+                    },
+                    {
+                        "key": "seo",
+                        "display": "SEO",
+                        "placement": "sidebar",
+                        "fields": [
+                            { "import": "seo" }
+                        ]
+                    }
+                ]
+            }))
+            .acting_as(&admin)
+            .await;
+        preview_resp.assert_ok();
+        let preview_body: Value = preview_resp.json();
+        assert_eq!(preview_body["valid"], true);
+        assert!(
+            preview_body["yaml"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("reading_minutes")
+        );
+        assert!(
+            preview_body["jsonSchema"]["properties"]["reading_minutes"].is_object(),
+            "compiled Draft 2020-12 JSON Schema must include new field"
+        );
+        assert!(
+            preview_body["jsonSchema"]["properties"]["meta_title"].is_object(),
+            "compiled JSON Schema must expand imported `seo` fieldset"
+        );
+
+        // 4. PUT /cp/blueprints/collections/articles/article writes deterministic YAML & immediately reloads store
+        let save_resp = app
+            .put("/cp/blueprints/collections/articles/article")
+            .header("Accept", "application/json")
+            .json(json!({
+                "kind": "blueprint",
+                "handle": "article",
+                "namespace": "collections/articles",
+                "title": "Feature Article",
+                "expectedEtag": etag,
+                "sections": [
+                    {
+                        "key": "main",
+                        "display": "Content",
+                        "placement": "main",
+                        "fields": [
+                            {
+                                "handle": "title",
+                                "display": "Title",
+                                "type": "text",
+                                "required": true,
+                                "width": 100
+                            },
+                            {
+                                "handle": "reading_minutes",
+                                "display": "Reading Time",
+                                "type": "number",
+                                "width": 50
+                            },
+                            {
+                                "handle": "body",
+                                "display": "Body",
+                                "type": "aesop",
+                                "width": 100,
+                                "config": { "sets": ["callout"] }
+                            }
+                        ]
+                    },
+                    {
+                        "key": "seo",
+                        "display": "SEO",
+                        "placement": "sidebar",
+                        "fields": [
+                            { "import": "seo" }
+                        ]
+                    }
+                ]
+            }))
+            .acting_as(&admin)
+            .await;
+        save_resp.assert_ok();
+        let save_body: Value = save_resp.json();
+        assert_eq!(save_body["ok"], true);
+        assert!(
+            save_body["yaml"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("title: Feature Article")
+        );
+
+        // Verify disk YAML and live Entry Editor exposure immediately (zero restart)
+        let yaml_on_disk = fs::read_to_string(
+            dir.path().join("blueprints/collections/articles/article.yaml"),
+        )
+        .expect("blueprint saved");
+        assert!(yaml_on_disk.contains("handle: reading_minutes"));
+        assert!(yaml_on_disk.contains("import: seo"));
+
+        let create_entry = app
+            .get("/cp/collections/articles/create")
+            .header("Accept", "application/json")
+            .acting_as(&admin)
+            .await;
+        create_entry.assert_ok();
+        let create_body: Value = create_entry.json();
+        assert_eq!(create_body["blueprint"]["title"], "Feature Article");
+        assert!(
+            create_body["jsonSchema"]["properties"]["reading_minutes"].is_object(),
+            "Entry Editor must immediately expose newly added Blueprint field"
+        );
+        assert!(
+            create_body["jsonSchema"]["properties"]["meta_title"].is_object(),
+            "Entry Editor must immediately expose newly imported Fieldset fields"
+        );
+
+        // 5. Reserved block field handle (`type` / `id` / `enabled`) rejected on Global Block update
+        let bad_block = app
+            .put("/cp/blueprints/blocks/callout")
+            .header("Accept", "application/json")
+            .json(json!({
+                "kind": "block",
+                "handle": "callout",
+                "namespace": "blocks",
+                "title": "Callout",
+                "sections": [
+                    {
+                        "key": "main",
+                        "display": "Content",
+                        "placement": "main",
+                        "fields": [
+                            {
+                                "handle": "type",
+                                "display": "Type",
+                                "type": "text",
+                                "width": 100
+                            }
+                        ]
+                    }
+                ]
+            }))
+            .acting_as(&admin)
+            .await;
+        bad_block.assert_status(422);
+
+        // 6. Body handle/namespace mismatch & path traversal rejected fail-closed
+        app.put("/cp/blueprints/collections/articles/article")
+            .header("Accept", "application/json")
+            .json(json!({
+                "kind": "blueprint",
+                "handle": "other_file",
+                "namespace": "collections/articles",
+                "title": "Spoof",
+                "sections": []
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_status(422);
+
+        app.put("/cp/blueprints/../../config/stoke")
+            .header("Accept", "application/json")
+            .json(json!({
+                "title": "Escape",
+                "sections": []
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_status(400);
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn globals_editor_and_settings_validate_save_reload_and_enforce_rbac() -> laravel::Result<()> {
+    let dir = build_workspace();
+    let app = app_for_workspace(&dir);
+
+    app.scope(async || {
+        let admin = create_admin().await?;
+        let site_viewer = create_user_with_perms(
+            "Site Viewer",
+            "viewer@fieldnotes.dev",
+            "global-viewer",
+            json!(["globals.view:site"]),
+        )
+        .await?;
+
+        // 1. Globals index redirects to first global; Edit renders `Globals/Edit`
+        let g_idx = app.get("/cp/globals").acting_as(&admin).await;
+        g_idx.assert_redirect();
+
+        let g_page = app.get("/cp/globals/site").acting_as(&admin).await;
+        g_page.assert_ok();
+        let page = AssertablePage::from_body(&g_page.text());
+        assert_eq!(page.page().component, "Globals/Edit");
+
+        // 2. PUT /cp/globals/site enforces required Blueprint fields with dot-path 422 errors
+        let invalid_global = app
+            .put("/cp/globals/site")
+            .header("Accept", "application/json")
+            .json(json!({
+                "site": "default",
+                "data": {
+                    "site_name": "",
+                    "tagline": "Only tagline"
+                }
+            }))
+            .acting_as(&admin)
+            .await;
+        invalid_global.assert_status(422);
+        let invalid_body: Value = invalid_global.json();
+        assert!(
+            invalid_body["errors"].get("data.site_name").is_some(),
+            "expected dot-notation validation error for data.site_name, got: {invalid_body}"
+        );
+
+        // 3. Valid PUT /cp/globals/site atomically writes YAML & reloads ContentStore
+        let valid_global = app
+            .put("/cp/globals/site")
+            .header("Accept", "application/json")
+            .json(json!({
+                "site": "default",
+                "data": {
+                    "site_name": "Fieldnotes Studio Updated",
+                    "tagline": "Crafted with Rust"
+                }
+            }))
+            .acting_as(&admin)
+            .await;
+        valid_global.assert_ok();
+        let global_yaml = fs::read_to_string(dir.path().join("content/globals/site.yaml"))
+            .expect("global saved");
+        assert!(global_yaml.contains("site_name: Fieldnotes Studio Updated"));
+
+        let g_after = app
+            .get("/cp/globals/site")
+            .header("Accept", "application/json")
+            .acting_as(&admin)
+            .await;
+        g_after.assert_ok();
+        let g_after_body: Value = g_after.json();
+        assert_eq!(
+            g_after_body["global"]["data"]["site_name"],
+            "Fieldnotes Studio Updated"
+        );
+
+        // 4. Settings page, brand update + live reload, Validate Project, and FTS5 Reindex
+        let s_page = app.get("/cp/settings").acting_as(&admin).await;
+        s_page.assert_ok();
+        let s_inertia = AssertablePage::from_body(&s_page.text());
+        assert_eq!(s_inertia.page().component, "Settings/Index");
+
+        // Invalid accent hex rejected with 422
+        app.put("/cp/settings")
+            .header("Accept", "application/json")
+            .json(json!({
+                "brandName": "Studio",
+                "accentHex": "not-a-hex"
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_status(422);
+
+        // Valid brand update writes config/stoke.yaml, keeps cp_prefix immutable, and reloads live
+        let s_put = app
+            .put("/cp/settings")
+            .header("Accept", "application/json")
+            .json(json!({
+                "brandName": "Atelier Fieldnotes",
+                "accentHex": "#1D4ED8"
+            }))
+            .acting_as(&admin)
+            .await;
+        s_put.assert_ok();
+        let s_put_body: Value = s_put.json();
+        assert_eq!(s_put_body["brand"]["name"], "Atelier Fieldnotes");
+        assert_eq!(s_put_body["brand"]["accentHex"], "#1D4ED8");
+        assert_eq!(s_put_body["brand"]["cpPrefix"], "/cp");
+
+        let cfg_on_disk =
+            fs::read_to_string(dir.path().join("config/stoke.yaml")).expect("config written");
+        assert!(cfg_on_disk.contains("Atelier Fieldnotes"));
+        assert!(cfg_on_disk.contains("#1D4ED8"));
+
+        // Immediate reload verification
+        let s_after = app
+            .get("/cp/settings")
+            .header("Accept", "application/json")
+            .acting_as(&admin)
+            .await;
+        s_after.assert_ok();
+        let s_after_body: Value = s_after.json();
+        assert_eq!(s_after_body["brand"]["name"], "Atelier Fieldnotes");
+
+        // On-demand ProjectValidator
+        let val_resp = app
+            .post("/cp/settings/validate")
+            .header("Accept", "application/json")
+            .acting_as(&admin)
+            .await;
+        val_resp.assert_ok();
+        let val_body: Value = val_resp.json();
+        assert_eq!(val_body["ok"], true);
+        assert_eq!(
+            val_body["valid"], true,
+            "unexpected validation diagnostics: {}",
+            val_body["diagnostics"]
+        );
+        assert_eq!(val_body["errorCount"], 0);
+
+        // On-demand SQLite FTS5 Reindex
+        let reindex_resp = app
+            .post("/cp/settings/reindex")
+            .header("Accept", "application/json")
+            .acting_as(&admin)
+            .await;
+        reindex_resp.assert_ok();
+        let reindex_body: Value = reindex_resp.json();
+        assert_eq!(reindex_body["ok"], true);
+        assert_eq!(reindex_body["indexedDocuments"], 1);
+
+        // 5. Fail-closed RBAC checks on Blueprints, Globals, and Settings
+        app.get("/cp/globals/site")
+            .header("Accept", "application/json")
+            .acting_as(&site_viewer)
+            .await
+            .assert_ok();
+        app.put("/cp/globals/site")
+            .header("Accept", "application/json")
+            .json(json!({ "data": { "site_name": "Blocked" } }))
+            .acting_as(&site_viewer)
+            .await
+            .assert_status(403);
+        app.get("/cp/globals/footer")
+            .header("Accept", "application/json")
+            .acting_as(&site_viewer)
+            .await
+            .assert_status(403);
+        app.get("/cp/blueprints")
+            .header("Accept", "application/json")
+            .acting_as(&site_viewer)
+            .await
+            .assert_status(403);
+        app.put("/cp/blueprints/collections/articles/article")
+            .header("Accept", "application/json")
+            .json(json!({ "title": "Nope", "sections": [] }))
+            .acting_as(&site_viewer)
+            .await
+            .assert_status(403);
+        app.get("/cp/settings")
+            .header("Accept", "application/json")
+            .acting_as(&site_viewer)
+            .await
+            .assert_status(403);
+        app.post("/cp/settings/validate")
+            .header("Accept", "application/json")
+            .acting_as(&site_viewer)
+            .await
+            .assert_status(403);
+        app.post("/cp/settings/reindex")
+            .header("Accept", "application/json")
+            .acting_as(&site_viewer)
+            .await
+            .assert_status(403);
+
+        Ok(())
+    })
+    .await
+}

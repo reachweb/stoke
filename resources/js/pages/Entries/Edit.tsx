@@ -83,6 +83,7 @@ import type {
     ResolvedFieldDef,
     TermSummary,
 } from '@/types/blueprint';
+import type { AssetItemDto } from '@/types/media';
 import type { SharedPageProps } from '@/types/inertia';
 
 const INSPECTOR_STORAGE_KEY = 'stoke-inspector-open';
@@ -274,10 +275,14 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
     const [termsByRef, setTermsByRef] = React.useState<Record<string, TermSummary>>(
         () => hydratedRelations?.terms ?? {},
     );
+    const [assetsByPath, setAssetsByPath] = React.useState<Record<string, AssetItemDto>>(
+        () => hydratedRelations?.assets ?? {},
+    );
 
     React.useEffect(() => {
         setEntriesByRef(hydratedRelations?.entries ?? {});
         setTermsByRef(hydratedRelations?.terms ?? {});
+        setAssetsByPath(hydratedRelations?.assets ?? {});
     }, [hydratedRelations]);
 
     // Memoize compiled AJV Draft 2020-12 validator by blueprint key + entry etag (`R4.1 §3.2`).
@@ -600,6 +605,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
             colorPresets,
             entriesByRef,
             termsByRef,
+            assetsByPath,
             onEntrySummaryUpdated: (summary) => {
                 setEntriesByRef((prev) => ({
                     ...prev,
@@ -612,6 +618,12 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                     ...prev,
                     [summary.slug]: summary,
                     [summary.id]: summary,
+                }));
+            },
+            onAssetSummaryUpdated: (asset) => {
+                setAssetsByPath((prev) => ({
+                    ...prev,
+                    [asset.path]: asset,
                 }));
             },
             onOpenEntrySlideout: (summary) => {
@@ -633,6 +645,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
             },
         }),
         [
+            assetsByPath,
             collection.route,
             collection.title,
             colorPresets,

@@ -155,9 +155,21 @@ export function SlideoutStackProvider({ children }: { children: React.ReactNode 
                 Pick<SlideoutLayer, 'title' | 'subtitle' | 'isDirty' | 'dirtyCount' | 'onRequestSave'>
             >,
         ) => {
-            setLayers((prev) =>
-                prev.map((layer) => (layer.id === id ? { ...layer, ...patch } : layer)),
-            );
+            setLayers((prev) => {
+                let changed = false;
+                const next = prev.map((layer) => {
+                    if (layer.id !== id) return layer;
+                    const patchEntries = Object.entries(patch) as Array<
+                        [keyof typeof patch, unknown]
+                    >;
+                    if (patchEntries.every(([k, v]) => layer[k] === v)) {
+                        return layer;
+                    }
+                    changed = true;
+                    return { ...layer, ...patch };
+                });
+                return changed ? next : prev;
+            });
         },
         [],
     );

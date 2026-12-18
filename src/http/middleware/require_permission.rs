@@ -124,6 +124,7 @@ impl Middleware for CpRedirectIfAuthenticated {
 #[derive(Debug, Clone)]
 pub struct RequirePermission {
     permission: &'static str,
+    alt_permissions: &'static [&'static str],
     scope_param: Option<&'static str>,
     resource: &'static str,
     permission_label: Option<&'static str>,
@@ -136,11 +137,19 @@ impl RequirePermission {
     pub const fn new(permission: &'static str) -> Self {
         Self {
             permission,
+            alt_permissions: &[],
             scope_param: None,
             resource: "this area",
             permission_label: None,
             locked_section: None,
         }
+    }
+
+    /// Grants access if the user holds the primary permission OR any listed alternative permission.
+    #[must_use]
+    pub const fn or_permissions(mut self, permissions: &'static [&'static str]) -> Self {
+        self.alt_permissions = permissions;
+        self
     }
 
     /// Reads an optional permission scope (such as a collection handle) from route parameter `param`.
@@ -199,7 +208,15 @@ impl Middleware for RequirePermission {
                 .map(str::to_owned)
         });
 
-        let allowed = user.can(self.permission, scope.as_deref()).await?;
+        let mut allowed = user.can(self.permission, scope.as_deref()).await?;
+        if !allowed {
+            for alt in self.alt_permissions {
+                if user.can(alt, scope.as_deref()).await? {
+                    allowed = true;
+                    break;
+                }
+            }
+        }
         if allowed {
             return Ok(next.run(request).await);
         }

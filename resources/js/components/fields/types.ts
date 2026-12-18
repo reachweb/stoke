@@ -3,6 +3,7 @@ import type {
     ResolvedFieldDef,
     TermSummary,
 } from '@/types/blueprint';
+import type { AssetItemDto } from '@/types/media';
 
 export interface FieldRenderContext {
     /** Active site handle for relation searches and inline term creation. */
@@ -17,10 +18,14 @@ export interface FieldRenderContext {
     entriesByRef?: Record<string, ElementSummary>;
     /** Pre-hydrated term summaries keyed by slug or ID. */
     termsByRef?: Record<string, TermSummary>;
+    /** Pre-hydrated asset metadata keyed by relative path (`T4.10`). */
+    assetsByPath?: Record<string, AssetItemDto>;
     /** Registers a newly hydrated or updated entry summary in parent form state. */
     onEntrySummaryUpdated?: (summary: ElementSummary) => void;
     /** Registers a newly created/hydrated term summary in parent form state. */
     onTermSummaryUpdated?: (summary: TermSummary) => void;
+    /** Registers a newly uploaded or updated asset item in parent form state. */
+    onAssetSummaryUpdated?: (asset: AssetItemDto) => void;
     /** Optional callback to open an entry in a Craft 5 SlideoutDrawer. */
     onOpenEntrySlideout?: (summary: ElementSummary) => void;
 }

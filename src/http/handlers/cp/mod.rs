@@ -1,9 +1,13 @@
 //! Control Panel (`/cp/*`) HTTP handlers (Inertia v3 pages & authenticated CP APIs).
 
+pub mod assets;
 pub mod auth;
+pub mod blueprints;
 pub mod dashboard;
 pub mod entries;
+pub mod globals;
 pub mod navigations;
 pub mod search;
+pub mod settings;
 pub mod shared;
 pub mod taxonomies;

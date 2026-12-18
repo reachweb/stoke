@@ -755,7 +755,11 @@ impl MediaService {
                     "image dimensions must be greater than zero".to_owned(),
                 ));
             }
-            if width > self.config.max_width || height > self.config.max_height {
+            let pixel_area = u64::from(width).saturating_mul(u64::from(height));
+            if width > self.config.max_width
+                || height > self.config.max_height
+                || pixel_area > crate::transform::HARD_MAX_DECODE_PIXELS
+            {
                 return Err(MediaError::DimensionsExceeded {
                     width,
                     height,

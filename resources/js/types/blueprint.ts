@@ -5,6 +5,8 @@
  * `json_schema.rs`) and `src/http/handlers/cp/{entries,taxonomies}.rs`.
  */
 
+import type { AssetItemDto } from '@/types/media';
+
 export type FieldType =
     | 'text'
     | 'textarea'
@@ -329,6 +331,7 @@ export interface EntryEditorData {
 export interface HydratedRelations {
     entries: Record<string, ElementSummary>;
     terms: Record<string, TermSummary>;
+    assets?: Record<string, AssetItemDto>;
 }
 
 export interface EntryEditorPayload {

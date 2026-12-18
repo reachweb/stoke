@@ -1,0 +1,328 @@
+import { buildJsonHeaders, readCsrfToken } from '@/lib/csrf';
+import type {
+    AssetBacklink,
+    AssetItemDto,
+    AssetsIndexPayload,
+    FocalPointPercent,
+} from '@/types/media';
+
+export interface FetchAssetsParams {
+    assetsUrl?: string;
+    folder?: string;
+    q?: string;
+    mime?: string;
+    sort?: string;
+    recent?: boolean;
+    recursive?: boolean;
+    signal?: AbortSignal;
+}
+
+export async function fetchAssetsList({
+    assetsUrl = '/cp/assets',
+    folder = '',
+    q = '',
+    mime = 'all',
+    sort = 'newest',
+    recent = false,
+    recursive,
+    signal,
+}: FetchAssetsParams = {}): Promise<AssetsIndexPayload> {
+    const params = new URLSearchParams();
+    if (folder.trim()) params.set('folder', folder.trim());
+    if (q.trim()) params.set('q', q.trim());
+    if (mime && mime !== 'all') params.set('mime', mime);
+    if (sort && sort !== 'newest') params.set('sort', sort);
+    if (recent) params.set('recent', 'true');
+    if (typeof recursive === 'boolean') params.set('recursive', recursive ? 'true' : 'false');
+
+    const qs = params.toString();
+    const url = qs ? `${assetsUrl}?${qs}` : assetsUrl;
+
+    const resp = await fetch(url, {
+        credentials: 'same-origin',
+        headers: {
+            Accept: 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+        },
+        signal,
+    });
+
+    const data = (await resp.json().catch(() => ({}))) as Partial<AssetsIndexPayload> & {
+        message?: string;
+    };
+
+    if (!resp.ok) {
+        throw new Error(data.message || `Failed to load assets (${resp.status}).`);
+    }
+
+    return {
+        assets: data.assets ?? [],
+        folders: data.folders ?? [],
+        filters: data.filters ?? {
+            folder: folder.trim(),
+            q: q.trim(),
+            mime,
+            sort,
+            select: null,
+        },
+        summary: data.summary ?? {
+            totalFiles: data.assets?.length ?? 0,
+            folderFiles: data.assets?.length ?? 0,
+            totalBytes: 0,
+            totalSizeLabel: '0 B',
+            folderBytes: 0,
+            folderSizeLabel: '0 B',
+            missingAltCount: 0,
+            diskRootLabel: 'public/assets',
+        },
+        permissions: data.permissions ?? {
+            canUpload: false,
+            canEdit: false,
+            canDelete: false,
+            canCreateFolder: false,
+        },
+        limits: data.limits ?? {
+            maxUploadBytes: 25 * 1024 * 1024,
+            maxUploadLabel: '25 MB',
+            maxWidth: 8192,
+            maxHeight: 8192,
+            maxMegapixels: 25,
+            allowedMimeTypes: [],
+        },
+    };
+}
+
+export interface UploadAssetResponse {
+    ok: boolean;
+    url: string;
+    path: string;
+    alt?: string | null;
+    thumbUrl?: string | null;
+    asset: AssetItemDto;
+    message?: string;
+}
+
+export interface UploadAssetOptions {
+    file: File;
+    folder?: string;
+    alt?: string;
+    replacePath?: string;
+    uploadUrl?: string;
+    onProgress?: (percent: number, loadedBytes: number) => void;
+    /** Prefer `fetch` when `onProgress` is omitted (also keeps Vitest fetch mocks simple). */
+    useFetch?: boolean;
+}
+
+export async function uploadAssetFile({
+    file,
+    folder,
+    alt,
+    replacePath,
+    uploadUrl = '/cp/assets/upload',
+    onProgress,
+    useFetch = !onProgress,
+}: UploadAssetOptions): Promise<UploadAssetResponse> {
+    const formData = new FormData();
+    formData.append('file', file);
+    if (folder?.trim()) {
+        formData.append('folder', folder.trim());
+    }
+    if (alt?.trim()) {
+        formData.append('alt', alt.trim());
+    }
+    if (replacePath?.trim()) {
+        formData.append('replace_path', replacePath.trim());
+    }
+
+    const { xsrfCookie, metaToken } = readCsrfToken();
+
+    if (useFetch || typeof XMLHttpRequest === 'undefined') {
+        const headers: Record<string, string> = {
+            Accept: 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+        };
+        if (xsrfCookie) headers['X-XSRF-TOKEN'] = xsrfCookie;
+        if (metaToken) headers['X-CSRF-TOKEN'] = metaToken;
+
+        const resp = await fetch(uploadUrl, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers,
+            body: formData,
+        });
+        const body = (await resp.json().catch(() => ({}))) as Partial<UploadAssetResponse> & {
+            message?: string;
+        };
+        if (!resp.ok || !body.asset) {
+            throw new Error(body.message || `Upload failed (${resp.status}).`);
+        }
+        onProgress?.(100, file.size);
+        return body as UploadAssetResponse;
+    }
+
+    return new Promise<UploadAssetResponse>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', uploadUrl, true);
+        xhr.withCredentials = true;
+        xhr.setRequestHeader('Accept', 'application/json');
+        xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+        if (xsrfCookie) xhr.setRequestHeader('X-XSRF-TOKEN', xsrfCookie);
+        if (metaToken) xhr.setRequestHeader('X-CSRF-TOKEN', metaToken);
+
+        xhr.upload.onprogress = (ev) => {
+            if (ev.lengthComputable && ev.total > 0) {
+                const pct = Math.min(99, Math.round((ev.loaded / ev.total) * 100));
+                onProgress?.(pct, ev.loaded);
+            }
+        };
+
+        xhr.onerror = () => {
+            reject(new Error(`Network error while uploading ${file.name}.`));
+        };
+
+        xhr.onload = () => {
+            let parsed: (Partial<UploadAssetResponse> & { message?: string }) | null = null;
+            try {
+                parsed = JSON.parse(xhr.responseText || '{}') as Partial<UploadAssetResponse> & {
+                    message?: string;
+                };
+            } catch {
+                parsed = null;
+            }
+            if (xhr.status >= 200 && xhr.status < 300 && parsed?.asset) {
+                onProgress?.(100, file.size);
+                resolve(parsed as UploadAssetResponse);
+            } else {
+                reject(new Error(parsed?.message || `Upload failed (${xhr.status}).`));
+            }
+        };
+
+        xhr.send(formData);
+    });
+}
+
+export interface UpdateAssetMetaInput {
+    path: string;
+    alt?: string;
+    caption?: string;
+    credit?: string;
+    focalPoint?: FocalPointPercent;
+    metaUrl?: string;
+}
+
+export async function updateAssetMeta({
+    path,
+    alt,
+    caption,
+    credit,
+    focalPoint,
+    metaUrl = '/cp/assets/meta',
+}: UpdateAssetMetaInput): Promise<{ asset: AssetItemDto; message: string }> {
+    const resp = await fetch(metaUrl, {
+        method: 'PUT',
+        credentials: 'same-origin',
+        headers: buildJsonHeaders(),
+        body: JSON.stringify({
+            path,
+            alt,
+            caption,
+            credit,
+            focalPoint,
+        }),
+    });
+    const body = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        asset?: AssetItemDto;
+        message?: string;
+    };
+    if (!resp.ok || !body.asset) {
+        throw new Error(body.message || `Failed to save asset metadata (${resp.status}).`);
+    }
+    return {
+        asset: body.asset,
+        message: body.message || 'Asset metadata saved.',
+    };
+}
+
+export async function deleteAssetByPath({
+    path,
+    force = false,
+    deleteUrl = '/cp/assets',
+}: {
+    path: string;
+    force?: boolean;
+    deleteUrl?: string;
+}): Promise<
+    | { ok: true; path: string; backlinkCount: number; message: string }
+    | { ok: false; conflict: true; backlinks: AssetBacklink[]; backlinkCount: number; message: string }
+> {
+    const resp = await fetch(deleteUrl, {
+        method: 'DELETE',
+        credentials: 'same-origin',
+        headers: buildJsonHeaders(),
+        body: JSON.stringify({ path, force }),
+    });
+    const body = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        path?: string;
+        error?: string;
+        message?: string;
+        backlinks?: AssetBacklink[];
+        backlinkCount?: number;
+    };
+
+    if (resp.status === 409 && body.error === 'asset_referenced') {
+        return {
+            ok: false,
+            conflict: true,
+            backlinks: body.backlinks ?? [],
+            backlinkCount: body.backlinkCount ?? body.backlinks?.length ?? 0,
+            message: body.message || 'Asset is referenced by existing content.',
+        };
+    }
+
+    if (!resp.ok) {
+        throw new Error(body.message || `Failed to delete asset (${resp.status}).`);
+    }
+
+    return {
+        ok: true,
+        path: body.path ?? path,
+        backlinkCount: body.backlinkCount ?? 0,
+        message: body.message || 'Asset deleted.',
+    };
+}
+
+export async function createAssetFolder({
+    name,
+    parent,
+    foldersUrl = '/cp/assets/folders',
+}: {
+    name: string;
+    parent?: string;
+    foldersUrl?: string;
+}): Promise<{ path: string; name: string; message: string }> {
+    const resp = await fetch(foldersUrl, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: buildJsonHeaders(),
+        body: JSON.stringify({ name, parent: parent || undefined }),
+    });
+    const body = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        path?: string;
+        name?: string;
+        folder?: { path?: string; name?: string };
+        message?: string;
+    };
+    const resolvedPath = body.path ?? body.folder?.path;
+    const resolvedName = body.name ?? body.folder?.name ?? name;
+    if (!resp.ok || !resolvedPath) {
+        throw new Error(body.message || `Failed to create folder (${resp.status}).`);
+    }
+    return {
+        path: resolvedPath,
+        name: resolvedName,
+        message: body.message || `Created folder "${resolvedName}".`,
+    };
+}

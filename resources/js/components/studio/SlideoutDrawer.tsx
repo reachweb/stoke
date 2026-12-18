@@ -35,6 +35,7 @@ import type {
     EntryFormValues,
     ResolvedFieldDef,
 } from '@/types/blueprint';
+import type { AssetItemDto } from '@/types/media';
 
 const LAYER_SHIFT_PX = 24;
 
@@ -59,6 +60,7 @@ function EntrySlideoutBody({
     const [termsByRef, setTermsByRef] = React.useState<
         Record<string, EntryEditorPayload['hydratedRelations']['terms'][string]>
     >({});
+    const [assetsByPath, setAssetsByPath] = React.useState<Record<string, AssetItemDto>>({});
 
     const allFields = React.useMemo<ResolvedFieldDef[]>(
         () => payload?.blueprint.sections.flatMap((s) => s.fields) ?? [],
@@ -127,6 +129,7 @@ function EntrySlideoutBody({
                 setEtag(data.entry.etag ?? null);
                 setEntriesByRef(data.hydratedRelations?.entries ?? {});
                 setTermsByRef(data.hydratedRelations?.terms ?? {});
+                setAssetsByPath(data.hydratedRelations?.assets ?? {});
                 const titleValue =
                     (typeof data.entry.data.title === 'string' && data.entry.data.title.trim()) ||
                     (typeof data.entry.data.name === 'string' && data.entry.data.name.trim()) ||
@@ -259,6 +262,7 @@ function EntrySlideoutBody({
             colorPresets: payload?.colorPresets,
             entriesByRef,
             termsByRef,
+            assetsByPath,
             onEntrySummaryUpdated: (summary) => {
                 setEntriesByRef((prev) => ({
                     ...prev,
@@ -271,6 +275,12 @@ function EntrySlideoutBody({
                     ...prev,
                     [summary.slug]: summary,
                     [summary.id]: summary,
+                }));
+            },
+            onAssetSummaryUpdated: (asset) => {
+                setAssetsByPath((prev) => ({
+                    ...prev,
+                    [asset.path]: asset,
                 }));
             },
             onOpenEntrySlideout: (summary) => {
@@ -291,7 +301,7 @@ function EntrySlideoutBody({
                 });
             },
         }),
-        [entriesByRef, layer.title, openEntrySlideout, payload, termsByRef],
+        [assetsByPath, entriesByRef, layer.title, openEntrySlideout, payload, termsByRef],
     );
 
     if (loading) {
@@ -406,6 +416,22 @@ export function SlideoutDrawer({
             el.removeAttribute('inert');
         }
     }, [isTopmost]);
+
+    const handleCustomSetDirty = React.useCallback(
+        (dirty: boolean, count?: number) => {
+            updateLayer(layer.id, { isDirty: dirty, dirtyCount: count });
+        },
+        [layer.id, updateLayer],
+    );
+    const handleCustomRegisterSave = React.useCallback(
+        (fn: (() => Promise<boolean>) | undefined) => {
+            updateLayer(layer.id, { onRequestSave: fn });
+        },
+        [layer.id, updateLayer],
+    );
+    const handleCustomClose = React.useCallback(() => {
+        requestClose(layer.id);
+    }, [layer.id, requestClose]);
 
     const backdropZ = 50 + depth * 20;
     const panelZ = 51 + depth * 20;
@@ -556,11 +582,9 @@ export function SlideoutDrawer({
                                 {layer.renderContent({
                                     layerId: layer.id,
                                     depth,
-                                    setDirty: (dirty, count) =>
-                                        updateLayer(layer.id, { isDirty: dirty, dirtyCount: count }),
-                                    registerSaveHandler: (fn) =>
-                                        updateLayer(layer.id, { onRequestSave: fn }),
-                                    close: () => requestClose(layer.id),
+                                    setDirty: handleCustomSetDirty,
+                                    registerSaveHandler: handleCustomRegisterSave,
+                                    close: handleCustomClose,
                                 })}
                             </div>
                         ) : (

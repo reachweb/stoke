@@ -1,0 +1,2047 @@
+//! Control Panel Asset Manager, Visual Media Picker API & Focal Point Editor Handlers (`T4.10`).
+//!
+//! Endpoints (all mounted under `CpAuthenticate` + `RequirePermission` `assets.*` RBAC):
+//! - `GET /cp/assets` — Inertia `Assets/Index` page OR JSON picker API (`Accept: application/json` / `?format=json`)
+//! - `GET /cp/assets/file/{*path}` — Authenticated raw/download/SVG-sandboxed asset stream (`SafePath`, `nosniff`, CSP sandbox)
+//! - `POST /cp/assets/upload` — Multipart upload enforcing `SafePath`, magic-byte MIME check, size & pixel-count caps,
+//!   allowlist SVG sanitization, atomic write + `.meta/*.yaml` creation (compatible with `AesopEditor`)
+//! - `POST /cp/assets/folders` — Safe folder creation under `storage.asset_root`
+//! - `PUT /cp/assets/meta` — Atomically updates `.meta/*.yaml` (`alt`, `caption`, `credit`, `focal_point` clamped `0..=100`)
+//! - `DELETE /cp/assets` — Computes backlinks across entries, terms, globals & navigations; blocks (`409 Conflict`)
+//!   unless `force: true` is explicitly supplied
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
+use std::fs;
+use std::io;
+use std::path::{Component, Path};
+
+use chrono::{DateTime, Utc};
+use laravel::auth::Authenticated;
+use laravel::container::Inject;
+use laravel::http::header::{
+    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderValue,
+    X_CONTENT_TYPE_OPTIONS,
+};
+use laravel::http::{IntoResponse, Redirect, Request, Response, StatusCode, UploadedFile};
+use laravel::inertia::props;
+use laravel::routing::Params;
+use laravel::session::Session;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use stoke_core::config::MediaFit;
+use stoke_core::fs::SafePath;
+use stoke_core::models::{Entry, NavNode};
+use stoke_core::schema::{AesopNode, EntryStatus, FieldValue};
+use stoke_core::store::ContentGraph;
+use stoke_media::{
+    AssetItem, AssetMetaUpdate, DEFAULT_FOCAL_POINT, HARD_MAX_DECODE_PIXELS, MediaError,
+    OutputFormat, SIDECAR_DIR_NAME, TransformParams, find_asset_backlinks, mime_matches_allowlist,
+    preset_url, signed_custom_url,
+};
+
+use crate::compat::inertia::{FieldError, render_cp, to_invalid_input};
+use crate::http::handlers::cp::entries::{
+    json_no_store, load_user_roles, not_found_response, parse_query_map, read_json_payload,
+    record_cp_audit, roles_allow_any, wants_json_api,
+};
+use crate::models::{Role, User};
+use crate::state::AppState;
+
+const MAX_FOLDER_SCAN_DEPTH: usize = 16;
+const MAX_FILENAME_CHARS: usize = 120;
+const MAX_META_TEXT_CHARS: usize = 2_000;
+
+// ============================================================================
+// DTOs (matching `resources/js/types/media.ts`)
+// ============================================================================
+
+/// Single content item referencing an asset (entries, terms, globals, or navigations).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetBacklinkDto {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub context_label: String,
+    pub status: Option<String>,
+    pub url: Option<String>,
+}
+
+/// Focal point percentage coordinates (`0.0..=100.0`) exposed to the Control Panel UI.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FocalPointPercentDto {
+    pub x: f64,
+    pub y: f64,
+}
+
+/// Enriched media asset DTO for `Assets/Index.tsx`, `MediaPickerModal.tsx`, `FocalPointEditor.tsx`,
+/// and `AssetField.tsx`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetItemDto {
+    pub path: String,
+    pub filename: String,
+    pub folder: String,
+    pub disk: String,
+    /// Primary display/insert URL (aspect-preserving signed WebP transform for raster images,
+    /// or authenticated sandboxed URL for SVGs/other files).
+    pub url: String,
+    /// Fast thumbnail URL (`/img/thumb/...` for raster images, sandboxed URL for SVGs, `None` for non-images).
+    pub thumb_url: Option<String>,
+    /// High-resolution aspect-preserving preview URL for the Focal Point Editor & Details inspector.
+    pub preview_url: Option<String>,
+    /// Authenticated CP raw file download URL (`?download=1`).
+    pub download_url: String,
+    pub mime_type: String,
+    pub category: String,
+    pub is_image: bool,
+    pub is_raster: bool,
+    pub is_svg: bool,
+    pub size: u64,
+    pub size_label: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub dimensions: Option<String>,
+    pub alt: Option<String>,
+    pub caption: Option<String>,
+    pub credit: Option<String>,
+    pub missing_alt: bool,
+    pub focal_point: FocalPointPercentDto,
+    pub focal_point_normalized: [f32; 2],
+    pub updated_at: Option<String>,
+    pub updated_label: String,
+    pub backlink_count: usize,
+    pub backlinks: Vec<AssetBacklinkDto>,
+}
+
+/// Folder tree node for left-rail browsing in `Assets/Index.tsx` & `MediaPickerModal.tsx`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetFolderDto {
+    pub path: String,
+    pub name: String,
+    pub depth: usize,
+    pub direct_count: usize,
+    pub total_count: usize,
+    pub children: Vec<AssetFolderDto>,
+}
+
+/// Active query filters echoed back to `Assets/Index.tsx`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetFiltersDto {
+    pub folder: String,
+    pub q: String,
+    pub mime: String,
+    pub sort: String,
+    pub select: Option<String>,
+}
+
+/// User RBAC permissions for the Asset Manager UI.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetPermissionsDto {
+    pub can_upload: bool,
+    pub can_edit: bool,
+    pub can_delete: bool,
+    pub can_create_folder: bool,
+}
+
+/// Active media upload limits surfaced in the UI dropzone & progress panel.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetLimitsDto {
+    pub max_upload_bytes: u64,
+    pub max_upload_label: String,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub max_megapixels: f64,
+    pub allowed_mime_types: Vec<String>,
+}
+
+/// Summary statistics for the Asset Manager header & filter tabs.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetSummaryDto {
+    pub total_files: usize,
+    pub folder_files: usize,
+    pub total_bytes: u64,
+    pub total_size_label: String,
+    pub folder_bytes: u64,
+    pub folder_size_label: String,
+    pub missing_alt_count: usize,
+    pub disk_root_label: String,
+}
+
+// ============================================================================
+// Request Payloads
+// ============================================================================
+
+/// Validated multipart upload form (`POST /cp/assets/upload`).
+#[laravel::input]
+#[validate(authenticated)]
+pub struct AssetUploadInput {
+    #[validate(required)]
+    pub file: UploadedFile,
+    #[serde(default)]
+    pub folder: Option<String>,
+    #[serde(default)]
+    pub alt: Option<String>,
+    #[serde(default)]
+    pub caption: Option<String>,
+    #[serde(default)]
+    pub credit: Option<String>,
+    #[serde(default, alias = "replacePath")]
+    pub replace_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum IncomingFocalPoint {
+    Object { x: f64, y: f64 },
+    Tuple([f64; 2]),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateAssetMetaPayload {
+    path: String,
+    #[serde(default)]
+    alt: Option<String>,
+    #[serde(default)]
+    caption: Option<String>,
+    #[serde(default)]
+    credit: Option<String>,
+    #[serde(default, alias = "focal_point")]
+    focal_point: Option<IncomingFocalPoint>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateFolderPayload {
+    #[serde(default)]
+    parent: Option<String>,
+    name: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct DeleteAssetPayload {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    force: bool,
+}
+
+// ============================================================================
+// Pure Helpers (Path Validation, Formatting, Focal Math, Backlink Scanning)
+// ============================================================================
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{} KB", (bytes + 512) / 1024)
+    } else if bytes < 1024 * 1024 * 1024 {
+        #[allow(clippy::cast_precision_loss)]
+        let mb = bytes as f64 / (1024.0 * 1024.0);
+        format!("{mb:.1} MB")
+    } else {
+        #[allow(clippy::cast_precision_loss)]
+        let gb = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        format!("{gb:.2} GB")
+    }
+}
+
+fn encode_url_path(relative_path: &str) -> String {
+    let mut encoded = String::with_capacity(relative_path.len());
+    for (idx, segment) in relative_path.split('/').enumerate() {
+        if idx > 0 {
+            encoded.push('/');
+        }
+        for &byte in segment.as_bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+                encoded.push(byte as char);
+            } else {
+                let _ = write!(&mut encoded, "%{byte:02X}");
+            }
+        }
+    }
+    encoded
+}
+
+fn is_raster_transformable(mime: &str) -> bool {
+    matches!(
+        mime,
+        "image/jpeg" | "image/png" | "image/webp" | "image/gif"
+    )
+}
+
+fn is_image_mime(mime: &str) -> bool {
+    mime.starts_with("image/")
+}
+
+fn asset_category_for_mime(mime: &str) -> &'static str {
+    if mime.starts_with("image/") {
+        "image"
+    } else if mime.starts_with("video/") {
+        "video"
+    } else if mime.starts_with("audio/") {
+        "audio"
+    } else if mime == "application/pdf"
+        || mime.starts_with("text/")
+        || mime.contains("document")
+        || mime.contains("spreadsheet")
+        || mime.contains("presentation")
+    {
+        "document"
+    } else {
+        "other"
+    }
+}
+
+fn guess_mime_from_filename(filename: &str) -> &'static str {
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        Some("avif") => "image/avif",
+        Some("gif") => "image/gif",
+        Some("svg") => "image/svg+xml",
+        Some("pdf") => "application/pdf",
+        Some("mp4") => "video/mp4",
+        Some("webm") => "video/webm",
+        Some("mov") => "video/quicktime",
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        _ => "application/octet-stream",
+    }
+}
+
+fn format_asset_timestamp(ts: Option<DateTime<Utc>>) -> String {
+    match ts {
+        Some(dt) => dt.format("%b %d, %H:%M").to_string(),
+        None => "—".to_owned(),
+    }
+}
+
+/// Validates and normalizes an optional relative folder path (returns `""` for root).
+pub(crate) fn sanitize_folder_rel_path(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.contains('\0')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err("Folder path contains disallowed characters.".to_owned());
+    }
+    let mut parts = Vec::new();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg
+                    .to_str()
+                    .ok_or_else(|| "Folder path must be valid UTF-8.".to_owned())?;
+                if s.is_empty()
+                    || s == SIDECAR_DIR_NAME
+                    || s.starts_with('.')
+                    || s.contains(':')
+                {
+                    return Err(format!("Invalid folder segment '{s}'."));
+                }
+                parts.push(s);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err("Folder path cannot contain traversal or root segments.".to_owned());
+            }
+        }
+    }
+    if parts.len() > MAX_FOLDER_SCAN_DEPTH {
+        return Err(format!(
+            "Folder path exceeds maximum nesting depth of {MAX_FOLDER_SCAN_DEPTH}."
+        ));
+    }
+    Ok(parts.join("/"))
+}
+
+/// Validates a single newly created folder name (`[A-Za-z0-9_-]`, 1..=64 chars).
+pub(crate) fn sanitize_folder_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err("Folder name must be between 1 and 64 characters.".to_owned());
+    }
+    if trimmed.starts_with('.')
+        || trimmed == SIDECAR_DIR_NAME
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(
+            "Folder name may only contain letters, numbers, hyphens, and underscores.".to_owned(),
+        );
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+/// Sanitizes an untrusted uploaded filename into a safe lowercase basename while preserving extension.
+pub(crate) fn sanitize_upload_filename(raw: &str) -> Result<String, String> {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    if base.is_empty() || base == "." || base == ".." || base.contains('\0') {
+        return Err("Uploaded filename is invalid.".to_owned());
+    }
+
+    let path = Path::new(base);
+    let raw_stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .trim();
+    let raw_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+
+    let mut stem = String::with_capacity(raw_stem.len().min(MAX_FILENAME_CHARS));
+    let mut prev_dash = false;
+    for ch in raw_stem.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() || lower == '_' {
+            stem.push(lower);
+            prev_dash = false;
+        } else if (lower == '-' || lower.is_whitespace() || lower == '.') && !prev_dash && !stem.is_empty() {
+            stem.push('-');
+            prev_dash = true;
+        }
+        if stem.len() >= MAX_FILENAME_CHARS - 12 {
+            break;
+        }
+    }
+    let stem = stem.trim_matches(['-', '_', '.']);
+    let clean_stem = if stem.is_empty() { "asset" } else { stem };
+
+    let clean_ext: String = raw_ext
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(12)
+        .collect();
+
+    if clean_ext.is_empty() {
+        Ok(clean_stem.to_owned())
+    } else {
+        Ok(format!("{clean_stem}.{clean_ext}"))
+    }
+}
+
+/// Clamps incoming focal point percentage coordinates (`0..=100`) and converts to normalized `[f32; 2]` (`0.0..=1.0`).
+pub(crate) fn clamp_focal_percent_to_normalized(x: f64, y: f64) -> Result<[f32; 2], String> {
+    if !x.is_finite() || !y.is_finite() {
+        return Err("Focal point coordinates must be finite numbers.".to_owned());
+    }
+    let cx = x.clamp(0.0, 100.0);
+    let cy = y.clamp(0.0, 100.0);
+    // Round to 4 decimal places normalized (0.01% precision) for clean deterministic YAML.
+    let nx = ((cx / 100.0) * 10_000.0).round() / 10_000.0;
+    let ny = ((cy / 100.0) * 10_000.0).round() / 10_000.0;
+    #[allow(clippy::cast_possible_truncation)]
+    Ok([nx as f32, ny as f32])
+}
+
+fn normalized_to_percent_dto(focal: [f32; 2]) -> FocalPointPercentDto {
+    let x = (f64::from(focal[0]).clamp(0.0, 1.0) * 1000.0).round() / 10.0;
+    let y = (f64::from(focal[1]).clamp(0.0, 1.0) * 1000.0).round() / 10.0;
+    FocalPointPercentDto { x, y }
+}
+
+fn entry_title(entry: &Entry) -> String {
+    for key in ["title", "name", "heading"] {
+        if let Some(FieldValue::String(s)) = entry.data.get(key)
+            && !s.trim().is_empty()
+        {
+            return s.clone();
+        }
+    }
+    entry.slug.clone()
+}
+
+fn status_slug(status: EntryStatus) -> &'static str {
+    match status {
+        EntryStatus::Draft => "draft",
+        EntryStatus::InReview => "in_review",
+        EntryStatus::Scheduled => "scheduled",
+        EntryStatus::Published => "published",
+        EntryStatus::Archived => "archived",
+    }
+}
+
+fn value_mentions_asset_path(val: &FieldValue, target_norm: &str) -> bool {
+    match val {
+        FieldValue::String(raw) => string_mentions_asset_path(raw, target_norm),
+        FieldValue::List(items) => items
+            .iter()
+            .any(|item| value_mentions_asset_path(item, target_norm)),
+        FieldValue::Map(map) => map
+            .values()
+            .any(|v| value_mentions_asset_path(v, target_norm)),
+        FieldValue::Replicator(blocks) => blocks.iter().any(|b| {
+            b.values
+                .values()
+                .any(|v| value_mentions_asset_path(v, target_norm))
+        }),
+        FieldValue::Aesop(nodes) => nodes.iter().any(|node| match node {
+            AesopNode::Prose { node } => json_mentions_asset_path(node, target_norm),
+            AesopNode::Set { values, .. } => values
+                .values()
+                .any(|v| value_mentions_asset_path(v, target_norm)),
+        }),
+        _ => false,
+    }
+}
+
+fn json_mentions_asset_path(val: &Value, target_norm: &str) -> bool {
+    match val {
+        Value::String(s) => string_mentions_asset_path(s, target_norm),
+        Value::Array(items) => items
+            .iter()
+            .any(|item| json_mentions_asset_path(item, target_norm)),
+        Value::Object(map) => map
+            .values()
+            .any(|v| json_mentions_asset_path(v, target_norm)),
+        _ => false,
+    }
+}
+
+fn string_mentions_asset_path(raw: &str, target_norm: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let clean = trimmed.trim_start_matches('/');
+    if clean == target_norm {
+        return true;
+    }
+    let encoded_target = encode_url_path(target_norm);
+    // Match `/img/<preset>/<path>`, `/img/custom/<path>?...`, `/assets/<path>`, or Markdown `](.../<path>)`.
+    for needle in [
+        format!("/{target_norm}"),
+        format!("/{encoded_target}"),
+    ] {
+        if let Some(pos) = trimmed.find(&needle) {
+            let after = &trimmed[pos + needle.len()..];
+            if after.is_empty()
+                || after.starts_with(['?', '#', ')', '"', '\'', ' ', '\t', '\r', '\n'])
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn nav_nodes_reference_asset(nodes: &[NavNode], target_norm: &str) -> bool {
+    nodes.iter().any(|node| {
+        node.url
+            .as_deref()
+            .is_some_and(|u| string_mentions_asset_path(u, target_norm))
+            || node
+                .data
+                .values()
+                .any(|v| value_mentions_asset_path(v, target_norm))
+            || nav_nodes_reference_asset(&node.children, target_norm)
+    })
+}
+
+/// Computes comprehensive asset backlinks across entries (Blueprint `asset` fields, `Aesop` prose
+/// images, `body_markdown`, `Replicator`/`Group` blocks), taxonomy terms, globals, and navigations.
+pub(crate) fn compute_asset_backlinks(
+    graph: &ContentGraph,
+    disk_name: &str,
+    asset_path: &str,
+    cp_prefix: &str,
+) -> Vec<AssetBacklinkDto> {
+    let target_norm = asset_path.trim().trim_start_matches('/');
+    if target_norm.is_empty() {
+        return Vec::new();
+    }
+
+    let mut seen: BTreeMap<String, AssetBacklinkDto> = BTreeMap::new();
+
+    // 1. Canonical Blueprint-aware scan from `stoke-media` (entries, terms, globals).
+    for raw_id in find_asset_backlinks(graph, disk_name, target_norm) {
+        if let Some(rest) = raw_id.strip_prefix("global:") {
+            if let Some((site, handle)) = rest.split_once(':') {
+                let site_owned = site.to_owned();
+                let handle_owned = handle.to_owned();
+                let title = graph
+                    .globals
+                    .get(&(site_owned.clone(), handle_owned.clone()))
+                    .and_then(|g| g.title.clone())
+                    .unwrap_or_else(|| handle_owned.clone());
+                seen.insert(
+                    raw_id.clone(),
+                    AssetBacklinkDto {
+                        id: raw_id,
+                        kind: "global".to_owned(),
+                        title,
+                        context_label: format!("Globals · {site_owned}"),
+                        status: None,
+                        url: Some(format!("{cp_prefix}/globals/{handle_owned}")),
+                    },
+                );
+            }
+        } else if let Some(entry) = graph.entries_by_id.get(&raw_id) {
+            let col_title = graph
+                .collections
+                .get(&entry.collection)
+                .map_or_else(|| entry.collection.clone(), |c| c.title.clone());
+            seen.insert(
+                format!("entry:{}", entry.id),
+                AssetBacklinkDto {
+                    id: entry.id.clone(),
+                    kind: "entry".to_owned(),
+                    title: entry_title(entry),
+                    context_label: col_title,
+                    status: Some(status_slug(entry.status).to_owned()),
+                    url: Some(format!(
+                        "{cp_prefix}/collections/{}/entries/{}",
+                        entry.collection, entry.id
+                    )),
+                },
+            );
+        } else if let Some(term) = graph.terms_by_id.get(&raw_id) {
+            let tax_title = graph
+                .taxonomies
+                .get(&term.taxonomy)
+                .map_or_else(|| term.taxonomy.clone(), |t| t.title.clone());
+            seen.insert(
+                format!("term:{}", term.id),
+                AssetBacklinkDto {
+                    id: term.id.clone(),
+                    kind: "term".to_owned(),
+                    title: term.title.clone(),
+                    context_label: tax_title,
+                    status: None,
+                    url: Some(format!("{cp_prefix}/taxonomies/{}", term.taxonomy)),
+                },
+            );
+        }
+    }
+
+    // 2. Scan entry Aesop prose images, Markdown fields/body_markdown, and un-blueprinted entries.
+    for entry in graph.entries_by_id.values() {
+        let key = format!("entry:{}", entry.id);
+        if seen.contains_key(&key) {
+            continue;
+        }
+        let body_matches = entry
+            .body_markdown
+            .as_deref()
+            .is_some_and(|md| string_mentions_asset_path(md, target_norm));
+        let data_matches = entry
+            .data
+            .values()
+            .any(|v| value_mentions_asset_path(v, target_norm));
+        if body_matches || data_matches {
+            let col_title = graph
+                .collections
+                .get(&entry.collection)
+                .map_or_else(|| entry.collection.clone(), |c| c.title.clone());
+            seen.insert(
+                key,
+                AssetBacklinkDto {
+                    id: entry.id.clone(),
+                    kind: "entry".to_owned(),
+                    title: entry_title(entry),
+                    context_label: col_title,
+                    status: Some(status_slug(entry.status).to_owned()),
+                    url: Some(format!(
+                        "{cp_prefix}/collections/{}/entries/{}",
+                        entry.collection, entry.id
+                    )),
+                },
+            );
+        }
+    }
+
+    // 3. Scan global sets (even if no blueprint registered or inside Aesop/Markdown strings).
+    for ((site, handle), global) in &graph.globals {
+        let key = format!("global:{site}:{handle}");
+        if seen.contains_key(&key) {
+            continue;
+        }
+        if global
+            .data
+            .values()
+            .any(|v| value_mentions_asset_path(v, target_norm))
+        {
+            seen.insert(
+                key.clone(),
+                AssetBacklinkDto {
+                    id: key,
+                    kind: "global".to_owned(),
+                    title: global.title.clone().unwrap_or_else(|| handle.clone()),
+                    context_label: format!("Globals · {site}"),
+                    status: None,
+                    url: Some(format!("{cp_prefix}/globals/{handle}")),
+                },
+            );
+        }
+    }
+
+    // 4. Scan navigation trees (`url` and custom node `data`).
+    for ((site, handle), nav) in &graph.navigations {
+        if nav_nodes_reference_asset(&nav.tree, target_norm) {
+            let key = format!("nav:{site}:{handle}");
+            seen.insert(
+                key.clone(),
+                AssetBacklinkDto {
+                    id: key,
+                    kind: "navigation".to_owned(),
+                    title: nav.title.clone().unwrap_or_else(|| handle.clone()),
+                    context_label: format!("Navigations · {site}"),
+                    status: None,
+                    url: Some(format!("{cp_prefix}/navigations/{handle}")),
+                },
+            );
+        }
+    }
+
+    let mut out: Vec<AssetBacklinkDto> = seen.into_values().collect();
+    out.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.id.cmp(&b.id)));
+    out
+}
+
+/// Converts a `stoke_media::AssetItem` into a Control Panel [`AssetItemDto`].
+pub(crate) fn build_asset_dto(
+    state: &AppState,
+    graph: &ContentGraph,
+    item: &AssetItem,
+    cp_prefix: &str,
+) -> AssetItemDto {
+    let filename = item
+        .path
+        .rsplit('/')
+        .next()
+        .unwrap_or(&item.path)
+        .to_owned();
+    let folder = item
+        .path
+        .rsplit_once('/')
+        .map_or_else(String::new, |(parent, _)| parent.to_owned());
+
+    let mime_type = item
+        .meta
+        .as_ref()
+        .map(|m| m.mime.clone())
+        .unwrap_or_else(|| guess_mime_from_filename(&filename).to_owned());
+    let category = asset_category_for_mime(&mime_type).to_owned();
+    let is_image = is_image_mime(&mime_type);
+    let is_svg = mime_type == "image/svg+xml";
+    let is_raster = is_raster_transformable(&mime_type);
+
+    let encoded_rel = encode_url_path(&item.path);
+    let raw_cp_url = format!("{cp_prefix}/assets/file/{encoded_rel}");
+    let download_url = format!("{raw_cp_url}?download=1");
+
+    let thumb_url = if is_raster {
+        Some(preset_url("thumb", &item.path))
+    } else if is_image {
+        Some(raw_cp_url.clone())
+    } else {
+        None
+    };
+
+    let preview_url = if is_raster {
+        Some(signed_custom_url(
+            state.signing_key(),
+            &item.path,
+            &TransformParams {
+                w: Some(1200),
+                h: None,
+                fit: MediaFit::Inside,
+                fm: OutputFormat::Webp,
+                q: 85,
+                focal: None,
+            },
+        ))
+    } else if is_image {
+        Some(raw_cp_url.clone())
+    } else {
+        None
+    };
+
+    // Primary insert URL for AesopEditor & public templates: aspect-preserving signed WebP for
+    // raster images (works on public Zero-JS routes without CP auth); raw CP URL for SVG/non-raster.
+    let url = if is_raster {
+        signed_custom_url(
+            state.signing_key(),
+            &item.path,
+            &TransformParams {
+                w: Some(1600),
+                h: None,
+                fit: MediaFit::Inside,
+                fm: OutputFormat::Webp,
+                q: 85,
+                focal: None,
+            },
+        )
+    } else {
+        raw_cp_url
+    };
+
+    let size = item.meta.as_ref().map_or(0, |m| m.bytes);
+    let width = item.meta.as_ref().and_then(|m| m.width);
+    let height = item.meta.as_ref().and_then(|m| m.height);
+    let dimensions = match (width, height) {
+        (Some(w), Some(h)) => Some(format!("{w}×{h}")),
+        _ => None,
+    };
+
+    let alt = item
+        .meta
+        .as_ref()
+        .and_then(|m| m.alt.clone())
+        .filter(|s| !s.trim().is_empty());
+    let caption = item
+        .meta
+        .as_ref()
+        .and_then(|m| m.caption.clone())
+        .filter(|s| !s.trim().is_empty());
+    let credit = item
+        .meta
+        .as_ref()
+        .and_then(|m| m.credit.clone())
+        .filter(|s| !s.trim().is_empty());
+    let focal_norm = item
+        .meta
+        .as_ref()
+        .map_or(DEFAULT_FOCAL_POINT, |m| m.focal_point);
+    let updated_at = item.meta.as_ref().and_then(|m| m.updated_at);
+    let backlinks = compute_asset_backlinks(graph, &item.disk, &item.path, cp_prefix);
+
+    AssetItemDto {
+        path: item.path.clone(),
+        filename,
+        folder,
+        disk: item.disk.clone(),
+        url,
+        thumb_url,
+        preview_url,
+        download_url,
+        mime_type,
+        category,
+        is_image,
+        is_raster,
+        is_svg,
+        size,
+        size_label: format_bytes(size),
+        width,
+        height,
+        dimensions,
+        missing_alt: is_image && alt.is_none(),
+        alt,
+        caption,
+        credit,
+        focal_point: normalized_to_percent_dto(focal_norm),
+        focal_point_normalized: focal_norm,
+        updated_at: updated_at.map(|dt| dt.to_rfc3339()),
+        updated_label: format_asset_timestamp(updated_at),
+        backlink_count: backlinks.len(),
+        backlinks,
+    }
+}
+
+/// Scans physical directories under `asset_root` (ignoring `.meta`, hidden dotfiles, and symlinks)
+/// and combines them with asset file paths to produce a deterministic hierarchical folder tree.
+fn build_folder_tree(asset_root: &Path, all_assets: &[AssetItemDto]) -> Vec<AssetFolderDto> {
+    let mut direct_counts: HashMap<String, usize> = HashMap::new();
+    let mut folder_paths: BTreeMap<String, ()> = BTreeMap::new();
+
+    for asset in all_assets {
+        *direct_counts.entry(asset.folder.clone()).or_insert(0) += 1;
+        if !asset.folder.is_empty() {
+            let mut acc = String::new();
+            for seg in asset.folder.split('/') {
+                if !acc.is_empty() {
+                    acc.push('/');
+                }
+                acc.push_str(seg);
+                folder_paths.insert(acc.clone(), ());
+            }
+        }
+    }
+
+    if asset_root.is_dir() {
+        scan_disk_folders(asset_root, "", 0, &mut folder_paths);
+    }
+
+    fn build_children(
+        parent: &str,
+        depth: usize,
+        all_paths: &BTreeMap<String, ()>,
+        direct_counts: &HashMap<String, usize>,
+    ) -> Vec<AssetFolderDto> {
+        let mut nodes = Vec::new();
+        for path in all_paths.keys() {
+            let item_parent = path.rsplit_once('/').map_or("", |(p, _)| p);
+            if item_parent != parent {
+                continue;
+            }
+            let name = path.rsplit('/').next().unwrap_or(path).to_owned();
+            let children = build_children(path, depth + 1, all_paths, direct_counts);
+            let direct_count = direct_counts.get(path).copied().unwrap_or(0);
+            let child_total: usize = children.iter().map(|c| c.total_count).sum();
+            nodes.push(AssetFolderDto {
+                path: path.clone(),
+                name,
+                depth,
+                direct_count,
+                total_count: direct_count + child_total,
+                children,
+            });
+        }
+        nodes.sort_by(|a, b| a.name.cmp(&b.name));
+        nodes
+    }
+
+    build_children("", 0, &folder_paths, &direct_counts)
+}
+
+fn scan_disk_folders(
+    dir: &Path,
+    prefix: &str,
+    depth: usize,
+    out: &mut BTreeMap<String, ()>,
+) {
+    if depth >= MAX_FOLDER_SCAN_DEPTH {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() || ft.is_symlink() {
+            continue;
+        }
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name.starts_with('.') || name == SIDECAR_DIR_NAME {
+            continue;
+        }
+        let rel = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        out.insert(rel.clone(), ());
+        scan_disk_folders(&entry.path(), &rel, depth + 1, out);
+    }
+}
+
+fn asset_matches_mime_filter(asset: &AssetItemDto, filter: &str) -> bool {
+    let f = filter.trim().to_ascii_lowercase();
+    if f.is_empty() || f == "all" {
+        return true;
+    }
+    match f.as_str() {
+        "images" | "image" => asset.category == "image",
+        "documents" | "document" => asset.category == "document",
+        "video" | "videos" => asset.category == "video",
+        "audio" => asset.category == "audio",
+        "missing_alt" | "missing-alt" => asset.missing_alt,
+        pattern if pattern.contains('/') => {
+            let allowlist: Vec<String> = pattern
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            mime_matches_allowlist(&asset.mime_type, &allowlist)
+        }
+        _ => true,
+    }
+}
+
+fn build_permissions(user: &User, roles: &[Role]) -> AssetPermissionsDto {
+    AssetPermissionsDto {
+        can_upload: roles_allow_any(user, roles, &["assets.upload", "assets.manage"], None),
+        can_edit: roles_allow_any(user, roles, &["assets.edit", "assets.manage"], None),
+        can_delete: roles_allow_any(user, roles, &["assets.delete", "assets.manage"], None),
+        can_create_folder: roles_allow_any(user, roles, &["assets.upload", "assets.manage"], None),
+    }
+}
+
+fn build_limits(state: &AppState) -> AssetLimitsDto {
+    let media_cfg = state.media_service.config();
+    let cfg_area = u64::from(media_cfg.max_width).saturating_mul(u64::from(media_cfg.max_height));
+    let effective_pixels = cfg_area.min(HARD_MAX_DECODE_PIXELS);
+    #[allow(clippy::cast_precision_loss)]
+    let max_megapixels = ((effective_pixels as f64 / 1_000_000.0) * 10.0).round() / 10.0;
+
+    AssetLimitsDto {
+        max_upload_bytes: media_cfg.max_upload_bytes,
+        max_upload_label: format_bytes(media_cfg.max_upload_bytes),
+        max_width: media_cfg.max_width,
+        max_height: media_cfg.max_height,
+        max_megapixels,
+        allowed_mime_types: media_cfg.allowed_mime_types.clone(),
+    }
+}
+
+fn map_media_error_to_http(err: MediaError) -> (StatusCode, String, &'static str) {
+    match err {
+        MediaError::EmptyUpload => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Uploaded file is empty.".to_owned(),
+            "empty_upload",
+        ),
+        MediaError::FileTooLarge { size, max_bytes } => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "File size ({}) exceeds the {} limit.",
+                format_bytes(size),
+                format_bytes(max_bytes)
+            ),
+            "file_too_large",
+        ),
+        MediaError::DisallowedMimeType { mime } => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("File type '{mime}' is not allowed."),
+            "disallowed_mime",
+        ),
+        MediaError::MimeMismatch { declared, detected } => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("File content ({detected}) does not match declared type ({declared})."),
+            "mime_mismatch",
+        ),
+        MediaError::UnsafeSvg(reason) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("Unsafe SVG rejected: {reason}"),
+            "unsafe_svg",
+        ),
+        MediaError::DimensionsExceeded {
+            width,
+            height,
+            max_width,
+            max_height,
+        } => {
+            #[allow(clippy::cast_precision_loss)]
+            let mp = (f64::from(width) * f64::from(height)) / 1_000_000.0;
+            #[allow(clippy::cast_precision_loss)]
+            let max_mp = (u64::from(max_width)
+                .saturating_mul(u64::from(max_height))
+                .min(HARD_MAX_DECODE_PIXELS) as f64)
+                / 1_000_000.0;
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!(
+                    "Over the {max_mp:.1} MP / {max_width}×{max_height} limit ({width}×{height}, {mp:.1} MP)."
+                ),
+                "dimensions_exceeded",
+            )
+        }
+        MediaError::UnsupportedImageDimensions(reason) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("Could not read image dimensions: {reason}"),
+            "invalid_image",
+        ),
+        MediaError::InvalidPath(reason) => (
+            StatusCode::BAD_REQUEST,
+            format!("Invalid asset path: {reason}"),
+            "invalid_path",
+        ),
+        MediaError::InvalidFocalPoint { .. } => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Focal point coordinates must be within 0..=100.".to_owned(),
+            "invalid_focal_point",
+        ),
+        MediaError::AssetNotFound(path) => (
+            StatusCode::NOT_FOUND,
+            format!("Asset '{path}' was not found."),
+            "not_found",
+        ),
+        MediaError::AssetReferenced {
+            path,
+            referencing_entries,
+        } => (
+            StatusCode::CONFLICT,
+            format!(
+                "Asset '{path}' is still referenced by {} item(s).",
+                referencing_entries.len()
+            ),
+            "asset_referenced",
+        ),
+        other => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Media operation failed: {other}"),
+            "media_error",
+        ),
+    }
+}
+
+/// Resolves a unique upload path inside `folder` (appending `-2`, `-3`, … if the filename exists).
+async fn resolve_unique_upload_path(
+    state: &AppState,
+    folder: &str,
+    sanitized_name: &str,
+) -> laravel::Result<String> {
+    let base_rel = if folder.is_empty() {
+        sanitized_name.to_owned()
+    } else {
+        format!("{folder}/{sanitized_name}")
+    };
+
+    if !state
+        .media_service
+        .disk()
+        .exists(&base_rel)
+        .await
+        .unwrap_or(false)
+    {
+        return Ok(base_rel);
+    }
+
+    let (stem, ext) = match sanitized_name.rsplit_once('.') {
+        Some((s, e)) => (s, Some(e)),
+        None => (sanitized_name, None),
+    };
+
+    for idx in 2..=999 {
+        let candidate_name = match ext {
+            Some(e) => format!("{stem}-{idx}.{e}"),
+            None => format!("{stem}-{idx}"),
+        };
+        let candidate_rel = if folder.is_empty() {
+            candidate_name
+        } else {
+            format!("{folder}/{candidate_name}")
+        };
+        if !state
+            .media_service
+            .disk()
+            .exists(&candidate_rel)
+            .await
+            .unwrap_or(false)
+        {
+            return Ok(candidate_rel);
+        }
+    }
+
+    let suffix = ulid::Ulid::new().to_string().to_ascii_lowercase();
+    let fallback_name = match ext {
+        Some(e) => format!("{stem}-{suffix}.{e}"),
+        None => format!("{stem}-{suffix}"),
+    };
+    Ok(if folder.is_empty() {
+        fallback_name
+    } else {
+        format!("{folder}/{fallback_name}")
+    })
+}
+
+/// Hydrates a lookup map of [`AssetItemDto`]s for an explicit list of asset relative paths
+/// (used by `Entries/Edit` and `Globals/Edit` so `AssetField` displays thumbnails & focal points immediately).
+pub(crate) async fn hydrate_assets_map(
+    state: &AppState,
+    graph: &ContentGraph,
+    paths: &[String],
+    cp_prefix: &str,
+) -> HashMap<String, AssetItemDto> {
+    let mut out = HashMap::new();
+    for raw in paths {
+        let clean = raw.trim().trim_start_matches('/');
+        if clean.is_empty() || out.contains_key(clean) {
+            continue;
+        }
+        let exists = state
+            .media_service
+            .disk()
+            .exists(clean)
+            .await
+            .unwrap_or(false);
+        if !exists {
+            continue;
+        }
+        let meta = state.media_service.get_meta(clean).await.ok().flatten();
+        let url = state
+            .media_service
+            .disk()
+            .public_url(clean)
+            .await
+            .unwrap_or_else(|_| format!("/assets/{clean}"));
+        let item = AssetItem {
+            path: clean.to_owned(),
+            disk: state.media_service.disk_name().to_owned(),
+            url,
+            meta,
+        };
+        let dto = build_asset_dto(state, graph, &item, cp_prefix);
+        out.insert(clean.to_owned(), dto);
+    }
+    out
+}
+
+// ============================================================================
+// HTTP Handlers
+// ============================================================================
+
+/// `GET /cp/assets` — Asset Manager Inertia page (`Assets/Index`) OR JSON picker payload (`T4.10`).
+pub async fn index(
+    Authenticated(user): Authenticated<User>,
+    state: Inject<AppState>,
+    request: Request,
+) -> laravel::Result<Response> {
+    let config = state.content_store.config();
+    let cp_prefix = config.brand.cp_prefix.trim_end_matches('/');
+    let params = parse_query_map(&request);
+
+    let folder = match sanitize_folder_rel_path(params.get("folder").map_or("", String::as_str)) {
+        Ok(clean) => clean,
+        Err(msg) => {
+            if wants_json_api(&request) || params.get("format").map(String::as_str) == Some("json")
+            {
+                return Ok(json_no_store(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": "invalid_folder", "message": msg }),
+                ));
+            }
+            return Err(to_invalid_input(&[FieldError::new("folder", msg)], None).into());
+        }
+    };
+
+    let q = params
+        .get("q")
+        .map(|s| s.trim().chars().take(128).collect::<String>())
+        .unwrap_or_default();
+    let q_lower = q.to_ascii_lowercase();
+    let mime_filter = params
+        .get("mime")
+        .or_else(|| params.get("type"))
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "all".to_owned());
+    let sort = match params
+        .get("sort")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("oldest") => "oldest".to_owned(),
+        Some("name") => "name".to_owned(),
+        Some("size") => "size".to_owned(),
+        _ => "newest".to_owned(),
+    };
+    let select = params
+        .get("select")
+        .map(|s| s.trim().trim_start_matches('/').to_owned())
+        .filter(|s| !s.is_empty());
+    let recent_only = params.get("recent").map(String::as_str) == Some("true");
+    let recursive = match params.get("recursive").map(String::as_str) {
+        Some("true" | "1") => true,
+        Some("false" | "0") => false,
+        _ => folder.is_empty() || !q.is_empty() || recent_only,
+    };
+
+    let graph = state.content_store.load();
+    let raw_items = state
+        .media_service
+        .list_folder("", true)
+        .await
+        .map_err(|err| io::Error::other(format!("failed to list assets: {err}")))?;
+
+    let all_assets: Vec<AssetItemDto> = raw_items
+        .iter()
+        .map(|item| build_asset_dto(&state, &graph, item, cp_prefix))
+        .collect();
+
+    let asset_root = state.root().join(&config.storage.asset_root);
+    let folders = build_folder_tree(&asset_root, &all_assets);
+
+    let total_files = all_assets.len();
+    let total_bytes: u64 = all_assets.iter().map(|a| a.size).sum();
+
+    // Folder-scoped slice before MIME/search filtering (for folder summary & missing-alt badge).
+    let folder_assets: Vec<&AssetItemDto> = all_assets
+        .iter()
+        .filter(|asset| {
+            if folder.is_empty() {
+                true
+            } else if recursive {
+                asset.folder == folder || asset.folder.starts_with(&format!("{folder}/"))
+            } else {
+                asset.folder == folder
+            }
+        })
+        .collect();
+
+    let folder_files = folder_assets.len();
+    let folder_bytes: u64 = folder_assets.iter().map(|a| a.size).sum();
+    let missing_alt_count = folder_assets.iter().filter(|a| a.missing_alt).count();
+
+    let mut filtered: Vec<AssetItemDto> = folder_assets
+        .into_iter()
+        .filter(|asset| asset_matches_mime_filter(asset, &mime_filter))
+        .filter(|asset| {
+            if q_lower.is_empty() {
+                return true;
+            }
+            asset.filename.to_ascii_lowercase().contains(&q_lower)
+                || asset.path.to_ascii_lowercase().contains(&q_lower)
+                || asset
+                    .alt
+                    .as_deref()
+                    .is_some_and(|s| s.to_ascii_lowercase().contains(&q_lower))
+                || asset
+                    .caption
+                    .as_deref()
+                    .is_some_and(|s| s.to_ascii_lowercase().contains(&q_lower))
+                || asset
+                    .credit
+                    .as_deref()
+                    .is_some_and(|s| s.to_ascii_lowercase().contains(&q_lower))
+        })
+        .cloned()
+        .collect();
+
+    match sort.as_str() {
+        "oldest" => filtered.sort_by(|a, b| {
+            a.updated_at
+                .cmp(&b.updated_at)
+                .then_with(|| a.path.cmp(&b.path))
+        }),
+        "name" => filtered.sort_by(|a, b| {
+            a.filename
+                .to_ascii_lowercase()
+                .cmp(&b.filename.to_ascii_lowercase())
+                .then_with(|| a.path.cmp(&b.path))
+        }),
+        "size" => filtered.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path))),
+        _ => filtered.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.path.cmp(&b.path))
+        }),
+    }
+
+    if recent_only && filtered.len() > 12 {
+        filtered.truncate(12);
+    }
+
+    let roles = load_user_roles(&user).await;
+    let permissions = build_permissions(&user, &roles);
+    let limits = build_limits(&state);
+    let disk_root_label = if folder.is_empty() {
+        format!("{}/assets", state.media_service.disk_name())
+    } else {
+        format!("{}/assets/{folder}", state.media_service.disk_name())
+    };
+    let summary = AssetSummaryDto {
+        total_files,
+        folder_files,
+        total_bytes,
+        total_size_label: format_bytes(total_bytes),
+        folder_bytes,
+        folder_size_label: format_bytes(folder_bytes),
+        missing_alt_count,
+        disk_root_label,
+    };
+    let filters = AssetFiltersDto {
+        folder,
+        q,
+        mime: mime_filter,
+        sort,
+        select,
+    };
+
+    if wants_json_api(&request) || params.get("format").map(String::as_str) == Some("json") {
+        return Ok(json_no_store(
+            StatusCode::OK,
+            json!({
+                "assets": filtered,
+                "folders": folders,
+                "filters": filters,
+                "summary": summary,
+                "permissions": permissions,
+                "limits": limits,
+            }),
+        ));
+    }
+
+    Ok(render_cp(
+        "Assets/Index",
+        props! {
+            assets => filtered,
+            folders => folders,
+            filters => filters,
+            summary => summary,
+            permissions => permissions,
+            limits => limits,
+        },
+    )
+    .into_response())
+}
+
+/// `GET /cp/assets/file/{*path}` — Authenticated raw asset preview / download stream (`T4.10`).
+///
+/// Enforces `SafePath`, rejects `.meta` sidecars, sets `X-Content-Type-Options: nosniff`,
+/// and applies `Content-Security-Policy: default-src 'none'; sandbox` on SVGs & non-raster files
+/// so user-uploaded documents or SVGs can never execute script in the CP origin.
+pub async fn serve_file(
+    Params(path): Params<String>,
+    state: Inject<AppState>,
+    request: Request,
+) -> laravel::Result<Response> {
+    let trimmed = path.trim().trim_start_matches('/');
+    if trimmed.is_empty() || stoke_media::is_sidecar_path(trimmed) {
+        return Ok(not_found_response(&request, "Asset not found."));
+    }
+
+    let max_bytes = state
+        .media_service
+        .config()
+        .max_upload_bytes
+        .max(64 * 1024 * 1024);
+    let bytes = match state.media_service.disk().get_bytes(trimmed, max_bytes).await {
+        Ok(Some(data)) => data,
+        Ok(None) => return Ok(not_found_response(&request, "Asset not found.")),
+        Err(MediaError::InvalidPath(_)) => {
+            return Ok((StatusCode::BAD_REQUEST, "Invalid asset path.").into_response());
+        }
+        Err(err) => {
+            tracing::error!(error = %err, path = %trimmed, "failed reading CP asset file");
+            return Ok((StatusCode::INTERNAL_SERVER_ERROR, "Failed to read asset.").into_response());
+        }
+    };
+
+    let filename = trimmed.rsplit('/').next().unwrap_or("asset");
+    let mime = state
+        .media_service
+        .get_meta(trimmed)
+        .await
+        .ok()
+        .flatten()
+        .map(|m| m.mime)
+        .unwrap_or_else(|| guess_mime_from_filename(filename).to_owned());
+
+    let params = parse_query_map(&request);
+    let force_download = params.get("download").map(String::as_str) == Some("1");
+
+    let mut resp = (StatusCode::OK, bytes).into_response();
+    let headers = resp.headers_mut();
+    if let Ok(ct) = HeaderValue::from_str(&mime) {
+        headers.insert(CONTENT_TYPE, ct);
+    }
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=60"),
+    );
+
+    // Sandbox SVG and non-raster documents against same-origin script execution.
+    if !is_raster_transformable(&mime) && mime != "image/avif" {
+        headers.insert(
+            CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; sandbox"),
+        );
+    }
+
+    let safe_disposition_name: String = filename
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    let disp_name = if safe_disposition_name.is_empty() {
+        "asset".to_owned()
+    } else {
+        safe_disposition_name
+    };
+    let disposition = if force_download || !is_image_mime(&mime) {
+        format!("attachment; filename=\"{disp_name}\"")
+    } else {
+        format!("inline; filename=\"{disp_name}\"")
+    };
+    if let Ok(val) = HeaderValue::from_str(&disposition) {
+        headers.insert(CONTENT_DISPOSITION, val);
+    }
+
+    Ok(resp)
+}
+
+/// `POST /cp/assets/upload` — Multipart asset upload with full security validation (`T4.10`).
+///
+/// Compatible with both `Assets/Index.tsx` / `MediaPickerModal.tsx` AND `AesopEditor.tsx`
+/// drag-drop/paste uploads (`{ ok, url, path, alt, thumbUrl, previewUrl, asset }`).
+pub async fn upload(
+    Authenticated(user): Authenticated<User>,
+    state: Inject<AppState>,
+    request: Request,
+) -> laravel::Result<Response> {
+    let config = state.content_store.config();
+    let cp_prefix = config.brand.cp_prefix.trim_end_matches('/');
+
+    let input: AssetUploadInput = request.validate().await?;
+    let max_bytes = state.media_service.config().max_upload_bytes;
+
+    if input.file.size() == 0 {
+        return Ok(json_no_store(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({
+                "error": "empty_upload",
+                "message": "Uploaded file is empty.",
+            }),
+        ));
+    }
+    if input.file.size() > max_bytes {
+        return Ok(json_no_store(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            json!({
+                "error": "file_too_large",
+                "message": format!(
+                    "File size ({}) exceeds the {} upload limit.",
+                    format_bytes(input.file.size()),
+                    format_bytes(max_bytes)
+                ),
+            }),
+        ));
+    }
+
+    let target_rel_path = if let Some(raw_replace) = input
+        .replace_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        // Replacing an existing asset in-place requires edit/manage privilege, not upload-only.
+        let roles = load_user_roles(&user).await;
+        if !roles_allow_any(&user, &roles, &["assets.edit", "assets.manage"], None) {
+            return Ok(json_no_store(
+                StatusCode::FORBIDDEN,
+                json!({
+                    "error": "forbidden",
+                    "permission": "assets.edit",
+                    "message": "Replacing existing assets requires the `assets.edit` permission.",
+                }),
+            ));
+        }
+
+        let clean = raw_replace.trim_start_matches('/');
+        let asset_root = state.root().join(&config.storage.asset_root);
+        if stoke_media::is_sidecar_path(clean)
+            || stoke_media::sidecar_path_for(clean).is_err()
+            || SafePath::resolve(&asset_root, clean).is_err()
+        {
+            return Ok(json_no_store(
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "error": "invalid_path",
+                    "message": "Invalid target replacement path.",
+                }),
+            ));
+        }
+        clean.to_owned()
+    } else {
+        let folder = match sanitize_folder_rel_path(input.folder.as_deref().unwrap_or("")) {
+            Ok(f) => f,
+            Err(msg) => {
+                return Ok(json_no_store(
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "error": "invalid_folder",
+                        "message": msg,
+                    }),
+                ));
+            }
+        };
+        let sanitized_name = match sanitize_upload_filename(input.file.client_name()) {
+            Ok(name) => name,
+            Err(msg) => {
+                return Ok(json_no_store(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    json!({
+                        "error": "invalid_filename",
+                        "message": msg,
+                    }),
+                ));
+            }
+        };
+        resolve_unique_upload_path(&state, &folder, &sanitized_name).await?
+    };
+
+    let bytes = input
+        .file
+        .bytes()
+        .await
+        .map_err(|err| io::Error::other(format!("failed to read uploaded file: {err}")))?;
+
+    // Only forward explicit non-generic declared MIME types so browsers sending
+    // `application/octet-stream` still pass strict magic-byte sniffing, while spoofed specific
+    // MIME declarations fail closed with `MimeMismatch`.
+    let declared_mime = input
+        .file
+        .client_content_type()
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("application/octet-stream"));
+
+    let mut uploaded = match state
+        .media_service
+        .upload(&target_rel_path, bytes, declared_mime)
+        .await
+    {
+        Ok(item) => item,
+        Err(err) => {
+            let (status, message, code) = map_media_error_to_http(err);
+            return Ok(json_no_store(
+                status,
+                json!({
+                    "error": code,
+                    "message": message,
+                }),
+            ));
+        }
+    };
+
+    // Apply optional initial alt / caption / credit fields if supplied alongside the upload.
+    let clean_alt = input
+        .alt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(MAX_META_TEXT_CHARS).collect::<String>());
+    let clean_caption = input
+        .caption
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(MAX_META_TEXT_CHARS).collect::<String>());
+    let clean_credit = input
+        .credit
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(MAX_META_TEXT_CHARS).collect::<String>());
+
+    if clean_alt.is_some() || clean_caption.is_some() || clean_credit.is_some() {
+        let mut patch = AssetMetaUpdate::new();
+        if let Some(a) = clean_alt {
+            patch = patch.with_alt(Some(a));
+        }
+        if let Some(c) = clean_caption {
+            patch = patch.with_caption(Some(c));
+        }
+        if let Some(cr) = clean_credit {
+            patch = patch.with_credit(Some(cr));
+        }
+        if let Ok(updated_meta) = state.media_service.update_meta(&uploaded.path, patch).await {
+            uploaded.meta = Some(updated_meta);
+        }
+    }
+
+    let graph = state.content_store.load();
+    let dto = build_asset_dto(&state, &graph, &uploaded, cp_prefix);
+
+    record_cp_audit(
+        &user,
+        "assets.upload",
+        Some(dto.path.clone()),
+        Some(format!("Uploaded {} ({})", dto.filename, dto.size_label)),
+        None,
+        uploaded.meta.as_ref().and_then(|m| m.content_hash.clone()),
+    )
+    .await;
+
+    Ok(json_no_store(
+        StatusCode::CREATED,
+        json!({
+            "ok": true,
+            "url": dto.url,
+            "path": dto.path,
+            "alt": dto.alt,
+            "thumbUrl": dto.thumb_url,
+            "previewUrl": dto.preview_url,
+            "asset": dto,
+        }),
+    ))
+}
+
+/// `POST /cp/assets/folders` — Creates a sanitized folder directory inside `storage.asset_root` (`T4.10`).
+pub async fn create_folder(
+    Authenticated(user): Authenticated<User>,
+    state: Inject<AppState>,
+    session: Session,
+    mut request: Request,
+) -> laravel::Result<Response> {
+    let config = state.content_store.config();
+    let cp_prefix = config.brand.cp_prefix.trim_end_matches('/');
+    let payload: CreateFolderPayload = read_json_payload(&mut request).await?;
+
+    let parent = match sanitize_folder_rel_path(payload.parent.as_deref().unwrap_or("")) {
+        Ok(p) => p,
+        Err(msg) => return Err(to_invalid_input(&[FieldError::new("parent", msg)], None).into()),
+    };
+    let name = match sanitize_folder_name(&payload.name) {
+        Ok(n) => n,
+        Err(msg) => return Err(to_invalid_input(&[FieldError::new("name", msg)], None).into()),
+    };
+
+    let rel_folder = if parent.is_empty() {
+        name.clone()
+    } else {
+        format!("{parent}/{name}")
+    };
+
+    let asset_root = state.root().join(&config.storage.asset_root);
+    let abs_root = asset_root.clone();
+    let rel_clone = rel_folder.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        fs::create_dir_all(&abs_root).map_err(|e| format!("failed to prepare asset root: {e}"))?;
+        let safe = SafePath::resolve(&abs_root, &rel_clone)
+            .map_err(|e| format!("invalid folder path: {e}"))?;
+        fs::create_dir_all(safe.as_path())
+            .map_err(|e| format!("failed to create folder: {e}"))?;
+        Ok(())
+    })
+    .await
+    .map_err(|err| io::Error::other(format!("folder task failed: {err}")))?
+    .map_err(|msg| to_invalid_input(&[FieldError::new("name", msg)], None))?;
+
+    record_cp_audit(
+        &user,
+        "assets.folder.create",
+        Some(rel_folder.clone()),
+        Some(format!("Created asset folder '{rel_folder}'")),
+        None,
+        None,
+    )
+    .await;
+
+    if wants_json_api(&request) {
+        return Ok(json_no_store(
+            StatusCode::CREATED,
+            json!({
+                "ok": true,
+                "path": rel_folder,
+                "name": name,
+                "message": format!("Created folder \"{name}\"."),
+                "folder": {
+                    "path": rel_folder,
+                    "name": name,
+                },
+            }),
+        ));
+    }
+
+    session.flash("success", format!("Created folder \"{name}\"."));
+    Ok(Redirect::to(format!(
+        "{cp_prefix}/assets?folder={}",
+        encode_url_path(&rel_folder)
+    ))
+    .into_response())
+}
+
+/// `PUT /cp/assets/meta` — Atomically updates sidecar `.meta/*.yaml` metadata (`T4.10`).
+///
+/// Accepts `alt`, `caption`, `credit`, and `focalPoint` / `focal_point` in percentage `0..=100`
+/// (clamped strictly to `0..=100` and stored normalized `0.0..=1.0` in deterministic YAML).
+pub async fn update_meta(
+    Authenticated(user): Authenticated<User>,
+    state: Inject<AppState>,
+    session: Session,
+    mut request: Request,
+) -> laravel::Result<Response> {
+    let config = state.content_store.config();
+    let cp_prefix = config.brand.cp_prefix.trim_end_matches('/');
+    let payload: UpdateAssetMetaPayload = read_json_payload(&mut request).await?;
+
+    let clean_path = payload.path.trim().trim_start_matches('/');
+    if clean_path.is_empty() || stoke_media::sidecar_path_for(clean_path).is_err() {
+        return Err(to_invalid_input(
+            &[FieldError::new("path", "Invalid asset path.")],
+            None,
+        )
+        .into());
+    }
+
+    let mut patch = AssetMetaUpdate::new();
+
+    if let Some(raw_alt) = payload.alt {
+        let trimmed = raw_alt.trim();
+        if trimmed.chars().count() > MAX_META_TEXT_CHARS {
+            return Err(to_invalid_input(
+                &[FieldError::new(
+                    "alt",
+                    format!("Alt text cannot exceed {MAX_META_TEXT_CHARS} characters."),
+                )],
+                None,
+            )
+            .into());
+        }
+        patch = patch.with_alt((!trimmed.is_empty()).then(|| trimmed.to_owned()));
+    }
+
+    if let Some(raw_caption) = payload.caption {
+        let trimmed = raw_caption.trim();
+        if trimmed.chars().count() > MAX_META_TEXT_CHARS {
+            return Err(to_invalid_input(
+                &[FieldError::new(
+                    "caption",
+                    format!("Caption cannot exceed {MAX_META_TEXT_CHARS} characters."),
+                )],
+                None,
+            )
+            .into());
+        }
+        patch = patch.with_caption((!trimmed.is_empty()).then(|| trimmed.to_owned()));
+    }
+
+    if let Some(raw_credit) = payload.credit {
+        let trimmed = raw_credit.trim();
+        if trimmed.chars().count() > MAX_META_TEXT_CHARS {
+            return Err(to_invalid_input(
+                &[FieldError::new(
+                    "credit",
+                    format!("Credit cannot exceed {MAX_META_TEXT_CHARS} characters."),
+                )],
+                None,
+            )
+            .into());
+        }
+        patch = patch.with_credit((!trimmed.is_empty()).then(|| trimmed.to_owned()));
+    }
+
+    if let Some(fp) = payload.focal_point {
+        let (x, y) = match fp {
+            IncomingFocalPoint::Object { x, y } => (x, y),
+            IncomingFocalPoint::Tuple([x, y]) => (x, y),
+        };
+        let normalized = match clamp_focal_percent_to_normalized(x, y) {
+            Ok(coords) => coords,
+            Err(msg) => {
+                return Err(to_invalid_input(&[FieldError::new("focalPoint", msg)], None).into());
+            }
+        };
+        patch = patch.with_focal_point(normalized);
+    }
+
+    let updated_meta = match state.media_service.update_meta(clean_path, patch).await {
+        Ok(meta) => meta,
+        Err(err) => {
+            let (status, message, code) = map_media_error_to_http(err);
+            return Ok(json_no_store(
+                status,
+                json!({
+                    "error": code,
+                    "message": message,
+                }),
+            ));
+        }
+    };
+
+    let public_url = state
+        .media_service
+        .disk()
+        .public_url(clean_path)
+        .await
+        .unwrap_or_else(|_| format!("/assets/{clean_path}"));
+    let item = AssetItem {
+        path: clean_path.to_owned(),
+        disk: state.media_service.disk_name().to_owned(),
+        url: public_url,
+        meta: Some(updated_meta),
+    };
+    let graph = state.content_store.load();
+    let dto = build_asset_dto(&state, &graph, &item, cp_prefix);
+
+    record_cp_audit(
+        &user,
+        "assets.meta.update",
+        Some(dto.path.clone()),
+        Some(format!(
+            "Updated asset metadata for {} (focal {:.0}% · {:.0}%)",
+            dto.filename, dto.focal_point.x, dto.focal_point.y
+        )),
+        None,
+        item.meta.as_ref().and_then(|m| m.content_hash.clone()),
+    )
+    .await;
+
+    if wants_json_api(&request) {
+        return Ok(json_no_store(
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "message": "Asset details saved.",
+                "asset": dto,
+            }),
+        ));
+    }
+
+    session.flash("success", "Asset details saved.");
+    Ok(Redirect::to(format!(
+        "{cp_prefix}/assets?select={}",
+        encode_url_path(&dto.path)
+    ))
+    .into_response())
+}
+
+/// `DELETE /cp/assets` — Deletes an asset and its sidecar `.meta/*.yaml` with fail-closed
+/// backlink protection (`409 Conflict` when referenced unless `force: true`) (`T4.10`).
+pub async fn destroy(
+    Authenticated(user): Authenticated<User>,
+    state: Inject<AppState>,
+    session: Session,
+    mut request: Request,
+) -> laravel::Result<Response> {
+    let config = state.content_store.config();
+    let cp_prefix = config.brand.cp_prefix.trim_end_matches('/');
+    let query = parse_query_map(&request);
+
+    let payload: DeleteAssetPayload = if request.load_input().await.is_ok() {
+        let bytes = request.content().map(|b| b.as_ref()).unwrap_or(&[]);
+        if bytes.is_empty() {
+            DeleteAssetPayload::default()
+        } else {
+            serde_json::from_slice(bytes).unwrap_or_default()
+        }
+    } else {
+        DeleteAssetPayload::default()
+    };
+
+    let raw_path = if !payload.path.trim().is_empty() {
+        payload.path
+    } else {
+        query.get("path").cloned().unwrap_or_default()
+    };
+    let force = payload.force || matches!(query.get("force").map(String::as_str), Some("true" | "1"));
+
+    let clean_path = raw_path.trim().trim_start_matches('/');
+    if clean_path.is_empty() || stoke_media::sidecar_path_for(clean_path).is_err() {
+        return Ok(json_no_store(
+            StatusCode::BAD_REQUEST,
+            json!({
+                "error": "invalid_path",
+                "message": "A valid asset path is required.",
+            }),
+        ));
+    }
+
+    let graph = state.content_store.load();
+    let backlinks =
+        compute_asset_backlinks(&graph, state.media_service.disk_name(), clean_path, cp_prefix);
+
+    if !force && !backlinks.is_empty() {
+        let count = backlinks.len();
+        return Ok(json_no_store(
+            StatusCode::CONFLICT,
+            json!({
+                "error": "asset_referenced",
+                "message": format!(
+                    "This asset is still used in {count} {}. Confirm deletion to remove it anyway.",
+                    if count == 1 { "place" } else { "places" }
+                ),
+                "backlinkCount": count,
+                "backlinks": backlinks,
+            }),
+        ));
+    }
+
+    if let Err(err) = state
+        .media_service
+        .delete(clean_path, Some(&graph), force)
+        .await
+    {
+        let (status, message, code) = map_media_error_to_http(err);
+        return Ok(json_no_store(
+            status,
+            json!({
+                "error": code,
+                "message": message,
+            }),
+        ));
+    }
+
+    record_cp_audit(
+        &user,
+        "assets.delete",
+        Some(clean_path.to_owned()),
+        Some(format!(
+            "Deleted asset '{clean_path}'{}",
+            if !backlinks.is_empty() {
+                format!(" (forced with {} backlink(s))", backlinks.len())
+            } else {
+                String::new()
+            }
+        )),
+        None,
+        None,
+    )
+    .await;
+
+    if wants_json_api(&request) {
+        return Ok(json_no_store(
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "deleted": clean_path,
+                "message": "Asset deleted.",
+            }),
+        ));
+    }
+
+    session.flash("success", "Asset deleted.");
+    Ok(Redirect::to(format!("{cp_prefix}/assets")).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_upload_filename_strips_traversal_and_normalizes_names() {
+        assert_eq!(
+            sanitize_upload_filename("My Studio Photo (Final).JPG").unwrap(),
+            "my-studio-photo-final.jpg"
+        );
+        assert_eq!(
+            sanitize_upload_filename("../../etc/passwd.png").unwrap(),
+            "passwd.png"
+        );
+        assert_eq!(
+            sanitize_upload_filename(r"C:\Users\Admin\hero_image.WebP").unwrap(),
+            "hero_image.webp"
+        );
+        assert!(sanitize_upload_filename("..").is_err());
+        assert!(sanitize_upload_filename("").is_err());
+        assert!(sanitize_upload_filename("bad\0name.png").is_err());
+    }
+
+    #[test]
+    fn sanitize_folder_paths_rejects_traversal_and_meta_segments() {
+        assert_eq!(sanitize_folder_rel_path("").unwrap(), "");
+        assert_eq!(sanitize_folder_rel_path("images/2026/").unwrap(), "images/2026");
+        assert!(sanitize_folder_rel_path("../secret").is_err());
+        assert!(sanitize_folder_rel_path("images/.meta").is_err());
+        assert!(sanitize_folder_rel_path("images\\2026").is_err());
+        assert!(sanitize_folder_name(".hidden").is_err());
+        assert!(sanitize_folder_name("valid-folder_2026").is_ok());
+    }
+
+    #[test]
+    fn clamp_focal_percent_clamps_bounds_and_rejects_non_finite() {
+        assert_eq!(clamp_focal_percent_to_normalized(50.0, 46.0).unwrap(), [0.5, 0.46]);
+        assert_eq!(clamp_focal_percent_to_normalized(-20.0, 140.0).unwrap(), [0.0, 1.0]);
+        assert!(clamp_focal_percent_to_normalized(f64::NAN, 50.0).is_err());
+        assert!(clamp_focal_percent_to_normalized(50.0, f64::INFINITY).is_err());
+    }
+}

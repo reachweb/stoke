@@ -16,8 +16,8 @@ use stoke_core::store::{ContentStore, StoreError};
 use tokio::sync::OnceCell;
 use stoke_media::{
     DEFAULT_TRANSFORM_QUALITY, ImageTransformer, LocalMediaDisk, MAX_SIDECAR_BYTES, MediaService,
-    OutputFormat, TransformParams, parse_sidecar_yaml, preset_url, sidecar_path_for,
-    signed_custom_url,
+    OutputFormat, SvgUploadPolicy, TransformParams, parse_sidecar_yaml, preset_url,
+    sidecar_path_for, signed_custom_url,
 };
 use stoke_templates::{
     ImageTransformRequest, MediaUrlResolver, ResolvedImageMeta, SiteRouter, TemplateEngine,
@@ -554,11 +554,14 @@ impl AppState {
             .unwrap_or_else(|| "/assets".to_owned());
 
         let disk = Arc::new(LocalMediaDisk::new(&asset_root).with_url_prefix(url_prefix));
-        let media_service = Arc::new(MediaService::new(
-            config.storage.default_disk.clone(),
-            disk,
-            config.media.clone(),
-        ));
+        let media_service = Arc::new(
+            MediaService::new(
+                config.storage.default_disk.clone(),
+                disk,
+                config.media.clone(),
+            )
+            .with_svg_policy(SvgUploadPolicy::Sanitize),
+        );
         let image_transformer = Arc::new(ImageTransformer::new(
             Arc::clone(&media_service),
             cache_dir,

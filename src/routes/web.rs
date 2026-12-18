@@ -1,12 +1,14 @@
 use laravel::container::Inject;
 use laravel::http::Request;
+use laravel::http::middleware::LimitUploads;
 use laravel::inertia;
 use laravel::prelude::*;
 use laravel::routing::Params;
 
 use crate::http::handlers::cp::{
-    auth as cp_auth, dashboard as cp_dashboard, entries as cp_entries,
-    navigations as cp_navigations, search as cp_search, taxonomies as cp_taxonomies,
+    assets as cp_assets, auth as cp_auth, blueprints as cp_blueprints, dashboard as cp_dashboard,
+    entries as cp_entries, globals as cp_globals, navigations as cp_navigations,
+    search as cp_search, settings as cp_settings, taxonomies as cp_taxonomies,
 };
 use crate::http::handlers::media::{self, MediaTransformState};
 use crate::http::handlers::{public, seo};
@@ -83,23 +85,98 @@ pub fn cp_routes(route: &mut Router, cp_prefix: &str) {
                 route.get("/navigations/{handle}", cp_navigations::edit);
                 route.put("/navigations/{handle}", cp_navigations::update);
 
+                // Asset Manager, Media Picker & Focal Point Editor (`T4.10`).
                 route
-                    .get("/blueprints", cp_dashboard::blueprints_guard_placeholder)
+                    .get("/assets", cp_assets::index)
+                    .middleware(
+                        RequirePermission::new("assets.view")
+                            .or_permissions(&["assets.upload", "assets.edit", "assets.manage"])
+                            .resource("Assets")
+                            .permission_label("view assets")
+                            .locked_section("assets"),
+                    );
+                route
+                    .get("/assets/file/{*path}", cp_assets::serve_file)
+                    .middleware(
+                        RequirePermission::new("assets.view")
+                            .or_permissions(&["assets.upload", "assets.edit", "assets.manage"])
+                            .resource("Assets")
+                            .permission_label("view assets")
+                            .locked_section("assets"),
+                    );
+                route
+                    .post("/assets/upload", cp_assets::upload)
+                    .middleware(LimitUploads::megabytes(32))
+                    .middleware(
+                        RequirePermission::new("assets.upload")
+                            .or_permissions(&["assets.manage"])
+                            .resource("Assets")
+                            .permission_label("upload assets")
+                            .locked_section("assets"),
+                    );
+                route
+                    .post("/assets/folders", cp_assets::create_folder)
+                    .middleware(
+                        RequirePermission::new("assets.upload")
+                            .or_permissions(&["assets.manage"])
+                            .resource("Assets")
+                            .permission_label("create asset folders")
+                            .locked_section("assets"),
+                    );
+                route
+                    .put("/assets/meta", cp_assets::update_meta)
+                    .middleware(
+                        RequirePermission::new("assets.edit")
+                            .or_permissions(&["assets.manage"])
+                            .resource("Assets")
+                            .permission_label("edit asset metadata")
+                            .locked_section("assets"),
+                    );
+                route
+                    .delete("/assets", cp_assets::destroy)
+                    .middleware(
+                        RequirePermission::new("assets.delete")
+                            .or_permissions(&["assets.manage"])
+                            .resource("Assets")
+                            .permission_label("delete assets")
+                            .locked_section("assets"),
+                    );
+
+                // Globals (`T4.11`, handle-scoped RBAC enforced inside handlers).
+                route.get("/globals", cp_globals::index);
+                route.get("/globals/{handle}", cp_globals::edit);
+                route.put("/globals/{handle}", cp_globals::update);
+
+                // Blueprint Visual Builder, Fieldsets & Global Blocks (`T4.11`).
+                route
                     .middleware(
                         RequirePermission::new("blueprints.manage")
                             .resource("Blueprints")
                             .permission_label("manage blueprints")
                             .locked_section("blueprints"),
-                    );
+                    )
+                    .group(|route| {
+                        route.get("/blueprints", cp_blueprints::index);
+                        route.post("/blueprints", cp_blueprints::store);
+                        route.post("/blueprints/preview", cp_blueprints::preview);
+                        route.get("/blueprints/{*key}", cp_blueprints::edit);
+                        route.put("/blueprints/{*key}", cp_blueprints::update);
+                    });
 
+                // Brand Settings, Validation & Search Maintenance (`T4.11`).
                 route
-                    .get("/settings", cp_dashboard::settings_guard_placeholder)
                     .middleware(
                         RequirePermission::new("settings.manage")
                             .resource("Settings")
                             .permission_label("manage settings")
                             .locked_section("settings"),
-                    );
+                    )
+                    .group(|route| {
+                        route.get("/settings", cp_settings::index);
+                        route.put("/settings", cp_settings::update);
+                        route.post("/settings/validate", cp_settings::validate_project);
+                        route.post("/settings/reindex", cp_settings::reindex_search);
+                    });
             });
         });
 }

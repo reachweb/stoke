@@ -352,23 +352,3 @@ pub async fn index(
         },
     ))
 }
-
-/// Guarded `/cp/blueprints` entry route (full Blueprint Visual Builder arrives in T4.11;
-/// enforces `blueprints.manage` RBAC middleware in T4.3).
-pub async fn blueprints_guard_placeholder(
-    user: Authenticated<User>,
-    state: Inject<AppState>,
-    session: Session,
-) -> laravel::Result<Page> {
-    index(user, state, session).await
-}
-
-/// Guarded `/cp/settings` entry route (full Settings UI arrives in T4.11;
-/// enforces `settings.manage` RBAC middleware in T4.3).
-pub async fn settings_guard_placeholder(
-    user: Authenticated<User>,
-    state: Inject<AppState>,
-    session: Session,
-) -> laravel::Result<Page> {
-    index(user, state, session).await
-}

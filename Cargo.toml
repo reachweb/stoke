@@ -137,6 +137,14 @@ path = "tests/integration/cp_entries_index.rs"
 name = "cp_trees"
 path = "tests/integration/cp_trees.rs"
 
+[[test]]
+name = "cp_assets"
+path = "tests/integration/cp_assets.rs"
+
+[[test]]
+name = "cp_blueprints_globals"
+path = "tests/integration/cp_blueprints_globals.rs"
+
 [dependencies]
 base64.workspace = true
 blake3.workspace = true
