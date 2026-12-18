@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use stoke_core::augment::{
-    AugmentedBlock, AugmentedEntry, AugmentedValue, Augmenter, RenderedBard, RenderedMarkdown,
+    AugmentedBlock, AugmentedEntry, AugmentedValue, Augmenter, RenderedAesop, RenderedMarkdown,
 };
 use stoke_core::config::SiteConfig;
 use stoke_core::models::{CollectionConfig, Entry, NavNode, TaxonomyConfig, Term};
@@ -1205,7 +1205,7 @@ fn augmented_value_to_json_filtered(
         AugmentedValue::DateTime(dt) => Value::String(dt.to_rfc3339()),
         AugmentedValue::String(s) => Value::String(s.clone()),
         AugmentedValue::Markdown(md) => rendered_markdown_to_json(md),
-        AugmentedValue::Bard(bard) => rendered_bard_to_json(bard, visibility),
+        AugmentedValue::Aesop(aesop) => rendered_aesop_to_json(aesop, visibility),
         AugmentedValue::Replicator(blocks) => Value::Array(
             blocks
                 .iter()
@@ -1282,16 +1282,16 @@ fn rendered_markdown_to_json(md: &RenderedMarkdown) -> Value {
     Value::Object(obj)
 }
 
-fn rendered_bard_to_json(
-    bard: &RenderedBard,
+fn rendered_aesop_to_json(
+    aesop: &RenderedAesop,
     visibility: Option<&CascadeVisibility<'_>>,
 ) -> Value {
     let mut obj = Map::new();
-    obj.insert("html".to_owned(), Value::String(bard.html.clone()));
+    obj.insert("html".to_owned(), Value::String(aesop.html.clone()));
     obj.insert(
         "blocks".to_owned(),
         Value::Array(
-            bard.blocks
+            aesop.blocks
                 .iter()
                 .map(|b| augmented_block_to_json(b, visibility))
                 .collect(),
@@ -1299,7 +1299,7 @@ fn rendered_bard_to_json(
     );
     obj.insert(
         "plain_text".to_owned(),
-        Value::String(bard.plain_text.clone()),
+        Value::String(aesop.plain_text.clone()),
     );
     Value::Object(obj)
 }

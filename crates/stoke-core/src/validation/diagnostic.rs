@@ -106,7 +106,7 @@ pub fn summarize_field_value(value: &FieldValue) -> String {
         FieldValue::Date(d) => d.format("%Y-%m-%d").to_string(),
         FieldValue::DateTime(dt) => dt.to_rfc3339_opts(SecondsFormat::AutoSi, true),
         FieldValue::String(s) => truncate_actual(s),
-        FieldValue::Bard(nodes) => format!("[{} nodes]", nodes.len()),
+        FieldValue::Aesop(nodes) => format!("[{} nodes]", nodes.len()),
         FieldValue::Replicator(blocks) => format!("[{} blocks]", blocks.len()),
         FieldValue::List(items) => format!("[{} items]", items.len()),
         FieldValue::Map(map) => format!("{{{} keys}}", map.len()),
@@ -798,7 +798,7 @@ mod tests {
         map.insert("a".into(), FieldValue::Null);
         map.insert("b".into(), FieldValue::Bool(false));
         assert_eq!(summarize_field_value(&FieldValue::Map(map)), "{2 keys}");
-        assert_eq!(summarize_field_value(&FieldValue::Bard(vec![])), "[0 nodes]");
+        assert_eq!(summarize_field_value(&FieldValue::Aesop(vec![])), "[0 nodes]");
         assert_eq!(
             summarize_field_value(&FieldValue::Replicator(vec![])),
             "[0 blocks]"

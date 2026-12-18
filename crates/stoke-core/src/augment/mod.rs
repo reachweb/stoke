@@ -1,6 +1,6 @@
 //! Content augmentation pipeline (`T1.10`): transforms raw [`Entry`] values into
 //! template- and API-ready [`AugmentedEntry`] trees with Markdown rendering, TOC extraction,
-//! Bard/Replicator block hydration, asset sidecar metadata, cycle-safe relation expansion,
+//! Aesop/Replicator block hydration, asset sidecar metadata, cycle-safe relation expansion,
 //! multi-site field inheritance, reading time, word count, and plain-text excerpts.
 
 pub mod markdown;
@@ -18,7 +18,7 @@ use serde_json::Value;
 use crate::fs::SafePath;
 use crate::models::{Entry, Term, model_yaml_options};
 use crate::schema::{
-    BardNode, BlueprintFieldEntry, EntryStatus, FieldDefinition, FieldType, FieldValue,
+    AesopNode, BlueprintFieldEntry, EntryStatus, FieldDefinition, FieldType, FieldValue,
 };
 use crate::store::ContentGraph;
 
@@ -80,7 +80,7 @@ pub struct AugmentedLink {
     pub email: Option<String>,
 }
 
-/// An enabled, augmented modular block (from `Replicator` or `Bard` sets).
+/// An enabled, augmented modular block (from `Replicator` or `Aesop` sets).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AugmentedBlock {
     /// Unique block identifier (ULID).
@@ -91,13 +91,13 @@ pub struct AugmentedBlock {
     pub values: IndexMap<String, AugmentedValue>,
 }
 
-/// Augmented [`FieldValue::Bard`] rich-text document with sanitized HTML, enabled structured
+/// Augmented [`FieldValue::Aesop`] rich-text document with sanitized HTML, enabled structured
 /// blocks, and normalized plain text.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RenderedBard {
-    /// Sanitized HTML rendered from all `BardNode::Prose` nodes in document order.
+pub struct RenderedAesop {
+    /// Sanitized HTML rendered from all `AesopNode::Prose` nodes in document order.
     pub html: String,
-    /// Ordered list of enabled `BardNode::Set` blocks with augmented values.
+    /// Ordered list of enabled `AesopNode::Set` blocks with augmented values.
     pub blocks: Vec<AugmentedBlock>,
     /// Normalized plain-text representation (excluding disabled sets per R1.1 §4.3).
     pub plain_text: String,
@@ -189,8 +189,8 @@ pub enum AugmentedValue {
     String(String),
     /// Rendered & sanitized Markdown field with TOC and plain text.
     Markdown(RenderedMarkdown),
-    /// Rendered Bard rich-text document with enabled inline blocks.
-    Bard(RenderedBard),
+    /// Rendered Aesop rich-text document with enabled inline blocks.
+    Aesop(RenderedAesop),
     /// Ordered enabled Replicator blocks.
     Replicator(Vec<AugmentedBlock>),
     /// Hydrated related entry.
@@ -459,10 +459,10 @@ impl<'a> Augmenter<'a> {
                         return AugmentedValue::Markdown(render_markdown(md));
                     }
                 }
-                FieldType::Bard => {
-                    if let FieldValue::Bard(nodes) = value {
-                        return AugmentedValue::Bard(
-                            self.augment_bard(nodes, site, depth, visited),
+                FieldType::Aesop => {
+                    if let FieldValue::Aesop(nodes) = value {
+                        return AugmentedValue::Aesop(
+                            self.augment_aesop(nodes, site, depth, visited),
                         );
                     }
                 }
@@ -556,8 +556,8 @@ impl<'a> Augmenter<'a> {
             FieldValue::Date(d) => AugmentedValue::Date(*d),
             FieldValue::DateTime(dt) => AugmentedValue::DateTime(*dt),
             FieldValue::String(s) => AugmentedValue::String(s.clone()),
-            FieldValue::Bard(nodes) => {
-                AugmentedValue::Bard(self.augment_bard(nodes, site, depth, visited))
+            FieldValue::Aesop(nodes) => {
+                AugmentedValue::Aesop(self.augment_aesop(nodes, site, depth, visited))
             }
             FieldValue::Replicator(blocks) => {
                 AugmentedValue::Replicator(self.augment_replicator(blocks, site, depth, visited))
@@ -578,23 +578,23 @@ impl<'a> Augmenter<'a> {
         }
     }
 
-    fn augment_bard(
+    fn augment_aesop(
         &self,
-        nodes: &[BardNode],
+        nodes: &[AesopNode],
         site: &str,
         depth: usize,
         visited: &mut HashSet<String>,
-    ) -> RenderedBard {
+    ) -> RenderedAesop {
         let mut html = String::new();
         let mut blocks = Vec::new();
 
         for node in nodes {
             match node {
-                BardNode::Prose { node } => {
+                AesopNode::Prose { node } => {
                     let rendered = render_prose_node_to_html(node);
                     html.push_str(&rendered);
                 }
-                BardNode::Set {
+                AesopNode::Set {
                     id,
                     block_type,
                     enabled,
@@ -615,8 +615,8 @@ impl<'a> Augmenter<'a> {
             }
         }
 
-        let plain_text = FieldValue::Bard(nodes.to_vec()).as_plain_text();
-        RenderedBard {
+        let plain_text = FieldValue::Aesop(nodes.to_vec()).as_plain_text();
+        RenderedAesop {
             html,
             blocks,
             plain_text,
@@ -1177,7 +1177,7 @@ fn collect_entry_reading_text(
 fn collect_rich_plain_text(val: &AugmentedValue, parts: &mut Vec<String>) {
     match val {
         AugmentedValue::Markdown(r) if !r.plain_text.is_empty() => parts.push(r.plain_text.clone()),
-        AugmentedValue::Bard(r) if !r.plain_text.is_empty() => parts.push(r.plain_text.clone()),
+        AugmentedValue::Aesop(r) if !r.plain_text.is_empty() => parts.push(r.plain_text.clone()),
         AugmentedValue::Replicator(blocks) => {
             for block in blocks {
                 for v in block.values.values() {
@@ -1193,7 +1193,7 @@ fn collect_block_plain_text(val: &AugmentedValue, parts: &mut Vec<String>) {
     match val {
         AugmentedValue::String(s) if !s.trim().is_empty() => parts.push(s.trim().to_owned()),
         AugmentedValue::Markdown(r) if !r.plain_text.is_empty() => parts.push(r.plain_text.clone()),
-        AugmentedValue::Bard(r) if !r.plain_text.is_empty() => parts.push(r.plain_text.clone()),
+        AugmentedValue::Aesop(r) if !r.plain_text.is_empty() => parts.push(r.plain_text.clone()),
         AugmentedValue::Replicator(blocks) => {
             for block in blocks {
                 for v in block.values.values() {
@@ -1448,7 +1448,7 @@ sections:
     }
 
     #[tokio::test]
-    async fn augments_markdown_bard_replicator_assets_terms_links_reading_time_and_multisite() {
+    async fn augments_markdown_aesop_replicator_assets_terms_links_reading_time_and_multisite() {
         let dir = TempDir::new().unwrap();
         let root = dir.path();
 
@@ -1492,7 +1492,7 @@ sections:
         localizable: false
       - handle: content
         display: Content
-        type: bard
+        type: aesop
         localizable: false
         config:
           sets: ["callout"]
@@ -1581,7 +1581,7 @@ content:
         - type: paragraph
           content:
             - type: text
-              text: "Bard prose paragraph."
+              text: "Aesop prose paragraph."
   - kind: set
     id: set-enabled
     type: callout
@@ -1664,19 +1664,19 @@ status: published
             other => panic!("expected Markdown, got {other:?}"),
         }
 
-        // Bard rendered prose + enabled set only (disabled set skipped)
+        // Aesop rendered prose + enabled set only (disabled set skipped)
         match aug_fr.fields.get("content").unwrap() {
-            AugmentedValue::Bard(bard) => {
-                assert!(bard.html.contains("<p>Bard prose paragraph.</p>"));
-                assert_eq!(bard.blocks.len(), 1);
-                assert_eq!(bard.blocks[0].id, "set-enabled");
-                assert!(!bard.plain_text.contains("HIDDEN DISABLED SET"));
-                match bard.blocks[0].values.get("body").unwrap() {
+            AugmentedValue::Aesop(aesop) => {
+                assert!(aesop.html.contains("<p>Aesop prose paragraph.</p>"));
+                assert_eq!(aesop.blocks.len(), 1);
+                assert_eq!(aesop.blocks[0].id, "set-enabled");
+                assert!(!aesop.plain_text.contains("HIDDEN DISABLED SET"));
+                match aesop.blocks[0].values.get("body").unwrap() {
                     AugmentedValue::Markdown(m) => assert!(m.html.contains("<strong>tip</strong>")),
-                    other => panic!("expected augmented markdown inside bard set, got {other:?}"),
+                    other => panic!("expected augmented markdown inside aesop set, got {other:?}"),
                 }
             }
-            other => panic!("expected Bard, got {other:?}"),
+            other => panic!("expected Aesop, got {other:?}"),
         }
 
         // Replicator skips disabled block

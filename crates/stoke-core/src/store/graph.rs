@@ -17,7 +17,7 @@ use crate::models::{
     TreeNodeMeta, model_yaml_options,
 };
 use crate::schema::{
-    BardNode, Blueprint, BlueprintError, BlueprintFieldEntry, BlueprintRegistry, CoercionError,
+    AesopNode, Blueprint, BlueprintError, BlueprintFieldEntry, BlueprintRegistry, CoercionError,
     CoercionOptions, ConditionContext, FieldCoercionSpec, FieldDefinition, FieldType, FieldValue,
     Fieldset, MAX_NESTING_DEPTH, ResolvedField, ValidationRule, coerce_map_with_specs,
 };
@@ -105,7 +105,7 @@ enum UniqueValueKey {
     String(String),
     List(Vec<UniqueValueKey>),
     Map(Vec<(String, UniqueValueKey)>),
-    Bard(String),
+    Aesop(String),
     Replicator(String),
 }
 
@@ -133,8 +133,8 @@ impl UniqueValueKey {
                 pairs.sort_by(|(a, _), (b, _)| a.cmp(b));
                 Self::Map(pairs)
             }
-            FieldValue::Bard(nodes) => {
-                Self::Bard(serde_json::to_string(nodes).unwrap_or_default())
+            FieldValue::Aesop(nodes) => {
+                Self::Aesop(serde_json::to_string(nodes).unwrap_or_default())
             }
             FieldValue::Replicator(blocks) => {
                 Self::Replicator(serde_json::to_string(blocks).unwrap_or_default())
@@ -1401,10 +1401,10 @@ impl ContentGraph {
                 }
             }
 
-            FieldType::Bard => {
-                if let FieldValue::Bard(nodes) = val {
+            FieldType::Aesop => {
+                if let FieldValue::Aesop(nodes) = val {
                     for node in nodes {
-                        if let BardNode::Set {
+                        if let AesopNode::Set {
                             block_type, values, ..
                         } = node
                             && let Some(block_bp) = self.blocks.get(block_type)
@@ -2694,7 +2694,7 @@ sections:
 "#,
         );
 
-        // Article blueprint with relations, group, replicator, bard, asset, date, fieldset import
+        // Article blueprint with relations, group, replicator, aesop, asset, date, fieldset import
         write(
             root,
             "blueprints/collections/articles/article.yaml",
@@ -2758,7 +2758,7 @@ sections:
           blocks: ["related_card"]
       - handle: rich_body
         display: Rich Body
-        type: bard
+        type: aesop
         config:
           sets: ["related_card"]
       - import: seo
@@ -2888,7 +2888,7 @@ tree:
             "id: term_rust\ntitle: Rust\ncolor: \"#C84E1D\"\n",
         );
 
-        // Article referencing authors (ID + slug), term (slug), link, group, replicator, and bard set
+        // Article referencing authors (ID + slug), term (slug), link, group, replicator, and aesop set
         write(
             root,
             "content/collections/articles/2026-12-01.hello-stoke.md",
@@ -2993,7 +2993,7 @@ Hello body!
         ));
         assert!(matches!(
             article.data.get("rich_body"),
-            Some(FieldValue::Bard(v)) if v.len() == 2
+            Some(FieldValue::Aesop(v)) if v.len() == 2
         ));
 
         // 3-level structured tree URIs & tree_meta_by_entry_id
@@ -3024,7 +3024,7 @@ Hello body!
         assert!(graph.globals.contains_key(&("default".to_owned(), "site".to_owned())));
         assert!(graph.navigations.contains_key(&("default".to_owned(), "main".to_owned())));
 
-        // Backlinks from top-level entries, terms, link, group, replicator, and bard set
+        // Backlinks from top-level entries, terms, link, group, replicator, and aesop set
         for target in [
             "author_alice",
             "author_bob",

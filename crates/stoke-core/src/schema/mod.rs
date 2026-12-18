@@ -17,9 +17,9 @@ pub use blueprint::{
 pub use condition::{ConditionContext, ConditionExpr};
 pub use element::{ElementKind, ElementRef, EntryStatus, ParseEntryStatusError};
 pub use field_value::{
-    BardNode, CoercionError, CoercionOptions, FieldCoercionSpec, FieldValue, FieldValueError,
+    AesopNode, CoercionError, CoercionOptions, FieldCoercionSpec, FieldValue, FieldValueError,
     RESERVED_REPLICATOR_KEYS, ReplicatorBlock, coerce_map_with_specs, coerce_value_with_spec,
-    from_json_with_spec, markdown_to_bard_nodes,
+    from_json_with_spec, markdown_to_aesop_nodes,
 };
 pub use fieldset::Fieldset;
 pub use json_schema::{

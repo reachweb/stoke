@@ -1171,7 +1171,7 @@ fn render_agents_md(clean_name: &str, preset: ScaffoldPreset) -> String {
 | `config/stoke.yaml` | Brand, sites, media presets, storage, git, cache, and MCP security settings. |
 | `blueprints/` | YAML 1.2 schemas for collections, taxonomies, and globals (compiled to JSON Schema 2020-12). |
 | `fieldsets/` | Reusable field groups imported via `import:` (e.g. `fieldsets/seo.yaml`). |
-| `blocks/` | Global Replicator and Bard block schemas (e.g. `blocks/hero.yaml`). |
+| `blocks/` | Global Replicator and Aesop block schemas (e.g. `blocks/hero.yaml`). |
 | `content/` | Flat-file Markdown entries, taxonomy terms, globals, and navigation/page trees. |
 | `templates/` | Zero-JS server-rendered MiniJinja HTML layouts, pages, and `blocks/*.html` partials. |
 | `storage/app/public/assets/` | Uploaded media files and `.meta/<filename>.yaml` sidecars. |

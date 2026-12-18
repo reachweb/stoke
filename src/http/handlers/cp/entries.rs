@@ -187,7 +187,7 @@ pub struct CollectionMetaDto {
     pub permissions: CollectionPermissionsDto,
 }
 
-/// Resolved global Block definition attached to `replicator` and `bard` fields (`T4.8`, `T4.9`).
+/// Resolved global Block definition attached to `replicator` and `aesop` fields (`T4.8`, `T4.9`).
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedBlockDto {
@@ -746,12 +746,12 @@ fn field_value_contains_ref(val: &FieldValue, target_id: &str, target_slug: &str
                 .values()
                 .any(|v| field_value_contains_ref(v, target_id, target_slug))
         }),
-        FieldValue::Bard(nodes) => nodes.iter().any(|n| match n {
-            stoke_core::schema::BardNode::Prose { node } => {
+        FieldValue::Aesop(nodes) => nodes.iter().any(|n| match n {
+            stoke_core::schema::AesopNode::Prose { node } => {
                 let raw = node.to_string();
                 raw.contains(target_id) || (!target_slug.is_empty() && raw.contains(target_slug))
             }
-            stoke_core::schema::BardNode::Set { values, .. } => values
+            stoke_core::schema::AesopNode::Set { values, .. } => values
                 .values()
                 .any(|v| field_value_contains_ref(v, target_id, target_slug)),
         }),
@@ -1053,7 +1053,7 @@ fn field_def_to_dto(
         FieldType::Replicator => {
             resolve_blocks_for_field(field, "blocks", graph, depth, active_blocks)
         }
-        FieldType::Bard => resolve_blocks_for_field(field, "sets", graph, depth, active_blocks),
+        FieldType::Aesop => resolve_blocks_for_field(field, "sets", graph, depth, active_blocks),
         _ => Vec::new(),
     };
 
@@ -1374,7 +1374,7 @@ fn hydrate_relations_for_data(
                     }
                 }
             }
-            "bard" => {
+            "aesop" => {
                 if let Some(nodes) = val.as_array() {
                     for node in nodes {
                         if node.get("kind").and_then(Value::as_str) == Some("set")
@@ -1543,7 +1543,7 @@ fn build_default_field_data(fields: &[ResolvedFieldDto]) -> Map<String, Value> {
             "toggle" => Value::Bool(false),
             "checkboxes" => Value::Array(Vec::new()),
             "entries" | "terms" | "select" if field.is_multiple => Value::Array(Vec::new()),
-            "replicator" | "bard" => Value::Array(Vec::new()),
+            "replicator" | "aesop" => Value::Array(Vec::new()),
             "group" => Value::Object(build_default_field_data(&field.fields)),
             "text" | "textarea" | "markdown" | "code" => Value::String(String::new()),
             _ => Value::Null,

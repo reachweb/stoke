@@ -8,7 +8,7 @@ use std::path::{Component, Path};
 use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use stoke_core::schema::{BardNode, FieldValue};
+use stoke_core::schema::{AesopNode, FieldValue};
 
 use crate::disk::MediaError;
 
@@ -232,9 +232,9 @@ fn validate_field_value_finite(val: &FieldValue) -> Result<(), MediaError> {
             }
             Ok(())
         }
-        FieldValue::Bard(nodes) => {
+        FieldValue::Aesop(nodes) => {
             for node in nodes {
-                if let BardNode::Set { values, .. } = node {
+                if let AesopNode::Set { values, .. } = node {
                     validate_custom_values(values)?;
                 }
             }
@@ -702,7 +702,7 @@ bytes: 10
     }
 
     #[test]
-    fn rejects_non_finite_floats_nested_in_replicator_and_bard_custom_fields() {
+    fn rejects_non_finite_floats_nested_in_replicator_and_aesop_custom_fields() {
         let mut meta = sample_meta();
         let mut block_vals = IndexMap::new();
         block_vals.insert("ratio".to_owned(), FieldValue::Float(f64::NAN));
@@ -722,7 +722,7 @@ bytes: 10
         set_vals.insert("scale".to_owned(), FieldValue::Float(f64::INFINITY));
         meta2.custom.insert(
             "notes".to_owned(),
-            FieldValue::Bard(vec![BardNode::Set {
+            FieldValue::Aesop(vec![AesopNode::Set {
                 id: "s1".to_owned(),
                 block_type: "callout".to_owned(),
                 enabled: true,

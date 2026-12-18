@@ -749,17 +749,17 @@ fn compile_field_schema(
             schema.insert("items".to_owned(), items_schema);
         }
 
-        FieldType::Bard => {
+        FieldType::Aesop => {
             let allow_markdown_input = field
                 .config
                 .get("allow_markdown_input")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
 
-            let mut item_one_of = vec![build_bard_prose_node_schema()];
+            let mut item_one_of = vec![build_aesop_prose_node_schema()];
             match extract_optional_handle_list(&field.handle, &field.config, "sets")? {
                 None => {
-                    item_one_of.push(build_generic_bard_set_schema());
+                    item_one_of.push(build_generic_aesop_set_schema());
                 }
                 Some(handles) if handles.is_empty() => {}
                 Some(handles) => {
@@ -772,7 +772,7 @@ fn compile_field_schema(
                         });
                     }
                     for handle in handles {
-                        let set_schema = compile_bard_set_schema(
+                        let set_schema = compile_aesop_set_schema(
                             &field.handle,
                             &handle,
                             fieldsets,
@@ -1083,7 +1083,7 @@ fn build_generic_replicator_block_schema() -> Value {
     Value::Object(block)
 }
 
-fn build_bard_prose_node_schema() -> Value {
+fn build_aesop_prose_node_schema() -> Value {
     let mut node_props = Map::new();
     node_props.insert(
         "type".to_owned(),
@@ -1107,7 +1107,7 @@ fn build_bard_prose_node_schema() -> Value {
     Value::Object(prose)
 }
 
-fn build_generic_bard_set_schema() -> Value {
+fn build_generic_aesop_set_schema() -> Value {
     let mut props = Map::new();
     props.insert("kind".to_owned(), json!({ "const": "set" }));
     props.insert("id".to_owned(), build_block_id_schema());
@@ -1217,7 +1217,7 @@ fn compile_replicator_block_schema(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compile_bard_set_schema(
+fn compile_aesop_set_schema(
     owner_handle: &str,
     block_handle: &str,
     fieldsets: &HashMap<String, Arc<Fieldset>>,
@@ -1798,7 +1798,7 @@ fn generate_example_field_value(
             Ok(Value::Array(out))
         }
 
-        FieldType::Bard => {
+        FieldType::Aesop => {
             if rules.max_items == Some(0) {
                 return Ok(Value::Array(Vec::new()));
             }
@@ -1953,7 +1953,7 @@ fn is_default_compatible_with_field(
         }
         FieldType::Link => val.is_object(),
         FieldType::Group => val.is_object(),
-        FieldType::Replicator | FieldType::Bard => val.is_array(),
+        FieldType::Replicator | FieldType::Aesop => val.is_array(),
     }
 }
 
@@ -2376,8 +2376,8 @@ sections:
         type: markdown
         localizable: true
       - handle: content
-        display: Rich Body (Bard)
-        type: bard
+        display: Rich Body (Aesop)
+        type: aesop
         localizable: true
         config:
           sets: ["callout"]
@@ -2669,14 +2669,14 @@ sections:
             validator.iter_errors(&full_valid).collect::<Vec<_>>()
         );
 
-        // Markdown convenience input on Bard is also accepted.
-        let bard_markdown = json!({
-            "title": "Markdown Bard",
-            "slug": "markdown-bard",
+        // Markdown convenience input on Aesop is also accepted.
+        let aesop_markdown = json!({
+            "title": "Markdown Aesop",
+            "slug": "markdown-aesop",
             "category": "design",
             "content": "# Plain Markdown\n\nConverted on save."
         });
-        assert!(validator.validate(&bard_markdown).is_ok());
+        assert!(validator.validate(&aesop_markdown).is_ok());
 
         // Reject unknown root field (additionalProperties: false).
         let extra_root = json!({
@@ -2746,14 +2746,14 @@ sections:
         });
         assert!(!validator.is_valid(&extra_block_field));
 
-        // Reject invalid Bard set or extra field on Bard set values.
-        let invalid_bard_set = json!({
+        // Reject invalid Aesop set or extra field on Aesop set values.
+        let invalid_aesop_set = json!({
             "title": "Hello Stoke",
             "slug": "hello-stoke",
             "category": "engineering",
             "content": [{ "kind": "set", "type": "callout", "values": { "tone": "invalid", "body": "x" } }]
         });
-        assert!(!validator.is_valid(&invalid_bard_set));
+        assert!(!validator.is_valid(&invalid_aesop_set));
 
         // Reject wrong Link discriminator fields (e.g. email branch with new_tab).
         let invalid_link = json!({
@@ -2876,7 +2876,7 @@ sections:
     }
 
     #[test]
-    fn handles_replicator_omitted_vs_empty_blocks_and_bard_no_markdown() {
+    fn handles_replicator_omitted_vs_empty_blocks_and_aesop_no_markdown() {
         let bp = Blueprint::from_yaml_str(
             r#"
 handle: containers
@@ -2894,9 +2894,9 @@ sections:
         type: replicator
         config:
           blocks: []
-      - handle: strict_bard
-        display: Strict Bard
-        type: bard
+      - handle: strict_aesop
+        display: Strict Aesop
+        type: aesop
         required: true
         config:
           allow_markdown_input: false
@@ -2927,7 +2927,7 @@ sections:
         // Explicit empty blocks: [] -> items: false
         assert_eq!(schema["properties"]["closed_rep"]["items"], false);
         // allow_markdown_input: false -> direct array schema (no oneOf string branch)
-        assert_eq!(schema["properties"]["strict_bard"]["type"], "array");
+        assert_eq!(schema["properties"]["strict_aesop"]["type"], "array");
         assert_eq!(schema["properties"]["published_dt"]["format"], "date-time");
 
         let validator = build_validator(&schema);
@@ -2936,7 +2936,7 @@ sections:
                 .validate(&json!({
                     "open_rep": [{ "type": "anything", "custom_key": 123 }],
                     "closed_rep": [],
-                    "strict_bard": [{ "kind": "prose", "node": { "type": "doc" } }],
+                    "strict_aesop": [{ "kind": "prose", "node": { "type": "doc" } }],
                     "published_dt": "2026-12-01T14:30:00Z"
                 }))
                 .is_ok()
@@ -2945,21 +2945,21 @@ sections:
         assert!(
             !validator.is_valid(&json!({
                 "closed_rep": [{ "type": "hero" }],
-                "strict_bard": [],
+                "strict_aesop": [],
                 "published_dt": "2026-12-01T14:30:00Z"
             }))
         );
         // String markdown rejected when allow_markdown_input: false
         assert!(
             !validator.is_valid(&json!({
-                "strict_bard": "# Not allowed",
+                "strict_aesop": "# Not allowed",
                 "published_dt": "2026-12-01T14:30:00Z"
             }))
         );
         // Invalid date-time rejected when should_validate_formats(true)
         assert!(
             !validator.is_valid(&json!({
-                "strict_bard": [],
+                "strict_aesop": [],
                 "published_dt": "2026-12-01"
             }))
         );
@@ -3380,7 +3380,7 @@ sections:
     fields:
       - handle: inner
         display: Inner
-        type: bard
+        type: aesop
         config:
           sets: ["block_a"]
 "#,

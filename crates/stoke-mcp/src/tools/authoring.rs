@@ -167,7 +167,7 @@ pub struct UpsertEntryParams {
     /// Optional publication timestamp (RFC 3339).
     #[serde(default)]
     pub published_at: Option<DateTime<Utc>>,
-    /// Blueprint-governed content fields (plain Markdown strings on `bard` fields automatically convert to `Vec<BardNode>`).
+    /// Blueprint-governed content fields (plain Markdown strings on `aesop` fields automatically convert to `Vec<AesopNode>`).
     #[serde(default)]
     pub data: IndexMap<String, Value>,
     /// Optional trailing Markdown body after frontmatter.
@@ -616,7 +616,7 @@ impl StokeMcpServer {
 
     #[tool(
         name = "upsert_entry",
-        description = "Validate and atomically create or update a flat-file collection entry with ETag concurrency control, Markdown-to-Bard conversion, and automatic draft-policy enforcement.",
+        description = "Validate and atomically create or update a flat-file collection entry with ETag concurrency control, Markdown-to-Aesop conversion, and automatic draft-policy enforcement.",
         annotations(
             title = "Upsert Entry",
             read_only_hint = false,
@@ -743,7 +743,7 @@ impl StokeMcpServer {
                     expected_etag: params.expected_etag.clone(),
                     coercion_options: CoercionOptions {
                         generate_missing_block_ids: true,
-                        parse_markdown_bard: true,
+                        parse_markdown_aesop: true,
                     },
                 };
 
@@ -1495,7 +1495,7 @@ async fn read_file_blake3(root: &std::path::Path, rel: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-    use stoke_core::schema::{BardNode, FieldValue};
+    use stoke_core::schema::{AesopNode, FieldValue};
 
     use crate::auth::{McpCallerContext, McpPolicy};
     use crate::error::{
@@ -1596,7 +1596,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn upsert_entry_converts_markdown_bard_returns_self_healing_errors_and_enforces_etag() {
+    async fn upsert_entry_converts_markdown_aesop_returns_self_healing_errors_and_enforces_etag() {
         let fx = build_rich_fixture(McpPolicy::default()).await;
 
         // Invalid URL triggers structured BLUEPRINT_VALIDATION_FAILED with schema_resource.
@@ -1622,18 +1622,18 @@ mod tests {
         );
         assert!(!bad["error"]["details"].as_array().unwrap().is_empty());
 
-        // Valid entry with convenience Markdown on `rich_body` (Bard field) converts into Vec<BardNode>.
+        // Valid entry with convenience Markdown on `rich_body` (Aesop field) converts into Vec<AesopNode>.
         let (is_err, created) = call_tool_via_mcp(
             fx.server.clone(),
             "upsert_entry",
             json!({
                 "collection": "articles",
-                "slug": "markdown-bard-post",
+                "slug": "markdown-aesop-post",
                 "status": "published",
                 "data": {
-                    "title": "Markdown Bard Post",
+                    "title": "Markdown Aesop Post",
                     "featured_url": "https://example.com/post",
-                    "rich_body": "## Overview\n\nHello **Stoke** Bard!\n\n```rust\nfn main() {}\n```"
+                    "rich_body": "## Overview\n\nHello **Stoke** Aesop!\n\n```rust\nfn main() {}\n```"
                 },
                 "body_markdown": "Trailing body."
             }),
@@ -1645,17 +1645,17 @@ mod tests {
         let id = created["id"].as_str().unwrap().to_owned();
         let etag = created["etag"].as_str().unwrap().to_owned();
 
-        // Confirm stored Bard field is genuinely Vec<BardNode::Prose>.
+        // Confirm stored Aesop field is genuinely Vec<AesopNode::Prose>.
         let graph = fx.server.content_store().load();
         let stored = graph.entry(&id).expect("stored entry");
         match stored.data.get("rich_body") {
-            Some(FieldValue::Bard(nodes)) => {
+            Some(FieldValue::Aesop(nodes)) => {
                 assert_eq!(nodes.len(), 3, "expected heading + paragraph + codeBlock");
-                assert!(matches!(&nodes[0], BardNode::Prose { node } if node["type"] == "heading"));
-                assert!(matches!(&nodes[1], BardNode::Prose { node } if node["type"] == "paragraph"));
-                assert!(matches!(&nodes[2], BardNode::Prose { node } if node["type"] == "codeBlock"));
+                assert!(matches!(&nodes[0], AesopNode::Prose { node } if node["type"] == "heading"));
+                assert!(matches!(&nodes[1], AesopNode::Prose { node } if node["type"] == "paragraph"));
+                assert!(matches!(&nodes[2], AesopNode::Prose { node } if node["type"] == "codeBlock"));
             }
-            other => panic!("expected FieldValue::Bard, got {other:?}"),
+            other => panic!("expected FieldValue::Aesop, got {other:?}"),
         }
 
         // Stale ETag is rejected with CONFLICT_ETAG_MISMATCH.
@@ -1665,7 +1665,7 @@ mod tests {
             json!({
                 "id": id,
                 "collection": "articles",
-                "slug": "markdown-bard-post",
+                "slug": "markdown-aesop-post",
                 "status": "published",
                 "expected_etag": "0000000000000000",
                 "data": { "title": "Stale Update" }
@@ -1682,7 +1682,7 @@ mod tests {
             json!({
                 "id": id,
                 "collection": "articles",
-                "slug": "markdown-bard-post",
+                "slug": "markdown-aesop-post",
                 "status": "published",
                 "expected_etag": etag,
                 "data": { "title": "Updated Title" }

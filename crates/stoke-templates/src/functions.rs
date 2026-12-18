@@ -70,7 +70,7 @@ impl Drop for BlockDepthGuard {
     }
 }
 
-/// Validates a Replicator/Bard block handle against Stoke's strict `^[a-z0-9_]+$` grammar (`1..=64` ASCII bytes).
+/// Validates a Replicator/Aesop block handle against Stoke's strict `^[a-z0-9_]+$` grammar (`1..=64` ASCII bytes).
 #[must_use]
 pub fn is_valid_block_handle(handle: &str) -> bool {
     !handle.is_empty()
@@ -778,7 +778,7 @@ fn push_escaped_attr(out: &mut String, raw: &str) {
 // Hardened `render_blocks()` Dispatcher (R2.1 §5.2–5.4)
 // =============================================================================
 
-/// Safely renders an ordered sequence of Replicator/Bard blocks via `templates/blocks/{block_type}.html`.
+/// Safely renders an ordered sequence of Replicator/Aesop blocks via `templates/blocks/{block_type}.html`.
 ///
 /// Enforces all 4 security layers from `R2.1 §5.2–5.4`:
 /// 1. Strict `^[a-z0-9_]+$` handle allowlist (`is_valid_block_handle`)

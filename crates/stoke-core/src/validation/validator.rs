@@ -14,7 +14,7 @@ use crate::schema::blueprint::{
     MAX_NESTING_DEPTH, ValidationRule,
 };
 use crate::schema::condition::ConditionContext;
-use crate::schema::field_value::{BardNode, FieldValue, RESERVED_REPLICATOR_KEYS};
+use crate::schema::field_value::{AesopNode, FieldValue, RESERVED_REPLICATOR_KEYS};
 use crate::schema::fieldset::Fieldset;
 use crate::validation::diagnostic::{
     ValidationDiagnostic, allowed_mime_types_error, color_format_error, date_format_error,
@@ -234,7 +234,7 @@ pub fn validate_data(
 /// Validates a single field value against `field` in the given `cond_ctx`, `field_path`, and `ctx`.
 ///
 /// Handles visibility (`show_when`/`hide_when`) bypass, requiredness, type compatibility for all
-/// 18 `FieldType`s, all 13 `ValidationRule`s, nested `Group`/`Replicator`/`Bard`/`Link` structures,
+/// 18 `FieldType`s, all 13 `ValidationRule`s, nested `Group`/`Replicator`/`Aesop`/`Link` structures,
 /// and `ReferentialLookup` checks.
 #[must_use]
 pub fn validate_value(
@@ -414,8 +414,8 @@ fn validate_value_at_depth(
             validate_replicator_field(field, val, cond_ctx, field_path, ctx, depth, diagnostics);
         }
 
-        FieldType::Bard => {
-            validate_bard_field(field, val, cond_ctx, field_path, ctx, depth, diagnostics);
+        FieldType::Aesop => {
+            validate_aesop_field(field, val, cond_ctx, field_path, ctx, depth, diagnostics);
         }
     }
 }
@@ -443,7 +443,7 @@ fn is_required_value_empty(field: &FieldDefinition, val: &FieldValue) -> bool {
 
         FieldType::Replicator => matches!(val, FieldValue::Replicator(blocks) if blocks.is_empty()),
 
-        FieldType::Bard => matches!(val, FieldValue::Bard(nodes) if is_bard_empty(nodes)),
+        FieldType::Aesop => matches!(val, FieldValue::Aesop(nodes) if is_aesop_empty(nodes)),
 
         FieldType::Group => matches!(val, FieldValue::Map(map) if map.is_empty()),
 
@@ -451,13 +451,13 @@ fn is_required_value_empty(field: &FieldDefinition, val: &FieldValue) -> bool {
     }
 }
 
-fn is_bard_empty(nodes: &[BardNode]) -> bool {
+fn is_aesop_empty(nodes: &[AesopNode]) -> bool {
     if nodes.is_empty() {
         return true;
     }
     !nodes.iter().any(|node| match node {
-        BardNode::Prose { node } => prose_has_non_whitespace_text(node, 0),
-        BardNode::Set { enabled, .. } => *enabled,
+        AesopNode::Prose { node } => prose_has_non_whitespace_text(node, 0),
+        AesopNode::Set { enabled, .. } => *enabled,
     })
 }
 
@@ -1517,7 +1517,7 @@ fn validate_replicator_field(
     }
 }
 
-fn validate_bard_field(
+fn validate_aesop_field(
     field: &FieldDefinition,
     val: &FieldValue,
     cond_ctx: &ConditionContext<'_>,
@@ -1526,11 +1526,11 @@ fn validate_bard_field(
     depth: usize,
     diagnostics: &mut Vec<ValidationDiagnostic>,
 ) {
-    let FieldValue::Bard(nodes) = val else {
+    let FieldValue::Aesop(nodes) = val else {
         diagnostics.push(type_error(
             &ctx.file,
             field_path,
-            "bard",
+            "aesop",
             val.type_name(),
             summarize_field_value(val),
         ));
@@ -1546,7 +1546,7 @@ fn validate_bard_field(
                 &ctx.file,
                 Some(field_path.to_owned()),
                 &msg,
-                format!("Invalid config on bard '{}': {msg}", field.handle),
+                format!("Invalid config on aesop '{}': {msg}", field.handle),
                 "Ensure 'config.sets' is a list of block handle strings.".to_owned(),
             ));
             return;
@@ -1559,10 +1559,10 @@ fn validate_bard_field(
         let item_path = join_index_path(field_path, idx);
 
         match node {
-            BardNode::Prose { node: prose_json } => {
+            AesopNode::Prose { node: prose_json } => {
                 validate_prose_node(prose_json, &item_path, ctx, diagnostics);
             }
-            BardNode::Set {
+            AesopNode::Set {
                 id,
                 block_type,
                 enabled: _,
@@ -1574,7 +1574,7 @@ fn validate_bard_field(
                         Some(item_path),
                         block_type,
                         format!(
-                            "Schema container nesting depth exceeded maximum of {MAX_NESTING_DEPTH} inside bard field '{field_path}'."
+                            "Schema container nesting depth exceeded maximum of {MAX_NESTING_DEPTH} inside aesop field '{field_path}'."
                         ),
                         "Flatten deeply nested group or block definitions to stay within MAX_NESTING_DEPTH."
                             .to_owned(),
@@ -1633,7 +1633,7 @@ fn validate_bard_field(
                             &ctx.file,
                             Some(item_path),
                             &err.to_string(),
-                            format!("Bard set '{block_type}' schema resolution failed: {err}"),
+                            format!("Aesop set '{block_type}' schema resolution failed: {err}"),
                             "Fix the block schema definition and retry.".to_owned(),
                         ));
                         continue;
@@ -2449,7 +2449,7 @@ sections:
             message: "Use uppercase letters, digits, or underscores."
       - handle: content
         display: Body
-        type: bard
+        type: aesop
         required: true
         config:
           sets: ["callout"]
@@ -2728,7 +2728,7 @@ sections:
     }
 
     #[test]
-    fn emits_nested_bard_set_values_field_path() {
+    fn emits_nested_aesop_set_values_field_path() {
         let (bp, fieldsets, blocks) = fixture_a_schemas();
         let mut raw = valid_fixture_a_json();
         raw.insert(
@@ -2813,7 +2813,7 @@ sections:
     }
 
     #[test]
-    fn bard_required_rejects_empty_prose_and_disabled_sets() {
+    fn aesop_required_rejects_empty_prose_and_disabled_sets() {
         let (bp, fieldsets, blocks) = fixture_a_schemas();
         let mut raw = valid_fixture_a_json();
         raw.insert(
@@ -3305,7 +3305,7 @@ sections:
     }
 
     #[test]
-    fn tests_additional_edge_cases_max_length_max_items_options_map_bard_prose_and_group_imports() {
+    fn tests_additional_edge_cases_max_length_max_items_options_map_aesop_prose_and_group_imports() {
         let mut fieldsets = HashMap::new();
         fieldsets.insert(
             "contact".to_owned(),
@@ -3481,13 +3481,13 @@ sections:
             Some(&"unknown_block_type")
         );
 
-        // 4. Bard invalid prose node + unknown set type.
-        let mut bard_cfg = IndexMap::new();
-        bard_cfg.insert("sets".into(), json!(["hero"]));
-        let bard_field = FieldDefinition {
+        // 4. Aesop invalid prose node + unknown set type.
+        let mut aesop_cfg = IndexMap::new();
+        aesop_cfg.insert("sets".into(), json!(["hero"]));
+        let aesop_field = FieldDefinition {
             handle: "body".into(),
             display: "Body".into(),
-            field_type: FieldType::Bard,
+            field_type: FieldType::Aesop,
             instructions: None,
             required: false,
             localizable: false,
@@ -3496,27 +3496,27 @@ sections:
             validate: vec![],
             show_when: None,
             hide_when: None,
-            config: bard_cfg,
+            config: aesop_cfg,
         };
-        let bard_val = FieldValue::Bard(vec![
-            BardNode::Prose {
+        let aesop_val = FieldValue::Aesop(vec![
+            AesopNode::Prose {
                 node: json!({ "content": [] }),
             },
-            BardNode::Set {
+            AesopNode::Set {
                 id: "01J3".into(),
                 block_type: "not_allowed".into(),
                 enabled: true,
                 values: IndexMap::new(),
             },
         ]);
-        let bard_diags = validate_value(&bard_field, Some(&bard_val), &cond_ctx, "data.body", &ctx);
-        let bard_rules: HashMap<&str, &str> = bard_diags
+        let aesop_diags = validate_value(&aesop_field, Some(&aesop_val), &cond_ctx, "data.body", &ctx);
+        let aesop_rules: HashMap<&str, &str> = aesop_diags
             .iter()
             .map(|d| (d.field_path.as_deref().unwrap(), d.rule.as_str()))
             .collect();
-        assert_eq!(bard_rules.get("data.body[0].node.type"), Some(&"required"));
+        assert_eq!(aesop_rules.get("data.body[0].node.type"), Some(&"required"));
         assert_eq!(
-            bard_rules.get("data.body[1].type"),
+            aesop_rules.get("data.body[1].type"),
             Some(&"unknown_block_type")
         );
 

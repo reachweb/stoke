@@ -1,5 +1,5 @@
 //! Control Panel Structured Collection Trees, Hierarchical Navigations, and Block Schema
-//! (Bard & Replicator) Integration Tests (`T4.8`, `T4.9`).
+//! (Aesop & Replicator) Integration Tests (`T4.8`, `T4.9`).
 
 use std::fs;
 
@@ -60,7 +60,7 @@ sites:
     )
     .unwrap();
 
-    // Global Blocks for Replicator & Bard (`T4.8`, `T4.9`)
+    // Global Blocks for Replicator & Aesop (`T4.8`, `T4.9`)
     fs::write(
         root.join("blocks/hero.yaml"),
         r#"
@@ -121,7 +121,7 @@ sections:
     )
     .unwrap();
 
-    // Structured Pages Blueprint with Replicator + Bard
+    // Structured Pages Blueprint with Replicator + Aesop
     fs::write(
         root.join("blueprints/collections/pages/page.yaml"),
         r#"
@@ -146,7 +146,7 @@ sections:
             - callout
       - handle: body
         display: Body
-        type: bard
+        type: aesop
         config:
           sets:
             - callout
@@ -930,7 +930,7 @@ async fn navigations_crud_security_url_validation_and_max_depth() -> laravel::Re
 }
 
 #[laravel::test]
-async fn entry_editor_resolves_bard_and_replicator_blocks_and_hydrates_nested_relations()
+async fn entry_editor_resolves_aesop_and_replicator_blocks_and_hydrates_nested_relations()
 -> laravel::Result<()> {
     let workspace = build_tree_workspace();
     let app = app_for_workspace(workspace.path());
@@ -970,12 +970,12 @@ async fn entry_editor_resolves_bard_and_replicator_blocks_and_hydrates_nested_re
         let body_field = fields
             .iter()
             .find(|f| f["handle"] == "body")
-            .expect("bard field");
-        let bard_sets = body_field["blocks"]
+            .expect("aesop field");
+        let aesop_sets = body_field["blocks"]
             .as_array()
-            .expect("resolved bard sets");
-        assert_eq!(bard_sets.len(), 1);
-        assert_eq!(bard_sets[0]["handle"], "callout");
+            .expect("resolved aesop sets");
+        assert_eq!(aesop_sets.len(), 1);
+        assert_eq!(aesop_sets[0]["handle"], "callout");
 
         // Relation inside a Replicator block must be hydrated automatically!
         assert_eq!(
@@ -1025,7 +1025,7 @@ async fn entry_editor_resolves_bard_and_replicator_blocks_and_hydrates_nested_re
         );
         assert!(
             errors_obj.contains_key("data.body.0.values.title"),
-            "expected nested bard set error key, got: {errors_obj:?}"
+            "expected nested aesop set error key, got: {errors_obj:?}"
         );
 
         Ok(())

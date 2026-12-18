@@ -1633,9 +1633,9 @@ sections:
         config:
           sets:
             - hero_banner
-      - handle: body_bard
+      - handle: body_aesop
         display: Body
-        type: bard
+        type: aesop
         config:
           sets:
             - hero_banner
@@ -1721,11 +1721,11 @@ sections:
         )
         .unwrap();
 
-        // Entry 4 references the asset inside a `bard` inline set.
+        // Entry 4 references the asset inside an `aesop` inline set.
         fs::write(
-            root.join("content/collections/articles/bard-ref.md"),
+            root.join("content/collections/articles/aesop-ref.md"),
             format!(
-                "---\nid: entry-bard\ntitle: Bard Ref\nblueprint: article\nbody_bard:\n  - kind: set\n    id: set1\n    type: hero_banner\n    enabled: true\n    values:\n      bg_image: {asset_path}\n---\nHello.\n"
+                "---\nid: entry-aesop\ntitle: Aesop Ref\nblueprint: article\nbody_aesop:\n  - kind: set\n    id: set1\n    type: hero_banner\n    enabled: true\n    values:\n      bg_image: {asset_path}\n---\nHello.\n"
             ),
         )
         .unwrap();
@@ -1780,7 +1780,7 @@ sections:
         let (_project, graph) = build_graph_with_asset_refs("heroes/cover.png").await;
 
         let expected_refs = vec![
-            "entry-bard",
+            "entry-aesop",
             "entry-block",
             "entry-direct",
             "entry-group",
@@ -1788,7 +1788,7 @@ sections:
             "term-featured",
         ];
 
-        // Backlink finder locates direct, group, replicator, bard set, global, and term references.
+        // Backlink finder locates direct, group, replicator, aesop set, global, and term references.
         let backlinks = find_asset_backlinks(&graph, "public", "heroes/cover.png");
         assert_eq!(backlinks, expected_refs);
 

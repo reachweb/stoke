@@ -832,10 +832,10 @@ fn sanitize_augmented_value(
             "plain_text": md.plain_text,
             "toc": md.toc,
         })),
-        AugmentedValue::Bard(bard) => Some(json!({
-            "html": bard.html,
-            "plain_text": bard.plain_text,
-            "blocks": sanitize_blocks(&bard.blocks, graph, now),
+        AugmentedValue::Aesop(aesop) => Some(json!({
+            "html": aesop.html,
+            "plain_text": aesop.plain_text,
+            "blocks": sanitize_blocks(&aesop.blocks, graph, now),
         })),
         AugmentedValue::Replicator(blocks) => {
             Some(Value::Array(sanitize_blocks(blocks, graph, now)))

@@ -187,7 +187,7 @@ pub fn sanitize_snippet_with_sentinels(raw: &str) -> String {
 /// Extracts `(title, body_text)` from an [`Entry`] for full-text search indexing.
 ///
 /// Uses [`crate::schema::FieldValue::as_plain_text`] across `entry.data` values (skipping
-/// disabled Replicator blocks and disabled Bard sets per R1.1 §4.3) combined with
+/// disabled Replicator blocks and disabled Aesop sets per R1.1 §4.3) combined with
 /// `entry.body_markdown`, stripping non-whitespace C0 control characters and DEL (`0x7F`).
 #[must_use]
 pub fn extract_searchable_entry_fields(entry: &Entry) -> (String, String) {
@@ -223,7 +223,7 @@ pub fn extract_searchable_entry_fields(entry: &Entry) -> (String, String) {
 /// resolving multi-site `origin_id` inherited fields via [`ContentGraph::resolve_entry_field`]
 /// and inherited `body_markdown` via [`ContentGraph::resolve_entry_body_markdown`].
 ///
-/// Skips disabled Replicator blocks and disabled Bard sets per R1.1 §4.3 and strips
+/// Skips disabled Replicator blocks and disabled Aesop sets per R1.1 §4.3 and strips
 /// non-whitespace C0 control characters and DEL (`0x7F`).
 #[must_use]
 pub fn extract_searchable_entry_fields_in_graph(

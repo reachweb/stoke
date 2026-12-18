@@ -113,7 +113,7 @@ pub fn render_markdown(markdown: &str) -> RenderedMarkdown {
     }
 }
 
-/// Recursively renders a TipTap / ProseMirror JSON node (`BardNode::Prose`) into XSS-sanitized HTML.
+/// Recursively renders a TipTap / ProseMirror JSON node (`AesopNode::Prose`) into XSS-sanitized HTML.
 #[must_use]
 pub fn render_prose_node_to_html(node: &Value) -> String {
     let mut raw_html = String::new();

@@ -687,7 +687,7 @@ sections:
             - pages
       - handle: rich_body
         display: Rich Body
-        type: bard
+        type: aesop
         config:
           sets:
             - callout

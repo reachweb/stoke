@@ -24,7 +24,7 @@ pub const RESERVED_REPLICATOR_KEYS: [&str; 3] = ["id", "type", "enabled"];
 /// - **Tier 1 (`Deserialize`, `from_json_value`):** 1:1 lossless mapping to the JSON / YAML 1.2
 ///   Core value model with zero heuristic guessing (`string` stays `String`, `[]` stays `List`).
 /// - **Tier 2 ([`coerce_value_with_spec`], [`from_json_with_spec`], [`coerce_map_with_specs`]):**
-///   Deterministic schema-driven upgrade into `Date`, `DateTime`, `Bard`, `Replicator`, and nested
+///   Deterministic schema-driven upgrade into `Date`, `DateTime`, `Aesop`, `Replicator`, and nested
 ///   typed `Map`s.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FieldValue {
@@ -42,8 +42,8 @@ pub enum FieldValue {
     DateTime(DateTime<Utc>),
     /// UTF-8 string scalar.
     String(String),
-    /// Structured TipTap/ProseMirror document with optional inline Bard block sets.
-    Bard(Vec<BardNode>),
+    /// Structured TipTap/ProseMirror document with optional inline Aesop block sets.
+    Aesop(Vec<AesopNode>),
     /// Ordered modular page-builder blocks (Statamic Replicator / Craft Matrix).
     Replicator(Vec<ReplicatorBlock>),
     /// Ordered list of values (tags, multi-select, relation IDs, asset paths).
@@ -52,10 +52,10 @@ pub enum FieldValue {
     Map(IndexMap<String, FieldValue>),
 }
 
-/// A single node inside a [`FieldValue::Bard`] rich-text document.
+/// A single node inside a [`FieldValue::Aesop`] rich-text document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum BardNode {
+pub enum AesopNode {
     /// ProseMirror/TipTap JSON node (`doc`, `paragraph`, `heading`, `codeBlock`, etc.).
     Prose {
         /// Raw ProseMirror/TipTap JSON node object.
@@ -118,12 +118,12 @@ pub enum FieldValueError {
 /// Options controlling Tier-2 schema-aware coercion behavior.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CoercionOptions {
-    /// Auto-generate ULIDs for Replicator/Bard Set blocks missing `id`
+    /// Auto-generate ULIDs for Replicator/Aesop Set blocks missing `id`
     /// (`true` for MCP/CP input; `false` for strict validation/lint).
     pub generate_missing_block_ids: bool,
-    /// Convert a plain Markdown string on a `bard` field into `BardNode::Prose` nodes
+    /// Convert a plain Markdown string on an `aesop` field into `AesopNode::Prose` nodes
     /// when permitted by the field spec (`true` for MCP convenience input).
-    pub parse_markdown_bard: bool,
+    pub parse_markdown_aesop: bool,
 }
 
 /// Structured field-path diagnostic emitted when Tier-2 coercion fails.
@@ -175,13 +175,13 @@ pub enum FieldCoercionSpec {
         /// without restricting block types.
         allowed_blocks: Option<IndexMap<String, IndexMap<String, FieldCoercionSpec>>>,
     },
-    /// Structured Bard rich-text document (`bard`).
-    Bard {
+    /// Structured Aesop rich-text document (`aesop`).
+    Aesop {
         /// When `Some`, maps allowed set block handles to their child field coercion specs and
         /// rejects unknown set types with `unknown_block_type`. When `None`, coerces set envelopes
         /// without restricting set types.
         allowed_sets: Option<IndexMap<String, IndexMap<String, FieldCoercionSpec>>>,
-        /// Permits plain Markdown string convenience input when `options.parse_markdown_bard` is `true`.
+        /// Permits plain Markdown string convenience input when `options.parse_markdown_aesop` is `true`.
         allow_markdown_input: bool,
     },
 }
@@ -198,7 +198,7 @@ impl FieldValue {
             Self::Date(_) => "date",
             Self::DateTime(_) => "date-time",
             Self::String(_) => "string",
-            Self::Bard(_) => "bard",
+            Self::Aesop(_) => "aesop",
             Self::Replicator(_) => "replicator",
             Self::List(_) => "array",
             Self::Map(_) => "object",
@@ -208,7 +208,7 @@ impl FieldValue {
     /// Converts a `serde_json::Value` into a Tier-1 [`FieldValue`] with zero heuristic guessing.
     ///
     /// - Strings always become [`FieldValue::String`] (never guessed as `Date` or `DateTime`).
-    /// - Arrays always become [`FieldValue::List`] (including `[]`; never guessed as `Bard` or `Replicator`).
+    /// - Arrays always become [`FieldValue::List`] (including `[]`; never guessed as `Aesop` or `Replicator`).
     /// - Objects preserve exact insertion order via `IndexMap`.
     pub fn from_json_value(value: &Value) -> Result<Self, FieldValueError> {
         match value {
@@ -278,17 +278,17 @@ impl FieldValue {
                 Ok(Value::String(dt.to_rfc3339_opts(SecondsFormat::AutoSi, true)))
             }
             Self::String(s) => Ok(Value::String(s.clone())),
-            Self::Bard(nodes) => {
+            Self::Aesop(nodes) => {
                 let mut arr = Vec::with_capacity(nodes.len());
                 for node in nodes {
                     match node {
-                        BardNode::Prose { node } => {
+                        AesopNode::Prose { node } => {
                             let mut obj = serde_json::Map::with_capacity(2);
                             obj.insert("kind".to_owned(), Value::String("prose".to_owned()));
                             obj.insert("node".to_owned(), node.clone());
                             arr.push(Value::Object(obj));
                         }
-                        BardNode::Set {
+                        AesopNode::Set {
                             id,
                             block_type,
                             enabled,
@@ -347,7 +347,7 @@ impl FieldValue {
     /// Evaluates strict conditional truthiness per R1.1 §1.2.
     ///
     /// - `Null`, `Bool(false)`, `Integer(0)`, `Float(0.0 | -0.0 | NaN)`, empty `String("")`,
-    ///   empty `Bard`/`Replicator`/`List`/`Map` are `false`.
+    ///   empty `Aesop`/`Replicator`/`List`/`Map` are `false`.
     /// - Non-empty strings including `"0"` and `"false"` are `true` (strict, no PHP coercion).
     /// - Valid `Date` and `DateTime` values are always `true`.
     #[must_use]
@@ -359,7 +359,7 @@ impl FieldValue {
             Self::Float(f) => *f != 0.0 && !f.is_nan(),
             Self::Date(_) | Self::DateTime(_) => true,
             Self::String(s) => !s.is_empty(),
-            Self::Bard(nodes) => !nodes.is_empty(),
+            Self::Aesop(nodes) => !nodes.is_empty(),
             Self::Replicator(blocks) => !blocks.is_empty(),
             Self::List(items) => !items.is_empty(),
             Self::Map(map) => !map.is_empty(),
@@ -418,7 +418,7 @@ impl FieldValue {
                 == Some(*dt),
             (Self::String(a), Value::String(b)) => a == b,
             (
-                Self::List(_) | Self::Map(_) | Self::Bard(_) | Self::Replicator(_),
+                Self::List(_) | Self::Map(_) | Self::Aesop(_) | Self::Replicator(_),
                 Value::Array(_) | Value::Object(_),
             ) => self.to_json_value().is_ok_and(|val| val == *expected),
             _ => false,
@@ -453,17 +453,17 @@ impl FieldValue {
                     parts.push(s.clone());
                 }
             }
-            Self::Bard(nodes) => {
+            Self::Aesop(nodes) => {
                 for node in nodes {
                     match node {
-                        BardNode::Prose { node } => {
+                        AesopNode::Prose { node } => {
                             let mut prose_buf = String::new();
                             extract_prosemirror_text(node, &mut prose_buf, 0);
                             if !prose_buf.trim().is_empty() {
                                 parts.push(prose_buf);
                             }
                         }
-                        BardNode::Set {
+                        AesopNode::Set {
                             enabled, values, ..
                         } => {
                             if *enabled {
@@ -528,7 +528,7 @@ impl Serialize for FieldValue {
                 serializer.serialize_str(&dt.to_rfc3339_opts(SecondsFormat::AutoSi, true))
             }
             Self::String(s) => serializer.serialize_str(s),
-            Self::Bard(nodes) => nodes.serialize(serializer),
+            Self::Aesop(nodes) => nodes.serialize(serializer),
             Self::Replicator(blocks) => {
                 for block in blocks {
                     if let Some(reserved) = block
@@ -825,10 +825,10 @@ pub fn coerce_value_with_spec(
             coerce_replicator(raw, allowed_blocks.as_ref(), field_path, options)
         }
 
-        FieldCoercionSpec::Bard {
+        FieldCoercionSpec::Aesop {
             allowed_sets,
             allow_markdown_input,
-        } => coerce_bard(
+        } => coerce_aesop(
             raw,
             allowed_sets.as_ref(),
             *allow_markdown_input,
@@ -903,7 +903,7 @@ pub fn coerce_map_with_specs(
     (out, errors)
 }
 
-/// Converts a plain Markdown string into a sequence of [`BardNode::Prose`] TipTap/ProseMirror JSON
+/// Converts a plain Markdown string into a sequence of [`AesopNode::Prose`] TipTap/ProseMirror JSON
 /// nodes using a lightweight zero-dependency block splitter.
 ///
 /// Supports:
@@ -911,7 +911,7 @@ pub fn coerce_map_with_specs(
 /// - Fenced code blocks (```` ``` ```` with optional language identifier)
 /// - Paragraphs separated by blank lines
 #[must_use]
-pub fn markdown_to_bard_nodes(markdown: &str) -> Vec<BardNode> {
+pub fn markdown_to_aesop_nodes(markdown: &str) -> Vec<AesopNode> {
     let normalized = if markdown.contains('\r') {
         markdown.replace("\r\n", "\n").replace('\r', "\n")
     } else {
@@ -955,7 +955,7 @@ pub fn markdown_to_bard_nodes(markdown: &str) -> Vec<BardNode> {
                     Value::Array(vec![prosemirror_text_node(code_text)]),
                 );
             }
-            nodes.push(BardNode::Prose {
+            nodes.push(AesopNode::Prose {
                 node: Value::Object(node_obj),
             });
             continue;
@@ -975,7 +975,7 @@ pub fn markdown_to_bard_nodes(markdown: &str) -> Vec<BardNode> {
                     Value::Array(vec![prosemirror_text_node(heading_text)]),
                 );
             }
-            nodes.push(BardNode::Prose {
+            nodes.push(AesopNode::Prose {
                 node: Value::Object(node_obj),
             });
             idx += 1;
@@ -1003,7 +1003,7 @@ pub fn markdown_to_bard_nodes(markdown: &str) -> Vec<BardNode> {
                 "content".to_owned(),
                 Value::Array(vec![prosemirror_text_node(para_text)]),
             );
-            nodes.push(BardNode::Prose {
+            nodes.push(AesopNode::Prose {
                 node: Value::Object(node_obj),
             });
         }
@@ -1224,7 +1224,7 @@ fn coerce_replicator(
     }
 }
 
-fn coerce_bard(
+fn coerce_aesop(
     raw: FieldValue,
     allowed_sets: Option<&IndexMap<String, IndexMap<String, FieldCoercionSpec>>>,
     allow_markdown_input: bool,
@@ -1232,22 +1232,22 @@ fn coerce_bard(
     options: CoercionOptions,
 ) -> Result<FieldValue, Vec<CoercionError>> {
     match raw {
-        FieldValue::String(md) if options.parse_markdown_bard && allow_markdown_input => {
-            Ok(FieldValue::Bard(markdown_to_bard_nodes(&md)))
+        FieldValue::String(md) if options.parse_markdown_aesop && allow_markdown_input => {
+            Ok(FieldValue::Aesop(markdown_to_aesop_nodes(&md)))
         }
 
-        FieldValue::Bard(nodes) => {
+        FieldValue::Aesop(nodes) => {
             let mut out = Vec::with_capacity(nodes.len());
             let mut errors = Vec::new();
 
             for (idx, node) in nodes.into_iter().enumerate() {
                 let item_path = format!("{field_path}[{idx}]");
                 match node {
-                    BardNode::Prose { node } => {
+                    AesopNode::Prose { node } => {
                         validate_prose_json_node(&node, &item_path, &mut errors);
-                        out.push(BardNode::Prose { node });
+                        out.push(AesopNode::Prose { node });
                     }
-                    BardNode::Set {
+                    AesopNode::Set {
                         id,
                         block_type,
                         enabled,
@@ -1297,7 +1297,7 @@ fn coerce_bard(
                             None => values,
                         };
 
-                        out.push(BardNode::Set {
+                        out.push(AesopNode::Set {
                             id,
                             block_type,
                             enabled,
@@ -1308,7 +1308,7 @@ fn coerce_bard(
             }
 
             if errors.is_empty() {
-                Ok(FieldValue::Bard(out))
+                Ok(FieldValue::Aesop(out))
             } else {
                 Err(errors)
             }
@@ -1353,14 +1353,14 @@ fn coerce_bard(
                             errors.push(CoercionError {
                                 field_path: extra_path.clone(),
                                 rule: "unknown_field".to_owned(),
-                                expected: "Only allowed Bard prose envelope keys: [kind, node]"
+                                expected: "Only allowed Aesop prose envelope keys: [kind, node]"
                                     .to_owned(),
                                 actual: summarize_field_value(&extra_val),
                                 message: format!(
-                                    "Field '{extra_path}' failed rule 'unknown_field': unexpected key '{extra_key}' in Bard prose node envelope."
+                                    "Field '{extra_path}' failed rule 'unknown_field': unexpected key '{extra_key}' in Aesop prose node envelope."
                                 ),
                                 fix_hint: format!(
-                                    "Remove unknown key '{extra_key}' from the Bard prose node envelope."
+                                    "Remove unknown key '{extra_key}' from the Aesop prose node envelope."
                                 ),
                             });
                         }
@@ -1377,7 +1377,7 @@ fn coerce_bard(
                                             &mut errors,
                                         );
                                         if errors.len() == err_count_before {
-                                            out.push(BardNode::Prose { node: node_json });
+                                            out.push(AesopNode::Prose { node: node_json });
                                         }
                                     }
                                     Err(err) => {
@@ -1490,14 +1490,14 @@ fn coerce_bard(
                             errors.push(CoercionError {
                                 field_path: extra_path.clone(),
                                 rule: "unknown_field".to_owned(),
-                                expected: "Only allowed Bard set envelope keys: [kind, id, type, enabled, values]"
+                                expected: "Only allowed Aesop set envelope keys: [kind, id, type, enabled, values]"
                                     .to_owned(),
                                 actual: summarize_field_value(&extra_val),
                                 message: format!(
-                                    "Field '{extra_path}' failed rule 'unknown_field': unexpected key '{extra_key}' in Bard set envelope."
+                                    "Field '{extra_path}' failed rule 'unknown_field': unexpected key '{extra_key}' in Aesop set envelope."
                                 ),
                                 fix_hint: format!(
-                                    "Remove unknown key '{extra_key}' from the Bard set envelope or move block fields inside 'values'."
+                                    "Remove unknown key '{extra_key}' from the Aesop set envelope or move block fields inside 'values'."
                                 ),
                             });
                         }
@@ -1535,7 +1535,7 @@ fn coerce_bard(
                         if let (Some(id), Some(block_type), Some(enabled), Some(values)) =
                             (id, block_type, enabled, coerced_values)
                         {
-                            out.push(BardNode::Set {
+                            out.push(AesopNode::Set {
                                 id,
                                 block_type,
                                 enabled,
@@ -1563,7 +1563,7 @@ fn coerce_bard(
             }
 
             if errors.is_empty() {
-                Ok(FieldValue::Bard(out))
+                Ok(FieldValue::Aesop(out))
             } else {
                 Err(errors)
             }
@@ -1571,7 +1571,7 @@ fn coerce_bard(
 
         other => Err(vec![type_error(
             field_path,
-            "array of bard nodes",
+            "array of aesop nodes",
             &other,
         )]),
     }
@@ -1737,7 +1737,7 @@ fn summarize_field_value(value: &FieldValue) -> String {
         FieldValue::Date(d) => d.format("%Y-%m-%d").to_string(),
         FieldValue::DateTime(dt) => dt.to_rfc3339_opts(SecondsFormat::AutoSi, true),
         FieldValue::String(s) => truncate_summary(s),
-        FieldValue::Bard(nodes) => format!("<bard with {} node(s)>", nodes.len()),
+        FieldValue::Aesop(nodes) => format!("<aesop with {} node(s)>", nodes.len()),
         FieldValue::Replicator(blocks) => format!("<replicator with {} block(s)>", blocks.len()),
         FieldValue::List(items) => format!("<array with {} item(s)>", items.len()),
         FieldValue::Map(map) => format!("<object with {} key(s)>", map.len()),
@@ -1952,7 +1952,7 @@ mod tests {
             "postal_code": "02138",
             "empty_tags": [],
             "empty_blocks": [],
-            "empty_bard": [],
+            "empty_aesop": [],
             "content": [
                 {
                     "kind": "prose",
@@ -2019,8 +2019,8 @@ mod tests {
         hero_fields.insert("cta_label".into(), FieldCoercionSpec::String);
         hero_fields.insert("cta_url".into(), FieldCoercionSpec::String);
 
-        let mut bard_sets = IndexMap::new();
-        bard_sets.insert("callout".into(), callout_fields);
+        let mut aesop_sets = IndexMap::new();
+        aesop_sets.insert("callout".into(), callout_fields);
 
         let mut replicator_blocks = IndexMap::new();
         replicator_blocks.insert("hero".into(), hero_fields);
@@ -2039,16 +2039,16 @@ mod tests {
             },
         );
         specs.insert(
-            "empty_bard".into(),
-            FieldCoercionSpec::Bard {
-                allowed_sets: Some(bard_sets.clone()),
+            "empty_aesop".into(),
+            FieldCoercionSpec::Aesop {
+                allowed_sets: Some(aesop_sets.clone()),
                 allow_markdown_input: true,
             },
         );
         specs.insert(
             "content".into(),
-            FieldCoercionSpec::Bard {
-                allowed_sets: Some(bard_sets),
+            FieldCoercionSpec::Aesop {
+                allowed_sets: Some(aesop_sets),
                 allow_markdown_input: true,
             },
         );
@@ -2095,7 +2095,7 @@ mod tests {
             tier1_map.get("empty_blocks"),
             Some(&FieldValue::List(vec![]))
         );
-        assert_eq!(tier1_map.get("empty_bard"), Some(&FieldValue::List(vec![])));
+        assert_eq!(tier1_map.get("empty_aesop"), Some(&FieldValue::List(vec![])));
 
         // Tier-2 assertions via coerce_map_with_specs.
         let raw_map: IndexMap<String, Value> = json_doc
@@ -2138,11 +2138,11 @@ mod tests {
             coerced.get("empty_blocks"),
             Some(&FieldValue::Replicator(vec![]))
         );
-        assert_eq!(coerced.get("empty_bard"), Some(&FieldValue::Bard(vec![])));
+        assert_eq!(coerced.get("empty_aesop"), Some(&FieldValue::Aesop(vec![])));
 
         // Exact plain-text assertions from R1.1 Fixture D.
         let content = coerced.get("content").unwrap();
-        assert!(matches!(content, FieldValue::Bard(_)));
+        assert!(matches!(content, FieldValue::Aesop(_)));
         assert_eq!(
             content.as_plain_text(),
             "Hello Stoke Fast flat-file CMS. tip Enabled callout text."
@@ -2373,7 +2373,7 @@ actual_float: 1.5
             FieldCoercionSpec::Replicator {
                 allowed_blocks: None,
             },
-            FieldCoercionSpec::Bard {
+            FieldCoercionSpec::Aesop {
                 allowed_sets: None,
                 allow_markdown_input: true,
             },
@@ -2448,7 +2448,7 @@ actual_float: 1.5
             "data.blocks",
             CoercionOptions {
                 generate_missing_block_ids: true,
-                parse_markdown_bard: false,
+                parse_markdown_aesop: false,
             },
         )
         .unwrap();
@@ -2507,7 +2507,7 @@ actual_float: 1.5
     }
 
     #[test]
-    fn bard_prose_hard_break_image_alt_sets_and_markdown_input() {
+    fn aesop_prose_hard_break_image_alt_sets_and_markdown_input() {
         let mut figure_fields = IndexMap::new();
         figure_fields.insert("caption".into(), FieldCoercionSpec::String);
         figure_fields.insert("year".into(), FieldCoercionSpec::Integer);
@@ -2515,12 +2515,12 @@ actual_float: 1.5
         let mut allowed_sets = IndexMap::new();
         allowed_sets.insert("figure".into(), figure_fields);
 
-        let spec = FieldCoercionSpec::Bard {
+        let spec = FieldCoercionSpec::Aesop {
             allowed_sets: Some(allowed_sets),
             allow_markdown_input: true,
         };
 
-        // Nested error path inside Bard Set values must use `data.content[1].values.year`.
+        // Nested error path inside Aesop Set values must use `data.content[1].values.year`.
         let bad_set_payload = json!([
             {
                 "kind": "prose",
@@ -2545,8 +2545,8 @@ actual_float: 1.5
         assert_eq!(errs[0].rule, "type");
 
         // Prose with hardBreak, image attrs.alt, inline marks without extra spacing, and Link map.
-        let rich_bard = FieldValue::Bard(vec![
-            BardNode::Prose {
+        let rich_aesop = FieldValue::Aesop(vec![
+            AesopNode::Prose {
                 node: json!({
                     "type": "doc",
                     "content": [
@@ -2570,7 +2570,7 @@ actual_float: 1.5
                     ]
                 }),
             },
-            BardNode::Set {
+            AesopNode::Set {
                 id: "01J00000000000000000000021".into(),
                 block_type: "figure".into(),
                 enabled: true,
@@ -2590,7 +2590,7 @@ actual_float: 1.5
             },
         ]);
         assert_eq!(
-            rich_bard.as_plain_text(),
+            rich_aesop.as_plain_text(),
             "Line 1 Line 2 unbelievable Stoke Logo CMS https://stoke.dev Homepage"
         );
 
@@ -2602,13 +2602,13 @@ actual_float: 1.5
             "data.content",
             CoercionOptions {
                 generate_missing_block_ids: false,
-                parse_markdown_bard: true,
+                parse_markdown_aesop: true,
             },
         )
         .unwrap();
 
-        let FieldValue::Bard(nodes) = &coerced_md else {
-            panic!("expected bard");
+        let FieldValue::Aesop(nodes) = &coerced_md else {
+            panic!("expected aesop");
         };
         assert_eq!(nodes.len(), 5);
         assert_eq!(
@@ -2616,7 +2616,7 @@ actual_float: 1.5
             "Welcome to Stoke First line second line. fn main() {} Details #not-a-heading"
         );
 
-        // Markdown string rejected when parse_markdown_bard is false or allow_markdown_input is false.
+        // Markdown string rejected when parse_markdown_aesop is false or allow_markdown_input is false.
         assert!(
             coerce_value_with_spec(
                 FieldValue::String("# Title".into()),
@@ -2626,7 +2626,7 @@ actual_float: 1.5
             )
             .is_err()
         );
-        let no_md_spec = FieldCoercionSpec::Bard {
+        let no_md_spec = FieldCoercionSpec::Aesop {
             allowed_sets: None,
             allow_markdown_input: false,
         };
@@ -2637,7 +2637,7 @@ actual_float: 1.5
                 "data.content",
                 CoercionOptions {
                     generate_missing_block_ids: false,
-                    parse_markdown_bard: true,
+                    parse_markdown_aesop: true,
                 }
             )
             .is_err()
@@ -2662,7 +2662,7 @@ actual_float: 1.5
         assert!(!FieldValue::String(String::new()).is_truthy());
         assert!(FieldValue::String("0".into()).is_truthy());
         assert!(FieldValue::String("false".into()).is_truthy());
-        assert!(!FieldValue::Bard(vec![]).is_truthy());
+        assert!(!FieldValue::Aesop(vec![]).is_truthy());
         assert!(!FieldValue::Replicator(vec![]).is_truthy());
         assert!(!FieldValue::List(vec![]).is_truthy());
         assert!(!FieldValue::Map(IndexMap::new()).is_truthy());
@@ -2780,7 +2780,7 @@ actual_float: 1.5
         assert_eq!(errs.len(), 1);
         assert_eq!(errs[0].field_path, "data.tags[1]");
 
-        // Unrestricted Replicator and Bard (allowed_* = None) coerce envelopes without restricting block types.
+        // Unrestricted Replicator and Aesop (allowed_* = None) coerce envelopes without restricting block types.
         let rep = from_json_with_spec(
             &json!([{ "id": "b1", "type": "any_block", "title": "Hi" }]),
             &FieldCoercionSpec::Replicator {
@@ -2792,11 +2792,11 @@ actual_float: 1.5
         .unwrap();
         assert_eq!(rep.type_name(), "replicator");
 
-        let bard = from_json_with_spec(
+        let aesop = from_json_with_spec(
             &json!([
                 { "kind": "set", "id": "s1", "type": "any_set", "values": { "k": "v" } }
             ]),
-            &FieldCoercionSpec::Bard {
+            &FieldCoercionSpec::Aesop {
                 allowed_sets: None,
                 allow_markdown_input: false,
             },
@@ -2804,7 +2804,7 @@ actual_float: 1.5
             CoercionOptions::default(),
         )
         .unwrap();
-        assert_eq!(bard.type_name(), "bard");
+        assert_eq!(aesop.type_name(), "aesop");
 
         // u64 > i64::MAX widens to finite Float instead of wrapping.
         let huge = u64::MAX;
@@ -2856,14 +2856,14 @@ actual_float: 1.5
     }
 
     #[test]
-    fn bard_rejects_unknown_envelope_keys_on_prose_and_set() {
+    fn aesop_rejects_unknown_envelope_keys_on_prose_and_set() {
         let mut callout_fields = IndexMap::new();
         callout_fields.insert("tone".into(), FieldCoercionSpec::String);
         callout_fields.insert("body".into(), FieldCoercionSpec::String);
         let mut allowed_sets = IndexMap::new();
         allowed_sets.insert("callout".into(), callout_fields);
 
-        let spec = FieldCoercionSpec::Bard {
+        let spec = FieldCoercionSpec::Aesop {
             allowed_sets: Some(allowed_sets),
             allow_markdown_input: false,
         };
@@ -2892,29 +2892,29 @@ actual_float: 1.5
         assert_eq!(errs[0].rule, "unknown_field");
         assert_eq!(
             errs[0].expected,
-            "Only allowed Bard prose envelope keys: [kind, node]"
+            "Only allowed Aesop prose envelope keys: [kind, node]"
         );
         assert_eq!(errs[0].actual, "1");
         assert_eq!(
             errs[0].fix_hint,
-            "Remove unknown key 'extra' from the Bard prose node envelope."
+            "Remove unknown key 'extra' from the Aesop prose node envelope."
         );
 
         assert_eq!(errs[1].field_path, "data.content[1].body");
         assert_eq!(errs[1].rule, "unknown_field");
         assert_eq!(
             errs[1].expected,
-            "Only allowed Bard set envelope keys: [kind, id, type, enabled, values]"
+            "Only allowed Aesop set envelope keys: [kind, id, type, enabled, values]"
         );
         assert_eq!(errs[1].actual, "Important notice");
         assert_eq!(
             errs[1].fix_hint,
-            "Remove unknown key 'body' from the Bard set envelope or move block fields inside 'values'."
+            "Remove unknown key 'body' from the Aesop set envelope or move block fields inside 'values'."
         );
     }
 
     #[test]
-    fn already_typed_replicator_and_bard_idempotency_and_empty_id_consistency() {
+    fn already_typed_replicator_and_aesop_idempotency_and_empty_id_consistency() {
         let mut hero_fields = IndexMap::new();
         hero_fields.insert("published".into(), FieldCoercionSpec::Date);
         let mut allowed_blocks = IndexMap::new();
@@ -2927,14 +2927,14 @@ actual_float: 1.5
         callout_fields.insert("published".into(), FieldCoercionSpec::Date);
         let mut allowed_sets = IndexMap::new();
         allowed_sets.insert("callout".into(), callout_fields);
-        let bard_spec = FieldCoercionSpec::Bard {
+        let aesop_spec = FieldCoercionSpec::Aesop {
             allowed_sets: Some(allowed_sets),
             allow_markdown_input: false,
         };
 
         let auto_opts = CoercionOptions {
             generate_missing_block_ids: true,
-            parse_markdown_bard: false,
+            parse_markdown_aesop: false,
         };
 
         // 1. Replicator: already-typed value is idempotent, enforces allowed_blocks, and matches List on empty/whitespace id.
@@ -3018,46 +3018,46 @@ actual_float: 1.5
             assert!(ulid::Ulid::from_string(&typed_ok[0].id).is_ok());
         }
 
-        // 2. Bard: already-typed value is idempotent, enforces allowed_sets, and matches List on empty/whitespace id.
+        // 2. Aesop: already-typed value is idempotent, enforces allowed_sets, and matches List on empty/whitespace id.
         let mut set_vals = IndexMap::new();
         set_vals.insert("published".into(), FieldValue::String("2026-12-01".into()));
-        let typed_bard = FieldValue::Bard(vec![
-            BardNode::Prose {
+        let typed_aesop = FieldValue::Aesop(vec![
+            AesopNode::Prose {
                 node: json!({ "type": "paragraph", "content": [{ "type": "text", "text": "Hello" }] }),
             },
-            BardNode::Set {
+            AesopNode::Set {
                 id: "01J00000000000000000000042".into(),
                 block_type: "callout".into(),
                 enabled: true,
                 values: set_vals,
             },
         ]);
-        let bard_once = coerce_value_with_spec(
-            typed_bard,
-            &bard_spec,
+        let aesop_once = coerce_value_with_spec(
+            typed_aesop,
+            &aesop_spec,
             "data.content",
             CoercionOptions::default(),
         )
         .unwrap();
-        let bard_twice = coerce_value_with_spec(
-            bard_once.clone(),
-            &bard_spec,
+        let aesop_twice = coerce_value_with_spec(
+            aesop_once.clone(),
+            &aesop_spec,
             "data.content",
             CoercionOptions::default(),
         )
         .unwrap();
-        assert_eq!(bard_once, bard_twice);
+        assert_eq!(aesop_once, aesop_twice);
 
-        // Unknown set type enforced on already-typed Bard.
-        let bad_typed_bard = FieldValue::Bard(vec![BardNode::Set {
+        // Unknown set type enforced on already-typed Aesop.
+        let bad_typed_aesop = FieldValue::Aesop(vec![AesopNode::Set {
             id: "01J00000000000000000000043".into(),
             block_type: "unknown_set".into(),
             enabled: true,
             values: IndexMap::new(),
         }]);
         let errs = coerce_value_with_spec(
-            bad_typed_bard,
-            &bard_spec,
+            bad_typed_aesop,
+            &aesop_spec,
             "data.content",
             CoercionOptions::default(),
         )
@@ -3066,12 +3066,12 @@ actual_float: 1.5
         assert_eq!(errs[0].field_path, "data.content[0].type");
         assert_eq!(errs[0].rule, "unknown_block_type");
 
-        // Empty/whitespace `id` consistency across List and already-typed Bard::Set.
+        // Empty/whitespace `id` consistency across List and already-typed Aesop::Set.
         for empty_id in ["", "  "] {
             let list_val = json!([
                 { "kind": "set", "id": empty_id, "type": "callout", "values": {} }
             ]);
-            let typed_val = FieldValue::Bard(vec![BardNode::Set {
+            let typed_val = FieldValue::Aesop(vec![AesopNode::Set {
                 id: empty_id.into(),
                 block_type: "callout".into(),
                 enabled: true,
@@ -3080,14 +3080,14 @@ actual_float: 1.5
 
             let list_err = from_json_with_spec(
                 &list_val,
-                &bard_spec,
+                &aesop_spec,
                 "data.content",
                 CoercionOptions::default(),
             )
             .unwrap_err();
             let typed_err = coerce_value_with_spec(
                 typed_val.clone(),
-                &bard_spec,
+                &aesop_spec,
                 "data.content",
                 CoercionOptions::default(),
             )
@@ -3096,21 +3096,21 @@ actual_float: 1.5
             assert_eq!(list_err[0].field_path, "data.content[0].id");
             assert_eq!(list_err[0].rule, "required");
 
-            let FieldValue::Bard(list_ok) =
-                from_json_with_spec(&list_val, &bard_spec, "data.content", auto_opts).unwrap()
+            let FieldValue::Aesop(list_ok) =
+                from_json_with_spec(&list_val, &aesop_spec, "data.content", auto_opts).unwrap()
             else {
-                panic!("expected bard");
+                panic!("expected aesop");
             };
-            let FieldValue::Bard(typed_ok) =
-                coerce_value_with_spec(typed_val, &bard_spec, "data.content", auto_opts).unwrap()
+            let FieldValue::Aesop(typed_ok) =
+                coerce_value_with_spec(typed_val, &aesop_spec, "data.content", auto_opts).unwrap()
             else {
-                panic!("expected bard");
+                panic!("expected aesop");
             };
-            let BardNode::Set { id: list_id, .. } = &list_ok[0] else {
-                panic!("expected bard set");
+            let AesopNode::Set { id: list_id, .. } = &list_ok[0] else {
+                panic!("expected aesop set");
             };
-            let BardNode::Set { id: typed_id, .. } = &typed_ok[0] else {
-                panic!("expected bard set");
+            let AesopNode::Set { id: typed_id, .. } = &typed_ok[0] else {
+                panic!("expected aesop set");
             };
             assert!(ulid::Ulid::from_string(list_id).is_ok());
             assert!(ulid::Ulid::from_string(typed_id).is_ok());
@@ -3243,7 +3243,7 @@ actual_float: 1.5
                 node
             ]
         });
-        let val = FieldValue::Bard(vec![BardNode::Prose { node: doc }]);
+        let val = FieldValue::Aesop(vec![AesopNode::Prose { node: doc }]);
         assert_eq!(val.as_plain_text(), "Shallow");
     }
 }

@@ -834,7 +834,7 @@ fn value_contains(actual: &FieldValue, needle: &FieldValue) -> bool {
             haystack.to_lowercase().contains(&sub.to_lowercase())
         }
         (FieldValue::List(items), target) => items.iter().any(|item| values_equal(item, target)),
-        (FieldValue::Bard(_) | FieldValue::Replicator(_), FieldValue::String(sub)) => actual
+        (FieldValue::Aesop(_) | FieldValue::Replicator(_), FieldValue::String(sub)) => actual
             .as_plain_text()
             .to_lowercase()
             .contains(&sub.to_lowercase()),
@@ -930,7 +930,7 @@ const fn sort_type_rank(val: &FieldValue) -> u8 {
         FieldValue::String(_) => 4,
         FieldValue::List(_) => 5,
         FieldValue::Map(_) => 6,
-        FieldValue::Bard(_) => 7,
+        FieldValue::Aesop(_) => 7,
         FieldValue::Replicator(_) => 8,
         FieldValue::Null => 9,
     }

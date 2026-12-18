@@ -412,7 +412,7 @@ fn emit_field_markup(out: &mut String, field: &FieldDefinition, expr: &str, inde
                 "{indent}{{% if {expr} %}}<div class=\"prose\">{{{{ {expr} | markdown }}}}</div>{{% endif %}}"
             );
         }
-        FieldType::Bard => {
+        FieldType::Aesop => {
             let _ = writeln!(out, "{indent}{{% if {expr} %}}");
             let _ = writeln!(out, "{indent}  <div class=\"prose\">{{{{ {expr}.html | safe }}}}</div>");
             let _ = writeln!(out, "{indent}  {{% if {expr}.blocks %}}{{{{ render_blocks({expr}.blocks) }}}}{{% endif %}}");

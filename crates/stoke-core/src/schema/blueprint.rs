@@ -31,7 +31,7 @@ pub const MAX_SCHEMA_YAML_BYTES: usize = 1_048_576;
 /// Maximum recursive fieldset `import:` nesting depth.
 pub const MAX_IMPORT_DEPTH: usize = 8;
 
-/// Maximum nested schema container depth across `group`, `replicator`, and `bard` blocks.
+/// Maximum nested schema container depth across `group`, `replicator`, and `aesop` blocks.
 pub const MAX_NESTING_DEPTH: usize = 8;
 
 /// Valid Control Panel 12-column grid field width percentages.
@@ -157,7 +157,7 @@ pub enum BlueprintError {
         referenced_by: String,
     },
 
-    /// A `replicator` or `bard` field referenced a block handle not present in the registry.
+    /// A `replicator` or `aesop` field referenced a block handle not present in the registry.
     #[error("missing block '{handle}' referenced by '{referenced_by}'")]
     MissingBlock {
         /// Unresolved block handle.
@@ -197,7 +197,7 @@ pub enum BlueprintError {
         cycle: Vec<String>,
     },
 
-    /// Circular block reference graph detected across `replicator` / `bard` sets.
+    /// Circular block reference graph detected across `replicator` / `aesop` sets.
     #[error("circular block reference: {}", cycle.join(" -> "))]
     CircularBlockReference {
         /// Ordered cycle path starting and ending at the repeated block handle.
@@ -405,7 +405,7 @@ pub enum FieldType {
     /// Markdown text input.
     Markdown,
     /// TipTap / ProseMirror structured rich-text document with inline block sets.
-    Bard,
+    Aesop,
     /// Ordered modular page-builder blocks (Statamic Replicator / Craft Matrix).
     Replicator,
     /// URL-safe slug (`^[a-z0-9]+(?:-[a-z0-9]+)*$`).
@@ -442,7 +442,7 @@ impl FieldType {
         Self::Text,
         Self::Textarea,
         Self::Markdown,
-        Self::Bard,
+        Self::Aesop,
         Self::Replicator,
         Self::Slug,
         Self::Number,
@@ -466,7 +466,7 @@ impl FieldType {
             Self::Text => "text",
             Self::Textarea => "textarea",
             Self::Markdown => "markdown",
-            Self::Bard => "bard",
+            Self::Aesop => "aesop",
             Self::Replicator => "replicator",
             Self::Slug => "slug",
             Self::Number => "number",
@@ -773,7 +773,7 @@ impl FieldDefinition {
                 Ok(FieldCoercionSpec::Replicator { allowed_blocks })
             }
 
-            FieldType::Bard => {
+            FieldType::Aesop => {
                 let allow_markdown_input = self
                     .config
                     .get("allow_markdown_input")
@@ -795,7 +795,7 @@ impl FieldDefinition {
                     }
                     None => None,
                 };
-                Ok(FieldCoercionSpec::Bard {
+                Ok(FieldCoercionSpec::Aesop {
                     allowed_sets,
                     allow_markdown_input,
                 })
@@ -1175,7 +1175,7 @@ fn expand_entries_into(
                         }
                     }
 
-                    FieldType::Bard => {
+                    FieldType::Aesop => {
                         if let Some(set_handles) =
                             extract_handle_list(&field.handle, &field.config, "sets")?
                         {
@@ -1835,7 +1835,7 @@ fn validate_field_definition(
         FieldType::Replicator => {
             let _ = extract_handle_list(&field.handle, &field.config, "blocks")?;
         }
-        FieldType::Bard => {
+        FieldType::Aesop => {
             let _ = extract_handle_list(&field.handle, &field.config, "sets")?;
             if let Some(v) = field.config.get("allow_markdown_input")
                 && !v.is_boolean()
@@ -1962,7 +1962,7 @@ mod tests {
     use serde_json::json;
     use tempfile::TempDir;
 
-    use crate::schema::field_value::{BardNode, ReplicatorBlock};
+    use crate::schema::field_value::{AesopNode, ReplicatorBlock};
 
     fn write_file(root: &Path, rel: &str, contents: &str) {
         let full = root.join(rel);
@@ -2149,8 +2149,8 @@ sections:
         type: markdown
         localizable: true
       - handle: content
-        display: Rich Body (Bard)
-        type: bard
+        display: Rich Body (Aesop)
+        type: aesop
         localizable: true
         config:
           sets: ["callout"]
@@ -2476,7 +2476,7 @@ fields:
             "unexpected error: {err2:?}"
         );
 
-        // 3. Block-to-block cycle: block_a (replicator) -> block_b (bard) -> block_a.
+        // 3. Block-to-block cycle: block_a (replicator) -> block_b (aesop) -> block_a.
         let dir3 = TempDir::new().unwrap();
         write_file(
             dir3.path(),
@@ -2509,7 +2509,7 @@ sections:
     fields:
       - handle: inner
         display: Inner
-        type: bard
+        type: aesop
         config:
           sets: ["block_a"]
 "#,
@@ -2900,7 +2900,7 @@ sections:
     fn end_to_end_coerce_data_for_blueprint_with_fixture_d() {
         let dir = TempDir::new().unwrap();
         write_fixture_a(dir.path());
-        // Add a Fixture D blueprint exercising dates vs strings, empty arrays, Bard, Replicator, and unknown keys.
+        // Add a Fixture D blueprint exercising dates vs strings, empty arrays, Aesop, Replicator, and unknown keys.
         write_file(
             dir.path(),
             "blueprints/collections/articles/fixture_d.yaml",
@@ -2939,14 +2939,14 @@ sections:
         type: replicator
         config:
           blocks: ["hero"]
-      - handle: empty_bard
-        display: Empty Bard
-        type: bard
+      - handle: empty_aesop
+        display: Empty Aesop
+        type: aesop
         config:
           sets: ["callout"]
       - handle: content
         display: Content
-        type: bard
+        type: aesop
         config:
           sets: ["callout"]
       - handle: blocks
@@ -2970,7 +2970,7 @@ sections:
             "postal_code": "02138",
             "empty_tags": [],
             "empty_blocks": [],
-            "empty_bard": [],
+            "empty_aesop": [],
             "content": [
                 {
                     "kind": "prose",
@@ -3072,7 +3072,7 @@ sections:
             coerced.get("empty_blocks"),
             Some(&FieldValue::Replicator(vec![]))
         );
-        assert_eq!(coerced.get("empty_bard"), Some(&FieldValue::Bard(vec![])));
+        assert_eq!(coerced.get("empty_aesop"), Some(&FieldValue::Aesop(vec![])));
 
         // Unknown frontmatter key preserved losslessly in Tier-1 String form.
         assert_eq!(
@@ -3082,7 +3082,7 @@ sections:
 
         // Plain-text extraction matches Fixture D assertions exactly.
         let content = coerced.get("content").unwrap();
-        assert!(matches!(content, FieldValue::Bard(nodes) if nodes.len() == 3));
+        assert!(matches!(content, FieldValue::Aesop(nodes) if nodes.len() == 3));
         assert_eq!(
             content.as_plain_text(),
             "Hello Stoke Fast flat-file CMS. tip Enabled callout text."
@@ -3122,11 +3122,11 @@ sections:
         .unwrap();
         assert_eq!(single_coerced, single_from_json);
 
-        // Verify BardNode::Set and ReplicatorBlock types are strongly typed.
-        if let FieldValue::Bard(nodes) = content {
+        // Verify AesopNode::Set and ReplicatorBlock types are strongly typed.
+        if let FieldValue::Aesop(nodes) = content {
             assert!(matches!(
                 &nodes[1],
-                BardNode::Set { block_type, enabled: true, .. } if block_type == "callout"
+                AesopNode::Set { block_type, enabled: true, .. } if block_type == "callout"
             ));
         }
         if let FieldValue::Replicator(blks) = blocks {
@@ -3637,7 +3637,7 @@ sections:
     fields:
       - handle: body
         display: Body
-        type: bard
+        type: aesop
         config:
           sets: ["callout"]
 "#,

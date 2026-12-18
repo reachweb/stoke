@@ -14,7 +14,7 @@ use crate::schema::field_value::FieldValue;
 ///
 /// - `root` is always the entry/global/term top-level data map (targeted by `"root.<path>"`).
 /// - `local` is the immediate enclosing scope (identical to `root` for top-level fields, the
-///   group `Map` for `group` children, or the block/set `values` map inside `replicator`/`bard`).
+///   group `Map` for `group` children, or the block/set `values` map inside `replicator`/`aesop`).
 #[derive(Debug, Clone, Copy)]
 pub struct ConditionContext<'a> {
     /// Entry, global, or term root data map.

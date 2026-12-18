@@ -1,7 +1,7 @@
 //! Memoized, cycle-safe, multi-site-aware lazy MiniJinja `Object` wrappers (`T2.2`).
 //!
 //! Implements the locked `R2.1` design contract:
-//! - [`LazyEntry`] hydrates Markdown, Bard, Replicator blocks, assets, links, terms, and related
+//! - [`LazyEntry`] hydrates Markdown, Aesop, Replicator blocks, assets, links, terms, and related
 //!   entries strictly on demand, memoizing results per render via [`OnceLock`] and [`RwLock`].
 //! - True reference cycles (`A -> B -> A`) and depth cutoffs (`max_depth = DEFAULT_MAX_AUGMENT_DEPTH`)
 //!   terminate cleanly with [`LazyEntrySummary`] (`truncated: true`), while diamond DAGs
@@ -29,7 +29,7 @@ use stoke_core::augment::{
 };
 use stoke_core::models::{Entry, Term};
 use stoke_core::schema::{
-    BardNode, BlueprintFieldEntry, EntryStatus, FieldDefinition, FieldType, FieldValue,
+    AesopNode, BlueprintFieldEntry, EntryStatus, FieldDefinition, FieldType, FieldValue,
     ReplicatorBlock, ResolvedField,
 };
 use stoke_core::store::ContentGraph;
@@ -257,8 +257,8 @@ impl LazyEntry {
                             parts.push(rendered.plain_text);
                         }
                     }
-                    (FieldType::Bard, FieldValue::Bard(nodes)) => {
-                        let plain = FieldValue::Bard(nodes.clone()).as_plain_text();
+                    (FieldType::Aesop, FieldValue::Aesop(nodes)) => {
+                        let plain = FieldValue::Aesop(nodes.clone()).as_plain_text();
                         if !plain.is_empty() {
                             parts.push(plain);
                         }
@@ -275,7 +275,7 @@ impl LazyEntry {
                 }
             }
 
-            // Also inspect undeclared keys in `entry.data` (e.g. Bard/Replicator or fallback text).
+            // Also inspect undeclared keys in `entry.data` (e.g. Aesop/Replicator or fallback text).
             for (key, raw_val) in &self.entry.data {
                 if declared_handles.contains(key.as_str())
                     || matches!(key.as_str(), "title" | "slug" | "excerpt")
@@ -283,8 +283,8 @@ impl LazyEntry {
                     continue;
                 }
                 match raw_val {
-                    FieldValue::Bard(nodes) => {
-                        let plain = FieldValue::Bard(nodes.clone()).as_plain_text();
+                    FieldValue::Aesop(nodes) => {
+                        let plain = FieldValue::Aesop(nodes.clone()).as_plain_text();
                         if !plain.is_empty() {
                             parts.push(plain);
                         }
@@ -381,8 +381,8 @@ impl LazyEntry {
         }
         match val {
             FieldValue::String(s) if !s.trim().is_empty() => parts.push(s.trim().to_owned()),
-            FieldValue::Bard(nodes) => {
-                let plain = FieldValue::Bard(nodes.clone()).as_plain_text();
+            FieldValue::Aesop(nodes) => {
+                let plain = FieldValue::Aesop(nodes.clone()).as_plain_text();
                 if !plain.is_empty() {
                     parts.push(plain);
                 }
@@ -457,9 +457,9 @@ impl LazyEntry {
                         return rendered_markdown_to_value(&rendered);
                     }
                 }
-                FieldType::Bard => {
-                    if let FieldValue::Bard(nodes) = value {
-                        return self.hydrate_bard(nodes);
+                FieldType::Aesop => {
+                    if let FieldValue::Aesop(nodes) = value {
+                        return self.hydrate_aesop(nodes);
                     }
                 }
                 FieldType::Replicator => {
@@ -537,7 +537,7 @@ impl LazyEntry {
                 Value::from(dt.to_rfc3339_opts(SecondsFormat::AutoSi, true))
             }
             FieldValue::String(s) => Value::from(s.as_str()),
-            FieldValue::Bard(nodes) => self.hydrate_bard(nodes),
+            FieldValue::Aesop(nodes) => self.hydrate_aesop(nodes),
             FieldValue::Replicator(blocks) => self.hydrate_replicator(blocks),
             FieldValue::List(items) => Value::from(
                 items
@@ -552,16 +552,16 @@ impl LazyEntry {
         }
     }
 
-    fn hydrate_bard(&self, nodes: &[BardNode]) -> Value {
+    fn hydrate_aesop(&self, nodes: &[AesopNode]) -> Value {
         let mut html = String::new();
         let mut blocks: Vec<Value> = Vec::new();
 
         for node in nodes {
             match node {
-                BardNode::Prose { node } => {
+                AesopNode::Prose { node } => {
                     html.push_str(&render_prose_node_to_html(node));
                 }
-                BardNode::Set {
+                AesopNode::Set {
                     id,
                     block_type,
                     enabled,
@@ -576,7 +576,7 @@ impl LazyEntry {
             }
         }
 
-        let plain_text = FieldValue::Bard(nodes.to_vec()).as_plain_text();
+        let plain_text = FieldValue::Aesop(nodes.to_vec()).as_plain_text();
         Value::from_iter([
             ("html".to_owned(), Value::from_safe_string(html)),
             ("blocks".to_owned(), Value::from(blocks)),
@@ -986,7 +986,7 @@ impl Object for LazyEntry {
             }
             "excerpt" => {
                 // Fast path: when an explicit `excerpt` field is set, avoid running full
-                // `reading_metrics()` (Markdown/Bard/Replicator parsing) on archive cards.
+                // `reading_metrics()` (Markdown/Aesop/Replicator parsing) on archive cards.
                 if let FieldValue::String(s) = self.graph.resolve_entry_field(&self.entry, "excerpt")
                     && !s.trim().is_empty()
                 {
@@ -1583,7 +1583,7 @@ pub(crate) fn raw_field_value_to_minijinja(val: &FieldValue) -> Value {
             map.iter()
                 .map(|(k, v)| (k.clone(), raw_field_value_to_minijinja(v))),
         ),
-        FieldValue::Bard(_) | FieldValue::Replicator(_) => {
+        FieldValue::Aesop(_) | FieldValue::Replicator(_) => {
             let json = val.to_json_value().unwrap_or(JsonValue::Null);
             Value::from_serialize(&json)
         }

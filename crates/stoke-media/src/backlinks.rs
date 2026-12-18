@@ -8,7 +8,7 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use serde_json::Value;
 use stoke_core::schema::{
-    BardNode, Blueprint, BlueprintFieldEntry, FieldDefinition, FieldType, FieldValue,
+    AesopNode, Blueprint, BlueprintFieldEntry, FieldDefinition, FieldType, FieldValue,
     MAX_NESTING_DEPTH, ResolvedField,
 };
 use stoke_core::store::ContentGraph;
@@ -16,7 +16,7 @@ use stoke_core::store::ContentGraph;
 /// Scans `graph` for all entries, terms, and global sets referencing `asset_path` on `disk_name`.
 ///
 /// Walks Blueprint-resolved `FieldType::Asset`, `FieldType::Group` (including nested `import:`
-/// fieldsets), `FieldType::Replicator` blocks, and `FieldType::Bard` inline sets across entries,
+/// fieldsets), `FieldType::Replicator` blocks, and `FieldType::Aesop` inline sets across entries,
 /// taxonomy terms, and global sets, memoizing resolved Blueprints/Blocks for the duration of the
 /// scan and returning deterministically sorted referencing IDs.
 #[must_use]
@@ -176,10 +176,10 @@ impl<'a> BacklinkScanner<'a> {
                 }
                 false
             }
-            FieldType::Bard => {
-                if let FieldValue::Bard(nodes) = val {
+            FieldType::Aesop => {
+                if let FieldValue::Aesop(nodes) = val {
                     for node in nodes {
-                        if let BardNode::Set {
+                        if let AesopNode::Set {
                             block_type, values, ..
                         } = node
                             && let Some(resolved) = self.resolve_block_cached(block_type)
