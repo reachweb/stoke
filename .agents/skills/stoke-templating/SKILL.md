@@ -1,6 +1,6 @@
 ---
 name: stoke-templating
-description: Author, scaffold, or debug Zero-JS public MiniJinja templates under templates/. Use when building layouts, collection show/index pages, taxonomy archives, Replicator/Bard block partials, using Stoke filters or global query functions, or resolving TEMPLATE_COMPILE_ERROR and render_route_preview failures.
+description: Author, scaffold, or debug Zero-JS public MiniJinja templates under templates/. Use when building layouts, collection show/index pages, taxonomy archives, Replicator/Aesop block partials, using Stoke filters or global query functions, or resolving TEMPLATE_COMPILE_ERROR and render_route_preview failures.
 ---
 
 # Stoke Public MiniJinja Templating
@@ -56,7 +56,7 @@ Variables merge from lowest to highest precedence. Later layers override earlier
 | `taxonomy` | `taxonomy(handle)` — returns terms for taxonomy `handle` with counts and URIs. |
 | `global` | `global(handle)` — returns the resolved global set map for `handle`. |
 | `picture` | `picture(asset, preset="hero", sizes="100vw", class="", loading="lazy", alt=none, widths=[...])` — emits responsive `<picture>` with AVIF/WebP `<source>` and `<img>`. See `.agents/skills/stoke-media-seo/SKILL.md`. |
-| `render_blocks` | `render_blocks(blocks)` — dispatches each enabled Replicator/Bard block to `templates/blocks/<type>.html`. |
+| `render_blocks` | `render_blocks(blocks)` — dispatches each enabled Replicator/Aesop block to `templates/blocks/<type>.html`. |
 | `seo_head` | `seo_head(title=none, description=none, image=none, canonical=none, noindex=none)` — emits `<title>`, meta, OG, Twitter, `hreflang`, and JSON-LD. See `.agents/skills/stoke-media-seo/SKILL.md`. |
 
 ## Block Partial Contract (`templates/blocks/<type>.html`)

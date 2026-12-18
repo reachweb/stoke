@@ -32,7 +32,7 @@ Stoke is a compiled Rust flat-file CMS built on `laravel-rust`. Content, schemas
 │   ├── taxonomies/<tax>/<bp>.yaml   # Taxonomy term schemas
 │   └── globals/<handle>.yaml        # Global set schemas
 ├── fieldsets/<handle>.yaml          # Reusable imported field groups
-├── blocks/<handle>.yaml             # Global Replicator & Bard block schemas
+├── blocks/<handle>.yaml             # Global Replicator & Aesop block schemas
 ├── content/
 │   ├── collections/<col>/           # collection.yaml + <slug>.md (or <site>/<slug>.md)
 │   ├── taxonomies/<tax>/            # taxonomy.yaml + <slug>.yaml

@@ -60,7 +60,7 @@ Authorize private and presence channels in `src/routes/channels.rs` checking aut
 
 1. Every Blueprint compiles to **JSON Schema Draft 2020-12** on the server (`stoke-core::schema::json_schema`).
 2. Control Panel entry forms bind `react-hook-form` + `ajv` directly to that compiled schema and render fields via a typed `FieldRegistry` keyed by the 18 `FieldType` names (see `.agents/skills/stoke-blueprints/SKILL.md`).
-3. Structured `bard` fields render inline `BardNode::Set` blocks as TipTap React NodeViews while serializing losslessly back to `Vec<BardNode>`.
+3. Structured `aesop` fields render inline `AesopNode::Set` blocks as TipTap React NodeViews while serializing losslessly back to `Vec<AesopNode>`.
 4. Server-side Blueprint validation errors map through `src/compat/inertia.rs` (`normalize_field_path`) so nested block errors (`data.blocks.1.cta_url`) highlight the exact field in `react-hook-form`.
 
 ## Verification Commands

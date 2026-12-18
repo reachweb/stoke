@@ -118,7 +118,7 @@ seo_noindex: false
 3. **Query & inspect:** Call `query_entries` (supports FTS5 `search`, `where` filters, `status`, `sort_by`, `limit`/`offset`) and `get_entry` (returns raw `data`, `body_markdown`, `etag`, and `backlinks`).
 4. **Author safely with `upsert_entry` (`mcp:write`):**
    - Pass `expected_etag` when updating existing entries to prevent lost updates (`CONFLICT_ETAG_MISMATCH`).
-   - Convenience Markdown strings passed to `bard` fields automatically convert into valid `Vec<BardNode>` ProseMirror JSON.
+   - Convenience Markdown strings passed to `aesop` fields automatically convert into valid `Vec<AesopNode>` ProseMirror JSON.
    - If `draft_only_policy` is enabled or `mcp:publish` is missing, `status: "published"` automatically downgrades to `in_review` with `policy_downgraded_to_draft: true` and records an `editorial_reviews` row.
 5. **Update singletons & menus:** Use `upsert_global` and `upsert_navigation` (validates every `entry_id` and rejects unsafe `javascript:`/`data:` URLs; requires `mcp:publish` when draft-only policy is active because globals/navs render live).
 6. **Delete with backlink protection:** `delete_entry` blocks deletion with `BROKEN_REFERENCE` if other entries or navigation trees reference the target entry unless `force: true` is passed, and blocks deleting published entries under draft-only policy.

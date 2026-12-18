@@ -73,8 +73,8 @@ Research against `laravel/rust-framework` (`laravel-rust` crate, lib name `larav
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Primary Storage** | Flat-file Markdown + YAML (`content/`), optional Eloquent driver | Relational SQL (MySQL/Postgres) + Project Config YAML for schema | Relational SQL (SQLite/MySQL) with Lexical JSON body | Local flat files (MD/MDX/JSON/YAML) + pluggable remote Content Layer loaders | **Hybrid:** Flat-file MD/YAML (Git truth) + SQLite/Postgres (auth, workflows, FTS5, audit) |
 | **Query & Indexing Layer** | **The Stache** (serialized file cache hydrated per PHP request; cache warming complexity) | SQL Element Queries (powerful joins, eager loading, relational rigor) | Bookshelf/Knex ORM + Content API (read) / Admin API (write) | Build-time data store synced via Loaders; static bundle output | **Lock-free `ArcSwap<ContentGraph>`** in memory + `notify` watcher + SQLite FTS5 (zero Stache staleness) |
-| **Content Modeling & Schemas** | YAML Blueprints, Sections/Tabs, reusable Fieldsets (`import`), Conditional fields, Replicator, Bard | Unified Elements, **global reusable Entry Types**, Matrix-as-nested-Entries, Field Layouts, `InputSchemaFieldInterface` | Fixed domain model (Posts, Pages, Tags, Authors, Members) — rigid schema | `defineCollection()` with **Zod schemas**; fail-loud build validation & generated TS types | **YAML Blueprints + global reusable Fieldsets/Blocks**, conditional fields, Replicator & Bard, **fail-loud runtime validator + JSON Schema 2020-12 compiler** |
-| **Authoring & Editor UX** | Vue CP, Bard (ProseMirror/TipTap) with inline sets, Live Preview, Git automation | Slideouts for nested edits, **Element Cards & colored Chips**, Drafts vs. Revisions, Live Preview | **Best-in-class distraction-free Lexical canvas**, `/` slash cards, drag-drop media, clean Settings drawer | No built-in Control Panel (code/Git or external headless CMS) | **Studio React/shadcn CP:** Ghost-calm TipTap/Bard canvas + Craft slideouts/chips + Statamic Replicator + Reverb split-screen Live Preview |
+| **Content Modeling & Schemas** | YAML Blueprints, Sections/Tabs, reusable Fieldsets (`import`), Conditional fields, Replicator, Bard | Unified Elements, **global reusable Entry Types**, Matrix-as-nested-Entries, Field Layouts, `InputSchemaFieldInterface` | Fixed domain model (Posts, Pages, Tags, Authors, Members) — rigid schema | `defineCollection()` with **Zod schemas**; fail-loud build validation & generated TS types | **YAML Blueprints + global reusable Fieldsets/Blocks**, conditional fields, Replicator & Aesop, **fail-loud runtime validator + JSON Schema 2020-12 compiler** |
+| **Authoring & Editor UX** | Vue CP, Bard (ProseMirror/TipTap) with inline sets, Live Preview, Git automation | Slideouts for nested edits, **Element Cards & colored Chips**, Drafts vs. Revisions, Live Preview | **Best-in-class distraction-free Lexical canvas**, `/` slash cards, drag-drop media, clean Settings drawer | No built-in Control Panel (code/Git or external headless CMS) | **Studio React/shadcn CP:** Ghost-calm TipTap/Aesop canvas + Craft slideouts/chips + Statamic Replicator + Reverb split-screen Live Preview |
 | **Public Templating & Delivery** | Antlers / Blade SSR; optional Static Caching; Glide on-the-fly image transforms | Twig SSR or native GraphQL headless | Sandboxed Handlebars SSR (`GScan` theme validator) + headless Content API | Zero-JS HTML-first `.astro` templates + Islands + `<Image />` optimization | **Zero-JS HTML-first MiniJinja** with Data Cascade, custom filters, built-in Rust AVIF/WebP transforms, optional static cache/export & Content API |
 | **SEO & Editorial Ops** | Via addons (SEOPress/Alt SEO) or manual fieldsets; Pro revisions/workflows | Via plugins (SEOmatic); native multi-site, drafts/revisions, granular RBAC | **Zero-plugin built-in SEO**, OG/Twitter, JSON-LD, sitemap, webhooks, crisp scheduling | Manual/community integrations; no built-in editorial workflow | **Zero-plugin SEO (`seo_head()`, JSON-LD, sitemap, RSS)**, webhooks, Durable Workflow approvals & scheduling |
 | **AI & MCP Readiness** | Community/external plugins; Antlers syntax less common in LLM pretraining | **Pioneering:** `InputSchemaFieldInterface` exposes per-field JSON Schema to MCP clients | Third-party MCP wrappers over Admin/Content API | Great DX for coding agents (strict Zod errors), but no runtime CMS MCP server | **Built-in Native Differentiator:** Compiled `rmcp` server (`stdio` + Streamable HTTP), Blueprint-to-JSON-Schema, `render_route_preview`, 6 modular `SKILL.md` files |
@@ -82,7 +82,7 @@ Research against `laravel/rust-framework` (`laravel-rust` crate, lib name `larav
 ### What We Steal / What We Reject / What Rust Unlocks
 
 #### What We Steal
-- **From Statamic:** Flat-file directory ergonomics (`/content`, `/blueprints`, `/fieldsets`, `/globals`, `/navs`), the **Data Cascade**, the **Augmentation pipeline**, YAML `import:` fieldsets, Replicator + Bard hybrid block editing, sidecar asset `.meta/*.yaml`, and signed on-the-fly image transform presets.
+- **From Statamic:** Flat-file directory ergonomics (`/content`, `/blueprints`, `/fieldsets`, `/globals`, `/navs`), the **Data Cascade**, the **Augmentation pipeline**, YAML `import:` fieldsets, Replicator + Bard-style hybrid block editing (named **Aesop** in Stoke), sidecar asset `.meta/*.yaml`, and signed on-the-fly image transform presets.
 - **From Craft CMS 5:** Decoupled global reusable **Block/Entry schemas**, unified `ElementRef` identity, per-fieldtype **JSON Schema compilation** (`InputSchemaFieldInterface` equivalent), **Slideout drawers** for contextual nested editing, visual **Element Cards & colored Chips**, and strict separation of **Drafts vs. Revisions**.
 - **From Ghost CMS:** **Distraction-free editorial polish** (68ch writing measure, `/` slash-command card palette, drag-and-drop media upload, collapsible inspector drawer), **zero-plugin SEO & JSON-LD defaults**, clean Admin vs. Content API vs. Theme boundaries, **GScan-style static template/project linting**, and webhooks.
 - **From Astro:** **Fail-loud deterministic schema validation** with exact file/field diagnostics, pluggable **`ContentLoader` abstraction**, **HTML-first zero-JS public rendering**, and strict schema-checked image references with automatic `width`/`height` (zero CLS).
@@ -105,7 +105,7 @@ Research against `laravel/rust-framework` (`laravel-rust` crate, lib name `larav
 | :--- | :--- | :--- | :--- |
 | **Core Content Engine** | Flat-file Markdown+YAML & pure YAML entries; `ArcSwap<ContentGraph>`; `notify` watcher; YAML Blueprints, Tabs/Sections, Fieldsets (`import`), reusable Blocks; 18 core fieldtypes; Conditional `show_when`; Runtime Validator; Augmentation w/ cycle protection; Query Builder; Collections (flat, dated, structured trees), Taxonomies, Globals, Navs; SQLite FTS5 search. | Drafts vs. Revisions snapshots; Multi-site localization & entry lineage fallback; Optimistic concurrency ETags; Full `stoke validate --strict` CI mode. | Remote/API `ContentLoader` plugins (JSON, CSV, Airtable, HTTP); Optional Postgres content driver for >100k-entry catalogs; GraphQL endpoint; `stoke codegen` TS/Rust SDK generator. |
 | **Templating & Delivery** | Catch-all URI router; Data Cascade; MiniJinja engine w/ hot reload & custom filters/functions; Signed on-the-fly WebP/AVIF image transforms + disk cache; Zero-plugin `seo_head()`, Open Graph, JSON-LD, `/sitemap.xml`, `/robots.txt`, `/rss.xml`; Read-only `/api/v1/content/*` JSON API. | Static HTML response cache w/ instant tag invalidation; `stoke build --static` full static HTML export; Outgoing Webhooks (`entry.*`, `blueprint.*`). | Edge CDN purge adapters (Cloudflare, Fastly); Incremental static regeneration; Multi-theme packaging & marketplace registry. |
-| **Control Panel (Inertia)** | Auth + RBAC roles; Studio shell + `Cmd+K` Command Palette; Collection/Taxonomy Data Tables (search/filter/sort/bulk); Dynamic Blueprint-to-Form renderer; TipTap/Bard editor w/ `/` slash commands & inline sets; `@dnd-kit` Replicator & Nav tree builder; Slideout nested editor; Element Cards/Chips; Asset Manager + Focal Point picker; Blueprint Visual Builder & Globals editor. | Split-screen **Live Preview** over Reverb (device frames, transient draft overlay, scroll sync); Multi-user presence & soft-locking; Durable Workflow **Editorial Approvals** & **Scheduled Publishing**; Git status/diff/commit viewer; **AI/MCP Activity Log, PAT Manager & Draft Approval Inbox**; Multi-site switcher. | Visual drag-and-drop click-to-edit overlays inside Live Preview iframe; Custom CP fieldtype plugin registry; Automated editorial analytics dashboard; Real-time Yjs CRDT co-editing inside TipTap. |
+| **Control Panel (Inertia)** | Auth + RBAC roles; Studio shell + `Cmd+K` Command Palette; Collection/Taxonomy Data Tables (search/filter/sort/bulk); Dynamic Blueprint-to-Form renderer; TipTap/Aesop editor w/ `/` slash commands & inline sets; `@dnd-kit` Replicator & Nav tree builder; Slideout nested editor; Element Cards/Chips; Asset Manager + Focal Point picker; Blueprint Visual Builder & Globals editor. | Split-screen **Live Preview** over Reverb (device frames, transient draft overlay, scroll sync); Multi-user presence & soft-locking; Durable Workflow **Editorial Approvals** & **Scheduled Publishing**; Git status/diff/commit viewer; **AI/MCP Activity Log, PAT Manager & Draft Approval Inbox**; Multi-site switcher. | Visual drag-and-drop click-to-edit overlays inside Live Preview iframe; Custom CP fieldtype plugin registry; Automated editorial analytics dashboard; Real-time Yjs CRDT co-editing inside TipTap. |
 | **AI-First / AX Layer** | `stoke init` (`AGENTS.md`, `CLAUDE.md`, `.mcp.json`, 6 `.agents/skills/*/SKILL.md`); Blueprint-to-JSON-Schema 2020-12 compiler; Embedded `rmcp` server (`stdio` + Streamable HTTP `/mcp`); 16 deterministic MCP tools + `stoke://` resources; Scoped PAT auth + structured self-healing error protocol. | Draft-only agent policy & CP approval inbox integration; Automated **"Zero-to-Site" Agent Benchmark** harness; MCP audit trail & diff rollback. | MCP Prompts & Sampling workflows (bulk alt-text generation, automated translation workflows via Durable Workflows); Semantic vector search (`sqlite-vec` / `pgvector`) MCP tool. |
 
 ---
@@ -149,7 +149,7 @@ stoke/
 ├── fieldsets/                         # Reusable YAML field groups (`import: seo`)
 │   ├── seo.yaml
 │   └── link_button.yaml
-├── blocks/                            # Global reusable Replicator & Bard block schemas (Craft 5 style)
+├── blocks/                            # Global reusable Replicator & Aesop block schemas (Craft 5 style)
 │   ├── hero.yaml
 │   ├── callout.yaml
 │   ├── feature_grid.yaml
@@ -208,7 +208,7 @@ stoke/
 │       ├── components/
 │       │   ├── ui/                    # shadcn/ui Radix primitives (Button, Dialog, Sheet, Command, etc.)
 │       │   ├── fields/                # 1:1 Blueprint fieldtype renderers (18 components)
-│       │   ├── editor/                # TipTap/Bard editor, SlashMenu, ReplicatorBuilder, NavTree
+│       │   ├── editor/                # TipTap/Aesop editor, SlashMenu, ReplicatorBuilder, NavTree
 │       │   ├── media/                 # AssetGrid, MediaPickerModal, FocalPointEditor
 │       │   └── studio/                # CommandPalette, SlideoutDrawer, ElementCard, StatusChip
 │       └── pages/                     # Inertia pages (Dashboard, Entries/Index, Entries/Edit, Assets, Blueprints, Git, AiInbox)
@@ -265,8 +265,8 @@ pub enum FieldValue {
     Date(NaiveDate),
     DateTime(DateTime<Utc>),
     String(String),
-    /// Structured TipTap/ProseMirror document with optional inline Bard block sets.
-    Bard(Vec<BardNode>),
+    /// Structured TipTap/ProseMirror document with optional inline Aesop block sets.
+    Aesop(Vec<AesopNode>),
     /// Ordered modular page-builder blocks (Statamic Replicator / Craft Matrix).
     Replicator(Vec<ReplicatorBlock>),
     /// Ordered list of values (tags, multi-select, relation IDs, asset paths).
@@ -277,7 +277,7 @@ pub enum FieldValue {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum BardNode {
+pub enum AesopNode {
     /// ProseMirror/TipTap JSON node (paragraph, heading, list, codeBlock, table, etc.)
     Prose { node: serde_json::Value },
     /// Embedded structured block set referencing a schema in `blocks/` or inline blueprint set.
@@ -391,7 +391,7 @@ fn default_width() -> u8 { 100 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FieldType {
-    Text, Textarea, Markdown, Bard, Replicator, Slug, Number, Toggle,
+    Text, Textarea, Markdown, Aesop, Replicator, Slug, Number, Toggle,
     Select, Checkboxes, Date, Asset, Entries, Terms, Link, Code, Color, Group,
 }
 
@@ -736,7 +736,7 @@ Standard error codes: `UNAUTHORIZED_SCOPE`, `NOT_FOUND`, `PATH_TRAVERSAL_BLOCKED
     - **Output Schema:** `{ "status": "integer", "resolved_template": "string", "entry_id": "string|null", "title": "string|null", "meta_description": "string|null", "render_time_us": "integer", "html": "string", "truncated": "boolean", "warnings": ["string"] }`
 
 16. **`check_broken_links`**
-    - **Purpose:** Crawls every rendered public route in memory, parsing `<a href>`, `<img src>`, and internal Markdown/Bard links to detect 404 internal routes, missing assets, missing alt attributes, and invalid anchor targets.
+    - **Purpose:** Crawls every rendered public route in memory, parsing `<a href>`, `<img src>`, and internal Markdown/Aesop links to detect 404 internal routes, missing assets, missing alt attributes, and invalid anchor targets.
     - **Input Schema:** `{ "type": "object", "properties": { "include_drafts": { "type": "boolean", "default": false }, "check_images": { "type": "boolean", "default": true } } }`
     - **Output Schema:** `{ "routes_checked": "integer", "links_checked": "integer", "broken_links": [{ "source_uri": "string", "source_file": "string", "target": "string", "reason": "string" }], "missing_alt_images": [{ "source_uri": "string", "src": "string" }] }`
 
@@ -769,7 +769,7 @@ Inspired directly by Craft CMS 5's `InputSchemaFieldInterface` and Astro's stric
    - `link` -> `{ "oneOf": [{ "type": "object", "required": ["kind", "url"], ... }, { "type": "object", "required": ["kind", "entry_id"], ... }] }`.
    - `group` -> Nested `{ "type": "object", "properties": { ... }, "required": [...], "additionalProperties": false }`.
    - `replicator` -> `{ "type": "array", "items": { "oneOf": [ ... ] } }` where every allowed block schema in `blocks/` compiles to an object with `"type": { "const": "<block_handle>" }`, `"id": { "type": "string" }`, `"enabled": { "type": "boolean" }`, and its own compiled fields!
-   - `bard` -> `{ "type": "array", "items": { "oneOf": [ ProseNodeSchema, ...InlineBlockSetSchemas ] } }` (also accepting plain Markdown string convenience input in `upsert_entry` which Stoke parses into ProseMirror JSON automatically!).
+   - `aesop` -> `{ "type": "array", "items": { "oneOf": [ ProseNodeSchema, ...InlineBlockSetSchemas ] } }` (also accepting plain Markdown string convenience input in `upsert_entry` which Stoke parses into ProseMirror JSON automatically!).
 3. **Inject Descriptions:** Field `display`, `instructions`, and `show_when` condition descriptions propagate into JSON Schema `"title"` and `"description"` so LLMs see editor guidance inline.
 
 ### Modular Agent Skills Architecture (`stoke init`)
@@ -794,7 +794,7 @@ Running `stoke init` scaffolds a zero-ambiguity AI workspace layout following pr
 | Skill Path | Trigger Boundary (When Agent Loads It) | Progressive-Disclosure Content |
 | :--- | :--- | :--- |
 | `.agents/skills/stoke-architecture/SKILL.md` | First orientation in a repo, debugging routing, understanding flat-file vs SQL boundaries, CLI usage | Repo layout, Data Cascade precedence order, `config/stoke.yaml` reference, `ArcSwap` reload semantics, `stoke` CLI commands. |
-| `.agents/skills/stoke-blueprints/SKILL.md` | Creating/editing Blueprints, Fieldsets, or global Blocks | Exact YAML syntax for all 18 fieldtypes, `import:` fieldsets, `show_when` expressions, validation rules, Replicator/Bard set definitions, common mistakes. |
+| `.agents/skills/stoke-blueprints/SKILL.md` | Creating/editing Blueprints, Fieldsets, or global Blocks | Exact YAML syntax for all 18 fieldtypes, `import:` fieldsets, `show_when` expressions, validation rules, Replicator/Aesop set definitions, common mistakes. |
 | `.agents/skills/stoke-templating/SKILL.md` | Authoring or fixing MiniJinja templates in `templates/` | Data Cascade variables (`entry`, `site`, `globals`, `nav`, `collection`), all custom filters (`\| markdown`, `\| image`, `\| date_format`, `\| widont`), block rendering pattern, layout inheritance, zero-JS guidelines. |
 | `.agents/skills/stoke-content-modeling/SKILL.md` | Designing site IA, creating collections/taxonomies/navs/globals, authoring entries | When to use Collection vs Taxonomy vs Global vs Tree, URI route tokens (`{slug}`, `{year}`, `{parent_uri}`), deterministic frontmatter format, multi-site localization. |
 | `.agents/skills/stoke-media-seo/SKILL.md` | Adding images, configuring transform presets, wiring SEO/OG/JSON-LD/sitemaps | Sidecar `.meta/*.yaml` format, focal points, `image(preset="hero")` `<picture>` helper, `seo_head()` contract, `seo` fieldset overrides, RSS/sitemap routes. |
@@ -833,7 +833,7 @@ A fresh AI coding agent tasked with *"Build a 3-section studio marketing site wi
 | **Core Runtime** | `react@^19`, `react-dom@^19`, `@inertiajs/react@^3`, `typescript@^5.8`, `vite@^6` | Inertia v3 SPA runtime with partial reloads, deferred props, and `.live()` updates |
 | **Styling & Tokens** | `tailwindcss@^4`, `@tailwindcss/vite@^4`, `class-variance-authority`, `clsx`, `tailwind-merge` | CSS-first `@theme` three-layer design token system |
 | **Primitives & Icons** | `shadcn/ui` (CLI-installed Radix primitives: `@radix-ui/react-dialog`, `popover`, `dropdown-menu`, `tabs`, `select`, `switch`, `tooltip`, `scroll-area`, `collapsible`), `lucide-react` | Accessible WAI-ARIA primitives with full keyboard navigation and source ownership |
-| **Rich Text & Bard** | `@tiptap/react`, `@tiptap/pm`, `@tiptap/starter-kit`, `@tiptap/extension-link`, `@tiptap/extension-image`, `@tiptap/extension-table`, `@tiptap/extension-placeholder`, `@tiptap/extension-code-block-lowlight`, `@tiptap/suggestion`, `lowlight` | Ghost-inspired distraction-free editor + Statamic Bard inline structured block sets via React NodeViews |
+| **Rich Text & Aesop** | `@tiptap/react`, `@tiptap/pm`, `@tiptap/starter-kit`, `@tiptap/extension-link`, `@tiptap/extension-image`, `@tiptap/extension-table`, `@tiptap/extension-placeholder`, `@tiptap/extension-code-block-lowlight`, `@tiptap/suggestion`, `lowlight` | Ghost-inspired distraction-free editor + Aesop (Statamic Bard-style) inline structured block sets via React NodeViews |
 | **Forms & Validation** | `react-hook-form`, `@hookform/resolvers`, `ajv`, `ajv-formats` | Dynamic Blueprint-to-Form state compiled straight from the server's JSON Schema 2020-12 |
 | **Data Grids** | `@tanstack/react-table` | High-density Collection/Taxonomy/Asset/Audit tables with column visibility, sort, filter, and bulk selection |
 | **Command Palette** | `cmdk` | Global `Cmd+K` / `Ctrl+K` quick-jump across entries, collections, blueprints, assets, and actions |
@@ -1044,7 +1044,7 @@ Calm, tactile editorial clarity inspired by Linear's spatial precision, Craft 5'
 2. **Split-Pane Live Preview Shell (`SplitPreviewLayout`):** Powered by `react-resizable-panels`. Left pane hosts the Entry Editor; right pane hosts the live MiniJinja iframe with Viewport switcher (Desktop 100% / Tablet 768px / Mobile 390px), open-in-new-tab, scroll-position preservation, and real-time latency pill.
 3. **Slideout Contextual Drawer (`SlideoutDrawer`):** Craft 5-inspired right-edge stacked sheet (`max-w-2xl`, `--shadow-slideout`) allowing editors to edit a related entry, inspect an asset's focal point/metadata, or configure a deeply nested Replicator block without navigating away from the parent entry.
 4. **Element Cards & Colored Chips (`ElementCard`, `ElementChip`):** Used across relation pickers (`entries`, `terms`, `asset`), Replicator collapsed summaries, and Revision references—displaying colored blueprint icon badge, status dot, thumbnail (if image), title, monospace slug, and hover action menu (Edit in Slideout / Open / Remove).
-5. **Ghost-Caliber TipTap / Bard Block Editor (`BardEditor`):** Clean 68ch centered canvas with floating bubble selection toolbar, `/` slash-command menu (Headings, Callout, Code, Table, Image, + any Blueprint-configured inline Block Sets), drag-and-drop media upload with inline progress, and collapsible React NodeView cards for inline structured sets.
+5. **Ghost-Caliber TipTap / Aesop Block Editor (`AesopEditor`):** Clean 68ch centered canvas with floating bubble selection toolbar, `/` slash-command menu (Headings, Callout, Code, Table, Image, + any Blueprint-configured inline Block Sets), drag-and-drop media upload with inline progress, and collapsible React NodeView cards for inline structured sets.
 6. **Replicator Block Builder (`ReplicatorField`):** Sortable `@dnd-kit` stack of typed blocks with add-between insertion bars (`+ Add Block` popover with icon + preview description), collapse/expand all, duplicate, enable/disable toggle, and drag handles.
 7. **Media Picker Grid & Focal Point Editor (`MediaPickerModal`, `FocalPointPicker`):** Fast virtualized asset grid/list with folder tree, MIME filter, drag-drop upload zone, sidecar alt/caption editing, and click-to-place crosshair focal point picker with live 16:9 / 1:1 / 4:5 crop previews.
 8. **AI / MCP Activity & Approval Inbox (`AiInboxPage`):** Live-updating (`.live()` via Reverb) timeline of MCP tool calls (`stdio` and Streamable HTTP), Personal Access Token scope manager, field-level visual diff of AI-authored drafts, and one-click **Approve & Publish / Request Changes / Discard** actions.
@@ -1056,7 +1056,7 @@ Calm, tactile editorial clarity inspired by Linear's spatial precision, Craft 5'
 | `text` | `String` | `TextField.tsx` | Single-line input, optional prepend/append prefix, live char counter against `max_length` |
 | `textarea` | `String` | `TextareaField.tsx` | Auto-growing multiline input with char counter |
 | `markdown` | `String` | `MarkdownField.tsx` | Split write/preview toggle, toolbar shortcuts (`Cmd+B`, `Cmd+K`), drag-drop image insertion |
-| `bard` | `Bard(Vec<BardNode>)` | `BardField.tsx` | Full TipTap editor, `/` slash menu, floating toolbar, inline Block Set NodeViews |
+| `aesop` | `Aesop(Vec<AesopNode>)` | `AesopField.tsx` | Full TipTap editor, `/` slash menu, floating toolbar, inline Block Set NodeViews |
 | `replicator` | `Replicator(Vec<ReplicatorBlock>)` | `ReplicatorField.tsx` | `@dnd-kit` sortable block stack, between-block insertion bar, duplicate/toggle/collapse |
 | `slug` | `String` | `SlugField.tsx` | Monospace input auto-synced from `from: title` until manually locked, live URI preview |
 | `number` | `Integer` / `Float` | `NumberField.tsx` | Step/min/max validation, optional prefix/suffix (`$`, `%`, `px`), `tabular-nums` |
@@ -1167,18 +1167,18 @@ Every task below is scoped for a single focused coding-agent or engineer session
   - **Files:** `docs/research/R1.1_schema_and_augmentation_spec.md`
   - **Steps:**
     1. Document exact Statamic Blueprint edge cases to replicate cleanly: `import:` fieldset prefixing rules, nested `show_when`/`hide_when` conditional evaluation when referencing sibling vs root fields, and multi-site `origin_id` non-localizable field inheritance precedence.
-    2. Audit Craft CMS 5 `InputSchemaFieldInterface` JSON Schema conventions for nullable optional fields, single-vs-array relation fields, asset path hints, and discriminated `oneOf` Replicator/Bard unions so MCP clients (Claude, GPT, Gemini) emit valid payloads on the first attempt.
-    3. Document Astro Content Layer diagnostic ergonomics (`file`, `field_path`, `expected`, `actual`, `fix_hint`) and specify exact `FieldValue` disambiguation rules (avoiding `#[serde(untagged)]` collisions between ISO dates, numeric strings, and `Bard`/`Replicator` arrays) plus SQLite FTS5 `unicode61`/`porter` vs PostgreSQL `tsvector` tokenization parity.
+    2. Audit Craft CMS 5 `InputSchemaFieldInterface` JSON Schema conventions for nullable optional fields, single-vs-array relation fields, asset path hints, and discriminated `oneOf` Replicator/Aesop unions so MCP clients (Claude, GPT, Gemini) emit valid payloads on the first attempt.
+    3. Document Astro Content Layer diagnostic ergonomics (`file`, `field_path`, `expected`, `actual`, `fix_hint`) and specify exact `FieldValue` disambiguation rules (avoiding `#[serde(untagged)]` collisions between ISO dates, numeric strings, and `Aesop`/`Replicator` arrays) plus SQLite FTS5 `unicode61`/`porter` vs PostgreSQL `tsvector` tokenization parity.
   - **Verification:** `docs/research/R1.1_schema_and_augmentation_spec.md` includes concrete YAML/JSON Schema edge-case fixtures ready to be codified as unit tests in `T1.1`–`T1.10`.
 
-- [x] **T1.1 — Define Core `FieldValue`, `BardNode`, `ReplicatorBlock` & `ElementRef` Types**
+- [x] **T1.1 — Define Core `FieldValue`, `AesopNode`, `ReplicatorBlock` & `ElementRef` Types**
   - **Depends on:** T0.5, R1.1
   - **Files:** `crates/stoke-core/src/schema/field_value.rs`, `crates/stoke-core/src/schema/element.rs`, `crates/stoke-core/src/schema/mod.rs`
   - **Steps:**
-    1. Implement the recursive `FieldValue` enum (`Null`, `Bool`, `Integer`, `Float`, `Date`, `DateTime`, `String`, `Bard(Vec<BardNode>)`, `Replicator(Vec<ReplicatorBlock>)`, `List(Vec<FieldValue>)`, `Map(IndexMap<String, FieldValue>)`).
-    2. Implement Blueprint-aware deserialization helpers per `R1.1` so dates, integers, floats, numeric strings, Bard prose/set nodes, and Replicator blocks round-trip cleanly without ambiguous `#[serde(untagged)]` mismatches.
+    1. Implement the recursive `FieldValue` enum (`Null`, `Bool`, `Integer`, `Float`, `Date`, `DateTime`, `String`, `Aesop(Vec<AesopNode>)`, `Replicator(Vec<ReplicatorBlock>)`, `List(Vec<FieldValue>)`, `Map(IndexMap<String, FieldValue>)`).
+    2. Implement Blueprint-aware deserialization helpers per `R1.1` so dates, integers, floats, numeric strings, Aesop prose/set nodes, and Replicator blocks round-trip cleanly without ambiguous `#[serde(untagged)]` mismatches.
     3. Implement `ElementKind`, `ElementRef`, `EntryStatus`, and `FieldValue::as_plain_text()` (for FTS5 indexing and reading-time calculations).
-  - **Verification:** `cargo test -p stoke-core schema::field_value` passes unit tests covering nested Replicator blocks, Bard inline sets, dates, numeric strings, and plain-text extraction.
+  - **Verification:** `cargo test -p stoke-core schema::field_value` passes unit tests covering nested Replicator blocks, Aesop inline sets, dates, numeric strings, and plain-text extraction.
 
 - [x] **T1.2 — Implement YAML Blueprint, Section, Fieldset & Global Block Schema Parser**
   - **Depends on:** T1.1, R1.1
@@ -1195,7 +1195,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
   - **Files:** `crates/stoke-core/src/validation/validator.rs`, `crates/stoke-core/src/validation/diagnostic.rs`, `crates/stoke-core/src/validation/mod.rs`
   - **Steps:**
     1. Define `ValidationDiagnostic { severity, category, file, field_path, rule, expected, actual, message, fix_hint }`.
-    2. Implement `validate_data(blueprint, data, context)` checking required fields (respecting `show_when`—hidden conditional fields skip `required`), type compatibility for all 18 fieldtypes, string/numeric/item bounds, regex/email/URL rules, enum membership, nested `group`, `replicator` block schemas, and `bard` inline set schemas.
+    2. Implement `validate_data(blueprint, data, context)` checking required fields (respecting `show_when`—hidden conditional fields skip `required`), type compatibility for all 18 fieldtypes, string/numeric/item bounds, regex/email/URL rules, enum membership, nested `group`, `replicator` block schemas, and `aesop` inline set schemas.
     3. Add cross-graph referential validation: verifying `entries` relation IDs exist in allowed collections, `terms` exist in allowed taxonomies, `asset` paths exist on the configured disk with allowed MIME types, and `UniqueInCollection` holds across siblings.
   - **Verification:** `cargo test -p stoke-core validation::` passes comprehensive tests for valid payloads, nested `blocks[1].cta_url` path diagnostics, conditional required bypasses, and broken relation detection.
 
@@ -1205,7 +1205,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
   - **Steps:**
     1. Implement `compile_blueprint_to_json_schema(blueprint, fieldsets, blocks, graph_hints) -> serde_json::Value` emitting strict Draft 2020-12 JSON Schema aligned with the Craft 5 `InputSchemaFieldInterface` conventions documented in `R1.1`.
     2. Map every `FieldType` and `ValidationRule` to exact JSON Schema constraints (`minLength`, `maxLength`, `minimum`, `maximum`, `pattern`, `format`, `enum`, `minItems`, `maxItems`, `additionalProperties: false`).
-    3. Compile `replicator` and `bard` set fields into discriminated `oneOf` unions keyed by `"type": { "const": "<block_handle>" }`.
+    3. Compile `replicator` and `aesop` set fields into discriminated `oneOf` unions keyed by `"type": { "const": "<block_handle>" }`.
     4. Implement `generate_example_frontmatter_yaml(blueprint)` to include alongside MCP schema responses.
   - **Verification:** `cargo test -p stoke-core schema::json_schema` validates generated JSON Schemas using the `jsonschema` Rust crate against both valid and invalid sample entry payloads.
 
@@ -1259,7 +1259,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
   - **Depends on:** T0.4, R1.1, T1.7, T1.9
   - **Files:** `crates/stoke-core/src/augment/mod.rs`, `crates/stoke-core/src/augment/markdown.rs`, `crates/stoke-core/src/search/mod.rs`, `crates/stoke-core/src/search/sqlite_fts5.rs`
   - **Steps:**
-    1. Implement `Augmenter::augment_entry(&self, entry, depth, visited)` transforming: Markdown fields & `body_markdown` -> sanitized HTML via `pulldown-cmark` + `ammonia` (with heading IDs & Table of Contents extraction), `bard` -> rendered HTML + structured block list, `entries` -> hydrated related entry summaries (guarded by `visited: HashSet<String>` and `max_depth = 3`), `terms` -> hydrated `Term` objects, `asset` -> enriched `AssetRef` objects (path, alt, dimensions, focal point), plus computed helpers (`reading_time_minutes`, `excerpt`, `word_count`).
+    1. Implement `Augmenter::augment_entry(&self, entry, depth, visited)` transforming: Markdown fields & `body_markdown` -> sanitized HTML via `pulldown-cmark` + `ammonia` (with heading IDs & Table of Contents extraction), `aesop` -> rendered HTML + structured block list, `entries` -> hydrated related entry summaries (guarded by `visited: HashSet<String>` and `max_depth = 3`), `terms` -> hydrated `Term` objects, `asset` -> enriched `AssetRef` objects (path, alt, dimensions, focal point), plus computed helpers (`reading_time_minutes`, `excerpt`, `word_count`).
     2. Define `SearchIndex` trait (`index_entry`, `remove_entry`, `rebuild_all`, `search(query, collection, site, limit) -> Vec<SearchHit>`).
     3. Implement `SqliteFts5Search` syncing automatically via `StoreEvent` listener with BM25 ranking, `unicode61`/`porter` tokenizer config from `R1.1`, and `<mark>` highlighted snippets.
   - **Verification:** `cargo test -p stoke-core augment:: search::` verifies A↔B cyclic relation termination, Markdown-to-HTML + TOC generation, and FTS5 prefix + BM25 ranked search queries.
@@ -1310,7 +1310,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
   - **Files:** `crates/stoke-templates/src/filters.rs`, `crates/stoke-templates/src/functions.rs`
   - **Steps:**
     1. Register custom MiniJinja filters: `markdown` (renders Markdown to safe HTML), `date_format(fmt)`, `widont` (prevents typographic orphans), `truncate_words(n)`, `reading_time`, `slugify`, `absolute_url`, and `image(preset=..., w=..., h=..., fit=..., fm=...)` (returns signed `/img/...` URL).
-    2. Register global MiniJinja query functions bound to the current `Arc<ContentGraph>`: `collection(handle, sort=..., limit=..., page=..., where=...)`, `entry_by_id(id)`, `nav(handle)`, `taxonomy(handle)`, `global(handle)`, `picture(asset, preset=..., sizes=..., class=..., loading=...)` (emits responsive `<picture>` with AVIF + WebP `<source>`, fallback `<img>`, intrinsic `width`/`height`, and `alt`), and `render_blocks(blocks)` (safely dispatches each Replicator/Bard block to `templates/blocks/{type}.html`).
+    2. Register global MiniJinja query functions bound to the current `Arc<ContentGraph>`: `collection(handle, sort=..., limit=..., page=..., where=...)`, `entry_by_id(id)`, `nav(handle)`, `taxonomy(handle)`, `global(handle)`, `picture(asset, preset=..., sizes=..., class=..., loading=...)` (emits responsive `<picture>` with AVIF + WebP `<source>`, fallback `<img>`, intrinsic `width`/`height`, and `alt`), and `render_blocks(blocks)` (safely dispatches each Replicator/Aesop block to `templates/blocks/{type}.html`).
   - **Verification:** `cargo test -p stoke-templates filters:: functions::` renders fixture templates exercising every filter, `collection()`, `nav()`, `render_blocks()`, and responsive `picture()` HTML output.
 
 - [x] **T2.4 — Wire Catch-All Public Delivery Handler in Laravel Rust with Draft Preview Overlay**
@@ -1410,7 +1410,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
   - **Steps:**
     1. Implement `create_collection` and `create_blueprint` enforcing `mcp:schema`, `SafePath` validation, and immediate `ContentStore` reload.
     2. Implement `upsert_entry`, `delete_entry`, `upsert_global`, and `upsert_navigation` enforcing `mcp:write` (and `mcp:publish` when `status == "published"`). When `draft_only_policy` is enabled or `mcp:publish` is absent, automatically downgrade `status` to `in_review`/`draft`, set `policy_downgraded_to_draft: true`, and create an `editorial_reviews` record.
-    3. Accept convenience Markdown input on `bard` fields in `upsert_entry`, converting cleanly into valid `Vec<BardNode>` ProseMirror JSON.
+    3. Accept convenience Markdown input on `aesop` fields in `upsert_entry`, converting cleanly into valid `Vec<AesopNode>` ProseMirror JSON.
     4. Implement `scaffold_template` generating idiomatic MiniJinja HTML bound to a Blueprint's exact fields and running immediate `TemplateEngine::compile_check`.
   - **Verification:** `cargo test -p stoke-mcp tools::authoring` verifies valid creation, structured `BLUEPRINT_VALIDATION_FAILED` self-healing responses, backlink deletion guards, and draft-policy downgrading.
 
@@ -1469,17 +1469,17 @@ Every task below is scoped for a single focused coding-agent or engineer session
   - **Depends on:** T0.6
   - **Files:** `docs/research/R4.1_cp_frontend_architecture_spike.md`
   - **Steps:**
-    1. Prototype and verify bidirectional lossless serialization between TipTap v3 ProseMirror JSON (`ReactNodeViewRenderer` for inline `BardSet` blocks) and Rust `Vec<BardNode>`, and verify non-conflicting focus/keyboard handling when `@tiptap/suggestion` `/` slash menus open inside Radix Dialog/Sheet portals.
+    1. Prototype and verify bidirectional lossless serialization between TipTap v3 ProseMirror JSON (`ReactNodeViewRenderer` for inline `AesopSet` blocks) and Rust `Vec<AesopNode>`, and verify non-conflicting focus/keyboard handling when `@tiptap/suggestion` `/` slash menus open inside Radix Dialog/Sheet portals.
     2. Document exact Inertia v3 React hooks (`useForm`, `<Deferred>`, partial reload `only`, scroll preservation) paired with `laravel-rust`'s validation error bag shape and `react-hook-form` + `ajv` dynamic JSON Schema resolvers.
     3. Evaluate `@dnd-kit` projection logic vs `@atlaskit/pragmatic-drag-and-drop` for multi-level hierarchical trees (Navigation & Structured Page Trees) with WAI-ARIA keyboard announcements (`aria-live`).
     4. Document Ghost / Craft 5 editorial UX invariants to enforce across Phase 4: stacked Slideout z-index + unsaved-changes guard, 68ch distraction-free prose measure, and `Cmd+S` dirty-state tracking.
   - **Key Findings (`R4.1` Locked Decisions):**
-    - **TipTap v3 <-> `Vec<BardNode>`:** Emit one `BardNode::Prose` per top-level ProseMirror block node interleaved with `BardNode::Set` (`stokeSet` atom NodeView) and unwrap legacy `doc`-wrapped prose on decode (1:1 parity with `markdown_to_bard_nodes` and `data.body.2.values.<field>` error paths). Lock all `@tiptap/*` at `^3.35.1`; `StarterKit` v3 already bundles `Link` and `Underline`; import `BubbleMenu` from `@tiptap/react/menus`, `Placeholder` from `@tiptap/extensions`, and `TableKit` from `@tiptap/extension-table`; install `@floating-ui/dom` (replaces `tippy.js`); keep `shouldRerenderOnTransaction: false` + `useEditorState`; guard `getPos() === undefined` and pass `{ event }` `stopEvent` + `ignoreMutation: () => true` on `ReactNodeViewRenderer`.
+    - **TipTap v3 <-> `Vec<AesopNode>`:** Emit one `AesopNode::Prose` per top-level ProseMirror block node interleaved with `AesopNode::Set` (`stokeSet` atom NodeView) and unwrap legacy `doc`-wrapped prose on decode (1:1 parity with `markdown_to_aesop_nodes` and `data.body.2.values.<field>` error paths). Lock all `@tiptap/*` at `^3.35.1`; `StarterKit` v3 already bundles `Link` and `Underline`; import `BubbleMenu` from `@tiptap/react/menus`, `Placeholder` from `@tiptap/extensions`, and `TableKit` from `@tiptap/extension-table`; install `@floating-ui/dom` (replaces `tippy.js`); keep `shouldRerenderOnTransaction: false` + `useEditorState`; guard `getPos() === undefined` and pass `{ event }` `stopEvent` + `ignoreMutation: () => true` on `ReactNodeViewRenderer`.
     - **Radix Dialog/Sheet Portals:** Mount floating menus (`SlashCommandMenu`, `BubbleToolbar`, nested `Popover`/`Select`/`DropdownMenu`) inside `StudioPortalContext` rendered within `DialogContent`, add `data-stoke-floating-overlay` outside-event guards + `onMouseDown` selection preservation + 4-tier `Escape` chain, and verify single-instance `@radix-ui/react-dismissable-layer` / `@radix-ui/react-focus-scope`.
     - **Inertia v3 + Custom `Ajv2020` Resolver:** **Drop `@hookform/resolvers`** (hardcodes Draft-07 `new Ajv()` and fails on `stoke-core`'s Draft 2020-12 `$schema`, nullable union types, and 5 `x-stoke-*` keywords). Use Inertia `useForm` for fixed forms and `react-hook-form` + custom `createBlueprintAjvResolver` (`ajv/dist/2020` + `ajv-formats` + two-scope `ConditionExpr` visibility pruning) + `router.put` for Blueprint forms. Never name an Inertia prop `head`.
     - **Hierarchical Tree DnD:** Selected **unified `@dnd-kit`** (`@dnd-kit/core@^6.3.1` + `@dnd-kit/sortable@^10.0.0` + `@dnd-kit/utilities@^3.2.2`) with pure `treeDnd.ts` flattened projection (`removeChildrenOf` cycle prevention, subtree-height `maxDepth` clamping with `minDepth > maxDepth` abort guard) + WAI-ARIA `role="tree"` `Alt+Arrow` keyboard reducers & `aria-live` announcements.
     - **Ghost / Craft 5 Editorial UX:** `T0.6` already shipped core Layer 1–3 tokens in `resources/css/app.css`, `<head>` theme script, and `resources/js/lib/theme.ts`; enforce stacked `SlideoutDrawer` max depth `3` (`z-index: 50/51/55 + d*20`) with per-layer unsaved-changes guard, `68ch` (`--editor-prose-max`) prose measure, and LIFO `Cmd+S` `SaveScopeRegistry` + `beforeunload`/`router.on('before')` dirty guards.
-  - **Verification:** `docs/research/R4.1_cp_frontend_architecture_spike.md` contains verified TipTap <-> `BardNode` JSON fixtures, Radix focus-trap rules, and the chosen nested-tree DnD algorithm.
+  - **Verification:** `docs/research/R4.1_cp_frontend_architecture_spike.md` contains verified TipTap <-> `AesopNode` JSON fixtures, Radix focus-trap rules, and the chosen nested-tree DnD algorithm.
 
 - [x] **T4.1 — Implement Three-Layer Design Tokens (`@theme`, Light/Dark Modes, Typography & Motion)**
   - **Depends on:** T0.6, R4.1
@@ -1552,16 +1552,16 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Build `SlideoutStackContext.tsx` and `SlideoutDrawer.tsx` per `R4.1 §2.2 & §5.2` matching `frame:0p7l0g5tgw` & `frame:e4tn6n57td` (max nesting depth `3`, `24px` left offset per stacked layer with underlying layer dimmed, z-index ladder `50/51/55 + d*20`, inner `StudioPortalProvider` + `data-stoke-floating-overlay` outside-event guards + 4-tier `Escape` chain, per-layer unsaved-changes `AlertDialog`, and `Cmd+S` save priority `10 + depth`), allowing editors to click "Edit in Slideout" on any related `ElementChip` to fetch and save via JSON endpoint (`Accept: application/json`) without leaving the parent editor.
   - **Verification:** Vitest component tests cover all 15 field components (keyboard interaction, validation states, `SlugField` auto-sync/lock, and Slideout open/nested-stack/unsaved-guard/save cycle).
 
-- [x] **T4.8 — Build Ghost-Inspired TipTap Rich Text & Bard Block Editor (Slash Commands, Inline Sets, Drag-Drop Upload)**
+- [x] **T4.8 — Build Ghost-Inspired TipTap Rich Text & Aesop Block Editor (Slash Commands, Inline Sets, Drag-Drop Upload)**
   - **Depends on:** R4.1, T4.6, T4.7
-  - **Files:** `resources/js/lib/bardCodec.ts`, `resources/js/components/editor/BardEditor.tsx`, `resources/js/components/editor/SlashCommandMenu.tsx`, `resources/js/components/editor/BubbleToolbar.tsx`, `resources/js/components/editor/BardSetNodeView.tsx`, `resources/js/components/fields/BardField.tsx`
-  - **Paraframe Frames:** `frame:md5jaw9bkw` (Entry Editor: Bard block + slash menu), `frame:5tkgplaq8s` (Entry Editor: text selection toolbar)
+  - **Files:** `resources/js/lib/aesopCodec.ts`, `resources/js/components/editor/AesopEditor.tsx`, `resources/js/components/editor/SlashCommandMenu.tsx`, `resources/js/components/editor/BubbleToolbar.tsx`, `resources/js/components/editor/AesopSetNodeView.tsx`, `resources/js/components/fields/AesopField.tsx`
+  - **Paraframe Frames:** `frame:md5jaw9bkw` (Entry Editor: Aesop block + slash menu), `frame:5tkgplaq8s` (Entry Editor: text selection toolbar)
   - **Steps:**
-    1. Configure TipTap v3 (`@tiptap/*@^3.35.1` lockstep + `@floating-ui/dom` + `lowlight` + `ulid`, per `R4.1 §0 & §1.2`) with `StarterKit` (v3 bundles `Link` & `Underline`; disable `codeBlock`), `@tiptap/extension-image`, `TableKit` (`@tiptap/extension-table`), `Placeholder` (`@tiptap/extensions`), `CodeBlockLowlight`, `shouldRerenderOnTransaction: false`, and custom `stokeSet` (`atom: true`, `isolating: true`, `stopEvent` + `ignoreMutation: () => true`, `getPos()` `undefined` guard) backed by `ReactNodeViewRenderer` (`BardSetNodeView.tsx`) rendering Blueprint-allowed Block Schemas via `FieldRenderer` with nested error plumbing at `${fieldPath}.${bardIndex}.values.${handle}`.
+    1. Configure TipTap v3 (`@tiptap/*@^3.35.1` lockstep + `@floating-ui/dom` + `lowlight` + `ulid`, per `R4.1 §0 & §1.2`) with `StarterKit` (v3 bundles `Link` & `Underline`; disable `codeBlock`), `@tiptap/extension-image`, `TableKit` (`@tiptap/extension-table`), `Placeholder` (`@tiptap/extensions`), `CodeBlockLowlight`, `shouldRerenderOnTransaction: false`, and custom `stokeSet` (`atom: true`, `isolating: true`, `stopEvent` + `ignoreMutation: () => true`, `getPos()` `undefined` guard) backed by `ReactNodeViewRenderer` (`AesopSetNodeView.tsx`) rendering Blueprint-allowed Block Schemas via `FieldRenderer` with nested error plumbing at `${fieldPath}.${aesopIndex}.values.${handle}`.
     2. Build `SlashCommandMenu.tsx` (`/` trigger via `@tiptap/suggestion` + `@floating-ui/dom` mounted in `useStudioPortalContainer()` with `data-stoke-floating-overlay` and `onMouseDown` preventDefault per `R4.1 §2.2`, matching `frame:md5jaw9bkw`) with fuzzy search across prose formatting, images, tables, and Blueprint inline block sets.
     3. Build `BubbleToolbar.tsx` using `BubbleMenu` from `@tiptap/react/menus` + `useEditorState` floating cleanly over text selections (Bold, Italic, Code, Link, Heading level, matching `frame:5tkgplaq8s`).
     4. Support drag-and-drop & paste image uploads directly into the editor canvas (uploading to `/cp/assets/upload` with inline skeleton progress).
-    5. Implement `bardNodesToTiptapDoc` and `tiptapDocToBardNodes` in `resources/js/lib/bardCodec.ts` per `R4.1 §1.3–1.4` (one `BardNode::Prose` per top-level block, legacy `doc` unwrap, empty doc <-> `[]`).
+    5. Implement `aesopNodesToTiptapDoc` and `tiptapDocToAesopNodes` in `resources/js/lib/aesopCodec.ts` per `R4.1 §1.3–1.4` (one `AesopNode::Prose` per top-level block, legacy `doc` unwrap, empty doc <-> `[]`).
   - **Verification:** Vitest + JSDOM tests verify `R4.1 §1.4` Fixtures A–C lossless round-trip, slash-command insertion of an inline `callout` set (including inside a `SlideoutDrawer` portal), and bubble toolbar formatting commands.
 
 - [x] **T4.9 — Build Replicator Block Builder & Hierarchical Navigation/Page Tree Editor (`@dnd-kit`)**
@@ -1569,7 +1569,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
   - **Files:** `resources/js/lib/treeDnd.ts`, `resources/js/components/editor/ReplicatorBuilder.tsx`, `resources/js/components/fields/ReplicatorField.tsx`, `resources/js/components/editor/TreeBuilder.tsx`, `resources/js/pages/Navigations/Edit.tsx`, `src/http/handlers/cp/navigations.rs`
   - **Paraframe Frames:** `frame:xlnvbstl6m` (Pages: page builder), `frame:x2r5ryqpcs` (Main Navigation: dragging item), `frame:zg3jqx80rk` (Pages: structured tree)
   - **Steps:**
-    1. Build `ReplicatorBuilder.tsx` (matching `frame:xlnvbstl6m`) with `@dnd-kit/sortable` supporting smooth vertical drag reordering (`<DragOverlay>` in `useStudioPortalContainer()`), keyboard drag accessibility + `aria-live` announcements, between-block `+ Add Block` popover listing allowed `blocks/` schemas, collapse/expand individual or all blocks, duplicate block, and enable/disable toggle (preserving flattened `ReplicatorBlock` wire shape vs nested `BardNode::Set.values`, per `R4.1 §1.1`).
+    1. Build `ReplicatorBuilder.tsx` (matching `frame:xlnvbstl6m`) with `@dnd-kit/sortable` supporting smooth vertical drag reordering (`<DragOverlay>` in `useStudioPortalContainer()`), keyboard drag accessibility + `aria-live` announcements, between-block `+ Add Block` popover listing allowed `blocks/` schemas, collapse/expand individual or all blocks, duplicate block, and enable/disable toggle (preserving flattened `ReplicatorBlock` wire shape vs nested `AesopNode::Set.values`, per `R4.1 §1.1`).
     2. Implement `resources/js/lib/treeDnd.ts` and `TreeBuilder.tsx` (matching `frame:x2r5ryqpcs` & `frame:zg3jqx80rk`) using the unified `@dnd-kit` flattened-tree projection algorithm locked in `R4.1 §4.4–4.5` (`flattenTree`, `removeChildrenOf` cycle guard, `getSubtreeHeight` + `minDepth > maxDepth` drop-abort guard, `buildTree`, `MeasuringStrategy.Always`, plus WAI-ARIA `role="tree"` `Alt+Arrow` keyboard reducers & `aria-live` announcements) for both **Navigation Menus** (`content/trees/navigations/*.yaml`) and **Structured Collection Page Trees** (`content/trees/collections/*.yaml`).
     3. Wire `PUT /cp/navigations/{handle}` and `PUT /cp/collections/{handle}/tree` to atomically update tree YAML files and recompute nested entry URIs.
   - **Verification:** `cargo test --test cp_trees` verifies saving nested navigation & page trees updates entry URIs accurately; Vitest tests `treeDnd.ts` projection/cycle/maxDepth clamping + keyboard reducers and Replicator block add/reorder/duplicate/disable transitions.
@@ -1701,7 +1701,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
   - **Depends on:** R6.1, T2.6, T3.6, T4.3, T5.6
   - **Files:** `tests/integration/security_suite.rs`, `src/http/middleware/security_headers.rs`
   - **Steps:**
-    1. Write automated negative security tests covering every threat vector from `R6.1`: path traversal (`../../.env`, symlink escapes, null bytes) across `SafePath`, MCP tools, asset uploads, and template names; XSS payloads inside Markdown, Bard JSON, MiniJinja variables, SVG uploads, and JSON-LD script blocks (`</script>` escaping); SSRF rejection in `WebhookDispatcher` (blocking `127.0.0.0/8`, `10.0.0.0/8`, `169.254.169.254`, `::1`); CSRF enforcement on `/cp/*` vs `Origin` DNS-rebinding defense on `/mcp`; YAML anchor bombs; HMAC signature tampering and oversized dimension/pixel-bomb DoS on `/img/*`; MIME spoofing; MCP PAT scope escalation and revoked-token rejection; and Git staging blocklist enforcement.
+    1. Write automated negative security tests covering every threat vector from `R6.1`: path traversal (`../../.env`, symlink escapes, null bytes) across `SafePath`, MCP tools, asset uploads, and template names; XSS payloads inside Markdown, Aesop JSON, MiniJinja variables, SVG uploads, and JSON-LD script blocks (`</script>` escaping); SSRF rejection in `WebhookDispatcher` (blocking `127.0.0.0/8`, `10.0.0.0/8`, `169.254.169.254`, `::1`); CSRF enforcement on `/cp/*` vs `Origin` DNS-rebinding defense on `/mcp`; YAML anchor bombs; HMAC signature tampering and oversized dimension/pixel-bomb DoS on `/img/*`; MIME spoofing; MCP PAT scope escalation and revoked-token rejection; and Git staging blocklist enforcement.
     2. Add strict security headers middleware (`X-Content-Type-Options: nosniff`, `Referrer-Policy`, `X-Frame-Options: SAMEORIGIN`, CSP with nonce on CP).
   - **Verification:** `cargo test --test security_suite` passes 100% of adversarial test cases with zero regressions.
 

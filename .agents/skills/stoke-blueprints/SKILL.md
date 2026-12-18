@@ -23,8 +23,8 @@ Blueprints compile deterministically into **JSON Schema Draft 2020-12** at runti
 - **YAML 1.2 safety:** `serde-saphyr` rejects duplicate keys, merge keys (`<<`), anchors/aliases (`&`/`*`), unknown top-level/field keys (`deny_unknown_fields`), and files over 1 MiB.
 - **Section placement:** `placement` is `main` (default) or `sidebar`.
 - **CP field `width`:** Must be one of `25`, `33`, `50`, `66`, `75`, or `100` (default `100`).
-- **Reserved block handles:** Global block schemas under `blocks/` **cannot** declare top-level fields named `id`, `type`, or `enabled` (reserved by the Replicator/Bard block envelope).
-- **Depth caps:** Maximum fieldset `import:` depth is `8`; maximum container nesting depth across `group`/`replicator`/`bard` is `8`. Circular fieldset imports and circular block references fail load; diamond DAGs are allowed.
+- **Reserved block handles:** Global block schemas under `blocks/` **cannot** declare top-level fields named `id`, `type`, or `enabled` (reserved by the Replicator/Aesop block envelope).
+- **Depth caps:** Maximum fieldset `import:` depth is `8`; maximum container nesting depth across `group`/`replicator`/`aesop` is `8`. Circular fieldset imports and circular block references fail load; diamond DAGs are allowed.
 
 ## All 18 Native Fieldtypes
 
@@ -33,7 +33,7 @@ Blueprints compile deterministically into **JSON Schema Draft 2020-12** at runti
 | `text` | Single-line string | — |
 | `textarea` | Multi-line string | — |
 | `markdown` | Raw Markdown string | — |
-| `bard` | ProseMirror JSON + inline `Set` blocks (`Vec<BardNode>`) | `sets: [block_handle, ...]`, `allow_markdown_input: bool` (default `true`) |
+| `aesop` | ProseMirror JSON + inline `Set` blocks (`Vec<AesopNode>`) | `sets: [block_handle, ...]`, `allow_markdown_input: bool` (default `true`) |
 | `replicator` | Ordered array of modular blocks (`Vec<ReplicatorBlock>`) | `blocks: [block_handle, ...]`, `min_items`, `max_items` |
 | `slug` | URL slug (`^[a-z0-9]+(?:-[a-z0-9]+)*$`) | — |
 | `number` | Float or integer | `integer: bool`, `step: number` |
@@ -76,7 +76,7 @@ Operators (externally tagged snake_case):
 - `in: { field, values: [...] }`
 - `all: { conditions: [...] }` / `any: { conditions: [...] }` / `not: <expr>`
 
-**Two-scope resolution:** Inside `group`, `replicator`, or `bard` sets, field paths resolve relative to the enclosing local object; prefix with `root.<path>` to inspect top-level entry fields. When a fieldset is imported with `prefix: seo_`, Stoke automatically rewrites scope-relative condition paths (e.g., `noindex` -> `seo_noindex`) while preserving `root.*` paths.
+**Two-scope resolution:** Inside `group`, `replicator`, or `aesop` sets, field paths resolve relative to the enclosing local object; prefix with `root.<path>` to inspect top-level entry fields. When a fieldset is imported with `prefix: seo_`, Stoke automatically rewrites scope-relative condition paths (e.g., `noindex` -> `seo_noindex`) while preserving `root.*` paths.
 
 ## Canonical Verified Examples
 
