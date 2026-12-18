@@ -884,7 +884,7 @@ Calm, tactile editorial clarity inspired by Linear's spatial precision, Craft 5'
   --p-ember-400: #F07542;
 
   /* Functional Status & AI Spectrum */
-  --p-emerald-600: #059669;
+  --p-emerald-600: #047857; /* 5.48:1 contrast on white (synced with resources/css/app.css) */
   --p-emerald-400: #34D399;
   --p-amber-600: #B45309;
   --p-amber-400: #FBBF24;
@@ -934,7 +934,7 @@ Calm, tactile editorial clarity inspired by Linear's spatial precision, Craft 5'
   --status-published: var(--p-emerald-600);
   --status-draft: var(--p-amber-600);
   --status-scheduled: var(--p-indigo-600);
-  --status-review: var(--p-violet-600);
+  --status-review: var(--p-amber-600); /* Amber + eye icon; Violet reserved strictly for AI/MCP */
   --status-danger: var(--p-crimson-600);
   --status-ai: var(--p-violet-600);
 
@@ -969,7 +969,7 @@ Calm, tactile editorial clarity inspired by Linear's spatial precision, Craft 5'
   --status-published: var(--p-emerald-400);
   --status-draft: var(--p-amber-400);
   --status-scheduled: var(--p-indigo-400);
-  --status-review: var(--p-violet-400);
+  --status-review: var(--p-amber-400); /* Amber + eye icon; Violet reserved strictly for AI/MCP */
   --status-danger: var(--p-crimson-400);
   --status-ai: var(--p-violet-400);
 
@@ -1461,6 +1461,9 @@ Every task below is scoped for a single focused coding-agent or engineer session
 
 ### Phase 4: Control Panel Design System & Authoring MVP (12 Tasks: 1 Research + 11 Build)
 
+> **Paraframe Visual Source of Truth:** Board **`Stoke`** (`board_id: 01ma4hp9c1xcnp1pqp8j3hbcac`, 41 ready frames + locked Design Guide). Before building any UI task below, call `paraframe::get_instructions`, `paraframe::get_design_guide(board_id="01ma4hp9c1xcnp1pqp8j3hbcac")`, and `paraframe::get_frame_guide(frames=[...])` + `get_frame_screenshot` for the task's listed frames. Build using Stoke's real React 19 + Inertia v3 + `shadcn/ui` + 3-layer token stack (never copy raw mockup HTML), then compare rendered screens at `1440×900` (and `390×844` for mobile frames) region-by-region against the Paraframe screenshots.
+> **Locked Design Guide Alignments:** `In Review` uses amber + eye icon (Violet `#6D5CE7`/`#9A8DF7` is reserved strictly for AI/MCP); Published light emerald `#047857`; primary actions always Ember; confirm dialogs `480px` wide / `12px` radius / dimmed backdrop (no blur); stacked slideouts offset `24px` left per layer (max 3 deep); below `1024px` (`lg`), rail -> slide-in drawer, meta inspector -> "Details" bottom sheet, tables -> stacked rows.
+
 - [x] **R4.1 — [Research] Spike TipTap v3 React NodeViews, Radix Focus-Trapping, Tree DnD & Inertia v3 Form Protocol**
   - **Depends on:** T0.6
   - **Files:** `docs/research/R4.1_cp_frontend_architecture_spike.md`
@@ -1480,74 +1483,82 @@ Every task below is scoped for a single focused coding-agent or engineer session
 - [ ] **T4.1 — Implement Three-Layer Design Tokens (`@theme`, Light/Dark Modes, Typography & Motion)**
   - **Depends on:** T0.6, R4.1
   - **Files:** `resources/css/app.css`, `resources/js/hooks/useTheme.ts`, `resources/js/lib/theme.ts`, `resources/views/app.html`
+  - **Paraframe Frames:** Board Design Guide (`01ma4hp9c1xcnp1pqp8j3hbcac`), `frame:30vaiwd420` (Dashboard placeholder light), `frame:wzwvtnna5m` (Dashboard placeholder dark)
   - **Steps:**
-    1. Audit and complete the Layer 1 (Primitive), Layer 2 (Semantic Light + Dark), and Layer 3 (Component + Tailwind v4 `@theme inline`) token stylesheet in `resources/css/app.css` (building on the baseline already shipped in `T0.6` per `R4.1 §5.1`, avoiding duplication).
+    1. Audit and complete the Layer 1 (Primitive), Layer 2 (Semantic Light + Dark), and Layer 3 (Component + Tailwind v4 `@theme inline`) token stylesheet in `resources/css/app.css` (building on the baseline already shipped in `T0.6` per `R4.1 §5.1`, updating `--status-review` to amber so Violet stays AI/MCP-only and preserving `#047857` light published emerald).
     2. Inject server-rendered dynamic brand accent override from `config/stoke.yaml` (`--p-ember-600` / `--accent-primary` / `--fg-on-accent`) via inline `<style nonce="{{ csp_nonce() }}">` in `resources/views/app.html` so white-label branding paints on first byte with zero JS flash.
     3. Self-host or bundle `Inter` and `JetBrains Mono` WOFF2 fonts (`@fontsource-variable/inter`, `@fontsource-variable/jetbrains-mono` or `public/fonts/`), expose `resources/js/hooks/useTheme.ts` (`light` | `dark` | `system`, consolidating `resources/js/lib/theme.ts`), and verify the `<head>` zero-FOUT theme script.
   - **Verification:** `npm run build && npx tsc --noEmit` passes; Vitest/unit check confirms no hardcoded hex colors in CP components and WCAG AA (`>= 4.5:1`) contrast ratios on primary buttons in both themes.
 
 - [ ] **T4.2 — Install & Configure `shadcn/ui` Primitives, Iconography & Core Studio Layout Shell**
   - **Depends on:** T4.1, R4.1
-  - **Files:** `components.json`, `resources/js/lib/utils.ts`, `resources/js/components/studio/StudioPortalContext.tsx`, `resources/js/components/ui/*` (`button.tsx`, `input.tsx`, `textarea.tsx`, `badge.tsx`, `dialog.tsx`, `alert-dialog.tsx`, `sheet.tsx`, `popover.tsx`, `dropdown-menu.tsx`, `tabs.tsx`, `select.tsx`, `switch.tsx`, `checkbox.tsx`, `tooltip.tsx`, `scroll-area.tsx`, `separator.tsx`, `table.tsx`, `command.tsx`), `resources/js/layouts/StudioLayout.tsx`, `resources/js/layouts/AuthLayout.tsx`
+  - **Files:** `components.json`, `resources/js/lib/utils.ts`, `resources/js/components/studio/StudioPortalContext.tsx`, `resources/js/components/ui/*` (`button.tsx`, `input.tsx`, `textarea.tsx`, `badge.tsx`, `dialog.tsx`, `alert-dialog.tsx`, `sheet.tsx`, `popover.tsx`, `dropdown-menu.tsx`, `tabs.tsx`, `select.tsx`, `switch.tsx`, `checkbox.tsx`, `tooltip.tsx`, `scroll-area.tsx`, `separator.tsx`, `table.tsx`, `command.tsx`), `resources/js/layouts/StudioLayout.tsx`, `resources/js/layouts/AuthLayout.tsx`, `resources/js/pages/Dashboard.tsx`
+  - **Paraframe Frames:** `frame:tviegys4kj` (Home: overview), `frame:ivpbjb3yda` (Mobile: navigation drawer open, 390×844)
   - **Steps:**
-    1. Initialize `shadcn/ui` pointing to `resources/js/components/ui` mapped strictly to our semantic Tailwind v4 tokens (`bg-surface`, `text-ink`, `border-border`, `bg-accent`). Implement `StudioPortalContext.tsx` per `R4.1 §2.2` so `Popover`, `Select`, `DropdownMenu`, and `Tooltip` portals default to `useStudioPortalContainer()`, and verify single-instance `@radix-ui/react-dismissable-layer` / `@radix-ui/react-focus-scope` resolution in `npm ls`.
-    2. Build `StudioLayout.tsx` featuring the collapsible 248px (`--sidebar-width`) left Studio Rail (Collections, Taxonomies, Navigations, Globals, Assets, Blueprints, Git, AI/MCP Inbox, Settings), 52px (`--topbar-height`) sticky top bar (Breadcrumbs, Site Switcher, `Cmd+K` button, User menu, Theme toggle), and `sonner` toast host respecting the `R4.1 §5.2` z-index ladder.
-    3. Add responsive mobile drawer behavior below `lg` breakpoint.
+    1. Initialize `shadcn/ui` pointing to `resources/js/components/ui` mapped strictly to our semantic Tailwind v4 tokens (`bg-surface`, `text-ink`, `border-border`, `bg-accent`, `480px` / `12px` radius confirm dialogs with dimmed backdrop and no blur, 2px Ember focus ring with 2px offset). Implement `StudioPortalContext.tsx` per `R4.1 §2.2` so `Popover`, `Select`, `DropdownMenu`, and `Tooltip` portals default to `useStudioPortalContainer()`, and verify single-instance `@radix-ui/react-dismissable-layer` / `@radix-ui/react-focus-scope` resolution in `npm ls`.
+    2. Build `StudioLayout.tsx` featuring the collapsible 248px (`--sidebar-width`) left Studio Rail (Collections, Taxonomies, Navigations, Globals, Assets, Blueprints, Git, AI/MCP Inbox, Settings + footer sync pill), 52px (`--topbar-height`) sticky top bar (Breadcrumbs, Site Switcher, `Cmd+K` button, User menu, Theme toggle), `Dashboard.tsx` overview matching `frame:tviegys4kj`, and `sonner` toast host respecting the `R4.1 §5.2` z-index ladder.
+    3. Add responsive mobile slide-in navigation drawer below `1024px` (`lg`) matching `frame:ivpbjb3yda`.
   - **Verification:** `npx tsc --noEmit && npm run build` succeeds; Vitest smoke test renders `StudioLayout` in both light and dark modes with zero accessibility warnings.
 
 - [ ] **T4.3 — Implement Control Panel Authentication, Role/Permission Guards & Inertia Shared Props**
   - **Depends on:** T0.4, T4.2
-  - **Files:** `src/http/middleware/require_permission.rs`, `src/http/handlers/cp/auth.rs`, `src/http/handlers/cp/shared.rs`, `resources/js/pages/Auth/Login.tsx`, `resources/js/types/inertia.d.ts`
+  - **Files:** `src/http/middleware/require_permission.rs`, `src/http/handlers/cp/auth.rs`, `src/http/handlers/cp/shared.rs`, `resources/js/pages/Auth/Login.tsx`, `resources/js/pages/Auth/Setup.tsx`, `resources/js/pages/Errors/Forbidden.tsx`, `resources/js/types/inertia.d.ts`
+  - **Paraframe Frames:** `frame:cie9v3b3je` (Sign in: light), `frame:z4z0csskqi` (Sign in: wrong password), `frame:al6v6pa7k2` (First-run setup: create admin), `frame:hl73lfm6qf` (Forbidden: 403)
   - **Steps:**
-    1. Implement CP login, logout, and first-run admin setup screen (`POST /cp/login`, `POST /cp/logout`, `stoke user:create --super` CLI) using Inertia `useForm` (`R4.1 §3.1`).
+    1. Implement CP login, logout, and first-run admin setup screen (`POST /cp/login`, `POST /cp/logout`, `GET/POST /cp/setup`, `stoke user:create --super` CLI) using Inertia `useForm` (`R4.1 §3.1`), matching the centered card layouts, lockout/error states, password show/hide toggle, and strength meter in the Paraframe frames.
     2. Configure `inertia::Middleware` to share typed global props on every `/cp/*` request (extending `resources/js/types/inertia.d.ts`, never naming any prop `head`): `brand`, `auth.user` (id, name, email, permissions), `nav.collections`, `nav.taxonomies`, `nav.globals`, `sites`, `activeSite`, `flash` toasts, and `aiPendingCount`.
-    3. Implement `RequirePermission` route middleware enforcing collection/blueprint/asset/settings RBAC rules with clean 403 Inertia error pages.
+    3. Implement `RequirePermission` route middleware enforcing collection/blueprint/asset/settings RBAC rules with a clean 403 Inertia error page (`Errors/Forbidden.tsx` matching `frame:hl73lfm6qf`).
   - **Verification:** `cargo test --test cp_auth` verifies unauthenticated redirect to `/cp/login`, successful login + session cookie, and 403 enforcement for non-privileged roles.
 
 - [ ] **T4.4 — Build Command Palette (`Cmd+K`), Global Search Endpoint & Keyboard Shortcut Registry**
   - **Depends on:** T1.10, T4.2, T4.3
   - **Files:** `src/http/handlers/cp/search.rs`, `resources/js/components/studio/CommandPalette.tsx`, `resources/js/hooks/useHotkeys.ts`
+  - **Paraframe Frames:** `frame:w2za92zq36` (Command palette: open)
   - **Steps:**
     1. Add `GET /cp/api/search?q=...` powered by `SqliteFts5Search` returning grouped instant results (Entries, Collections, Blueprints, Assets, Quick Actions) in <15ms.
-    2. Build `CommandPalette.tsx` (`z-[130]` per `R4.1 §5.2`) using `cmdk` triggered by `Cmd+K` / `Ctrl+K` with keyboard navigation, recent items, "Create new [Collection]" actions, and quick navigation.
+    2. Build `CommandPalette.tsx` (`z-[130]` per `R4.1 §5.2`, matching `frame:w2za92zq36`) using `cmdk` triggered by `Cmd+K` / `Ctrl+K` with keyboard navigation, recent items, "Create new [Collection]" actions, and quick navigation.
     3. Implement `useHotkeys` including the LIFO `SaveScopeRegistry` (`R4.1 §5.4`, so `Cmd+S` always calls `preventDefault()` and dispatches strictly to the highest-priority open `SlideoutDrawer` or main editor) alongside `Cmd+Shift+P` (toggle preview), `Cmd+\` (toggle inspector), and `G then C` (collections).
   - **Verification:** Vitest tests verify `Cmd+K` opening, debounced search rendering, keyboard Enter navigation, and `Cmd+S` LIFO scope dispatch; `cargo test --test cp_search` validates `/cp/api/search` auth and response speed.
 
 - [ ] **T4.5 — Build Collection & Taxonomy Data Tables (`@tanstack/react-table`, Search, Filter, Sort, Bulk Actions)**
   - **Depends on:** T1.9, T4.3
   - **Files:** `src/http/handlers/cp/entries.rs`, `src/http/handlers/cp/taxonomies.rs`, `resources/js/pages/Entries/Index.tsx`, `resources/js/pages/Taxonomies/Index.tsx`, `resources/js/components/studio/DataTable.tsx`, `resources/js/components/studio/StatusChip.tsx`
+  - **Paraframe Frames:** `frame:h1pbrhercc` (Articles: 2 selected), `frame:0xc39yyjq9` (Articles: dark), `frame:t4xyd8cb6u` (Articles: no results), `frame:nxjwh9dlsu` (Newsletters: empty collection), `frame:vlfusm5nsn` (Articles: delete confirm), `frame:mnb9dpq99o` (Articles: mobile, 390×844), `frame:783sqr249r` (Tags: taxonomy terms)
   - **Steps:**
     1. Implement `GET /cp/collections/{handle}` and `GET /cp/taxonomies/{handle}` returning paginated entries/terms via `EntryQuery` + Inertia partial reload support (`only: ['entries', 'filters']`) for search, status filter, blueprint filter, sort column/dir, and page.
-    2. Implement `POST /cp/collections/{handle}/bulk` supporting bulk publish, unpublish (draft), and delete (with backlink warning summary).
-    3. Build `DataTable.tsx` on `@tanstack/react-table` with compact 36px (`--row-height-compact`) density, sticky bulk-action bar (`z-35`), Craft-inspired `StatusChip` (Published/Draft/In Review/Scheduled + AI badge when last edited via MCP), and instant search/filter query syncing via Inertia `router.get(..., { only: ['entries', 'filters'], preserveState: true, preserveScroll: true, replace: true })`.
+    2. Implement `POST /cp/collections/{handle}/bulk` supporting bulk publish, unpublish (draft), and delete (with backlink warning summary + `480px` confirmation dialog matching `frame:vlfusm5nsn`).
+    3. Build `DataTable.tsx` on `@tanstack/react-table` with compact 36px (`--row-height-compact`) density (stacked rows on mobile `<1024px` matching `frame:mnb9dpq99o`), clean empty & no-results states (`frame:nxjwh9dlsu`, `frame:t4xyd8cb6u`), sticky bulk-action bar (`z-35`), Craft-inspired `StatusChip` (always icon/dot + label: Published emerald check-circle, Draft amber dashed-circle, In Review amber eye, Scheduled indigo clock, plus Violet `MCP Draft` pill when last edited via MCP), and instant search/filter query syncing via Inertia `router.get(..., { only: ['entries', 'filters'], preserveState: true, preserveScroll: true, replace: true })`.
   - **Verification:** `cargo test --test cp_entries_index` tests pagination, filtering, and bulk status updates; `npm run build` compiles with zero type errors.
 
 - [ ] **T4.6 — Build Dynamic Blueprint-to-Form Renderer (Sections/Tabs, Conditional `show_when`, Error Mapping)**
   - **Depends on:** R4.1, T1.3, T1.4, T4.2
   - **Files:** `resources/js/types/blueprint.ts`, `resources/js/lib/conditions.ts`, `resources/js/lib/blueprintResolver.ts`, `resources/js/components/fields/BlueprintForm.tsx`, `resources/js/components/fields/FieldRenderer.tsx`, `resources/js/pages/Entries/Edit.tsx`
+  - **Paraframe Frames:** `frame:8b0s8m1xx1` (Entry Editor: focus mode), `frame:dgj56fw6qs` (Entry Editor: validation errors), `frame:f5i469orqq` (Entry Editor: SEO tab), `frame:mi2f83c8z3` (Entry Editor: leave with unsaved changes), `frame:av7yt46j02` (Entry Editor: mobile, Details sheet, 390×844)
   - **Steps:**
     1. Mirror Rust's `ConditionExpr::evaluate_in` (all 7 variants, two-scope `root` vs `local`, strict non-coercive `isTruthy` where `"0"` and `"false"` are `true`) in `resources/js/lib/conditions.ts` per `R4.1 §3.5`.
-    2. Build `BlueprintForm.tsx` rendering Main sections as clean horizontal Tabs (with per-tab error count badges when >1 section) and Sidebar sections in the collapsible 336px (`--inspector-width`) right Meta Inspector drawer, respecting each field's `width` (`25`/`33`/`50`/`66`/`75`/`100`) on a 12-column grid.
+    2. Build `BlueprintForm.tsx` rendering Main sections as clean horizontal Tabs (with per-tab error count badges when >1 section, matching `frame:dgj56fw6qs` & `frame:f5i469orqq`) and Sidebar sections in the collapsible 336px (`--inspector-width`) right Meta Inspector drawer (and bottom "Details" sheet below `1024px` matching `frame:av7yt46j02`), respecting each field's `width` (`25`/`33`/`50`/`66`/`75`/`100`) on a 12-column grid.
     3. Implement `createBlueprintAjvResolver` in `resources/js/lib/blueprintResolver.ts` directly on `ajv/dist/2020` + `ajv-formats` (**without** `@hookform/resolvers`, per `R4.1 §3.2–3.3`: `allowUnionTypes: true`, `strictTypes: false`, explicit `ajv.addKeyword` for the 5 `x-stoke-*` keywords, recursive hidden-field pruning, cleared optional `"" -> null` normalization, and `x-stoke-conditional-required` checks), submitting via Inertia `router.put(..., { preserveScroll: true, preserveState: true })` and hydrating dot-path server errors (`data.blocks.1.cta_url`, `data.body.2.values.heading`) via `applyServerErrorsToForm`.
-    4. Implement the Ghost-inspired `68ch` (`--editor-prose-max`) editorial canvas with borderless display `title` textarea (`Enter` focuses first content field), sticky save bar with dirty-state indicator, `Cmd+S` `SaveScopeRegistry` registration, and dual `beforeunload` + `router.on('before')` unsaved-changes guards (`R4.1 §5.3–5.4`).
+    4. Implement the Ghost-inspired `68ch` (`--editor-prose-max`) editorial canvas with focus mode (`frame:8b0s8m1xx1`), borderless display `title` textarea (`Enter` focuses first content field), sticky save bar with dirty-state indicator, `Cmd+S` `SaveScopeRegistry` registration, and dual `beforeunload` + `router.on('before')` unsaved-changes confirmation dialog (`frame:mi2f83c8z3`, `R4.1 §5.3–5.4`).
   - **Verification:** Vitest unit tests verify conditional field visibility toggling (including two-scope `root.*` & strict truthiness), Draft 2020-12 `Ajv2020` resolver with `x-stoke-*` keywords, 12-column width grid rendering, and nested server error display on exact fields.
 
 - [ ] **T4.7 — Implement Core Scalar & Relational Field Components (Element Cards, Chips & Slideout Editor)**
   - **Depends on:** T4.6
   - **Files:** `resources/js/components/fields/TextField.tsx`, `resources/js/components/fields/TextareaField.tsx`, `resources/js/components/fields/MarkdownField.tsx`, `resources/js/components/fields/SlugField.tsx`, `resources/js/components/fields/NumberField.tsx`, `resources/js/components/fields/ToggleField.tsx`, `resources/js/components/fields/SelectField.tsx`, `resources/js/components/fields/CheckboxesField.tsx`, `resources/js/components/fields/DateField.tsx`, `resources/js/components/fields/LinkField.tsx`, `resources/js/components/fields/CodeField.tsx`, `resources/js/components/fields/ColorField.tsx`, `resources/js/components/fields/GroupField.tsx`, `resources/js/components/fields/EntriesRelationField.tsx`, `resources/js/components/fields/TermsRelationField.tsx`, `resources/js/components/studio/ElementCard.tsx`, `resources/js/components/studio/ElementChip.tsx`, `resources/js/components/studio/SlideoutStackContext.tsx`, `resources/js/components/studio/SlideoutDrawer.tsx`
+  - **Paraframe Frames:** `frame:0p7l0g5tgw` (Entry Editor: Author slideout, dark), `frame:e4tn6n57td` (Entry Editor: stacked slideouts)
   - **Steps:**
     1. Build all 15 non-block/non-asset field components adhering strictly to our 1:1 Fieldtype-to-UI mapping in Section 5 and consuming only Layer 2/3 CSS tokens.
     2. Build Craft 5-inspired `ElementChip` (colored icon badge + status dot + title + quick menu) and `ElementCard` (thumbnail + title + slug + excerpt) used by `EntriesRelationField` and `TermsRelationField`.
-    3. Build `SlideoutStackContext.tsx` and `SlideoutDrawer.tsx` per `R4.1 §2.2 & §5.2` (max nesting depth `3`, z-index ladder `50/51/55 + d*20`, inner `StudioPortalProvider` + `data-stoke-floating-overlay` outside-event guards + 4-tier `Escape` chain, per-layer unsaved-changes `AlertDialog`, and `Cmd+S` save priority `10 + depth`), allowing editors to click "Edit in Slideout" on any related `ElementChip` to fetch and save via JSON endpoint (`Accept: application/json`) without leaving the parent editor.
+    3. Build `SlideoutStackContext.tsx` and `SlideoutDrawer.tsx` per `R4.1 §2.2 & §5.2` matching `frame:0p7l0g5tgw` & `frame:e4tn6n57td` (max nesting depth `3`, `24px` left offset per stacked layer with underlying layer dimmed, z-index ladder `50/51/55 + d*20`, inner `StudioPortalProvider` + `data-stoke-floating-overlay` outside-event guards + 4-tier `Escape` chain, per-layer unsaved-changes `AlertDialog`, and `Cmd+S` save priority `10 + depth`), allowing editors to click "Edit in Slideout" on any related `ElementChip` to fetch and save via JSON endpoint (`Accept: application/json`) without leaving the parent editor.
   - **Verification:** Vitest component tests cover all 15 field components (keyboard interaction, validation states, `SlugField` auto-sync/lock, and Slideout open/nested-stack/unsaved-guard/save cycle).
 
 - [ ] **T4.8 — Build Ghost-Inspired TipTap Rich Text & Bard Block Editor (Slash Commands, Inline Sets, Drag-Drop Upload)**
   - **Depends on:** R4.1, T4.6, T4.7
   - **Files:** `resources/js/lib/bardCodec.ts`, `resources/js/components/editor/BardEditor.tsx`, `resources/js/components/editor/SlashCommandMenu.tsx`, `resources/js/components/editor/BubbleToolbar.tsx`, `resources/js/components/editor/BardSetNodeView.tsx`, `resources/js/components/fields/BardField.tsx`
+  - **Paraframe Frames:** `frame:md5jaw9bkw` (Entry Editor: Bard block + slash menu), `frame:5tkgplaq8s` (Entry Editor: text selection toolbar)
   - **Steps:**
     1. Configure TipTap v3 (`@tiptap/*@^3.35.1` lockstep + `@floating-ui/dom` + `lowlight` + `ulid`, per `R4.1 §0 & §1.2`) with `StarterKit` (v3 bundles `Link` & `Underline`; disable `codeBlock`), `@tiptap/extension-image`, `TableKit` (`@tiptap/extension-table`), `Placeholder` (`@tiptap/extensions`), `CodeBlockLowlight`, `shouldRerenderOnTransaction: false`, and custom `stokeSet` (`atom: true`, `isolating: true`, `stopEvent` + `ignoreMutation: () => true`, `getPos()` `undefined` guard) backed by `ReactNodeViewRenderer` (`BardSetNodeView.tsx`) rendering Blueprint-allowed Block Schemas via `FieldRenderer` with nested error plumbing at `${fieldPath}.${bardIndex}.values.${handle}`.
-    2. Build `SlashCommandMenu.tsx` (`/` trigger via `@tiptap/suggestion` + `@floating-ui/dom` mounted in `useStudioPortalContainer()` with `data-stoke-floating-overlay` and `onMouseDown` preventDefault per `R4.1 §2.2`) with fuzzy search across prose formatting, images, tables, and Blueprint inline block sets.
-    3. Build `BubbleToolbar.tsx` using `BubbleMenu` from `@tiptap/react/menus` + `useEditorState` floating cleanly over text selections (Bold, Italic, Code, Link, Heading level).
+    2. Build `SlashCommandMenu.tsx` (`/` trigger via `@tiptap/suggestion` + `@floating-ui/dom` mounted in `useStudioPortalContainer()` with `data-stoke-floating-overlay` and `onMouseDown` preventDefault per `R4.1 §2.2`, matching `frame:md5jaw9bkw`) with fuzzy search across prose formatting, images, tables, and Blueprint inline block sets.
+    3. Build `BubbleToolbar.tsx` using `BubbleMenu` from `@tiptap/react/menus` + `useEditorState` floating cleanly over text selections (Bold, Italic, Code, Link, Heading level, matching `frame:5tkgplaq8s`).
     4. Support drag-and-drop & paste image uploads directly into the editor canvas (uploading to `/cp/assets/upload` with inline skeleton progress).
     5. Implement `bardNodesToTiptapDoc` and `tiptapDocToBardNodes` in `resources/js/lib/bardCodec.ts` per `R4.1 §1.3–1.4` (one `BardNode::Prose` per top-level block, legacy `doc` unwrap, empty doc <-> `[]`).
   - **Verification:** Vitest + JSDOM tests verify `R4.1 §1.4` Fixtures A–C lossless round-trip, slash-command insertion of an inline `callout` set (including inside a `SlideoutDrawer` portal), and bubble toolbar formatting commands.
@@ -1555,29 +1566,32 @@ Every task below is scoped for a single focused coding-agent or engineer session
 - [ ] **T4.9 — Build Replicator Block Builder & Hierarchical Navigation/Page Tree Editor (`@dnd-kit`)**
   - **Depends on:** R4.1, T4.6, T4.7
   - **Files:** `resources/js/lib/treeDnd.ts`, `resources/js/components/editor/ReplicatorBuilder.tsx`, `resources/js/components/fields/ReplicatorField.tsx`, `resources/js/components/editor/TreeBuilder.tsx`, `resources/js/pages/Navigations/Edit.tsx`, `src/http/handlers/cp/navigations.rs`
+  - **Paraframe Frames:** `frame:xlnvbstl6m` (Pages: page builder), `frame:x2r5ryqpcs` (Main Navigation: dragging item), `frame:zg3jqx80rk` (Pages: structured tree)
   - **Steps:**
-    1. Build `ReplicatorBuilder.tsx` with `@dnd-kit/sortable` supporting smooth vertical drag reordering (`<DragOverlay>` in `useStudioPortalContainer()`), keyboard drag accessibility + `aria-live` announcements, between-block `+ Add Block` popover listing allowed `blocks/` schemas, collapse/expand individual or all blocks, duplicate block, and enable/disable toggle (preserving flattened `ReplicatorBlock` wire shape vs nested `BardNode::Set.values`, per `R4.1 §1.1`).
-    2. Implement `resources/js/lib/treeDnd.ts` and `TreeBuilder.tsx` using the unified `@dnd-kit` flattened-tree projection algorithm locked in `R4.1 §4.4–4.5` (`flattenTree`, `removeChildrenOf` cycle guard, `getSubtreeHeight` + `minDepth > maxDepth` drop-abort guard, `buildTree`, `MeasuringStrategy.Always`, plus WAI-ARIA `role="tree"` `Alt+Arrow` keyboard reducers & `aria-live` announcements) for both **Navigation Menus** (`content/trees/navigations/*.yaml`) and **Structured Collection Page Trees** (`content/trees/collections/*.yaml`).
+    1. Build `ReplicatorBuilder.tsx` (matching `frame:xlnvbstl6m`) with `@dnd-kit/sortable` supporting smooth vertical drag reordering (`<DragOverlay>` in `useStudioPortalContainer()`), keyboard drag accessibility + `aria-live` announcements, between-block `+ Add Block` popover listing allowed `blocks/` schemas, collapse/expand individual or all blocks, duplicate block, and enable/disable toggle (preserving flattened `ReplicatorBlock` wire shape vs nested `BardNode::Set.values`, per `R4.1 §1.1`).
+    2. Implement `resources/js/lib/treeDnd.ts` and `TreeBuilder.tsx` (matching `frame:x2r5ryqpcs` & `frame:zg3jqx80rk`) using the unified `@dnd-kit` flattened-tree projection algorithm locked in `R4.1 §4.4–4.5` (`flattenTree`, `removeChildrenOf` cycle guard, `getSubtreeHeight` + `minDepth > maxDepth` drop-abort guard, `buildTree`, `MeasuringStrategy.Always`, plus WAI-ARIA `role="tree"` `Alt+Arrow` keyboard reducers & `aria-live` announcements) for both **Navigation Menus** (`content/trees/navigations/*.yaml`) and **Structured Collection Page Trees** (`content/trees/collections/*.yaml`).
     3. Wire `PUT /cp/navigations/{handle}` and `PUT /cp/collections/{handle}/tree` to atomically update tree YAML files and recompute nested entry URIs.
   - **Verification:** `cargo test --test cp_trees` verifies saving nested navigation & page trees updates entry URIs accurately; Vitest tests `treeDnd.ts` projection/cycle/maxDepth clamping + keyboard reducers and Replicator block add/reorder/duplicate/disable transitions.
 
 - [ ] **T4.10 — Build Asset Manager, Visual Media Picker Modal & Interactive Focal Point Editor**
   - **Depends on:** T2.5, T2.6, T4.2
   - **Files:** `src/http/handlers/cp/assets.rs`, `resources/js/pages/Assets/Index.tsx`, `resources/js/components/media/MediaPickerModal.tsx`, `resources/js/components/media/FocalPointEditor.tsx`, `resources/js/components/fields/AssetField.tsx`
+  - **Paraframe Frames:** `frame:bkceokbkna` (Assets: grid), `frame:0etazl1bjs` (Assets: uploading), `frame:7fnqylbs1z` (Media picker: insert image), `frame:su27jj6i0z` (Asset: focal point, light)
   - **Steps:**
     1. Implement CP asset endpoints: `GET /cp/assets` (folder browsing, MIME filter, search), `POST /cp/assets/upload` (multipart upload with validation), `PUT /cp/assets/meta` (updates `.meta/*.yaml` alt/caption/focal_point), and `DELETE /cp/assets` (with backlink warning).
-    2. Build `Assets/Index.tsx` and reusable `MediaPickerModal.tsx` with drag-drop upload zone, grid/list toggle, folder breadcrumbs, and instant thumbnail rendering via `/img/thumb/...`.
-    3. Build `FocalPointEditor.tsx` inside a Slideout Drawer letting editors click/drag a crosshair over the image while previewing live 16:9, 1:1, and 4:5 focal-cropped frames.
+    2. Build `Assets/Index.tsx` (`frame:bkceokbkna`, `frame:0etazl1bjs`) and reusable `MediaPickerModal.tsx` (`frame:7fnqylbs1z`) with drag-drop upload zone, grid/list toggle, folder breadcrumbs, and instant thumbnail rendering via `/img/thumb/...`.
+    3. Build `FocalPointEditor.tsx` inside a Slideout Drawer (`frame:su27jj6i0z`) letting editors click/drag a crosshair over the image while previewing live 16:9, 1:1, and 4:5 focal-cropped frames.
     4. Wire `AssetField.tsx` supporting single or multi-asset sortable cards.
   - **Verification:** `cargo test --test cp_assets` uploads a test PNG, edits focal point + alt text, verifies `.meta/*.yaml` write, and renders `/img/thumb/...`; `npm run build` passes cleanly.
 
 - [ ] **T4.11 — Build Blueprint Visual Builder, Globals Editor & Brand Settings UI**
   - **Depends on:** T1.2, T1.4, T4.6, T4.9
   - **Files:** `src/http/handlers/cp/blueprints.rs`, `src/http/handlers/cp/globals.rs`, `src/http/handlers/cp/settings.rs`, `resources/js/pages/Blueprints/Index.tsx`, `resources/js/pages/Blueprints/Edit.tsx`, `resources/js/pages/Globals/Edit.tsx`, `resources/js/pages/Settings/Index.tsx`
+  - **Paraframe Frames:** `frame:5xi7t3ggne` (Blueprints: index), `frame:sjkdrretbj` (Blueprint: builder), `frame:ur53ra5f86` (Blueprint: YAML preview), `frame:g1zk4a6erw` (Globals: Site settings), `frame:sct0gptdt2` (Settings: general)
   - **Steps:**
-    1. Build `Blueprints/Edit.tsx` enabling visual drag-and-drop creation of Sections, Field imports (`import: seo`), and all 18 fieldtypes with live YAML & compiled JSON Schema preview tabs.
+    1. Build `Blueprints/Index.tsx` (`frame:5xi7t3ggne`) and `Blueprints/Edit.tsx` (`frame:sjkdrretbj`, `frame:ur53ra5f86`) enabling visual drag-and-drop creation of Sections, Field imports (`import: seo`), and all 18 fieldtypes with live YAML & compiled JSON Schema preview tabs.
     2. Implement `PUT /cp/blueprints/{namespace}/{handle}` validating the Blueprint AST before atomic YAML write and immediate `ContentStore` reload.
-    3. Build `Globals/Edit.tsx` reusing `BlueprintForm.tsx` for editing `content/globals/*.yaml`, and `Settings/Index.tsx` for inspecting brand configuration, sites, image presets, and running on-demand `Validate Project` / `Rebuild FTS5 Index`.
+    3. Build `Globals/Edit.tsx` (`frame:g1zk4a6erw`) reusing `BlueprintForm.tsx` for editing `content/globals/*.yaml`, and `Settings/Index.tsx` (`frame:sct0gptdt2`) for inspecting brand configuration, sites, image presets, and running on-demand `Validate Project` / `Rebuild FTS5 Index`.
   - **Verification:** `cargo test --test cp_blueprints_globals` verifies Blueprint visual save round-trips cleanly to YAML and immediately exposes updated fields in `Entries/Edit`.
 
 ---
@@ -1642,6 +1656,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
 - [ ] **T5.6 — Build Git Integration Crate (`stoke-git`) & CP Git Status / Diff / Commit Viewer**
   - **Depends on:** T0.3, T0.5, R5.1, T4.2
   - **Files:** `crates/stoke-git/Cargo.toml`, `crates/stoke-git/src/lib.rs`, `crates/stoke-git/src/repo.rs`, `src/http/handlers/cp/git.rs`, `resources/js/pages/Git/Index.tsx`
+  - **Paraframe Frames:** `frame:up1fxjped7` (Git: changes)
   - **Steps:**
     1. Implement `GitService` following the `gix`/CLI boundary verified in `R5.1`: `gix` (Gitoxide) for high-speed read operations (branch, status, commit history, file diffs) paired with safe non-interactive `git` commit/stage execution (`GIT_TERMINAL_PROMPT=0`, `--` path separator, explicit allowlist under `content/`, `blueprints/`, `fieldsets/`, `blocks/`, `templates/`, `config/`—never staging `.env` or `storage/stoke.sqlite`).
     2. Support optional `git.auto_commit: true` in `config/stoke.yaml` with configurable author attribution (`Editor Name <editor@site.com>` or `Stoke MCP Agent <mcp@stoke.local>`) and bounded `index.lock` retry.
@@ -1651,6 +1666,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
 - [ ] **T5.7 — Build AI / MCP Activity Log, Token Manager & Draft Approval Inbox in Control Panel**
   - **Depends on:** T3.5, T3.6, T5.1, T5.4, T5.5
   - **Files:** `src/http/handlers/cp/ai_inbox.rs`, `resources/js/pages/AiInbox/Index.tsx`, `resources/js/pages/Settings/Tokens.tsx`
+  - **Paraframe Frames:** `frame:1f1inwko08` (AI / MCP Inbox: dark), `frame:g9a0kmamko` (Settings: MCP tokens), `frame:0ng9zwo0tn` (Settings: token created)
   - **Steps:**
     1. Build `AiInbox/Index.tsx` using Inertia `.live(on: McpActionLogged)` so every MCP tool call and AI-authored draft appears in real time with the signature AI Violet indicator (`--status-ai`).
     2. Show field-level visual diff (reusing `FieldDiffViewer.tsx`) and one-click **Approve & Publish**, **Open in Editor**, or **Reject & Discard** actions for entries held by the Draft-Only Agent Policy.
