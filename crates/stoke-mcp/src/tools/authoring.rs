@@ -660,6 +660,18 @@ impl StokeMcpServer {
                     .or_else(|| col_cfg.default_blueprint.clone())
                     .unwrap_or_else(|| format!("collections/{collection}/{collection}"));
 
+                // Guard live published entries against silent unpublishing or in-place mutation
+                // by callers operating under draft-only policy or lacking `mcp:publish`.
+                if let Some(existing) = existing_entry
+                    && existing.status == EntryStatus::Published
+                    && !caller.can_publish(&self.policy())
+                {
+                    return Err(McpToolError::draft_policy_enforced(format!(
+                        "Cannot modify or unpublish live published entry '{}' ({}/{}) while draft-only policy is active or caller lacks 'mcp:publish' scope.",
+                        existing.id, collection, slug
+                    )));
+                }
+
                 let requested_status: EntryStatus = params.status.into();
                 let mut warnings: Vec<String> = Vec::new();
                 let (effective_status, policy_downgraded_to_draft) =
@@ -674,10 +686,6 @@ impl StokeMcpServer {
                     } else {
                         (requested_status, false)
                     };
-
-                // Guard against modifying an already-published entry back to published or live changes
-                // when caller cannot publish: if existing was published and caller requested draft/in_review,
-                // keep it safe; if caller tried to keep it published, the branch above already downgraded it.
                 let mut data = IndexMap::with_capacity(params.data.len());
                 for (key, val) in params.data {
                     let fv = FieldValue::from_json_value(&val).map_err(|err| {
@@ -1693,6 +1701,31 @@ mod tests {
         assert_eq!(reviews.len(), 1);
         assert_eq!(reviews[0].collection, "articles");
         assert_eq!(reviews[0].entry_id, created["id"].as_str().unwrap());
+
+        // Updating or unpublishing an existing live published entry is blocked under draft-only policy.
+        let (is_err, upd_pub) = call_tool_via_mcp(
+            fx.server.clone(),
+            "upsert_entry",
+            json!({
+                "id": "art_hello",
+                "collection": "articles",
+                "slug": "hello-stoke",
+                "status": "draft",
+                "data": { "title": "Attempted Unpublish" }
+            }),
+        )
+        .await;
+        assert!(is_err);
+        assert_eq!(upd_pub["error"]["code"], DRAFT_POLICY_ENFORCED);
+        assert_eq!(
+            fx.server
+                .content_store()
+                .load()
+                .entry("art_hello")
+                .unwrap()
+                .status,
+            stoke_core::schema::EntryStatus::Published
+        );
 
         // Deleting a published entry is blocked under draft-only policy.
         let (is_err, del_pub) = call_tool_via_mcp(

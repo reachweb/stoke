@@ -108,11 +108,29 @@ impl StokeMcpServer {
                     ))
                 })?;
 
-                let before_hash = std::fs::read(safe_path.as_path())
-                    .ok()
-                    .map(|b| blake3::hash(&b).to_hex().to_string());
+                let probe_path = safe_path.as_path().to_path_buf();
+                let (exists, before_hash) = tokio::task::spawn_blocking(move || {
+                    const MAX_HASH_BYTES: u64 = 4 * 1024 * 1024;
+                    let Ok(meta) = std::fs::metadata(&probe_path) else {
+                        return (false, None);
+                    };
+                    let hash = if meta.is_file() && meta.len() <= MAX_HASH_BYTES {
+                        std::fs::read(&probe_path)
+                            .ok()
+                            .map(|b| blake3::hash(&b).to_hex().to_string())
+                    } else {
+                        None
+                    };
+                    (true, hash)
+                })
+                .await
+                .map_err(|err| {
+                    McpToolError::internal_error(format!(
+                        "Failed to inspect existing template path: {err}"
+                    ))
+                })?;
 
-                if !params.overwrite && safe_path.as_path().exists() {
+                if !params.overwrite && exists {
                     return Err(McpToolError::conflict_etag_mismatch(format!(
                         "Template 'templates/{template_path}' already exists; pass overwrite: true to replace it."
                     )));

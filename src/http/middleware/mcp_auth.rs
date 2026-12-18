@@ -2,7 +2,7 @@
 //! token-to-session binding, and per-token sliding-window rate limiting (`T3.6`, `R3.1` §4).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -37,6 +37,12 @@ const LAST_USED_UPDATE_THROTTLE: Duration = Duration::from_secs(60);
 
 /// Hard upper bound on tracked session bindings to prevent unbounded memory growth.
 const MAX_TRACKED_SESSIONS: usize = 16_384;
+
+/// Idle TTL for tracked session bindings (2x `LocalSessionManager` default 300s keep-alive).
+const SESSION_BINDING_TTL: Duration = Duration::from_secs(600);
+
+/// Soft upper bound triggering stale-entry pruning on per-token in-memory maps.
+const MAX_TRACKED_TOKENS: usize = 16_384;
 
 /// Custom MCP session ID header (`Mcp-Session-Id`).
 pub const HEADER_MCP_SESSION_ID: HeaderName = HeaderName::from_static("mcp-session-id");
@@ -274,8 +280,9 @@ pub fn compute_allowed_hosts(
                 } else {
                     push_unique(format!("{norm}:{port}"));
                 }
+            } else {
+                push_unique(norm);
             }
-            push_unique(norm);
         }
     }
 
@@ -290,8 +297,9 @@ pub fn compute_allowed_hosts(
             } else {
                 push_unique(format!("{norm}:{port}"));
             }
+        } else {
+            push_unique(norm);
         }
-        push_unique(norm);
     }
 
     // Never leave allowed_hosts empty (rmcp treats empty allowed_hosts as disabled!).
@@ -309,6 +317,12 @@ pub fn compute_allowed_hosts(
 // Shared Auth State & Rate Limiter
 // =============================================================================
 
+#[derive(Debug, Clone, Copy)]
+struct SessionBinding {
+    token_id: i64,
+    last_seen: Instant,
+}
+
 /// Shared fail-closed state backing [`McpBearerAuth`].
 #[derive(Debug)]
 pub struct McpAuthState {
@@ -320,7 +334,7 @@ pub struct McpAuthState {
     raw_allowed_hosts: Vec<String>,
     allowed_host_rules: Vec<ParsedHost>,
     rate_windows: Mutex<HashMap<i64, VecDeque<Instant>>>,
-    session_bindings: RwLock<HashMap<String, i64>>,
+    session_bindings: Mutex<HashMap<String, SessionBinding>>,
     last_used_throttle: Mutex<HashMap<i64, Instant>>,
 }
 
@@ -354,7 +368,7 @@ impl McpAuthState {
             raw_allowed_hosts,
             allowed_host_rules,
             rate_windows: Mutex::new(HashMap::new()),
-            session_bindings: RwLock::new(HashMap::new()),
+            session_bindings: Mutex::new(HashMap::new()),
             last_used_throttle: Mutex::new(HashMap::new()),
         }
     }
@@ -432,6 +446,18 @@ impl McpAuthState {
             .rate_windows
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= MAX_TRACKED_TOKENS && !guard.contains_key(&token_id) {
+            guard.retain(|_, w| {
+                while let Some(&oldest) = w.front() {
+                    if now.saturating_duration_since(oldest) >= RATE_LIMIT_WINDOW {
+                        w.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                !w.is_empty()
+            });
+        }
         let window = guard.entry(token_id).or_default();
 
         while let Some(&oldest) = window.front() {
@@ -461,39 +487,57 @@ impl McpAuthState {
         Ok(u32::try_from(remaining).unwrap_or(0))
     }
 
-    /// Verifies that `session_id` (if tracked) belongs to `token_id`.
+    /// Verifies that `session_id` (if tracked) belongs to `token_id`, refreshing its TTL on hit.
     #[must_use]
     pub fn check_session_owner(&self, session_id: &str, token_id: i64) -> bool {
-        let guard = self
+        let now = Instant::now();
+        let mut guard = self
             .session_bindings
-            .read()
+            .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match guard.get(session_id) {
-            Some(&owner) => owner == token_id,
+        match guard.get_mut(session_id) {
+            Some(binding) if binding.token_id == token_id => {
+                binding.last_seen = now;
+                true
+            }
+            Some(_) => false,
             None => true,
         }
     }
 
     /// Binds a newly initialized `Mcp-Session-Id` to its authenticating `token_id`.
     pub fn bind_session(&self, session_id: String, token_id: i64) {
+        let now = Instant::now();
         let mut guard = self
             .session_bindings
-            .write()
+            .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.len() >= MAX_TRACKED_SESSIONS
-            && !guard.contains_key(&session_id)
-            && let Some(evict) = guard.keys().next().cloned()
-        {
-            guard.remove(&evict);
+        if guard.len() >= MAX_TRACKED_SESSIONS && !guard.contains_key(&session_id) {
+            // First reap idle sessions past TTL, then evict the least-recently-seen entry.
+            guard.retain(|_, b| now.saturating_duration_since(b.last_seen) < SESSION_BINDING_TTL);
+            if guard.len() >= MAX_TRACKED_SESSIONS
+                && let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, b)| b.last_seen)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
         }
-        guard.insert(session_id, token_id);
+        guard.insert(
+            session_id,
+            SessionBinding {
+                token_id,
+                last_seen: now,
+            },
+        );
     }
 
     /// Removes a terminated or expired `Mcp-Session-Id` binding.
     pub fn unbind_session(&self, session_id: &str) {
         let mut guard = self
             .session_bindings
-            .write()
+            .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.remove(session_id);
     }
@@ -504,6 +548,9 @@ impl McpAuthState {
             .last_used_throttle
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= MAX_TRACKED_TOKENS && !guard.contains_key(&token_id) {
+            guard.retain(|_, prev| now.saturating_duration_since(*prev) < LAST_USED_UPDATE_THROTTLE);
+        }
         match guard.get(&token_id) {
             Some(&prev) if now.saturating_duration_since(prev) < LAST_USED_UPDATE_THROTTLE => false,
             _ => {
@@ -582,7 +629,17 @@ impl Middleware for McpBearerAuth {
         }
 
         // 1. Fail-closed Origin validation BEFORE any DB lookup (DNS rebinding & cross-origin CSRF).
-        if let Some(origin_hdr) = request.headers().get(ORIGIN) {
+        // Reject duplicate Origin headers to prevent proxy/smuggling ambiguity.
+        let mut origin_headers = request.headers().get_all(ORIGIN).iter();
+        if let Some(origin_hdr) = origin_headers.next() {
+            if origin_headers.next().is_some() {
+                return Ok(json_error_response(
+                    StatusCode::FORBIDDEN,
+                    "FORBIDDEN_ORIGIN",
+                    "Multiple Origin headers are not permitted.",
+                    None,
+                ));
+            }
             let Ok(origin_str) = origin_hdr.to_str() else {
                 return Ok(json_error_response(
                     StatusCode::FORBIDDEN,
@@ -602,7 +659,17 @@ impl Middleware for McpBearerAuth {
         }
 
         // 2. Fail-closed Host validation BEFORE any DB lookup (localhost / LAN DNS rebinding).
-        let host_candidate: Option<String> = if let Some(host_hdr) = request.headers().get(HOST) {
+        // Reject duplicate Host headers per RFC 9112 §3.2.
+        let mut host_headers = request.headers().get_all(HOST).iter();
+        let host_candidate: Option<String> = if let Some(host_hdr) = host_headers.next() {
+            if host_headers.next().is_some() {
+                return Ok(json_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "INVALID_HOST",
+                    "Multiple Host headers are not permitted.",
+                    None,
+                ));
+            }
             match host_hdr.to_str() {
                 Ok(s) => Some(s.to_owned()),
                 Err(_) => {
@@ -674,7 +741,8 @@ impl Middleware for McpBearerAuth {
             return Ok(invalid_token_response());
         }
 
-        // 5. Require at least one valid MCP scope (`mcp:read`) to access the `/mcp` endpoint.
+        // 5. Require at least one recognized MCP scope to access the `/mcp` endpoint
+        //    (per-tool and per-resource handlers then enforce exact required scopes).
         let scopes = token_row.scope_list();
         let draft_only = token_row.draft_only || auth_state.draft_only_policy;
         let caller = McpCallerContext::from_token(
@@ -684,11 +752,19 @@ impl Middleware for McpBearerAuth {
             scopes,
             draft_only,
         );
-        if !caller.has_scope(McpScope::Read.as_str()) {
+        let has_any_mcp_scope = [
+            McpScope::Read,
+            McpScope::Schema,
+            McpScope::Write,
+            McpScope::Publish,
+        ]
+        .iter()
+        .any(|scope| caller.has_scope(scope.as_str()));
+        if !has_any_mcp_scope {
             return Ok(json_error_response(
                 StatusCode::FORBIDDEN,
                 "INSUFFICIENT_SCOPE",
-                "Access token does not grant required 'mcp:read' scope for MCP transport.",
+                "Access token does not grant any valid MCP scope for MCP transport.",
                 Some(
                     "Bearer realm=\"Stoke CMS MCP\", error=\"insufficient_scope\", scope=\"mcp:read\"",
                 ),
@@ -887,6 +963,14 @@ mod tests {
         // Disallowed and malformed hosts
         assert_eq!(state.is_host_allowed("evil.attacker.test"), Some(false));
         assert_eq!(state.is_host_allowed("bad host/path"), None);
+
+        // Production site with explicit port rejects mismatched ports (no implicit wildcard port).
+        let mut prod_cfg = StokeConfig::default();
+        prod_cfg.sites[0].url = "https://cms.example.com:8443".to_owned();
+        let prod_state = McpAuthState::from_config(&prod_cfg, None, false);
+        assert_eq!(prod_state.is_host_allowed("cms.example.com:8443"), Some(true));
+        assert_eq!(prod_state.is_host_allowed("cms.example.com:80"), Some(false));
+        assert_eq!(prod_state.is_host_allowed("localhost"), Some(false));
     }
 
     #[test]

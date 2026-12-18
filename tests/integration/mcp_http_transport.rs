@@ -635,3 +635,48 @@ async fn token_create_cli_outputs_plaintext_once_and_authenticates_http_mcp() {
     assert!(rows[0].draft_only);
     assert_ne!(rows[0].token_hash.as_str(), plaintext);
 }
+
+#[tokio::test]
+async fn disabled_mcp_config_fails_closed_with_404_even_with_valid_token() {
+    let dir = TempDir::new().expect("temp workspace");
+    write_file(
+        dir.path(),
+        "config/stoke.yaml",
+        r#"
+brand:
+  name: Disabled MCP Test
+mcp:
+  enabled: false
+  http_path: /mcp
+  allowed_origins:
+    - http://localhost:8000
+sites:
+  - handle: default
+    name: Default
+    locale: en
+    url_prefix: /
+    url: http://localhost:8000
+    default: true
+"#,
+    );
+
+    let app = app::app::configure_with_root(dir.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("APP_URL", "http://localhost:8000"),
+        ])
+        .refresh_database()
+        .create();
+
+    let (pat, _) = app
+        .scope(async || insert_pat("valid", json!(["mcp:read"]), false, 120, false, false).await)
+        .await;
+
+    let resp = mcp_post(&app, &initialize_payload())
+        .header("Origin", "http://localhost:8000")
+        .header("Authorization", format!("Bearer {pat}"))
+        .await;
+    resp.assert_not_found();
+}
