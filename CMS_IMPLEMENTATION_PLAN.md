@@ -16,10 +16,10 @@ Update counts and statuses as tasks are completed. Pick the first unchecked task
 | **Phase 1** | Core Flat-File Content Engine, Blueprints, Validator & Query Builder | `1R + 10T` | 11 | `11 / 11` | `Complete` |
 | **Phase 2** | Templating, Public Routing, Media Pipeline & SEO | `2R + 9T` | 11 | `11 / 11` | `Complete` |
 | **Phase 3** | Embedded Rust MCP Server (`stdio` + Streamable HTTP) & Agent Skills | `1R + 8T` | 9 | `9 / 9` | `Complete` |
-| **Phase 4** | Control Panel Design System & Authoring MVP | `1R + 11T` | 12 | `5 / 12` | `In Progress` |
+| **Phase 4** | Control Panel Design System & Authoring MVP | `1R + 11T` | 12 | `8 / 12` | `In Progress` |
 | **Phase 5** | Split-Screen Live Preview (Reverb), Durable Workflows, Git & Polish | `1R + 8T` | 9 | `0 / 9` | `Not Started` |
 | **Phase 6** | End-to-End Agent Benchmark, Security Hardening & Production Readiness | `1R + 5T` | 6 | `0 / 6` | `Not Started` |
-| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`44 / 66`** | **`In Progress`** |
+| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`47 / 66`** | **`In Progress`** |
 
 ---
 
@@ -1521,7 +1521,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Implement `useHotkeys` including the LIFO `SaveScopeRegistry` (`R4.1 §5.4`, so `Cmd+S` always calls `preventDefault()` and dispatches strictly to the highest-priority open `SlideoutDrawer` or main editor) alongside `Cmd+Shift+P` (toggle preview), `Cmd+\` (toggle inspector), and `G then C` (collections).
   - **Verification:** Vitest tests verify `Cmd+K` opening, debounced search rendering, keyboard Enter navigation, and `Cmd+S` LIFO scope dispatch; `cargo test --test cp_search` validates `/cp/api/search` auth and response speed.
 
-- [ ] **T4.5 — Build Collection & Taxonomy Data Tables (`@tanstack/react-table`, Search, Filter, Sort, Bulk Actions)**
+- [x] **T4.5 — Build Collection & Taxonomy Data Tables (`@tanstack/react-table`, Search, Filter, Sort, Bulk Actions)**
   - **Depends on:** T1.9, T4.3
   - **Files:** `src/http/handlers/cp/entries.rs`, `src/http/handlers/cp/taxonomies.rs`, `resources/js/pages/Entries/Index.tsx`, `resources/js/pages/Taxonomies/Index.tsx`, `resources/js/components/studio/DataTable.tsx`, `resources/js/components/studio/StatusChip.tsx`
   - **Paraframe Frames:** `frame:h1pbrhercc` (Articles: 2 selected), `frame:0xc39yyjq9` (Articles: dark), `frame:t4xyd8cb6u` (Articles: no results), `frame:nxjwh9dlsu` (Newsletters: empty collection), `frame:vlfusm5nsn` (Articles: delete confirm), `frame:mnb9dpq99o` (Articles: mobile, 390×844), `frame:783sqr249r` (Tags: taxonomy terms)
@@ -1531,7 +1531,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Build `DataTable.tsx` on `@tanstack/react-table` with compact 36px (`--row-height-compact`) density (stacked rows on mobile `<1024px` matching `frame:mnb9dpq99o`), clean empty & no-results states (`frame:nxjwh9dlsu`, `frame:t4xyd8cb6u`), sticky bulk-action bar (`z-35`), Craft-inspired `StatusChip` (always icon/dot + label: Published emerald check-circle, Draft amber dashed-circle, In Review amber eye, Scheduled indigo clock, plus Violet `MCP Draft` pill when last edited via MCP), and instant search/filter query syncing via Inertia `router.get(..., { only: ['entries', 'filters'], preserveState: true, preserveScroll: true, replace: true })`.
   - **Verification:** `cargo test --test cp_entries_index` tests pagination, filtering, and bulk status updates; `npm run build` compiles with zero type errors.
 
-- [ ] **T4.6 — Build Dynamic Blueprint-to-Form Renderer (Sections/Tabs, Conditional `show_when`, Error Mapping)**
+- [x] **T4.6 — Build Dynamic Blueprint-to-Form Renderer (Sections/Tabs, Conditional `show_when`, Error Mapping)**
   - **Depends on:** R4.1, T1.3, T1.4, T4.2
   - **Files:** `resources/js/types/blueprint.ts`, `resources/js/lib/conditions.ts`, `resources/js/lib/blueprintResolver.ts`, `resources/js/components/fields/BlueprintForm.tsx`, `resources/js/components/fields/FieldRenderer.tsx`, `resources/js/pages/Entries/Edit.tsx`
   - **Paraframe Frames:** `frame:8b0s8m1xx1` (Entry Editor: focus mode), `frame:dgj56fw6qs` (Entry Editor: validation errors), `frame:f5i469orqq` (Entry Editor: SEO tab), `frame:mi2f83c8z3` (Entry Editor: leave with unsaved changes), `frame:av7yt46j02` (Entry Editor: mobile, Details sheet, 390×844)
@@ -1542,7 +1542,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     4. Implement the Ghost-inspired `68ch` (`--editor-prose-max`) editorial canvas with focus mode (`frame:8b0s8m1xx1`), borderless display `title` textarea (`Enter` focuses first content field), sticky save bar with dirty-state indicator, `Cmd+S` `SaveScopeRegistry` registration, and dual `beforeunload` + `router.on('before')` unsaved-changes confirmation dialog (`frame:mi2f83c8z3`, `R4.1 §5.3–5.4`).
   - **Verification:** Vitest unit tests verify conditional field visibility toggling (including two-scope `root.*` & strict truthiness), Draft 2020-12 `Ajv2020` resolver with `x-stoke-*` keywords, 12-column width grid rendering, and nested server error display on exact fields.
 
-- [ ] **T4.7 — Implement Core Scalar & Relational Field Components (Element Cards, Chips & Slideout Editor)**
+- [x] **T4.7 — Implement Core Scalar & Relational Field Components (Element Cards, Chips & Slideout Editor)**
   - **Depends on:** T4.6
   - **Files:** `resources/js/components/fields/TextField.tsx`, `resources/js/components/fields/TextareaField.tsx`, `resources/js/components/fields/MarkdownField.tsx`, `resources/js/components/fields/SlugField.tsx`, `resources/js/components/fields/NumberField.tsx`, `resources/js/components/fields/ToggleField.tsx`, `resources/js/components/fields/SelectField.tsx`, `resources/js/components/fields/CheckboxesField.tsx`, `resources/js/components/fields/DateField.tsx`, `resources/js/components/fields/LinkField.tsx`, `resources/js/components/fields/CodeField.tsx`, `resources/js/components/fields/ColorField.tsx`, `resources/js/components/fields/GroupField.tsx`, `resources/js/components/fields/EntriesRelationField.tsx`, `resources/js/components/fields/TermsRelationField.tsx`, `resources/js/components/studio/ElementCard.tsx`, `resources/js/components/studio/ElementChip.tsx`, `resources/js/components/studio/SlideoutStackContext.tsx`, `resources/js/components/studio/SlideoutDrawer.tsx`
   - **Paraframe Frames:** `frame:0p7l0g5tgw` (Entry Editor: Author slideout, dark), `frame:e4tn6n57td` (Entry Editor: stacked slideouts)
