@@ -15,11 +15,11 @@ Update counts and statuses as tasks are completed. Pick the first unchecked task
 | **Phase 0** | Project Setup, Workspace Architecture & Laravel Rust Beta Validation | `2R + 6T` | 8 | `8 / 8` | `Complete` |
 | **Phase 1** | Core Flat-File Content Engine, Blueprints, Validator & Query Builder | `1R + 10T` | 11 | `11 / 11` | `Complete` |
 | **Phase 2** | Templating, Public Routing, Media Pipeline & SEO | `2R + 9T` | 11 | `11 / 11` | `Complete` |
-| **Phase 3** | Embedded Rust MCP Server (`stdio` + Streamable HTTP) & Agent Skills | `1R + 8T` | 9 | `7 / 9` | `In Progress` |
+| **Phase 3** | Embedded Rust MCP Server (`stdio` + Streamable HTTP) & Agent Skills | `1R + 8T` | 9 | `9 / 9` | `Complete` |
 | **Phase 4** | Control Panel Design System & Authoring MVP | `1R + 11T` | 12 | `0 / 12` | `Not Started` |
 | **Phase 5** | Split-Screen Live Preview (Reverb), Durable Workflows, Git & Polish | `1R + 8T` | 9 | `0 / 9` | `Not Started` |
 | **Phase 6** | End-to-End Agent Benchmark, Security Hardening & Production Readiness | `1R + 5T` | 6 | `0 / 6` | `Not Started` |
-| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`37 / 66`** | **`In Progress`** |
+| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`39 / 66`** | **`In Progress`** |
 
 ---
 
@@ -1440,7 +1440,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Add CLI command `stoke token:create --name "ci-agent" --scopes "mcp:read,mcp:write" [--draft-only]` outputting the plaintext token once.
   - **Verification:** `cargo test --test mcp_http_transport` tests unauthenticated 401, forged `Origin` 403, insufficient-scope 403, valid `POST /mcp` tool calls + SSE `GET /mcp` streaming, and rate-limit 429 behavior.
 
-- [ ] **T3.7 — Build `stoke init` CLI Scaffolding (`AGENTS.md`, `CLAUDE.md`, `.mcp.json`, Starter Blueprints & Templates)**
+- [x] **T3.7 — Build `stoke init` CLI Scaffolding (`AGENTS.md`, `CLAUDE.md`, `.mcp.json`, Starter Blueprints & Templates)**
   - **Depends on:** T0.3, T3.6
   - **Files:** `crates/stoke-core/src/scaffold/mod.rs`, `crates/stoke-core/src/scaffold/templates.rs`, `src/routes/console.rs`
   - **Steps:**
@@ -1448,7 +1448,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     2. Ensure `stoke init` is non-destructive by default (skipping existing files unless `--force` is passed) and runs `stoke validate` automatically at the end to prove the freshly initialized project passes with 0 errors.
   - **Verification:** `cargo test --test stoke_init_test` runs `stoke init` in a clean temp directory and asserts `stoke validate --strict` exits with code `0`.
 
-- [ ] **T3.8 — Author All Six Modular Agent Skills in `.agents/skills/` with Progressive Disclosure**
+- [x] **T3.8 — Author All Six Modular Agent Skills in `.agents/skills/` with Progressive Disclosure**
   - **Depends on:** R3.1, T3.7
   - **Files:** `.agents/skills/stoke-architecture/SKILL.md`, `.agents/skills/stoke-blueprints/SKILL.md`, `.agents/skills/stoke-templating/SKILL.md`, `.agents/skills/stoke-content-modeling/SKILL.md`, `.agents/skills/stoke-media-seo/SKILL.md`, `.agents/skills/stoke-control-panel/SKILL.md`, `crates/stoke-core/src/scaffold/skills.rs`
   - **Steps:**
