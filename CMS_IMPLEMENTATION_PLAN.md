@@ -16,10 +16,10 @@ Update counts and statuses as tasks are completed. Pick the first unchecked task
 | **Phase 1** | Core Flat-File Content Engine, Blueprints, Validator & Query Builder | `1R + 10T` | 11 | `11 / 11` | `Complete` |
 | **Phase 2** | Templating, Public Routing, Media Pipeline & SEO | `2R + 9T` | 11 | `11 / 11` | `Complete` |
 | **Phase 3** | Embedded Rust MCP Server (`stdio` + Streamable HTTP) & Agent Skills | `1R + 8T` | 9 | `9 / 9` | `Complete` |
-| **Phase 4** | Control Panel Design System & Authoring MVP | `1R + 11T` | 12 | `10 / 12` | `In Progress` |
+| **Phase 4** | Control Panel Design System & Authoring MVP | `1R + 11T` | 12 | `12 / 12` | `Complete` |
 | **Phase 5** | Split-Screen Live Preview (Reverb), Durable Workflows, Git & Polish | `1R + 8T` | 9 | `0 / 9` | `Not Started` |
 | **Phase 6** | End-to-End Agent Benchmark, Security Hardening & Production Readiness | `1R + 5T` | 6 | `0 / 6` | `Not Started` |
-| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`49 / 66`** | **`In Progress`** |
+| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`51 / 66`** | **`In Progress`** |
 
 ---
 
@@ -1574,7 +1574,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Wire `PUT /cp/navigations/{handle}` and `PUT /cp/collections/{handle}/tree` to atomically update tree YAML files and recompute nested entry URIs.
   - **Verification:** `cargo test --test cp_trees` verifies saving nested navigation & page trees updates entry URIs accurately; Vitest tests `treeDnd.ts` projection/cycle/maxDepth clamping + keyboard reducers and Replicator block add/reorder/duplicate/disable transitions.
 
-- [ ] **T4.10 — Build Asset Manager, Visual Media Picker Modal & Interactive Focal Point Editor**
+- [x] **T4.10 — Build Asset Manager, Visual Media Picker Modal & Interactive Focal Point Editor**
   - **Depends on:** T2.5, T2.6, T4.2
   - **Files:** `src/http/handlers/cp/assets.rs`, `resources/js/pages/Assets/Index.tsx`, `resources/js/components/media/MediaPickerModal.tsx`, `resources/js/components/media/FocalPointEditor.tsx`, `resources/js/components/fields/AssetField.tsx`
   - **Paraframe Frames:** `frame:bkceokbkna` (Assets: grid), `frame:0etazl1bjs` (Assets: uploading), `frame:7fnqylbs1z` (Media picker: insert image), `frame:su27jj6i0z` (Asset: focal point, light)
@@ -1585,7 +1585,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     4. Wire `AssetField.tsx` supporting single or multi-asset sortable cards.
   - **Verification:** `cargo test --test cp_assets` uploads a test PNG, edits focal point + alt text, verifies `.meta/*.yaml` write, and renders `/img/thumb/...`; `npm run build` passes cleanly.
 
-- [ ] **T4.11 — Build Blueprint Visual Builder, Globals Editor & Brand Settings UI**
+- [x] **T4.11 — Build Blueprint Visual Builder, Globals Editor & Brand Settings UI**
   - **Depends on:** T1.2, T1.4, T4.6, T4.9
   - **Files:** `src/http/handlers/cp/blueprints.rs`, `src/http/handlers/cp/globals.rs`, `src/http/handlers/cp/settings.rs`, `resources/js/pages/Blueprints/Index.tsx`, `resources/js/pages/Blueprints/Edit.tsx`, `resources/js/pages/Globals/Edit.tsx`, `resources/js/pages/Settings/Index.tsx`
   - **Paraframe Frames:** `frame:5xi7t3ggne` (Blueprints: index), `frame:sjkdrretbj` (Blueprint: builder), `frame:ur53ra5f86` (Blueprint: YAML preview), `frame:g1zk4a6erw` (Globals: Site settings), `frame:sct0gptdt2` (Settings: general)
