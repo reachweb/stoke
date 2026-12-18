@@ -38,6 +38,7 @@ use crate::state::AppState;
 const DEFAULT_NAV_MAX_DEPTH: usize = 3;
 const MAX_NAV_DEPTH: usize = 32;
 const MAX_NAV_NODES: usize = 500;
+const MAX_NAV_NODE_DATA_KEYS: usize = 32;
 const MAX_URL_LEN: usize = 2_048;
 
 // ============================================================================
@@ -156,25 +157,17 @@ fn can_view_navigation(user: &User, roles: &[Role], handle: Option<&str>) -> boo
     roles_allow_any(
         user,
         roles,
-        &[
-            "navigations.view",
-            "navigations.edit",
-            "navigations.manage",
-            "entries.view",
-            "entries.edit",
-            "entries.publish",
-        ],
+        &["navigations.view", "navigations.edit", "navigations.manage"],
         handle,
     )
 }
 
 fn can_edit_navigation(user: &User, roles: &[Role], handle: Option<&str>) -> bool {
-    roles_allow_any(
-        user,
-        roles,
-        &["navigations.edit", "navigations.manage", "entries.edit"],
-        handle,
-    )
+    roles_allow_any(user, roles, &["navigations.edit", "navigations.manage"], handle)
+}
+
+fn can_manage_navigations(user: &User, roles: &[Role]) -> bool {
+    roles_allow_any(user, roles, &["navigations.manage"], None)
 }
 
 fn display_title_for_handle(handle: &str) -> String {
@@ -296,6 +289,12 @@ fn convert_nav_node_to_dto(
     if let Some(entry_id) = node.entry_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
         && let Some(entry) = graph.entries_by_id.get(entry_id)
         && entry.site == site
+        && roles_allow_any(
+            user,
+            roles,
+            &["entries.view", "entries.edit", "entries.publish", "entries.create"],
+            Some(&entry.collection),
+        )
     {
         resolved_path = entry
             .uri
@@ -303,14 +302,7 @@ fn convert_nav_node_to_dto(
             .unwrap_or_else(|| format!("/{}", entry.slug.trim_start_matches('/')));
         is_external = false;
 
-        if !hydrated_entries.contains_key(entry_id)
-            && roles_allow_any(
-                user,
-                roles,
-                &["entries.view", "entries.edit", "entries.publish", "entries.create"],
-                Some(&entry.collection),
-            )
-        {
+        if !hydrated_entries.contains_key(entry_id) {
             hydrated_entries.insert(
                 entry_id.to_owned(),
                 build_element_summary(graph, entry, cp_prefix),
@@ -482,6 +474,14 @@ fn validate_and_convert_nav_nodes(
             errors.push(FieldError::new(
                 format!("tree.{idx}.target"),
                 format!("Invalid link target '{t}'. Allowed values are '_blank' or '_self'."),
+            ));
+            continue;
+        }
+
+        if node.data.len() > MAX_NAV_NODE_DATA_KEYS {
+            errors.push(FieldError::new(
+                format!("tree.{idx}.data"),
+                format!("Navigation item cannot exceed {MAX_NAV_NODE_DATA_KEYS} custom metadata fields."),
             ));
             continue;
         }
@@ -776,6 +776,23 @@ pub async fn update(
 
     let graph = state.content_store.load();
     let existing = graph.navigations.get(&(site.clone(), handle.clone()));
+
+    // Fail closed against arbitrary new navigation file creation by non-managers:
+    // creating a brand-new handle requires `navigations.manage` (except bootstrapping `"main"`
+    // when the site currently has no navigations).
+    if existing.is_none() {
+        let site_has_navs = graph
+            .navigations
+            .keys()
+            .any(|(nav_site, _)| nav_site == &site);
+        let allow_bootstrap_main = handle == "main" && !site_has_navs;
+        if !allow_bootstrap_main && !can_manage_navigations(&user, &roles) {
+            return Ok(not_found_response(
+                &request,
+                &format!("Navigation '{handle}' not found for site '{site}'."),
+            ));
+        }
+    }
 
     // Respect configured `max_depth` on existing navigations so clients cannot spoof a deeper cap.
     let (enforced_max_depth, persisted_max_depth) = match existing.and_then(|n| n.max_depth) {

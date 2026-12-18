@@ -219,6 +219,26 @@ export function BubbleToolbar({
         });
     }, [linkOpen]);
 
+    // Capture-phase Tier 2 Escape handler (`R4.1 §2.2 Rule 4`):
+    // bound on `window` with `stopImmediatePropagation()` so Escape closes ONLY the Link Popover
+    // or Heading Menu before Radix Dialog's `document` DismissableLayer listener ever sees it.
+    React.useEffect(() => {
+        if (!linkOpen && !headingMenuOpen) return;
+        const onKeyDown = (event: KeyboardEvent) => {
+            if (event.key !== 'Escape') return;
+            event.preventDefault();
+            event.stopPropagation();
+            event.stopImmediatePropagation();
+            if (linkOpen) {
+                closeLinkPopover(true);
+            } else if (headingMenuOpen) {
+                setHeadingMenuOpen(false);
+            }
+        };
+        window.addEventListener('keydown', onKeyDown, true);
+        return () => window.removeEventListener('keydown', onKeyDown, true);
+    }, [closeLinkPopover, headingMenuOpen, linkOpen]);
+
     if (!editor || disabled) {
         return null;
     }

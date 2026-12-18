@@ -91,6 +91,55 @@ export function isSafeLinkHref(rawUrl: string | null | undefined): boolean {
 }
 
 /**
+ * Defense-in-depth sanitization of loaded ProseMirror JSON nodes:
+ * - Strips any `link` mark whose `attrs.href` fails `isSafeLinkHref` (blocking XSS schemes
+ *   such as `javascript:`, `data:`, `vbscript:`, or protocol-relative `//evil.example`).
+ * - Drops any `image` node whose `attrs.src` fails `isSafeLinkHref`.
+ * - Preserves valid nodes and keys byte-for-byte for bijective round-trips.
+ */
+function sanitizeProseNode(node: JSONContent): JSONContent | null {
+    if (!node || typeof node.type !== 'string') return null;
+
+    if (node.type === 'image') {
+        const src = typeof node.attrs?.src === 'string' ? node.attrs.src : '';
+        if (!isSafeLinkHref(src)) {
+            return null;
+        }
+    }
+
+    const cloned = cloneJson(node);
+
+    if (Array.isArray(cloned.marks)) {
+        const filteredMarks = cloned.marks.filter((mark) => {
+            if (!mark || typeof mark.type !== 'string') return false;
+            if (mark.type === 'link') {
+                const href = typeof mark.attrs?.href === 'string' ? mark.attrs.href : '';
+                return isSafeLinkHref(href);
+            }
+            return true;
+        });
+        if (filteredMarks.length === 0) {
+            delete cloned.marks;
+        } else {
+            cloned.marks = filteredMarks;
+        }
+    }
+
+    if (Array.isArray(cloned.content)) {
+        const sanitizedChildren: JSONContent[] = [];
+        for (const child of cloned.content) {
+            const safeChild = sanitizeProseNode(child);
+            if (safeChild) {
+                sanitizedChildren.push(safeChild);
+            }
+        }
+        cloned.content = sanitizedChildren;
+    }
+
+    return cloned;
+}
+
+/**
  * Lossless decode: Rust `Vec<BardNode>` -> TipTap v3 root `doc`.
  *
  * Also gracefully accepts a legacy plain string value (turning non-empty paragraphs into
@@ -123,13 +172,17 @@ export function bardNodesToTiptapDoc(
             if (proseNode.type === 'doc') {
                 if (Array.isArray(proseNode.content)) {
                     for (const child of proseNode.content) {
-                        if (child && typeof child.type === 'string') {
-                            content.push(cloneJson(child));
+                        const safeChild = sanitizeProseNode(child);
+                        if (safeChild) {
+                            content.push(safeChild);
                         }
                     }
                 }
             } else {
-                content.push(cloneJson(proseNode));
+                const safeNode = sanitizeProseNode(proseNode);
+                if (safeNode) {
+                    content.push(safeNode);
+                }
             }
         } else if (item.kind === 'set') {
             content.push({

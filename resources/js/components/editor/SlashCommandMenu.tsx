@@ -342,18 +342,19 @@ export function SlashCommandMenu({ state, handleRef, onDismiss }: SlashCommandMe
         }
     }, [state.open, state.query]);
 
-    // Capture-phase Tier 1 Escape handler so Escape ALWAYS closes the slash menu first
-    // (even if focus moved onto a button inside the menu) without closing a parent SlideoutDrawer.
+    // Capture-phase Tier 1 Escape handler bound on `window` with `stopImmediatePropagation()`
+    // so Escape ALWAYS closes the slash menu first before Radix Dialog's `document` listener.
     React.useEffect(() => {
         if (!state.open || !onDismiss) return;
         const onKeyDown = (event: KeyboardEvent) => {
             if (event.key !== 'Escape') return;
             event.preventDefault();
             event.stopPropagation();
+            event.stopImmediatePropagation();
             onDismiss();
         };
-        document.addEventListener('keydown', onKeyDown, true);
-        return () => document.removeEventListener('keydown', onKeyDown, true);
+        window.addEventListener('keydown', onKeyDown, true);
+        return () => window.removeEventListener('keydown', onKeyDown, true);
     }, [onDismiss, state.open]);
 
     const basicItems = React.useMemo(() => {

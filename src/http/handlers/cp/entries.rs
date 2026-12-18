@@ -3612,24 +3612,21 @@ pub async fn update_tree(
             )
             .into());
         }
-        if !collection_cfg.sites.is_empty()
-            && !collection_cfg.sites.iter().any(|s| s == req_site)
-        {
-            return Err(to_invalid_input(
-                &[FieldError::new(
-                    "site",
-                    format!(
-                        "Collection '{handle}' is not enabled for site '{req_site}'."
-                    ),
-                )],
-                None,
-            )
-            .into());
-        }
         req_site.to_owned()
     } else {
         resolve_site(&state, &session, None)
     };
+
+    if !collection_cfg.sites.is_empty() && !collection_cfg.sites.iter().any(|s| s == &site) {
+        return Err(to_invalid_input(
+            &[FieldError::new(
+                "site",
+                format!("Collection '{handle}' is not enabled for site '{site}'."),
+            )],
+            None,
+        )
+        .into());
+    }
 
     let mut total_nodes = 0usize;
     let mut active_ancestors = HashSet::new();

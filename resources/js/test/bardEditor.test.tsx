@@ -312,6 +312,48 @@ describe('bardCodec (R4.1 §1.4 Fixtures A–C & link safety)', () => {
         expect(isSafeLinkHref('https://ok.dev/\u0007bell')).toBe(false);
         expect(isSafeLinkHref('')).toBe(false);
     });
+
+    it('sanitizes unsafe link marks and image sources when decoding untrusted BardNode prose', () => {
+        const untrusted: BardNode[] = [
+            {
+                kind: 'prose',
+                node: {
+                    type: 'paragraph',
+                    content: [
+                        {
+                            type: 'text',
+                            text: 'click me',
+                            marks: [
+                                { type: 'bold' },
+                                { type: 'link', attrs: { href: 'javascript:alert(1)' } },
+                            ],
+                        },
+                        {
+                            type: 'text',
+                            text: 'safe',
+                            marks: [{ type: 'link', attrs: { href: '/docs/safe' } }],
+                        },
+                    ],
+                },
+            },
+            {
+                kind: 'prose',
+                node: {
+                    type: 'image',
+                    attrs: { src: 'data:text/html,<script>alert(1)</script>', alt: 'xss' },
+                },
+            },
+        ];
+
+        const doc = bardNodesToTiptapDoc(untrusted);
+        // Unsafe image dropped, unsafe link mark stripped while preserving bold + safe link.
+        expect(doc.content).toHaveLength(1);
+        const paragraph = doc.content?.[0];
+        expect(paragraph?.content?.[0]?.marks).toEqual([{ type: 'bold' }]);
+        expect(paragraph?.content?.[1]?.marks).toEqual([
+            { type: 'link', attrs: { href: '/docs/safe' } },
+        ]);
+    });
 });
 
 // ============================================================================
@@ -740,5 +782,96 @@ describe('T4.8 BardEditor component', () => {
                 expect(raw).not.toContain('javascript:');
             }
         });
+    });
+
+    it('closes BubbleToolbar Link Popover on Escape inside a Slideout Dialog without closing the Slideout', async () => {
+        const onDialogOpenChange = vi.fn();
+        const initialValue: BardNode[] = [
+            {
+                kind: 'prose',
+                node: {
+                    type: 'paragraph',
+                    content: [{ type: 'text', text: 'Slideout link test' }],
+                },
+            },
+        ];
+
+        function BubbleSlideoutHarness() {
+            const [portalEl, setPortalEl] = React.useState<HTMLDivElement | null>(null);
+            return (
+                <TooltipProvider>
+                    <Dialog open onOpenChange={onDialogOpenChange}>
+                        <DialogContent
+                            ref={setPortalEl}
+                            onEscapeKeyDown={(event) => {
+                                if (
+                                    portalEl?.querySelector(
+                                        '[data-testid="bard-slash-menu"], [data-testid="bard-link-popover"]',
+                                    )
+                                ) {
+                                    event.preventDefault();
+                                }
+                            }}
+                        >
+                            <DialogTitle>Slideout Bubble</DialogTitle>
+                            <DialogDescription>Link escape test</DialogDescription>
+                            <StudioPortalProvider container={portalEl}>
+                                <BardEditor
+                                    id="field-body-slideout"
+                                    name="data.body"
+                                    value={initialValue}
+                                    onChange={vi.fn()}
+                                    blocks={bardFieldDef.blocks}
+                                    rootData={{}}
+                                    context={{
+                                        site: 'default',
+                                        colorPresets: [],
+                                        entriesByRef: {},
+                                        termsByRef: {},
+                                    }}
+                                />
+                            </StudioPortalProvider>
+                        </DialogContent>
+                    </Dialog>
+                </TooltipProvider>
+            );
+        }
+
+        render(<BubbleSlideoutHarness />);
+
+        const editorEl = await waitFor(() => {
+            const el = document.querySelector<HTMLElement>('.ProseMirror');
+            expect(el).not.toBeNull();
+            return el!;
+        });
+
+        await act(async () => {
+            editorEl.focus();
+            const textNode = editorEl.querySelector('p')?.firstChild;
+            if (textNode) {
+                const range = document.createRange();
+                range.setStart(textNode, 0);
+                range.setEnd(textNode, 8);
+                const sel = window.getSelection();
+                sel?.removeAllRanges();
+                sel?.addRange(range);
+                document.dispatchEvent(new Event('selectionchange'));
+            }
+        });
+
+        const linkBtn = await waitFor(() => screen.getByRole('button', { name: 'Link' }));
+        fireEvent.click(linkBtn);
+        await waitFor(() => {
+            expect(screen.getByTestId('bard-link-popover')).toBeInTheDocument();
+        });
+
+        // Pressing Escape must close ONLY the Link Popover and NEVER close the Slideout Dialog.
+        await act(async () => {
+            fireEvent.keyDown(document, { key: 'Escape', bubbles: true });
+        });
+        await waitFor(() => {
+            expect(screen.queryByTestId('bard-link-popover')).not.toBeInTheDocument();
+        });
+        expect(onDialogOpenChange).not.toHaveBeenCalledWith(false);
     });
 });

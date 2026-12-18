@@ -687,7 +687,8 @@ async fn navigations_crud_security_url_validation_and_max_depth() -> laravel::Re
             .expect("nav etag")
             .to_owned();
 
-        // 4. Viewer role gets `canEdit: false` on GET and `403` on PUT.
+        // 4. Viewer role (navigations.view only, NO entries.view:pages) gets `canEdit: false`,
+        // receives NO hydrated entries and NO leaked entry URI in `resolvedPath`, and gets `403` on PUT.
         let viewer_http = app
             .get("/cp/navigations/main")
             .header("Accept", "application/json")
@@ -696,6 +697,16 @@ async fn navigations_crud_security_url_validation_and_max_depth() -> laravel::Re
         viewer_http.assert_ok();
         let viewer_json: Value = viewer_http.json();
         assert_eq!(viewer_json["canEdit"], false);
+        assert!(
+            viewer_json["hydratedEntries"]
+                .as_object()
+                .is_some_and(serde_json::Map::is_empty),
+            "viewer without entries.view must not receive hydrated entry summaries"
+        );
+        assert_eq!(
+            viewer_json["tree"][1]["resolvedPath"], "/",
+            "viewer without entries.view must not leak private entry URI"
+        );
 
         app.put("/cp/navigations/main")
             .header("Accept", "application/json")
@@ -703,6 +714,57 @@ async fn navigations_crud_security_url_validation_and_max_depth() -> laravel::Re
             .acting_as(&viewer)
             .await
             .assert_status(403);
+
+        // 4b. Entry-only editor (`entries.edit:main`, NO `navigations.*`) must receive 403 on GET & PUT.
+        let entries_only = create!(User {
+            name: "Hugo Martin",
+            email: "hugo@fieldnotes.dev",
+            password: "NavTestEntriesOnly2026!",
+            is_super_admin: false,
+        })
+        .await?;
+        let entries_only_role = create!(Role {
+            handle: "entries_only",
+            title: "Entries Only",
+            permissions: json!(["entries.view:main", "entries.edit:main"]),
+        })
+        .await?;
+        attach_role(entries_only.id, entries_only_role.id).await?;
+
+        app.get("/cp/navigations/main")
+            .header("Accept", "application/json")
+            .acting_as(&entries_only)
+            .await
+            .assert_status(403);
+        app.put("/cp/navigations/main")
+            .header("Accept", "application/json")
+            .json(json!({ "tree": [] }))
+            .acting_as(&entries_only)
+            .await
+            .assert_status(403);
+
+        // 4c. Nav editor (`navigations.edit` without `navigations.manage`) cannot create arbitrary new nav files.
+        let nav_editor = create!(User {
+            name: "Sofia Marchetti",
+            email: "sofia@fieldnotes.dev",
+            password: "NavTestEditorOnly2026!",
+            is_super_admin: false,
+        })
+        .await?;
+        let nav_editor_role = create!(Role {
+            handle: "nav_editor",
+            title: "Nav Editor",
+            permissions: json!(["navigations.view", "navigations.edit"]),
+        })
+        .await?;
+        attach_role(nav_editor.id, nav_editor_role.id).await?;
+
+        app.put("/cp/navigations/arbitrary_new")
+            .header("Accept", "application/json")
+            .json(json!({ "site": "default", "tree": [] }))
+            .acting_as(&nav_editor)
+            .await
+            .assert_status(404);
 
         // 5. Valid 3-level nested save persists cleanly and reloads ContentStore.
         let updated_payload = json!({
