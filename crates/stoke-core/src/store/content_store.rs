@@ -25,7 +25,8 @@ use crate::models::{
     CollectionConfig, CollectionTree, Entry, GlobalSet, ModelError, NavNode, NavTree, TreeNode,
 };
 use crate::schema::{
-    Blueprint, BlueprintError, CoercionOptions, EntryStatus, FieldValue, coerce_data_for_blueprint,
+    Blueprint, BlueprintError, CoercionOptions, EntryStatus, FieldValue, Fieldset,
+    coerce_data_for_blueprint,
 };
 use crate::store::graph::{
     ContentGraph, field_map_to_json_map, posix_path, substitute_entry_route,
@@ -1072,6 +1073,81 @@ impl ContentStore {
         });
 
         Ok(bp_arc)
+    }
+
+    /// Validates, serializes deterministically, and atomically saves a reusable [`Fieldset`]
+    /// to `fieldsets/{handle}.yaml`, verifying cycle freedom and resolution across all blueprints
+    /// and global blocks before touching disk.
+    pub async fn save_fieldset(
+        &self,
+        fieldset: Fieldset,
+        expected_etag: Option<&str>,
+    ) -> Result<Arc<Fieldset>, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let current = self.graph.load_full();
+
+        let mut yaml =
+            serde_saphyr::to_string_with_options(&fieldset, frontmatter_serializer_options())?;
+        if !yaml.ends_with('\n') {
+            yaml.push('\n');
+        }
+        // Strict YAML round-trip + handle/width/regex/config syntax validation.
+        let validated = Fieldset::from_yaml_str(&yaml)?;
+
+        let mut candidate_fieldsets = current.fieldsets.clone();
+        candidate_fieldsets.insert(validated.handle.clone(), Arc::new(validated.clone()));
+
+        // Validate that this fieldset (and every dependent block/blueprint) resolves cleanly
+        // without missing imports, circular imports, or duplicate field handles.
+        let probe_bp = Blueprint {
+            handle: validated.handle.clone(),
+            namespace: "fieldsets".to_owned(),
+            title: validated.title.clone(),
+            description: validated.description.clone(),
+            icon: None,
+            color: None,
+            sections: IndexMap::from([(
+                "main".to_owned(),
+                crate::schema::BlueprintSection {
+                    display: validated.title.clone(),
+                    placement: crate::schema::SectionPlacement::Main,
+                    fields: vec![crate::schema::BlueprintFieldEntry::Import {
+                        import: validated.handle.clone(),
+                        prefix: None,
+                    }],
+                },
+            )]),
+        };
+        probe_bp.resolve_fields(&candidate_fieldsets, &current.blocks)?;
+        for blk in current.blocks.values() {
+            blk.resolve_fields(&candidate_fieldsets, &current.blocks)?;
+        }
+        for bp in current.blueprints.values() {
+            bp.resolve_fields(&candidate_fieldsets, &current.blocks)?;
+        }
+
+        let rel_path = format!("fieldsets/{}.yaml", validated.handle);
+        let safe_path = SafePath::resolve(&self.root, &rel_path)?;
+        verify_file_etag(safe_path.as_path(), expected_etag).await?;
+
+        let _content_hash = self.atomic_write_with_echo(&safe_path, yaml).await?;
+
+        let key = format!("fieldsets/{}", validated.handle);
+        let fs_arc = Arc::new(validated);
+        let mut next = (*current).clone();
+        next.fieldsets
+            .insert(fs_arc.handle.clone(), Arc::clone(&fs_arc));
+        next.rebuild_indexes_and_validation();
+        next.generation = current.generation + 1;
+        let new_generation = next.generation;
+
+        self.graph.store(Arc::new(next));
+        let _ = self.events.send(StoreEvent::BlueprintSaved {
+            key,
+            generation: new_generation,
+        });
+
+        Ok(fs_arc)
     }
 
     /// Validates, serializes deterministically, and atomically saves `collection.yaml`.

@@ -7,6 +7,7 @@
 pub mod auth;
 pub mod error;
 pub mod server;
+pub mod tools;
 
 pub use auth::{
     BoxFuture, EditorialReviewReceipt, EditorialReviewRequest, EditorialReviewSink,
@@ -18,7 +19,7 @@ pub use error::{
     INTERNAL_ERROR, McpErrorBody, McpErrorDetail, McpErrorEnvelope, McpToolError, NOT_FOUND,
     NOT_IMPLEMENTED, PATH_TRAVERSAL_BLOCKED, TEMPLATE_COMPILE_ERROR, UNAUTHORIZED_SCOPE,
 };
-pub use server::{StokeMcpServer, ToolStubParams};
+pub use server::StokeMcpServer;
 
 /// Crate version identifier advertised in MCP `ServerConfig` `serverInfo`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

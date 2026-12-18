@@ -6,11 +6,16 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+blake3.workspace = true
 chrono.workspace = true
+html5ever.workspace = true
 http.workspace = true
+indexmap.workspace = true
+minijinja.workspace = true
 rmcp.workspace = true
 schemars.workspace = true
 serde.workspace = true
+serde-saphyr.workspace = true
 serde_json.workspace = true
 stoke-core.workspace = true
 stoke-media.workspace = true
@@ -18,6 +23,9 @@ stoke-templates.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+ulid.workspace = true
+url.workspace = true
 
 [dev-dependencies]
+sqlx.workspace = true
 tempfile.workspace = true

@@ -5579,12 +5579,18 @@ version = "0.1.0"
 name = "stoke-mcp"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "chrono",
+ "html5ever",
  "http",
+ "indexmap",
+ "minijinja",
  "rmcp",
  "schemars",
  "serde",
+ "serde-saphyr",
  "serde_json",
+ "sqlx",
  "stoke-core",
  "stoke-media",
  "stoke-templates",
@@ -5592,6 +5598,8 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "ulid",
+ "url",
 ]
 
 [[package]]

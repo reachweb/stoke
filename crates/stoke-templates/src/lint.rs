@@ -958,6 +958,38 @@ fn check_unused_blueprint_fields(
 // Phase C & D: Static Template Directive & Configured Template Checks
 // =============================================================================
 
+/// Extracts all missing `{% extends %}`, `{% include %}`, `{% import %}`, and `{% from %}`
+/// partial targets referenced by a single template source string.
+pub(crate) fn find_missing_partials_in_source(
+    templates: &TemplateEngine,
+    source: &str,
+) -> Vec<String> {
+    let sanitized = mask_comments_and_raw_blocks(source);
+    let mut missing = Vec::new();
+    let mut seen = HashSet::new();
+
+    for directive in extract_template_directives(&sanitized) {
+        match directive {
+            TemplateDirective::Single { target, .. } => {
+                if !templates.has_template(&target) && seen.insert(target.clone()) {
+                    missing.push(target);
+                }
+            }
+            TemplateDirective::AnyOf { targets, .. } => {
+                if !targets.is_empty() && !targets.iter().any(|t| templates.has_template(t)) {
+                    for target in targets {
+                        if seen.insert(target.clone()) {
+                            missing.push(target);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    missing
+}
+
 fn check_template_directives(
     templates: &TemplateEngine,
     diagnostics: &mut Vec<ValidationDiagnostic>,

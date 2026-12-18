@@ -516,6 +516,37 @@ impl TemplateEngine {
         Ok(())
     }
 
+    /// Lists all discovered template names under `templates_root` in sorted POSIX order.
+    pub fn list_templates(&self) -> Result<Vec<String>, TemplateError> {
+        discover_template_names(&self.templates_root)
+    }
+
+    /// Compiles a single template `(name, source)` in a fresh debug-enabled MiniJinja environment
+    /// (without writing it to disk), returning `Ok(())` when syntax is valid or
+    /// [`TemplateError::Compile`] / [`TemplateError::UnsafePath`] on failure.
+    pub fn compile_check(&self, name: &str, source: &str) -> Result<(), TemplateError> {
+        if let Err(reason) = validate_template_name(name) {
+            return Err(TemplateError::UnsafePath {
+                path: name.to_owned(),
+                message: reason,
+            });
+        }
+        let check_config = self.config.clone().with_debug_info(true);
+        let mut env = build_environment(&self.templates_root, &check_config);
+        env.add_template_owned(name.to_owned(), source.to_owned())
+            .map_err(|source_err| TemplateError::Compile {
+                template: name.to_owned(),
+                source: source_err,
+            })
+    }
+
+    /// Inspects `source` for `{% extends %}`, `{% include %}`, `{% import %}`, and `{% from %}`
+    /// targets that do not currently exist inside `templates_root`.
+    #[must_use]
+    pub fn find_missing_partials(&self, source: &str) -> Vec<String> {
+        crate::lint::find_missing_partials_in_source(self, source)
+    }
+
     /// Scans `templates_root` recursively for all allowed template files and compiles each one
     /// in a fresh debug-enabled environment, returning all compilation/path/I/O errors found.
     #[must_use]
@@ -708,7 +739,7 @@ fn load_template_safe(root: &Path, name: &str) -> Result<Option<String>, minijin
 /// Validates a relative template path against Stoke's security rules:
 /// rejects empty paths, NUL bytes, backslashes, Windows drive prefixes / colons, leading or
 /// trailing slashes, `.` / `..`, hidden dotfile segments, control chars, and disallowed extensions.
-pub(crate) fn validate_template_name(name: &str) -> Result<(), String> {
+pub fn validate_template_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("template name must not be empty".to_owned());
     }

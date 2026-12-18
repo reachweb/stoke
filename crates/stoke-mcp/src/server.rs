@@ -9,11 +9,10 @@ use std::sync::{Arc, OnceLock};
 
 use rmcp::handler::server::common::reject_cursor;
 use rmcp::handler::server::router::tool::ToolRouter;
-use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResult, Implementation, ListResourceTemplatesResult, ListResourcesResult,
-    PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse, Resource,
-    ResourceTemplate, ServerCapabilities, ServerConfig,
+    Implementation, ListResourceTemplatesResult, ListResourcesResult, PaginatedRequestParams,
+    ReadResourceRequestParams, ReadResourceResponse, Resource, ResourceTemplate,
+    ServerCapabilities, ServerConfig,
 };
 use rmcp::service::{RequestContext, ServerInitializeError};
 use rmcp::transport::IntoTransport;
@@ -21,9 +20,7 @@ use rmcp::transport::streamable_http_server::session::local::LocalSessionManager
 use rmcp::transport::streamable_http_server::tower::{
     StreamableHttpServerConfig, StreamableHttpService,
 };
-use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt, tool, tool_handler, tool_router};
-use schemars::JsonSchema;
-use serde::Deserialize;
+use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt, tool_handler};
 use stoke_core::search::SearchIndex;
 use stoke_core::store::ContentStore;
 use stoke_media::MediaService;
@@ -33,16 +30,7 @@ use crate::auth::{
     EditorialReviewSink, McpAuditSink, McpCallerContext, McpPolicy, McpScope, NoopAuditSink,
     NoopEditorialReviewSink,
 };
-use crate::error::{McpErrorEnvelope, McpToolError};
-
-/// Generic object-rooted parameter wrapper used by `T3.1` tool stubs before `T3.2`–`T3.4`
-/// attach strongly typed per-tool schemas.
-#[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
-pub struct ToolStubParams {
-    /// Raw JSON object arguments passed to the tool.
-    #[serde(flatten)]
-    pub arguments: serde_json::Map<String, serde_json::Value>,
-}
+use crate::error::McpErrorEnvelope;
 
 /// Core Stoke CMS MCP server implementing [`rmcp::ServerHandler`].
 ///
@@ -56,7 +44,7 @@ pub struct StokeMcpServer {
     search_index: Arc<dyn SearchIndex>,
     policy: McpPolicy,
     default_caller: McpCallerContext,
-    audit_sink: Arc<dyn McpAuditSink>,
+    pub(crate) audit_sink: Arc<dyn McpAuditSink>,
     review_sink: Arc<dyn EditorialReviewSink>,
     tool_router: ToolRouter<Self>,
 }
@@ -83,6 +71,10 @@ impl StokeMcpServer {
         policy: McpPolicy,
     ) -> Self {
         let default_caller = McpCallerContext::local_stdio(&policy);
+        let tool_router = Self::introspection_router()
+            + Self::authoring_router()
+            + Self::scaffold_router()
+            + Self::verification_router();
         Self {
             content_store,
             templates,
@@ -92,7 +84,7 @@ impl StokeMcpServer {
             default_caller,
             audit_sink: Arc::new(NoopAuditSink),
             review_sink: Arc::new(NoopEditorialReviewSink),
-            tool_router: Self::core_tool_router(),
+            tool_router,
         }
     }
 
@@ -251,340 +243,6 @@ impl StokeMcpServer {
             config,
         )
     }
-
-    fn execute_stub(
-        &self,
-        context: &RequestContext<RoleServer>,
-        required_scope: McpScope,
-        tool_name: &str,
-    ) -> Result<CallToolResult, McpToolError> {
-        self.resolve_caller(context)
-            .require_scope(&self.policy, required_scope)?;
-        Err(McpToolError::not_implemented(tool_name))
-    }
-}
-
-#[tool_router(router = core_tool_router, vis = "pub(crate)")]
-impl StokeMcpServer {
-    // -------------------------------------------------------------------------
-    // Introspection tools (mcp:read)
-    // -------------------------------------------------------------------------
-
-    #[tool(
-        name = "get_site_map",
-        description = "Return the complete Stoke CMS topology: sites, collections, taxonomies, globals, navigations, and active route counts.",
-        annotations(
-            title = "Get Site Map",
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
-    pub async fn get_site_map(
-        &self,
-        Parameters(_params): Parameters<ToolStubParams>,
-        context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpToolError> {
-        self.execute_stub(&context, McpScope::Read, "get_site_map")
-    }
-
-    #[tool(
-        name = "list_blueprints",
-        description = "List all registered Blueprints, Fieldsets, and reusable global Blocks with their canonical keys and namespaces.",
-        annotations(
-            title = "List Blueprints",
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
-    pub async fn list_blueprints(
-        &self,
-        Parameters(_params): Parameters<ToolStubParams>,
-        context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpToolError> {
-        self.execute_stub(&context, McpScope::Read, "list_blueprints")
-    }
-
-    #[tool(
-        name = "get_blueprint_json_schema",
-        description = "Return the Draft 2020-12 JSON Schema for a Blueprint so agents can author valid payloads on the first try.",
-        annotations(
-            title = "Get Blueprint JSON Schema",
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
-    pub async fn get_blueprint_json_schema(
-        &self,
-        Parameters(_params): Parameters<ToolStubParams>,
-        context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpToolError> {
-        self.execute_stub(&context, McpScope::Read, "get_blueprint_json_schema")
-    }
-
-    #[tool(
-        name = "query_entries",
-        description = "Query and filter collection entries by site, status, taxonomy terms, full-text search, sorting, and pagination.",
-        annotations(
-            title = "Query Entries",
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
-    pub async fn query_entries(
-        &self,
-        Parameters(_params): Parameters<ToolStubParams>,
-        context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpToolError> {
-        self.execute_stub(&context, McpScope::Read, "query_entries")
-    }
-
-    #[tool(
-        name = "get_entry",
-        description = "Fetch a single entry by collection and ID or slug, including its current BLAKE3 ETag, raw data, and metadata.",
-        annotations(
-            title = "Get Entry",
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
-    pub async fn get_entry(
-        &self,
-        Parameters(_params): Parameters<ToolStubParams>,
-        context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpToolError> {
-        self.execute_stub(&context, McpScope::Read, "get_entry")
-    }
-
-    #[tool(
-        name = "list_assets",
-        description = "List media assets in a folder with public URLs, MIME metadata, dimensions, alt text, and focal points.",
-        annotations(
-            title = "List Assets",
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
-    pub async fn list_assets(
-        &self,
-        Parameters(_params): Parameters<ToolStubParams>,
-        context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpToolError> {
-        self.execute_stub(&context, McpScope::Read, "list_assets")
-    }
-
-    // -------------------------------------------------------------------------
-    // Schema & template authoring tools (mcp:schema)
-    // -------------------------------------------------------------------------
-
-    #[tool(
-        name = "create_collection",
-        description = "Create or update a Stoke collection definition YAML and ensure its content and blueprint directories exist.",
-        annotations(
-            title = "Create Collection",
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
-    pub async fn create_collection(
-        &self,
-        Parameters(_params): Parameters<ToolStubParams>,
-        context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpToolError> {
-        self.execute_stub(&context, McpScope::Schema, "create_collection")
-    }
-
-    #[tool(
-        name = "create_blueprint",
-        description = "Validate and write a Blueprint, Fieldset, or global Block YAML schema under blueprints/, fieldsets/, or blocks/.",
-        annotations(
-            title = "Create Blueprint",
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = false,
-            open_world_hint = false
-        )
-    )]
-    pub async fn create_blueprint(
-        &self,
-        Parameters(_params): Parameters<ToolStubParams>,
-        context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpToolError> {
-        self.execute_stub(&context, McpScope::Schema, "create_blueprint")
-    }
-
-    #[tool(
-        name = "scaffold_template",
-        description = "Generate and compile-check a MiniJinja template for a collection or block schema under templates/.",
-        annotations(
-            title = "Scaffold Template",
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = false,
-            open_world_hint = false
-        )
-    )]
-    pub async fn scaffold_template(
-        &self,
-        Parameters(_params): Parameters<ToolStubParams>,
-        context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpToolError> {
-        self.execute_stub(&context, McpScope::Schema, "scaffold_template")
-    }
-
-    // -------------------------------------------------------------------------
-    // Content authoring tools (mcp:write)
-    // -------------------------------------------------------------------------
-
-    #[tool(
-        name = "upsert_entry",
-        description = "Validate and atomically create or update a collection entry with ETag concurrency control and draft-policy enforcement.",
-        annotations(
-            title = "Upsert Entry",
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
-    pub async fn upsert_entry(
-        &self,
-        Parameters(_params): Parameters<ToolStubParams>,
-        context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpToolError> {
-        self.execute_stub(&context, McpScope::Write, "upsert_entry")
-    }
-
-    #[tool(
-        name = "delete_entry",
-        description = "Safely delete an entry; blocks if referenced by backlinks unless force is true, and respects draft-only policy.",
-        annotations(
-            title = "Delete Entry",
-            read_only_hint = false,
-            destructive_hint = true,
-            idempotent_hint = false,
-            open_world_hint = false
-        )
-    )]
-    pub async fn delete_entry(
-        &self,
-        Parameters(_params): Parameters<ToolStubParams>,
-        context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpToolError> {
-        self.execute_stub(&context, McpScope::Write, "delete_entry")
-    }
-
-    #[tool(
-        name = "upsert_global",
-        description = "Validate and atomically update a site-scoped global set YAML file.",
-        annotations(
-            title = "Upsert Global",
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
-    pub async fn upsert_global(
-        &self,
-        Parameters(_params): Parameters<ToolStubParams>,
-        context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpToolError> {
-        self.execute_stub(&context, McpScope::Write, "upsert_global")
-    }
-
-    #[tool(
-        name = "upsert_navigation",
-        description = "Validate and atomically update a navigation tree YAML file, verifying referenced entry targets.",
-        annotations(
-            title = "Upsert Navigation",
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
-    pub async fn upsert_navigation(
-        &self,
-        Parameters(_params): Parameters<ToolStubParams>,
-        context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpToolError> {
-        self.execute_stub(&context, McpScope::Write, "upsert_navigation")
-    }
-
-    // -------------------------------------------------------------------------
-    // Verification tools (mcp:read)
-    // -------------------------------------------------------------------------
-
-    #[tool(
-        name = "validate_project",
-        description = "Run full Stoke CMS validation across blueprints, entries, globals, navigations, references, and templates.",
-        annotations(
-            title = "Validate Project",
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
-    pub async fn validate_project(
-        &self,
-        Parameters(_params): Parameters<ToolStubParams>,
-        context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpToolError> {
-        self.execute_stub(&context, McpScope::Read, "validate_project")
-    }
-
-    #[tool(
-        name = "render_route_preview",
-        description = "Render a frontend route through the Data Cascade and MiniJinja engine and return rendered HTML and diagnostics.",
-        annotations(
-            title = "Render Route Preview",
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
-    pub async fn render_route_preview(
-        &self,
-        Parameters(_params): Parameters<ToolStubParams>,
-        context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpToolError> {
-        self.execute_stub(&context, McpScope::Read, "render_route_preview")
-    }
-
-    #[tool(
-        name = "check_broken_links",
-        description = "Crawl rendered routes to detect broken internal links, broken images, and images missing alt text.",
-        annotations(
-            title = "Check Broken Links",
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
-    pub async fn check_broken_links(
-        &self,
-        Parameters(_params): Parameters<ToolStubParams>,
-        context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpToolError> {
-        self.execute_stub(&context, McpScope::Read, "check_broken_links")
-    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -687,7 +345,7 @@ mod tests {
 
     use super::*;
     use crate::auth::McpTransport;
-    use crate::error::{McpErrorEnvelope, NOT_IMPLEMENTED, UNAUTHORIZED_SCOPE};
+    use crate::error::{McpErrorEnvelope, UNAUTHORIZED_SCOPE};
 
     struct NoopSearchIndex;
 
@@ -1038,7 +696,11 @@ mod tests {
                 "method": "tools/call",
                 "params": {
                     "name": "upsert_entry",
-                    "arguments": {}
+                    "arguments": {
+                        "collection": "pages",
+                        "slug": "home",
+                        "data": {}
+                    }
                 }
             }),
         )
@@ -1054,7 +716,7 @@ mod tests {
             serde_json::from_str(write_text).expect("structured error json");
         assert_eq!(write_env.error.code, UNAUTHORIZED_SCOPE);
 
-        // Read-only tool must pass scope check and reach the T3.1 NOT_IMPLEMENTED stub.
+        // Read-only tool must pass scope check and succeed with real site topology JSON.
         send_jsonrpc(
             &mut client_write,
             &json!({
@@ -1071,13 +733,14 @@ mod tests {
         let read_resp = read_strict_jsonrpc_line(&mut reader, &mut captured_raw).await;
         assert_eq!(read_resp["id"], 3);
         assert!(read_resp.get("error").is_none());
-        assert_eq!(read_resp["result"]["isError"], true);
+        assert_ne!(read_resp["result"]["isError"], true);
         let read_text = read_resp["result"]["content"][0]["text"]
             .as_str()
-            .expect("error json text");
-        let read_env: McpErrorEnvelope =
-            serde_json::from_str(read_text).expect("structured error json");
-        assert_eq!(read_env.error.code, NOT_IMPLEMENTED);
+            .expect("site map json text");
+        let site_map: Value =
+            serde_json::from_str(read_text).expect("valid site map json");
+        assert!(site_map["brand"].is_string());
+        assert!(site_map["sites"].is_array());
 
         drop(client_write);
         drop(reader);

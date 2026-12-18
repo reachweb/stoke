@@ -90,12 +90,24 @@ pub struct MissingAltImage {
 }
 
 /// Configuration options controlling [`LinkChecker::check_all_with_options`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct LinkCheckOptions {
     /// When `true`, renders and resolves draft and future-dated entries (default `false`).
     pub include_drafts: bool,
+    /// When `true`, checks local `<img src>` existence and missing `alt` attributes (default `true`).
+    pub check_images: bool,
     /// Optional deterministic UTC clock override (`Utc::now()` when `None`).
     pub now: Option<DateTime<Utc>>,
+}
+
+impl Default for LinkCheckOptions {
+    fn default() -> Self {
+        Self {
+            include_drafts: false,
+            check_images: true,
+            now: None,
+        }
+    }
 }
 
 impl LinkCheckOptions {
@@ -103,6 +115,13 @@ impl LinkCheckOptions {
     #[must_use]
     pub const fn with_include_drafts(mut self, include_drafts: bool) -> Self {
         self.include_drafts = include_drafts;
+        self
+    }
+
+    /// Sets whether `<img src>` existence and missing `alt` attributes are checked.
+    #[must_use]
+    pub const fn with_check_images(mut self, check_images: bool) -> Self {
+        self.check_images = check_images;
         self
     }
 
@@ -125,6 +144,9 @@ impl LinkCheckOptions {
 pub struct LinkCheckReport {
     /// Number of routes rendered and inspected in memory.
     pub checked_routes: usize,
+    /// Number of internal links (and local images when `check_images` is `true`) checked.
+    #[serde(default)]
+    pub links_checked: usize,
     /// Deterministically sorted list of broken internal links.
     pub broken_links: Vec<BrokenLink>,
     /// Deterministically sorted list of missing or invalid local images.
@@ -185,6 +207,7 @@ impl LinkChecker {
         let routes = collect_target_routes(&graph, templates, active_router, options, now);
 
         let mut checked_routes = 0usize;
+        let mut links_checked = 0usize;
         let mut broken_links = Vec::new();
         let mut broken_images = Vec::new();
         let mut missing_alt_images = Vec::new();
@@ -302,6 +325,7 @@ impl LinkChecker {
                 else {
                     continue;
                 };
+                links_checked += 1;
 
                 if !is_valid_internal_target(
                     &graph,
@@ -348,7 +372,9 @@ impl LinkChecker {
             }
 
             // Check every `<img ...>` for `alt` presence and local `src` existence.
+            if options.check_images {
             for img in extracted.images {
+                links_checked += 1;
                 let raw_src = img.src.as_deref().unwrap_or("").trim().to_owned();
 
                 if !img.has_alt {
@@ -469,6 +495,7 @@ impl LinkChecker {
                     });
                 }
             }
+            }
         }
 
         broken_links.sort_by(|a, b| {
@@ -497,6 +524,7 @@ impl LinkChecker {
 
         LinkCheckReport {
             checked_routes,
+            links_checked,
             broken_links,
             broken_images,
             missing_alt_images,
