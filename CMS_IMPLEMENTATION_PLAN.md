@@ -16,10 +16,10 @@ Update counts and statuses as tasks are completed. Pick the first unchecked task
 | **Phase 1** | Core Flat-File Content Engine, Blueprints, Validator & Query Builder | `1R + 10T` | 11 | `11 / 11` | `Complete` |
 | **Phase 2** | Templating, Public Routing, Media Pipeline & SEO | `2R + 9T` | 11 | `11 / 11` | `Complete` |
 | **Phase 3** | Embedded Rust MCP Server (`stdio` + Streamable HTTP) & Agent Skills | `1R + 8T` | 9 | `9 / 9` | `Complete` |
-| **Phase 4** | Control Panel Design System & Authoring MVP | `1R + 11T` | 12 | `1 / 12` | `In Progress` |
+| **Phase 4** | Control Panel Design System & Authoring MVP | `1R + 11T` | 12 | `5 / 12` | `In Progress` |
 | **Phase 5** | Split-Screen Live Preview (Reverb), Durable Workflows, Git & Polish | `1R + 8T` | 9 | `0 / 9` | `Not Started` |
 | **Phase 6** | End-to-End Agent Benchmark, Security Hardening & Production Readiness | `1R + 5T` | 6 | `0 / 6` | `Not Started` |
-| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`40 / 66`** | **`In Progress`** |
+| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`44 / 66`** | **`In Progress`** |
 
 ---
 
@@ -1481,7 +1481,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     - **Ghost / Craft 5 Editorial UX:** `T0.6` already shipped core Layer 1–3 tokens in `resources/css/app.css`, `<head>` theme script, and `resources/js/lib/theme.ts`; enforce stacked `SlideoutDrawer` max depth `3` (`z-index: 50/51/55 + d*20`) with per-layer unsaved-changes guard, `68ch` (`--editor-prose-max`) prose measure, and LIFO `Cmd+S` `SaveScopeRegistry` + `beforeunload`/`router.on('before')` dirty guards.
   - **Verification:** `docs/research/R4.1_cp_frontend_architecture_spike.md` contains verified TipTap <-> `BardNode` JSON fixtures, Radix focus-trap rules, and the chosen nested-tree DnD algorithm.
 
-- [ ] **T4.1 — Implement Three-Layer Design Tokens (`@theme`, Light/Dark Modes, Typography & Motion)**
+- [x] **T4.1 — Implement Three-Layer Design Tokens (`@theme`, Light/Dark Modes, Typography & Motion)**
   - **Depends on:** T0.6, R4.1
   - **Files:** `resources/css/app.css`, `resources/js/hooks/useTheme.ts`, `resources/js/lib/theme.ts`, `resources/views/app.html`
   - **Paraframe Frames:** Board Design Guide (`01ma4hp9c1xcnp1pqp8j3hbcac`), `frame:30vaiwd420` (Dashboard placeholder light), `frame:wzwvtnna5m` (Dashboard placeholder dark)
@@ -1491,7 +1491,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Self-host or bundle `Inter` and `JetBrains Mono` WOFF2 fonts (`@fontsource-variable/inter`, `@fontsource-variable/jetbrains-mono` or `public/fonts/`), expose `resources/js/hooks/useTheme.ts` (`light` | `dark` | `system`, consolidating `resources/js/lib/theme.ts`), and verify the `<head>` zero-FOUT theme script.
   - **Verification:** `npm run build && npx tsc --noEmit` passes; Vitest/unit check confirms no hardcoded hex colors in CP components and WCAG AA (`>= 4.5:1`) contrast ratios on primary buttons in both themes.
 
-- [ ] **T4.2 — Install & Configure `shadcn/ui` Primitives, Iconography & Core Studio Layout Shell**
+- [x] **T4.2 — Install & Configure `shadcn/ui` Primitives, Iconography & Core Studio Layout Shell**
   - **Depends on:** T4.1, R4.1
   - **Files:** `components.json`, `resources/js/lib/utils.ts`, `resources/js/components/studio/StudioPortalContext.tsx`, `resources/js/components/ui/*` (`button.tsx`, `input.tsx`, `textarea.tsx`, `badge.tsx`, `dialog.tsx`, `alert-dialog.tsx`, `sheet.tsx`, `popover.tsx`, `dropdown-menu.tsx`, `tabs.tsx`, `select.tsx`, `switch.tsx`, `checkbox.tsx`, `tooltip.tsx`, `scroll-area.tsx`, `separator.tsx`, `table.tsx`, `command.tsx`), `resources/js/layouts/StudioLayout.tsx`, `resources/js/layouts/AuthLayout.tsx`, `resources/js/pages/Dashboard.tsx`
   - **Paraframe Frames:** `frame:tviegys4kj` (Home: overview), `frame:ivpbjb3yda` (Mobile: navigation drawer open, 390×844)
@@ -1501,7 +1501,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Add responsive mobile slide-in navigation drawer below `1024px` (`lg`) matching `frame:ivpbjb3yda`.
   - **Verification:** `npx tsc --noEmit && npm run build` succeeds; Vitest smoke test renders `StudioLayout` in both light and dark modes with zero accessibility warnings.
 
-- [ ] **T4.3 — Implement Control Panel Authentication, Role/Permission Guards & Inertia Shared Props**
+- [x] **T4.3 — Implement Control Panel Authentication, Role/Permission Guards & Inertia Shared Props**
   - **Depends on:** T0.4, T4.2
   - **Files:** `src/http/middleware/require_permission.rs`, `src/http/handlers/cp/auth.rs`, `src/http/handlers/cp/shared.rs`, `resources/js/pages/Auth/Login.tsx`, `resources/js/pages/Auth/Setup.tsx`, `resources/js/pages/Errors/Forbidden.tsx`, `resources/js/types/inertia.d.ts`
   - **Paraframe Frames:** `frame:cie9v3b3je` (Sign in: light), `frame:z4z0csskqi` (Sign in: wrong password), `frame:al6v6pa7k2` (First-run setup: create admin), `frame:hl73lfm6qf` (Forbidden: 403)
@@ -1511,7 +1511,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Implement `RequirePermission` route middleware enforcing collection/blueprint/asset/settings RBAC rules with a clean 403 Inertia error page (`Errors/Forbidden.tsx` matching `frame:hl73lfm6qf`).
   - **Verification:** `cargo test --test cp_auth` verifies unauthenticated redirect to `/cp/login`, successful login + session cookie, and 403 enforcement for non-privileged roles.
 
-- [ ] **T4.4 — Build Command Palette (`Cmd+K`), Global Search Endpoint & Keyboard Shortcut Registry**
+- [x] **T4.4 — Build Command Palette (`Cmd+K`), Global Search Endpoint & Keyboard Shortcut Registry**
   - **Depends on:** T1.10, T4.2, T4.3
   - **Files:** `src/http/handlers/cp/search.rs`, `resources/js/components/studio/CommandPalette.tsx`, `resources/js/hooks/useHotkeys.ts`
   - **Paraframe Frames:** `frame:w2za92zq36` (Command palette: open)
