@@ -15,11 +15,11 @@ Update counts and statuses as tasks are completed. Pick the first unchecked task
 | **Phase 0** | Project Setup, Workspace Architecture & Laravel Rust Beta Validation | `2R + 6T` | 8 | `8 / 8` | `Complete` |
 | **Phase 1** | Core Flat-File Content Engine, Blueprints, Validator & Query Builder | `1R + 10T` | 11 | `11 / 11` | `Complete` |
 | **Phase 2** | Templating, Public Routing, Media Pipeline & SEO | `2R + 9T` | 11 | `11 / 11` | `Complete` |
-| **Phase 3** | Embedded Rust MCP Server (`stdio` + Streamable HTTP) & Agent Skills | `1R + 8T` | 9 | `2 / 9` | `In Progress` |
+| **Phase 3** | Embedded Rust MCP Server (`stdio` + Streamable HTTP) & Agent Skills | `1R + 8T` | 9 | `5 / 9` | `In Progress` |
 | **Phase 4** | Control Panel Design System & Authoring MVP | `1R + 11T` | 12 | `0 / 12` | `Not Started` |
 | **Phase 5** | Split-Screen Live Preview (Reverb), Durable Workflows, Git & Polish | `1R + 8T` | 9 | `0 / 9` | `Not Started` |
 | **Phase 6** | End-to-End Agent Benchmark, Security Hardening & Production Readiness | `1R + 5T` | 6 | `0 / 6` | `Not Started` |
-| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`32 / 66`** | **`In Progress`** |
+| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`35 / 66`** | **`In Progress`** |
 
 ---
 
@@ -1394,7 +1394,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     5. Register `stoke mcp [--read-only] [--draft-only]` in `src/routes/console.rs` configuring `tracing_subscriber` strictly to `std::io::stderr` before calling `rmcp::serve_stdio`.
   - **Verification:** `cargo test -p stoke-mcp server::` performs an in-process JSON-RPC `initialize` + `tools/list` handshake over duplex pipe, verifies `ToolAnnotations` metadata, and confirms zero stray stdout bytes.
 
-- [ ] **T3.2 — Implement MCP Introspection Tools (`get_site_map`, `list_blueprints`, `get_blueprint_json_schema`, `query_entries`, `get_entry`, `list_assets`)**
+- [x] **T3.2 — Implement MCP Introspection Tools (`get_site_map`, `list_blueprints`, `get_blueprint_json_schema`, `query_entries`, `get_entry`, `list_assets`)**
   - **Depends on:** T1.4, T1.10, T3.1
   - **Files:** `crates/stoke-mcp/src/tools/introspection.rs`, `crates/stoke-mcp/src/tools/mod.rs`
   - **Steps:**
@@ -1404,7 +1404,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     4. Return compact, token-efficient JSON payloads (excluding raw bodies in list views unless explicitly fetched via `get_entry`).
   - **Verification:** `cargo test -p stoke-mcp tools::introspection` executes each tool via MCP `tools/call` against a fixture site and validates response schemas.
 
-- [ ] **T3.3 — Implement MCP Authoring & Scaffolding Tools (`create_collection`, `create_blueprint`, `upsert_entry`, `delete_entry`, `upsert_global`, `upsert_navigation`, `scaffold_template`)**
+- [x] **T3.3 — Implement MCP Authoring & Scaffolding Tools (`create_collection`, `create_blueprint`, `upsert_entry`, `delete_entry`, `upsert_global`, `upsert_navigation`, `scaffold_template`)**
   - **Depends on:** T1.7, T2.2, T3.1
   - **Files:** `crates/stoke-mcp/src/tools/authoring.rs`, `crates/stoke-mcp/src/tools/scaffold.rs`
   - **Steps:**
@@ -1414,7 +1414,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     4. Implement `scaffold_template` generating idiomatic MiniJinja HTML bound to a Blueprint's exact fields and running immediate `TemplateEngine::compile_check`.
   - **Verification:** `cargo test -p stoke-mcp tools::authoring` verifies valid creation, structured `BLUEPRINT_VALIDATION_FAILED` self-healing responses, backlink deletion guards, and draft-policy downgrading.
 
-- [ ] **T3.4 — Implement MCP Verification Tools (`validate_project`, `render_route_preview`, `check_broken_links`)**
+- [x] **T3.4 — Implement MCP Verification Tools (`validate_project`, `render_route_preview`, `check_broken_links`)**
   - **Depends on:** T2.8, T3.1
   - **Files:** `crates/stoke-mcp/src/tools/verification.rs`
   - **Steps:**
