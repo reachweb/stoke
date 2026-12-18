@@ -16,10 +16,10 @@ Update counts and statuses as tasks are completed. Pick the first unchecked task
 | **Phase 1** | Core Flat-File Content Engine, Blueprints, Validator & Query Builder | `1R + 10T` | 11 | `11 / 11` | `Complete` |
 | **Phase 2** | Templating, Public Routing, Media Pipeline & SEO | `2R + 9T` | 11 | `11 / 11` | `Complete` |
 | **Phase 3** | Embedded Rust MCP Server (`stdio` + Streamable HTTP) & Agent Skills | `1R + 8T` | 9 | `9 / 9` | `Complete` |
-| **Phase 4** | Control Panel Design System & Authoring MVP | `1R + 11T` | 12 | `0 / 12` | `Not Started` |
+| **Phase 4** | Control Panel Design System & Authoring MVP | `1R + 11T` | 12 | `1 / 12` | `In Progress` |
 | **Phase 5** | Split-Screen Live Preview (Reverb), Durable Workflows, Git & Polish | `1R + 8T` | 9 | `0 / 9` | `Not Started` |
 | **Phase 6** | End-to-End Agent Benchmark, Security Hardening & Production Readiness | `1R + 5T` | 6 | `0 / 6` | `Not Started` |
-| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`39 / 66`** | **`In Progress`** |
+| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`40 / 66`** | **`In Progress`** |
 
 ---
 
@@ -1461,7 +1461,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
 
 ### Phase 4: Control Panel Design System & Authoring MVP (12 Tasks: 1 Research + 11 Build)
 
-- [ ] **R4.1 — [Research] Spike TipTap v3 React NodeViews, Radix Focus-Trapping, Tree DnD & Inertia v3 Form Protocol**
+- [x] **R4.1 — [Research] Spike TipTap v3 React NodeViews, Radix Focus-Trapping, Tree DnD & Inertia v3 Form Protocol**
   - **Depends on:** T0.6
   - **Files:** `docs/research/R4.1_cp_frontend_architecture_spike.md`
   - **Steps:**
