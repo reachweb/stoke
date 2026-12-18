@@ -1,0 +1,43 @@
+import type {
+    ElementSummary,
+    ResolvedFieldDef,
+    TermSummary,
+} from '@/types/blueprint';
+
+export interface FieldRenderContext {
+    /** Active site handle for relation searches and inline term creation. */
+    site: string;
+    /** Active collection handle (for slideout breadcrumbs like `Opened from: Articles`). */
+    collectionTitle?: string;
+    /** Route pattern for live URI previews on `SlugField` (e.g. `/blog/{year}/{slug}`). */
+    routePattern?: string | null;
+    /** Color presets sourced from `config/stoke.yaml` (eliminating hardcoded hex literals in TSX). */
+    colorPresets?: string[];
+    /** Pre-hydrated entry summaries keyed by ID or slug. */
+    entriesByRef?: Record<string, ElementSummary>;
+    /** Pre-hydrated term summaries keyed by slug or ID. */
+    termsByRef?: Record<string, TermSummary>;
+    /** Registers a newly hydrated or updated entry summary in parent form state. */
+    onEntrySummaryUpdated?: (summary: ElementSummary) => void;
+    /** Registers a newly created/hydrated term summary in parent form state. */
+    onTermSummaryUpdated?: (summary: TermSummary) => void;
+    /** Optional callback to open an entry in a Craft 5 SlideoutDrawer. */
+    onOpenEntrySlideout?: (summary: ElementSummary) => void;
+}
+
+export interface FieldComponentProps<TValue = unknown> {
+    field: ResolvedFieldDef;
+    /** Canonical react-hook-form dot path (e.g. `data.subtitle`, `data.seo.meta_title`). */
+    name: string;
+    /** DOM element ID pairing `<Label htmlFor={id}>` to the input control. */
+    id: string;
+    value: TValue;
+    onChange: (value: TValue) => void;
+    onBlur?: () => void;
+    error?: string;
+    disabled?: boolean;
+    rootData?: Record<string, unknown>;
+    localData?: Record<string, unknown>;
+    context?: FieldRenderContext;
+    getErrorAtPath?: (path: string) => string | undefined;
+}

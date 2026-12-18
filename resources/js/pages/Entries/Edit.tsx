@@ -1,0 +1,1672 @@
+import * as React from 'react';
+import { Head, Link, router, usePage } from '@inertiajs/react';
+import {
+    AlertTriangle,
+    ArrowLeft,
+    CheckCircle2,
+    ChevronDown,
+    ChevronRight,
+    Clock,
+    Eye,
+    FileText,
+    History,
+    Languages,
+    Maximize2,
+    Minimize2,
+    PanelRight,
+    Plus,
+    Search,
+    SlidersHorizontal,
+    Trash2,
+} from 'lucide-react';
+import { Controller, useForm as useRhfForm, useWatch } from 'react-hook-form';
+import { toast } from 'sonner';
+import {
+    BlueprintForm,
+    BlueprintSectionTabs,
+    findSectionForErrorPath,
+    getErrorMessageAtPath,
+} from '@/components/fields/BlueprintForm';
+import { DateField } from '@/components/fields/DateField';
+import { MarkdownField } from '@/components/fields/MarkdownField';
+import { SlugField } from '@/components/fields/SlugField';
+import type { FieldRenderContext } from '@/components/fields/types';
+import { SlideoutStackHost } from '@/components/studio/SlideoutDrawer';
+import {
+    SlideoutStackProvider,
+    useSlideoutStack,
+} from '@/components/studio/SlideoutStackContext';
+import { StatusChip } from '@/components/studio/StatusChip';
+import {
+    AlertDialog,
+    AlertDialogAction,
+    AlertDialogCancel,
+    AlertDialogContent,
+    AlertDialogDescription,
+    AlertDialogFooter,
+    AlertDialogHeader,
+    AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
+import { Button } from '@/components/ui/button';
+import {
+    DropdownMenu,
+    DropdownMenuContent,
+    DropdownMenuItem,
+    DropdownMenuSeparator,
+    DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
+import { Kbd } from '@/components/ui/kbd';
+import { Label } from '@/components/ui/label';
+import {
+    Select,
+    SelectContent,
+    SelectItem,
+    SelectTrigger,
+    SelectValue,
+} from '@/components/ui/select';
+import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { useHotkeys, useSaveScope } from '@/hooks/useHotkeys';
+import { StudioLayout } from '@/layouts/StudioLayout';
+import {
+    applyServerErrorsToForm,
+    createBlueprintAjvResolver,
+    flattenFormErrors,
+} from '@/lib/blueprintResolver';
+import { cn } from '@/lib/utils';
+import type {
+    BlueprintSectionDef,
+    ElementSummary,
+    EntryEditorPayload,
+    EntryFormValues,
+    EntryLocale,
+    ResolvedFieldDef,
+    TermSummary,
+} from '@/types/blueprint';
+import type { SharedPageProps } from '@/types/inertia';
+
+const INSPECTOR_STORAGE_KEY = 'stoke-inspector-open';
+
+const STATUS_OPTIONS = [
+    { value: 'draft', label: 'Draft' },
+    { value: 'in_review', label: 'In Review' },
+    { value: 'scheduled', label: 'Scheduled' },
+    { value: 'published', label: 'Published' },
+] as const;
+
+function countDirtyLeaves(obj: unknown): number {
+    if (!obj) return 0;
+    if (obj === true) return 1;
+    if (Array.isArray(obj)) {
+        return obj.reduce<number>((sum, item) => sum + countDirtyLeaves(item), 0);
+    }
+    if (typeof obj === 'object') {
+        return Object.values(obj as Record<string, unknown>).reduce<number>(
+            (sum, v) => sum + countDirtyLeaves(v),
+            0,
+        );
+    }
+    return 0;
+}
+
+function buildInitialFormValues(payload: EntryEditorPayload): EntryFormValues {
+    return {
+        slug: payload.entry.slug ?? '',
+        status: payload.entry.status ?? 'draft',
+        publishedAt: payload.entry.publishedAt ?? null,
+        blueprint: payload.entry.blueprint ?? payload.blueprint.handle,
+        site: payload.entry.site ?? 'default',
+        originId: payload.entry.originId ?? null,
+        data: { ...(payload.entry.data ?? {}) },
+        bodyMarkdown: payload.entry.bodyMarkdown ?? '',
+    };
+}
+
+function findPromotedTitleField(
+    mainSections: readonly BlueprintSectionDef[],
+): ResolvedFieldDef | null {
+    const primary = mainSections[0];
+    if (!primary) return null;
+    for (const handle of ['title', 'name', 'heading']) {
+        const match = primary.fields.find((f) => f.handle === handle && f.type === 'text');
+        if (match) return match;
+    }
+    return null;
+}
+
+function isSeoSection(section: BlueprintSectionDef): boolean {
+    const key = section.key.toLowerCase();
+    const display = section.display.toLowerCase();
+    return key === 'seo' || display === 'seo' || key.includes('search');
+}
+
+function extractFirstString(
+    data: Record<string, unknown>,
+    keys: readonly string[],
+): string | null {
+    for (const key of keys) {
+        const direct = data[key];
+        if (typeof direct === 'string' && direct.trim()) {
+            return direct.trim();
+        }
+        const seoGroup = data.seo;
+        if (seoGroup && typeof seoGroup === 'object' && !Array.isArray(seoGroup)) {
+            const nested = (seoGroup as Record<string, unknown>)[key];
+            if (typeof nested === 'string' && nested.trim()) {
+                return nested.trim();
+            }
+        }
+    }
+    return null;
+}
+
+function formatPreviewDate(iso: string | null | undefined): string | null {
+    if (!iso) return null;
+    const match = iso.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (!match) return null;
+    const months = [
+        'Jan',
+        'Feb',
+        'Mar',
+        'Apr',
+        'May',
+        'Jun',
+        'Jul',
+        'Aug',
+        'Sep',
+        'Oct',
+        'Nov',
+        'Dec',
+    ];
+    const mIdx = Number.parseInt(match[2], 10) - 1;
+    const day = Number.parseInt(match[3], 10);
+    if (mIdx < 0 || mIdx > 11) return null;
+    return `${months[mIdx]} ${day}, ${match[1]}`;
+}
+
+function EntryEditorWorkspace(props: EntryEditorPayload) {
+    const {
+        mode,
+        collection,
+        blueprint,
+        jsonSchema,
+        entry,
+        locales,
+        hydratedRelations,
+        colorPresets,
+        submitUrl,
+        deleteUrl,
+    } = props;
+
+    const page = usePage<SharedPageProps>();
+    const activeSite = page.props.activeSite;
+    const { openEntrySlideout, hasDirtySlideouts } = useSlideoutStack();
+
+    const mainSections = React.useMemo(
+        () => blueprint.sections.filter((s) => s.placement === 'main'),
+        [blueprint.sections],
+    );
+    const sidebarSections = React.useMemo(
+        () => blueprint.sections.filter((s) => s.placement === 'sidebar'),
+        [blueprint.sections],
+    );
+    const allFields = React.useMemo(
+        () => blueprint.sections.flatMap((s) => s.fields),
+        [blueprint.sections],
+    );
+    const promotedTitleField = React.useMemo(
+        () => findPromotedTitleField(mainSections),
+        [mainSections],
+    );
+    const hasBodyFieldInMain = React.useMemo(
+        () =>
+            mainSections.some((s) =>
+                s.fields.some(
+                    (f) =>
+                        f.handle === 'body' ||
+                        f.handle === 'content' ||
+                        f.type === 'markdown' ||
+                        f.type === 'bard',
+                ),
+            ),
+        [mainSections],
+    );
+
+    const [activeTab, setActiveTab] = React.useState<string>(mainSections[0]?.key ?? '');
+    const [focusMode, setFocusMode] = React.useState(false);
+    const [mobileDetailsOpen, setMobileDetailsOpen] = React.useState(false);
+    const [deleteDialogOpen, setDeleteDialogOpen] = React.useState(false);
+    const [deleting, setDeleting] = React.useState(false);
+    const [saving, setSaving] = React.useState(false);
+
+    const [inspectorOpen, setInspectorOpen] = React.useState<boolean>(() => {
+        if (typeof window === 'undefined') return true;
+        try {
+            const stored = window.localStorage.getItem(INSPECTOR_STORAGE_KEY);
+            return stored === null ? true : stored === 'true';
+        } catch {
+            return true;
+        }
+    });
+
+    const toggleInspector = React.useCallback(() => {
+        setFocusMode(false);
+        setInspectorOpen((prev) => {
+            const next = !prev;
+            try {
+                window.localStorage.setItem(INSPECTOR_STORAGE_KEY, String(next));
+            } catch {
+                // Ignore storage errors.
+            }
+            return next;
+        });
+    }, []);
+
+    const toggleFocusMode = React.useCallback(() => {
+        setFocusMode((prev) => !prev);
+    }, []);
+
+    // Relation summary maps updated live when SlideoutDrawers save or new terms are created.
+    const [entriesByRef, setEntriesByRef] = React.useState<Record<string, ElementSummary>>(
+        () => hydratedRelations?.entries ?? {},
+    );
+    const [termsByRef, setTermsByRef] = React.useState<Record<string, TermSummary>>(
+        () => hydratedRelations?.terms ?? {},
+    );
+
+    React.useEffect(() => {
+        setEntriesByRef(hydratedRelations?.entries ?? {});
+        setTermsByRef(hydratedRelations?.terms ?? {});
+    }, [hydratedRelations]);
+
+    // Memoize compiled AJV Draft 2020-12 validator by blueprint key + entry etag (`R4.1 §3.2`).
+    const resolver = React.useMemo(
+        () =>
+            createBlueprintAjvResolver<EntryFormValues>(allFields, jsonSchema, {
+                validateSlug: true,
+            }),
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+        [blueprint.key, entry.etag, jsonSchema],
+    );
+
+    const form = useRhfForm<EntryFormValues>({
+        resolver,
+        defaultValues: buildInitialFormValues(props),
+        shouldUnregister: false,
+        mode: 'onSubmit',
+        reValidateMode: 'onChange',
+    });
+
+    const lastEntrySignatureRef = React.useRef(`${entry.id ?? 'new'}:${entry.etag ?? ''}:${entry.site}`);
+    React.useEffect(() => {
+        const nextSig = `${entry.id ?? 'new'}:${entry.etag ?? ''}:${entry.site}`;
+        if (nextSig !== lastEntrySignatureRef.current) {
+            lastEntrySignatureRef.current = nextSig;
+            form.reset(buildInitialFormValues(props));
+        }
+    }, [entry.etag, entry.id, entry.site, form, props]);
+
+    const watchedData =
+        (useWatch({ control: form.control, name: 'data' }) as
+            | Record<string, unknown>
+            | undefined) ?? {};
+    const watchedSlug = useWatch({ control: form.control, name: 'slug' }) ?? '';
+    const watchedStatus = useWatch({ control: form.control, name: 'status' }) ?? entry.status;
+    const watchedPublishedAt = useWatch({ control: form.control, name: 'publishedAt' });
+
+    const displayTitleText = promotedTitleField
+        ? typeof watchedData[promotedTitleField.handle] === 'string'
+            ? (watchedData[promotedTitleField.handle] as string)
+            : ''
+        : typeof watchedData.title === 'string'
+          ? watchedData.title
+          : entry.slug;
+
+    const pageHeadingTitle =
+        displayTitleText.trim() ||
+        (mode === 'create' ? `New ${collection.singularTitle}` : entry.slug || 'Untitled');
+
+    const isDirty = form.formState.isDirty;
+    const dirtyCount = React.useMemo(() => {
+        if (!isDirty) return 0;
+        return Math.max(1, countDirtyLeaves(form.formState.dirtyFields));
+    }, [form.formState.dirtyFields, isDirty]);
+
+    const flattenedErrors = React.useMemo(
+        () => flattenFormErrors(form.formState.errors),
+        [form.formState.errors],
+    );
+
+    // Refs for dual navigation guard (`beforeunload` + `router.on('before')`, `R4.1 §5.4`).
+    const isOwnSaveVisitRef = React.useRef(false);
+    const bypassLeaveGuardRef = React.useRef(false);
+    const [pendingNavigationUrl, setPendingNavigationUrl] = React.useState<string | null>(null);
+    const [savingAndLeaving, setSavingAndLeaving] = React.useState(false);
+
+    const canvasRef = React.useRef<HTMLDivElement | null>(null);
+    const titleTextareaRef = React.useRef<HTMLTextAreaElement | null>(null);
+
+    // Auto-grow the Ghost-style borderless display title textarea.
+    React.useLayoutEffect(() => {
+        const el = titleTextareaRef.current;
+        if (!el) return;
+        el.style.height = 'auto';
+        el.style.height = `${el.scrollHeight}px`;
+    }, [displayTitleText, activeTab, focusMode]);
+
+    // Jump to a validation error field, switching tabs or opening Meta Inspector if needed.
+    const jumpToErrorPath = React.useCallback(
+        (errorPath: string) => {
+            const loc = findSectionForErrorPath(blueprint, errorPath);
+            if (loc.placement === 'main' && loc.sectionKey) {
+                setActiveTab(loc.sectionKey);
+            } else if (loc.placement === 'inspector' || loc.placement === 'sidebar') {
+                setFocusMode(false);
+                setInspectorOpen(true);
+                if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+                    setMobileDetailsOpen(true);
+                }
+            }
+
+            requestAnimationFrame(() => {
+                const escaped =
+                    typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+                        ? CSS.escape(errorPath)
+                        : errorPath.replace(/"/g, '\\"');
+                const anchor = document.querySelector<HTMLElement>(
+                    `[data-field-path="${escaped}"]`,
+                );
+                if (anchor) {
+                    anchor.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                    const focusable = anchor.querySelector<HTMLElement>(
+                        'input, textarea, select, button, [tabindex="0"]',
+                    );
+                    focusable?.focus({ preventScroll: true });
+                }
+            });
+        },
+        [blueprint],
+    );
+
+    const notifyValidationErrors = React.useCallback(
+        (firstPath: string | null, count: number) => {
+            if (firstPath) {
+                jumpToErrorPath(firstPath);
+            }
+            toast.error(
+                `${count} ${count === 1 ? 'field needs' : 'fields need'} attention`,
+                {
+                    id: 'entry-validation-summary',
+                    action: firstPath
+                        ? {
+                              label: 'Jump to first ↵',
+                              onClick: () => jumpToErrorPath(firstPath),
+                          }
+                        : undefined,
+                },
+            );
+        },
+        [jumpToErrorPath],
+    );
+
+    const submitEntry = React.useCallback(
+        (overrideStatus?: string): Promise<boolean> => {
+            if (saving) return Promise.resolve(false);
+
+            return new Promise<boolean>((resolve) => {
+                void form.handleSubmit(
+                    (validValues) => {
+                        const finalStatus = overrideStatus ?? validValues.status;
+                        setSaving(true);
+                        isOwnSaveVisitRef.current = true;
+
+                        const requestBody = {
+                            slug: validValues.slug.trim(),
+                            status: finalStatus,
+                            publishedAt: validValues.publishedAt,
+                            blueprint: validValues.blueprint || entry.blueprint,
+                            site: validValues.site || entry.site,
+                            originId: validValues.originId,
+                            data: validValues.data,
+                            bodyMarkdown: validValues.bodyMarkdown,
+                            expectedEtag: entry.etag ?? undefined,
+                        };
+
+                        const visitOptions = {
+                            preserveScroll: true,
+                            preserveState: true,
+                            onSuccess: () => {
+                                form.reset(
+                                    { ...validValues, status: finalStatus },
+                                    { keepErrors: false, keepDirty: false },
+                                );
+                                resolve(true);
+                            },
+                            onError: (errors: Record<string, string>) => {
+                                const { firstErrorPath, count } = applyServerErrorsToForm(
+                                    errors,
+                                    form.setError,
+                                );
+                                notifyValidationErrors(firstErrorPath, Math.max(1, count));
+                                resolve(false);
+                            },
+                            onFinish: () => {
+                                setSaving(false);
+                                isOwnSaveVisitRef.current = false;
+                            },
+                        };
+
+                        const payload = requestBody as unknown as Parameters<typeof router.post>[1];
+                        if (mode === 'create') {
+                            router.post(submitUrl, payload, visitOptions);
+                        } else {
+                            router.put(submitUrl, payload, visitOptions);
+                        }
+                    },
+                    (clientErrors) => {
+                        const flat = flattenFormErrors(clientErrors);
+                        notifyValidationErrors(flat[0]?.path ?? null, Math.max(1, flat.length));
+                        resolve(false);
+                    },
+                )();
+            });
+        },
+        [entry.blueprint, entry.etag, entry.site, form, mode, notifyValidationErrors, saving, submitUrl],
+    );
+
+    // Register main Entry Editor save scope at priority 0 (`R4.1 §5.4` — Slideouts override at `10 + depth`).
+    useSaveScope({
+        scopeId: 'entry-editor-main',
+        priority: 0,
+        isDirty,
+        isSaving: saving,
+        enabled: collection.permissions.canEdit || collection.permissions.canCreate,
+        onSave: () => {
+            void submitEntry();
+        },
+    });
+
+    // Global editor hotkeys (`Cmd+\` Inspector, `Cmd+.` Focus Mode, `Cmd+Shift+P` Preview).
+    const handleOpenPreview = React.useCallback(() => {
+        if (entry.uri && mode === 'edit') {
+            window.open(entry.uri, '_blank', 'noopener,noreferrer');
+        } else {
+            toast('Save this entry first to preview its route.');
+        }
+    }, [entry.uri, mode]);
+
+    useHotkeys({
+        onToggleInspector: toggleInspector,
+        onToggleFocusMode: toggleFocusMode,
+        onTogglePreview: handleOpenPreview,
+    });
+
+    // Dual Unsaved-Changes Guard (`beforeunload` + Inertia `router.on('before')`, `frame:mi2f83c8z3`).
+    const hasUnsaved = isDirty || hasDirtySlideouts;
+
+    React.useEffect(() => {
+        const onBeforeUnload = (event: BeforeUnloadEvent) => {
+            if (!hasUnsaved || isOwnSaveVisitRef.current || bypassLeaveGuardRef.current) {
+                return;
+            }
+            event.preventDefault();
+            event.returnValue = '';
+        };
+        window.addEventListener('beforeunload', onBeforeUnload);
+        return () => window.removeEventListener('beforeunload', onBeforeUnload);
+    }, [hasUnsaved]);
+
+    React.useEffect(() => {
+        const removeListener = router.on('before', (event) => {
+            if (
+                !hasUnsaved ||
+                isOwnSaveVisitRef.current ||
+                bypassLeaveGuardRef.current ||
+                event.detail.visit.prefetch
+            ) {
+                return;
+            }
+            event.preventDefault();
+            setPendingNavigationUrl(event.detail.visit.url.toString());
+        });
+        return () => removeListener();
+    }, [hasUnsaved]);
+
+    const handleDiscardAndLeave = () => {
+        const target = pendingNavigationUrl;
+        setPendingNavigationUrl(null);
+        if (!target) return;
+        bypassLeaveGuardRef.current = true;
+        router.visit(target, {
+            onFinish: () => {
+                bypassLeaveGuardRef.current = false;
+            },
+        });
+    };
+
+    const handleSaveAndLeave = async () => {
+        const target = pendingNavigationUrl;
+        if (!target) return;
+        setSavingAndLeaving(true);
+        try {
+            const ok = await submitEntry();
+            if (ok) {
+                setPendingNavigationUrl(null);
+                bypassLeaveGuardRef.current = true;
+                router.visit(target, {
+                    onFinish: () => {
+                        bypassLeaveGuardRef.current = false;
+                    },
+                });
+            } else {
+                setPendingNavigationUrl(null);
+            }
+        } finally {
+            setSavingAndLeaving(false);
+        }
+    };
+
+    const handleDiscardChanges = () => {
+        form.reset(buildInitialFormValues(props), { keepErrors: false, keepDirty: false });
+        toast('Unsaved changes discarded.');
+    };
+
+    const handleDeleteEntry = () => {
+        if (!deleteUrl || deleting) return;
+        setDeleting(true);
+        isOwnSaveVisitRef.current = true;
+        router.delete(deleteUrl, {
+            data: entry.backlinks.length > 0 ? { force: true } : undefined,
+            onError: () => {
+                toast.error('Unable to delete this entry.');
+            },
+            onFinish: () => {
+                setDeleting(false);
+                isOwnSaveVisitRef.current = false;
+                setDeleteDialogOpen(false);
+            },
+        });
+    };
+
+    const fieldContext = React.useMemo<FieldRenderContext>(
+        () => ({
+            site: entry.site,
+            collectionTitle: collection.title,
+            routePattern: collection.route,
+            colorPresets,
+            entriesByRef,
+            termsByRef,
+            onEntrySummaryUpdated: (summary) => {
+                setEntriesByRef((prev) => ({
+                    ...prev,
+                    [summary.id]: summary,
+                    [summary.slug]: summary,
+                }));
+            },
+            onTermSummaryUpdated: (summary) => {
+                setTermsByRef((prev) => ({
+                    ...prev,
+                    [summary.slug]: summary,
+                    [summary.id]: summary,
+                }));
+            },
+            onOpenEntrySlideout: (summary) => {
+                openEntrySlideout({
+                    title: `Edit ${summary.blueprintTitle} · ${summary.title}`,
+                    parentTitle: collection.title,
+                    collection: summary.collection,
+                    entryId: summary.id,
+                    jsonUrl: summary.jsonUrl,
+                    editUrl: summary.editUrl,
+                    onSaved: (updated) => {
+                        setEntriesByRef((prev) => ({
+                            ...prev,
+                            [updated.id]: updated,
+                            [updated.slug]: updated,
+                        }));
+                    },
+                });
+            },
+        }),
+        [
+            collection.route,
+            collection.title,
+            colorPresets,
+            entriesByRef,
+            entry.site,
+            openEntrySlideout,
+            termsByRef,
+        ],
+    );
+
+    const canWrite =
+        mode === 'create' ? collection.permissions.canCreate : collection.permissions.canEdit;
+    const canPublish = collection.permissions.canPublish;
+    const primaryActionLabel = canPublish ? 'Publish' : 'Save Draft';
+    const primaryTargetStatus = canPublish ? 'published' : watchedStatus === 'published' ? 'draft' : watchedStatus;
+
+    const currentLocale: EntryLocale | undefined =
+        locales.find((l) => l.isCurrent) ?? locales[0];
+    const siblingLocales = locales.filter((l) => l.site !== currentLocale?.site);
+
+    const excludeTitleHandles = React.useMemo(
+        () => (promotedTitleField ? [promotedTitleField.handle] : []),
+        [promotedTitleField],
+    );
+    const excludeTitleSet = React.useMemo(
+        () => new Set(excludeTitleHandles),
+        [excludeTitleHandles],
+    );
+
+    // Locale Switcher dropdown in right slot of horizontal Section Tabs bar (`frame:8b0s8m1xx1`, `dgj56fw6qs`).
+    const localeSwitcher =
+        locales.length > 0 && currentLocale ? (
+            <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                    <button
+                        type="button"
+                        aria-label={`Switch locale: ${currentLocale.name}`}
+                        className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-surface px-2.5 text-xs transition-colors hover:bg-subtle cursor-pointer"
+                    >
+                        <Languages className="h-3.5 w-3.5 text-ink-muted" strokeWidth={1.75} aria-hidden="true" />
+                        <span className="font-mono text-[11px] font-semibold text-accent">
+                            {currentLocale.code}
+                        </span>
+                        <span className="font-medium text-ink">{currentLocale.name}</span>
+                        {siblingLocales.length > 0 && (
+                            <span className="hidden items-center gap-1 border-l border-border pl-1.5 font-mono text-[11px] text-ink-muted sm:inline-flex">
+                                {siblingLocales.map((loc, idx) => (
+                                    <React.Fragment key={loc.site}>
+                                        {idx > 0 && <span>·</span>}
+                                        <span>
+                                            {loc.code}
+                                            {!loc.entryId ? '—' : ''}
+                                        </span>
+                                    </React.Fragment>
+                                ))}
+                            </span>
+                        )}
+                        <ChevronDown className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
+                    </button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="w-60">
+                    {locales.map((loc) => (
+                        <DropdownMenuItem
+                            key={loc.site}
+                            disabled={loc.isCurrent || !loc.editUrl}
+                            onSelect={() => {
+                                if (loc.editUrl) {
+                                    router.visit(loc.editUrl);
+                                }
+                            }}
+                            className="flex items-center justify-between gap-2"
+                        >
+                            <div className="flex items-center gap-2 min-w-0">
+                                <span className="rounded-sm border border-border bg-subtle px-1 py-0.5 font-mono text-[10px] font-semibold text-ink-secondary">
+                                    {loc.code}
+                                </span>
+                                <span className="truncate text-[13px] font-medium text-ink">
+                                    {loc.name}
+                                </span>
+                                {loc.isOrigin && (
+                                    <span className="text-[11px] text-ink-muted">Origin</span>
+                                )}
+                            </div>
+                            <span className="shrink-0 text-[11px] text-ink-muted">
+                                {loc.status ? loc.status : 'Missing'}
+                            </span>
+                        </DropdownMenuItem>
+                    ))}
+                </DropdownMenuContent>
+            </DropdownMenu>
+        ) : null;
+
+    // Shared Meta Inspector contents (rendered inside 336px desktop panel & `<1024px` bottom Sheet).
+    const renderInspectorBody = (mobile: boolean) => (
+        <div className="space-y-5 p-4 lg:p-5">
+            {!mobile && (
+                <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-medium uppercase tracking-[0.6px] text-ink-muted">
+                        Entry
+                    </span>
+                    <button
+                        type="button"
+                        onClick={() =>
+                            toast(
+                                entry.updatedLabel
+                                    ? `Last updated ${entry.updatedLabel}${entry.updatedBy ? ` by ${entry.updatedBy}` : ''}`
+                                    : 'No revisions recorded yet.',
+                            )
+                        }
+                        className="inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 text-xs font-medium text-ink-secondary transition-colors hover:bg-subtle hover:text-ink cursor-pointer"
+                    >
+                        <History className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
+                        <span>History</span>
+                    </button>
+                </div>
+            )}
+
+            {/* Slug (`SlugField` auto-sync on create, locked on edit) */}
+            <Controller
+                control={form.control}
+                name="slug"
+                render={({ field: rhfField }) => (
+                    <SlugField
+                        field={{
+                            handle: 'slug',
+                            display: 'Slug',
+                            type: 'slug',
+                            required: true,
+                            config: {
+                                from: promotedTitleField?.handle ?? 'title',
+                                route: collection.route ?? undefined,
+                            },
+                        }}
+                        name="slug"
+                        id={mobile ? 'mobile-entry-slug' : 'entry-slug'}
+                        value={rhfField.value}
+                        onChange={(nextVal) => rhfField.onChange(nextVal ?? '')}
+                        onBlur={rhfField.onBlur}
+                        error={getErrorMessageAtPath(form.formState.errors, 'slug')}
+                        disabled={!canWrite || saving}
+                        rootData={watchedData}
+                        context={fieldContext}
+                        initialLocked={mode === 'edit'}
+                        lockedHint={
+                            watchedStatus === 'in_review'
+                                ? 'Locked after review'
+                                : mode === 'edit'
+                                  ? 'Locked'
+                                  : undefined
+                        }
+                    />
+                )}
+            />
+
+            {/* Status & Publish Date */}
+            <div className={cn('grid gap-3', mobile ? 'grid-cols-1' : 'grid-cols-2')}>
+                <div data-field-path="status" className="min-w-0 space-y-1.5">
+                    <Label htmlFor={mobile ? 'mobile-entry-status' : 'entry-status'}>
+                        Status
+                    </Label>
+                    <Controller
+                        control={form.control}
+                        name="status"
+                        render={({ field: rhfField }) => (
+                            <Select
+                                value={rhfField.value || 'draft'}
+                                onValueChange={(next) => rhfField.onChange(next)}
+                                disabled={!canWrite || saving}
+                            >
+                                <SelectTrigger
+                                    id={mobile ? 'mobile-entry-status' : 'entry-status'}
+                                    aria-label="Entry status"
+                                    className="px-2.5"
+                                >
+                                    <SelectValue>
+                                        <StatusChip status={rhfField.value || 'draft'} />
+                                    </SelectValue>
+                                </SelectTrigger>
+                                <SelectContent>
+                                    {STATUS_OPTIONS.map((opt) => (
+                                        <SelectItem
+                                            key={opt.value}
+                                            value={opt.value}
+                                            disabled={opt.value === 'published' && !canPublish}
+                                        >
+                                            <StatusChip status={opt.value} />
+                                        </SelectItem>
+                                    ))}
+                                </SelectContent>
+                            </Select>
+                        )}
+                    />
+                </div>
+
+                <div className="min-w-0">
+                    <Controller
+                        control={form.control}
+                        name="publishedAt"
+                        render={({ field: rhfField }) => (
+                            <DateField
+                                field={{
+                                    handle: 'published_at',
+                                    display: 'Publish date',
+                                    type: 'date',
+                                    required: false,
+                                    config: { time_enabled: false },
+                                }}
+                                name="publishedAt"
+                                id={mobile ? 'mobile-entry-published-at' : 'entry-published-at'}
+                                value={rhfField.value}
+                                onChange={(nextVal) => rhfField.onChange(nextVal ?? null)}
+                                onBlur={rhfField.onBlur}
+                                error={getErrorMessageAtPath(form.formState.errors, 'publishedAt')}
+                                disabled={!canWrite || saving}
+                                context={fieldContext}
+                                compact={!mobile}
+                            />
+                        )}
+                    />
+                </div>
+            </div>
+
+            {/* Sidebar Blueprint Fields (e.g., Author ElementCard, Tags TermsRelationField) */}
+            {sidebarSections.length > 0 && (
+                <BlueprintForm
+                    blueprint={blueprint}
+                    form={form}
+                    context={fieldContext}
+                    placement="sidebar"
+                    idPrefix={mobile ? 'mobile-sidebar' : 'sidebar'}
+                    disabled={!canWrite || saving}
+                />
+            )}
+
+            {/* Locales Panel (`frame:dgj56fw6qs` & `frame:f5i469orqq`) */}
+            {locales.length > 0 && (
+                <div className="space-y-2.5 border-t border-border pt-4">
+                    <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-medium uppercase tracking-[0.6px] text-ink-muted">
+                            Locales
+                        </span>
+                        <span className="text-xs text-ink-muted">Manage</span>
+                    </div>
+                    <div className="space-y-1.5">
+                        {locales.map((loc) => {
+                            const published = loc.status === 'published';
+                            const exists = Boolean(loc.entryId);
+                            return (
+                                <div
+                                    key={loc.site}
+                                    className="flex items-center justify-between gap-2 rounded-sm py-1 text-[13px]"
+                                >
+                                    <div className="flex min-w-0 items-center gap-2">
+                                        <span className="grid h-5 min-w-[26px] shrink-0 place-items-center rounded-sm border border-border bg-subtle px-1 font-mono text-[10px] font-semibold text-ink-secondary">
+                                            {loc.code}
+                                        </span>
+                                        <span className="truncate font-medium text-ink">
+                                            {loc.name}
+                                        </span>
+                                        {loc.isOrigin && (
+                                            <span className="text-[11px] text-ink-muted">
+                                                Origin
+                                            </span>
+                                        )}
+                                    </div>
+
+                                    {published ? (
+                                        <span className="inline-flex shrink-0 items-center gap-1 rounded-sm border border-border bg-surface px-2 py-0.5 text-[11px] font-medium text-published">
+                                            <CheckCircle2
+                                                className="h-3 w-3"
+                                                strokeWidth={2}
+                                                aria-hidden="true"
+                                            />
+                                            <span>Published</span>
+                                        </span>
+                                    ) : exists ? (
+                                        loc.editUrl && !loc.isCurrent ? (
+                                            <Link
+                                                href={loc.editUrl}
+                                                className="inline-flex shrink-0 items-center gap-1 rounded-sm border border-border bg-surface px-2 py-0.5 text-[11px] font-medium text-scheduled transition-colors hover:bg-subtle"
+                                            >
+                                                <Languages
+                                                    className="h-3 w-3"
+                                                    strokeWidth={1.75}
+                                                    aria-hidden="true"
+                                                />
+                                                <span>Translated</span>
+                                            </Link>
+                                        ) : (
+                                            <span className="inline-flex shrink-0 items-center gap-1 rounded-sm border border-border bg-surface px-2 py-0.5 text-[11px] font-medium text-scheduled">
+                                                <Languages
+                                                    className="h-3 w-3"
+                                                    strokeWidth={1.75}
+                                                    aria-hidden="true"
+                                                />
+                                                <span>Translated</span>
+                                            </span>
+                                        )
+                                    ) : loc.editUrl ? (
+                                        <Link
+                                            href={loc.editUrl}
+                                            className="inline-flex shrink-0 items-center gap-1 rounded-sm border border-dashed border-border-strong px-2 py-0.5 text-[11px] font-medium text-ink-muted transition-colors hover:border-ink-secondary hover:text-ink"
+                                        >
+                                            <Plus className="h-3 w-3" aria-hidden="true" />
+                                            <span>Missing</span>
+                                        </Link>
+                                    ) : (
+                                        <span className="inline-flex shrink-0 items-center gap-1 rounded-sm border border-dashed border-border px-2 py-0.5 text-[11px] text-ink-muted">
+                                            <Plus className="h-3 w-3" aria-hidden="true" />
+                                            <span>Missing</span>
+                                        </span>
+                                    )}
+                                </div>
+                            );
+                        })}
+                    </div>
+                </div>
+            )}
+
+            {/* Delete Entry Action (Edit Mode) */}
+            {mode === 'edit' && deleteUrl && collection.permissions.canDelete && (
+                <div className="border-t border-border pt-4">
+                    <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => setDeleteDialogOpen(true)}
+                        className="w-full justify-start gap-2 text-danger hover:bg-danger-soft hover:text-danger"
+                    >
+                        <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                        <span>Delete {collection.singularTitle.toLowerCase()}</span>
+                    </Button>
+                </div>
+            )}
+        </div>
+    );
+
+    // Search Result Preview card for the SEO section tab (`frame:f5i469orqq`).
+    const renderSeoPreview = () => {
+        const metaTitle =
+            extractFirstString(watchedData, [
+                'seo_meta_title',
+                'meta_title',
+                'seo_title',
+                'title',
+                'name',
+            ]) ?? pageHeadingTitle;
+        const metaDesc =
+            extractFirstString(watchedData, [
+                'seo_meta_description',
+                'meta_description',
+                'seo_description',
+                'excerpt',
+                'summary',
+                'description',
+            ]) ?? 'Add a meta description to control how this entry appears in search results.';
+        const canonical = extractFirstString(watchedData, ['canonical_url', 'seo_canonical']);
+        const domain = activeSite?.domain || 'example.com';
+        const resolvedPath = entry.uri || `/${watchedSlug || 'entry-slug'}`;
+        const previewUrl = canonical || `https://${domain}${resolvedPath}`;
+        const datePrefix = formatPreviewDate(watchedPublishedAt);
+
+        return (
+            <div className="space-y-2 pt-2">
+                <div className="flex items-baseline justify-between">
+                    <span className="text-[13px] font-medium text-ink">
+                        Search result preview
+                    </span>
+                    <span className="font-mono text-[11px] text-ink-muted">Desktop</span>
+                </div>
+                <div className="rounded-md border border-border bg-surface p-4 shadow-sm">
+                    <div className="flex items-center gap-2.5">
+                        <span
+                            className="grid h-7 w-7 shrink-0 place-items-center rounded-full border border-border bg-subtle text-[10px] font-semibold text-ink-secondary"
+                            aria-hidden="true"
+                        >
+                            {activeSite?.monogram ?? 'ST'}
+                        </span>
+                        <div className="min-w-0 leading-tight">
+                            <div className="truncate text-[13px] font-medium text-ink">
+                                {activeSite?.name ?? 'Stoke Site'}
+                            </div>
+                            <div className="truncate font-mono text-[11px] text-ink-muted">
+                                {previewUrl}
+                            </div>
+                        </div>
+                    </div>
+                    <div className="mt-2.5 truncate text-[17px] font-medium leading-snug text-scheduled">
+                        {metaTitle}
+                    </div>
+                    <p className="mt-1 line-clamp-2 text-[13px] leading-relaxed text-ink-secondary">
+                        {datePrefix ? `${datePrefix} — ` : ''}
+                        {metaDesc}
+                    </p>
+                </div>
+            </div>
+        );
+    };
+
+    const promotedTitleError = promotedTitleField
+        ? getErrorMessageAtPath(form.formState.errors, `data.${promotedTitleField.handle}`)
+        : undefined;
+
+    return (
+        <StudioLayout
+            activeSection="collections"
+            focusMode={focusMode}
+            noMainScroll
+            customTopBar={({ openCommandPalette, userMenu }) => (
+                <>
+                    {/* Mobile Top Bar (`frame:av7yt46j02`, <1024px) */}
+                    <div className="flex w-full items-center gap-2 lg:hidden">
+                        <Link
+                            href={collection.indexUrl}
+                            aria-label={`Back to ${collection.title}`}
+                            className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md text-ink-secondary hover:bg-subtle hover:text-ink"
+                        >
+                            <ArrowLeft className="h-[18px] w-[18px]" strokeWidth={1.75} aria-hidden="true" />
+                        </Link>
+                        <div className="min-w-0 flex-1 leading-tight">
+                            <div className="truncate text-xs text-ink-muted">
+                                {collection.title}
+                            </div>
+                            <div className="mt-0.5 flex items-center gap-1.5 text-xs font-medium">
+                                {isDirty ? (
+                                    <>
+                                        <span
+                                            className="h-1.5 w-1.5 rounded-full bg-accent"
+                                            aria-hidden="true"
+                                        />
+                                        <span className="text-accent">Unsaved</span>
+                                    </>
+                                ) : (
+                                    <>
+                                        <CheckCircle2
+                                            className="h-3 w-3 text-published"
+                                            strokeWidth={2}
+                                            aria-hidden="true"
+                                        />
+                                        <span className="text-ink-muted">Saved</span>
+                                    </>
+                                )}
+                            </div>
+                        </div>
+                        <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => setMobileDetailsOpen(true)}
+                            className="gap-1.5"
+                        >
+                            <SlidersHorizontal className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                            <span>Details</span>
+                        </Button>
+                        {canWrite && (
+                            <Button
+                                type="button"
+                                size="sm"
+                                disabled={saving}
+                                onClick={() => void submitEntry(primaryTargetStatus)}
+                            >
+                                {saving ? 'Saving…' : primaryActionLabel}
+                            </Button>
+                        )}
+                    </div>
+
+                    {/* Desktop Top Bar (`frame:dgj56fw6qs`, `frame:8b0s8m1xx1`, >=1024px) */}
+                    <div className="hidden w-full items-center gap-3 lg:flex">
+                        <nav
+                            aria-label="Breadcrumb"
+                            className="flex min-w-0 items-center gap-1.5 text-[13px] text-ink-muted"
+                        >
+                            <Link
+                                href={collection.indexUrl}
+                                className="shrink-0 transition-colors hover:text-ink"
+                            >
+                                {collection.title}
+                            </Link>
+                            <ChevronRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            <span className="max-w-[260px] truncate font-medium text-ink">
+                                {pageHeadingTitle}
+                            </span>
+                        </nav>
+
+                        {/* Focus Mode Saved Status */}
+                        {focusMode && (
+                            <div className="flex items-center gap-2 text-xs text-ink-muted">
+                                {isDirty ? (
+                                    <>
+                                        <span
+                                            className="h-1.5 w-1.5 rounded-full bg-accent"
+                                            aria-hidden="true"
+                                        />
+                                        <span className="tabular-nums">
+                                            {dirtyCount} unsaved {dirtyCount === 1 ? 'change' : 'changes'}
+                                        </span>
+                                    </>
+                                ) : (
+                                    <>
+                                        <CheckCircle2
+                                            className="h-3.5 w-3.5 text-published"
+                                            strokeWidth={2}
+                                            aria-hidden="true"
+                                        />
+                                        <span>
+                                            {entry.updatedLabel
+                                                ? entry.updatedLabel.startsWith('Saved')
+                                                    ? entry.updatedLabel
+                                                    : `Saved · ${entry.updatedLabel}`
+                                                : 'Saved'}
+                                        </span>
+                                    </>
+                                )}
+                            </div>
+                        )}
+
+                        {!focusMode && (
+                            <div className="ml-auto flex items-center gap-2">
+                                <button
+                                    type="button"
+                                    onClick={openCommandPalette}
+                                    aria-label="Open command palette"
+                                    className="inline-flex h-8 w-[210px] items-center gap-2 rounded-md border border-border bg-canvas pl-2.5 pr-1.5 text-[13px] text-ink-muted transition-colors hover:border-border-strong hover:text-ink-secondary cursor-pointer"
+                                >
+                                    <Search className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                                    <span className="flex-1 truncate text-left">
+                                        Search or jump to…
+                                    </span>
+                                    <Kbd>⌘K</Kbd>
+                                </button>
+
+                                <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="sm"
+                                    onClick={handleOpenPreview}
+                                    className="gap-1.5 text-ink-secondary"
+                                >
+                                    <Eye className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                    <span>Preview</span>
+                                    <Kbd>⌘⇧P</Kbd>
+                                </Button>
+
+                                <Tooltip>
+                                    <TooltipTrigger asChild>
+                                        <button
+                                            type="button"
+                                            onClick={toggleInspector}
+                                            aria-label={
+                                                inspectorOpen
+                                                    ? 'Hide meta inspector'
+                                                    : 'Show meta inspector'
+                                            }
+                                            aria-pressed={inspectorOpen}
+                                            className={cn(
+                                                'inline-flex h-8 w-8 items-center justify-center rounded-md border transition-colors cursor-pointer',
+                                                inspectorOpen
+                                                    ? 'border-border-strong bg-subtle text-ink'
+                                                    : 'border-transparent text-ink-muted hover:bg-subtle hover:text-ink',
+                                            )}
+                                        >
+                                            <PanelRight
+                                                className="h-4 w-4"
+                                                strokeWidth={1.75}
+                                                aria-hidden="true"
+                                            />
+                                        </button>
+                                    </TooltipTrigger>
+                                    <TooltipContent>Toggle Inspector (⌘\)</TooltipContent>
+                                </Tooltip>
+
+                                <Tooltip>
+                                    <TooltipTrigger asChild>
+                                        <button
+                                            type="button"
+                                            onClick={toggleFocusMode}
+                                            aria-label="Enter focus mode"
+                                            aria-pressed={focusMode}
+                                            className="inline-flex h-8 w-8 items-center justify-center rounded-md text-ink-muted transition-colors hover:bg-subtle hover:text-ink cursor-pointer"
+                                        >
+                                            <Maximize2
+                                                className="h-3.5 w-3.5"
+                                                strokeWidth={1.75}
+                                                aria-hidden="true"
+                                            />
+                                        </button>
+                                    </TooltipTrigger>
+                                    <TooltipContent>Focus Mode (⌘.)</TooltipContent>
+                                </Tooltip>
+                            </div>
+                        )}
+
+                        <div
+                            className={cn(
+                                'flex items-center gap-2.5',
+                                focusMode && 'ml-auto',
+                            )}
+                        >
+                            {focusMode && (
+                                <Tooltip>
+                                    <TooltipTrigger asChild>
+                                        <button
+                                            type="button"
+                                            onClick={toggleFocusMode}
+                                            aria-label="Exit focus mode"
+                                            className="inline-flex h-8 w-8 items-center justify-center rounded-md text-ink-muted transition-colors hover:bg-subtle hover:text-ink cursor-pointer"
+                                        >
+                                            <Minimize2
+                                                className="h-3.5 w-3.5"
+                                                strokeWidth={1.75}
+                                                aria-hidden="true"
+                                            />
+                                        </button>
+                                    </TooltipTrigger>
+                                    <TooltipContent>Exit Focus Mode (⌘.)</TooltipContent>
+                                </Tooltip>
+                            )}
+
+                            {/* Unsaved changes quiet indicator + Discard (`frame:dgj56fw6qs` / `f5i469orqq`) */}
+                            {!focusMode && isDirty && (
+                                <div className="flex items-center gap-2.5 text-xs">
+                                    <span className="inline-flex items-center gap-1.5 text-ink-muted tabular-nums">
+                                        <span
+                                            className="h-1.5 w-1.5 rounded-full bg-accent"
+                                            aria-hidden="true"
+                                        />
+                                        <span>
+                                            {dirtyCount} unsaved{' '}
+                                            {dirtyCount === 1 ? 'change' : 'changes'}
+                                        </span>
+                                    </span>
+                                    <button
+                                        type="button"
+                                        disabled={saving}
+                                        onClick={handleDiscardChanges}
+                                        className="font-medium text-ink-secondary transition-colors hover:text-ink cursor-pointer"
+                                    >
+                                        Discard
+                                    </button>
+                                </div>
+                            )}
+
+                            {/* Ember Publish Split Button */}
+                            {canWrite && (
+                                <div className="inline-flex items-stretch rounded-md shadow-sm">
+                                    <Button
+                                        type="button"
+                                        size="sm"
+                                        disabled={saving}
+                                        onClick={() => void submitEntry(primaryTargetStatus)}
+                                        className="rounded-r-none border-r border-on-accent/20 px-3.5"
+                                    >
+                                        {saving ? 'Saving…' : primaryActionLabel}
+                                    </Button>
+                                    <DropdownMenu>
+                                        <DropdownMenuTrigger asChild>
+                                            <Button
+                                                type="button"
+                                                size="sm"
+                                                disabled={saving}
+                                                aria-label="More save options"
+                                                className="rounded-l-none px-2"
+                                            >
+                                                <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                                            </Button>
+                                        </DropdownMenuTrigger>
+                                        <DropdownMenuContent align="end" className="w-48">
+                                            {canPublish && (
+                                                <DropdownMenuItem
+                                                    onSelect={() => void submitEntry('published')}
+                                                >
+                                                    Publish now
+                                                </DropdownMenuItem>
+                                            )}
+                                            <DropdownMenuItem
+                                                onSelect={() => void submitEntry('draft')}
+                                            >
+                                                Save as Draft
+                                            </DropdownMenuItem>
+                                            <DropdownMenuItem
+                                                onSelect={() => void submitEntry('in_review')}
+                                            >
+                                                Submit for Review
+                                            </DropdownMenuItem>
+                                            <DropdownMenuItem
+                                                onSelect={() => void submitEntry('scheduled')}
+                                            >
+                                                <Clock className="h-3.5 w-3.5 text-scheduled" aria-hidden="true" />
+                                                <span>Schedule</span>
+                                            </DropdownMenuItem>
+                                            <DropdownMenuSeparator />
+                                            <DropdownMenuItem onSelect={toggleFocusMode}>
+                                                {focusMode ? 'Exit Focus Mode' : 'Enter Focus Mode'}
+                                            </DropdownMenuItem>
+                                        </DropdownMenuContent>
+                                    </DropdownMenu>
+                                </div>
+                            )}
+
+                            {!focusMode && userMenu}
+                        </div>
+                    </div>
+                </>
+            )}
+        >
+            <Head title={`${pageHeadingTitle} · ${collection.title}`} />
+
+            <div className="flex min-h-0 flex-1 overflow-hidden">
+                {/* Main Ghost-Inspired `68ch` Writing Canvas Column */}
+                <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-canvas">
+                    {/* Sticky Horizontal Section Tabs + Locale Switcher */}
+                    {(mainSections.length > 1 || localeSwitcher) && (
+                        <BlueprintSectionTabs
+                            sections={mainSections}
+                            activeSectionKey={activeTab}
+                            onSelectSection={setActiveTab}
+                            flattenedErrors={flattenedErrors}
+                            data={watchedData}
+                            excludeHandles={excludeTitleSet}
+                            extra={localeSwitcher}
+                            className={cn(focusMode && 'justify-center')}
+                        />
+                    )}
+
+                    {/* Scrollable `68ch` Canvas */}
+                    <div
+                        ref={canvasRef}
+                        data-editor-canvas=""
+                        className="flex-1 overflow-y-auto px-4 pb-24 pt-6 sm:px-8 lg:px-12 lg:pt-10"
+                    >
+                        <form
+                            onSubmit={(e) => {
+                                e.preventDefault();
+                                void submitEntry();
+                            }}
+                            noValidate
+                            className="mx-auto w-full max-w-[var(--editor-prose-max)] space-y-6"
+                        >
+                            {/* Primary Section Eyebrow + Borderless Display Title (`frame:8b0s8m1xx1`, `dgj56fw6qs`) */}
+                            {promotedTitleField &&
+                                (mainSections.length <= 1 ||
+                                    activeTab === mainSections[0]?.key) && (
+                                    <div
+                                        data-field-path={`data.${promotedTitleField.handle}`}
+                                        className="space-y-2.5"
+                                    >
+                                        <div className="flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-[0.6px] text-ink-muted">
+                                            <FileText
+                                                className="h-3.5 w-3.5 shrink-0"
+                                                strokeWidth={1.75}
+                                                aria-hidden="true"
+                                            />
+                                            <span className="font-semibold">
+                                                {collection.title}
+                                            </span>
+                                            <span>·</span>
+                                            <span className="truncate normal-case tracking-normal">
+                                                {entry.sourcePath}
+                                            </span>
+                                        </div>
+
+                                        <Controller
+                                            control={form.control}
+                                            name={`data.${promotedTitleField.handle}`}
+                                            render={({ field: rhfField }) => (
+                                                <textarea
+                                                    ref={(node) => {
+                                                        titleTextareaRef.current = node;
+                                                        rhfField.ref(node);
+                                                    }}
+                                                    id={`editor-${promotedTitleField.handle}`}
+                                                    rows={1}
+                                                    disabled={!canWrite || saving}
+                                                    value={
+                                                        typeof rhfField.value === 'string'
+                                                            ? rhfField.value
+                                                            : ''
+                                                    }
+                                                    onChange={(e) =>
+                                                        rhfField.onChange(e.target.value)
+                                                    }
+                                                    onBlur={rhfField.onBlur}
+                                                    onKeyDown={(e) => {
+                                                        if (e.key === 'Enter') {
+                                                            e.preventDefault();
+                                                            const container = canvasRef.current;
+                                                            if (!container) return;
+                                                            const candidates = Array.from(
+                                                                container.querySelectorAll<HTMLElement>(
+                                                                    'textarea, input:not([type="hidden"]), [contenteditable="true"]',
+                                                                ),
+                                                            ).filter(
+                                                                (el) =>
+                                                                    el !== titleTextareaRef.current &&
+                                                                    !el.hasAttribute('disabled'),
+                                                            );
+                                                            candidates[0]?.focus();
+                                                        }
+                                                    }}
+                                                    placeholder={`Untitled ${collection.singularTitle.toLowerCase()}…`}
+                                                    aria-label={promotedTitleField.display}
+                                                    aria-invalid={Boolean(promotedTitleError)}
+                                                    className="block w-full resize-none overflow-hidden border-0 bg-transparent p-0 text-[1.875rem] font-bold leading-[1.2] tracking-[-0.025em] text-ink placeholder:text-ink-disabled focus:outline-none disabled:opacity-60"
+                                                />
+                                            )}
+                                        />
+
+                                        {promotedTitleError && (
+                                            <p
+                                                role="alert"
+                                                className="text-xs font-medium text-danger"
+                                            >
+                                                {promotedTitleError}
+                                            </p>
+                                        )}
+                                    </div>
+                                )}
+
+                            {/* Dynamic Blueprint Section Form */}
+                            <BlueprintForm
+                                blueprint={blueprint}
+                                form={form}
+                                context={fieldContext}
+                                placement="main"
+                                activeTab={activeTab}
+                                onActiveTabChange={setActiveTab}
+                                hideTabBar
+                                excludeFieldHandles={excludeTitleHandles}
+                                idPrefix="main"
+                                disabled={!canWrite || saving}
+                                renderSectionHeader={(section) =>
+                                    isSeoSection(section) ? (
+                                        <div className="space-y-1 pb-1">
+                                            <h2 className="text-lg font-semibold tracking-[-0.01em] text-ink">
+                                                Search &amp; sharing
+                                            </h2>
+                                            <p className="text-sm text-ink-muted">
+                                                How this entry appears in search results and when
+                                                it&apos;s shared.
+                                            </p>
+                                        </div>
+                                    ) : null
+                                }
+                                renderSectionFooter={(section) =>
+                                    isSeoSection(section) ? renderSeoPreview() : null
+                                }
+                            />
+
+                            {/* Fallback Markdown Body Editor when Blueprint omits a body/content field */}
+                            {!hasBodyFieldInMain &&
+                                (mainSections.length <= 1 ||
+                                    activeTab === mainSections[0]?.key) && (
+                                    <Controller
+                                        control={form.control}
+                                        name="bodyMarkdown"
+                                        render={({ field: rhfField }) => (
+                                            <MarkdownField
+                                                field={{
+                                                    handle: 'body_markdown',
+                                                    display: 'Body',
+                                                    type: 'markdown',
+                                                    required: false,
+                                                }}
+                                                name="bodyMarkdown"
+                                                id="entry-body-markdown"
+                                                value={rhfField.value}
+                                                onChange={(nextVal) =>
+                                                    rhfField.onChange(nextVal ?? '')
+                                                }
+                                                onBlur={rhfField.onBlur}
+                                                disabled={!canWrite || saving}
+                                                context={fieldContext}
+                                            />
+                                        )}
+                                    />
+                                )}
+                        </form>
+                    </div>
+                </div>
+
+                {/* Collapsible 336px Desktop Right Meta Inspector (`>=1024px`) */}
+                {!focusMode && inspectorOpen && (
+                    <aside
+                        aria-label="Entry details inspector"
+                        data-testid="entry-meta-inspector"
+                        className="hidden w-[var(--inspector-width)] shrink-0 flex-col overflow-y-auto border-l border-border bg-surface lg:flex"
+                    >
+                        {renderInspectorBody(false)}
+                    </aside>
+                )}
+            </div>
+
+            {/* Mobile Bottom "Details" Sheet (`<1024px`, matching `frame:av7yt46j02`) */}
+            <Sheet open={mobileDetailsOpen} onOpenChange={setMobileDetailsOpen}>
+                <SheetContent side="bottom" hideCloseButton className="max-h-[85vh] p-0 lg:hidden">
+                    <SheetTitle className="sr-only">Entry details</SheetTitle>
+                    <SheetDescription className="sr-only">
+                        Edit entry slug, publication status, publish date, relations, and locales.
+                    </SheetDescription>
+                    <div className="flex justify-center pt-2.5">
+                        <span
+                            className="h-1 w-9 rounded-full bg-border-strong"
+                            aria-hidden="true"
+                        />
+                    </div>
+                    <div className="flex items-center justify-between border-b border-border px-4 py-3">
+                        <span className="text-[15px] font-semibold text-ink">Details</span>
+                        <button
+                            type="button"
+                            onClick={() => setMobileDetailsOpen(false)}
+                            className="text-sm font-medium text-accent transition-opacity hover:opacity-80 cursor-pointer"
+                        >
+                            Done
+                        </button>
+                    </div>
+                    <div className="overflow-y-auto">{renderInspectorBody(true)}</div>
+                </SheetContent>
+            </Sheet>
+
+            {/* Unsaved-Changes Leave Confirm Dialog (`frame:mi2f83c8z3`, 480px, no blur) */}
+            <AlertDialog
+                open={Boolean(pendingNavigationUrl)}
+                onOpenChange={(open) => {
+                    if (!open && !savingAndLeaving) setPendingNavigationUrl(null);
+                }}
+            >
+                <AlertDialogContent>
+                    <AlertDialogHeader>
+                        <div className="flex items-start gap-3.5">
+                            <span
+                                className="grid h-9 w-9 shrink-0 place-items-center rounded-md border border-warning-border bg-warning-soft text-draft"
+                                aria-hidden="true"
+                            >
+                                <AlertTriangle className="h-4 w-4" strokeWidth={1.75} />
+                            </span>
+                            <div className="space-y-1.5">
+                                <AlertDialogTitle>Leave without saving?</AlertDialogTitle>
+                                <AlertDialogDescription>
+                                    You changed {dirtyCount}{' '}
+                                    {dirtyCount === 1 ? 'field' : 'fields'} in this entry. They
+                                    aren&apos;t saved to{' '}
+                                    <code className="rounded-sm bg-subtle px-1 py-0.5 font-mono text-xs text-ink">
+                                        {entry.sourcePath}
+                                    </code>{' '}
+                                    yet.
+                                </AlertDialogDescription>
+                            </div>
+                        </div>
+                    </AlertDialogHeader>
+                    <AlertDialogFooter className="sm:justify-between">
+                        <button
+                            type="button"
+                            disabled={savingAndLeaving}
+                            onClick={handleDiscardAndLeave}
+                            className="inline-flex h-[var(--input-height)] items-center justify-center rounded-md px-3 text-sm font-medium text-danger transition-colors hover:bg-danger-soft cursor-pointer"
+                        >
+                            Discard changes
+                        </button>
+                        <div className="flex flex-col-reverse gap-2 sm:flex-row">
+                            <AlertDialogCancel disabled={savingAndLeaving}>Stay</AlertDialogCancel>
+                            <AlertDialogAction
+                                disabled={savingAndLeaving}
+                                onClick={(e) => {
+                                    e.preventDefault();
+                                    void handleSaveAndLeave();
+                                }}
+                                className="gap-2"
+                            >
+                                <span>{savingAndLeaving ? 'Saving…' : 'Save and leave'}</span>
+                                <Kbd className="border-on-accent/25 bg-on-accent/15 text-on-accent">
+                                    ⌘S
+                                </Kbd>
+                            </AlertDialogAction>
+                        </div>
+                    </AlertDialogFooter>
+                </AlertDialogContent>
+            </AlertDialog>
+
+            {/* Single-Entry Delete Confirm Dialog (480px, no blur) */}
+            <AlertDialog open={deleteDialogOpen} onOpenChange={setDeleteDialogOpen}>
+                <AlertDialogContent>
+                    <AlertDialogHeader>
+                        <div className="flex items-start gap-3.5">
+                            <span
+                                className="grid h-9 w-9 shrink-0 place-items-center rounded-md border border-danger-border bg-danger-soft text-danger"
+                                aria-hidden="true"
+                            >
+                                <Trash2 className="h-4 w-4" strokeWidth={1.75} />
+                            </span>
+                            <div className="space-y-1.5">
+                                <AlertDialogTitle>
+                                    Delete &ldquo;{pageHeadingTitle}&rdquo;?
+                                </AlertDialogTitle>
+                                <AlertDialogDescription>
+                                    This removes{' '}
+                                    <code className="rounded-sm bg-subtle px-1 py-0.5 font-mono text-xs text-ink">
+                                        {entry.sourcePath}
+                                    </code>{' '}
+                                    from disk.
+                                    {entry.backlinks.length > 0 && (
+                                        <>
+                                            {' '}
+                                            Warning: {entry.backlinks.length} other{' '}
+                                            {entry.backlinks.length === 1 ? 'entry links' : 'entries link'}{' '}
+                                            to this entry.
+                                        </>
+                                    )}
+                                </AlertDialogDescription>
+                            </div>
+                        </div>
+                    </AlertDialogHeader>
+                    <AlertDialogFooter>
+                        <AlertDialogCancel disabled={deleting}>Cancel</AlertDialogCancel>
+                        <AlertDialogAction
+                            variant="destructive"
+                            disabled={deleting}
+                            onClick={(e) => {
+                                e.preventDefault();
+                                handleDeleteEntry();
+                            }}
+                        >
+                            {deleting ? 'Deleting…' : 'Delete entry'}
+                        </AlertDialogAction>
+                    </AlertDialogFooter>
+                </AlertDialogContent>
+            </AlertDialog>
+        </StudioLayout>
+    );
+}
+
+/**
+ * Dynamic Entry Editor (`T4.6` & `T4.7`) wrapped in Craft 5 `SlideoutStackProvider` + `SlideoutStackHost`.
+ */
+export default function EntriesEdit(props: EntryEditorPayload) {
+    return (
+        <SlideoutStackProvider>
+            <EntryEditorWorkspace {...props} />
+            <SlideoutStackHost rootLabel={props.collection.title} />
+        </SlideoutStackProvider>
+    );
+}

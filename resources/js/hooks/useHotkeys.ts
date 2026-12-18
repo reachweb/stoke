@@ -186,6 +186,7 @@ export interface StudioHotkeysHandlers {
     onOpenCommandPalette?: () => void;
     onTogglePreview?: () => void;
     onToggleInspector?: () => void;
+    onToggleFocusMode?: () => void;
     onGoToCollections?: () => void;
     onGoToHome?: () => void;
     onGoToInbox?: () => void;
@@ -254,6 +255,16 @@ export function useHotkeys(handlers: StudioHotkeysHandlers): void {
                     event.preventDefault();
                     clearChord();
                     current.onToggleInspector();
+                }
+                return;
+            }
+
+            // Cmd+. / Ctrl+. — Toggle Focus Mode (`frame:8b0s8m1xx1`)
+            if (mod && !event.altKey && !event.shiftKey && event.key === '.') {
+                if (current.onToggleFocusMode) {
+                    event.preventDefault();
+                    clearChord();
+                    current.onToggleFocusMode();
                 }
                 return;
             }

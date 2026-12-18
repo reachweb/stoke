@@ -7,6 +7,7 @@ interface StatusMeta {
     label: string;
     icon: typeof CheckCircle2;
     colorClass: string;
+    pillClass: string;
 }
 
 const STATUS_META: Record<EntryStatusValue, StatusMeta> = {
@@ -14,32 +15,38 @@ const STATUS_META: Record<EntryStatusValue, StatusMeta> = {
         label: 'Published',
         icon: CheckCircle2,
         colorClass: 'text-published',
+        pillClass: 'border-published/25 bg-published-soft text-published',
     },
     draft: {
         label: 'Draft',
         icon: CircleDashed,
         colorClass: 'text-draft',
+        pillClass: 'border-warning-border bg-warning-soft text-draft',
     },
     in_review: {
         label: 'In Review',
         icon: Eye,
         colorClass: 'text-review',
+        pillClass: 'border-warning-border bg-warning-soft text-review',
     },
     scheduled: {
         label: 'Scheduled',
         icon: Clock,
         colorClass: 'text-scheduled',
+        pillClass: 'border-scheduled/25 bg-scheduled-soft text-scheduled',
     },
     archived: {
         label: 'Archived',
         icon: Archive,
         colorClass: 'text-ink-muted',
+        pillClass: 'border-border bg-subtle text-ink-muted',
     },
 };
 
 export interface StatusChipProps {
     status: EntryStatusValue | string;
     bordered?: boolean;
+    variant?: 'plain' | 'pill';
     size?: 'sm' | 'default';
     className?: string;
 }
@@ -52,6 +59,7 @@ export interface StatusChipProps {
 export function StatusChip({
     status,
     bordered = false,
+    variant = 'plain',
     size = 'default',
     className,
 }: StatusChipProps) {
@@ -64,13 +72,17 @@ export function StatusChip({
             className={cn(
                 'inline-flex items-center font-medium whitespace-nowrap',
                 size === 'sm' ? 'gap-1 text-xs' : 'gap-1.5 text-[12.5px]',
-                bordered && 'h-5 rounded-sm border border-border bg-surface px-1.5',
-                meta.colorClass,
+                variant === 'pill'
+                    ? cn('h-[22px] rounded-sm border px-2 text-xs', meta.pillClass)
+                    : cn(
+                          bordered && 'h-5 rounded-sm border border-border bg-surface px-1.5',
+                          meta.colorClass,
+                      ),
                 className,
             )}
         >
             <Icon
-                className={cn('shrink-0', size === 'sm' ? 'h-3 w-3' : 'h-3.5 w-3.5')}
+                className={cn('shrink-0', size === 'sm' || variant === 'pill' ? 'h-3 w-3' : 'h-3.5 w-3.5')}
                 strokeWidth={1.75}
                 aria-hidden="true"
             />

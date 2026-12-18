@@ -1,0 +1,344 @@
+/**
+ * TypeScript mirror of Stoke CMS Blueprint, Field, Condition, Entry, and Taxonomy wire contracts.
+ *
+ * Strictly aligned with `crates/stoke-core/src/schema/` (`blueprint.rs`, `condition.rs`,
+ * `json_schema.rs`) and `src/http/handlers/cp/{entries,taxonomies}.rs`.
+ */
+
+export type FieldType =
+    | 'text'
+    | 'textarea'
+    | 'markdown'
+    | 'bard'
+    | 'replicator'
+    | 'slug'
+    | 'number'
+    | 'toggle'
+    | 'select'
+    | 'checkboxes'
+    | 'date'
+    | 'asset'
+    | 'entries'
+    | 'terms'
+    | 'link'
+    | 'code'
+    | 'color'
+    | 'group';
+
+export type FieldWidth = 25 | 33 | 50 | 66 | 75 | 100;
+
+export type ConditionExpr =
+    | { equals: { field: string; value: unknown } }
+    | { not_equals: { field: string; value: unknown } }
+    | { truthy: { field: string } }
+    | { in: { field: string; values: unknown[] } }
+    | { all: { conditions: ConditionExpr[] } }
+    | { any: { conditions: ConditionExpr[] } }
+    | { not: ConditionExpr };
+
+export interface ConditionContext {
+    /** Entry, global, or term top-level `data` map (targeted by `"root.<path>"`). */
+    root: Record<string, unknown>;
+    /** Immediate enclosing scope (`root` at top level, group object inside `group`, block values inside sets). */
+    local: Record<string, unknown>;
+}
+
+export type ValidationRuleDef =
+    | { rule: 'required' }
+    | { rule: 'min_length'; value: number }
+    | { rule: 'max_length'; value: number }
+    | { rule: 'min'; value: number }
+    | { rule: 'max'; value: number }
+    | { rule: 'regex'; pattern: string; message?: string | null }
+    | { rule: 'email' }
+    | { rule: 'url' }
+    | { rule: 'unique_in_collection' }
+    | { rule: 'allowed_values'; values: string[] }
+    | { rule: 'allowed_mime_types'; types: string[] }
+    | { rule: 'max_items'; value: number }
+    | { rule: 'min_items'; value: number };
+
+export interface ResolvedFieldDef {
+    handle: string;
+    display: string;
+    type: FieldType;
+    instructions?: string | null;
+    required?: boolean;
+    localizable?: boolean;
+    width?: FieldWidth | number;
+    isMultiple?: boolean;
+    defaultValue?: unknown;
+    validate?: ValidationRuleDef[];
+    show_when?: ConditionExpr | null;
+    hide_when?: ConditionExpr | null;
+    /** Optional camelCase alias emitted by Rust DTOs (supported identically to `show_when`). */
+    showWhen?: ConditionExpr | null;
+    /** Optional camelCase alias emitted by Rust DTOs (supported identically to `hide_when`). */
+    hideWhen?: ConditionExpr | null;
+    config?: Record<string, unknown>;
+    /** Nested child field definitions for `type: 'group'`. */
+    fields?: ResolvedFieldDef[];
+}
+
+export interface BlueprintSectionDef {
+    key: string;
+    display: string;
+    placement: 'main' | 'sidebar';
+    fields: ResolvedFieldDef[];
+}
+
+export interface ResolvedBlueprintDef {
+    key: string;
+    handle: string;
+    namespace: string;
+    title: string;
+    description?: string | null;
+    icon?: string | null;
+    color?: string | null;
+    sections: BlueprintSectionDef[];
+}
+
+export type LinkFieldValue =
+    | { kind: 'url'; url: string; label?: string | null; new_tab?: boolean | null }
+    | { kind: 'entry'; entry_id: string; label?: string | null; new_tab?: boolean | null }
+    | { kind: 'email'; email: string; label?: string | null; new_tab?: boolean | null };
+
+export interface EntryBacklink {
+    entryId: string;
+    title: string;
+    collection: string;
+    collectionTitle: string;
+    field: string;
+    url: string;
+}
+
+export interface ElementSummary {
+    id: string;
+    title: string;
+    subtitle?: string | null;
+    slug: string;
+    collection: string;
+    collectionTitle: string;
+    blueprint: string;
+    blueprintTitle: string;
+    blueprintIcon?: string | null;
+    blueprintColor?: string | null;
+    status: string;
+    uri?: string | null;
+    excerpt?: string | null;
+    avatarUrl?: string | null;
+    initials: string;
+    editUrl: string;
+    jsonUrl: string;
+}
+
+export interface TermSummary {
+    id: string;
+    slug: string;
+    title: string;
+    taxonomy: string;
+    taxonomyTitle: string;
+    entryCount: number;
+}
+
+export interface CollectionBlueprintOption {
+    key: string;
+    handle: string;
+    title: string;
+    icon?: string | null;
+    color?: string | null;
+}
+
+export interface CollectionSiteOption {
+    handle: string;
+    name: string;
+    locale: string;
+    code: string;
+}
+
+export interface CollectionPermissions {
+    canCreate: boolean;
+    canEdit: boolean;
+    canPublish: boolean;
+    canDelete: boolean;
+}
+
+export interface CollectionMeta {
+    handle: string;
+    title: string;
+    singularTitle: string;
+    route?: string | null;
+    dated: boolean;
+    structured: boolean;
+    sortField?: string | null;
+    sortDir: 'asc' | 'desc';
+    contentDir: string;
+    createUrl: string;
+    indexUrl: string;
+    bulkUrl: string;
+    blueprints: CollectionBlueprintOption[];
+    sites: CollectionSiteOption[];
+    permissions: CollectionPermissions;
+}
+
+export interface CollectionEntryRow {
+    id: string;
+    title: string;
+    slug: string;
+    uri?: string | null;
+    blueprint: string;
+    blueprintTitle: string;
+    status: string;
+    origin: 'mcp' | 'manual' | 'imported' | string;
+    originLabel: string;
+    authorName: string;
+    authorInitials: string;
+    updatedAt: string;
+    updatedLabel: string;
+    updatedRelative: string;
+    publishedAt?: string | null;
+    sourcePath: string;
+    etag: string;
+    editUrl: string;
+    backlinks: EntryBacklink[];
+}
+
+export interface PaginatedEntries {
+    items: CollectionEntryRow[];
+    total: number;
+    page: number;
+    perPage: number;
+    totalPages: number;
+    hasPrev: boolean;
+    hasNext: boolean;
+}
+
+export interface CollectionFilters {
+    q: string;
+    status: string;
+    blueprint: string;
+    site: string;
+    sort: string;
+    dir: 'asc' | 'desc';
+    page: number;
+    perPage: number;
+}
+
+export interface TermCollectionUsage {
+    handle: string;
+    title: string;
+    count: number;
+}
+
+export interface TaxonomyTermRow {
+    id: string;
+    slug: string;
+    title: string;
+    uri?: string | null;
+    entryCount: number;
+    unused: boolean;
+    usedIn: TermCollectionUsage[];
+    updatedAt: string;
+    updatedLabel: string;
+    updatedRelative: string;
+    sourcePath: string;
+}
+
+export interface PaginatedTerms {
+    items: TaxonomyTermRow[];
+    total: number;
+    page: number;
+    perPage: number;
+    totalPages: number;
+    hasPrev: boolean;
+    hasNext: boolean;
+}
+
+export interface TaxonomyFilters {
+    q: string;
+    collection: string;
+    usage: 'all' | 'used' | 'unused' | string;
+    site: string;
+    sort: string;
+    dir: 'asc' | 'desc';
+    page: number;
+    perPage: number;
+}
+
+export interface TaxonomyCollectionOption {
+    handle: string;
+    title: string;
+}
+
+export interface TaxonomyMeta {
+    handle: string;
+    title: string;
+    singularTitle: string;
+    route?: string | null;
+    usedBySummary: string;
+    collections: TaxonomyCollectionOption[];
+    indexUrl: string;
+    createTermUrl: string;
+    canManage: boolean;
+}
+
+export interface EntryLocale {
+    site: string;
+    locale: string;
+    code: string;
+    name: string;
+    isOrigin: boolean;
+    isCurrent: boolean;
+    status?: string | null;
+    entryId?: string | null;
+    editUrl?: string | null;
+}
+
+export interface EntryEditorData {
+    id?: string | null;
+    collection: string;
+    blueprint: string;
+    site: string;
+    originId?: string | null;
+    slug: string;
+    uri?: string | null;
+    status: string;
+    publishedAt?: string | null;
+    updatedAt?: string | null;
+    updatedLabel?: string | null;
+    updatedBy?: string | null;
+    sourcePath: string;
+    etag?: string | null;
+    data: Record<string, unknown>;
+    bodyMarkdown: string;
+    backlinks: EntryBacklink[];
+}
+
+export interface HydratedRelations {
+    entries: Record<string, ElementSummary>;
+    terms: Record<string, TermSummary>;
+}
+
+export interface EntryEditorPayload {
+    mode: 'create' | 'edit';
+    collection: CollectionMeta;
+    blueprint: ResolvedBlueprintDef;
+    jsonSchema: Record<string, unknown>;
+    entry: EntryEditorData;
+    locales: EntryLocale[];
+    hydratedRelations: HydratedRelations;
+    colorPresets: string[];
+    submitUrl: string;
+    deleteUrl?: string | null;
+}
+
+export interface EntryFormValues {
+    slug: string;
+    status: string;
+    publishedAt: string | null;
+    blueprint: string;
+    site: string;
+    originId: string | null;
+    data: Record<string, unknown>;
+    bodyMarkdown: string;
+}

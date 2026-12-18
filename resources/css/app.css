@@ -81,6 +81,11 @@
   --bg-row-selected: #FDF6F2;
   --bg-scrim: rgb(28 25 23 / 0.42);
   --bg-scrim-light: rgb(28 25 23 / 0.32);
+  --bg-floating-bar: var(--p-stone-900);
+  --fg-floating-bar: #FAFAF9;
+  --fg-floating-bar-muted: var(--p-stone-300);
+  --fg-floating-bar-danger: var(--p-crimson-400);
+  --border-floating-bar: var(--p-stone-800);
 
   --fg-primary: var(--p-stone-900);
   --fg-secondary: var(--p-stone-600);
@@ -137,6 +142,11 @@
   --bg-row-selected: rgb(240 117 66 / 0.10);
   --bg-scrim: rgb(0 0 0 / 0.62);
   --bg-scrim-light: rgb(0 0 0 / 0.55);
+  --bg-floating-bar: var(--p-obsidian-800);
+  --fg-floating-bar: #F5F5F4;
+  --fg-floating-bar-muted: #B5B2AC;
+  --fg-floating-bar-danger: var(--p-crimson-400);
+  --border-floating-bar: var(--p-obsidian-700);
 
   --fg-primary: #F5F5F4;
   --fg-secondary: #B5B2AC;
@@ -202,6 +212,11 @@
   --color-row-selected: var(--bg-row-selected);
   --color-scrim: var(--bg-scrim);
   --color-scrim-light: var(--bg-scrim-light);
+  --color-floating-bar: var(--bg-floating-bar);
+  --color-floating-bar-ink: var(--fg-floating-bar);
+  --color-floating-bar-muted: var(--fg-floating-bar-muted);
+  --color-floating-bar-danger: var(--fg-floating-bar-danger);
+  --color-floating-bar-border: var(--border-floating-bar);
 
   --color-ink: var(--fg-primary);
   --color-ink-secondary: var(--fg-secondary);

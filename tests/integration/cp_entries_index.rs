@@ -1,0 +1,722 @@
+//! Control Panel Collection Index, Bulk Actions, Taxonomy Index, Entry Editor & Slideout JSON
+//! Integration Tests (`T4.5`, `T4.6`, `T4.7`).
+
+use std::fs;
+
+use app::models::{EditorialReview, Role, User};
+use laravel::Application;
+use laravel::db;
+use laravel::inertia::AssertablePage;
+use laravel::model::create;
+use laravel::testing::prelude::*;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+fn build_cp_workspace() -> TempDir {
+    let dir = TempDir::new().expect("temp workspace");
+    let root = dir.path();
+
+    fs::create_dir_all(root.join("config")).unwrap();
+    fs::create_dir_all(root.join("blueprints/collections/articles")).unwrap();
+    fs::create_dir_all(root.join("blueprints/collections/authors")).unwrap();
+    fs::create_dir_all(root.join("blueprints/collections/newsletters")).unwrap();
+    fs::create_dir_all(root.join("content/collections/articles")).unwrap();
+    fs::create_dir_all(root.join("content/collections/authors")).unwrap();
+    fs::create_dir_all(root.join("content/collections/newsletters")).unwrap();
+    fs::create_dir_all(root.join("content/taxonomies/tags")).unwrap();
+    fs::create_dir_all(root.join("fieldsets")).unwrap();
+    fs::create_dir_all(root.join("templates")).unwrap();
+
+    fs::write(
+        root.join("config/stoke.yaml"),
+        r##"
+brand:
+  name: Stoke
+  accent_hex: "#C84E1D"
+  cp_prefix: /cp
+sites:
+  - handle: default
+    name: Fieldnotes Journal
+    locale: en
+    url_prefix: /
+    url: https://fieldnotes.dev
+    default: true
+  - handle: fr
+    name: Fieldnotes FR
+    locale: fr
+    url_prefix: /fr
+    url: https://fieldnotes.dev/fr
+    default: false
+"##,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("fieldsets/seo.yaml"),
+        r#"
+handle: seo
+title: SEO
+fields:
+  - handle: meta_title
+    display: Meta title
+    type: text
+    validate:
+      - rule: max_length
+        value: 60
+  - handle: meta_description
+    display: Meta description
+    type: textarea
+    validate:
+      - rule: max_length
+        value: 160
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("blueprints/collections/articles/article.yaml"),
+        r#"
+handle: article
+namespace: collections/articles
+title: Article
+sections:
+  main:
+    display: Content
+    placement: main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+        validate:
+          - rule: min_length
+            value: 3
+      - handle: summary
+        display: Summary
+        type: textarea
+      - handle: author
+        display: Author
+        type: entries
+        config:
+          collections:
+            - authors
+          max_items: 1
+      - handle: related
+        display: Related articles
+        type: entries
+        config:
+          collections:
+            - articles
+      - handle: tags
+        display: Tags
+        type: terms
+        config:
+          taxonomies:
+            - tags
+      - handle: meta_group
+        display: Distribution
+        type: group
+        config:
+          fields:
+            - handle: syndicate
+              display: Syndicate
+              type: toggle
+            - handle: canonical_url
+              display: Canonical URL
+              type: text
+              required: true
+              show_when:
+                truthy:
+                  field: syndicate
+              validate:
+                - rule: url
+  seo:
+    display: SEO
+    placement: main
+    fields:
+      - import: seo
+        prefix: seo_
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("blueprints/collections/authors/author.yaml"),
+        r#"
+handle: author
+namespace: collections/authors
+title: Author
+sections:
+  main:
+    display: Profile
+    placement: main
+    fields:
+      - handle: name
+        display: Name
+        type: text
+        required: true
+      - handle: role
+        display: Role
+        type: text
+      - handle: bio
+        display: Bio
+        type: textarea
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("content/collections/articles/collection.yaml"),
+        r#"
+title: Articles
+route: /blog/{year}/{slug}
+dated: true
+default_blueprint: collections/articles/article
+taxonomies:
+  - tags
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("content/collections/authors/collection.yaml"),
+        r#"
+title: Authors
+route: /authors/{slug}
+default_blueprint: collections/authors/author
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("content/collections/newsletters/collection.yaml"),
+        r#"
+title: Newsletters
+route: /newsletters/{slug}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("content/taxonomies/tags/taxonomy.yaml"),
+        r#"
+title: Tags
+route: /tags/{slug}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("content/taxonomies/tags/rust.yaml"),
+        "id: tags:default:rust\ntitle: Rust\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("content/taxonomies/tags/architecture.yaml"),
+        "id: tags:default:architecture\ntitle: Architecture\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("content/taxonomies/tags/kubernetes.yaml"),
+        "id: tags:default:kubernetes\ntitle: Kubernetes\n",
+    )
+    .unwrap();
+
+    // Author entry
+    fs::write(
+        root.join("content/collections/authors/elena-vance.md"),
+        r#"---
+id: 01JAUTH0000000000000000001
+blueprint: collections/authors/author
+slug: elena-vance
+status: published
+published_at: 2026-01-10T09:00:00Z
+updated_at: 2026-12-10T09:00:00Z
+name: Elena Vance
+role: Staff Writer
+bio: Elena writes about Rust and editorial tooling.
+---
+"#,
+    )
+    .unwrap();
+
+    // Articles (3 entries: 1 published, 1 draft, 1 in_review referencing the draft via `related`)
+    fs::write(
+        root.join("content/collections/articles/2026-12-10.field-types-every-day.md"),
+        r#"---
+id: 01JART00000000000000000001
+blueprint: collections/articles/article
+slug: field-types-every-day
+status: published
+published_at: 2026-12-10T10:00:00Z
+updated_at: 2026-12-15T11:30:00Z
+updated_by: Hugo Martin
+title: Field types we use every day
+summary: Everyday patterns across blueprints.
+author: 01JAUTH0000000000000000001
+tags:
+  - rust
+  - architecture
+---
+Body text about field types.
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("content/collections/articles/2026-12-16.blueprints-in-git.md"),
+        r#"---
+id: 01JART00000000000000000002
+blueprint: collections/articles/article
+slug: blueprints-in-git
+status: draft
+updated_at: 2026-12-16T09:15:00Z
+updated_by: Sofia Marchetti
+title: Why we moved our blueprints into Git
+summary: Version-controlled YAML schemas.
+author: 01JAUTH0000000000000000001
+tags:
+  - rust
+---
+Blueprints live alongside templates in Git.
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("content/collections/articles/2026-12-18.single-sqlite-cms.md"),
+        r#"---
+id: 01JART00000000000000000003
+blueprint: collections/articles/article
+slug: single-sqlite-cms
+status: in_review
+updated_at: 2026-12-18T10:42:00Z
+updated_by: Daniel Kim
+title: Shipping a CMS on a single SQLite file
+summary: Flat files for content, SQLite for operations.
+author: 01JAUTH0000000000000000001
+related:
+  - 01JART00000000000000000002
+tags:
+  - architecture
+---
+SQLite FTS5 powers instant CP search.
+"#,
+    )
+    .unwrap();
+
+    dir
+}
+
+fn app_for_workspace(root: &std::path::Path) -> Application {
+    app::app::configure_with_root(root)
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+        ])
+        .refresh_database()
+        .create()
+}
+
+#[laravel::test]
+async fn cp_collection_index_pagination_filtering_partial_reload_and_bulk_actions()
+-> laravel::Result<()> {
+    let workspace = build_cp_workspace();
+    let app = app_for_workspace(workspace.path());
+
+    app.scope(async || {
+        let admin = create!(User {
+            name: "Theo Brennan",
+            email: "theo@fieldnotes.dev",
+            password: "IndexTestAdminPass2026!",
+            is_super_admin: true,
+        })
+        .await?;
+
+        let editor = create!(User {
+            name: "Sofia Marchetti",
+            email: "sofia@fieldnotes.dev",
+            password: "IndexTestEditorPass2026!",
+            is_super_admin: false,
+        })
+        .await?;
+        let editor_role = create!(Role {
+            handle: "editor",
+            title: "Editor",
+            permissions: json!(["entries.view:articles", "entries.edit:articles"]),
+        })
+        .await?;
+        let eid = editor.id;
+        let rid = editor_role.id;
+        db::query!("INSERT INTO user_roles (user_id, role_id) VALUES ({eid}, {rid})")
+            .insert()
+            .await?;
+
+        // Seed an MCP-originated EditorialReview so row #3 displays the `MCP Draft` badge.
+        create!(EditorialReview {
+            entry_id: "01JART00000000000000000003",
+            collection: "articles",
+            site: "default",
+            status: "in_review",
+            author_id: None::<i64>,
+        })
+        .await?;
+
+        // 1. Collection index loads with pagination, MCP origin, and backlinks metadata.
+        let resp = app
+            .get("/cp/collections/articles?per_page=2&page=1")
+            .acting_as(&admin)
+            .await;
+        resp.assert_ok();
+        let page = AssertablePage::from_body(&resp.text());
+        let inertia_version = page.page().version.clone();
+        assert_eq!(page.page().component, "Entries/Index");
+        assert_eq!(page.page().props["totalInCollection"], 3);
+        assert_eq!(page.page().props["entries"]["total"], 3);
+        assert_eq!(page.page().props["entries"]["totalPages"], 2);
+        assert_eq!(page.page().props["entries"]["hasNext"], true);
+        let items = page.page().props["entries"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        // Default sort is updated_at desc -> single-sqlite-cms first with MCP Draft origin
+        assert_eq!(items[0]["slug"], "single-sqlite-cms");
+        assert_eq!(items[0]["origin"], "mcp");
+        assert_eq!(items[0]["originLabel"], "MCP Draft");
+        // Second row (`blueprints-in-git`) has a backlink from `single-sqlite-cms` via `related`
+        assert_eq!(items[1]["slug"], "blueprints-in-git");
+        let backlinks = items[1]["backlinks"].as_array().unwrap();
+        assert_eq!(backlinks.len(), 1);
+        assert_eq!(backlinks[0]["entryId"], "01JART00000000000000000003");
+        assert_eq!(backlinks[0]["field"], "related");
+
+        // 2. Partial reload with status & search filters returns only `entries` & `filters`.
+        let partial = app
+            .get("/cp/collections/articles?status=published&q=field")
+            .header("X-Inertia", "true")
+            .header("X-Inertia-Version", &inertia_version)
+            .header("X-Inertia-Partial-Component", "Entries/Index")
+            .header("X-Inertia-Partial-Data", "entries,filters")
+            .acting_as(&admin)
+            .await;
+        partial.assert_ok();
+        let partial_page = AssertablePage::from_body(&partial.text());
+        assert_eq!(partial_page.page().props["entries"]["total"], 1);
+        assert_eq!(
+            partial_page.page().props["entries"]["items"][0]["slug"],
+            "field-types-every-day"
+        );
+        assert_eq!(partial_page.page().props["filters"]["status"], "published");
+        assert_eq!(partial_page.page().props["filters"]["q"], "field");
+
+        // 3. Empty collection distinguishes `totalInCollection == 0`.
+        let empty = app
+            .get("/cp/collections/newsletters")
+            .acting_as(&admin)
+            .await;
+        empty.assert_ok();
+        let empty_page = AssertablePage::from_body(&empty.text());
+        assert_eq!(empty_page.page().props["totalInCollection"], 0);
+        assert_eq!(empty_page.page().props["entries"]["total"], 0);
+
+        // 4. Bulk publish requires `entries.publish` permission (editor without it gets 403).
+        let forbidden_pub = app
+            .post("/cp/collections/articles/bulk")
+            .header("Accept", "application/json")
+            .json(json!({
+                "action": "publish",
+                "ids": ["01JART00000000000000000002"]
+            }))
+            .acting_as(&editor)
+            .await;
+        forbidden_pub.assert_status(403);
+
+        // 5. Admin bulk publish transitions draft -> published.
+        let pub_resp = app
+            .post("/cp/collections/articles/bulk")
+            .header("Accept", "application/json")
+            .json(json!({
+                "action": "publish",
+                "ids": ["01JART00000000000000000002"]
+            }))
+            .acting_as(&admin)
+            .await;
+        pub_resp.assert_ok();
+        let pub_json: Value = pub_resp.json();
+        assert_eq!(pub_json["affectedCount"], 1);
+
+        // Verify entry status updated to published.
+        let after_pub = app
+            .get("/cp/collections/articles?status=published")
+            .acting_as(&admin)
+            .await;
+        let after_pub_page = AssertablePage::from_body(&after_pub.text());
+        assert_eq!(after_pub_page.page().props["entries"]["total"], 2);
+
+        // 6. Bulk move to draft works for editor with `entries.edit:articles`.
+        let draft_resp = app
+            .post("/cp/collections/articles/bulk")
+            .header("Accept", "application/json")
+            .json(json!({
+                "action": "draft",
+                "ids": ["01JART00000000000000000002"]
+            }))
+            .acting_as(&editor)
+            .await;
+        draft_resp.assert_ok();
+
+        // 7. Cross-collection ID tampering is rejected (cannot delete an author via /collections/articles/bulk).
+        let cross_col = app
+            .post("/cp/collections/articles/bulk")
+            .header("Accept", "application/json")
+            .json(json!({
+                "action": "delete",
+                "ids": ["01JAUTH0000000000000000001"],
+                "force": true
+            }))
+            .acting_as(&admin)
+            .await;
+        cross_col.assert_unprocessable();
+
+        // 8. Bulk delete fail-closed backlink guard: without `force: true`, deleting referenced entry fails 422.
+        let blocked_del = app
+            .post("/cp/collections/articles/bulk")
+            .header("Accept", "application/json")
+            .json(json!({
+                "action": "delete",
+                "ids": ["01JART00000000000000000002"],
+                "force": false
+            }))
+            .acting_as(&admin)
+            .await;
+        blocked_del.assert_unprocessable();
+        let blocked_json: Value = blocked_del.json();
+        assert_eq!(blocked_json["error"], "backlinks_exist");
+        assert_eq!(blocked_json["backlinks"].as_array().unwrap().len(), 1);
+
+        // 9. Bulk delete with `force: true` and `removeLinks: true` strips the reference and deletes cleanly.
+        let forced_del = app
+            .post("/cp/collections/articles/bulk")
+            .header("Accept", "application/json")
+            .json(json!({
+                "action": "delete",
+                "ids": ["01JART00000000000000000002"],
+                "force": true,
+                "removeLinks": true
+            }))
+            .acting_as(&admin)
+            .await;
+        forced_del.assert_ok();
+        let forced_json: Value = forced_del.json();
+        assert_eq!(forced_json["affectedCount"], 1);
+
+        // Confirm `single-sqlite-cms` had its `related` link cleaned up.
+        let ref_entry_json: Value = app
+            .get("/cp/collections/articles/entries/01JART00000000000000000003")
+            .header("Accept", "application/json")
+            .acting_as(&admin)
+            .await
+            .json();
+        assert_eq!(ref_entry_json["entry"]["data"]["related"], json!([]));
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn cp_taxonomies_index_entry_editor_validation_and_slideout_json_lifecycle()
+-> laravel::Result<()> {
+    let workspace = build_cp_workspace();
+    let app = app_for_workspace(workspace.path());
+
+    app.scope(async || {
+        let admin = create!(User {
+            name: "Theo Brennan",
+            email: "theo@fieldnotes.dev",
+            password: "EditorTestAdminPass2026!",
+            is_super_admin: true,
+        })
+        .await?;
+
+        // 1. Taxonomy index computes entry counts, `usedIn` collection chips, and `unused` flag.
+        let tax_resp = app
+            .get("/cp/taxonomies/tags")
+            .acting_as(&admin)
+            .await;
+        tax_resp.assert_ok();
+        let tax_page = AssertablePage::from_body(&tax_resp.text());
+        assert_eq!(tax_page.page().component, "Taxonomies/Index");
+        assert_eq!(tax_page.page().props["totalInTaxonomy"], 3);
+        let terms = tax_page.page().props["terms"]["items"].as_array().unwrap();
+        assert_eq!(terms.len(), 3);
+        // Sorted by entry_count desc -> Rust & Architecture (2 entries each), Kubernetes (0, unused)
+        let k8s = terms.iter().find(|t| t["slug"] == "kubernetes").unwrap();
+        assert_eq!(k8s["entryCount"], 0);
+        assert_eq!(k8s["unused"], true);
+        let rust = terms.iter().find(|t| t["slug"] == "rust").unwrap();
+        assert_eq!(rust["entryCount"], 2);
+        assert_eq!(rust["unused"], false);
+        assert_eq!(rust["usedIn"][0]["handle"], "articles");
+
+        // Inline term creation endpoint creates a new term YAML atomically.
+        let create_term = app
+            .post("/cp/api/taxonomies/tags/terms")
+            .header("Accept", "application/json")
+            .json(json!({ "title": "Editorial UX" }))
+            .acting_as(&admin)
+            .await;
+        create_term.assert_status(201);
+        let created_term_json: Value = create_term.json();
+        assert_eq!(created_term_json["term"]["slug"], "editorial-ux");
+
+        // 2. Entry Editor create page delivers compiled Draft 2020-12 JSON Schema & resolved sections.
+        let create_page_resp = app
+            .get("/cp/collections/articles/create")
+            .acting_as(&admin)
+            .await;
+        create_page_resp.assert_ok();
+        let create_page = AssertablePage::from_body(&create_page_resp.text());
+        assert_eq!(create_page.page().component, "Entries/Edit");
+        assert_eq!(create_page.page().props["mode"], "create");
+        assert_eq!(
+            create_page.page().props["jsonSchema"]["$schema"],
+            "https://json-schema.org/draft/2020-12/schema"
+        );
+
+        // 3. POST /cp/collections/articles enforces Blueprint validation and maps dot-path errors.
+        let invalid_create = app
+            .post("/cp/collections/articles")
+            .header("Accept", "application/json")
+            .json(json!({
+                "slug": "bad-article",
+                "status": "draft",
+                "data": {
+                    "title": "Hi",
+                    "meta_group": {
+                        "syndicate": true,
+                        "canonical_url": "not-a-url"
+                    }
+                }
+            }))
+            .acting_as(&admin)
+            .await;
+        invalid_create.assert_unprocessable();
+        let invalid_json: Value = invalid_create.json();
+        assert!(
+            invalid_json["errors"]["data.title"].is_array(),
+            "expected data.title error: {invalid_json}"
+        );
+        assert!(
+            invalid_json["errors"]["data.meta_group.canonical_url"].is_array(),
+            "expected nested group error: {invalid_json}"
+        );
+
+        // 4. Valid POST creates entry and returns JSON summary for Slideout/SPA consumption.
+        let valid_create = app
+            .post("/cp/collections/articles")
+            .header("Accept", "application/json")
+            .json(json!({
+                "slug": "calm-software-notes",
+                "status": "draft",
+                "data": {
+                    "title": "Calm software notes",
+                    "summary": "Building studio-grade flat-file tools.",
+                    "author": "01JAUTH0000000000000000001",
+                    "tags": ["rust", "editorial-ux"]
+                }
+            }))
+            .acting_as(&admin)
+            .await;
+        valid_create.assert_status(201);
+        let created_json: Value = valid_create.json();
+        let new_id = created_json["id"].as_str().unwrap().to_owned();
+        let new_etag = created_json["etag"].as_str().unwrap().to_owned();
+
+        // 5. Slideout JSON GET fetches Author entry + hydrated summary; PUT saves without navigating away.
+        let author_slideout = app
+            .get("/cp/collections/authors/entries/01JAUTH0000000000000000001")
+            .header("Accept", "application/json")
+            .acting_as(&admin)
+            .await;
+        author_slideout.assert_ok();
+        let author_payload: Value = author_slideout.json();
+        assert_eq!(author_payload["entry"]["data"]["name"], "Elena Vance");
+        let author_etag = author_payload["entry"]["etag"].as_str().unwrap().to_owned();
+
+        let author_save = app
+            .put("/cp/collections/authors/entries/01JAUTH0000000000000000001")
+            .header("Accept", "application/json")
+            .json(json!({
+                "slug": "elena-vance",
+                "status": "published",
+                "expectedEtag": author_etag,
+                "data": {
+                    "name": "Elena Vance",
+                    "role": "Staff Writer, Platform",
+                    "bio": "Elena writes about Rust and editorial tooling."
+                }
+            }))
+            .acting_as(&admin)
+            .await;
+        author_save.assert_ok();
+        let author_saved_json: Value = author_save.json();
+        assert_eq!(
+            author_saved_json["summary"]["subtitle"],
+            "Staff Writer, Platform"
+        );
+
+        // Stale ETag on PUT returns 409 Conflict.
+        let stale_put = app
+            .put(format!("/cp/collections/articles/entries/{new_id}"))
+            .header("Accept", "application/json")
+            .json(json!({
+                "slug": "calm-software-notes",
+                "status": "draft",
+                "expectedEtag": "stale-etag-value",
+                "data": { "title": "Updated title" }
+            }))
+            .acting_as(&admin)
+            .await;
+        stale_put.assert_status(409);
+
+        // Fresh ETag succeeds.
+        let fresh_put = app
+            .put(format!("/cp/collections/articles/entries/{new_id}"))
+            .header("Accept", "application/json")
+            .json(json!({
+                "slug": "calm-software-notes",
+                "status": "published",
+                "expectedEtag": new_etag,
+                "data": {
+                    "title": "Calm software notes (Published)",
+                    "author": "01JAUTH0000000000000000001"
+                }
+            }))
+            .acting_as(&admin)
+            .await;
+        fresh_put.assert_ok();
+        assert_eq!(fresh_put.json()["status"], "published");
+
+        // 6. Relation search endpoints return hydrated entries & terms.
+        let rel_entries: Value = app
+            .get("/cp/api/relations/entries?collections=authors&q=elena")
+            .header("Accept", "application/json")
+            .acting_as(&admin)
+            .await
+            .json();
+        assert_eq!(rel_entries["items"].as_array().unwrap().len(), 1);
+        assert_eq!(rel_entries["items"][0]["subtitle"], "Staff Writer, Platform");
+
+        let rel_terms: Value = app
+            .get("/cp/api/relations/terms?taxonomies=tags&q=editorial")
+            .header("Accept", "application/json")
+            .acting_as(&admin)
+            .await
+            .json();
+        assert_eq!(rel_terms["items"].as_array().unwrap().len(), 1);
+        assert_eq!(rel_terms["items"][0]["slug"], "editorial-ux");
+
+        Ok(())
+    })
+    .await
+}

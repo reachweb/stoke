@@ -59,6 +59,12 @@ export interface StudioBreadcrumb {
     href?: string;
 }
 
+export interface StudioTopBarHelpers {
+    openCommandPalette: () => void;
+    openMobileNav: () => void;
+    userMenu: React.ReactNode;
+}
+
 export interface StudioLayoutProps {
     breadcrumbs?: StudioBreadcrumb[];
     activeSection?: StudioNavSection;
@@ -66,6 +72,12 @@ export interface StudioLayoutProps {
     lockedSections?: StudioNavSection[];
     topBarActions?: React.ReactNode;
     mobileAction?: React.ReactNode;
+    /** Collapses the desktop left rail into a 56px (`w-14`) icon strip (`frame:8b0s8m1xx1`). */
+    focusMode?: boolean;
+    /** Optional specialized top bar renderer (used by `Entries/Edit.tsx`). */
+    customTopBar?: (helpers: StudioTopBarHelpers) => React.ReactNode;
+    /** Disables outer `<main>` scrolling so split editors can manage independent scroll regions. */
+    noMainScroll?: boolean;
     contentClassName?: string;
     children: React.ReactNode;
 }
@@ -144,6 +156,9 @@ export function StudioLayout({
     lockedSections = [],
     topBarActions,
     mobileAction,
+    focusMode = false,
+    customTopBar,
+    noMainScroll = false,
     contentClassName,
     children,
 }: StudioLayoutProps) {
@@ -369,8 +384,10 @@ export function StudioLayout({
         router.post(`${cpPrefix}/logout`);
     };
 
+    const effectiveRailCollapsed = focusMode || railCollapsed;
+
     const renderNavList = (mobile: boolean) => {
-        const collapsed = !mobile && railCollapsed;
+        const collapsed = !mobile && effectiveRailCollapsed;
         const itemHeight = mobile ? 'h-[42px] text-[15px] gap-3 px-3 rounded-md' : 'h-8 text-[13.5px] gap-2.5 px-2.5 rounded-sm';
         const iconSize = mobile ? 'h-[18px] w-[18px]' : 'h-4 w-4';
 
@@ -400,7 +417,7 @@ export function StudioLayout({
                                 title={item.locked ? item.lockedTitle : collapsed ? item.label : undefined}
                                 aria-current={active ? 'page' : undefined}
                                 className={cn(
-                                    'flex items-center font-medium transition-colors',
+                                    'relative flex items-center font-medium transition-colors',
                                     itemHeight,
                                     collapsed && 'justify-center px-0',
                                     item.locked
@@ -423,6 +440,14 @@ export function StudioLayout({
                                     strokeWidth={1.75}
                                     aria-hidden="true"
                                 />
+                                {collapsed &&
+                                    !item.locked &&
+                                    typeof item.aiCount === 'number' &&
+                                    item.aiCount > 0 && (
+                                        <span className="absolute right-0.5 top-0.5 grid h-3.5 min-w-3.5 place-items-center rounded-full bg-ai px-0.5 text-[9px] font-semibold leading-none text-on-ai tabular-nums">
+                                            {item.aiCount}
+                                        </span>
+                                    )}
                                 {!collapsed && <span className="truncate">{item.label}</span>}
 
                                 {!collapsed && item.locked && (
@@ -469,7 +494,14 @@ export function StudioLayout({
                                 {collapsed ? (
                                     <Tooltip>
                                         <TooltipTrigger asChild>{linkNode}</TooltipTrigger>
-                                        <TooltipContent side="right">{item.label}</TooltipContent>
+                                        <TooltipContent side="right" className="flex items-center gap-2">
+                                            <span>{item.label}</span>
+                                            {typeof item.count === 'number' && (
+                                                <span className="font-mono text-[11px] opacity-75 tabular-nums">
+                                                    {item.count}
+                                                </span>
+                                            )}
+                                        </TooltipContent>
                                     </Tooltip>
                                 ) : (
                                     linkNode
@@ -482,15 +514,19 @@ export function StudioLayout({
         );
 
         return (
-            <nav aria-label="Primary studio navigation" className="flex-1 overflow-y-auto px-3 py-2">
+            <nav
+                aria-label="Primary studio navigation"
+                className={cn('flex-1 overflow-y-auto py-2', collapsed ? 'px-2' : 'px-3')}
+            >
                 {renderGroup('Content', contentItems)}
+                {collapsed && <div className="my-2.5 border-t border-border" />}
                 {renderGroup('System', systemItems)}
             </nav>
         );
     };
 
     const renderSiteSwitcher = (mobile: boolean) => {
-        const collapsed = !mobile && railCollapsed;
+        const collapsed = !mobile && effectiveRailCollapsed;
         return (
             <div className={cn('mx-3 mt-3 mb-1', collapsed && 'mx-2')}>
                 <DropdownMenu>
@@ -576,18 +612,19 @@ export function StudioLayout({
 
     return (
         <div className="flex h-screen overflow-hidden bg-canvas text-ink">
-            {/* Desktop Left Studio Rail (248px default, collapsible) */}
+            {/* Desktop Left Studio Rail (248px default, 56px in Focus Mode / collapsed) */}
             <aside
                 aria-label="Studio sidebar"
+                data-rail-collapsed={effectiveRailCollapsed ? 'true' : 'false'}
                 className={cn(
                     'hidden shrink-0 flex-col border-r border-border bg-surface transition-[width] duration-150 lg:flex',
-                    railCollapsed ? 'w-16' : 'w-[var(--sidebar-width)]',
+                    effectiveRailCollapsed ? 'w-14' : 'w-[var(--sidebar-width)]',
                 )}
             >
                 <div
                     className={cn(
                         'flex h-[var(--topbar-height)] shrink-0 items-center border-b border-border',
-                        railCollapsed ? 'justify-center px-2' : 'gap-2.5 px-4',
+                        effectiveRailCollapsed ? 'justify-center px-2' : 'gap-2.5 px-4',
                     )}
                 >
                     <Link
@@ -600,7 +637,7 @@ export function StudioLayout({
                         >
                             {brandInitial}
                         </span>
-                        {!railCollapsed && (
+                        {!effectiveRailCollapsed && (
                             <>
                                 <span className="truncate text-sm font-semibold tracking-[-0.2px] text-ink">
                                     {brand.name}
@@ -612,7 +649,7 @@ export function StudioLayout({
                         )}
                     </Link>
 
-                    {!railCollapsed && (
+                    {!effectiveRailCollapsed && (
                         <button
                             type="button"
                             onClick={toggleRailCollapsed}
@@ -630,18 +667,34 @@ export function StudioLayout({
                 <div
                     className={cn(
                         'flex shrink-0 items-center border-t border-border text-xs text-ink-muted',
-                        railCollapsed ? 'justify-center py-3' : 'gap-2 px-[22px] py-3',
+                        effectiveRailCollapsed ? 'justify-center py-3' : 'gap-2 px-[22px] py-3',
                     )}
                 >
-                    {railCollapsed ? (
-                        <button
-                            type="button"
-                            onClick={toggleRailCollapsed}
-                            aria-label="Expand sidebar"
-                            className="inline-flex h-7 w-7 items-center justify-center rounded-sm text-ink-muted hover:bg-subtle hover:text-ink cursor-pointer"
-                        >
-                            <PanelLeftOpen className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-                        </button>
+                    {effectiveRailCollapsed ? (
+                        focusMode ? (
+                            <Tooltip>
+                                <TooltipTrigger asChild>
+                                    <span className="inline-flex h-7 w-7 items-center justify-center">
+                                        <span
+                                            className="h-2 w-2 rounded-full bg-published"
+                                            aria-label={`${nav.git.branch} · ${nav.git.syncedLabel}`}
+                                        />
+                                    </span>
+                                </TooltipTrigger>
+                                <TooltipContent side="right">
+                                    {nav.git.branch} · {nav.git.syncedLabel}
+                                </TooltipContent>
+                            </Tooltip>
+                        ) : (
+                            <button
+                                type="button"
+                                onClick={toggleRailCollapsed}
+                                aria-label="Expand sidebar"
+                                className="inline-flex h-7 w-7 items-center justify-center rounded-sm text-ink-muted hover:bg-subtle hover:text-ink cursor-pointer"
+                            >
+                                <PanelLeftOpen className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                            </button>
+                        )
                     ) : (
                         <>
                             <span
@@ -753,96 +806,15 @@ export function StudioLayout({
 
             {/* Main Studio Workspace Column */}
             <div className="relative flex min-w-0 flex-1 flex-col">
-                <header className="sticky top-0 z-20 flex h-[var(--topbar-height)] shrink-0 items-center gap-3 border-b border-border bg-surface/95 px-4 backdrop-blur-sm lg:gap-4 lg:px-6">
-                    {/* Mobile Hamburger */}
-                    <button
-                        type="button"
-                        onClick={() => setMobileDrawerOpen(true)}
-                        aria-label="Open navigation menu"
-                        className="grid h-9 w-9 shrink-0 place-items-center rounded-md border border-border bg-surface text-ink-secondary hover:bg-subtle hover:text-ink lg:hidden cursor-pointer"
-                    >
-                        <Menu className="h-[18px] w-[18px]" strokeWidth={1.75} aria-hidden="true" />
-                    </button>
-
-                    {/* Mobile Title */}
-                    <span className="truncate text-[15px] font-semibold text-ink lg:hidden">
-                        {currentTitle}
-                    </span>
-
-                    {/* Desktop Breadcrumbs */}
-                    <nav
-                        aria-label="Breadcrumb"
-                        className="hidden min-w-0 items-center gap-1.5 text-[13px] text-ink-muted lg:flex"
-                    >
-                        {breadcrumbs.map((crumb, idx) => {
-                            const isLast = idx === breadcrumbs.length - 1;
-                            return (
-                                <React.Fragment key={`${crumb.label}-${idx}`}>
-                                    {idx > 0 && (
-                                        <ChevronRight
-                                            className="h-3.5 w-3.5 shrink-0 text-ink-muted"
-                                            strokeWidth={1.75}
-                                            aria-hidden="true"
-                                        />
-                                    )}
-                                    {isLast || !crumb.href ? (
-                                        <span
-                                            className={cn(
-                                                'truncate',
-                                                isLast && 'font-medium text-ink',
-                                            )}
-                                        >
-                                            {crumb.label}
-                                        </span>
-                                    ) : (
-                                        <Link
-                                            href={crumb.href}
-                                            className="truncate text-ink-muted transition-colors hover:text-ink"
-                                        >
-                                            {crumb.label}
-                                        </Link>
-                                    )}
-                                </React.Fragment>
-                            );
-                        })}
-                    </nav>
-
-                    {/* Right Side Controls */}
-                    <div className="ml-auto flex items-center gap-2.5 lg:gap-3">
-                        {topBarActions}
-
-                        {/* Desktop Search Pill (`Cmd+K`) */}
-                        <button
-                            type="button"
-                            onClick={() => setPaletteOpen(true)}
-                            aria-label="Open command palette"
-                            className="hidden h-8 w-[320px] items-center gap-2 rounded-md border border-border bg-canvas pl-2.5 pr-1.5 text-[13px] text-ink-muted transition-colors hover:border-border-strong hover:text-ink-secondary lg:flex cursor-pointer"
-                        >
-                            <Search className="h-[15px] w-[15px] shrink-0" strokeWidth={1.75} aria-hidden="true" />
-                            <span className="flex-1 truncate text-left">
-                                Search entries, assets, settings…
-                            </span>
-                            <Kbd>⌘K</Kbd>
-                        </button>
-
-                        {/* Mobile Search Icon Button */}
-                        <button
-                            type="button"
-                            onClick={() => setPaletteOpen(true)}
-                            aria-label="Search"
-                            className="grid h-9 w-9 place-items-center rounded-md border border-border bg-surface text-ink-secondary hover:bg-subtle lg:hidden cursor-pointer"
-                        >
-                            <Search className="h-[18px] w-[18px]" strokeWidth={1.75} aria-hidden="true" />
-                        </button>
-
-                        {mobileAction && <div className="lg:hidden">{mobileAction}</div>}
-
-                        {/* Desktop User Avatar Menu (hosts Theme Switcher + Sign Out per locked Design Guide) */}
+                {(() => {
+                    const userMenu = (
                         <DropdownMenu>
                             <DropdownMenuTrigger asChild>
                                 <button
                                     type="button"
-                                    aria-label={user ? `Account menu for ${user.name}` : 'Account menu'}
+                                    aria-label={
+                                        user ? `Account menu for ${user.name}` : 'Account menu'
+                                    }
                                     className="hidden h-7 w-7 shrink-0 place-items-center rounded-full border border-border bg-subtle text-[11px] font-semibold text-ink-secondary transition-colors hover:border-border-strong hover:text-ink lg:grid cursor-pointer"
                                 >
                                     {user?.initials ?? 'U'}
@@ -889,7 +861,11 @@ export function StudioLayout({
                                                             : 'text-ink-muted hover:text-ink',
                                                     )}
                                                 >
-                                                    <Icon className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                                    <Icon
+                                                        className="h-3.5 w-3.5"
+                                                        strokeWidth={1.75}
+                                                        aria-hidden="true"
+                                                    />
                                                     <span>{label}</span>
                                                 </button>
                                             );
@@ -902,17 +878,137 @@ export function StudioLayout({
                                     destructive
                                     className="gap-2"
                                 >
-                                    <LogOut className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                    <LogOut
+                                        className="h-3.5 w-3.5"
+                                        strokeWidth={1.75}
+                                        aria-hidden="true"
+                                    />
                                     <span>Sign out</span>
                                 </DropdownMenuItem>
                             </DropdownMenuContent>
                         </DropdownMenu>
-                    </div>
-                </header>
+                    );
+
+                    if (customTopBar) {
+                        return (
+                            <header className="sticky top-0 z-20 flex h-[var(--topbar-height)] shrink-0 items-center border-b border-border bg-surface/95 px-3 backdrop-blur-sm lg:px-5">
+                                {customTopBar({
+                                    openCommandPalette: () => setPaletteOpen(true),
+                                    openMobileNav: () => setMobileDrawerOpen(true),
+                                    userMenu,
+                                })}
+                            </header>
+                        );
+                    }
+
+                    return (
+                        <header className="sticky top-0 z-20 flex h-[var(--topbar-height)] shrink-0 items-center gap-3 border-b border-border bg-surface/95 px-4 backdrop-blur-sm lg:gap-4 lg:px-6">
+                            {/* Mobile Hamburger */}
+                            <button
+                                type="button"
+                                onClick={() => setMobileDrawerOpen(true)}
+                                aria-label="Open navigation menu"
+                                className="grid h-9 w-9 shrink-0 place-items-center rounded-md border border-border bg-surface text-ink-secondary hover:bg-subtle hover:text-ink lg:hidden cursor-pointer"
+                            >
+                                <Menu
+                                    className="h-[18px] w-[18px]"
+                                    strokeWidth={1.75}
+                                    aria-hidden="true"
+                                />
+                            </button>
+
+                            {/* Mobile Title */}
+                            <span className="truncate text-[15px] font-semibold text-ink lg:hidden">
+                                {currentTitle}
+                            </span>
+
+                            {/* Desktop Breadcrumbs */}
+                            <nav
+                                aria-label="Breadcrumb"
+                                className="hidden min-w-0 items-center gap-1.5 text-[13px] text-ink-muted lg:flex"
+                            >
+                                {breadcrumbs.map((crumb, idx) => {
+                                    const isLast = idx === breadcrumbs.length - 1;
+                                    return (
+                                        <React.Fragment key={`${crumb.label}-${idx}`}>
+                                            {idx > 0 && (
+                                                <ChevronRight
+                                                    className="h-3.5 w-3.5 shrink-0 text-ink-muted"
+                                                    strokeWidth={1.75}
+                                                    aria-hidden="true"
+                                                />
+                                            )}
+                                            {isLast || !crumb.href ? (
+                                                <span
+                                                    className={cn(
+                                                        'truncate',
+                                                        isLast && 'font-medium text-ink',
+                                                    )}
+                                                >
+                                                    {crumb.label}
+                                                </span>
+                                            ) : (
+                                                <Link
+                                                    href={crumb.href}
+                                                    className="truncate text-ink-muted transition-colors hover:text-ink"
+                                                >
+                                                    {crumb.label}
+                                                </Link>
+                                            )}
+                                        </React.Fragment>
+                                    );
+                                })}
+                            </nav>
+
+                            {/* Right Side Controls */}
+                            <div className="ml-auto flex items-center gap-2.5 lg:gap-3">
+                                {topBarActions}
+
+                                {/* Desktop Search Pill (`Cmd+K`) */}
+                                <button
+                                    type="button"
+                                    onClick={() => setPaletteOpen(true)}
+                                    aria-label="Open command palette"
+                                    className="hidden h-8 w-[320px] items-center gap-2 rounded-md border border-border bg-canvas pl-2.5 pr-1.5 text-[13px] text-ink-muted transition-colors hover:border-border-strong hover:text-ink-secondary lg:flex cursor-pointer"
+                                >
+                                    <Search
+                                        className="h-[15px] w-[15px] shrink-0"
+                                        strokeWidth={1.75}
+                                        aria-hidden="true"
+                                    />
+                                    <span className="flex-1 truncate text-left">
+                                        Search entries, assets, settings…
+                                    </span>
+                                    <Kbd>⌘K</Kbd>
+                                </button>
+
+                                {/* Mobile Search Icon Button */}
+                                <button
+                                    type="button"
+                                    onClick={() => setPaletteOpen(true)}
+                                    aria-label="Search"
+                                    className="grid h-9 w-9 place-items-center rounded-md border border-border bg-surface text-ink-secondary hover:bg-subtle lg:hidden cursor-pointer"
+                                >
+                                    <Search
+                                        className="h-[18px] w-[18px]"
+                                        strokeWidth={1.75}
+                                        aria-hidden="true"
+                                    />
+                                </button>
+
+                                {mobileAction && <div className="lg:hidden">{mobileAction}</div>}
+
+                                {userMenu}
+                            </div>
+                        </header>
+                    );
+                })()}
 
                 <main
                     className={cn(
-                        'flex-1 overflow-y-auto px-4 pb-20 pt-6 lg:px-8 lg:pb-24 lg:pt-7',
+                        noMainScroll
+                            ? 'flex min-h-0 flex-1 flex-col overflow-hidden'
+                            : 'flex-1 overflow-y-auto px-4 pb-20 pt-6 lg:px-8 lg:pb-24 lg:pt-7',
                         contentClassName,
                     )}
                 >

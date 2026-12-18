@@ -4,7 +4,10 @@ use laravel::inertia;
 use laravel::prelude::*;
 use laravel::routing::Params;
 
-use crate::http::handlers::cp::{auth as cp_auth, dashboard as cp_dashboard, search as cp_search};
+use crate::http::handlers::cp::{
+    auth as cp_auth, dashboard as cp_dashboard, entries as cp_entries, search as cp_search,
+    taxonomies as cp_taxonomies,
+};
 use crate::http::handlers::media::{self, MediaTransformState};
 use crate::http::handlers::{public, seo};
 use crate::http::middleware::html_cache::StaticHtmlCacheMiddleware;
@@ -57,6 +60,21 @@ pub fn cp_routes(route: &mut Router, cp_prefix: &str) {
                 route.post("/logout", cp_auth::logout);
                 route.post("/site", cp_auth::switch_site);
                 route.get("/api/search", cp_search::search);
+                route.get("/api/relations/entries", cp_entries::search_relations);
+                route.get("/api/relations/terms", cp_taxonomies::search_relations);
+                route.post("/api/taxonomies/{handle}/terms", cp_taxonomies::store_term);
+
+                // Collections & Entry Editor (`T4.5`, `T4.6`, `T4.7`).
+                route.get("/collections/{handle}", cp_entries::index);
+                route.post("/collections/{handle}/bulk", cp_entries::bulk);
+                route.get("/collections/{handle}/create", cp_entries::create);
+                route.post("/collections/{handle}", cp_entries::store);
+                route.get("/collections/{handle}/entries/{id}", cp_entries::edit);
+                route.put("/collections/{handle}/entries/{id}", cp_entries::update);
+                route.delete("/collections/{handle}/entries/{id}", cp_entries::destroy);
+
+                // Taxonomies (`T4.5`).
+                route.get("/taxonomies/{handle}", cp_taxonomies::index);
 
                 route
                     .get("/blueprints", cp_dashboard::blueprints_guard_placeholder)
