@@ -216,6 +216,8 @@ impl StokeMcpServer {
                 let store = Arc::clone(self.content_store());
                 let templates = Arc::clone(self.templates());
                 let scope = params.scope;
+                let graph_gen = store.load().generation;
+                let tpl_epoch = self.template_epoch();
 
                 let payload = tokio::task::spawn_blocking(move || {
                     build_validation_report_json(&store, &templates, scope)
@@ -224,6 +226,10 @@ impl StokeMcpServer {
                 .map_err(|err| {
                     McpToolError::internal_error(format!("Validation task panicked: {err}"))
                 })?;
+
+                if scope == ValidateProjectScope::All {
+                    self.store_validation_report_cache(graph_gen, tpl_epoch, payload.clone());
+                }
 
                 Ok(ToolOutcome {
                     payload,

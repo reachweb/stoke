@@ -5,14 +5,15 @@
 //! both transports as a pure-Rust crate, and exposes ergonomic transport runners.
 
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::Instant;
 
 use rmcp::handler::server::common::reject_cursor;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::model::{
     Implementation, ListResourceTemplatesResult, ListResourcesResult, PaginatedRequestParams,
-    ReadResourceRequestParams, ReadResourceResponse, Resource, ResourceTemplate,
-    ServerCapabilities, ServerConfig,
+    ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities, ServerConfig,
 };
 use rmcp::service::{RequestContext, ServerInitializeError};
 use rmcp::transport::IntoTransport;
@@ -21,16 +22,26 @@ use rmcp::transport::streamable_http_server::tower::{
     StreamableHttpServerConfig, StreamableHttpService,
 };
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt, tool_handler};
+use serde_json::Value;
 use stoke_core::search::SearchIndex;
 use stoke_core::store::ContentStore;
 use stoke_media::MediaService;
 use stoke_templates::TemplateEngine;
 
 use crate::auth::{
-    EditorialReviewSink, McpAuditSink, McpCallerContext, McpPolicy, McpScope, NoopAuditSink,
-    NoopEditorialReviewSink,
+    EditorialReviewSink, McpAuditRecord, McpAuditSink, McpCallerContext, McpPolicy, McpScope,
+    NoopAuditSink, NoopEditorialReviewSink,
 };
 use crate::error::McpErrorEnvelope;
+use crate::resources;
+
+/// Cached `validate_project(scope = "all")` report keyed by `(graph_generation, template_epoch)`.
+#[derive(Debug, Clone)]
+struct CachedValidationReport {
+    graph_generation: u64,
+    template_epoch: u64,
+    payload: Value,
+}
 
 /// Core Stoke CMS MCP server implementing [`rmcp::ServerHandler`].
 ///
@@ -46,6 +57,8 @@ pub struct StokeMcpServer {
     default_caller: McpCallerContext,
     pub(crate) audit_sink: Arc<dyn McpAuditSink>,
     review_sink: Arc<dyn EditorialReviewSink>,
+    template_epoch: Arc<AtomicU64>,
+    validation_cache: Arc<RwLock<Option<CachedValidationReport>>>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -84,6 +97,8 @@ impl StokeMcpServer {
             default_caller,
             audit_sink: Arc::new(NoopAuditSink),
             review_sink: Arc::new(NoopEditorialReviewSink),
+            template_epoch: Arc::new(AtomicU64::new(0)),
+            validation_cache: Arc::new(RwLock::new(None)),
             tool_router,
         }
     }
@@ -161,6 +176,53 @@ impl StokeMcpServer {
     #[must_use]
     pub const fn tool_router(&self) -> &ToolRouter<Self> {
         &self.tool_router
+    }
+
+    /// Returns the current template mutation epoch (incremented on `scaffold_template`).
+    #[must_use]
+    pub(crate) fn template_epoch(&self) -> u64 {
+        self.template_epoch.load(Ordering::Acquire)
+    }
+
+    /// Bumps the template mutation epoch and clears any cached validation report.
+    pub(crate) fn bump_template_epoch(&self) {
+        self.template_epoch.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut guard) = self.validation_cache.write() {
+            *guard = None;
+        }
+    }
+
+    /// Returns the cached `validate_project(scope = "all")` JSON payload if both `graph_generation`
+    /// and `template_epoch` still match the current workspace state.
+    #[must_use]
+    pub(crate) fn cached_validation_report(
+        &self,
+        graph_generation: u64,
+        template_epoch: u64,
+    ) -> Option<Value> {
+        let guard = self.validation_cache.read().ok()?;
+        guard
+            .as_ref()
+            .filter(|c| {
+                c.graph_generation == graph_generation && c.template_epoch == template_epoch
+            })
+            .map(|c| c.payload.clone())
+    }
+
+    /// Caches a `validate_project(scope = "all")` JSON payload for `(graph_generation, template_epoch)`.
+    pub(crate) fn store_validation_report_cache(
+        &self,
+        graph_generation: u64,
+        template_epoch: u64,
+        payload: Value,
+    ) {
+        if let Ok(mut guard) = self.validation_cache.write() {
+            *guard = Some(CachedValidationReport {
+                graph_generation,
+                template_epoch,
+                payload,
+            });
+        }
     }
 
     /// Resolves the active [`McpCallerContext`] for a request.
@@ -274,20 +336,9 @@ impl ServerHandler for StokeMcpServer {
     ) -> Result<ListResourcesResult, ErrorData> {
         self.require_resource_read(&context)?;
         reject_cursor(request.as_ref())?;
-        Ok(ListResourcesResult::with_all_items(vec![
-            Resource::new("stoke://site/map", "site-map")
-                .with_title("Site Topology Map")
-                .with_description(
-                    "JSON overview of configured sites, collections, taxonomies, globals, and navigations.",
-                )
-                .with_mime_type("application/json"),
-            Resource::new("stoke://validation/report", "validation-report")
-                .with_title("Project Validation Report")
-                .with_description(
-                    "Structured Stoke CMS validation report across blueprints, content, references, and templates.",
-                )
-                .with_mime_type("application/json"),
-        ]))
+        Ok(ListResourcesResult::with_all_items(
+            resources::static_resources(),
+        ))
     }
 
     async fn list_resource_templates(
@@ -297,23 +348,9 @@ impl ServerHandler for StokeMcpServer {
     ) -> Result<ListResourceTemplatesResult, ErrorData> {
         self.require_resource_read(&context)?;
         reject_cursor(request.as_ref())?;
-        Ok(ListResourceTemplatesResult::with_all_items(vec![
-            ResourceTemplate::new("stoke://blueprints/{namespace}/{handle}", "blueprint-yaml")
-                .with_title("Blueprint YAML Definition")
-                .with_mime_type("application/yaml"),
-            ResourceTemplate::new(
-                "stoke://blueprints/{namespace}/{handle}/schema.json",
-                "blueprint-json-schema",
-            )
-            .with_title("Blueprint JSON Schema")
-            .with_mime_type("application/schema+json"),
-            ResourceTemplate::new("stoke://content/{collection}/{slug}", "content-entry")
-                .with_title("Collection Content Entry")
-                .with_mime_type("text/markdown"),
-            ResourceTemplate::new("stoke://templates/{path}", "minijinja-template")
-                .with_title("MiniJinja Template Source")
-                .with_mime_type("text/html"),
-        ]))
+        Ok(ListResourceTemplatesResult::with_all_items(
+            resources::resource_templates(),
+        ))
     }
 
     async fn read_resource(
@@ -321,12 +358,34 @@ impl ServerHandler for StokeMcpServer {
         request: ReadResourceRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
-        self.require_resource_read(&context)?;
+        let start = Instant::now();
+        let caller = self.resolve_caller(&context).clone();
+        if let Err(err) = self.require_resource_read(&context) {
+            let mut rec = McpAuditRecord::for_caller(&caller, "mcp.resource.read", "denied");
+            rec.target_path = Some(request.uri.clone());
+            rec.diff_summary = Some(err.message.to_string());
+            rec.duration_ms = i64::try_from(start.elapsed().as_millis()).ok();
+            let _ = self.audit_sink.record(rec).await;
+            return Err(err);
+        }
 
-        Err(ErrorData::resource_not_found(
-            format!("Resource '{}' is not yet implemented.", request.uri),
-            None,
-        ))
+        match resources::read_resource(self, &request.uri).await {
+            Ok(result) => {
+                let mut rec = McpAuditRecord::for_caller(&caller, "mcp.resource.read", "ok");
+                rec.target_path = Some(request.uri);
+                rec.duration_ms = i64::try_from(start.elapsed().as_millis()).ok();
+                let _ = self.audit_sink.record(rec).await;
+                Ok(result.into())
+            }
+            Err(err) => {
+                let mut rec = McpAuditRecord::for_caller(&caller, "mcp.resource.read", "error");
+                rec.target_path = Some(request.uri);
+                rec.diff_summary = Some(err.message.to_string());
+                rec.duration_ms = i64::try_from(start.elapsed().as_millis()).ok();
+                let _ = self.audit_sink.record(rec).await;
+                Err(err)
+            }
+        }
     }
 }
 

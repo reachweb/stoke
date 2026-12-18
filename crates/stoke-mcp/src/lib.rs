@@ -4,10 +4,17 @@
 //! invocations and unit tests run without a web framework while Streamable HTTP middleware in the
 //! host application injects per-request [`auth::McpCallerContext`] via `http::request::Parts`.
 
+pub mod audit;
 pub mod auth;
 pub mod error;
+pub mod resources;
 pub mod server;
 pub mod tools;
+
+pub use audit::{
+    ChannelEventHook, CompositeAuditSink, McpEventHook, McpInboxEvent, MemoryAuditSink,
+    NoopEventHook,
+};
 
 pub use auth::{
     BoxFuture, EditorialReviewReceipt, EditorialReviewRequest, EditorialReviewSink,
@@ -18,6 +25,12 @@ pub use error::{
     BLUEPRINT_VALIDATION_FAILED, BROKEN_REFERENCE, CONFLICT_ETAG_MISMATCH, DRAFT_POLICY_ENFORCED,
     INTERNAL_ERROR, McpErrorBody, McpErrorDetail, McpErrorEnvelope, McpToolError, NOT_FOUND,
     NOT_IMPLEMENTED, PATH_TRAVERSAL_BLOCKED, TEMPLATE_COMPILE_ERROR, UNAUTHORIZED_SCOPE,
+};
+pub use rmcp::transport::streamable_http_server::session::local::{
+    LocalSessionManager, SessionConfig,
+};
+pub use rmcp::transport::streamable_http_server::tower::{
+    StreamableHttpServerConfig, StreamableHttpService,
 };
 pub use server::StokeMcpServer;
 

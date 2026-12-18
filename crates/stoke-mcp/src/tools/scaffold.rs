@@ -173,6 +173,7 @@ impl StokeMcpServer {
                         "Template written, but reloading TemplateEngine failed: {err}"
                     ))
                 })?;
+                self.bump_template_epoch();
 
                 let mut referenced_fields = generated_fields;
                 if referenced_fields.is_empty()

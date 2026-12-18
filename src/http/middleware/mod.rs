@@ -2,3 +2,4 @@
 
 pub mod html_cache;
 pub mod inertia;
+pub mod mcp_auth;

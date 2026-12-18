@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use laravel::Application;
+use laravel::config::app::Environment;
 use laravel::config::{Config, Env};
 use laravel::container::{Container, Registrar};
 use laravel::foundation::{ApplicationBuilder, ServiceProvider};
@@ -9,8 +10,10 @@ use laravel::model::Users;
 use stoke_core::config::StokeConfig;
 
 use crate::http::middleware::html_cache::spawn_store_invalidation_listener;
+use crate::http::middleware::mcp_auth::McpAuthState;
 use crate::models::User;
 use crate::routes;
+use crate::services::mcp_sinks::McpHttpRuntime;
 use crate::services::webhooks::{WebhookDispatcher, WebhookDispatcherConfig, WebhooksConfig};
 use crate::state::{AppState, resolve_media_signing_key_from_config};
 
@@ -22,6 +25,7 @@ struct StokeCoreProvider {
     root_dir: PathBuf,
     stoke_config: StokeConfig,
     resolved_key: Arc<OnceLock<Result<Arc<[u8]>, String>>>,
+    resolved_mcp_env: Arc<OnceLock<(bool, Option<String>)>>,
     init_error: Arc<OnceLock<String>>,
 }
 
@@ -31,6 +35,7 @@ impl StokeCoreProvider {
             root_dir,
             stoke_config,
             resolved_key: Arc::new(OnceLock::new()),
+            resolved_mcp_env: Arc::new(OnceLock::new()),
             init_error: Arc::new(OnceLock::new()),
         }
     }
@@ -40,6 +45,9 @@ impl ServiceProvider for StokeCoreProvider {
     fn config(&self, config: &mut Config, env: &Env) {
         let resolved = resolve_media_signing_key_from_config(config, env);
         let _ = self.resolved_key.set(resolved);
+        let include_loopback = matches!(config.app.env, Environment::Local | Environment::Testing);
+        let app_url = env.get::<String>("APP_URL");
+        let _ = self.resolved_mcp_env.set((include_loopback, app_url));
     }
 
     fn register(&self, app: &mut Registrar) {
@@ -47,6 +55,17 @@ impl ServiceProvider for StokeCoreProvider {
             Some(Ok(key)) => Arc::clone(key),
             _ => Arc::from(&[][..]),
         };
+        let (include_loopback, app_url) = self
+            .resolved_mcp_env
+            .get()
+            .cloned()
+            .unwrap_or((false, None));
+        let mcp_auth_state = Arc::new(McpAuthState::from_config(
+            &self.stoke_config,
+            app_url.as_deref(),
+            include_loopback,
+        ));
+        app.instance(McpHttpRuntime::new(mcp_auth_state));
         app.instance(self.stoke_config.clone());
         match AppState::try_from_config_with_signing_key(
             self.root_dir.clone(),
@@ -121,6 +140,7 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
         panic!("invalid Stoke configuration: {err}");
     });
     let cp_prefix = stoke_config.brand.cp_prefix.clone();
+    let mcp_path = stoke_config.mcp.http_path.clone();
 
     Application::configure()
         .with_migrations(laravel::db::migrations!("database/migrations"))
@@ -135,6 +155,7 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
         })
         .with_routing(move |routing, _| {
             routing
+                .routes(move |route| routes::api::mcp_routes(route, &mcp_path))
                 .routes(routes::web::public_routes)
                 .web(move |route| routes::web::cp_routes(route, &cp_prefix))
                 .api(routes::api::routes)

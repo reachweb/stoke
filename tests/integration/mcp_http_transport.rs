@@ -1,0 +1,637 @@
+//! Integration tests for authenticated Streamable HTTP `/mcp`, `McpBearerAuth`,
+//! SQL audit/review sinks, Reverb `McpActionLogged` broadcasts, and `stoke token:create`
+//! (`T3.5`, `T3.6`).
+
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
+
+use app::events::McpActionLogged;
+use app::http::middleware::mcp_auth::generate_pat;
+use app::models::{AuditLog, EditorialReview, McpToken};
+use laravel::Application;
+use laravel::broadcast;
+use laravel::model::create;
+use laravel::testing::prelude::*;
+use laravel::time::ToSpan;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+fn write_file(root: &Path, rel: &str, content: &str) {
+    let path = root.join(rel);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create parent dirs");
+    }
+    fs::write(&path, content).expect("write fixture file");
+}
+
+struct McpHttpFixture {
+    _dir: TempDir,
+    app: Application,
+}
+
+fn build_mcp_http_fixture() -> McpHttpFixture {
+    let dir = TempDir::new().expect("temp workspace");
+    let root = dir.path();
+
+    write_file(
+        root,
+        "config/stoke.yaml",
+        r#"
+brand:
+  name: Stoke HTTP MCP Test
+mcp:
+  enabled: true
+  http_path: /mcp
+  allowed_origins:
+    - http://127.0.0.1:8000
+    - http://localhost:8000
+  draft_only_policy: false
+  rate_limit_rpm: 120
+sites:
+  - handle: default
+    name: Default
+    locale: en
+    url_prefix: /
+    url: http://localhost:8000
+    default: true
+"#,
+    );
+
+    write_file(
+        root,
+        "blueprints/collections/articles/article.yaml",
+        r#"
+handle: article
+title: Article
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+"#,
+    );
+
+    write_file(
+        root,
+        "content/collections/articles/collection.yaml",
+        r#"
+title: Articles
+route: /articles/{slug}
+template: articles/show.html
+default_blueprint: collections/articles/article
+"#,
+    );
+
+    write_file(
+        root,
+        "content/collections/articles/welcome.md",
+        r#"---
+id: art_welcome
+blueprint: collections/articles/article
+slug: welcome
+status: published
+title: Welcome to Stoke HTTP MCP
+---
+
+Streamable HTTP transport test body.
+"#,
+    );
+
+    write_file(
+        root,
+        "templates/articles/show.html",
+        "<!doctype html><html><head><title>{{ title }}</title></head><body><h1>{{ title }}</h1></body></html>",
+    );
+
+    let app = app::app::configure_with_root(root)
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("APP_URL", "http://localhost:8000"),
+        ])
+        .refresh_database()
+        .create();
+
+    McpHttpFixture { _dir: dir, app }
+}
+
+async fn insert_pat(
+    name: &str,
+    scopes: Value,
+    draft_only: bool,
+    rate_limit_rpm: i32,
+    revoked: bool,
+    expired: bool,
+) -> (String, McpToken) {
+    let generated = generate_pat().expect("generate pat");
+    let revoked_at = revoked.then(|| laravel::now().timestamp());
+    let expires_at = if expired {
+        Some(laravel::now().minus(1.hours()).timestamp())
+    } else {
+        Some(laravel::now().plus(24.hours()).timestamp())
+    };
+    let token = create!(McpToken {
+        name: name.to_owned(),
+        token_hash: generated.token_hash,
+        token_prefix: generated.token_prefix,
+        scopes: scopes,
+        draft_only: draft_only,
+        rate_limit_rpm: rate_limit_rpm,
+        revoked_at: revoked_at,
+        expires_at: expires_at,
+    })
+    .await
+    .expect("insert mcp_tokens row");
+    (generated.plaintext, token)
+}
+
+/// Parses the first JSON-RPC payload carried in either `application/json` or `text/event-stream`.
+fn parse_mcp_http_payload(body: &str) -> Value {
+    let trimmed = body.trim();
+    if trimmed.starts_with('{') {
+        return serde_json::from_str(trimmed).expect("valid JSON response body");
+    }
+
+    for line in trimmed.lines() {
+        if let Some(data) = line.strip_prefix("data:") {
+            let candidate = data.trim();
+            if candidate.starts_with('{') {
+                return serde_json::from_str(candidate).expect("valid JSON inside SSE data frame");
+            }
+        }
+    }
+
+    panic!("expected JSON-RPC payload in HTTP response body, got:\n{body}");
+}
+
+fn initialize_payload() -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": { "name": "mcp-http-test", "version": "0.1.0" }
+        }
+    })
+}
+
+fn mcp_post(app: &Application, body: &Value) -> laravel::testing::TestRequest {
+    app.post("/mcp")
+        .json(body)
+        .header("Host", "localhost:8000")
+        .header("Accept", "application/json, text/event-stream")
+}
+
+async fn initialize_http_session(app: &Application, bearer: &str) -> (String, Value) {
+    let init_resp = mcp_post(app, &initialize_payload())
+        .header("Origin", "http://localhost:8000")
+        .header("Authorization", format!("Bearer {bearer}"))
+        .await;
+
+    init_resp.assert_ok();
+    let session_id = init_resp
+        .header("mcp-session-id")
+        .expect("initialize must emit Mcp-Session-Id")
+        .to_owned();
+    let init_json = parse_mcp_http_payload(&init_resp.text());
+    assert_eq!(init_json["result"]["serverInfo"]["name"], "stoke");
+
+    let notif = mcp_post(
+        app,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }),
+    )
+    .header("Origin", "http://localhost:8000")
+    .header("Authorization", format!("Bearer {bearer}"))
+    .header("Mcp-Session-Id", &session_id)
+    .await;
+    assert_eq!(notif.status().as_u16(), 202);
+
+    (session_id, init_json)
+}
+
+#[tokio::test]
+async fn unauthenticated_revoked_and_expired_requests_return_401_with_www_authenticate() {
+    let fx = build_mcp_http_fixture();
+
+    // 1. Missing Authorization header -> 401
+    let no_auth = fx
+        .app
+        .post("/mcp")
+        .header("Host", "localhost:8000")
+        .header("Accept", "application/json, text/event-stream")
+        .json(initialize_payload())
+        .await;
+    no_auth.assert_unauthorized();
+    assert!(
+        no_auth
+            .header("www-authenticate")
+            .is_some_and(|v| v.contains("Bearer realm=\"Stoke CMS MCP\""))
+    );
+
+    // 2. Unknown token -> 401 invalid_token
+    let bogus = fx
+        .app
+        .post("/mcp")
+        .header("Host", "localhost:8000")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Authorization", "Bearer stoke_pat_definitely_invalid_token")
+        .json(initialize_payload())
+        .await;
+    bogus.assert_unauthorized();
+    assert!(
+        bogus
+            .header("www-authenticate")
+            .is_some_and(|v| v.contains("error=\"invalid_token\""))
+    );
+
+    // 3. Revoked token -> 401
+    let (revoked_pat, _) = fx
+        .app
+        .scope(async || insert_pat("revoked", json!(["mcp:read"]), false, 120, true, false).await)
+        .await;
+    let rev_resp = fx
+        .app
+        .post("/mcp")
+        .header("Host", "localhost:8000")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Authorization", format!("Bearer {revoked_pat}"))
+        .json(initialize_payload())
+        .await;
+    rev_resp.assert_unauthorized();
+
+    // 4. Expired token -> 401
+    let (expired_pat, _) = fx
+        .app
+        .scope(async || insert_pat("expired", json!(["mcp:read"]), false, 120, false, true).await)
+        .await;
+    let exp_resp = fx
+        .app
+        .post("/mcp")
+        .header("Host", "localhost:8000")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Authorization", format!("Bearer {expired_pat}"))
+        .json(initialize_payload())
+        .await;
+    exp_resp.assert_unauthorized();
+}
+
+#[tokio::test]
+async fn forged_origin_forged_host_and_insufficient_scope_return_403() {
+    let fx = build_mcp_http_fixture();
+    let (valid_pat, _) = fx
+        .app
+        .scope(async || insert_pat("valid", json!(["mcp:read"]), false, 120, false, false).await)
+        .await;
+
+    // 1. Forged Origin -> 403 Forbidden
+    let bad_origin = fx
+        .app
+        .post("/mcp")
+        .header("Host", "localhost:8000")
+        .header("Origin", "https://evil.attacker.example")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Authorization", format!("Bearer {valid_pat}"))
+        .json(initialize_payload())
+        .await;
+    bad_origin.assert_forbidden();
+
+    // 2. "null" Origin -> 403 Forbidden
+    let null_origin = fx
+        .app
+        .post("/mcp")
+        .header("Host", "localhost:8000")
+        .header("Origin", "null")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Authorization", format!("Bearer {valid_pat}"))
+        .json(initialize_payload())
+        .await;
+    null_origin.assert_forbidden();
+
+    // 3. Forged Host (DNS rebinding) -> 403 Forbidden
+    let bad_host = fx
+        .app
+        .post("/mcp")
+        .header("Host", "rebind.evil.example:8000")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Authorization", format!("Bearer {valid_pat}"))
+        .json(initialize_payload())
+        .await;
+    bad_host.assert_forbidden();
+
+    // 4. Token lacking `mcp:read` -> HTTP 403 Forbidden with insufficient_scope
+    let (no_scope_pat, _) = fx
+        .app
+        .scope(async || insert_pat("empty-scope", json!([]), false, 120, false, false).await)
+        .await;
+    let insuff = fx
+        .app
+        .post("/mcp")
+        .header("Host", "localhost:8000")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Authorization", format!("Bearer {no_scope_pat}"))
+        .json(initialize_payload())
+        .await;
+    insuff.assert_forbidden();
+    assert!(
+        insuff
+            .header("www-authenticate")
+            .is_some_and(|v| v.contains("error=\"insufficient_scope\""))
+    );
+}
+
+#[tokio::test]
+async fn valid_post_tools_resources_session_isolation_audit_and_sse_get_work_end_to_end() {
+    let fx = build_mcp_http_fixture();
+    let fake_broadcast = fx.app.scope(async || broadcast::fake()).await;
+
+    let (read_only_pat, _) = fx
+        .app
+        .scope(async || insert_pat("reader", json!(["mcp:read"]), false, 120, false, false).await)
+        .await;
+    let (writer_pat, _) = fx
+        .app
+        .scope(async || {
+            insert_pat(
+                "writer",
+                json!(["mcp:read", "mcp:write"]),
+                true,
+                120,
+                false,
+                false,
+            )
+            .await
+        })
+        .await;
+
+    // 1. Initialize session with read-only token
+    let (ro_session, _) = initialize_http_session(&fx.app, &read_only_pat).await;
+
+    // 2. Call `get_site_map` -> 200 OK with real topology JSON
+    let site_map_resp = mcp_post(
+        &fx.app,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "get_site_map", "arguments": {} }
+        }),
+    )
+    .header("Origin", "http://localhost:8000")
+    .header("Authorization", format!("Bearer {read_only_pat}"))
+    .header("Mcp-Session-Id", &ro_session)
+    .await;
+    site_map_resp.assert_ok();
+    let map_rpc = parse_mcp_http_payload(&site_map_resp.text());
+    assert_ne!(map_rpc["result"]["isError"], true);
+    let map_data: Value =
+        serde_json::from_str(map_rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(map_data["brand"], "Stoke HTTP MCP Test");
+
+    // 3. Read resource `stoke://content/articles/welcome` over HTTP
+    let res_resp = mcp_post(
+        &fx.app,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "resources/read",
+            "params": { "uri": "stoke://content/articles/welcome" }
+        }),
+    )
+    .header("Authorization", format!("Bearer {read_only_pat}"))
+    .header("Mcp-Session-Id", &ro_session)
+    .await;
+    res_resp.assert_ok();
+    let res_rpc = parse_mcp_http_payload(&res_resp.text());
+    assert!(
+        res_rpc["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Welcome to Stoke HTTP MCP")
+    );
+
+    // 4. Read-only token attempting `upsert_entry` -> tool-level UNAUTHORIZED_SCOPE + denied audit row
+    let denied_call = mcp_post(
+        &fx.app,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "upsert_entry",
+                "arguments": {
+                    "collection": "articles",
+                    "slug": "denied-post",
+                    "status": "draft",
+                    "data": { "title": "Denied" }
+                }
+            }
+        }),
+    )
+    .header("Authorization", format!("Bearer {read_only_pat}"))
+    .header("Mcp-Session-Id", &ro_session)
+    .await;
+    denied_call.assert_ok();
+    let denied_rpc = parse_mcp_http_payload(&denied_call.text());
+    assert_eq!(denied_rpc["result"]["isError"], true);
+    assert!(
+        denied_rpc["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("UNAUTHORIZED_SCOPE")
+    );
+
+    // 5. Cross-token session hijack attempt (writer token presenting reader's Mcp-Session-Id) -> 403
+    let hijack = mcp_post(
+        &fx.app,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/list",
+            "params": {}
+        }),
+    )
+    .header("Authorization", format!("Bearer {writer_pat}"))
+    .header("Mcp-Session-Id", &ro_session)
+    .await;
+    hijack.assert_forbidden();
+
+    // 6. SSE GET /mcp stream with valid Mcp-Session-Id, terminated cleanly by DELETE /mcp
+    let app_for_sse = fx.app.clone();
+    let pat_for_sse = read_only_pat.clone();
+    let sid_for_sse = ro_session.clone();
+    let sse_task = tokio::spawn(async move {
+        app_for_sse
+            .get("/mcp")
+            .header("Host", "localhost:8000")
+            .header("Accept", "text/event-stream")
+            .header("Authorization", format!("Bearer {pat_for_sse}"))
+            .header("Mcp-Session-Id", &sid_for_sse)
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let del_resp = fx
+        .app
+        .delete("/mcp")
+        .header("Host", "localhost:8000")
+        .header("Authorization", format!("Bearer {read_only_pat}"))
+        .header("Mcp-Session-Id", &ro_session)
+        .await;
+    assert_eq!(del_resp.status().as_u16(), 202);
+
+    let sse_resp = tokio::time::timeout(Duration::from_secs(5), sse_task)
+        .await
+        .expect("SSE GET should finish once DELETE closes session")
+        .expect("join sse task");
+    sse_resp.assert_ok();
+    assert!(
+        sse_resp
+            .header("content-type")
+            .is_some_and(|v| v.contains("text/event-stream"))
+    );
+    assert_eq!(sse_resp.header("x-accel-buffering"), Some("no"));
+    assert!(
+        sse_resp.text().contains("retry:"),
+        "expected SSE priming frame, got: {:?}",
+        sse_resp.text()
+    );
+
+    // 7. Draft-only writer token invoking `upsert_entry(status="published")` creates an
+    //    editorial_reviews row, persists audit_logs rows, and broadcasts McpActionLogged.
+    let (writer_session, _) = initialize_http_session(&fx.app, &writer_pat).await;
+    let write_resp = mcp_post(
+        &fx.app,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "upsert_entry",
+                "arguments": {
+                    "collection": "articles",
+                    "slug": "http-ai-draft",
+                    "status": "published",
+                    "data": { "title": "HTTP AI Draft" }
+                }
+            }
+        }),
+    )
+    .header("Authorization", format!("Bearer {writer_pat}"))
+    .header("Mcp-Session-Id", &writer_session)
+    .await;
+    write_resp.assert_ok();
+    let write_rpc = parse_mcp_http_payload(&write_resp.text());
+    let write_data: Value =
+        serde_json::from_str(write_rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(write_data["status"], "in_review");
+    assert_eq!(write_data["policy_downgraded_to_draft"], true);
+    assert!(write_data["editorial_review_id"].as_i64().is_some());
+
+    // Assert SQL `audit_logs`, `editorial_reviews`, and broadcast `McpActionLogged` were recorded!
+    let (audits, reviews) = fx
+        .app
+        .scope(async || {
+            let audits = AuditLog::query().get().await.expect("query audit_logs");
+            let reviews = EditorialReview::query()
+                .get()
+                .await
+                .expect("query editorial_reviews");
+            (audits, reviews)
+        })
+        .await;
+
+    assert!(
+        audits
+            .iter()
+            .any(|a| a.action == "mcp.tool.upsert_entry" && a.outcome == "denied"),
+        "expected denied audit log row, got: {audits:?}"
+    );
+    assert!(
+        audits
+            .iter()
+            .any(|a| a.action == "mcp.tool.upsert_entry" && a.outcome == "ok"),
+        "expected ok upsert_entry audit log row, got: {audits:?}"
+    );
+    assert_eq!(reviews.len(), 1);
+    assert_eq!(reviews[0].collection, "articles");
+    assert_eq!(reviews[0].status, "in_review");
+
+    fake_broadcast.assert_broadcasted::<McpActionLogged>();
+}
+
+#[tokio::test]
+async fn rate_limit_enforces_per_token_rpm_and_returns_429_with_headers() {
+    let fx = build_mcp_http_fixture();
+    let (limited_pat, _) = fx
+        .app
+        .scope(async || insert_pat("limited", json!(["mcp:read"]), false, 2, false, false).await)
+        .await;
+
+    // Request 1 & 2 succeed (remaining: 1, then 0).
+    let r1 = mcp_post(&fx.app, &initialize_payload())
+        .header("Authorization", format!("Bearer {limited_pat}"))
+        .await;
+    r1.assert_ok();
+    assert_eq!(r1.header("x-ratelimit-limit"), Some("2"));
+    assert_eq!(r1.header("x-ratelimit-remaining"), Some("1"));
+
+    let r2 = mcp_post(&fx.app, &initialize_payload())
+        .header("Authorization", format!("Bearer {limited_pat}"))
+        .await;
+    r2.assert_ok();
+    assert_eq!(r2.header("x-ratelimit-remaining"), Some("0"));
+
+    // Request 3 exceeds limit -> 429 Too Many Requests with Retry-After header.
+    let r3 = mcp_post(&fx.app, &initialize_payload())
+        .header("Authorization", format!("Bearer {limited_pat}"))
+        .await;
+    assert_eq!(r3.status().as_u16(), 429);
+    assert!(r3.header("retry-after").is_some());
+    assert_eq!(r3.header("x-ratelimit-limit"), Some("2"));
+    assert_eq!(r3.header("x-ratelimit-remaining"), Some("0"));
+}
+
+#[tokio::test]
+async fn token_create_cli_outputs_plaintext_once_and_authenticates_http_mcp() {
+    let fx = build_mcp_http_fixture();
+
+    let cmd = fx
+        .app
+        .command("token:create --name ci-agent --scopes mcp:read,mcp:write --draft-only")
+        .await;
+    cmd.assert_successful();
+
+    let plaintext = cmd.output().trim().to_owned();
+    assert!(
+        plaintext.starts_with("stoke_pat_"),
+        "expected stoke_pat_ prefix, got: {plaintext:?}"
+    );
+    assert!(
+        cmd.error_output().contains("ci-agent"),
+        "expected metadata summary on stderr"
+    );
+
+    // Use the CLI-created token directly against Streamable HTTP /mcp!
+    let (session_id, _) = initialize_http_session(&fx.app, &plaintext).await;
+    assert!(!session_id.is_empty());
+
+    // Confirm database row stores hash (not plaintext) and draft_only = true.
+    let rows = fx
+        .app
+        .scope(async || McpToken::query().get().await.expect("query mcp_tokens"))
+        .await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].name, "ci-agent");
+    assert!(rows[0].draft_only);
+    assert_ne!(rows[0].token_hash.as_str(), plaintext);
+}
