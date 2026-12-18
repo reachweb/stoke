@@ -1462,6 +1462,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
 ### Phase 4: Control Panel Design System & Authoring MVP (12 Tasks: 1 Research + 11 Build)
 
 > **Paraframe Visual Source of Truth:** Board **`Stoke`** (`board_id: 01ma4hp9c1xcnp1pqp8j3hbcac`, 41 ready frames + locked Design Guide). Before building any UI task below, call `paraframe::get_instructions`, `paraframe::get_design_guide(board_id="01ma4hp9c1xcnp1pqp8j3hbcac")`, and `paraframe::get_frame_guide(frames=[...])` + `get_frame_screenshot` for the task's listed frames. Build using Stoke's real React 19 + Inertia v3 + `shadcn/ui` + 3-layer token stack (never copy raw mockup HTML), then compare rendered screens at `1440×900` (and `390×844` for mobile frames) region-by-region against the Paraframe screenshots.
+> **Design-First Gate (Missing Screens / States):** Whenever implementing a Control Panel screen, drawer, modal, or significant UI state that is **not yet designed on the Paraframe board** (across Phase 4 or Phase 5), **pause before coding that UI** and output a self-contained, copy-pasteable Paraframe prompt (referencing the board's Design Guide, exact viewport size, states, realistic Fieldnotes Journal content, and required interactions) so the user can design and approve it in Paraframe first.
 > **Locked Design Guide Alignments:** `In Review` uses amber + eye icon (Violet `#6D5CE7`/`#9A8DF7` is reserved strictly for AI/MCP); Published light emerald `#047857`; primary actions always Ember; confirm dialogs `480px` wide / `12px` radius / dimmed backdrop (no blur); stacked slideouts offset `24px` left per layer (max 3 deep); below `1024px` (`lg`), rail -> slide-in drawer, meta inspector -> "Details" bottom sheet, tables -> stacked rows.
 
 - [x] **R4.1 — [Research] Spike TipTap v3 React NodeViews, Radix Focus-Trapping, Tree DnD & Inertia v3 Form Protocol**
@@ -1597,6 +1598,8 @@ Every task below is scoped for a single focused coding-agent or engineer session
 ---
 
 ### Phase 5: Split-Screen Live Preview (Reverb), Durable Workflows, Git & Polish (9 Tasks: 1 Research + 8 Build)
+
+> **Paraframe Design-First Gate:** Applies to all Phase 5 UI tasks (`T5.2`–`T5.8`). `T5.6` (`frame:up1fxjped7`) and `T5.7` (`frame:1f1inwko08`, `frame:g9a0kmamko`, `frame:0ng9zwo0tn`) already have approved frames on board **`Stoke`** (`01ma4hp9c1xcnp1pqp8j3hbcac`). For any screen, modal, drawer, or UI state not yet on Paraframe (e.g., `T5.2` Split-Screen Live Preview, `T5.3` Presence/409 Conflict Modal, `T5.4` Publish Popover, `T5.5` Revisions Drawer, `T5.8` Localization Panel), **pause before coding that UI** and provide a copy-pasteable Paraframe prompt first.
 
 - [ ] **R5.1 — [Research] Spike Reverb Auth + `Idiomorph` Live Preview, Workflow Cancellation/Signals & `gix` Write Boundaries**
   - **Depends on:** R0.1, T4.6
