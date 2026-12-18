@@ -720,3 +720,107 @@ async fn cp_taxonomies_index_entry_editor_validation_and_slideout_json_lifecycle
     })
     .await
 }
+
+#[laravel::test]
+async fn cp_security_review_rbac_reserved_slugs_origin_isolation_and_hydration()
+-> laravel::Result<()> {
+    let workspace = build_cp_workspace();
+    let root = workspace.path().to_path_buf();
+    let app = app_for_workspace(workspace.path());
+
+    app.scope(async || {
+        let admin = create!(User {
+            name: "Theo Brennan",
+            email: "theo-sec@fieldnotes.dev",
+            password: "SecurityAdminPass2026!",
+            is_super_admin: true,
+        })
+        .await?;
+
+        let no_perms = create!(User {
+            name: "Guest Role",
+            email: "guest-sec@fieldnotes.dev",
+            password: "SecurityGuestPass2026!",
+            is_super_admin: false,
+        })
+        .await?;
+
+        let articles_only = create!(User {
+            name: "Articles Viewer",
+            email: "viewer-sec@fieldnotes.dev",
+            password: "SecurityViewerPass2026!",
+            is_super_admin: false,
+        })
+        .await?;
+        let viewer_role = create!(Role {
+            handle: "articles_viewer_sec",
+            title: "Articles Viewer",
+            permissions: json!(["entries.view:articles"]),
+        })
+        .await?;
+        let uid = articles_only.id;
+        let rid = viewer_role.id;
+        db::query!("INSERT INTO user_roles (user_id, role_id) VALUES ({uid}, {rid})")
+            .insert()
+            .await?;
+
+        // 1. Unprivileged user receives fail-closed 403 + private no-store on term search API.
+        let forbidden_terms = app
+            .get("/cp/api/relations/terms?taxonomies=tags")
+            .header("Accept", "application/json")
+            .acting_as(&no_perms)
+            .await;
+        forbidden_terms.assert_status(403);
+        assert_eq!(
+            forbidden_terms.header("cache-control"),
+            Some("private, no-store")
+        );
+
+        // 2. Reserved term slugs (`taxonomy`) cannot overwrite `taxonomy.yaml`.
+        let before_tax_yaml =
+            fs::read_to_string(root.join("content/taxonomies/tags/taxonomy.yaml")).unwrap();
+        let reserved_resp = app
+            .post("/cp/api/taxonomies/tags/terms")
+            .header("Accept", "application/json")
+            .json(json!({ "title": "Taxonomy" }))
+            .acting_as(&admin)
+            .await;
+        reserved_resp.assert_status(422);
+        let after_tax_yaml =
+            fs::read_to_string(root.join("content/taxonomies/tags/taxonomy.yaml")).unwrap();
+        assert_eq!(before_tax_yaml, after_tax_yaml);
+
+        // 3. Cross-collection `originId` is rejected with 422 on entry creation.
+        let bad_origin = app
+            .post("/cp/collections/articles")
+            .header("Accept", "application/json")
+            .json(json!({
+                "slug": "bad-origin-test",
+                "status": "draft",
+                "originId": "01JAUTH0000000000000000001",
+                "data": { "title": "Cross collection origin" }
+            }))
+            .acting_as(&admin)
+            .await;
+        bad_origin.assert_status(422);
+
+        // 4. `hydratedRelations.entries` must NOT leak Author metadata to a user with only `entries.view:articles`.
+        let scoped_edit = app
+            .get("/cp/collections/articles/entries/01JART00000000000000000001")
+            .header("Accept", "application/json")
+            .acting_as(&articles_only)
+            .await;
+        scoped_edit.assert_ok();
+        let scoped_json = scoped_edit.json();
+        assert!(
+            scoped_json["hydratedRelations"]["entries"]
+                .as_object()
+                .unwrap()
+                .is_empty(),
+            "private authors relation must not be hydrated for articles-only viewer"
+        );
+
+        Ok(())
+    })
+    .await
+}

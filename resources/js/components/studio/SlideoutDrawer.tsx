@@ -512,16 +512,18 @@ export function SlideoutDrawer({
                                         <ArrowLeft className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
                                     </button>
                                 )}
-                                {layer.editUrl && (
-                                    <a
-                                        href={layer.editUrl}
-                                        aria-label="Open in full editor"
-                                        title="Open in full editor"
-                                        className="inline-flex h-8 w-8 items-center justify-center rounded-md text-ink-muted transition-colors hover:bg-subtle hover:text-ink"
-                                    >
-                                        <Maximize2 className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-                                    </a>
-                                )}
+                                {layer.editUrl &&
+                                    layer.editUrl.startsWith('/') &&
+                                    !layer.editUrl.startsWith('//') && (
+                                        <a
+                                            href={layer.editUrl}
+                                            aria-label="Open in full editor"
+                                            title="Open in full editor"
+                                            className="inline-flex h-8 w-8 items-center justify-center rounded-md text-ink-muted transition-colors hover:bg-subtle hover:text-ink"
+                                        >
+                                            <Maximize2 className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                        </a>
+                                    )}
                                 <button
                                     type="button"
                                     onClick={() => requestClose(layer.id)}

@@ -15,6 +15,7 @@ use laravel::auth::Authenticated;
 use laravel::container::Inject;
 use laravel::http::header::{CACHE_CONTROL, HeaderValue, X_CONTENT_TYPE_OPTIONS};
 use laravel::http::{IntoResponse, Json, Request, Response, StatusCode};
+use laravel::model::create;
 use laravel::routing::Params;
 use laravel::session::Session;
 use serde::{Deserialize, Serialize};
@@ -26,7 +27,7 @@ use stoke_core::store::ContentGraph;
 
 use crate::compat::inertia::{FieldError, render_cp, to_invalid_input};
 use crate::http::handlers::cp::shared::{ACTIVE_SITE_SESSION_KEY, project_shared_user};
-use crate::models::{Role, User};
+use crate::models::{AuditLog, Role, User};
 use crate::state::AppState;
 
 use laravel::inertia::props;
@@ -34,6 +35,7 @@ use laravel::inertia::props;
 const DEFAULT_PER_PAGE: usize = 14;
 const MAX_PER_PAGE: usize = 100;
 const MAX_RELATION_TERMS: usize = 30;
+const RESERVED_TERM_SLUGS: &[&str] = &["taxonomy", "collection", "nav", "global", "globals"];
 
 // ============================================================================
 // DTOs
@@ -163,6 +165,44 @@ fn roles_allow_any(user: &User, roles: &[Role], permissions: &[&str], scope: Opt
                 .any(|perm| User::permission_matches(granted, perm, scope))
         })
     })
+}
+
+fn user_can_view_taxonomies(user: &User, roles: &[Role], graph: &ContentGraph) -> bool {
+    roles_allow_any(
+        user,
+        roles,
+        &["taxonomies.view", "taxonomies.manage", "entries.view", "entries.edit"],
+        None,
+    ) || graph.collections.keys().any(|col| {
+        roles_allow_any(
+            user,
+            roles,
+            &["entries.view", "entries.edit", "entries.publish", "entries.create"],
+            Some(col),
+        )
+    })
+}
+
+fn user_can_manage_taxonomy(
+    user: &User,
+    roles: &[Role],
+    graph: &ContentGraph,
+    taxonomy_handle: &str,
+) -> bool {
+    roles_allow_any(user, roles, &["taxonomies.manage"], Some(taxonomy_handle))
+        || roles_allow_any(user, roles, &["entries.edit", "entries.create"], None)
+        || graph
+            .collections
+            .values()
+            .filter(|col| col.taxonomies.iter().any(|t| t == taxonomy_handle))
+            .any(|col| {
+                roles_allow_any(
+                    user,
+                    roles,
+                    &["entries.edit", "entries.create"],
+                    Some(&col.handle),
+                )
+            })
 }
 
 fn wants_json_api(request: &Request) -> bool {
@@ -459,19 +499,7 @@ pub async fn index(
     };
 
     let roles = load_user_roles(&user).await;
-    let can_view = roles_allow_any(
-        &user,
-        &roles,
-        &["taxonomies.view", "taxonomies.manage", "entries.view", "entries.edit"],
-        None,
-    ) || graph.collections.keys().any(|col| {
-        roles_allow_any(
-            &user,
-            &roles,
-            &["entries.view", "entries.edit", "entries.publish", "entries.create"],
-            Some(col),
-        )
-    });
+    let can_view = user_can_view_taxonomies(&user, &roles, &graph);
 
     if !can_view {
         let shared_user = project_shared_user(&user).await;
@@ -666,12 +694,7 @@ pub async fn index(
         per_page,
     };
 
-    let can_manage = roles_allow_any(
-        &user,
-        &roles,
-        &["taxonomies.manage", "entries.edit", "entries.create"],
-        None,
-    );
+    let can_manage = user_can_manage_taxonomy(&user, &roles, &graph, &handle);
     let used_by_summary = format_used_by_summary(&assoc_collections);
     let taxonomy = TaxonomyMetaDto {
         handle: taxonomy_cfg.handle.clone(),
@@ -699,12 +722,22 @@ pub async fn index(
 
 /// `GET /cp/api/relations/terms?taxonomies=...&q=...&site=...` — Term picker search API (`T4.7`).
 pub async fn search_relations(
-    Authenticated(_user): Authenticated<User>,
+    Authenticated(user): Authenticated<User>,
     state: Inject<AppState>,
     session: Session,
     request: Request,
 ) -> laravel::Result<Response> {
     let graph = state.content_store.load();
+    let roles = load_user_roles(&user).await;
+    if !user_can_view_taxonomies(&user, &roles, &graph) {
+        return Ok(json_no_store(
+            StatusCode::FORBIDDEN,
+            json!({
+                "error": "forbidden",
+                "message": "You do not have permission to view taxonomy terms.",
+            }),
+        ));
+    }
     let params = parse_query_map(&request);
     let site = resolve_site(&state, &session, params.get("site").map(String::as_str));
     let q_lower = params
@@ -771,12 +804,7 @@ pub async fn store_term(
     };
 
     let roles = load_user_roles(&user).await;
-    if !roles_allow_any(
-        &user,
-        &roles,
-        &["taxonomies.manage", "entries.edit", "entries.create"],
-        None,
-    ) {
+    if !user_can_manage_taxonomy(&user, &roles, &graph, &handle) {
         return Ok(json_no_store(
             StatusCode::FORBIDDEN,
             json!({
@@ -819,6 +847,16 @@ pub async fn store_term(
             &[FieldError::new(
                 "slug",
                 "Slug must contain only lowercase letters, numbers, and single hyphens.",
+            )],
+            None,
+        )
+        .into());
+    }
+    if RESERVED_TERM_SLUGS.contains(&slug.as_str()) {
+        return Err(to_invalid_input(
+            &[FieldError::new(
+                "slug",
+                format!("Slug '{slug}' is reserved and cannot be used for a term."),
             )],
             None,
         )
@@ -881,6 +919,21 @@ pub async fn store_term(
         .reload_full()
         .await
         .map_err(|err| std::io::Error::other(err.to_string()))?;
+
+    let actor_id = Some(user.id.to_string());
+    let _ = create!(AuditLog {
+        actor_type: "human",
+        actor_id: actor_id,
+        transport: Some("cp".to_owned()),
+        action: "cp.terms.create",
+        target_path: Some(rel_path),
+        diff_summary: Some(format!("Created term '{title}' ({slug}) in {}", taxonomy_cfg.title)),
+        before_hash: None,
+        after_hash: None,
+        outcome: "ok",
+        duration_ms: None,
+    })
+    .await;
 
     let item = RelationTermItemDto {
         id: term_id,

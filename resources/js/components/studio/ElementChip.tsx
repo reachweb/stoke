@@ -104,12 +104,22 @@ export function ElementChip({
                                     <Pencil className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
                                     <span>Edit in Slideout</span>
                                 </DropdownMenuItem>
-                                <DropdownMenuItem asChild className="gap-2">
-                                    <a href={element.editUrl} target="_blank" rel="noreferrer">
-                                        <ExternalLink className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
-                                        <span>Open full editor</span>
-                                    </a>
-                                </DropdownMenuItem>
+                                {element.editUrl.startsWith('/') &&
+                                    !element.editUrl.startsWith('//') && (
+                                        <DropdownMenuItem asChild className="gap-2">
+                                            <a
+                                                href={element.editUrl}
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                            >
+                                                <ExternalLink
+                                                    className="h-3.5 w-3.5 text-ink-muted"
+                                                    aria-hidden="true"
+                                                />
+                                                <span>Open full editor</span>
+                                            </a>
+                                        </DropdownMenuItem>
+                                    )}
                                 {onRemove && (
                                     <>
                                         <DropdownMenuSeparator />

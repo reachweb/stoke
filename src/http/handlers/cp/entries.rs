@@ -426,16 +426,15 @@ async fn forbidden_response(
     };
 
     if wants_json_api(request) {
-        return (
+        return json_no_store(
             StatusCode::FORBIDDEN,
-            Json(json!({
+            json!({
                 "error": "forbidden",
                 "permission": effective_permission,
                 "resource": resource,
                 "message": format!("You do not have permission to {permission_label}."),
-            })),
-        )
-            .into_response();
+            }),
+        );
     }
 
     if let Some(inertia) = request.inertia() {
@@ -466,14 +465,13 @@ async fn forbidden_response(
 
 fn not_found_response(request: &Request, message: &str) -> Response {
     if wants_json_api(request) {
-        return (
+        return json_no_store(
             StatusCode::NOT_FOUND,
-            Json(json!({
+            json!({
                 "error": "not_found",
                 "message": message,
-            })),
-        )
-            .into_response();
+            }),
+        );
     }
     (StatusCode::NOT_FOUND, message.to_owned()).into_response()
 }
@@ -1093,12 +1091,15 @@ fn build_graph_hints(state: &AppState, graph: &ContentGraph) -> GraphSchemaHints
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hydrate_relations_for_data(
     graph: &ContentGraph,
     fields: &[ResolvedFieldDto],
     data: &Value,
     site: &str,
     cp_prefix: &str,
+    user: &User,
+    roles: &[Role],
     out_entries: &mut HashMap<String, ElementSummaryDto>,
     out_terms: &mut HashMap<String, TermSummaryDto>,
 ) {
@@ -1118,7 +1119,14 @@ fn hydrate_relations_for_data(
                     if out_entries.contains_key(&r) {
                         continue;
                     }
-                    if let Some(target) = find_entry_by_ref(graph, &r, &allowed_cols, site) {
+                    if let Some(target) = find_entry_by_ref(graph, &r, &allowed_cols, site)
+                        && roles_allow_any(
+                            user,
+                            roles,
+                            &["entries.view", "entries.edit", "entries.publish", "entries.create"],
+                            Some(&target.collection),
+                        )
+                    {
                         let summary = build_element_summary(graph, target, cp_prefix);
                         out_entries.insert(r, summary.clone());
                         out_entries.insert(target.id.clone(), summary);
@@ -1132,7 +1140,14 @@ fn hydrate_relations_for_data(
                     && !out_entries.contains_key(entry_ref)
                 {
                     let allowed_cols = extract_config_strings(&field.config, "collections");
-                    if let Some(target) = find_entry_by_ref(graph, entry_ref, &allowed_cols, site) {
+                    if let Some(target) = find_entry_by_ref(graph, entry_ref, &allowed_cols, site)
+                        && roles_allow_any(
+                            user,
+                            roles,
+                            &["entries.view", "entries.edit", "entries.publish", "entries.create"],
+                            Some(&target.collection),
+                        )
+                    {
                         let summary = build_element_summary(graph, target, cp_prefix);
                         out_entries.insert(entry_ref.to_owned(), summary.clone());
                         out_entries.insert(target.id.clone(), summary);
@@ -1171,6 +1186,8 @@ fn hydrate_relations_for_data(
                     val,
                     site,
                     cp_prefix,
+                    user,
+                    roles,
                     out_entries,
                     out_terms,
                 );
@@ -1210,6 +1227,7 @@ fn find_entry_by_ref<'a>(
     site: &str,
 ) -> Option<&'a Entry> {
     if let Some(entry) = graph.entries_by_id.get(reference)
+        && entry.site == site
         && (allowed_cols.is_empty() || allowed_cols.iter().any(|c| c == &entry.collection))
     {
         return Some(entry);
@@ -1429,6 +1447,8 @@ fn build_editor_payload(
         &entry_dto.data,
         site,
         cp_prefix,
+        user,
+        roles,
         &mut hydrated_entries,
         &mut hydrated_terms,
     );
@@ -2148,7 +2168,11 @@ pub async fn bulk(
                     let Some(ref_entry) = latest.entries_by_id.get(&ref_id) else {
                         continue;
                     };
-                    if !roles_allow_permission(&user, &roles, "entries.edit", Some(&ref_entry.collection)) {
+                    if ref_entry.site != site
+                        || !roles_allow_permission(&user, &roles, "entries.edit", Some(&ref_entry.collection))
+                        || (ref_entry.status == EntryStatus::Published
+                            && !roles_allow_permission(&user, &roles, "entries.publish", Some(&ref_entry.collection)))
+                    {
                         continue;
                     }
                     let mut next_data = IndexMap::with_capacity(ref_entry.data.len());
@@ -2379,6 +2403,27 @@ pub async fn store(
         Err(errs) => return Err(to_invalid_input(&errs, None).into()),
     };
 
+    let origin_id = payload
+        .origin_id
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    if let Some(ref oid) = origin_id {
+        let valid_origin = graph
+            .entries_by_id
+            .get(oid)
+            .is_some_and(|origin| origin.collection == handle);
+        if !valid_origin {
+            return Err(to_invalid_input(
+                &[FieldError::new(
+                    "originId",
+                    format!("Origin entry '{oid}' does not exist in collection '{handle}'."),
+                )],
+                None,
+            )
+            .into());
+        }
+    }
+
     let site = resolve_site(&state, &session, payload.site.as_deref());
     let bp = resolve_blueprint_for_collection(&graph, collection_cfg, payload.blueprint.as_deref());
 
@@ -2387,7 +2432,7 @@ pub async fn store(
         collection: handle.clone(),
         blueprint: Some(bp.key()),
         site: Some(site),
-        origin_id: payload.origin_id.filter(|s| !s.trim().is_empty()),
+        origin_id,
         slug: slug.clone(),
         status,
         published_at,
@@ -2809,7 +2854,11 @@ pub async fn destroy(
             let Some(ref_entry) = latest.entries_by_id.get(&ref_id) else {
                 continue;
             };
-            if !roles_allow_permission(&user, &roles, "entries.edit", Some(&ref_entry.collection)) {
+            if ref_entry.site != existing.site
+                || !roles_allow_permission(&user, &roles, "entries.edit", Some(&ref_entry.collection))
+                || (ref_entry.status == EntryStatus::Published
+                    && !roles_allow_permission(&user, &roles, "entries.publish", Some(&ref_entry.collection)))
+            {
                 continue;
             }
             let mut next_data = IndexMap::with_capacity(ref_entry.data.len());
