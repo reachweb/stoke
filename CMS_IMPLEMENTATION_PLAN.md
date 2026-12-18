@@ -16,10 +16,10 @@ Update counts and statuses as tasks are completed. Pick the first unchecked task
 | **Phase 1** | Core Flat-File Content Engine, Blueprints, Validator & Query Builder | `1R + 10T` | 11 | `11 / 11` | `Complete` |
 | **Phase 2** | Templating, Public Routing, Media Pipeline & SEO | `2R + 9T` | 11 | `11 / 11` | `Complete` |
 | **Phase 3** | Embedded Rust MCP Server (`stdio` + Streamable HTTP) & Agent Skills | `1R + 8T` | 9 | `9 / 9` | `Complete` |
-| **Phase 4** | Control Panel Design System & Authoring MVP | `1R + 11T` | 12 | `8 / 12` | `In Progress` |
+| **Phase 4** | Control Panel Design System & Authoring MVP | `1R + 11T` | 12 | `10 / 12` | `In Progress` |
 | **Phase 5** | Split-Screen Live Preview (Reverb), Durable Workflows, Git & Polish | `1R + 8T` | 9 | `0 / 9` | `Not Started` |
 | **Phase 6** | End-to-End Agent Benchmark, Security Hardening & Production Readiness | `1R + 5T` | 6 | `0 / 6` | `Not Started` |
-| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`47 / 66`** | **`In Progress`** |
+| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`49 / 66`** | **`In Progress`** |
 
 ---
 
@@ -1552,7 +1552,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Build `SlideoutStackContext.tsx` and `SlideoutDrawer.tsx` per `R4.1 §2.2 & §5.2` matching `frame:0p7l0g5tgw` & `frame:e4tn6n57td` (max nesting depth `3`, `24px` left offset per stacked layer with underlying layer dimmed, z-index ladder `50/51/55 + d*20`, inner `StudioPortalProvider` + `data-stoke-floating-overlay` outside-event guards + 4-tier `Escape` chain, per-layer unsaved-changes `AlertDialog`, and `Cmd+S` save priority `10 + depth`), allowing editors to click "Edit in Slideout" on any related `ElementChip` to fetch and save via JSON endpoint (`Accept: application/json`) without leaving the parent editor.
   - **Verification:** Vitest component tests cover all 15 field components (keyboard interaction, validation states, `SlugField` auto-sync/lock, and Slideout open/nested-stack/unsaved-guard/save cycle).
 
-- [ ] **T4.8 — Build Ghost-Inspired TipTap Rich Text & Bard Block Editor (Slash Commands, Inline Sets, Drag-Drop Upload)**
+- [x] **T4.8 — Build Ghost-Inspired TipTap Rich Text & Bard Block Editor (Slash Commands, Inline Sets, Drag-Drop Upload)**
   - **Depends on:** R4.1, T4.6, T4.7
   - **Files:** `resources/js/lib/bardCodec.ts`, `resources/js/components/editor/BardEditor.tsx`, `resources/js/components/editor/SlashCommandMenu.tsx`, `resources/js/components/editor/BubbleToolbar.tsx`, `resources/js/components/editor/BardSetNodeView.tsx`, `resources/js/components/fields/BardField.tsx`
   - **Paraframe Frames:** `frame:md5jaw9bkw` (Entry Editor: Bard block + slash menu), `frame:5tkgplaq8s` (Entry Editor: text selection toolbar)
@@ -1564,7 +1564,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     5. Implement `bardNodesToTiptapDoc` and `tiptapDocToBardNodes` in `resources/js/lib/bardCodec.ts` per `R4.1 §1.3–1.4` (one `BardNode::Prose` per top-level block, legacy `doc` unwrap, empty doc <-> `[]`).
   - **Verification:** Vitest + JSDOM tests verify `R4.1 §1.4` Fixtures A–C lossless round-trip, slash-command insertion of an inline `callout` set (including inside a `SlideoutDrawer` portal), and bubble toolbar formatting commands.
 
-- [ ] **T4.9 — Build Replicator Block Builder & Hierarchical Navigation/Page Tree Editor (`@dnd-kit`)**
+- [x] **T4.9 — Build Replicator Block Builder & Hierarchical Navigation/Page Tree Editor (`@dnd-kit`)**
   - **Depends on:** R4.1, T4.6, T4.7
   - **Files:** `resources/js/lib/treeDnd.ts`, `resources/js/components/editor/ReplicatorBuilder.tsx`, `resources/js/components/fields/ReplicatorField.tsx`, `resources/js/components/editor/TreeBuilder.tsx`, `resources/js/pages/Navigations/Edit.tsx`, `src/http/handlers/cp/navigations.rs`
   - **Paraframe Frames:** `frame:xlnvbstl6m` (Pages: page builder), `frame:x2r5ryqpcs` (Main Navigation: dragging item), `frame:zg3jqx80rk` (Pages: structured tree)
