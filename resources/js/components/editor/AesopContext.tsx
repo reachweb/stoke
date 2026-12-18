@@ -2,8 +2,8 @@ import { createContext, useContext } from 'react';
 import type { FieldRenderContext } from '@/components/fields/types';
 import type { ResolvedBlockDef, ResolvedFieldDef } from '@/types/blueprint';
 
-export interface BardEditorContextValue {
-    /** Canonical RHF dot path of the owning Bard field (e.g. `data.body`). */
+export interface AesopEditorContextValue {
+    /** Canonical RHF dot path of the owning Aesop field (e.g. `data.body`). */
     fieldPath: string;
     /** Base DOM ID prefix for nested set inputs. */
     fieldId: string;
@@ -19,17 +19,17 @@ export interface BardEditorContextValue {
     getErrorAtPath?: (path: string) => string | undefined;
 }
 
-const BardEditorContext = createContext<BardEditorContextValue>({
+const AesopEditorContext = createContext<AesopEditorContextValue>({
     fieldPath: 'data.body',
-    fieldId: 'bard',
+    fieldId: 'aesop',
     blocksByHandle: new Map(),
     rootData: {},
 });
 
-export const BardEditorProvider = BardEditorContext.Provider;
+export const AesopEditorProvider = AesopEditorContext.Provider;
 
-export function useBardEditorContext(): BardEditorContextValue {
-    return useContext(BardEditorContext);
+export function useAesopEditorContext(): AesopEditorContextValue {
+    return useContext(AesopEditorContext);
 }
 
 /**

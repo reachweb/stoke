@@ -236,7 +236,7 @@ function pruneAndNormalizeVisibleData(
                     ...normalizedValues,
                 };
             });
-        } else if (field.type === 'bard' && Array.isArray(rawVal)) {
+        } else if (field.type === 'aesop' && Array.isArray(rawVal)) {
             const setsByHandle = new Map(
                 (field.blocks ?? []).map((blk) => [blk.handle, blk]),
             );

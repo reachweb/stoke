@@ -36,7 +36,7 @@ import {
     Trash2,
 } from 'lucide-react';
 import { ulid } from 'ulid';
-import { hasAnyNestedError } from '@/components/editor/BardContext';
+import { hasAnyNestedError } from '@/components/editor/AesopContext';
 import {
     buildBlockDefaultValues,
     extractBlockSummary,

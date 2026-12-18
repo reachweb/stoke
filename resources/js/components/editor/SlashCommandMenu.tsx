@@ -233,7 +233,7 @@ export interface CreateSlashExtensionOptions {
 
 /**
  * TipTap v3 `@tiptap/suggestion` Extension driving `/` slash commands without creating
- * a detached React root — updates React state inside `BardEditor` so the popup mounts
+ * a detached React root — updates React state inside `AesopEditor` so the popup mounts
  * natively into `useStudioPortalContainer()` (`R4.1 §2.2 Rule 1`).
  */
 export function createSlashCommandExtension(opts: CreateSlashExtensionOptions): Extension {
@@ -543,7 +543,7 @@ export function SlashCommandMenu({ state, handleRef, onDismiss }: SlashCommandMe
             role="listbox"
             aria-label="Insert block menu"
             data-stoke-floating-overlay=""
-            data-testid="bard-slash-menu"
+            data-testid="aesop-slash-menu"
             style={{
                 position: 'fixed',
                 left: coords ? `${coords.x}px` : 0,

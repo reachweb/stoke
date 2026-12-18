@@ -1,14 +1,14 @@
-import { BardEditor } from '@/components/editor/BardEditor';
+import { AesopEditor } from '@/components/editor/AesopEditor';
 import { FieldWrapper } from '@/components/fields/FieldWrapper';
 import type { FieldComponentProps } from '@/components/fields/types';
-import type { BardNode } from '@/lib/bardCodec';
+import type { AesopNode } from '@/lib/aesopCodec';
 
 /**
- * `bard` fieldtype component (`T4.8`): wraps Stoke's Ghost-inspired TipTap v3 `BardEditor`
+ * `aesop` fieldtype component (`T4.8`): wraps Stoke's Ghost-inspired TipTap v3 `AesopEditor`
  * with Blueprint label/error chrome (hiding the redundant label when the field is the primary
  * `body` / `content` writing canvas in `Entries/Edit`, matching Paraframe `frame:md5jaw9bkw`).
  */
-export function BardField({
+export function AesopField({
     field,
     name,
     id,
@@ -20,7 +20,7 @@ export function BardField({
     rootData,
     context,
     getErrorAtPath,
-}: FieldComponentProps<BardNode[] | string | null | undefined>) {
+}: FieldComponentProps<AesopNode[] | string | null | undefined>) {
     const isPrimaryStoryField =
         (field.handle === 'body' || field.handle === 'content') && name === `data.${field.handle}`;
     const placeholder =
@@ -39,7 +39,7 @@ export function BardField({
             error={error}
             hideLabel={isPrimaryStoryField}
         >
-            <BardEditor
+            <AesopEditor
                 id={id}
                 name={name}
                 value={value}

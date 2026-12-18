@@ -16,10 +16,10 @@ import { AlertCircle, Loader2, Upload } from 'lucide-react';
 import { toast } from 'sonner';
 import { ulid } from 'ulid';
 import {
-    BardEditorProvider,
-    type BardEditorContextValue,
-} from '@/components/editor/BardContext';
-import { BardSetNodeView } from '@/components/editor/BardSetNodeView';
+    AesopEditorProvider,
+    type AesopEditorContextValue,
+} from '@/components/editor/AesopContext';
+import { AesopSetNodeView } from '@/components/editor/AesopSetNodeView';
 import { BubbleToolbar } from '@/components/editor/BubbleToolbar';
 import {
     buildSlashCommandItems,
@@ -32,11 +32,11 @@ import {
 } from '@/components/editor/SlashCommandMenu';
 import type { FieldRenderContext } from '@/components/fields/types';
 import {
-    bardNodesToTiptapDoc,
+    aesopNodesToTiptapDoc,
     isSafeLinkHref,
-    tiptapDocToBardNodes,
-    type BardNode,
-} from '@/lib/bardCodec';
+    tiptapDocToAesopNodes,
+    type AesopNode,
+} from '@/lib/aesopCodec';
 import { readCsrfToken } from '@/lib/csrf';
 import { cn } from '@/lib/utils';
 import type { ResolvedBlockDef } from '@/types/blueprint';
@@ -64,7 +64,7 @@ const ALLOWED_UPLOAD_IMAGE_MIMES = new Set([
 ]);
 
 /**
- * Custom TipTap v3 `stokeSet` atom node backed by `ReactNodeViewRenderer(BardSetNodeView)`:
+ * Custom TipTap v3 `stokeSet` atom node backed by `ReactNodeViewRenderer(AesopSetNodeView)`:
  * - `atom: true`, `isolating: true`, `selectable: true`, `draggable: true`
  * - `stopEvent` allows ProseMirror drag ONLY from `[data-drag-handle]` and blocks ProseMirror
  *   from intercepting keystrokes/clicks inside `[data-stoke-set-interactive]` (`R4.1 §1.2`).
@@ -130,15 +130,15 @@ export const StokeSetExtension = Node.create({
             },
             ignoreMutation: () => true,
         };
-        return ReactNodeViewRenderer(BardSetNodeView, options);
+        return ReactNodeViewRenderer(AesopSetNodeView, options);
     },
 });
 
-export interface BardEditorProps {
+export interface AesopEditorProps {
     id: string;
     name: string;
-    value: readonly BardNode[] | string | null | undefined;
-    onChange: (nodes: BardNode[]) => void;
+    value: readonly AesopNode[] | string | null | undefined;
+    onChange: (nodes: AesopNode[]) => void;
     onBlur?: () => void;
     blocks?: readonly ResolvedBlockDef[];
     placeholder?: string;
@@ -158,7 +158,7 @@ interface ActiveUpload {
 }
 
 /**
- * Ghost-inspired TipTap v3 Rich Text & Bard Block Editor (`T4.8`, Paraframe `frame:md5jaw9bkw` &
+ * Ghost-inspired TipTap v3 Rich Text & Aesop Block Editor (`T4.8`, Paraframe `frame:md5jaw9bkw` &
  * `frame:5tkgplaq8s`):
  * - `StarterKit` v3 (`codeBlock: false`, bundled `Link` with XSS protocol allowlist & `Underline`),
  *   `Image`, `TableKit`, `Placeholder`, `CodeBlockLowlight`, `StokeSetExtension`, and `/`
@@ -167,7 +167,7 @@ interface ActiveUpload {
  * - Drag-and-drop & paste image uploads to `POST /cp/assets/upload` with inline skeleton progress.
  * - Full compatibility inside stacked `SlideoutDrawer` portals (`StudioPortalContext` + 4-tier Escape).
  */
-export function BardEditor({
+export function AesopEditor({
     id,
     name,
     value,
@@ -182,7 +182,7 @@ export function BardEditor({
     getErrorAtPath,
     uploadUrl = '/cp/assets/upload',
     className,
-}: BardEditorProps) {
+}: AesopEditorProps) {
     const fileInputRef = React.useRef<HTMLInputElement | null>(null);
     const slashMenuHandleRef = React.useRef<SlashMenuHandle | null>(null);
     const linkPopoverOpenRef = React.useRef(false);
@@ -210,10 +210,10 @@ export function BardEditor({
     const [uploadError, setUploadError] = React.useState<string | null>(null);
     const [dragOverCanvas, setDragOverCanvas] = React.useState(false);
 
-    // Track last emitted serialized BardNode[] so external form resets sync cleanly without clobbering typing.
-    const initialDoc = React.useMemo(() => bardNodesToTiptapDoc(value), []); // eslint-disable-line react-hooks/exhaustive-deps
+    // Track last emitted serialized AesopNode[] so external form resets sync cleanly without clobbering typing.
+    const initialDoc = React.useMemo(() => aesopNodesToTiptapDoc(value), []); // eslint-disable-line react-hooks/exhaustive-deps
     const lastSyncedSignatureRef = React.useRef<string>(
-        JSON.stringify(tiptapDocToBardNodes(initialDoc)),
+        JSON.stringify(tiptapDocToAesopNodes(initialDoc)),
     );
     const debounceTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
     const editorInstanceRef = React.useRef<ReturnType<typeof useEditor>>(null);
@@ -223,7 +223,7 @@ export function BardEditor({
             clearTimeout(debounceTimerRef.current);
             debounceTimerRef.current = null;
         }
-        const encoded = tiptapDocToBardNodes(docJson);
+        const encoded = tiptapDocToAesopNodes(docJson);
         const signature = JSON.stringify(encoded);
         if (signature !== lastSyncedSignatureRef.current) {
             lastSyncedSignatureRef.current = signature;
@@ -381,7 +381,7 @@ export function BardEditor({
             Image.configure({
                 allowBase64: false,
                 HTMLAttributes: {
-                    class: 'stoke-bard-image',
+                    class: 'stoke-aesop-image',
                 },
             }),
             TableKit.configure({
@@ -421,8 +421,8 @@ export function BardEditor({
                 role: 'textbox',
                 'aria-multiline': 'true',
                 'aria-invalid': hasError ? 'true' : 'false',
-                'data-bard-editor': name,
-                class: 'stoke-bard-prose min-h-[220px] focus:outline-none',
+                'data-aesop-editor': name,
+                class: 'stoke-aesop-prose min-h-[220px] focus:outline-none',
             },
             handleKeyDown: (view, event) => {
                 // Tier 2 of 4-tier Escape chain (`R4.1 §2.2 Rule 4`):
@@ -493,8 +493,8 @@ export function BardEditor({
     // Sync external value changes (e.g. form.reset() / Discard changes / entry change).
     React.useEffect(() => {
         if (!editor || editor.isDestroyed) return;
-        const incomingDoc = bardNodesToTiptapDoc(value);
-        const incomingSig = JSON.stringify(tiptapDocToBardNodes(incomingDoc));
+        const incomingDoc = aesopNodesToTiptapDoc(value);
+        const incomingSig = JSON.stringify(tiptapDocToAesopNodes(incomingDoc));
         if (incomingSig === lastSyncedSignatureRef.current) {
             return;
         }
@@ -507,7 +507,7 @@ export function BardEditor({
         [blocks],
     );
 
-    const bardContextValue = React.useMemo<BardEditorContextValue>(
+    const aesopContextValue = React.useMemo<AesopEditorContextValue>(
         () => ({
             fieldPath: name,
             fieldId: id,
@@ -521,9 +521,9 @@ export function BardEditor({
     );
 
     return (
-        <BardEditorProvider value={bardContextValue}>
+        <AesopEditorProvider value={aesopContextValue}>
             <div
-                data-bard-container={name}
+                data-aesop-container={name}
                 onDragOver={(e) => {
                     if (disabled) return;
                     if (Array.from(e.dataTransfer.types).includes('Files')) {
@@ -581,7 +581,7 @@ export function BardEditor({
                     <div
                         role="status"
                         aria-live="polite"
-                        data-testid="bard-upload-skeleton"
+                        data-testid="aesop-upload-skeleton"
                         className="mt-3 space-y-2"
                     >
                         {activeUploads.map((upload) => (
@@ -661,6 +661,6 @@ export function BardEditor({
                     }}
                 />
             </div>
-        </BardEditorProvider>
+        </AesopEditorProvider>
     );
 }

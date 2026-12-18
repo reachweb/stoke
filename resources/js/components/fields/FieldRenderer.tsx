@@ -1,5 +1,5 @@
 import { Image as ImageIcon, X } from 'lucide-react';
-import { BardField } from '@/components/fields/BardField';
+import { AesopField } from '@/components/fields/AesopField';
 import { CheckboxesField } from '@/components/fields/CheckboxesField';
 import { CodeField } from '@/components/fields/CodeField';
 import { ColorField } from '@/components/fields/ColorField';
@@ -19,7 +19,7 @@ import { TextField } from '@/components/fields/TextField';
 import { ToggleField } from '@/components/fields/ToggleField';
 import type { FieldComponentProps } from '@/components/fields/types';
 import { Input } from '@/components/ui/input';
-import type { BardNode } from '@/lib/bardCodec';
+import type { AesopNode } from '@/lib/aesopCodec';
 import type { LinkFieldValue, ReplicatorBlockValue } from '@/types/blueprint';
 
 /**
@@ -190,10 +190,10 @@ export function FieldRenderer(props: FieldComponentProps<unknown>) {
             );
         case 'asset':
             return <AssetFieldStub {...props} />;
-        case 'bard':
+        case 'aesop':
             return (
-                <BardField
-                    {...(props as FieldComponentProps<BardNode[] | string | null | undefined>)}
+                <AesopField
+                    {...(props as FieldComponentProps<AesopNode[] | string | null | undefined>)}
                 />
             );
         case 'replicator':

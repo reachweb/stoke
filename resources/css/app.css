@@ -317,9 +317,9 @@
 }
 
 /* ============================================================================
-   TIPTAP v3 / BARD EDITORIAL PROSE TYPOGRAPHY (Layer 2/3 Semantic Tokens Only)
+   TIPTAP v3 / AESOP EDITORIAL PROSE TYPOGRAPHY (Layer 2/3 Semantic Tokens Only)
    ============================================================================ */
-.stoke-bard-prose {
+.stoke-aesop-prose {
   color: var(--fg-primary);
   font-family: var(--p-font-sans);
   font-size: 0.96875rem;
@@ -327,16 +327,16 @@
   caret-color: var(--accent-primary);
 }
 
-.stoke-bard-prose ::selection {
+.stoke-aesop-prose ::selection {
   background-color: var(--accent-soft);
   color: var(--fg-primary);
 }
 
-.stoke-bard-prose > * + * {
+.stoke-aesop-prose > * + * {
   margin-top: 0.9rem;
 }
 
-.stoke-bard-prose h1 {
+.stoke-aesop-prose h1 {
   font-size: 1.625rem;
   font-weight: 700;
   line-height: 1.25;
@@ -344,7 +344,7 @@
   margin-top: 1.75rem;
 }
 
-.stoke-bard-prose h2 {
+.stoke-aesop-prose h2 {
   font-size: 1.3125rem;
   font-weight: 650;
   line-height: 1.3;
@@ -352,21 +352,21 @@
   margin-top: 1.5rem;
 }
 
-.stoke-bard-prose h3 {
+.stoke-aesop-prose h3 {
   font-size: 1.09375rem;
   font-weight: 600;
   line-height: 1.35;
   margin-top: 1.25rem;
 }
 
-.stoke-bard-prose h4 {
+.stoke-aesop-prose h4 {
   font-size: 0.96875rem;
   font-weight: 600;
   line-height: 1.4;
   margin-top: 1rem;
 }
 
-.stoke-bard-prose a {
+.stoke-aesop-prose a {
   color: var(--fg-primary);
   font-weight: 550;
   text-decoration: underline;
@@ -375,12 +375,12 @@
   text-decoration-thickness: 1.5px;
 }
 
-.stoke-bard-prose a:hover {
+.stoke-aesop-prose a:hover {
   color: var(--accent-primary);
   text-decoration-color: var(--accent-primary);
 }
 
-.stoke-bard-prose code {
+.stoke-aesop-prose code {
   font-family: var(--p-font-mono);
   font-size: 0.8125rem;
   background-color: var(--bg-subtle);
@@ -390,7 +390,7 @@
   color: var(--fg-primary);
 }
 
-.stoke-bard-prose pre {
+.stoke-aesop-prose pre {
   font-family: var(--p-font-mono);
   font-size: 0.8125rem;
   line-height: 1.6;
@@ -401,41 +401,41 @@
   overflow-x: auto;
 }
 
-.stoke-bard-prose pre code {
+.stoke-aesop-prose pre code {
   background: transparent;
   border: 0;
   padding: 0;
   font-size: inherit;
 }
 
-.stoke-bard-prose blockquote {
+.stoke-aesop-prose blockquote {
   border-left: 3px solid var(--accent-primary);
   padding-left: 1rem;
   color: var(--fg-secondary);
   font-style: italic;
 }
 
-.stoke-bard-prose ul {
+.stoke-aesop-prose ul {
   list-style-type: disc;
   padding-left: 1.375rem;
 }
 
-.stoke-bard-prose ol {
+.stoke-aesop-prose ol {
   list-style-type: decimal;
   padding-left: 1.375rem;
 }
 
-.stoke-bard-prose li + li {
+.stoke-aesop-prose li + li {
   margin-top: 0.25rem;
 }
 
-.stoke-bard-prose hr {
+.stoke-aesop-prose hr {
   border: 0;
   border-top: 1px solid var(--border-subtle);
   margin: 1.5rem 0;
 }
 
-.stoke-bard-prose img.stoke-bard-image {
+.stoke-aesop-prose img.stoke-aesop-image {
   max-width: 100%;
   height: auto;
   border-radius: var(--p-radius-md);
@@ -443,7 +443,7 @@
   margin: 1rem 0;
 }
 
-.stoke-bard-prose table {
+.stoke-aesop-prose table {
   width: 100%;
   border-collapse: collapse;
   border: 1px solid var(--border-subtle);
@@ -452,22 +452,22 @@
   font-size: 0.875rem;
 }
 
-.stoke-bard-prose th,
-.stoke-bard-prose td {
+.stoke-aesop-prose th,
+.stoke-aesop-prose td {
   border: 1px solid var(--border-subtle);
   padding: 0.5rem 0.75rem;
   text-align: left;
   vertical-align: top;
 }
 
-.stoke-bard-prose th {
+.stoke-aesop-prose th {
   background-color: var(--bg-subtle);
   font-weight: 600;
   color: var(--fg-primary);
 }
 
-.stoke-bard-prose p.is-editor-empty:first-child::before,
-.stoke-bard-prose .is-empty::before {
+.stoke-aesop-prose p.is-editor-empty:first-child::before,
+.stoke-aesop-prose .is-empty::before {
   content: attr(data-placeholder);
   color: var(--fg-muted);
   float: left;
@@ -475,35 +475,35 @@
   pointer-events: none;
 }
 
-.stoke-bard-prose .suggestion.is-empty::after {
+.stoke-aesop-prose .suggestion.is-empty::after {
   content: ' Filter blocks…';
   color: var(--fg-muted);
   pointer-events: none;
 }
 
 /* Lowlight syntax tokens mapped strictly to Layer 2 semantic variables */
-.stoke-bard-prose .hljs-keyword,
-.stoke-bard-prose .hljs-selector-tag {
+.stoke-aesop-prose .hljs-keyword,
+.stoke-aesop-prose .hljs-selector-tag {
   color: var(--accent-primary);
   font-weight: 500;
 }
 
-.stoke-bard-prose .hljs-string,
-.stoke-bard-prose .hljs-attr {
+.stoke-aesop-prose .hljs-string,
+.stoke-aesop-prose .hljs-attr {
   color: var(--status-published);
 }
 
-.stoke-bard-prose .hljs-number,
-.stoke-bard-prose .hljs-literal {
+.stoke-aesop-prose .hljs-number,
+.stoke-aesop-prose .hljs-literal {
   color: var(--status-scheduled);
 }
 
-.stoke-bard-prose .hljs-comment {
+.stoke-aesop-prose .hljs-comment {
   color: var(--fg-muted);
   font-style: italic;
 }
 
-.stoke-bard-prose .hljs-title,
-.stoke-bard-prose .hljs-function {
+.stoke-aesop-prose .hljs-title,
+.stoke-aesop-prose .hljs-function {
   color: var(--status-ai);
 }

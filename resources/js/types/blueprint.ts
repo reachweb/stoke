@@ -9,7 +9,7 @@ export type FieldType =
     | 'text'
     | 'textarea'
     | 'markdown'
-    | 'bard'
+    | 'aesop'
     | 'replicator'
     | 'slug'
     | 'number'
@@ -87,7 +87,7 @@ export interface ResolvedFieldDef {
     config?: Record<string, unknown>;
     /** Nested child field definitions for `type: 'group'`. */
     fields?: ResolvedFieldDef[];
-    /** Allowed reusable block schemas for `type: 'bard'` (`sets`) and `type: 'replicator'` (`blocks`). */
+    /** Allowed reusable block schemas for `type: 'aesop'` (`sets`) and `type: 'replicator'` (`blocks`). */
     blocks?: ResolvedBlockDef[];
 }
 
@@ -358,7 +358,7 @@ export interface EntryFormValues {
 /**
  * Flattened modular block matching Rust `ReplicatorBlock` (`#[serde(flatten)]`).
  * Block field values sit at the top level alongside `id`, `type`, and `enabled` —
- * distinct from `BardNode::Set`, which nests values inside `values: { ... }`.
+ * distinct from `AesopNode::Set`, which nests values inside `values: { ... }`.
  */
 export interface ReplicatorBlockValue {
     id: string;

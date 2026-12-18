@@ -435,11 +435,11 @@ export function SlideoutDrawer({
                     onEscapeKeyDown={(event) => {
                         event.preventDefault();
                         // Respect Tiers 1–2 of the 4-tier Escape chain (`R4.1 §2.2 Rule 4`):
-                        // never dismiss the Slideout while an active Bard Slash menu or Link popover
+                        // never dismiss the Slideout while an active Aesop Slash menu or Link popover
                         // is mounted inside this layer's local portal.
                         if (
                             portalContainer?.querySelector(
-                                '[data-testid="bard-slash-menu"], [data-testid="bard-link-popover"]',
+                                '[data-testid="aesop-slash-menu"], [data-testid="aesop-link-popover"]',
                             )
                         ) {
                             return;

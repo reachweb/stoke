@@ -48,7 +48,7 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { Switch } from '@/components/ui/switch';
 import { useSaveScope } from '@/hooks/useHotkeys';
 import { StudioLayout } from '@/layouts/StudioLayout';
-import { isSafeLinkHref } from '@/lib/bardCodec';
+import { isSafeLinkHref } from '@/lib/aesopCodec';
 import {
     appendTreeChild,
     findAncestorChain,

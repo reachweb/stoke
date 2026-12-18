@@ -48,7 +48,7 @@ const ICON_BY_KEY: Record<string, LucideIcon> = {
 
 /**
  * Resolves a crisp Lucide icon for a reusable Stoke block schema (used across
- * `SlashCommandMenu`, `BardSetNodeView`, and `ReplicatorBuilder`).
+ * `SlashCommandMenu`, `AesopSetNodeView`, and `ReplicatorBuilder`).
  */
 export function iconForBlock(block: Pick<ResolvedBlockDef, 'handle' | 'icon'>): LucideIcon {
     const iconKey = block.icon?.trim().toLowerCase();
@@ -68,7 +68,7 @@ export function iconForBlock(block: Pick<ResolvedBlockDef, 'handle' | 'icon'>): 
 }
 
 /**
- * Builds deterministic initial default field values for a newly inserted Bard inline set
+ * Builds deterministic initial default field values for a newly inserted Aesop inline set
  * or Replicator block, honoring Blueprint field `defaultValue` metadata.
  */
 export function buildBlockDefaultValues(fields: readonly ResolvedFieldDef[]): Record<string, unknown> {
@@ -86,7 +86,7 @@ export function buildBlockDefaultValues(fields: readonly ResolvedFieldDef[]): Re
                 out[field.handle] = false;
                 break;
             case 'checkboxes':
-            case 'bard':
+            case 'aesop':
             case 'replicator':
                 out[field.handle] = [];
                 break;
@@ -114,7 +114,7 @@ export function buildBlockDefaultValues(fields: readonly ResolvedFieldDef[]): Re
 }
 
 /**
- * Extracts a concise single-line summary for collapsed `Replicator` / `Bard` block cards
+ * Extracts a concise single-line summary for collapsed `Replicator` / `Aesop` block cards
  * (matching Paraframe `frame:xlnvbstl6m`: e.g. `"3 features · Flat files in Git..."` or
  * `"“The quietest tool on my dock.” · Ingrid Haugen"`).
  */

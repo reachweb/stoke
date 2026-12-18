@@ -226,7 +226,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                         f.handle === 'body' ||
                         f.handle === 'content' ||
                         f.type === 'markdown' ||
-                        f.type === 'bard' ||
+                        f.type === 'aesop' ||
                         f.type === 'replicator',
                 ),
             ),

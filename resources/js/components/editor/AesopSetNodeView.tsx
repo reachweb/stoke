@@ -14,8 +14,8 @@ import {
 import { ulid } from 'ulid';
 import {
     hasAnyNestedError,
-    useBardEditorContext,
-} from '@/components/editor/BardContext';
+    useAesopEditorContext,
+} from '@/components/editor/AesopContext';
 import { extractBlockSummary, iconForBlock } from '@/components/editor/blockIcons';
 import { FieldRenderer, gridSpanClassForWidth } from '@/components/fields/FieldRenderer';
 import {
@@ -26,7 +26,7 @@ import {
     DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Switch } from '@/components/ui/switch';
-import type { StokeSetAttrs } from '@/lib/bardCodec';
+import type { StokeSetAttrs } from '@/lib/aesopCodec';
 import { isFieldVisible } from '@/lib/conditions';
 import { cn } from '@/lib/utils';
 
@@ -38,17 +38,17 @@ function cloneValues(values: Record<string, unknown>): Record<string, unknown> {
 }
 
 /**
- * React NodeView for inline `BardNode::Set` (`stokeSet` atom node, `T4.8`), matching
+ * React NodeView for inline `AesopNode::Set` (`stokeSet` atom node, `T4.8`), matching
  * Paraframe `frame:md5jaw9bkw`:
  * - Subtle (`bg-subtle`) header bar with `[data-drag-handle]` grip, block badge
  *   pill, `Inline set` caption (or collapsed preview), Enabled/Disabled switch, overflow menu,
  *   and collapse chevron.
  * - `data-stoke-set-interactive` protects nested `FieldRenderer` controls from ProseMirror events.
  * - Guards `getPos() === undefined` per TipTap v3 contract (`R4.1 §1.2`).
- * - Plumbs nested validation errors at `${fieldPath}.${bardIndex}.values.${handle}` and
+ * - Plumbs nested validation errors at `${fieldPath}.${aesopIndex}.values.${handle}` and
  *   auto-expands collapsed cards when errors appear.
  */
-export function BardSetNodeView({
+export function AesopSetNodeView({
     node,
     editor,
     getPos,
@@ -56,7 +56,7 @@ export function BardSetNodeView({
     deleteNode,
     selected,
 }: NodeViewProps) {
-    const ctx = useBardEditorContext();
+    const ctx = useAesopEditorContext();
     const attrs = (node.attrs ?? {}) as Partial<StokeSetAttrs>;
     const setId = typeof attrs.id === 'string' && attrs.id ? attrs.id : 'set';
     const blockType = typeof attrs.blockType === 'string' ? attrs.blockType : '';
@@ -75,23 +75,23 @@ export function BardSetNodeView({
 
     const [collapsed, setCollapsed] = React.useState(false);
 
-    // Resolve live top-level child index (`bardIndex`) safely with TipTap v3 `getPos()` guard.
+    // Resolve live top-level child index (`aesopIndex`) safely with TipTap v3 `getPos()` guard.
     const pos = typeof getPos === 'function' ? getPos() : undefined;
-    let bardIndex: number | null = null;
+    let aesopIndex: number | null = null;
     if (typeof pos === 'number' && pos >= 0 && pos <= editor.state.doc.content.size) {
         try {
-            bardIndex = editor.state.doc.resolve(pos).index(0);
+            aesopIndex = editor.state.doc.resolve(pos).index(0);
         } catch {
-            bardIndex = null;
+            aesopIndex = null;
         }
     }
 
     const baseErrorPrefix =
-        bardIndex !== null ? `${ctx.fieldPath}.${bardIndex}.values` : null;
+        aesopIndex !== null ? `${ctx.fieldPath}.${aesopIndex}.values` : null;
     const envelopeError =
-        bardIndex !== null
-            ? ctx.getErrorAtPath?.(`${ctx.fieldPath}.${bardIndex}.type`) ??
-              ctx.getErrorAtPath?.(`${ctx.fieldPath}.${bardIndex}.id`)
+        aesopIndex !== null
+            ? ctx.getErrorAtPath?.(`${ctx.fieldPath}.${aesopIndex}.type`) ??
+              ctx.getErrorAtPath?.(`${ctx.fieldPath}.${aesopIndex}.id`)
             : undefined;
     const hasFieldErrors = Boolean(
         envelopeError ||
@@ -197,15 +197,15 @@ export function BardSetNodeView({
         [blockSchema, values],
     );
 
-    const canMoveUp = bardIndex !== null && bardIndex > 0;
+    const canMoveUp = aesopIndex !== null && aesopIndex > 0;
     const canMoveDown =
-        bardIndex !== null && bardIndex < editor.state.doc.childCount - 1;
+        aesopIndex !== null && aesopIndex < editor.state.doc.childCount - 1;
 
     return (
         <NodeViewWrapper
             data-stoke-set={blockType}
             data-stoke-set-id={setId}
-            data-bard-index={bardIndex ?? undefined}
+            data-aesop-index={aesopIndex ?? undefined}
             className={cn(
                 'my-4 overflow-hidden rounded-lg border bg-surface shadow-sm transition-colors select-none',
                 hasFieldErrors

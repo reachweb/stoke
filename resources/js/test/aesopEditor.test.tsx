@@ -1,16 +1,16 @@
 import * as React from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BardEditor } from '@/components/editor/BardEditor';
+import { AesopEditor } from '@/components/editor/AesopEditor';
 import { StudioPortalProvider } from '@/components/studio/StudioPortalContext';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import {
-    bardNodesToTiptapDoc,
+    aesopNodesToTiptapDoc,
     isSafeLinkHref,
-    tiptapDocToBardNodes,
-    type BardNode,
-} from '@/lib/bardCodec';
+    tiptapDocToAesopNodes,
+    type AesopNode,
+} from '@/lib/aesopCodec';
 import type { ResolvedBlockDef, ResolvedFieldDef } from '@/types/blueprint';
 
 const mockToastError = vi.fn();
@@ -72,10 +72,10 @@ const calloutBlock: ResolvedBlockDef = {
     ],
 };
 
-const bardFieldDef: ResolvedFieldDef = {
+const aesopFieldDef: ResolvedFieldDef = {
     handle: 'body',
     display: 'Body',
-    type: 'bard',
+    type: 'aesop',
     required: false,
     localizable: true,
     width: 100,
@@ -91,9 +91,9 @@ const bardFieldDef: ResolvedFieldDef = {
 // R4.1 §1.4 Bidirectional Codec Fixtures A, B, C & XSS Link Validation
 // ============================================================================
 
-describe('bardCodec (R4.1 §1.4 Fixtures A–C & link safety)', () => {
+describe('aesopCodec (R4.1 §1.4 Fixtures A–C & link safety)', () => {
     it('Fixture A: exact bijective round-trip of headings, formatted prose + marks, and inline callout set', () => {
-        const fixtureA: BardNode[] = [
+        const fixtureA: AesopNode[] = [
             {
                 kind: 'prose',
                 node: {
@@ -138,16 +138,16 @@ describe('bardCodec (R4.1 §1.4 Fixtures A–C & link safety)', () => {
             },
         ];
 
-        const doc = bardNodesToTiptapDoc(fixtureA);
+        const doc = aesopNodesToTiptapDoc(fixtureA);
         expect(doc.type).toBe('doc');
         expect(doc.content).toHaveLength(3);
         expect(doc.content?.[2]?.type).toBe('stokeSet');
         expect(doc.content?.[2]?.attrs?.blockType).toBe('callout');
-        expect(tiptapDocToBardNodes(doc)).toEqual(fixtureA);
+        expect(tiptapDocToAesopNodes(doc)).toEqual(fixtureA);
     });
 
     it('Fixture B: exact bijective round-trip of codeBlock, image, table, disabled set, and empty doc <-> []', () => {
-        const fixtureB: BardNode[] = [
+        const fixtureB: AesopNode[] = [
             {
                 kind: 'prose',
                 node: {
@@ -233,17 +233,17 @@ describe('bardCodec (R4.1 §1.4 Fixtures A–C & link safety)', () => {
             },
         ];
 
-        const doc = bardNodesToTiptapDoc(fixtureB);
-        expect(tiptapDocToBardNodes(doc)).toEqual(fixtureB);
+        const doc = aesopNodesToTiptapDoc(fixtureB);
+        expect(tiptapDocToAesopNodes(doc)).toEqual(fixtureB);
 
         // Empty document invariant
-        const emptyDoc = bardNodesToTiptapDoc([]);
+        const emptyDoc = aesopNodesToTiptapDoc([]);
         expect(emptyDoc).toEqual({ type: 'doc', content: [{ type: 'paragraph' }] });
-        expect(tiptapDocToBardNodes(emptyDoc)).toEqual([]);
+        expect(tiptapDocToAesopNodes(emptyDoc)).toEqual([]);
     });
 
-    it('Fixture C: unwraps legacy doc-wrapped BardNode::Prose into canonical top-level prose blocks', () => {
-        const legacyInput: BardNode[] = [
+    it('Fixture C: unwraps legacy doc-wrapped AesopNode::Prose into canonical top-level prose blocks', () => {
+        const legacyInput: AesopNode[] = [
             {
                 kind: 'prose',
                 node: {
@@ -269,7 +269,7 @@ describe('bardCodec (R4.1 §1.4 Fixtures A–C & link safety)', () => {
             },
         ];
 
-        const normalized = tiptapDocToBardNodes(bardNodesToTiptapDoc(legacyInput));
+        const normalized = tiptapDocToAesopNodes(aesopNodesToTiptapDoc(legacyInput));
         expect(normalized).toEqual([
             {
                 kind: 'prose',
@@ -313,8 +313,8 @@ describe('bardCodec (R4.1 §1.4 Fixtures A–C & link safety)', () => {
         expect(isSafeLinkHref('')).toBe(false);
     });
 
-    it('sanitizes unsafe link marks and image sources when decoding untrusted BardNode prose', () => {
-        const untrusted: BardNode[] = [
+    it('sanitizes unsafe link marks and image sources when decoding untrusted AesopNode prose', () => {
+        const untrusted: AesopNode[] = [
             {
                 kind: 'prose',
                 node: {
@@ -345,7 +345,7 @@ describe('bardCodec (R4.1 §1.4 Fixtures A–C & link safety)', () => {
             },
         ];
 
-        const doc = bardNodesToTiptapDoc(untrusted);
+        const doc = aesopNodesToTiptapDoc(untrusted);
         // Unsafe image dropped, unsafe link mark stripped while preserving bold + safe link.
         expect(doc.content).toHaveLength(1);
         const paragraph = doc.content?.[0];
@@ -357,11 +357,11 @@ describe('bardCodec (R4.1 §1.4 Fixtures A–C & link safety)', () => {
 });
 
 // ============================================================================
-// TipTap v3 BardEditor Integration (Slideout Portal, Slash Menu, BubbleToolbar,
+// TipTap v3 AesopEditor Integration (Slideout Portal, Slash Menu, BubbleToolbar,
 // Nested Errors, Image Upload)
 // ============================================================================
 
-describe('T4.8 BardEditor component', () => {
+describe('T4.8 AesopEditor component', () => {
     const originalFetch = globalThis.fetch;
 
     beforeEach(() => {
@@ -376,11 +376,11 @@ describe('T4.8 BardEditor component', () => {
 
     it('mounts SlashCommandMenu inside SlideoutDrawer portal, respects Escape tier, and inserts inline callout set', async () => {
         const onDialogOpenChange = vi.fn();
-        const latestNodes: { current: BardNode[] } = { current: [] };
+        const latestNodes: { current: AesopNode[] } = { current: [] };
 
         function SlideoutHarness() {
             const [portalEl, setPortalEl] = React.useState<HTMLDivElement | null>(null);
-            const [nodes, setNodes] = React.useState<BardNode[]>([]);
+            const [nodes, setNodes] = React.useState<AesopNode[]>([]);
 
             return (
                 <TooltipProvider>
@@ -400,7 +400,7 @@ describe('T4.8 BardEditor component', () => {
                             <DialogTitle>Slideout Editor</DialogTitle>
                             <DialogDescription>Nested entry editor</DialogDescription>
                             <StudioPortalProvider container={portalEl}>
-                                <BardEditor
+                                <AesopEditor
                                     id="field-body"
                                     name="data.body"
                                     value={nodes}
@@ -408,7 +408,7 @@ describe('T4.8 BardEditor component', () => {
                                         latestNodes.current = next;
                                         setNodes(next);
                                     }}
-                                    blocks={bardFieldDef.blocks}
+                                    blocks={aesopFieldDef.blocks}
                                     rootData={{}}
                                     context={{
                                         site: 'default',
@@ -515,7 +515,7 @@ describe('T4.8 BardEditor component', () => {
             expect(screen.getByText('Inline set')).toBeInTheDocument();
         });
 
-        // Dispatch flush-editors and verify emitted BardNode::Set wire shape!
+        // Dispatch flush-editors and verify emitted AesopNode::Set wire shape!
         act(() => {
             window.dispatchEvent(new CustomEvent('stoke:flush-editors'));
         });
@@ -532,7 +532,7 @@ describe('T4.8 BardEditor component', () => {
     });
 
     it('plumbs nested server validation errors at data.body.{index}.values.{handle} and auto-expands collapsed sets', async () => {
-        const initialValue: BardNode[] = [
+        const initialValue: AesopNode[] = [
             {
                 kind: 'prose',
                 node: {
@@ -560,12 +560,12 @@ describe('T4.8 BardEditor component', () => {
 
         const { rerender } = render(
             <TooltipProvider>
-                <BardEditor
+                <AesopEditor
                     id="field-body"
                     name="data.body"
                     value={initialValue}
                     onChange={vi.fn()}
-                    blocks={bardFieldDef.blocks}
+                    blocks={aesopFieldDef.blocks}
                     rootData={{}}
                     context={{
                         site: 'default',
@@ -587,12 +587,12 @@ describe('T4.8 BardEditor component', () => {
         // Now inject a nested validation error for index 1 -> `data.body.1.values.heading`.
         rerender(
             <TooltipProvider>
-                <BardEditor
+                <AesopEditor
                     id="field-body"
                     name="data.body"
                     value={initialValue}
                     onChange={vi.fn()}
-                    blocks={bardFieldDef.blocks}
+                    blocks={aesopFieldDef.blocks}
                     rootData={{}}
                     context={{
                         site: 'default',
@@ -612,7 +612,7 @@ describe('T4.8 BardEditor component', () => {
     });
 
     it('uploads dropped images to POST /cp/assets/upload with inline progress and inserts image node', async () => {
-        const latestNodes: { current: BardNode[] } = { current: [] };
+        const latestNodes: { current: AesopNode[] } = { current: [] };
         let resolveUpload: ((res: Response) => void) | null = null;
         const fetchMock = vi.fn().mockImplementation(
             () =>
@@ -624,14 +624,14 @@ describe('T4.8 BardEditor component', () => {
 
         render(
             <TooltipProvider>
-                <BardEditor
+                <AesopEditor
                     id="field-body"
                     name="data.body"
                     value={[]}
                     onChange={(next) => {
                         latestNodes.current = next;
                     }}
-                    blocks={bardFieldDef.blocks}
+                    blocks={aesopFieldDef.blocks}
                     rootData={{}}
                     context={{
                         site: 'default',
@@ -698,8 +698,8 @@ describe('T4.8 BardEditor component', () => {
     });
 
     it('renders BubbleToolbar formatting controls and enforces safe link URLs', async () => {
-        const latestNodes: { current: BardNode[] } = { current: [] };
-        const initialValue: BardNode[] = [
+        const latestNodes: { current: AesopNode[] } = { current: [] };
+        const initialValue: AesopNode[] = [
             {
                 kind: 'prose',
                 node: {
@@ -711,14 +711,14 @@ describe('T4.8 BardEditor component', () => {
 
         render(
             <TooltipProvider>
-                <BardEditor
+                <AesopEditor
                     id="field-body"
                     name="data.body"
                     value={initialValue}
                     onChange={(next) => {
                         latestNodes.current = next;
                     }}
-                    blocks={bardFieldDef.blocks}
+                    blocks={aesopFieldDef.blocks}
                     rootData={{}}
                     context={{
                         site: 'default',
@@ -786,7 +786,7 @@ describe('T4.8 BardEditor component', () => {
 
     it('closes BubbleToolbar Link Popover on Escape inside a Slideout Dialog without closing the Slideout', async () => {
         const onDialogOpenChange = vi.fn();
-        const initialValue: BardNode[] = [
+        const initialValue: AesopNode[] = [
             {
                 kind: 'prose',
                 node: {
@@ -806,7 +806,7 @@ describe('T4.8 BardEditor component', () => {
                             onEscapeKeyDown={(event) => {
                                 if (
                                     portalEl?.querySelector(
-                                        '[data-testid="bard-slash-menu"], [data-testid="bard-link-popover"]',
+                                        '[data-testid="aesop-slash-menu"], [data-testid="aesop-link-popover"]',
                                     )
                                 ) {
                                     event.preventDefault();
@@ -816,12 +816,12 @@ describe('T4.8 BardEditor component', () => {
                             <DialogTitle>Slideout Bubble</DialogTitle>
                             <DialogDescription>Link escape test</DialogDescription>
                             <StudioPortalProvider container={portalEl}>
-                                <BardEditor
+                                <AesopEditor
                                     id="field-body-slideout"
                                     name="data.body"
                                     value={initialValue}
                                     onChange={vi.fn()}
-                                    blocks={bardFieldDef.blocks}
+                                    blocks={aesopFieldDef.blocks}
                                     rootData={{}}
                                     context={{
                                         site: 'default',
@@ -862,7 +862,7 @@ describe('T4.8 BardEditor component', () => {
         const linkBtn = await waitFor(() => screen.getByRole('button', { name: 'Link' }));
         fireEvent.click(linkBtn);
         await waitFor(() => {
-            expect(screen.getByTestId('bard-link-popover')).toBeInTheDocument();
+            expect(screen.getByTestId('aesop-link-popover')).toBeInTheDocument();
         });
 
         // Pressing Escape must close ONLY the Link Popover and NEVER close the Slideout Dialog.
@@ -870,7 +870,7 @@ describe('T4.8 BardEditor component', () => {
             fireEvent.keyDown(document, { key: 'Escape', bubbles: true });
         });
         await waitFor(() => {
-            expect(screen.queryByTestId('bard-link-popover')).not.toBeInTheDocument();
+            expect(screen.queryByTestId('aesop-link-popover')).not.toBeInTheDocument();
         });
         expect(onDialogOpenChange).not.toHaveBeenCalledWith(false);
     });

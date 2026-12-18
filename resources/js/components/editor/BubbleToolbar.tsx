@@ -23,7 +23,7 @@ import {
 } from '@/components/studio/StudioPortalContext';
 import { Button } from '@/components/ui/button';
 import { Kbd } from '@/components/ui/kbd';
-import { isSafeLinkHref } from '@/lib/bardCodec';
+import { isSafeLinkHref } from '@/lib/aesopCodec';
 import { cn } from '@/lib/utils';
 import type { ElementSummary } from '@/types/blueprint';
 
@@ -274,7 +274,7 @@ export function BubbleToolbar({
                 },
             }}
             data-stoke-floating-overlay=""
-            data-testid="bard-bubble-toolbar"
+            data-testid="aesop-bubble-toolbar"
             style={{ zIndex: floatingZIndex }}
             className="flex flex-col items-start gap-1.5"
         >
@@ -454,7 +454,7 @@ export function BubbleToolbar({
                     role="dialog"
                     aria-label="Edit link"
                     data-stoke-floating-overlay=""
-                    data-testid="bard-link-popover"
+                    data-testid="aesop-link-popover"
                     onKeyDown={handleLinkKeyDown}
                     className="w-[380px] max-w-[calc(100vw-2rem)] rounded-lg border border-border bg-elevated p-2.5 text-ink shadow-md"
                 >

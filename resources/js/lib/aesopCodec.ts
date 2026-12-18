@@ -1,11 +1,11 @@
 /**
- * Lossless bidirectional serializer between Rust `Vec<BardNode>` (`crates/stoke-core/src/schema/field_value.rs`)
+ * Lossless bidirectional serializer between Rust `Vec<AesopNode>` (`crates/stoke-core/src/schema/field_value.rs`)
  * and TipTap v3 ProseMirror `JSONContent` (`R4.1 §1.3–1.4`).
  *
  * Invariants:
- * - Emits one `BardNode::Prose` per top-level ProseMirror block node, interleaved with
- *   `BardNode::Set` (`{ kind: 'set', id, type, enabled, values }`).
- * - Unwraps legacy/MCP `doc`-wrapped `BardNode::Prose` nodes on decode so every edit
+ * - Emits one `AesopNode::Prose` per top-level ProseMirror block node, interleaved with
+ *   `AesopNode::Set` (`{ kind: 'set', id, type, enabled, values }`).
+ * - Unwraps legacy/MCP `doc`-wrapped `AesopNode::Prose` nodes on decode so every edit
  *   canonicalizes cleanly to single-block nodes without nested `doc` drift.
  * - Maps a pristine empty editor (`doc > [empty paragraph]`) <-> `[]`.
  * - Enforces an explicit XSS-safe URL allowlist for TipTap `Link` marks & pasted/inserted URLs.
@@ -21,7 +21,7 @@ export interface StokeSetAttrs {
     values: Record<string, unknown>;
 }
 
-export type BardNode =
+export type AesopNode =
     | {
           kind: 'prose';
           node: JSONContent & { type: string };
@@ -140,13 +140,13 @@ function sanitizeProseNode(node: JSONContent): JSONContent | null {
 }
 
 /**
- * Lossless decode: Rust `Vec<BardNode>` -> TipTap v3 root `doc`.
+ * Lossless decode: Rust `Vec<AesopNode>` -> TipTap v3 root `doc`.
  *
  * Also gracefully accepts a legacy plain string value (turning non-empty paragraphs into
  * ProseMirror paragraph nodes) so malformed or migrated entries never crash the editor.
  */
-export function bardNodesToTiptapDoc(
-    nodes: readonly BardNode[] | string | null | undefined,
+export function aesopNodesToTiptapDoc(
+    nodes: readonly AesopNode[] | string | null | undefined,
 ): JSONContent {
     if (typeof nodes === 'string') {
         const trimmed = nodes.trim();
@@ -212,19 +212,19 @@ export function bardNodesToTiptapDoc(
 }
 
 /**
- * Lossless encode: TipTap v3 root `doc` -> canonical Rust `Vec<BardNode>`.
+ * Lossless encode: TipTap v3 root `doc` -> canonical Rust `Vec<AesopNode>`.
  *
- * - Emits one `BardNode::Prose` per top-level ProseMirror block node and one
- *   `BardNode::Set` per `stokeSet` atom node.
+ * - Emits one `AesopNode::Prose` per top-level ProseMirror block node and one
+ *   `AesopNode::Set` per `stokeSet` atom node.
  * - Maps a pristine empty editor (`doc > [empty paragraph]`) back to `[]`.
  */
-export function tiptapDocToBardNodes(doc: JSONContent | null | undefined): BardNode[] {
+export function tiptapDocToAesopNodes(doc: JSONContent | null | undefined): AesopNode[] {
     const children = doc?.type === 'doc' && Array.isArray(doc.content) ? doc.content : [];
     if (children.length === 0 || isEmptySingleParagraph(children)) {
         return [];
     }
 
-    const out: BardNode[] = [];
+    const out: AesopNode[] = [];
 
     for (const child of children) {
         if (!child || typeof child.type !== 'string') continue;
