@@ -568,7 +568,7 @@ pub(crate) fn normalize_safe_template_path(raw: &str) -> Option<String> {
     }
 
     for seg in trimmed.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.starts_with('.') {
             return None;
         }
     }

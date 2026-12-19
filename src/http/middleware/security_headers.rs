@@ -1,0 +1,443 @@
+//! Baseline HTTP security headers and per-request nonce-based Control Panel CSP (`T6.1`).
+//!
+//! Replaces `laravel-rust`'s minimal default `SecurityHeaders` middleware with Stoke's
+//! defense-in-depth policy:
+//!
+//! 1. **Global non-clobbering baseline headers** on every response (public HTML, SEO XML/RSS,
+//!    `/img/*`, `/api/v1/*`, `/mcp`, `/cp/*`, and error pages):
+//!    - `X-Content-Type-Options: nosniff`
+//!    - `Referrer-Policy: strict-origin-when-cross-origin`
+//!    - `X-Frame-Options: SAMEORIGIN`
+//!    - `Permissions-Policy: camera=(), microphone=(), geolocation=()`
+//!
+//!    Existing route-specific headers (such as `/cp/preview/{token}`'s `Referrer-Policy: same-origin`
+//!    and `PREVIEW_CSP_HEADER`, `/cp/favicon.svg` and `/cp/assets/file/*`'s sandbox CSP, or `/img/*`'s
+//!    immutable `Cache-Control`) are NEVER overwritten.
+//! 2. **Strict per-request nonce-based `Content-Security-Policy`** on Control Panel HTML responses
+//!    (`cp_prefix`, default `/cp`):
+//!    - Mints a fresh 128-bit CSPRNG base64url nonce per CP request and registers it via
+//!      `laravel::view::use_csp_nonce(&nonce)` BEFORE executing downstream handlers so
+//!      `resources/views/app.html` (`<meta name="csp-nonce">`, inline FOUC theme `<script>`,
+//!      `<style id="stoke-brand-accent">`, `vite_react_refresh()`, and `vite(...)`) all share the
+//!      exact same nonce.
+//!    - Emits `script-src 'self' 'nonce-<nonce>'` with ZERO `'unsafe-inline'` and ZERO `'unsafe-eval'`.
+//!    - Permits Vite dev server HMR origins ONLY when `APP_ENV=local` AND `public/hot` is active.
+//!    - Scopes WebSocket `connect-src` strictly to the configured Laravel Reverb host when enabled.
+//! 3. **Zero-JS / Stateless isolation**: Runs as stateless global middleware with zero session,
+//!    cookie, CSRF, or Inertia overhead on public delivery, SEO, `/img/*`, `/api/v1/*`, and `/mcp`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use laravel::config::Config;
+use laravel::config::app::Environment;
+use laravel::config::broadcasting::{Broadcasting, ConnectionConfig};
+use laravel::http::header::{
+    CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, REFERRER_POLICY,
+    X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+};
+use laravel::http::{Middleware, Next, Request, Response};
+use laravel::view;
+use url::Url;
+
+/// `Permissions-Policy` HTTP header name.
+pub const HEADER_PERMISSIONS_POLICY: HeaderName = HeaderName::from_static("permissions-policy");
+
+/// Baseline `Referrer-Policy` applied when a handler has not set a stricter value.
+pub const DEFAULT_REFERRER_POLICY: &str = "strict-origin-when-cross-origin";
+
+/// Baseline `Permissions-Policy` restricting sensitive browser hardware APIs.
+pub const DEFAULT_PERMISSIONS_POLICY: &str = "camera=(), microphone=(), geolocation=()";
+
+/// Maximum bytes read from `public/hot` when checking local Vite HMR dev-server URL.
+const MAX_HOT_FILE_BYTES: usize = 512;
+
+/// Global security headers and Control Panel CSP nonce middleware.
+#[derive(Debug, Clone)]
+pub struct StokeSecurityHeaders {
+    cp_prefix: String,
+    is_local_env: bool,
+    hot_file_path: PathBuf,
+    reverb_ws_origin: Option<String>,
+}
+
+impl StokeSecurityHeaders {
+    /// Builds [`StokeSecurityHeaders`] from the configured CP mount prefix and loaded `laravel-rust`
+    /// application [`Config`].
+    #[must_use]
+    pub fn from_config(cp_prefix: &str, config: &Config) -> Self {
+        Self {
+            cp_prefix: normalize_cp_prefix(cp_prefix),
+            is_local_env: config.app.env == Environment::Local,
+            hot_file_path: config.app.public_path("hot"),
+            reverb_ws_origin: extract_reverb_ws_origin(&config.broadcasting),
+        }
+    }
+
+    /// Builds [`StokeSecurityHeaders`] with explicit settings (primarily for unit tests).
+    #[must_use]
+    pub fn new(
+        cp_prefix: impl AsRef<str>,
+        is_local_env: bool,
+        hot_file_path: PathBuf,
+        reverb_ws_origin: Option<String>,
+    ) -> Self {
+        Self {
+            cp_prefix: normalize_cp_prefix(cp_prefix.as_ref()),
+            is_local_env,
+            hot_file_path,
+            reverb_ws_origin,
+        }
+    }
+
+    /// Returns `true` when `path` targets the Control Panel (`cp_prefix` or `cp_prefix/...`).
+    #[must_use]
+    pub fn is_cp_path(&self, path: &str) -> bool {
+        if self.cp_prefix.is_empty() || self.cp_prefix == "/" {
+            return false;
+        }
+        path == self.cp_prefix
+            || path
+                .strip_prefix(&self.cp_prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
+
+    /// Applies non-clobbering baseline security headers to `headers`.
+    pub fn apply_baseline_headers(headers: &mut HeaderMap) {
+        headers
+            .entry(X_CONTENT_TYPE_OPTIONS)
+            .or_insert(HeaderValue::from_static("nosniff"));
+        headers
+            .entry(REFERRER_POLICY)
+            .or_insert(HeaderValue::from_static(DEFAULT_REFERRER_POLICY));
+        headers
+            .entry(X_FRAME_OPTIONS)
+            .or_insert(HeaderValue::from_static("SAMEORIGIN"));
+        headers
+            .entry(HEADER_PERMISSIONS_POLICY)
+            .or_insert(HeaderValue::from_static(DEFAULT_PERMISSIONS_POLICY));
+    }
+
+    /// Builds the strict nonce-based Control Panel `Content-Security-Policy` directive string.
+    ///
+    /// - `script-src` enforces `'self' 'nonce-<nonce>'` with ZERO `'unsafe-inline'` and ZERO
+    ///   `'unsafe-eval'`. A validated Vite dev origin is added ONLY when `is_local_env == true`
+    ///   and `public/hot` is active.
+    /// - `style-src` permits `'self' 'unsafe-inline'` because `sonner` injects a nonceless runtime
+    ///   `<style>` element and Radix/TipTap/dnd-kit use inline `style="..."` attributes (under CSP
+    ///   Level 3, adding `'nonce-...'` alongside `'unsafe-inline'` disables `'unsafe-inline'`),
+    ///   while `app.html` still emits `nonce` on `<style id="stoke-brand-accent">` and TipTap.
+    /// - `connect-src` scopes WebSocket connections strictly to the configured Reverb origin (when
+    ///   enabled) and local Vite HMR WebSocket origin (ONLY when `is_local_env` + `public/hot`).
+    #[must_use]
+    pub fn build_cp_csp(&self, nonce: &str) -> String {
+        let vite_hmr = if self.is_local_env {
+            read_vite_hmr_origins(&self.hot_file_path)
+        } else {
+            None
+        };
+
+        let mut script_src = format!("'self' 'nonce-{nonce}'");
+        let mut style_src = String::from("'self' 'unsafe-inline'");
+        let mut img_src = String::from("'self' data: blob:");
+        let mut font_src = String::from("'self' data:");
+        let mut connect_src = String::from("'self'");
+
+        if let Some(ref reverb_origin) = self.reverb_ws_origin {
+            connect_src.push(' ');
+            connect_src.push_str(reverb_origin);
+        }
+
+        if let Some((ref http_origin, ref ws_origin)) = vite_hmr {
+            script_src.push(' ');
+            script_src.push_str(http_origin);
+
+            style_src.push(' ');
+            style_src.push_str(http_origin);
+
+            img_src.push(' ');
+            img_src.push_str(http_origin);
+
+            font_src.push(' ');
+            font_src.push_str(http_origin);
+
+            connect_src.push(' ');
+            connect_src.push_str(http_origin);
+            connect_src.push(' ');
+            connect_src.push_str(ws_origin);
+        }
+
+        format!(
+            "default-src 'self'; \
+             script-src {script_src}; \
+             style-src {style_src}; \
+             img-src {img_src}; \
+             font-src {font_src}; \
+             connect-src {connect_src}; \
+             frame-src 'self'; \
+             frame-ancestors 'self'; \
+             object-src 'none'; \
+             base-uri 'self'; \
+             form-action 'self'"
+        )
+    }
+}
+
+impl Middleware for StokeSecurityHeaders {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let is_cp = self.is_cp_path(request.uri().path());
+        let nonce = if is_cp {
+            let generated = generate_csp_nonce()?;
+            view::use_csp_nonce(&generated);
+            Some(generated)
+        } else {
+            None
+        };
+
+        let mut response = next.run(request).await;
+        Self::apply_baseline_headers(response.headers_mut());
+
+        if let Some(ref nonce) = nonce
+            && is_html_response(response.headers())
+            && !response.headers().contains_key(CONTENT_SECURITY_POLICY)
+        {
+            let policy = self.build_cp_csp(nonce);
+            if let Ok(value) = HeaderValue::from_str(&policy) {
+                response.headers_mut().insert(CONTENT_SECURITY_POLICY, value);
+            }
+        }
+
+        Ok(response)
+    }
+}
+
+fn normalize_cp_prefix(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "/cp".to_owned();
+    }
+    if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
+fn generate_csp_nonce() -> Result<String, laravel::Error> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|err| {
+        std::io::Error::other(format!("failed to generate CSPRNG CSP nonce: {err}"))
+    })?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+fn is_html_response(headers: &HeaderMap) -> bool {
+    let Some(ct) = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let media_type = ct.split(';').next().unwrap_or("").trim();
+    media_type.eq_ignore_ascii_case("text/html")
+}
+
+/// Extracts a safe `ws://host[:port]` or `wss://host[:port]` origin from Reverb broadcasting
+/// settings when Reverb is the active default connection and properly configured.
+fn extract_reverb_ws_origin(broadcasting: &Broadcasting) -> Option<String> {
+    let ConnectionConfig::Reverb(settings) =
+        broadcasting.connections.get(&broadcasting.default)?
+    else {
+        return None;
+    };
+
+    let app_id = settings.app_id.trim();
+    if app_id.is_empty()
+        || !app_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        || settings.key.trim().is_empty()
+        || settings.secret.trim().is_empty()
+    {
+        return None;
+    }
+
+    let parsed = parse_clean_http_origin(settings.endpoint.trim())?;
+    let ws_scheme = if parsed.scheme() == "https" {
+        "wss"
+    } else {
+        "ws"
+    };
+    format_origin(ws_scheme, &parsed)
+}
+
+/// Reads `public/hot` in `Environment::Local` and returns `(http_origin, ws_origin)` for Vite HMR.
+/// Fails closed (returns `None`) if the file is missing, oversized, or contains an invalid origin.
+fn read_vite_hmr_origins(hot_file: &Path) -> Option<(String, String)> {
+    let meta = fs::metadata(hot_file).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_HOT_FILE_BYTES as u64 {
+        return None;
+    }
+    let raw = fs::read_to_string(hot_file).ok()?;
+    let parsed = parse_clean_http_origin(raw.trim())?;
+
+    let http_origin = format_origin(parsed.scheme(), &parsed)?;
+    let ws_scheme = if parsed.scheme() == "https" {
+        "wss"
+    } else {
+        "ws"
+    };
+    let ws_origin = format_origin(ws_scheme, &parsed)?;
+    Some((http_origin, ws_origin))
+}
+
+fn parse_clean_http_origin(raw: &str) -> Option<Url> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control() || c == ';')
+    {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || (parsed.path() != "/" && !parsed.path().is_empty())
+    {
+        return None;
+    }
+    parsed.host_str().filter(|h| !h.is_empty())?;
+    Some(parsed)
+}
+
+fn format_origin(scheme: &str, parsed: &Url) -> Option<String> {
+    let host = parsed.host_str()?;
+    let default_port = match scheme {
+        "https" | "wss" => 443,
+        "http" | "ws" => 80,
+        _ => return None,
+    };
+    let port = parsed.port();
+    let origin = match port {
+        Some(p) if p != default_port => format!("{scheme}://{host}:{p}"),
+        _ => format!("{scheme}://{host}"),
+    };
+    if origin
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == ';')
+    {
+        return None;
+    }
+    Some(origin)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn cp_path_matching_respects_segment_boundaries() {
+        let mw = StokeSecurityHeaders::new("/cp", false, PathBuf::from("/nonexistent"), None);
+        assert!(mw.is_cp_path("/cp"));
+        assert!(mw.is_cp_path("/cp/"));
+        assert!(mw.is_cp_path("/cp/login"));
+        assert!(mw.is_cp_path("/cp/collections/articles"));
+        assert!(!mw.is_cp_path("/"));
+        assert!(!mw.is_cp_path("/cpanel"));
+        assert!(!mw.is_cp_path("/cp-public"));
+        assert!(!mw.is_cp_path("/articles/cp"));
+
+        let custom = StokeSecurityHeaders::new("studio/", false, PathBuf::from("/nonexistent"), None);
+        assert!(custom.is_cp_path("/studio"));
+        assert!(custom.is_cp_path("/studio/dashboard"));
+        assert!(!custom.is_cp_path("/cp"));
+    }
+
+    #[test]
+    fn baseline_headers_do_not_clobber_stricter_route_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert(REFERRER_POLICY, HeaderValue::from_static("same-origin"));
+        headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+
+        StokeSecurityHeaders::apply_baseline_headers(&mut headers);
+
+        assert_eq!(headers.get(X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+        assert_eq!(headers.get(REFERRER_POLICY).unwrap(), "same-origin");
+        assert_eq!(headers.get(X_FRAME_OPTIONS).unwrap(), "DENY");
+        assert_eq!(
+            headers.get(HEADER_PERMISSIONS_POLICY).unwrap(),
+            DEFAULT_PERMISSIONS_POLICY
+        );
+    }
+
+    #[test]
+    fn cp_csp_emits_strict_nonce_without_unsafe_eval_or_hmr_outside_local() {
+        let dir = TempDir::new().unwrap();
+        let hot = dir.path().join("hot");
+        fs::write(&hot, "http://127.0.0.1:5173\n").unwrap();
+
+        // Production/Testing MUST ignore public/hot even if present on disk.
+        let prod = StokeSecurityHeaders::new(
+            "/cp",
+            false,
+            hot.clone(),
+            Some("wss://reverb.example.com".to_owned()),
+        );
+        let prod_csp = prod.build_cp_csp("abc123XYZ_-nonce");
+        assert!(prod_csp.contains("default-src 'self'"));
+        assert!(prod_csp.contains("script-src 'self' 'nonce-abc123XYZ_-nonce';"));
+        assert!(!prod_csp.contains("'unsafe-eval'"));
+        assert!(!prod_csp.contains("5173"));
+        assert!(prod_csp.contains("connect-src 'self' wss://reverb.example.com;"));
+        assert!(prod_csp.contains("frame-src 'self'"));
+        assert!(prod_csp.contains("frame-ancestors 'self'"));
+        assert!(prod_csp.contains("object-src 'none'"));
+        assert!(prod_csp.contains("base-uri 'self'"));
+        assert!(prod_csp.contains("form-action 'self'"));
+
+        // Local env WITH valid public/hot adds Vite HMR HTTP + WS origins cleanly.
+        let local = StokeSecurityHeaders::new(
+            "/cp",
+            true,
+            hot,
+            Some("ws://127.0.0.1:8080".to_owned()),
+        );
+        let local_csp = local.build_cp_csp("localNonce99");
+        assert!(local_csp.contains("script-src 'self' 'nonce-localNonce99' http://127.0.0.1:5173;"));
+        assert!(
+            local_csp.contains(
+                "connect-src 'self' ws://127.0.0.1:8080 http://127.0.0.1:5173 ws://127.0.0.1:5173;"
+            )
+        );
+    }
+
+    #[test]
+    fn malicious_hot_file_cannot_inject_csp_directives() {
+        let dir = TempDir::new().unwrap();
+        let hot = dir.path().join("hot");
+        fs::write(&hot, "http://127.0.0.1:5173; script-src 'unsafe-inline' *").unwrap();
+
+        assert!(read_vite_hmr_origins(&hot).is_none());
+
+        fs::write(&hot, "javascript:alert(1)").unwrap();
+        assert!(read_vite_hmr_origins(&hot).is_none());
+
+        fs::write(&hot, "http://user:pass@127.0.0.1:5173").unwrap();
+        assert!(read_vite_hmr_origins(&hot).is_none());
+    }
+
+    #[test]
+    fn nonces_are_unique_128_bit_base64url() {
+        let a = generate_csp_nonce().unwrap();
+        let b = generate_csp_nonce().unwrap();
+        assert_eq!(a.len(), 22);
+        assert_eq!(b.len(), 22);
+        assert_ne!(a, b);
+        assert!(
+            a.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+        );
+    }
+}

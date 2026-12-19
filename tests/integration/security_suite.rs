@@ -1,0 +1,2597 @@
+//! Phase 6 Wave 1 — Comprehensive Adversarial Security & Hardening Suite (`T6.1`).
+//!
+//! Covers 100% of threat vectors (`TM-01` – `TM-27`) specified in
+//! `docs/research/R6.1_threat_model_and_agent_benchmark_rubric.md`:
+//! - Path traversal, symlink escapes, null bytes, Windows/Unix separator confusion
+//! - XSS across Markdown, Aesop JSON, MiniJinja variables, SVG uploads, and JSON-LD
+//! - MiniJinja recursion & VM fuel DoS limits
+//! - SSRF blocklist (IPv4/IPv6/mapped/metadata/schemes/credentials/redirect hops)
+//! - Streamable HTTP `/mcp` DNS rebinding (`Origin`/`Host`), PAT expiry/revocation, session hijack,
+//!   scope escalation, and `draft_only_policy` downgrade
+//! - CSRF (`419`) on cross-site `/cp/*` & `/broadcasting/auth` mutations
+//! - Global baseline security headers & per-request rotating CSP nonce alignment
+//! - YAML 1.2 alias/anchor billion-laughs bombs & deep nesting caps
+//! - Image decompression/pixel-count bombs before decode, MIME spoofing, and `/img/custom/*` HMAC
+//! - Reverb channel cross-user & cross-session eavesdropping, CP RBAC, cross-collection IDOR,
+//!   optimistic-lock ETag conflicts, draft isolation, and Git staging blocklist/pathspec injection
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
+
+use app::http::middleware::mcp_auth::generate_pat;
+use app::http::middleware::security_headers::{
+    DEFAULT_PERMISSIONS_POLICY, DEFAULT_REFERRER_POLICY,
+};
+use app::models::{EditorialReview, McpToken, Role, User};
+use app::services::webhooks::{
+    WebhookDispatcher, WebhookDispatcherConfig, WebhookEndpoint,
+    validate_webhook_url_and_resolve,
+};
+use app::state::AppState;
+use chrono::{Duration as ChronoDuration, Utc};
+use laravel::Application;
+use laravel::db;
+use laravel::http::client::Attachment;
+use laravel::model::create;
+use laravel::testing::prelude::*;
+use serde_json::{Value, json};
+use stoke_core::codec::parse_frontmatter;
+use stoke_core::config::{MediaFit, StokeConfig};
+use stoke_core::fs::SafePath;
+use stoke_core::models::model_yaml_options;
+use stoke_core::schema::Blueprint;
+use stoke_git::{GitAuthor, GitService};
+use stoke_media::{
+    OutputFormat, TransformParams, parse_sidecar_yaml, signed_custom_url,
+};
+use stoke_templates::{
+    TemplateEngine, TemplateError, entry_template_candidates,
+};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+const ARTICLE_PUB_ID: &str = "01JSECARTPUB00000000000001";
+const ARTICLE_DRAFT_ID: &str = "01JSECARTDRF00000000000002";
+const ARTICLE_REVIEW_ID: &str = "01JSECARTREV00000000000003";
+const ARTICLE_FUTURE_ID: &str = "01JSECARTFUT00000000000004";
+const PAGE_HOME_ID: &str = "01JSECPAGHOM00000000000001";
+const TEST_MEDIA_SIGNING_KEY: &str = "stoke-security-suite-hmac-signing-key-32bytes!!";
+const TEST_SOCKET_ID: &str = "51902.44182";
+
+// ============================================================================
+// Shared Fixture Builders & Deterministic Helpers
+// ============================================================================
+
+fn write_file(root: &Path, rel: &str, content: &str) {
+    let full = root.join(rel);
+    if let Some(parent) = full.parent() {
+        fs::create_dir_all(parent).expect("create parent dirs");
+    }
+    fs::write(full, content).expect("write fixture file");
+}
+
+fn build_solid_png(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
+    let mut png = Vec::new();
+    png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    push_png_chunk(&mut png, b"IHDR", &ihdr);
+
+    let row_len = 1 + (width as usize) * 3;
+    let mut row = Vec::with_capacity(row_len);
+    row.push(0);
+    for _ in 0..width {
+        row.extend_from_slice(&rgb);
+    }
+    let mut raw = Vec::with_capacity(row_len * (height as usize));
+    for _ in 0..height {
+        raw.extend_from_slice(&row);
+    }
+
+    let mut zlib = Vec::new();
+    zlib.push(0x78);
+    zlib.push(0x01);
+    let mut offset = 0;
+    while offset < raw.len() {
+        let chunk_len = (raw.len() - offset).min(65_535);
+        let is_final = offset + chunk_len == raw.len();
+        zlib.push(u8::from(is_final));
+        let len_u16 = chunk_len as u16;
+        zlib.extend_from_slice(&len_u16.to_le_bytes());
+        zlib.extend_from_slice(&(!len_u16).to_le_bytes());
+        zlib.extend_from_slice(&raw[offset..offset + chunk_len]);
+        offset += chunk_len;
+    }
+    let adler = adler32(&raw);
+    zlib.extend_from_slice(&adler.to_be_bytes());
+
+    push_png_chunk(&mut png, b"IDAT", &zlib);
+    push_png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+/// Crafts a minimal valid-header PNG claiming arbitrary huge `width x height` without allocating
+/// pixel data (simulating a decompression / pixel-count bomb).
+fn build_png_header_bomb(width: u32, height: u32) -> Vec<u8> {
+    let mut png = Vec::new();
+    png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    push_png_chunk(&mut png, b"IHDR", &ihdr);
+    push_png_chunk(&mut png, b"IDAT", &[0x78, 0x01, 0x01, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x01]);
+    push_png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    let mut crc_input = Vec::with_capacity(4 + data.len());
+    crc_input.extend_from_slice(chunk_type);
+    crc_input.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+fn adler32(bytes: &[u8]) -> u32 {
+    const MOD_ADLER: u32 = 65_521;
+    let mut a: u32 = 1;
+    let mut b: u32 = 0;
+    for &byte in bytes {
+        a = (a + u32::from(byte)) % MOD_ADLER;
+        b = (b + a) % MOD_ADLER;
+    }
+    (b << 16) | a
+}
+
+fn build_security_workspace() -> TempDir {
+    let dir = TempDir::new().expect("temp security workspace");
+    let root = dir.path();
+
+    write_file(
+        root,
+        "config/stoke.yaml",
+        r##"
+brand:
+  name: Fieldnotes Studio
+  accent_hex: "#0F766E"
+  cp_prefix: /cp
+sites:
+  - handle: default
+    name: Fieldnotes Journal
+    locale: en
+    url_prefix: /
+    url: https://fieldnotes.dev
+    default: true
+storage:
+  default_disk: public
+  asset_root: storage/app/public/assets
+  image_cache_dir: storage/cache/images
+  html_cache_dir: storage/cache/html
+  disks:
+    public:
+      driver: local
+      root: storage/app/public/assets
+      url: /assets
+      visibility: public
+media:
+  max_width: 8192
+  max_height: 8192
+  max_upload_bytes: 5242880
+  allowed_mime_types:
+    - image/png
+    - image/jpeg
+    - image/webp
+    - image/svg+xml
+    - application/pdf
+  presets:
+    thumb:
+      width: 320
+      height: 320
+      fit: cover
+      quality: 80
+      format: webp
+cache:
+  enabled: true
+  ttl_seconds: 300
+mcp:
+  draft_only_policy: false
+  http_path: /mcp
+  allowed_origins:
+    - http://localhost:8000
+    - http://127.0.0.1:8000
+"##,
+    );
+
+    write_file(
+        root,
+        ".env",
+        "APP_KEY=base64:TOP_SECRET_NEVER_LEAK_ENV_VALUE\nDB_PASSWORD=super_secret_password\n",
+    );
+
+    write_file(
+        root,
+        "blueprints/collections/articles/article.yaml",
+        r#"
+handle: article
+namespace: collections/articles
+title: Article
+sections:
+  main:
+    display: Content
+    placement: main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+      - handle: summary
+        display: Summary
+        type: textarea
+      - handle: notes_md
+        display: Notes
+        type: markdown
+      - handle: rich_body
+        display: Rich Body
+        type: aesop
+"#,
+    );
+
+    write_file(
+        root,
+        "blueprints/collections/pages/page.yaml",
+        r#"
+handle: page
+namespace: collections/pages
+title: Page
+sections:
+  main:
+    display: Content
+    placement: main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+"#,
+    );
+
+    write_file(
+        root,
+        "content/collections/articles/collection.yaml",
+        r#"
+title: Articles
+dated: true
+route: /articles/{slug}
+template: articles/show.html
+default_blueprint: collections/articles/article
+"#,
+    );
+
+    write_file(
+        root,
+        "content/collections/pages/collection.yaml",
+        r#"
+title: Pages
+route: /{slug}
+template: pages/show.html
+default_blueprint: collections/pages/page
+"#,
+    );
+
+    write_file(
+        root,
+        "content/collections/pages/home.md",
+        format!(
+            "---\nid: {PAGE_HOME_ID}\nblueprint: collections/pages/page\nslug: home\nuri: /\nstatus: published\npublished_at: 2026-12-01T10:00:00Z\nupdated_at: 2026-12-18T10:00:00Z\ntitle: Fieldnotes Home\n---\nWelcome home.\n"
+        )
+        .as_str(),
+    );
+
+    write_file(
+        root,
+        "content/collections/articles/welcome.md",
+        format!(
+            "---\nid: {ARTICLE_PUB_ID}\nblueprint: collections/articles/article\nslug: welcome\nstatus: published\npublished_at: 2026-12-10T10:00:00Z\nupdated_at: 2026-12-18T10:00:00Z\ntitle: Welcome Published Article\nsummary: Publicly visible summary.\n---\nPublished body content.\n"
+        )
+        .as_str(),
+    );
+
+    write_file(
+        root,
+        "content/collections/articles/secret-draft.md",
+        format!(
+            "---\nid: {ARTICLE_DRAFT_ID}\nblueprint: collections/articles/article\nslug: secret-draft\nstatus: draft\nupdated_at: 2026-12-18T10:00:00Z\ntitle: SECRET_DRAFT_CANARY_TITLE\nsummary: CONFIDENTIAL_DRAFT_SUMMARY\n---\nCONFIDENTIAL_DRAFT_BODY.\n"
+        )
+        .as_str(),
+    );
+
+    write_file(
+        root,
+        "content/collections/articles/pending-review.md",
+        format!(
+            "---\nid: {ARTICLE_REVIEW_ID}\nblueprint: collections/articles/article\nslug: pending-review\nstatus: in_review\nupdated_at: 2026-12-18T10:00:00Z\ntitle: SECRET_REVIEW_CANARY_TITLE\nsummary: CONFIDENTIAL_REVIEW_SUMMARY\n---\nCONFIDENTIAL_REVIEW_BODY.\n"
+        )
+        .as_str(),
+    );
+
+    let future_ts = (Utc::now() + ChronoDuration::days(7)).to_rfc3339();
+    write_file(
+        root,
+        "content/collections/articles/future-release.md",
+        format!(
+            "---\nid: {ARTICLE_FUTURE_ID}\nblueprint: collections/articles/article\nslug: future-release\nstatus: published\npublished_at: {future_ts}\nupdated_at: 2026-12-18T10:00:00Z\ntitle: SECRET_FUTURE_CANARY_TITLE\nsummary: CONFIDENTIAL_FUTURE_SUMMARY\n---\nCONFIDENTIAL_FUTURE_BODY.\n"
+        )
+        .as_str(),
+    );
+
+    write_file(
+        root,
+        "templates/articles/show.html",
+        r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  {{ seo_head() }}
+</head>
+<body>
+  <main>
+    <h1>{{ title }}</h1>
+    <div class="summary">{{ summary }}</div>
+    <div class="notes">{{ notes_md.html | safe }}</div>
+    <div class="notes-filter">{{ summary | markdown }}</div>
+    <div class="rich">{{ rich_body.html | safe }}</div>
+    <article class="body">{{ entry.body_html }}</article>
+  </main>
+</body>
+</html>
+"#,
+    );
+
+    write_file(
+        root,
+        "templates/pages/show.html",
+        r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  {{ seo_head() }}
+</head>
+<body>
+  <main>
+    <h1>{{ title }}</h1>
+    <div>{{ content }}</div>
+  </main>
+</body>
+</html>
+"#,
+    );
+
+    // Seed a valid PNG asset + sidecar under storage/app/public/assets/images/hero.png
+    let hero_path = root.join("storage/app/public/assets/images/hero.png");
+    fs::create_dir_all(hero_path.parent().unwrap()).unwrap();
+    let png = build_solid_png(64, 48, [15, 118, 110]);
+    fs::write(&hero_path, &png).unwrap();
+    write_file(
+        root,
+        "storage/app/public/assets/images/.meta/hero.png.yaml",
+        format!(
+            "alt: Fieldnotes studio hero\nmime_type: image/png\nbytes: {}\nwidth: 64\nheight: 48\nfocal_point: [0.5, 0.5]\n",
+            png.len()
+        )
+        .as_str(),
+    );
+
+    dir
+}
+
+fn security_app(root: &Path) -> Application {
+    app::app::configure_with_root(root)
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("APP_URL", "http://localhost:8000"),
+            ("STOKE_MEDIA_SIGNING_KEY", TEST_MEDIA_SIGNING_KEY),
+            ("BROADCAST_CONNECTION", "reverb"),
+            ("REVERB_APP_ID", "stoke-sec-app"),
+            ("REVERB_APP_KEY", "stoke-sec-public-key"),
+            ("REVERB_APP_SECRET", "stoke-sec-super-secret"),
+            ("REVERB_HOST", "127.0.0.1"),
+            ("REVERB_PORT", "8080"),
+            ("REVERB_SCHEME", "http"),
+        ])
+        .refresh_database()
+        .create()
+}
+
+async fn assign_role(user: &User, role: &Role) -> laravel::Result<()> {
+    let uid = user.id;
+    let rid = role.id;
+    db::query!("INSERT INTO user_roles (user_id, role_id) VALUES ({uid}, {rid})")
+        .insert()
+        .await?;
+    Ok(())
+}
+
+async fn insert_pat(
+    name: &str,
+    scopes: Value,
+    draft_only: bool,
+    revoked: bool,
+    expired: bool,
+) -> (String, McpToken) {
+    let generated = generate_pat().expect("generate pat");
+    let revoked_at = revoked.then(|| laravel::now().timestamp());
+    let expires_at = if expired {
+        Some(laravel::now().minus(1.hours()).timestamp())
+    } else {
+        Some(laravel::now().plus(24.hours()).timestamp())
+    };
+    let token = create!(McpToken {
+        name: name.to_owned(),
+        token_hash: generated.token_hash,
+        token_prefix: generated.token_prefix,
+        scopes: scopes,
+        draft_only: draft_only,
+        rate_limit_rpm: 120,
+        revoked_at: revoked_at,
+        expires_at: expires_at,
+    })
+    .await
+    .expect("insert mcp_tokens row");
+    (generated.plaintext, token)
+}
+
+fn parse_mcp_http_payload(body: &str) -> Value {
+    let trimmed = body.trim();
+    if trimmed.starts_with('{') {
+        return serde_json::from_str(trimmed).expect("valid JSON response body");
+    }
+    for line in trimmed.lines() {
+        if let Some(data) = line.strip_prefix("data:") {
+            let candidate = data.trim();
+            if candidate.starts_with('{') {
+                return serde_json::from_str(candidate).expect("valid SSE JSON payload");
+            }
+        }
+    }
+    panic!("expected JSON-RPC payload in MCP HTTP response, got:\n{body}");
+}
+
+async fn mcp_initialize(app: &Application, pat: &str) -> String {
+    let init_resp = app
+        .post("/mcp")
+        .json(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "security-suite", "version": "1.0.0" }
+            }
+        }))
+        .header("host", "localhost:8000")
+        .header("origin", "http://localhost:8000")
+        .header("authorization", format!("Bearer {pat}"))
+        .header("accept", "application/json, text/event-stream")
+        .await;
+    init_resp.assert_ok();
+    let session_id = init_resp
+        .header("mcp-session-id")
+        .expect("initialize must return Mcp-Session-Id")
+        .to_owned();
+
+    let notif = app
+        .post("/mcp")
+        .json(json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }))
+        .header("host", "localhost:8000")
+        .header("origin", "http://localhost:8000")
+        .header("authorization", format!("Bearer {pat}"))
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-session-id", &session_id)
+        .await;
+    assert!(
+        notif.status() == 200 || notif.status() == 202,
+        "expected 200/202 for notifications/initialized, got {}",
+        notif.status()
+    );
+    session_id
+}
+
+async fn mcp_rpc(
+    app: &Application,
+    pat: &str,
+    session_id: &str,
+    id: u64,
+    method: &str,
+    params: Value,
+) -> Value {
+    let resp = app
+        .post("/mcp")
+        .json(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }))
+        .header("host", "localhost:8000")
+        .header("origin", "http://localhost:8000")
+        .header("authorization", format!("Bearer {pat}"))
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-session-id", session_id)
+        .await;
+    resp.assert_ok();
+    parse_mcp_http_payload(&resp.text())
+}
+
+fn extract_csp_nonce(csp: &str) -> String {
+    let marker = "'nonce-";
+    let start = csp
+        .find(marker)
+        .unwrap_or_else(|| panic!("expected CSP to contain {marker}, got: {csp}"))
+        + marker.len();
+    let rest = &csp[start..];
+    let end = rest
+        .find('\'')
+        .unwrap_or_else(|| panic!("unterminated nonce in CSP: {csp}"));
+    rest[..end].to_owned()
+}
+
+// ============================================================================
+// 1. Path Traversal, Symlink Escapes, Null Bytes & Separator Confusion
+// ============================================================================
+
+/// `TM-01`, `TM-02`: `SafePath` blocks relative traversal, separator confusion, null bytes,
+/// Windows drive/ADS syntax, existing & dangling symlinks escaping root, and symlink loops.
+#[test]
+fn tm01_safe_path_blocks_traversal_separators_nulls_and_symlinks() {
+    let root_dir = TempDir::new().unwrap();
+    let outside_dir = TempDir::new().unwrap();
+    let secret = outside_dir.path().join("secret.txt");
+    fs::write(&secret, "TOP_SECRET").unwrap();
+
+    for bad in [
+        "",
+        ".",
+        "..",
+        "../../.env",
+        "content/../../.env",
+        "/etc/passwd",
+        "foo\0bar.md",
+        r"content\collections\evil.md",
+        r"C:\Windows\win.ini",
+        "C:relative.md",
+        "content/file.md:ntfs_stream",
+    ] {
+        assert!(
+            SafePath::resolve(root_dir.path(), bad).is_err(),
+            "SafePath MUST reject `{bad}`"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        // Existing file symlink pointing outside workspace
+        symlink(&secret, root_dir.path().join("escape_file.md")).unwrap();
+        assert!(SafePath::resolve(root_dir.path(), "escape_file.md").is_err());
+
+        // Directory symlink pointing outside workspace
+        symlink(outside_dir.path(), root_dir.path().join("escape_dir")).unwrap();
+        assert!(SafePath::resolve(root_dir.path(), "escape_dir/secret.txt").is_err());
+        assert!(SafePath::resolve(root_dir.path(), "escape_dir/new_file.md").is_err());
+
+        // Dangling symlink pointing outside workspace
+        let missing_outside = outside_dir.path().join("does_not_exist_yet.md");
+        symlink(&missing_outside, root_dir.path().join("dangling_escape.md")).unwrap();
+        assert!(SafePath::resolve(root_dir.path(), "dangling_escape.md").is_err());
+
+        // Circular symlink loop
+        let loop_a = root_dir.path().join("loop_a");
+        let loop_b = root_dir.path().join("loop_b");
+        symlink(&loop_b, &loop_a).unwrap();
+        symlink(&loop_a, &loop_b).unwrap();
+        assert!(SafePath::resolve(root_dir.path(), "loop_a/target.md").is_err());
+    }
+
+    // Valid safe path inside workspace resolves cleanly
+    let ok = SafePath::resolve(root_dir.path(), "content/collections/articles/safe.md").unwrap();
+    assert!(ok.as_path().starts_with(fs::canonicalize(root_dir.path()).unwrap()));
+}
+
+/// `TM-03`: MCP tools (`scaffold_template`, `create_blueprint`, `upsert_entry`) and `stoke://`
+/// resources reject path traversal, dotfiles, backslashes, and unsafe extensions.
+#[laravel::test]
+async fn tm03_mcp_tools_block_path_traversal_and_unsafe_template_paths() -> laravel::Result<()> {
+    let dir = build_security_workspace();
+    let app = security_app(dir.path());
+
+    app.scope(async || {
+        let (pat, _) = insert_pat(
+            "full-agent",
+            json!(["mcp:read", "mcp:schema", "mcp:write", "mcp:publish"]),
+            false,
+            false,
+            false,
+        )
+        .await;
+        let sid = mcp_initialize(&app, &pat).await;
+
+        // 1. scaffold_template traversal, dotfile, backslash, disallowed extension
+        for (idx, bad_path) in [
+            "../../.env",
+            "../config/stoke.yaml",
+            ".env",
+            ".hidden/evil.html",
+            r"articles\evil.html",
+            "shell.php",
+            "bad\0name.html",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let res = mcp_rpc(
+                &app,
+                &pat,
+                &sid,
+                10 + idx as u64,
+                "tools/call",
+                json!({
+                    "name": "scaffold_template",
+                    "arguments": {
+                        "template_path": bad_path,
+                        "content": "<h1>pwn</h1>",
+                        "overwrite": true
+                    }
+                }),
+            )
+            .await;
+            let is_err = res.get("error").is_some() || res["result"]["isError"] == json!(true);
+            assert!(
+                is_err,
+                "scaffold_template MUST reject unsafe path `{bad_path}`, got: {res}"
+            );
+        }
+
+        // 2. create_blueprint traversal handles/namespaces
+        let bad_bp = mcp_rpc(
+            &app,
+            &pat,
+            &sid,
+            30,
+            "tools/call",
+            json!({
+                "name": "create_blueprint",
+                "arguments": {
+                    "handle": "../../evil",
+                    "namespace": "collections/articles",
+                    "title": "Evil",
+                    "sections": { "main": { "display": "Main", "fields": [] } }
+                }
+            }),
+        )
+        .await;
+        assert!(
+            bad_bp.get("error").is_some() || bad_bp["result"]["isError"] == json!(true),
+            "create_blueprint MUST reject traversal handle: {bad_bp}"
+        );
+
+        // 3. upsert_entry traversal slug & collection
+        let bad_entry = mcp_rpc(
+            &app,
+            &pat,
+            &sid,
+            31,
+            "tools/call",
+            json!({
+                "name": "upsert_entry",
+                "arguments": {
+                    "collection": "articles",
+                    "slug": "../../.env",
+                    "status": "draft",
+                    "data": { "title": "Escape" }
+                }
+            }),
+        )
+        .await;
+        assert!(
+            bad_entry.get("error").is_some() || bad_entry["result"]["isError"] == json!(true),
+            "upsert_entry MUST reject traversal slug: {bad_entry}"
+        );
+
+        // 4. stoke:// resource traversal URI
+        let bad_res = mcp_rpc(
+            &app,
+            &pat,
+            &sid,
+            32,
+            "resources/read",
+            json!({ "uri": "stoke://schemas/../../.env" }),
+        )
+        .await;
+        assert!(
+            bad_res.get("error").is_some(),
+            "resources/read MUST reject traversal URI: {bad_res}"
+        );
+
+        // Verify .env was never modified
+        let env_contents = fs::read_to_string(dir.path().join(".env")).unwrap();
+        assert!(env_contents.contains("TOP_SECRET_NEVER_LEAK_ENV_VALUE"));
+        Ok(())
+    })
+    .await
+}
+
+/// `TM-04`: Control Panel asset endpoints reject traversal, percent-encoded traversal, null bytes,
+/// `.meta` sidecar access, and path-escaping uploads/folders.
+#[laravel::test]
+async fn tm04_cp_assets_block_traversal_encoded_paths_nulls_and_meta_access() -> laravel::Result<()> {
+    let dir = build_security_workspace();
+    let app = security_app(dir.path());
+
+    app.scope(async || {
+        let admin = create!(User {
+            name: "Theo Brennan",
+            email: "theo@fieldnotes.dev",
+            password: "SecurityAdminPass2026!",
+            is_super_admin: true,
+        })
+        .await?;
+
+        // 1. Folder creation traversal / dotfile / .meta / backslash
+        for (parent, name) in [
+            ("", ".."),
+            ("../outside", "ok"),
+            ("images/.meta", "ok"),
+            ("", ".hidden"),
+            (r"images\evil", "ok"),
+        ] {
+            let resp = app
+                .post("/cp/assets/folders")
+                .acting_as(&admin)
+                .header("accept", "application/json")
+                .json(json!({ "parent": parent, "name": name }))
+                .await;
+            assert!(
+                matches!(resp.status().as_u16(), 400 | 422),
+                "expected 400/422 for folder ({parent:?}, {name:?}), got {}",
+                resp.status()
+            );
+        }
+
+        // 2. Upload with traversal folder or replacePath targeting .env / .meta
+        let png = build_solid_png(32, 32, [10, 20, 30]);
+        let bad_folder_upload = app
+            .post("/cp/assets/upload")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .attach("file", Attachment::from_data(png.clone(), "ok.png").mime("image/png"))
+            .form([("folder", "../../outside")])
+            .await;
+        assert_eq!(bad_folder_upload.status(), 400);
+
+        for bad_replace in ["../../.env", "images/.meta/hero.png.yaml", r"images\evil.png"] {
+            let resp = app
+                .post("/cp/assets/upload")
+                .acting_as(&admin)
+                .header("accept", "application/json")
+                .attach("file", Attachment::from_data(png.clone(), "ok.png").mime("image/png"))
+                .form([("replacePath", bad_replace)])
+                .await;
+            assert_eq!(
+                resp.status(),
+                400,
+                "replacePath `{bad_replace}` must be rejected with 400"
+            );
+        }
+
+        // 3. Raw asset download `/cp/assets/file/{*path}` traversal, encoded traversal, NUL, .meta
+        for bad_url in [
+            "/cp/assets/file/..%2f..%2f..%2f..%2f.env",
+            "/cp/assets/file/%2e%2e/%2e%2e/%2e%2e/%2e%2e/.env",
+            "/cp/assets/file/images/hero.png%00.txt",
+            "/cp/assets/file/images/.meta/hero.png.yaml",
+        ] {
+            let resp = app.get(bad_url).acting_as(&admin).await;
+            assert!(
+                matches!(resp.status().as_u16(), 400 | 404),
+                "expected 400/404 for `{bad_url}`, got {}",
+                resp.status()
+            );
+            assert!(
+                !resp.text().contains("TOP_SECRET_NEVER_LEAK_ENV_VALUE"),
+                "response leaked .env secret on `{bad_url}`"
+            );
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+/// `TM-05`: Stateless `/img/{preset}/{*path}` rejects traversal, percent-encoded traversal,
+/// null bytes, `.meta` sidecars, and symlinks escaping the asset root.
+#[laravel::test]
+async fn tm05_media_transform_blocks_traversal_encoded_paths_and_symlinks() -> laravel::Result<()> {
+    let dir = build_security_workspace();
+    let outside = TempDir::new().unwrap();
+    let outside_png = outside.path().join("external.png");
+    fs::write(&outside_png, build_solid_png(32, 32, [255, 0, 0])).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(
+            &outside_png,
+            dir.path().join("storage/app/public/assets/images/symlink-leak.png"),
+        )
+        .unwrap();
+    }
+
+    let app = security_app(dir.path());
+
+    for bad_url in [
+        "/img/thumb/..%2f..%2f..%2f..%2f.env",
+        "/img/thumb/%2e%2e/%2e%2e/%2e%2e/%2e%2e/.env",
+        "/img/thumb/images/hero.png%00.png",
+        "/img/thumb/images%5chero.png",
+        "/img/thumb/images/.meta/hero.png.yaml",
+        "/img/..%2f/images/hero.png",
+    ] {
+        let resp = app.get(bad_url).await;
+        assert!(
+            matches!(resp.status().as_u16(), 400 | 403 | 404),
+            "expected 400/403/404 for `{bad_url}`, got {}",
+            resp.status()
+        );
+        assert!(!resp.text().contains("TOP_SECRET_NEVER_LEAK_ENV_VALUE"));
+    }
+
+    #[cfg(unix)]
+    {
+        let sym_resp = app.get("/img/thumb/images/symlink-leak.png").await;
+        assert!(
+            matches!(sym_resp.status().as_u16(), 400 | 404),
+            "symlink outside asset root MUST be blocked, got {}",
+            sym_resp.status()
+        );
+    }
+
+    Ok(())
+}
+
+/// `TM-06`, `TM-07`: Entry template overrides reject traversal & dotfiles (`GAP-4` fix), and
+/// `/cp/blueprints/{*key}` blocks path traversal & invalid segments.
+#[laravel::test]
+async fn tm06_template_override_and_cp_blueprints_block_traversal_and_dotfiles()
+-> laravel::Result<()> {
+    let dir = build_security_workspace();
+    let app = security_app(dir.path());
+
+    // 1. Entry template candidate resolution must drop traversal, backslash, colon, and dotfile paths.
+    let state = app.scope(async || laravel::resolve::<AppState>().await).await?;
+    let graph = state.content_store.load();
+    let mut poisoned_entry = (*graph.entries_by_id.get(ARTICLE_PUB_ID).unwrap().clone()).clone();
+    let collection = graph.collections.get("articles").unwrap();
+
+    for bad_tpl in [
+        "../../config/stoke.yaml",
+        "../.env",
+        ".env",
+        ".hidden/show.html",
+        r"articles\evil.html",
+        "/etc/passwd",
+        "C:evil.html",
+    ] {
+        poisoned_entry.data.insert(
+            "template".to_owned(),
+            stoke_core::schema::FieldValue::String(bad_tpl.to_owned()),
+        );
+        let candidates = entry_template_candidates(&poisoned_entry, Some(collection.as_ref()));
+        assert!(
+            !candidates.iter().any(|c| c == bad_tpl || c.contains("..") || c.starts_with('.')),
+            "unsafe template override `{bad_tpl}` leaked into candidates: {candidates:?}"
+        );
+    }
+
+    // 2. TemplateEngine::render_template directly blocks traversal and dotfile names.
+    let engine = TemplateEngine::new(dir.path().join("templates")).expect("template engine");
+    for bad_name in ["../config/stoke.yaml", ".env", "sub/.secret.html"] {
+        assert!(
+            engine.render_template(bad_name, json!({})).is_err(),
+            "TemplateEngine must reject `{bad_name}`"
+        );
+    }
+
+    // 3. Control Panel `/cp/blueprints/{*key}` blocks traversal keys.
+    app.scope(async || {
+        let admin = create!(User {
+            name: "Theo Brennan",
+            email: "theo@fieldnotes.dev",
+            password: "SecurityAdminPass2026!",
+            is_super_admin: true,
+        })
+        .await?;
+
+        for bad_key in [
+            "/cp/blueprints/..%2f..%2fconfig/stoke",
+            "/cp/blueprints/%2e%2e/%2e%2e/config/stoke",
+            "/cp/blueprints/collections/articles/..%2f..%2fevil",
+        ] {
+            let get_resp = app
+                .get(bad_key)
+                .acting_as(&admin)
+                .header("accept", "application/json")
+                .await;
+            assert!(
+                matches!(get_resp.status().as_u16(), 400 | 404 | 422),
+                "GET `{bad_key}` must fail closed, got {}",
+                get_resp.status()
+            );
+
+            let put_resp = app
+                .put(bad_key)
+                .acting_as(&admin)
+                .header("accept", "application/json")
+                .json(json!({
+                    "title": "Pwned",
+                    "sections": [{ "key": "main", "display": "Main", "placement": "main", "fields": [] }]
+                }))
+                .await;
+            assert!(
+                matches!(put_resp.status().as_u16(), 400 | 404 | 422),
+                "PUT `{bad_key}` must fail closed, got {}",
+                put_resp.status()
+            );
+        }
+        Ok(())
+    })
+    .await
+}
+
+// ============================================================================
+// 2. Template & Content Injection (XSS, JSON-LD, SVG, MiniJinja Fuel/Recursion)
+// ============================================================================
+
+/// `TM-08`, `TM-09`, `TM-10`: Stored XSS inside Markdown, Aesop ProseMirror JSON, and MiniJinja
+/// entry fields is sanitized/escaped across public HTML and `seo_head()`.
+#[laravel::test]
+async fn tm08_xss_sanitized_in_markdown_aesop_and_minijinja_variables() -> laravel::Result<()> {
+    let dir = build_security_workspace();
+
+    write_file(
+        dir.path(),
+        "content/collections/articles/xss-probe.md",
+        r#"---
+id: 01JSECXSS00000000000000001
+blueprint: collections/articles/article
+slug: xss-probe
+status: published
+published_at: 2026-12-10T10:00:00Z
+updated_at: 2026-12-18T10:00:00Z
+title: 'Probe " onmouseover="alert(1)<script>alert(2)</script>'
+summary: '<img src=x onerror=alert(3)> safe summary'
+notes_md: |
+  [click me](javascript:alert(4))
+  <script>alert(5)</script>
+  <iframe src="data:text/html,<script>alert(6)</script>"></iframe>
+rich_body:
+  - kind: prose
+    node:
+      type: paragraph
+      content:
+        - type: text
+          text: '<script>alert(7)</script> Visit '
+        - type: text
+          text: 'malicious link'
+          marks:
+            - type: link
+              attrs:
+                href: 'javascript:alert(8)'
+---
+<script>alert(9)</script>
+<img src="x" onerror="alert(10)">
+[bad](javascript:alert(11))
+Safe paragraph.
+"#,
+    );
+
+    let app = security_app(dir.path());
+    let resp = app.get("/articles/xss-probe").await;
+    resp.assert_ok();
+    let html = resp.text();
+
+    // Strip the single safe JSON-LD script tag before checking for any raw executable XSS payloads.
+    let without_json_ld = strip_json_ld_script(&html);
+
+    assert!(
+        !without_json_ld.contains("<script"),
+        "raw <script> tag survived sanitization:\n{without_json_ld}"
+    );
+    assert!(
+        !without_json_ld.contains("<img src=\"x\" onerror")
+            && !without_json_ld.contains("<img src=x onerror"),
+        "raw <img> with onerror= attribute survived sanitization:\n{without_json_ld}"
+    );
+    assert!(
+        !without_json_ld.contains("\" onmouseover=\""),
+        "unescaped onmouseover= attribute breakout in title/meta:\n{without_json_ld}"
+    );
+    assert!(
+        !without_json_ld.contains("href=\"javascript:")
+            && !without_json_ld.contains("href='javascript:"),
+        "javascript: link href survived sanitization:\n{without_json_ld}"
+    );
+    assert!(
+        !without_json_ld.contains("<iframe"),
+        "raw <iframe> survived ammonia allowlist:\n{without_json_ld}"
+    );
+
+    // Verify all 4 content channels actually rendered & escaped/sanitized cleanly.
+    assert!(html.contains("&lt;script&gt;alert(2)&lt;/script&gt;"));
+    assert!(html.contains("&lt;img src=x onerror=alert(3)&gt; safe summary"));
+    assert!(html.contains("click me"), "augmented markdown field must render");
+    assert!(
+        html.contains("&lt;script&gt;alert(7)&lt;/script&gt;") && html.contains("malicious link"),
+        "Aesop ProseMirror JSON must render with XSS escaped and javascript: href stripped:\n{html}"
+    );
+    assert!(
+        html.contains("<p>Safe paragraph.</p>") || html.contains("Safe paragraph."),
+        "entry.body_html must render sanitized markdown body"
+    );
+
+    Ok(())
+}
+
+fn strip_json_ld_script(html: &str) -> String {
+    let start_tag = r#"<script type="application/ld+json">"#;
+    let Some(start) = html.find(start_tag) else {
+        return html.to_owned();
+    };
+    let rest = &html[start + start_tag.len()..];
+    let Some(end_offset) = rest.find("</script>") else {
+        return html.to_owned();
+    };
+    format!(
+        "{}{}",
+        &html[..start],
+        &rest[end_offset + "</script>".len()..]
+    )
+}
+
+/// `TM-11`: JSON-LD `<script type="application/ld+json">` escapes `</script>`, `<!--`, `-->`,
+/// `&`, and U+2028/U+2029 line separators so attacker-controlled titles cannot break out.
+#[laravel::test]
+async fn tm11_json_ld_prevents_script_and_html_comment_breakout() -> laravel::Result<()> {
+    let dir = build_security_workspace();
+    write_file(
+        dir.path(),
+        "content/collections/articles/jsonld-breakout.md",
+        "---\nid: 01JSECJSONLD00000000000001\nblueprint: collections/articles/article\nslug: jsonld-breakout\nstatus: published\npublished_at: 2026-12-10T10:00:00Z\nupdated_at: 2026-12-18T10:00:00Z\ntitle: \"Breakout </script><script>alert(1)</script> <!-- comment --> \u{2028}\u{2029}\"\nsummary: \"Summary </script> & <tag>\"\n---\nClean body.\n",
+    );
+
+    let app = security_app(dir.path());
+    let resp = app.get("/articles/jsonld-breakout").await;
+    resp.assert_ok();
+    let html = resp.text();
+
+    let start_tag = r#"<script type="application/ld+json">"#;
+    let start = html
+        .find(start_tag)
+        .expect("page must emit JSON-LD script block")
+        + start_tag.len();
+    let rest = &html[start..];
+    let end = rest
+        .find("</script>")
+        .expect("JSON-LD script must close cleanly");
+    let json_ld_raw = &rest[..end];
+
+    assert!(
+        !json_ld_raw.contains("</script>"),
+        "JSON-LD must never contain raw </script>"
+    );
+    assert!(
+        !json_ld_raw.contains("<!--") && !json_ld_raw.contains("-->"),
+        "JSON-LD must never contain raw HTML comment delimiters"
+    );
+    assert!(
+        !json_ld_raw.contains('\u{2028}') && !json_ld_raw.contains('\u{2029}'),
+        "JSON-LD must escape U+2028 and U+2029"
+    );
+    assert!(
+        json_ld_raw.contains(r"\u003c/script\u003e"),
+        "expected Unicode-escaped </script> inside JSON-LD: {json_ld_raw}"
+    );
+
+    // Must remain 100% valid JSON with full `@graph` structure.
+    let parsed: Value = serde_json::from_str(json_ld_raw).expect("valid JSON-LD payload");
+    assert_eq!(parsed["@context"], "https://schema.org");
+    assert!(parsed["@graph"].is_array());
+    assert!(
+        !strip_json_ld_script(&html).contains("<script"),
+        "no breakout <script> tag may appear outside JSON-LD"
+    );
+
+    Ok(())
+}
+
+/// `TM-12`: Malicious SVGs (`<script>`, `onload=`, `javascript:`, `<foreignObject>`, XXE DOCTYPE,
+/// CSS backslash bypass) are rejected on upload, and valid SVGs are served with strict sandbox CSP.
+#[laravel::test]
+async fn tm12_svg_upload_blocks_xss_xxe_foreign_object_and_serves_sandboxed() -> laravel::Result<()> {
+    let dir = build_security_workspace();
+    let app = security_app(dir.path());
+
+    app.scope(async || {
+        let admin = create!(User {
+            name: "Theo Brennan",
+            email: "theo@fieldnotes.dev",
+            password: "SecurityAdminPass2026!",
+            is_super_admin: true,
+        })
+        .await?;
+
+        let malicious_svgs: &[(&str, &str)] = &[
+            (
+                "script.svg",
+                r#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#,
+            ),
+            (
+                "onload.svg",
+                r#"<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><circle r="10"/></svg>"#,
+            ),
+            (
+                "js-href.svg",
+                r#"<svg xmlns="http://www.w3.org/2000/svg"><a href="javascript:alert(1)"><rect width="10" height="10"/></a></svg>"#,
+            ),
+            (
+                "foreign.svg",
+                r#"<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><body xmlns="http://www.w3.org/1999/xhtml"><script>alert(1)</script></body></foreignObject></svg>"#,
+            ),
+            (
+                "xxe.svg",
+                r#"<?xml version="1.0"?><!DOCTYPE svg [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><svg xmlns="http://www.w3.org/2000/svg"><text>&xxe;</text></svg>"#,
+            ),
+            (
+                "css-escape.svg",
+                r#"<svg xmlns="http://www.w3.org/2000/svg"><rect style="background: \75rl(https://evil.test/x)" width="10" height="10"/></svg>"#,
+            ),
+        ];
+
+        for (name, payload) in malicious_svgs {
+            let resp = app
+                .post("/cp/assets/upload")
+                .acting_as(&admin)
+                .header("accept", "application/json")
+                .attach(
+                    "file",
+                    Attachment::from_data(payload.as_bytes().to_vec(), *name)
+                        .mime("image/svg+xml"),
+                )
+                .await;
+            assert_eq!(
+                resp.status(),
+                422,
+                "malicious SVG `{name}` MUST be rejected with 422, got {} ({})",
+                resp.status(),
+                resp.text()
+            );
+        }
+
+        // Clean SVG uploads cleanly and is served with strict sandbox CSP + nosniff.
+        let clean_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="#0F766E"/></svg>"##;
+        let ok_upload = app
+            .post("/cp/assets/upload")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .attach(
+                "file",
+                Attachment::from_data(clean_svg.as_bytes().to_vec(), "badge.svg")
+                    .mime("image/svg+xml"),
+            )
+            .await;
+        ok_upload.assert_status(201);
+        let uploaded_path = ok_upload.json()["path"].as_str().unwrap().to_owned();
+
+        let served = app
+            .get(format!("/cp/assets/file/{uploaded_path}"))
+            .acting_as(&admin)
+            .await;
+        served.assert_ok();
+        assert_eq!(served.header("x-content-type-options"), Some("nosniff"));
+        let csp = served
+            .header("content-security-policy")
+            .expect("SVG response must include sandbox CSP");
+        assert!(csp.contains("default-src 'none'"));
+        assert!(csp.contains("sandbox"));
+
+        Ok(())
+    })
+    .await
+}
+
+/// `TM-13`: MiniJinja enforces recursion limits (`recursion_limit = 64`), block render depth (`8`),
+/// and VM instruction fuel caps (`OutOfFuel`) without hanging or overflowing the stack.
+#[test]
+fn tm13_minijinja_enforces_recursion_and_fuel_dos_limits() {
+    let dir = TempDir::new().unwrap();
+    let templates = dir.path().join("templates");
+    fs::create_dir_all(&templates).unwrap();
+
+    // 1. Recursive include cycle
+    fs::write(templates.join("recurse.html"), "{% include 'recurse.html' %}").unwrap();
+
+    // 2. Runaway nested loop (25,000,000 iterations — far beyond DEFAULT_TEMPLATE_FUEL = 1_000_000)
+    fs::write(
+        templates.join("loop_bomb.html"),
+        "{% for i in range(5000) %}{% for j in range(5000) %}{{ i }}{% endfor %}{% endfor %}",
+    )
+    .unwrap();
+
+    // 3. Normal template renders comfortably within default fuel cap
+    fs::write(
+        templates.join("normal.html"),
+        "{% for i in range(50) %}<li>{{ i }}</li>{% endfor %}",
+    )
+    .unwrap();
+
+    let engine = TemplateEngine::new(&templates).unwrap();
+
+    let rec_err = engine
+        .render_template("recurse.html", json!({}))
+        .expect_err("recursive include must fail");
+    let rec_diag = rec_err.to_validation_diagnostic();
+    assert_eq!(rec_diag.rule, "template_recursion_limit");
+
+    let start = std::time::Instant::now();
+    let fuel_err = engine
+        .render_template("loop_bomb.html", json!({}))
+        .expect_err("runaway nested loop must hit OutOfFuel");
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "fuel exhaustion should terminate rapidly, took {:?}",
+        start.elapsed()
+    );
+    match &fuel_err {
+        TemplateError::Render { source, .. } => {
+            assert_eq!(source.kind(), minijinja::ErrorKind::OutOfFuel);
+        }
+        other => panic!("expected TemplateError::Render(OutOfFuel), got {other:?}"),
+    }
+    assert_eq!(fuel_err.to_validation_diagnostic().rule, "template_out_of_fuel");
+
+    let ok = engine.render_template("normal.html", json!({})).unwrap();
+    assert!(ok.contains("<li>49</li>"));
+}
+
+// ============================================================================
+// 3. Network & Protocol Attacks (SSRF, DNS Rebinding, CSRF, Headers & CSP)
+// ============================================================================
+
+/// `TM-14`: `WebhookDispatcher` blocks loopback, RFC1918, cloud metadata, link-local, ULA,
+/// IPv4-mapped IPv6, NAT64, non-HTTP schemes, credentialed URLs, and 302 redirect hops.
+#[tokio::test]
+async fn tm14_webhook_ssrf_blocks_private_cidrs_ipv6_schemes_creds_and_redirects() {
+    for bad_url in [
+        "http://127.0.0.1:8080/hook",
+        "http://127.1.2.3/hook",
+        "http://10.0.0.1/hook",
+        "http://172.16.0.1/hook",
+        "http://192.168.1.1/hook",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://100.64.0.1/hook",
+        "http://[::1]:8080/hook",
+        "http://[::ffff:127.0.0.1]/hook",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "http://[fe80::1]/hook",
+        "http://[fc00::1]/hook",
+        "http://[64:ff9b::169.254.169.254]/latest/meta-data/",
+        "file:///etc/passwd",
+        "ftp://93.184.216.34/hook",
+        "gopher://127.0.0.1:6379/_INFO",
+        "https://user:pass@93.184.216.34/hook",
+        "http://93.184.216.34:0/hook",
+    ] {
+        assert!(
+            validate_webhook_url_and_resolve(bad_url, false).await.is_err(),
+            "SSRF validator MUST reject `{bad_url}`"
+        );
+    }
+
+    // Verify 302 redirect to AWS metadata IP is NEVER followed (`Policy::none()`) and NEVER retried.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf).await;
+            let resp = concat!(
+                "HTTP/1.1 302 Found\r\n",
+                "Location: http://169.254.169.254/latest/meta-data/iam/security-credentials/\r\n",
+                "Content-Length: 0\r\n",
+                "Connection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let cfg = WebhookDispatcherConfig {
+        allow_loopback_for_tests: true,
+        default_timeout: Duration::from_secs(2),
+        default_max_retries: 2,
+        base_backoff: Duration::from_millis(5),
+    };
+    let dispatcher = WebhookDispatcher::new(Vec::new(), cfg);
+    let ep = WebhookEndpoint {
+        id: "redir-test".to_owned(),
+        url: format!("http://{addr}/redirect"),
+        secret: "whsec_test".to_owned(),
+        events: vec!["entry.published".to_owned()],
+        enabled: true,
+        timeout_ms: Some(2000),
+        max_retries: Some(2),
+    };
+
+    let err = dispatcher
+        .deliver_to_endpoint(&ep, "entry.published", &json!({"id": "e1"}))
+        .await
+        .expect_err("302 redirect hop MUST fail closed without following");
+    match err {
+        app::services::webhooks::WebhookError::DeliveryFailed {
+            attempts,
+            status_code,
+            message,
+            ..
+        } => {
+            assert_eq!(status_code, Some(302), "unexpected delivery error message: {message}");
+            assert_eq!(attempts, 1, "3xx redirects must not be retried");
+        }
+        other => panic!("expected DeliveryFailed(302), got {other:?}"),
+    }
+    let _ = server.await;
+}
+
+/// `TM-15`: Streamable HTTP `/mcp` blocks DNS rebinding and cross-origin attacks via fail-closed
+/// `Origin` and `Host` validation (including duplicate & malformed headers).
+#[laravel::test]
+async fn tm15_mcp_http_blocks_dns_rebinding_origin_and_host_spoofing() -> laravel::Result<()> {
+    let dir = build_security_workspace();
+    let app = security_app(dir.path());
+
+    app.scope(async || {
+        let (pat, _) = insert_pat("origin-agent", json!(["mcp:read"]), false, false, false).await;
+        let init_body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "evil", "version": "1.0" }
+            }
+        });
+
+        // Disallowed Origin -> 403
+        let bad_origin = app
+            .post("/mcp")
+            .header("host", "localhost:8000")
+            .header("origin", "https://evil.attacker.test")
+            .header("authorization", format!("Bearer {pat}"))
+            .header("accept", "application/json, text/event-stream")
+            .json(init_body.clone())
+            .await;
+        bad_origin.assert_forbidden();
+
+        // Null Origin -> 403
+        let null_origin = app
+            .post("/mcp")
+            .header("host", "localhost:8000")
+            .header("origin", "null")
+            .header("authorization", format!("Bearer {pat}"))
+            .header("accept", "application/json, text/event-stream")
+            .json(init_body.clone())
+            .await;
+        null_origin.assert_forbidden();
+
+        // Disallowed Host (DNS rebinding) -> 403
+        let bad_host = app
+            .post("/mcp")
+            .header("host", "rebind.attacker.test:8000")
+            .header("authorization", format!("Bearer {pat}"))
+            .header("accept", "application/json, text/event-stream")
+            .json(init_body.clone())
+            .await;
+        bad_host.assert_forbidden();
+
+        // Malformed Host -> 400
+        let malformed_host = app
+            .post("/mcp")
+            .header("host", "bad host/path")
+            .header("authorization", format!("Bearer {pat}"))
+            .header("accept", "application/json, text/event-stream")
+            .json(init_body)
+            .await;
+        malformed_host.assert_bad_request();
+
+        Ok(())
+    })
+    .await
+}
+
+/// `TM-16`: Cross-site mutations against `/cp/*` and `/broadcasting/auth` without a valid CSRF
+/// token are rejected with HTTP `419`, while supplying the session's `X-CSRF-TOKEN` succeeds.
+#[laravel::test]
+async fn tm16_csrf_rejects_cross_site_cp_and_broadcasting_mutations_with_419()
+-> laravel::Result<()> {
+    let dir = build_security_workspace();
+    let app = security_app(dir.path());
+
+    app.scope(async || {
+        let admin = create!(User {
+            name: "Theo Brennan",
+            email: "theo@fieldnotes.dev",
+            password: "CsrfAdminPassword2026!",
+            is_super_admin: true,
+        })
+        .await?;
+
+        let login_page = app.get("/cp/login").await;
+        login_page.assert_ok();
+
+        let login_resp = app
+            .post("/cp/login")
+            .with_cookies_from(&login_page)
+            .form([
+                ("email", admin.email.as_str()),
+                ("password", "CsrfAdminPassword2026!"),
+            ])
+            .await;
+        login_resp.assert_redirect();
+
+        // 1. Cross-site POST /cp/assets/folders without CSRF token -> 419
+        let csrf_folder = app
+            .post("/cp/assets/folders")
+            .with_cookies_from(&login_resp)
+            .header("sec-fetch-site", "cross-site")
+            .header("accept", "application/json")
+            .json(json!({ "name": "csrf-folder" }))
+            .await;
+        assert_eq!(csrf_folder.status(), 419);
+
+        // 2. Cross-site POST /cp/collections/articles without CSRF token -> 419
+        let csrf_entry = app
+            .post("/cp/collections/articles")
+            .with_cookies_from(&login_resp)
+            .header("sec-fetch-site", "cross-site")
+            .header("accept", "application/json")
+            .json(json!({
+                "slug": "csrf-article",
+                "status": "draft",
+                "data": { "title": "CSRF Attempt" }
+            }))
+            .await;
+        assert_eq!(csrf_entry.status(), 419);
+
+        // 3. Cross-site POST /cp/git/commit without CSRF token -> 419
+        let csrf_git = app
+            .post("/cp/git/commit")
+            .with_cookies_from(&login_resp)
+            .header("sec-fetch-site", "cross-site")
+            .header("accept", "application/json")
+            .json(json!({ "message": "csrf", "paths": ["content/collections/articles/welcome.md"] }))
+            .await;
+        assert_eq!(csrf_git.status(), 419);
+
+        // 4. Cross-site POST /broadcasting/auth without CSRF token -> 419
+        let csrf_broadcast = app
+            .post("/broadcasting/auth")
+            .with_cookies_from(&login_resp)
+            .header("sec-fetch-site", "cross-site")
+            .json(json!({
+                "socket_id": TEST_SOCKET_ID,
+                "channel_name": "private-cp.ai.inbox"
+            }))
+            .await;
+        assert_eq!(csrf_broadcast.status(), 419);
+
+        // 5. Same request WITH valid X-CSRF-TOKEN succeeds!
+        let csrf_token = login_resp
+            .cookie("XSRF-TOKEN")
+            .expect("login sets XSRF-TOKEN cookie");
+        let valid_folder = app
+            .post("/cp/assets/folders")
+            .with_cookies_from(&login_resp)
+            .header("sec-fetch-site", "cross-site")
+            .header("x-csrf-token", &csrf_token)
+            .header("accept", "application/json")
+            .json(json!({ "name": "legit-folder" }))
+            .await;
+        valid_folder.assert_status(201);
+
+        Ok(())
+    })
+    .await
+}
+
+/// `TM-17`: Baseline security headers (`X-Content-Type-Options`, `Referrer-Policy`,
+/// `X-Frame-Options`, `Permissions-Policy`) and strict per-request rotating nonce-based CSP
+/// aligned with `resources/views/app.html`, without clobbering `/cp/preview/{token}`,
+/// `/cp/favicon.svg`, `/img/*`, or adding session/Inertia overhead to public routes.
+#[laravel::test]
+async fn tm17_security_headers_and_rotating_csp_nonce_enforced_across_routes()
+-> laravel::Result<()> {
+    let dir = build_security_workspace();
+    let app = security_app(dir.path());
+
+    // Seed a user so `/cp/login` renders 200 OK (rather than first-run redirect to `/cp/setup`).
+    let admin = app
+        .scope(async || {
+            create!(User {
+                name: "Theo Brennan",
+                email: "theo@fieldnotes.dev",
+                password: "PreviewHeaderPass2026!",
+                is_super_admin: true,
+            })
+            .await
+        })
+        .await?;
+
+    // 1. Control Panel HTML page (`/cp/login`) emits strict nonce CSP matching app.html tags
+    let cp1 = app.get("/cp/login").await;
+    cp1.assert_ok();
+    assert_eq!(cp1.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(cp1.header("referrer-policy"), Some(DEFAULT_REFERRER_POLICY));
+    assert_eq!(cp1.header("x-frame-options"), Some("SAMEORIGIN"));
+    assert_eq!(cp1.header("permissions-policy"), Some(DEFAULT_PERMISSIONS_POLICY));
+
+    let csp1 = cp1
+        .header("content-security-policy")
+        .expect("CP HTML response must include Content-Security-Policy");
+    let nonce1 = extract_csp_nonce(csp1);
+    assert!(nonce1.len() >= 20, "nonce must have >=128 bits entropy");
+    assert!(csp1.contains("default-src 'self'"));
+    assert!(csp1.contains(&format!("script-src 'self' 'nonce-{nonce1}';")));
+    assert!(!csp1.contains("'unsafe-eval'"));
+    assert!(csp1.contains("connect-src 'self' ws://127.0.0.1:8080;"));
+    assert!(csp1.contains("img-src 'self' data: blob:"));
+    assert!(csp1.contains("frame-src 'self'"));
+    assert!(csp1.contains("frame-ancestors 'self'"));
+    assert!(csp1.contains("object-src 'none'"));
+    assert!(csp1.contains("base-uri 'self'"));
+    assert!(csp1.contains("form-action 'self'"));
+
+    let html1 = cp1.text();
+    assert!(
+        html1.contains(&format!(r#"<meta name="csp-nonce" content="{nonce1}" />"#)),
+        "app.html meta csp-nonce must match CSP header nonce"
+    );
+    assert!(
+        html1.contains(&format!(r#"<script nonce="{nonce1}">"#)),
+        "inline theme script must carry matching CSP nonce"
+    );
+    assert!(
+        html1.contains(&format!(r#"<style id="stoke-brand-accent" nonce="{nonce1}">"#)),
+        "custom brand accent <style> must carry matching CSP nonce"
+    );
+
+    // 2. Second CP visit MUST rotate the CSP nonce
+    let cp2 = app.get("/cp/login").await;
+    cp2.assert_ok();
+    let nonce2 = extract_csp_nonce(cp2.header("content-security-policy").unwrap());
+    assert_ne!(nonce1, nonce2, "CSP nonce must rotate on every request");
+
+    // 3. `/cp/favicon.svg` preserves its strict sandbox CSP + gains baseline headers
+    let fav = app.get("/cp/favicon.svg").await;
+    fav.assert_ok();
+    assert_eq!(
+        fav.header("content-security-policy"),
+        Some("default-src 'none'; style-src 'unsafe-inline'; sandbox")
+    );
+    assert_eq!(fav.header("permissions-policy"), Some(DEFAULT_PERMISSIONS_POLICY));
+
+    // 4. `/cp/preview/{token}` preserves `PREVIEW_CSP_HEADER` (`frame-ancestors 'self'`) &
+    //    `Referrer-Policy: same-origin` (no clobbering)
+    app.scope(async || {
+        let login_page = app.get("/cp/login").await;
+        let login_resp = app
+            .post("/cp/login")
+            .with_cookies_from(&login_page)
+            .form([
+                ("email", admin.email.as_str()),
+                ("password", "PreviewHeaderPass2026!"),
+            ])
+            .await;
+        let csrf = login_resp.cookie("XSRF-TOKEN").unwrap();
+
+        let mint = app
+            .post("/cp/preview/session")
+            .with_cookies_from(&login_resp)
+            .header("x-csrf-token", &csrf)
+            .header("accept", "application/json")
+            .json(json!({
+                "collection": "articles",
+                "entryId": ARTICLE_PUB_ID,
+                "site": "default",
+                "slug": "welcome",
+                "data": { "title": "Preview Title" }
+            }))
+            .await;
+        mint.assert_ok();
+        let token = mint.json()["token"].as_str().unwrap().to_owned();
+
+        let prev = app
+            .get(format!("/cp/preview/{token}"))
+            .with_cookies_from(&login_resp)
+            .await;
+        prev.assert_ok();
+        let prev_csp = prev.header("content-security-policy").unwrap();
+        assert!(prev_csp.contains("frame-ancestors 'self'"));
+        assert!(prev_csp.contains("form-action 'none'"));
+        assert!(!prev_csp.contains("'nonce-"));
+        assert_eq!(prev.header("referrer-policy"), Some("same-origin"));
+        assert_eq!(prev.header("permissions-policy"), Some(DEFAULT_PERMISSIONS_POLICY));
+        Ok::<(), laravel::Error>(())
+    })
+    .await?;
+
+    // 5. Public zero-JS route gets baseline headers with ZERO session cookies and ZERO Inertia
+    let pub_resp = app.get("/articles/welcome").await;
+    pub_resp.assert_ok();
+    assert_eq!(pub_resp.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(pub_resp.header("referrer-policy"), Some(DEFAULT_REFERRER_POLICY));
+    assert_eq!(pub_resp.header("x-frame-options"), Some("SAMEORIGIN"));
+    assert_eq!(pub_resp.header("permissions-policy"), Some(DEFAULT_PERMISSIONS_POLICY));
+    assert!(
+        pub_resp.header("set-cookie").is_none(),
+        "public stateless route MUST NOT emit Set-Cookie"
+    );
+    assert!(
+        pub_resp.header("x-inertia").is_none(),
+        "public stateless route MUST NOT invoke Inertia"
+    );
+
+    // 6. Content API `/api/v1/content/*` and `/img/*` get baseline headers without clobbering cache headers
+    let api_resp = app.get("/api/v1/content/collections/articles").await;
+    api_resp.assert_ok();
+    assert_eq!(api_resp.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(api_resp.header("permissions-policy"), Some(DEFAULT_PERMISSIONS_POLICY));
+    assert!(api_resp.header("set-cookie").is_none());
+
+    let img_resp = app.get("/img/thumb/images/hero.png").await;
+    img_resp.assert_ok();
+    assert_eq!(img_resp.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(img_resp.header("permissions-policy"), Some(DEFAULT_PERMISSIONS_POLICY));
+    assert_eq!(
+        img_resp.header("cache-control"),
+        Some("public, max-age=31536000, immutable")
+    );
+    assert!(img_resp.header("set-cookie").is_none());
+
+    Ok(())
+}
+
+// ============================================================================
+// 4. Resource Exhaustion / DoS, Image Bombs, MIME Spoofing & HMAC Tampering
+// ============================================================================
+
+/// `TM-18`: YAML 1.2 alias/anchor billion-laughs bombs and deep nesting (>32 / >24 / >16) are
+/// rejected cleanly across all parsers (`serde-saphyr` budgets) without OOM or panic.
+#[test]
+fn tm18_yaml_alias_bombs_and_deep_nesting_rejected_without_oom() {
+    let billion_laughs = r#"a: &a ["lol", "lol", "lol", "lol", "lol", "lol", "lol", "lol", "lol"]
+b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a]
+c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b]
+d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c]
+e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d]
+f: &f [*e, *e, *e, *e, *e, *e, *e, *e, *e]
+g: &g [*f, *f, *f, *f, *f, *f, *f, *f, *f]
+"#;
+
+    let deep_nesting: String = format!("{}leaf{}", "[".repeat(48), "]".repeat(48));
+
+    // 1. Entry frontmatter parser
+    let fm_bomb = format!("---\n{billion_laughs}---\nBody\n");
+    assert!(parse_frontmatter(&fm_bomb).is_err());
+    let fm_deep = format!("---\ntitle: x\nnested: {deep_nesting}\n---\nBody\n");
+    assert!(parse_frontmatter(&fm_deep).is_err());
+
+    // 2. Blueprint YAML parser
+    assert!(Blueprint::from_yaml_str(billion_laughs).is_err());
+    assert!(Blueprint::from_yaml_str(&format!("handle: x\nsections: {deep_nesting}\n")).is_err());
+
+    // 3. Config YAML parser
+    assert!(StokeConfig::load_from_str(billion_laughs).is_err());
+    assert!(StokeConfig::load_from_str(&format!("sites: {deep_nesting}\n")).is_err());
+
+    // 4. Model YAML options (collections / taxonomies / navs / globals)
+    let model_bomb: Result<Value, _> =
+        serde_saphyr::from_str_with_options(billion_laughs, model_yaml_options());
+    assert!(model_bomb.is_err());
+    let model_deep: Result<Value, _> =
+        serde_saphyr::from_str_with_options(&format!("k: {deep_nesting}\n"), model_yaml_options());
+    assert!(model_deep.is_err());
+
+    // 5. Asset sidecar `.meta/*.yaml` parser
+    assert!(parse_sidecar_yaml(billion_laughs).is_err());
+    assert!(
+        parse_sidecar_yaml(&format!(
+            "mime_type: image/png\nbytes: 1\ncustom: {deep_nesting}\n"
+        ))
+        .is_err()
+    );
+}
+
+/// `TM-19`: Decompression / pixel-count bombs (`20000x20000` and `6000x5000` > 25MP) are rejected
+/// BEFORE pixel buffer decoding on BOTH `POST /cp/assets/upload` and `GET /img/thumb/*`.
+#[laravel::test]
+async fn tm19_image_pixel_bombs_rejected_before_decode_on_upload_and_transform()
+-> laravel::Result<()> {
+    let dir = build_security_workspace();
+    let huge_bomb = build_png_header_bomb(20_000, 20_000);
+    let area_bomb = build_png_header_bomb(6_000, 5_000); // within 8192x8192, but 30MP > 25MP cap!
+
+    // Place both bombs directly on disk to test `/img/*` pre-decode rejection too
+    let assets_dir = dir.path().join("storage/app/public/assets/images");
+    fs::write(assets_dir.join("huge-bomb.png"), &huge_bomb).unwrap();
+    fs::write(assets_dir.join("area-bomb.png"), &area_bomb).unwrap();
+
+    let app = security_app(dir.path());
+
+    // 1. `/img/thumb/*` rejects both bombs with 422 before allocating decoded pixels
+    app.get("/img/thumb/images/huge-bomb.png")
+        .await
+        .assert_unprocessable();
+    app.get("/img/thumb/images/area-bomb.png")
+        .await
+        .assert_unprocessable();
+
+    // 2. `POST /cp/assets/upload` rejects both bombs with 422
+    app.scope(async || {
+        let admin = create!(User {
+            name: "Theo Brennan",
+            email: "theo@fieldnotes.dev",
+            password: "BombAdminPassword2026!",
+            is_super_admin: true,
+        })
+        .await?;
+
+        for (name, bytes) in [("huge.png", huge_bomb), ("area.png", area_bomb)] {
+            let resp = app
+                .post("/cp/assets/upload")
+                .acting_as(&admin)
+                .header("accept", "application/json")
+                .attach("file", Attachment::from_data(bytes, name).mime("image/png"))
+                .await;
+            assert_eq!(
+                resp.status(),
+                422,
+                "pixel bomb `{name}` MUST be rejected with 422, got {}",
+                resp.status()
+            );
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// `TM-20`: MIME type spoofing (HTML script or ELF binary renamed to `.png`/`.jpg`) is rejected
+/// with HTTP `422` via strict magic-byte sniffing and writes zero files to disk.
+#[laravel::test]
+async fn tm20_mime_spoofing_uploads_rejected_with_422() -> laravel::Result<()> {
+    let dir = build_security_workspace();
+    let app = security_app(dir.path());
+
+    app.scope(async || {
+        let admin = create!(User {
+            name: "Theo Brennan",
+            email: "theo@fieldnotes.dev",
+            password: "MimeAdminPassword2026!",
+            is_super_admin: true,
+        })
+        .await?;
+
+        let html_payload = b"<!doctype html><html><body><script>alert(1)</script></body></html>".to_vec();
+        let elf_payload = b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+
+        for (filename, declared, bytes) in [
+            ("spoofed-html.png", "image/png", html_payload.clone()),
+            ("spoofed-octet.png", "application/octet-stream", html_payload),
+            ("spoofed-elf.jpg", "image/jpeg", elf_payload),
+        ] {
+            let resp = app
+                .post("/cp/assets/upload")
+                .acting_as(&admin)
+                .header("accept", "application/json")
+                .attach("file", Attachment::from_data(bytes, filename).mime(declared))
+                .await;
+            assert_eq!(
+                resp.status(),
+                422,
+                "spoofed upload `{filename}` ({declared}) MUST be rejected with 422, got {}",
+                resp.status()
+            );
+            assert!(
+                !dir.path()
+                    .join("storage/app/public/assets")
+                    .join(filename)
+                    .exists(),
+                "rejected spoofed file `{filename}` must not be written to disk"
+            );
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// `TM-21`: `/img/custom/{*path}` HMAC-SHA256 rejects missing signatures, tampered params,
+/// swapped asset paths, invalid hex signatures, unknown params, and duplicate params.
+#[laravel::test]
+async fn tm21_img_custom_hmac_rejects_missing_tampered_swapped_and_duplicate_params()
+-> laravel::Result<()> {
+    let dir = build_security_workspace();
+    // Add a second valid PNG so path-swap tampering hits an existing image.
+    fs::write(
+        dir.path().join("storage/app/public/assets/images/other.png"),
+        build_solid_png(48, 48, [10, 10, 10]),
+    )
+    .unwrap();
+
+    let app = security_app(dir.path());
+    let params = TransformParams {
+        w: Some(40),
+        h: Some(30),
+        fit: MediaFit::Cover,
+        fm: OutputFormat::Webp,
+        q: 80,
+        focal: Some([0.5, 0.5]),
+    };
+    let signed = signed_custom_url(TEST_MEDIA_SIGNING_KEY.as_bytes(), "images/hero.png", &params);
+
+    // Baseline valid signed URL succeeds
+    app.get(&signed).await.assert_ok();
+
+    // Missing signature -> 403
+    app.get("/img/custom/images/hero.png?w=40&h=30&fit=cover&fm=webp&q=80")
+        .await
+        .assert_forbidden();
+
+    // Tampered width -> 403
+    app.get(signed.replace("w=40", "w=41"))
+        .await
+        .assert_forbidden();
+
+    // Swapped target path keeping original signature -> 403
+    app.get(signed.replace("images/hero.png", "images/other.png"))
+        .await
+        .assert_forbidden();
+
+    // Invalid hex signature -> 403
+    app.get("/img/custom/images/hero.png?w=40&h=30&fit=cover&fm=webp&q=80&s=zzzzzz")
+        .await
+        .assert_forbidden();
+
+    // Unknown query param -> 400
+    app.get(format!("{signed}&evil=1"))
+        .await
+        .assert_bad_request();
+
+    // Duplicate query param -> 400
+    app.get(format!("{signed}&w=50"))
+        .await
+        .assert_bad_request();
+
+    Ok(())
+}
+
+// ============================================================================
+// 5. AuthN/AuthZ, Session Isolation, Draft Isolation & Git Safety
+// ============================================================================
+
+/// `TM-22`: Streamable HTTP `/mcp` rejects missing auth, non-Bearer schemes, unknown PATs,
+/// expired PATs, revoked PATs (`401`), and cross-token `Mcp-Session-Id` hijacking (`403`).
+#[laravel::test]
+async fn tm22_mcp_auth_rejects_expired_revoked_tokens_and_session_hijack() -> laravel::Result<()> {
+    let dir = build_security_workspace();
+    let app = security_app(dir.path());
+
+    app.scope(async || {
+        let (active_a, _) = insert_pat("agent-a", json!(["mcp:read"]), false, false, false).await;
+        let (active_b, _) = insert_pat("agent-b", json!(["mcp:read"]), false, false, false).await;
+        let (expired_pat, _) =
+            insert_pat("expired-agent", json!(["mcp:read"]), false, false, true).await;
+        let (revoked_pat, _) =
+            insert_pat("revoked-agent", json!(["mcp:read"]), false, true, false).await;
+
+        let init_body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "sec", "version": "1.0" }
+            }
+        });
+
+        // Missing Authorization -> 401
+        app.post("/mcp")
+            .header("host", "localhost:8000")
+            .header("accept", "application/json, text/event-stream")
+            .json(init_body.clone())
+            .await
+            .assert_unauthorized();
+
+        // Non-Bearer auth, forged token, expired token, revoked token -> 401
+        for auth_header in [
+            "Basic dXNlcjpwYXNz".to_owned(),
+            "Bearer stoke_live_forged_token_that_does_not_exist_12345".to_owned(),
+            format!("Bearer {expired_pat}"),
+            format!("Bearer {revoked_pat}"),
+        ] {
+            let resp = app
+                .post("/mcp")
+                .header("host", "localhost:8000")
+                .header("authorization", auth_header)
+                .header("accept", "application/json, text/event-stream")
+                .json(init_body.clone())
+                .await;
+            resp.assert_unauthorized();
+            assert!(resp.header("www-authenticate").is_some());
+        }
+
+        // Cross-token Mcp-Session-Id hijack -> 403 SESSION_OWNER_MISMATCH
+        let sid_a = mcp_initialize(&app, &active_a).await;
+        let hijack = app
+            .post("/mcp")
+            .json(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/list",
+                "params": {}
+            }))
+            .header("host", "localhost:8000")
+            .header("origin", "http://localhost:8000")
+            .header("authorization", format!("Bearer {active_b}"))
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-session-id", &sid_a)
+            .await;
+        hijack.assert_forbidden();
+        assert_eq!(hijack.json()["error"]["code"], "SESSION_OWNER_MISMATCH");
+
+        Ok(())
+    })
+    .await
+}
+
+/// `TM-23`: MCP enforces least-privilege scopes (`mcp:read` blocked from writes/schema) and
+/// downgrades `published` writes to `in_review` when `mcp:publish` is missing OR `draft_only` is set.
+#[laravel::test]
+async fn tm23_mcp_enforces_scope_escalation_and_draft_only_policy_downgrade() -> laravel::Result<()>
+{
+    let dir = build_security_workspace();
+    let app = security_app(dir.path());
+
+    app.scope(async || {
+        // 1. Read-only PAT cannot invoke write or schema tools.
+        let (read_pat, _) = insert_pat("read-only", json!(["mcp:read"]), false, false, false).await;
+        let read_sid = mcp_initialize(&app, &read_pat).await;
+
+        let escalate_write = mcp_rpc(
+            &app,
+            &read_pat,
+            &read_sid,
+            10,
+            "tools/call",
+            json!({
+                "name": "upsert_entry",
+                "arguments": {
+                    "collection": "articles",
+                    "slug": "escalated",
+                    "status": "draft",
+                    "data": { "title": "Should Fail" }
+                }
+            }),
+        )
+        .await;
+        assert!(
+            escalate_write.to_string().contains("UNAUTHORIZED_SCOPE"),
+            "mcp:read PAT MUST fail with UNAUTHORIZED_SCOPE on upsert_entry: {escalate_write}"
+        );
+        assert!(!dir
+            .path()
+            .join("content/collections/articles/escalated.md")
+            .exists());
+
+        let escalate_schema = mcp_rpc(
+            &app,
+            &read_pat,
+            &read_sid,
+            11,
+            "tools/call",
+            json!({
+                "name": "scaffold_template",
+                "arguments": {
+                    "template_path": "articles/escalated.html",
+                    "content": "<p>nope</p>"
+                }
+            }),
+        )
+        .await;
+        assert!(
+            escalate_schema.to_string().contains("UNAUTHORIZED_SCOPE"),
+            "mcp:read PAT MUST fail with UNAUTHORIZED_SCOPE on scaffold_template: {escalate_schema}"
+        );
+
+        // 2. Write PAT without `mcp:publish` attempting `published` is downgraded to `in_review`.
+        let (write_pat, _) =
+            insert_pat("writer-no-pub", json!(["mcp:read", "mcp:write"]), false, false, false)
+                .await;
+        let write_sid = mcp_initialize(&app, &write_pat).await;
+
+        let downgrade_res = mcp_rpc(
+            &app,
+            &write_pat,
+            &write_sid,
+            12,
+            "tools/call",
+            json!({
+                "name": "upsert_entry",
+                "arguments": {
+                    "collection": "articles",
+                    "slug": "agent-no-publish",
+                    "status": "published",
+                    "data": { "title": "Agent Draft Downgrade" }
+                }
+            }),
+        )
+        .await;
+        let text_payload = downgrade_res["result"]["content"][0]["text"]
+            .as_str()
+            .expect("tool text result");
+        let parsed: Value = serde_json::from_str(text_payload).expect("valid tool JSON");
+        assert_eq!(parsed["policy_downgraded_to_draft"], json!(true));
+        assert_eq!(parsed["status"], json!("in_review"));
+
+        // EditorialReview row was recorded in SQLite.
+        let reviews = EditorialReview::query()
+            .filter(EditorialReview::entry_id.eq(parsed["id"].as_str().unwrap()))
+            .get()
+            .await?;
+        assert!(!reviews.is_empty(), "downgraded write must create EditorialReview");
+
+        // 3. Full-scope PAT with `draft_only = true` ALSO downgrades `published` to `in_review`.
+        let (draft_only_pat, _) = insert_pat(
+            "draft-only-agent",
+            json!(["mcp:read", "mcp:write", "mcp:publish"]),
+            true,
+            false,
+            false,
+        )
+        .await;
+        let do_sid = mcp_initialize(&app, &draft_only_pat).await;
+        let do_res = mcp_rpc(
+            &app,
+            &draft_only_pat,
+            &do_sid,
+            13,
+            "tools/call",
+            json!({
+                "name": "upsert_entry",
+                "arguments": {
+                    "collection": "articles",
+                    "slug": "agent-draft-only",
+                    "status": "published",
+                    "data": { "title": "Draft Only Policy" }
+                }
+            }),
+        )
+        .await;
+        let do_parsed: Value =
+            serde_json::from_str(do_res["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(do_parsed["policy_downgraded_to_draft"], json!(true));
+        assert_eq!(do_parsed["status"], json!("in_review"));
+
+        Ok(())
+    })
+    .await
+}
+
+/// `TM-24`: Reverb channel auth blocks cross-user (even super-admin) and cross-session
+/// eavesdropping on `private-cp.preview.{token}` and unauthorized `presence-cp.entry.*` joins,
+/// while omitting sensitive user fields from presence payloads.
+#[laravel::test]
+async fn tm24_reverb_channel_auth_blocks_cross_user_and_cross_session_eavesdropping()
+-> laravel::Result<()> {
+    let dir = build_security_workspace();
+    let app = security_app(dir.path());
+
+    app.scope(async || {
+        let super_admin = create!(User {
+            name: "Theo Brennan",
+            email: "theo@fieldnotes.dev",
+            password: "SuperAdminPass2026!",
+            is_super_admin: true,
+        })
+        .await?;
+
+        let editor = create!(User {
+            name: "Elena Vance",
+            email: "elena@fieldnotes.dev",
+            password: "EditorPassword2026!",
+            is_super_admin: false,
+        })
+        .await?;
+        let editor_role = create!(Role {
+            handle: "articles_editor",
+            title: "Articles Editor",
+            permissions: json!(["entries.view:articles", "entries.edit:articles"]),
+        })
+        .await?;
+        assign_role(&editor, &editor_role).await?;
+
+        let powerless = create!(User {
+            name: "Powerless User",
+            email: "guest@fieldnotes.dev",
+            password: "GuestPassword2026!",
+            is_super_admin: false,
+        })
+        .await?;
+
+        // Elena logs into Browser Session A and mints a preview session.
+        let login_page_a = app.get("/cp/login").await;
+        let session_a = app
+            .post("/cp/login")
+            .with_cookies_from(&login_page_a)
+            .form([("email", editor.email.as_str()), ("password", "EditorPassword2026!")])
+            .await;
+        session_a.assert_redirect();
+        let csrf_a = session_a.cookie("XSRF-TOKEN").unwrap();
+
+        let mint = app
+            .post("/cp/preview/session")
+            .with_cookies_from(&session_a)
+            .header("x-csrf-token", &csrf_a)
+            .header("accept", "application/json")
+            .json(json!({
+                "collection": "articles",
+                "entryId": ARTICLE_PUB_ID,
+                "site": "default",
+                "slug": "welcome",
+                "data": { "title": "Elena Private Draft" }
+            }))
+            .await;
+        mint.assert_ok();
+        let token = mint.json()["token"].as_str().unwrap().to_owned();
+        let preview_channel = format!("private-cp.preview.{token}");
+
+        // Session A can authorize its own preview channel.
+        app.post("/broadcasting/auth")
+            .with_cookies_from(&session_a)
+            .header("x-csrf-token", &csrf_a)
+            .json(json!({ "socket_id": TEST_SOCKET_ID, "channel_name": preview_channel }))
+            .await
+            .assert_ok();
+
+        // Super-admin (different user) CANNOT eavesdrop on Elena's preview channel or HTML!
+        app.post("/broadcasting/auth")
+            .acting_as(&super_admin)
+            .json(json!({ "socket_id": TEST_SOCKET_ID, "channel_name": preview_channel }))
+            .await
+            .assert_forbidden();
+        app.get(format!("/cp/preview/{token}"))
+            .acting_as(&super_admin)
+            .await
+            .assert_forbidden();
+
+        // Elena's SECOND distinct login session (Session B) CANNOT hijack Session A's preview!
+        let login_page_b = app.get("/cp/login").await;
+        let session_b = app
+            .post("/cp/login")
+            .with_cookies_from(&login_page_b)
+            .form([("email", editor.email.as_str()), ("password", "EditorPassword2026!")])
+            .await;
+        session_b.assert_redirect();
+        let csrf_b = session_b.cookie("XSRF-TOKEN").unwrap();
+
+        app.post("/broadcasting/auth")
+            .with_cookies_from(&session_b)
+            .header("x-csrf-token", &csrf_b)
+            .json(json!({ "socket_id": TEST_SOCKET_ID, "channel_name": preview_channel }))
+            .await
+            .assert_forbidden();
+
+        // Presence channel blocks powerless users and omits credentials for authorized editors.
+        let presence_channel = format!("presence-cp.entry.articles.{ARTICLE_PUB_ID}");
+        app.post("/broadcasting/auth")
+            .acting_as(&powerless)
+            .json(json!({ "socket_id": TEST_SOCKET_ID, "channel_name": presence_channel }))
+            .await
+            .assert_forbidden();
+
+        let presence_ok = app
+            .post("/broadcasting/auth")
+            .acting_as(&editor)
+            .json(json!({ "socket_id": TEST_SOCKET_ID, "channel_name": presence_channel }))
+            .await;
+        presence_ok.assert_ok();
+        let raw_presence = presence_ok.text();
+        assert!(!raw_presence.contains("password"));
+        assert!(!raw_presence.contains("remember_token"));
+
+        Ok(())
+    })
+    .await
+}
+
+/// `TM-25`: Control Panel enforces RBAC across entries/blueprints/git, blocks cross-collection
+/// IDOR, and rejects stale/conflicting `If-Match` ETags with `409 Conflict` without modifying disk.
+#[laravel::test]
+async fn tm25_cp_rbac_cross_collection_idor_and_stale_etag_enforced() -> laravel::Result<()> {
+    let dir = build_security_workspace();
+    let app = security_app(dir.path());
+
+    app.scope(async || {
+        let viewer = create!(User {
+            name: "Viewer Only",
+            email: "viewer@fieldnotes.dev",
+            password: "ViewerPassword2026!",
+            is_super_admin: false,
+        })
+        .await?;
+        let viewer_role = create!(Role {
+            handle: "viewer",
+            title: "Viewer",
+            permissions: json!(["entries.view:articles"]),
+        })
+        .await?;
+        assign_role(&viewer, &viewer_role).await?;
+
+        let editor = create!(User {
+            name: "Editor User",
+            email: "editor@fieldnotes.dev",
+            password: "EditorPassword2026!",
+            is_super_admin: false,
+        })
+        .await?;
+        let editor_role = create!(Role {
+            handle: "editor",
+            title: "Editor",
+            permissions: json!(["entries.view", "entries.edit", "entries.publish"]),
+        })
+        .await?;
+        assign_role(&editor, &editor_role).await?;
+
+        // 1. Viewer blocked from create, edit, delete, blueprints, and git commit.
+        app.post("/cp/collections/articles")
+            .acting_as(&viewer)
+            .header("accept", "application/json")
+            .json(json!({ "slug": "nope", "status": "draft", "data": { "title": "Nope" } }))
+            .await
+            .assert_forbidden();
+
+        app.put(format!("/cp/collections/articles/entries/{ARTICLE_PUB_ID}"))
+            .acting_as(&viewer)
+            .header("accept", "application/json")
+            .json(json!({ "slug": "welcome", "status": "published", "data": { "title": "Hacked" } }))
+            .await
+            .assert_forbidden();
+
+        app.delete(format!("/cp/collections/articles/entries/{ARTICLE_PUB_ID}"))
+            .acting_as(&viewer)
+            .header("accept", "application/json")
+            .await
+            .assert_forbidden();
+
+        app.post("/cp/blueprints")
+            .acting_as(&viewer)
+            .header("accept", "application/json")
+            .json(json!({ "handle": "x", "namespace": "globals", "title": "X" }))
+            .await
+            .assert_forbidden();
+
+        app.post("/cp/git/commit")
+            .acting_as(&viewer)
+            .header("accept", "application/json")
+            .json(json!({ "message": "hack", "paths": ["content/collections/articles/welcome.md"] }))
+            .await
+            .assert_forbidden();
+
+        // 2. Cross-collection IDOR (`articles` entry ID queried under `pages` collection) -> 404
+        app.get(format!("/cp/collections/pages/entries/{ARTICLE_PUB_ID}"))
+            .acting_as(&editor)
+            .header("accept", "application/json")
+            .await
+            .assert_not_found();
+
+        // 3. Stale ETag rejected with 409 Conflict without modifying disk
+        let article_path = dir.path().join("content/collections/articles/welcome.md");
+        let before_disk = fs::read_to_string(&article_path).unwrap();
+
+        let stale_put = app
+            .put(format!("/cp/collections/articles/entries/{ARTICLE_PUB_ID}"))
+            .acting_as(&editor)
+            .header("accept", "application/json")
+            .header("if-match", "\"0000000000000000000000000000000000000000000000000000000000000000\"")
+            .json(json!({
+                "slug": "welcome",
+                "status": "published",
+                "blueprint": "collections/articles/article",
+                "data": { "title": "Should Not Overwrite" }
+            }))
+            .await;
+        stale_put.assert_status(409);
+        assert_eq!(stale_put.json()["error"], "etag_mismatch");
+        assert_eq!(fs::read_to_string(&article_path).unwrap(), before_disk);
+
+        Ok(())
+    })
+    .await
+}
+
+/// `TM-26`: Draft, `in_review`, and future-scheduled entries are completely isolated from public
+/// HTML delivery, public Content API, `/sitemap.xml`, `/rss/articles.xml`, and static HTML cache.
+#[laravel::test]
+async fn tm26_draft_and_scheduled_entries_isolated_from_public_api_seo_and_cache()
+-> laravel::Result<()> {
+    let dir = build_security_workspace();
+    let app = security_app(dir.path());
+
+    // 1. Public HTML routes return 404 for draft, in_review, and future-scheduled entries
+    for hidden_uri in [
+        "/articles/secret-draft",
+        "/articles/pending-review",
+        "/articles/future-release",
+    ] {
+        let resp = app.get(hidden_uri).await;
+        resp.assert_not_found();
+        let body = resp.text();
+        assert!(!body.contains("CANARY_TITLE"));
+        assert!(!body.contains("CONFIDENTIAL_"));
+    }
+
+    // 2. Public Content API list and single-entry endpoints never leak unpublished entries
+    let list_resp = app.get("/api/v1/content/collections/articles").await;
+    list_resp.assert_ok();
+    let list_text = list_resp.text();
+    assert!(list_text.contains("Welcome Published Article"));
+    assert!(!list_text.contains("SECRET_DRAFT_CANARY_TITLE"));
+    assert!(!list_text.contains("SECRET_REVIEW_CANARY_TITLE"));
+    assert!(!list_text.contains("SECRET_FUTURE_CANARY_TITLE"));
+
+    for hidden_slug in ["secret-draft", "pending-review", "future-release"] {
+        app.get(format!("/api/v1/content/collections/articles/{hidden_slug}"))
+            .await
+            .assert_not_found();
+    }
+
+    // 3. `/sitemap.xml` and `/rss/articles.xml` omit all non-published/future entries
+    let sitemap = app.get("/sitemap.xml").await;
+    sitemap.assert_ok();
+    let sm_xml = sitemap.text();
+    assert!(sm_xml.contains("/articles/welcome"));
+    assert!(!sm_xml.contains("secret-draft"));
+    assert!(!sm_xml.contains("pending-review"));
+    assert!(!sm_xml.contains("future-release"));
+
+    let rss = app.get("/rss/articles.xml").await;
+    rss.assert_ok();
+    let rss_xml = rss.text();
+    assert!(rss_xml.contains("Welcome Published Article"));
+    assert!(!rss_xml.contains("SECRET_DRAFT_CANARY_TITLE"));
+    assert!(!rss_xml.contains("SECRET_REVIEW_CANARY_TITLE"));
+    assert!(!rss_xml.contains("SECRET_FUTURE_CANARY_TITLE"));
+
+    // 4. Static HTML cache caches only published 200 responses, never 404/drafts
+    let pub1 = app.get("/articles/welcome").await;
+    pub1.assert_ok();
+    let pub2 = app.get("/articles/welcome").await;
+    pub2.assert_ok();
+    assert_eq!(pub2.header("x-cache"), Some("HIT"));
+
+    let draft_again = app.get("/articles/secret-draft").await;
+    draft_again.assert_not_found();
+    assert_ne!(draft_again.header("x-cache"), Some("HIT"));
+
+    Ok(())
+}
+
+/// `TM-27`: `GitService` and `/cp/git/commit` + `/cp/git/diff` enforce the flat-file allowlist and
+/// secret blocklist (`.env`, `.env.local`, `storage/stoke.sqlite`, `.git/config`, symlinks, `../`,
+/// `:(glob)*`, `-flag` paths).
+#[laravel::test]
+async fn tm27_git_staging_blocks_secrets_symlinks_pathspec_globs_and_flag_injection()
+-> laravel::Result<()> {
+    let dir = build_security_workspace();
+    let root = dir.path();
+
+    // Initialize a real Git repo in the temp workspace
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Stoke Test")
+            .env("GIT_AUTHOR_EMAIL", "test@fieldnotes.dev")
+            .env("GIT_COMMITTER_NAME", "Stoke Test")
+            .env("GIT_COMMITTER_EMAIL", "test@fieldnotes.dev")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.name", "Stoke Test"]);
+    run_git(&["config", "user.email", "test@fieldnotes.dev"]);
+    run_git(&["add", "config/stoke.yaml", "content/", "blueprints/", "templates/"]);
+    run_git(&["commit", "-m", "initial seed"]);
+
+    // Create secret / sensitive / adversarial files on disk
+    write_file(root, ".env.local", "SECRET=1\n");
+    write_file(root, "storage/stoke.sqlite", "SQLite format 3\0");
+    write_file(root, "content/collections/articles/.env", "NESTED_SECRET=1\n");
+    write_file(
+        root,
+        "content/collections/articles/welcome.md",
+        format!(
+            "---\nid: {ARTICLE_PUB_ID}\nblueprint: collections/articles/article\nslug: welcome\nstatus: published\npublished_at: 2026-12-10T10:00:00Z\nupdated_at: 2026-12-19T10:00:00Z\ntitle: Updated Safe Welcome\n---\nUpdated safe body.\n"
+        )
+        .as_str(),
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(
+            root.join(".env"),
+            root.join("content/collections/articles/symlink-env.md"),
+        )
+        .unwrap();
+    }
+
+    let git = GitService::new(root);
+    let author = GitAuthor::new("Theo Brennan", "theo@fieldnotes.dev");
+
+    let blocked_paths: &[&str] = &[
+        ".env",
+        ".env.local",
+        "storage/stoke.sqlite",
+        ".git/config",
+        "content/collections/articles/.env",
+        "../outside.md",
+        ":(glob)*",
+        ":(top).env",
+        "content/*.md",
+        "--all",
+        "-u",
+        "-A",
+    ];
+
+    for bad in blocked_paths {
+        assert!(
+            git.stage_and_commit(&[(*bad).to_owned()], "blocked", &author)
+                .await
+                .is_err(),
+            "GitService::stage_and_commit MUST reject `{bad}`"
+        );
+        assert!(
+            git.diff_file(bad).await.is_err(),
+            "GitService::diff_file MUST reject `{bad}`"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        assert!(
+            git.stage_and_commit(
+                &["content/collections/articles/symlink-env.md".to_owned()],
+                "symlink escape",
+                &author,
+            )
+            .await
+            .is_err(),
+            "GitService::stage_and_commit MUST reject symlink paths"
+        );
+    }
+
+    // Remove nested `.env` & symlink from `content/collections/articles/` before booting AppState
+    // (ContentStore loader itself also strictly refuses non-.md/.yaml files & escaping symlinks).
+    let _ = fs::remove_file(root.join("content/collections/articles/.env"));
+    let _ = fs::remove_file(root.join("content/collections/articles/symlink-env.md"));
+
+    // Verify HTTP `/cp/git/commit` & `/cp/git/diff` also reject blocked paths cleanly
+    let app = security_app(root);
+    app.scope(async || {
+        let admin = create!(User {
+            name: "Theo Brennan",
+            email: "theo@fieldnotes.dev",
+            password: "GitAdminPassword2026!",
+            is_super_admin: true,
+        })
+        .await?;
+
+        for bad in [".env", "storage/stoke.sqlite", ":(glob)*", "--all"] {
+            let commit_resp = app
+                .post("/cp/git/commit")
+                .acting_as(&admin)
+                .header("accept", "application/json")
+                .json(json!({ "message": "try leak", "paths": [bad] }))
+                .await;
+            assert!(
+                matches!(commit_resp.status().as_u16(), 400 | 422),
+                "POST /cp/git/commit MUST reject `{bad}`, got {}",
+                commit_resp.status()
+            );
+
+            let diff_resp = app
+                .get(format!("/cp/git/diff?path={bad}"))
+                .acting_as(&admin)
+                .header("accept", "application/json")
+                .await;
+            assert!(
+                matches!(diff_resp.status().as_u16(), 400 | 422),
+                "GET /cp/git/diff MUST reject `{bad}`, got {}",
+                diff_resp.status()
+            );
+        }
+
+        // Valid allowed content file commits cleanly!
+        let ok_commit = app
+            .post("/cp/git/commit")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({
+                "message": "content(articles): update welcome",
+                "paths": ["content/collections/articles/welcome.md"]
+            }))
+            .await;
+        ok_commit.assert_ok();
+
+        // Verify `.env` and `storage/stoke.sqlite` remain completely untracked
+        let ls_files = Command::new("git")
+            .current_dir(root)
+            .args(["ls-files"])
+            .output()
+            .unwrap();
+        let tracked = String::from_utf8_lossy(&ls_files.stdout);
+        assert!(!tracked.contains(".env"));
+        assert!(!tracked.contains("stoke.sqlite"));
+        assert!(!tracked.contains("symlink-env.md"));
+
+        Ok(())
+    })
+    .await
+}

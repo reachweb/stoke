@@ -32,6 +32,10 @@ use crate::seo::register_seo_function;
 /// Default MiniJinja VM recursion limit locked by `R2.1 §4.3`.
 pub const DEFAULT_RECURSION_LIMIT: usize = 64;
 
+/// Default MiniJinja VM instruction fuel cap (`R6.1 GAP-3`, `T6.1`) preventing runaway nested
+/// loops from exhausting CPU during public SSR, Live Preview, or MCP `render_route_preview`.
+pub const DEFAULT_TEMPLATE_FUEL: u64 = 1_000_000;
+
 /// Default template hot-reload filesystem debounce duration.
 pub const DEFAULT_WATCHER_DEBOUNCE: Duration = Duration::from_millis(100);
 
@@ -171,6 +175,8 @@ pub(crate) fn current_render_scope_site_url() -> Option<String> {
 pub struct TemplateEngineConfig {
     /// MiniJinja VM recursion limit (default `64` per `R2.1 §4.3`).
     pub recursion_limit: usize,
+    /// Optional MiniJinja VM fuel cap per render (default `Some(1_000_000)` per `R6.1 GAP-3`).
+    pub fuel: Option<u64>,
     /// Undefined variable policy (default [`UndefinedBehavior::Chainable`] for public runtime;
     /// switch to [`UndefinedBehavior::Strict`] or [`UndefinedBehavior::SemiStrict`] for `stoke validate`).
     pub undefined_behavior: UndefinedBehavior,
@@ -186,6 +192,7 @@ impl Default for TemplateEngineConfig {
     fn default() -> Self {
         Self {
             recursion_limit: DEFAULT_RECURSION_LIMIT,
+            fuel: Some(DEFAULT_TEMPLATE_FUEL),
             undefined_behavior: UndefinedBehavior::Chainable,
             strict_missing_blocks: false,
             debug_info: cfg!(debug_assertions),
@@ -200,6 +207,7 @@ impl TemplateEngineConfig {
     pub fn for_validation() -> Self {
         Self {
             recursion_limit: DEFAULT_RECURSION_LIMIT,
+            fuel: Some(DEFAULT_TEMPLATE_FUEL),
             undefined_behavior: UndefinedBehavior::Strict,
             strict_missing_blocks: true,
             debug_info: true,
@@ -211,6 +219,13 @@ impl TemplateEngineConfig {
     #[must_use]
     pub const fn with_recursion_limit(mut self, limit: usize) -> Self {
         self.recursion_limit = limit;
+        self
+    }
+
+    /// Sets the per-render MiniJinja VM fuel cap (`None` disables fuel tracking).
+    #[must_use]
+    pub const fn with_fuel(mut self, fuel: Option<u64>) -> Self {
+        self.fuel = fuel;
         self
     }
 
@@ -247,6 +262,7 @@ impl fmt::Debug for TemplateEngineConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TemplateEngineConfig")
             .field("recursion_limit", &self.recursion_limit)
+            .field("fuel", &self.fuel)
             .field("undefined_behavior", &self.undefined_behavior)
             .field("strict_missing_blocks", &self.strict_missing_blocks)
             .field("debug_info", &self.debug_info)
@@ -618,6 +634,7 @@ impl TemplateEngine {
 fn build_environment(templates_root: &Path, config: &TemplateEngineConfig) -> Environment<'static> {
     let mut env = Environment::new();
     env.set_recursion_limit(config.recursion_limit);
+    env.set_fuel(config.fuel);
     env.set_undefined_behavior(config.undefined_behavior);
     env.set_debug(config.debug_info);
 
@@ -1000,6 +1017,11 @@ fn minijinja_error_to_diagnostic(
                 "template_invalid_operation",
                 "Valid template operation and argument types",
                 "Verify the types and arguments passed to the expression, filter, or function.",
+            ),
+            MiniJinjaErrorKind::OutOfFuel => (
+                "template_out_of_fuel",
+                "Bounded template loop and expression work within VM fuel budget",
+                "Reduce nested loop iterations or paginate large collections before rendering.",
             ),
             _ => (
                 "template_error",

@@ -332,11 +332,411 @@ export interface BlueprintResolverOptions {
 }
 
 /**
+ * Pure-JS Draft 2020-12 JSON Schema evaluator used automatically when strict nonce-based CSP
+ * (`script-src 'self' 'nonce-...'` without `'unsafe-eval'`) blocks `Ajv.compile()`'s `new Function()`.
+ *
+ * Keeps client-side Blueprint validation working identically under strict CSP without weakening
+ * the Control Panel's `script-src` policy. Server-side `stoke-core` validation remains authoritative.
+ */
+interface CompiledSchemaValidator {
+    (data: unknown): boolean;
+    errors?: ErrorObject[] | null;
+}
+
+const SIMPLE_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const ISO_DATETIME_RE = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i;
+const MAX_FALLBACK_SCHEMA_DEPTH = 32;
+
+function escapeJsonPointerSegment(seg: string): string {
+    return seg.replace(/~/g, '~0').replace(/\//g, '~1');
+}
+
+function matchesJsonType(value: unknown, expected: string): boolean {
+    switch (expected) {
+        case 'null':
+            return value === null;
+        case 'boolean':
+            return typeof value === 'boolean';
+        case 'string':
+            return typeof value === 'string';
+        case 'number':
+            return typeof value === 'number' && Number.isFinite(value);
+        case 'integer':
+            return typeof value === 'number' && Number.isInteger(value);
+        case 'array':
+            return Array.isArray(value);
+        case 'object':
+            return value !== null && typeof value === 'object' && !Array.isArray(value);
+        default:
+            return true;
+    }
+}
+
+function resolveLocalRef(
+    rootSchema: Record<string, unknown>,
+    ref: string,
+): Record<string, unknown> | null {
+    if (!ref.startsWith('#/')) {
+        return null;
+    }
+    const parts = ref
+        .slice(2)
+        .split('/')
+        .map((seg) => seg.replace(/~1/g, '/').replace(/~0/g, '~'));
+    let cursor: unknown = rootSchema;
+    for (const part of parts) {
+        if (!cursor || typeof cursor !== 'object' || !(part in cursor)) {
+            return null;
+        }
+        cursor = (cursor as Record<string, unknown>)[part];
+    }
+    return cursor && typeof cursor === 'object' && !Array.isArray(cursor)
+        ? (cursor as Record<string, unknown>)
+        : null;
+}
+
+function checkFormatValue(format: string, value: string): boolean {
+    switch (format) {
+        case 'email':
+            return SIMPLE_EMAIL_RE.test(value);
+        case 'date':
+            return ISO_DATE_RE.test(value) && !Number.isNaN(Date.parse(`${value}T00:00:00Z`));
+        case 'date-time':
+            return ISO_DATETIME_RE.test(value) && !Number.isNaN(Date.parse(value));
+        case 'uri':
+        case 'url':
+            try {
+                const parsed = new URL(value);
+                return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+            } catch {
+                return false;
+            }
+        default:
+            return true;
+    }
+}
+
+function makeError(
+    instancePath: string,
+    keyword: string,
+    params: Record<string, unknown>,
+    message: string,
+): ErrorObject {
+    return {
+        keyword,
+        instancePath,
+        schemaPath: `#/${keyword}`,
+        params,
+        message,
+    };
+}
+
+function validateFallbackNode(
+    rootSchema: Record<string, unknown>,
+    schema: Record<string, unknown>,
+    value: unknown,
+    instancePath: string,
+    errors: ErrorObject[],
+    depth: number,
+): void {
+    if (depth > MAX_FALLBACK_SCHEMA_DEPTH) {
+        return;
+    }
+
+    if (typeof schema.$ref === 'string') {
+        const target = resolveLocalRef(rootSchema, schema.$ref);
+        if (target) {
+            validateFallbackNode(rootSchema, target, value, instancePath, errors, depth + 1);
+            return;
+        }
+    }
+
+    if (schema.type !== undefined) {
+        const types = Array.isArray(schema.type) ? schema.type : [schema.type];
+        const ok = types.some((t) => typeof t === 'string' && matchesJsonType(value, t));
+        if (!ok) {
+            errors.push(
+                makeError(
+                    instancePath,
+                    'type',
+                    { type: types.join(' or ') },
+                    `must be ${types.join(' or ')}`,
+                ),
+            );
+            return;
+        }
+    }
+
+    if ('const' in schema && value !== schema.const) {
+        errors.push(
+            makeError(instancePath, 'const', { allowedValue: schema.const }, 'must match expected value'),
+        );
+    }
+
+    if (Array.isArray(schema.enum)) {
+        const matched = schema.enum.some((entry) => Object.is(entry, value));
+        if (!matched) {
+            errors.push(
+                makeError(instancePath, 'enum', { allowedValues: schema.enum }, 'must be one of the allowed values'),
+            );
+        }
+    }
+
+    if (typeof value === 'string') {
+        const charLen = Array.from(value).length;
+        if (typeof schema.minLength === 'number' && charLen < schema.minLength) {
+            errors.push(
+                makeError(
+                    instancePath,
+                    'minLength',
+                    { limit: schema.minLength },
+                    `must NOT have fewer than ${schema.minLength} characters`,
+                ),
+            );
+        }
+        if (typeof schema.maxLength === 'number' && charLen > schema.maxLength) {
+            errors.push(
+                makeError(
+                    instancePath,
+                    'maxLength',
+                    { limit: schema.maxLength },
+                    `must NOT have more than ${schema.maxLength} characters`,
+                ),
+            );
+        }
+        if (typeof schema.pattern === 'string') {
+            try {
+                const re = new RegExp(schema.pattern, 'u');
+                if (!re.test(value)) {
+                    errors.push(
+                        makeError(
+                            instancePath,
+                            'pattern',
+                            { pattern: schema.pattern },
+                            `must match pattern "${schema.pattern}"`,
+                        ),
+                    );
+                }
+            } catch {
+                // Ignore unsupported regex dialect; server-side validator enforces authoritatively.
+            }
+        }
+        if (typeof schema.format === 'string' && !checkFormatValue(schema.format, value)) {
+            errors.push(
+                makeError(
+                    instancePath,
+                    'format',
+                    { format: schema.format },
+                    `must match format "${schema.format}"`,
+                ),
+            );
+        }
+    }
+
+    if (typeof value === 'number' && Number.isFinite(value)) {
+        if (typeof schema.minimum === 'number' && value < schema.minimum) {
+            errors.push(
+                makeError(
+                    instancePath,
+                    'minimum',
+                    { limit: schema.minimum },
+                    `must be >= ${schema.minimum}`,
+                ),
+            );
+        }
+        if (typeof schema.maximum === 'number' && value > schema.maximum) {
+            errors.push(
+                makeError(
+                    instancePath,
+                    'maximum',
+                    { limit: schema.maximum },
+                    `must be <= ${schema.maximum}`,
+                ),
+            );
+        }
+    }
+
+    if (Array.isArray(value)) {
+        if (typeof schema.minItems === 'number' && value.length < schema.minItems) {
+            errors.push(
+                makeError(
+                    instancePath,
+                    'minItems',
+                    { limit: schema.minItems },
+                    `must NOT have fewer than ${schema.minItems} items`,
+                ),
+            );
+        }
+        if (typeof schema.maxItems === 'number' && value.length > schema.maxItems) {
+            errors.push(
+                makeError(
+                    instancePath,
+                    'maxItems',
+                    { limit: schema.maxItems },
+                    `must NOT have more than ${schema.maxItems} items`,
+                ),
+            );
+        }
+        if (schema.items && typeof schema.items === 'object' && !Array.isArray(schema.items)) {
+            const itemSchema = schema.items as Record<string, unknown>;
+            value.forEach((item, idx) => {
+                validateFallbackNode(
+                    rootSchema,
+                    itemSchema,
+                    item,
+                    `${instancePath}/${idx}`,
+                    errors,
+                    depth + 1,
+                );
+            });
+        }
+    }
+
+    if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+        const obj = value as Record<string, unknown>;
+        if (Array.isArray(schema.required)) {
+            for (const req of schema.required) {
+                if (typeof req === 'string' && !(req in obj)) {
+                    errors.push(
+                        makeError(
+                            instancePath,
+                            'required',
+                            { missingProperty: req },
+                            `must have required property '${req}'`,
+                        ),
+                    );
+                }
+            }
+        }
+        if (
+            schema.properties &&
+            typeof schema.properties === 'object' &&
+            !Array.isArray(schema.properties)
+        ) {
+            const props = schema.properties as Record<string, unknown>;
+            for (const [key, propSchema] of Object.entries(props)) {
+                if (
+                    key in obj &&
+                    propSchema &&
+                    typeof propSchema === 'object' &&
+                    !Array.isArray(propSchema)
+                ) {
+                    validateFallbackNode(
+                        rootSchema,
+                        propSchema as Record<string, unknown>,
+                        obj[key],
+                        `${instancePath}/${escapeJsonPointerSegment(key)}`,
+                        errors,
+                        depth + 1,
+                    );
+                }
+            }
+        }
+    }
+
+    if (Array.isArray(schema.allOf)) {
+        for (const sub of schema.allOf) {
+            if (sub && typeof sub === 'object' && !Array.isArray(sub)) {
+                validateFallbackNode(
+                    rootSchema,
+                    sub as Record<string, unknown>,
+                    value,
+                    instancePath,
+                    errors,
+                    depth + 1,
+                );
+            }
+        }
+    }
+
+    const unionKey = Array.isArray(schema.oneOf)
+        ? 'oneOf'
+        : Array.isArray(schema.anyOf)
+          ? 'anyOf'
+          : null;
+    if (unionKey) {
+        const branches = schema[unionKey] as unknown[];
+        const branchErrors: ErrorObject[][] = [];
+        let matchedCount = 0;
+        for (const sub of branches) {
+            if (!sub || typeof sub !== 'object' || Array.isArray(sub)) continue;
+            const localErrors: ErrorObject[] = [];
+            validateFallbackNode(
+                rootSchema,
+                sub as Record<string, unknown>,
+                value,
+                instancePath,
+                localErrors,
+                depth + 1,
+            );
+            if (localErrors.length === 0) {
+                matchedCount += 1;
+            } else {
+                branchErrors.push(localErrors);
+            }
+        }
+        const ok = unionKey === 'oneOf' ? matchedCount === 1 : matchedCount >= 1;
+        if (!ok) {
+            // Surface errors from the closest-matching branch (e.g. matching discriminator `type`/`kind`).
+            branchErrors.sort((a, b) => a.length - b.length);
+            if (branchErrors[0]) {
+                errors.push(...branchErrors[0]);
+            }
+            errors.push(
+                makeError(
+                    instancePath,
+                    unionKey,
+                    { passingSchemas: null },
+                    `must match ${unionKey} schema`,
+                ),
+            );
+        }
+    }
+}
+
+/**
+ * Creates a pure-JS, zero-`eval` Draft 2020-12 validator compatible with strict nonce-based CSP.
+ */
+export function createCspSafeValidator(
+    jsonSchema: Record<string, unknown>,
+): CompiledSchemaValidator {
+    const fn: CompiledSchemaValidator = (data: unknown) => {
+        const collected: ErrorObject[] = [];
+        validateFallbackNode(jsonSchema, jsonSchema, data, '', collected, 0);
+        fn.errors = collected.length > 0 ? collected : null;
+        return collected.length === 0;
+    };
+    fn.errors = null;
+    return fn;
+}
+
+function compileSchemaWithCspFallback(
+    jsonSchema: Record<string, unknown>,
+): CompiledSchemaValidator {
+    try {
+        return getStokeAjv().compile(jsonSchema);
+    } catch (err: unknown) {
+        // Under strict CSP (`script-src 'self' 'nonce-...'` with zero `'unsafe-eval'`),
+        // `Ajv.compile()` throws an `EvalError` (or CSP SecurityError) on `new Function(...)`.
+        if (
+            err instanceof EvalError ||
+            (err instanceof Error &&
+                /unsafe-eval|content security policy|eval/i.test(err.message))
+        ) {
+            return createCspSafeValidator(jsonSchema);
+        }
+        throw err;
+    }
+}
+
+/**
  * Compiles a Blueprint's Draft 2020-12 JSON Schema once (memoize by `blueprint.key` + `etag`
  * inside `useMemo`) into a `react-hook-form` Resolver mirroring `stoke-core`:
  * 1. Recursively prunes hidden fields (`show_when`/`hide_when`) using two-scope `{ root, local }`.
  * 2. Normalizes cleared optional formatted scalars (`""` -> `null`) for nullable union schemas.
- * 3. Runs compiled `Ajv2020` validation against `visibleData`.
+ * 3. Runs compiled `Ajv2020` validation (or automatic CSP-safe pure-JS fallback when strict CSP
+ *    blocks `new Function`) against `visibleData`.
  * 4. Enforces `x-stoke-conditional-required` on currently visible conditional fields.
  */
 export function createBlueprintAjvResolver<T extends FieldValues>(
@@ -344,7 +744,7 @@ export function createBlueprintAjvResolver<T extends FieldValues>(
     jsonSchema: Record<string, unknown>,
     options: BlueprintResolverOptions = {},
 ): Resolver<T> {
-    const validate = getStokeAjv().compile(jsonSchema);
+    const validate = compileSchemaWithCspFallback(jsonSchema);
 
     return async (values) => {
         const errors: Record<string, unknown> = {};

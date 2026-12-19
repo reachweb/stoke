@@ -11,6 +11,7 @@ use stoke_core::config::StokeConfig;
 
 use crate::http::middleware::html_cache::spawn_store_invalidation_listener;
 use crate::http::middleware::mcp_auth::McpAuthState;
+use crate::http::middleware::security_headers::StokeSecurityHeaders;
 use crate::models::User;
 use crate::routes;
 use crate::services::mcp_sinks::McpHttpRuntime;
@@ -144,6 +145,7 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
         panic!("invalid Stoke configuration: {err}");
     });
     let cp_prefix = stoke_config.brand.cp_prefix.clone();
+    let cp_prefix_for_headers = cp_prefix.clone();
     let mcp_path = stoke_config.mcp.http_path.clone();
 
     Application::configure()
@@ -166,5 +168,12 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
                 .api(routes::api::routes)
                 .health("/up");
         })
-        .with_middleware(|_middleware, _| {})
+        .with_middleware(move |middleware, config| {
+            middleware
+                .remove::<laravel::http::middleware::SecurityHeaders>()
+                .prepend(StokeSecurityHeaders::from_config(
+                    &cp_prefix_for_headers,
+                    config,
+                ));
+        })
 }

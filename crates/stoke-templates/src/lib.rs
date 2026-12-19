@@ -15,8 +15,9 @@ pub mod seo;
 
 pub use cascade::{CascadeRequest, DataCascade, ResolvedNavNode, augmented_value_to_json};
 pub use engine::{
-    ALLOWED_TEMPLATE_EXTENSIONS, DEFAULT_RECURSION_LIMIT, DEFAULT_WATCHER_DEBOUNCE, RenderScope,
-    TemplateEngine, TemplateEngineConfig, TemplateError, TemplateWatcher, validate_template_name,
+    ALLOWED_TEMPLATE_EXTENSIONS, DEFAULT_RECURSION_LIMIT, DEFAULT_TEMPLATE_FUEL,
+    DEFAULT_WATCHER_DEBOUNCE, RenderScope, TemplateEngine, TemplateEngineConfig, TemplateError,
+    TemplateWatcher, validate_template_name,
 };
 pub use filters::{
     DefaultMediaUrlResolver, ImageTransformRequest, MediaUrlResolver, ResolvedImageMeta,

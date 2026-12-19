@@ -2,7 +2,9 @@ import { describe, expect, it, vi } from 'vitest';
 import {
     applyServerErrorsToForm,
     createBlueprintAjvResolver,
+    createCspSafeValidator,
     flattenFormErrors,
+    getStokeAjv,
 } from '@/lib/blueprintResolver';
 import { evaluateCondition, isFieldVisible, isTruthy, matchesValue } from '@/lib/conditions';
 import type { ConditionContext, ResolvedFieldDef } from '@/types/blueprint';
@@ -312,5 +314,60 @@ describe('T4.6 blueprintResolver.ts — Draft 2020-12 AJV resolver & error mappi
             type: 'server',
             message: 'Must be a valid URL.',
         });
+    });
+
+    it('falls back seamlessly to pure-JS Draft 2020-12 validator when strict CSP blocks Ajv EvalError', async () => {
+        const compileSpy = vi
+            .spyOn(getStokeAjv(), 'compile')
+            .mockImplementation(() => {
+                throw new EvalError(
+                    "Refused to evaluate a string as JavaScript because 'unsafe-eval' is not an allowed source of script",
+                );
+            });
+
+        try {
+            const resolver = createBlueprintAjvResolver(fields, jsonSchema, {
+                validateSlug: true,
+            });
+            const invalid = await resolver(
+                {
+                    slug: 'valid-slug',
+                    data: {
+                        title: '',
+                        tone: 'warning',
+                        warning_heading: '',
+                        contact_email: 'not-an-email',
+                        seo: {
+                            meta_title: 'X'.repeat(65),
+                            override_reason: '',
+                        },
+                    },
+                },
+                undefined,
+                { fields: {}, shouldUseNativeValidation: false },
+            );
+
+            const paths = flattenFormErrors(invalid.errors).map((e) => e.path);
+            expect(paths).toContain('data.title');
+            expect(paths).toContain('data.warning_heading');
+            expect(paths).toContain('data.contact_email');
+            expect(paths).toContain('data.seo.meta_title');
+            expect(paths).toContain('data.seo.override_reason');
+
+            const direct = createCspSafeValidator(jsonSchema);
+            expect(
+                direct({
+                    title: 'Valid',
+                    tone: 'info',
+                    contact_email: 'team@fieldnotes.dev',
+                    publish_on: '2026-12-19',
+                    accent: '#1B1B1F',
+                    rating: 4,
+                    seo: { meta_title: 'Valid SEO title' },
+                }),
+            ).toBe(true);
+        } finally {
+            compileSpy.mockRestore();
+        }
     });
 });

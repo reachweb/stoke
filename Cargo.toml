@@ -41,7 +41,7 @@ laravel-rust = { version = "0.1.5", default-features = false, features = [
     "reverb",
     "s3",
 ] }
-minijinja = { version = "2.24", features = ["preserve_order", "json", "loader", "loop_controls", "urlencode"] }
+minijinja = { version = "2.24", features = ["preserve_order", "json", "loader", "loop_controls", "urlencode", "fuel"] }
 notify = "9.0"
 notify-debouncer-full = "0.8"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html", "simd"] }
@@ -49,6 +49,7 @@ ravif = { version = "0.13", default-features = false, features = ["asm", "thread
 regex = "1.13"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 rmcp = { version = "3.12", default-features = false, features = ["server", "macros", "transport-io", "transport-streamable-http-server", "base64", "chrono"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 schemars = { version = "1.2", features = ["derive", "chrono04", "indexmap2", "preserve_order"] }
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize", "serialize"] }
@@ -174,6 +175,10 @@ path = "tests/integration/multisite.rs"
 name = "cp_ai_inbox"
 path = "tests/integration/cp_ai_inbox.rs"
 
+[[test]]
+name = "security_suite"
+path = "tests/integration/security_suite.rs"
+
 [dependencies]
 base64.workspace = true
 blake3.workspace = true
@@ -185,6 +190,7 @@ indexmap.workspace = true
 laravel-rust.workspace = true
 minijinja.workspace = true
 reqwest.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true

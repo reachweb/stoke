@@ -409,10 +409,19 @@ export function AesopEditor({
         [placeholder, slashExtension],
     );
 
+    const cspNonce =
+        typeof document !== 'undefined'
+            ? (document
+                  .querySelector<HTMLMetaElement>('meta[name="csp-nonce"]')
+                  ?.getAttribute('content')
+                  ?.trim() || undefined)
+            : undefined;
+
     const editor = useEditor({
         extensions,
         content: initialDoc,
         editable: !disabled,
+        injectNonce: cspNonce,
         shouldRerenderOnTransaction: false,
         immediatelyRender: true,
         editorProps: {

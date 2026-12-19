@@ -1027,6 +1027,10 @@ fn build_pinned_client(
     target: &ValidatedWebhookTarget,
     timeout: Duration,
 ) -> Result<reqwest::Client, WebhookError> {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+
     let mut builder = reqwest::Client::builder()
         .redirect(Policy::none())
         .timeout(timeout)
