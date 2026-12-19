@@ -400,6 +400,12 @@ pub struct EditorialReviewRequest {
     pub author_id: Option<i64>,
     /// Optional reviewer notes (e.g., draft-policy auto-downgrade reason).
     pub notes: Option<String>,
+    /// Optional pre-mutation BLAKE3 ETag when modifying an existing entry (`T5.7`).
+    #[serde(default)]
+    pub before_etag: Option<String>,
+    /// Optional pre-mutation serialized YAML/Markdown snapshot when modifying an existing entry (`T5.7`).
+    #[serde(default)]
+    pub before_snapshot: Option<String>,
 }
 
 /// Receipt returned by [`EditorialReviewSink::submit_for_review`].
@@ -677,6 +683,8 @@ mod tests {
                 site: "default".to_owned(),
                 author_id: Some(1),
                 notes: Some("Auto-downgraded by draft policy".to_owned()),
+                before_etag: None,
+                before_snapshot: None,
             })
             .await
             .expect("noop review sink succeeds");

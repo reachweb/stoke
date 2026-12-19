@@ -1,0 +1,976 @@
+//! End-to-end integration tests for Phase 5 Wave 4 (`T5.6` CP Git & `T5.7` AI / MCP Inbox + Token Manager).
+//!
+//! Verifies:
+//! 1. Streamable HTTP `/mcp` `upsert_entry(status="published")` under `draft_only_policy: true`
+//!    downgrades to `in_review`, stays 404 on public route, lands in `GET /cp/ai-inbox`, and
+//!    `POST /cp/ai/reviews/{id}/approve` publishes it (`200 OK` on public route + immediate
+//!    `EditorialReviewUpdated` & `EntrySaved` Reverb broadcasts + 409 on duplicate approve).
+//! 2. `POST /cp/ai/reviews/{id}/reject` cleanly discards newly created AI drafts from disk AND
+//!    reverts edits made to existing drafts back to their captured baseline snapshot.
+//! 3. Token lifecycle: `POST /cp/settings/tokens` returns plaintext strictly once with
+//!    `Cache-Control: private, no-store`, subsequent `GET /cp/settings/tokens` never contains
+//!    plaintext or SHA-256 hash, Bearer auth works on `/mcp`, live `PUT /cp/settings/tokens/policy`
+//!    updates enforcement immediately, and `DELETE /cp/settings/tokens/{id}` immediately causes
+//!    `/mcp` to return `401 Unauthorized`.
+//! 4. CP Git routes (`GET /cp/git`, `GET /cp/git/diff`, `POST /cp/git/commit`) enforce the
+//!    allowlist/blocklist (blocking `.env` & path traversal with `422`) and commit allowlisted
+//!    content attributed to the authenticated editor.
+//! 5. Fail-closed RBAC: unauthorized users receive `403 Forbidden` across `/cp/git*`,
+//!    `/cp/ai-inbox`, `/cp/ai/reviews/*`, and `/cp/settings/tokens*`.
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use app::events::{EditorialReviewUpdated, EntrySaved, McpActionLogged};
+use app::http::middleware::mcp_auth::hash_pat;
+use app::models::{EditorialReview, Role, User};
+use laravel::Application;
+use laravel::broadcast;
+use laravel::db;
+use laravel::model::create;
+use laravel::testing::prelude::*;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+fn write_file(root: &Path, rel: &str, content: &str) {
+    let path = root.join(rel);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create parent dirs");
+    }
+    fs::write(&path, content).expect("write fixture file");
+}
+
+fn build_workspace(draft_only_policy: bool) -> TempDir {
+    let dir = TempDir::new().expect("temp workspace");
+    let root = dir.path();
+
+    write_file(
+        root,
+        "config/stoke.yaml",
+        &format!(
+            r#"
+brand:
+  name: Fieldnotes Journal
+  cp_prefix: /cp
+mcp:
+  enabled: true
+  http_path: /mcp
+  allowed_origins:
+    - http://127.0.0.1:8000
+    - http://localhost:8000
+  draft_only_policy: {draft_only_policy}
+  rate_limit_rpm: 120
+git:
+  enabled: true
+  branch: main
+  auto_commit: false
+sites:
+  - handle: default
+    name: Fieldnotes Journal
+    locale: en
+    url_prefix: /
+    url: http://localhost:8000
+    default: true
+"#
+        ),
+    );
+
+    write_file(
+        root,
+        "blueprints/collections/articles/article.yaml",
+        r#"
+handle: article
+title: Article
+sections:
+  main:
+    display: Content
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+      - handle: summary
+        display: Summary
+        type: textarea
+"#,
+    );
+
+    write_file(
+        root,
+        "content/collections/articles/collection.yaml",
+        r#"
+title: Articles
+route: /articles/{slug}
+template: articles/show.html
+default_blueprint: collections/articles/article
+"#,
+    );
+
+    write_file(
+        root,
+        "content/collections/articles/existing-draft.md",
+        r#"---
+id: 01JW4EXISTDRAFT00000000001
+blueprint: collections/articles/article
+slug: existing-draft
+status: draft
+title: Original Draft Title
+summary: Original draft summary before AI edit.
+---
+
+Original draft body paragraph.
+"#,
+    );
+
+    write_file(
+        root,
+        "content/collections/articles/welcome.md",
+        r#"---
+id: 01JW4WELCOME00000000000001
+blueprint: collections/articles/article
+slug: welcome
+status: published
+title: Welcome to Fieldnotes
+summary: Published welcome entry.
+---
+
+Published welcome body.
+"#,
+    );
+
+    write_file(
+        root,
+        "templates/articles/show.html",
+        "<!doctype html><html><head><title>{{ entry.title }}</title></head><body><h1>{{ entry.title }}</h1><p>{{ entry.summary }}</p></body></html>",
+    );
+
+    dir
+}
+
+fn build_app(root: &Path) -> Application {
+    app::app::configure_with_root(root)
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("APP_URL", "http://localhost:8000"),
+            ("BROADCAST_CONNECTION", "reverb"),
+            ("REVERB_APP_ID", "stoke-w4-test"),
+            ("REVERB_APP_KEY", "stoke-w4-key"),
+            ("REVERB_APP_SECRET", "stoke-w4-secret"),
+            ("REVERB_HOST", "127.0.0.1"),
+            ("REVERB_PORT", "8080"),
+            ("REVERB_SCHEME", "http"),
+        ])
+        .refresh_database()
+        .create()
+}
+
+async fn assign_role(user: &User, role: &Role) -> laravel::Result<()> {
+    let uid = user.id;
+    let rid = role.id;
+    db::query!("INSERT INTO user_roles (user_id, role_id) VALUES ({uid}, {rid})")
+        .insert()
+        .await?;
+    Ok(())
+}
+
+async fn create_super_admin() -> laravel::Result<User> {
+    let user = create!(User {
+        name: "Samira Malik",
+        email: "samira@fieldnotes.dev",
+        password: "super-secret-password-123",
+        is_super_admin: true,
+    })
+    .await?;
+    Ok(user)
+}
+
+fn parse_mcp_http_payload(body: &str) -> Value {
+    let trimmed = body.trim();
+    if trimmed.starts_with('{') {
+        return serde_json::from_str(trimmed).expect("valid JSON response body");
+    }
+    for line in trimmed.lines() {
+        if let Some(data) = line.strip_prefix("data:") {
+            let candidate = data.trim();
+            if candidate.starts_with('{') {
+                return serde_json::from_str(candidate).expect("valid JSON inside SSE data frame");
+            }
+        }
+    }
+    panic!("expected JSON-RPC payload in HTTP response body, got:\n{body}");
+}
+
+fn mcp_post(app: &Application, body: &Value) -> laravel::testing::TestRequest {
+    app.post("/mcp")
+        .json(body)
+        .header("Host", "localhost:8000")
+        .header("Origin", "http://localhost:8000")
+        .header("Accept", "application/json, text/event-stream")
+}
+
+async fn initialize_mcp_session(app: &Application, bearer: &str) -> String {
+    let init_resp = mcp_post(
+        app,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "wave4-integration-bot", "version": "1.0.0" }
+            }
+        }),
+    )
+    .header("Authorization", format!("Bearer {bearer}"))
+    .await;
+    init_resp.assert_ok();
+    let session_id = init_resp
+        .header("mcp-session-id")
+        .expect("Mcp-Session-Id header")
+        .to_owned();
+
+    let notif = mcp_post(
+        app,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }),
+    )
+    .header("Authorization", format!("Bearer {bearer}"))
+    .header("Mcp-Session-Id", &session_id)
+    .await;
+    assert_eq!(notif.status().as_u16(), 202);
+    session_id
+}
+
+async fn call_mcp_tool(
+    app: &Application,
+    bearer: &str,
+    session_id: &str,
+    id: u64,
+    tool_name: &str,
+    arguments: Value,
+) -> Value {
+    let resp = mcp_post(
+        app,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": tool_name,
+                "arguments": arguments,
+            }
+        }),
+    )
+    .header("Authorization", format!("Bearer {bearer}"))
+    .header("Mcp-Session-Id", session_id)
+    .await;
+    resp.assert_ok();
+    let rpc = parse_mcp_http_payload(&resp.text());
+    let text = rpc["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected tool text payload in {rpc}"));
+    serde_json::from_str(text).expect("tool JSON text")
+}
+
+fn init_git_repo(root: &Path) {
+    let run = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .env("GIT_AUTHOR_NAME", "Initial Author")
+            .env("GIT_AUTHOR_EMAIL", "init@fieldnotes.dev")
+            .env("GIT_COMMITTER_NAME", "Initial Author")
+            .env("GIT_COMMITTER_EMAIL", "init@fieldnotes.dev")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.name", "Initial Author"]);
+    run(&["config", "user.email", "init@fieldnotes.dev"]);
+    run(&["add", "."]);
+    run(&["commit", "-m", "initial fixture commit"]);
+}
+
+#[laravel::test]
+async fn mcp_draft_only_upsert_lands_in_ai_inbox_and_approve_publishes_live() -> laravel::Result<()>
+{
+    let dir = build_workspace(true);
+    let app = build_app(dir.path());
+
+    app.scope(async || {
+        let admin = create_super_admin().await?;
+        let broadcasts = broadcast::fake();
+
+        // 1. Mint a PAT via CP Token Manager (`POST /cp/settings/tokens`).
+        let create_resp = app
+            .post("/cp/settings/tokens")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({
+                "name": "editorial-bot",
+                "scopes": ["mcp:read", "mcp:write", "mcp:publish"],
+                "draftOnly": false,
+                "expiresInDays": 90,
+                "rateLimitRpm": 60
+            }))
+            .await;
+        create_resp.assert_created();
+        assert!(
+            create_resp
+                .header("cache-control")
+                .is_some_and(|v| v.contains("no-store"))
+        );
+        let create_json: Value = create_resp.json();
+        let plaintext = create_json["token"]
+            .as_str()
+            .expect("plaintext PAT returned once")
+            .to_owned();
+        assert!(plaintext.starts_with("stoke_pat_"));
+
+        // 2. Call Streamable HTTP `/mcp` `upsert_entry` requesting `status: "published"`.
+        let session_id = initialize_mcp_session(&app, &plaintext).await;
+        let tool_payload = call_mcp_tool(
+            &app,
+            &plaintext,
+            &session_id,
+            2,
+            "upsert_entry",
+            json!({
+                "collection": "articles",
+                "slug": "q4-launch-notes",
+                "status": "published",
+                "data": {
+                    "title": "Q4 Product Launch Notes",
+                    "summary": "AI-authored summary held by Draft-Only Policy."
+                },
+                "body_markdown": "## Highlights\n\nZero-JS flat-file publishing."
+            }),
+        )
+        .await;
+
+        assert_eq!(tool_payload["policy_downgraded_to_draft"], true);
+        assert_eq!(tool_payload["status"], "in_review");
+        let review_id = tool_payload["editorial_review_id"]
+            .as_i64()
+            .expect("editorial_review_id recorded");
+
+        // 3. Public route MUST still return 404 while held in review!
+        let before_public = app.get("/articles/q4-launch-notes").await;
+        before_public.assert_not_found();
+
+        // 4. `GET /cp/ai-inbox` shows the MCP activity timeline + pending draft review.
+        let inbox_resp = app
+            .get("/cp/ai-inbox")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .await;
+        inbox_resp.assert_ok();
+        let inbox_json: Value = inbox_resp.json();
+        assert_eq!(inbox_json["summary"]["heldCount"], 1);
+        assert_eq!(inbox_json["summary"]["draftOnlyPolicy"], true);
+
+        let reviews = inbox_json["reviews"].as_array().expect("reviews array");
+        let pending = reviews
+            .iter()
+            .find(|r| r["id"].as_i64() == Some(review_id))
+            .expect("held review present in AI Inbox");
+        assert_eq!(pending["status"], "in_review");
+        assert_eq!(pending["entryTitle"], "Q4 Product Launch Notes");
+        assert_eq!(pending["isAiAuthored"], true);
+        assert_eq!(pending["isNewEntry"], true);
+        assert_eq!(pending["afterData"]["title"], "Q4 Product Launch Notes");
+        assert_eq!(pending["canApprove"], true);
+
+        let activity = inbox_json["activity"].as_array().expect("activity array");
+        assert!(activity.iter().any(|row| {
+            row["toolName"] == "upsert_entry"
+                && row["statusKind"] == "held"
+                && row["transportBadge"] == "HTTP PAT: editorial-bot"
+        }));
+
+        // `McpActionLogged` & initial `EditorialReviewUpdated` broadcast on `private-cp.ai.inbox`.
+        broadcasts.assert_broadcasted::<McpActionLogged>();
+        broadcasts.assert_broadcasted::<EditorialReviewUpdated>();
+
+        // 5. Approve via `POST /cp/ai/reviews/{id}/approve`.
+        let approve_resp = app
+            .post(format!("/cp/ai/reviews/{review_id}/approve"))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "feedback": "Looks great, shipping." }))
+            .await;
+        approve_resp.assert_ok();
+        let approve_json: Value = approve_resp.json();
+        assert_eq!(approve_json["ok"], true);
+        assert_eq!(approve_json["status"], "approved");
+
+        // Broadcasts fired immediately for live CP updates.
+        broadcasts.assert_broadcasted::<EditorialReviewUpdated>();
+        broadcasts.assert_broadcasted::<EntrySaved>();
+
+        // 6. Public route now returns `200 OK` with rendered HTML!
+        let after_public = app.get("/articles/q4-launch-notes").await;
+        after_public.assert_ok();
+        assert!(after_public.text().contains("Q4 Product Launch Notes"));
+
+        // 7. Duplicate approve is rejected cleanly with `409 Conflict`.
+        let dup_approve = app
+            .post(format!("/cp/ai/reviews/{review_id}/approve"))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        assert_eq!(dup_approve.status().as_u16(), 409);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn ai_inbox_reject_discards_new_draft_and_reverts_existing_draft() -> laravel::Result<()> {
+    let dir = build_workspace(true);
+    let app = build_app(dir.path());
+
+    app.scope(async || {
+        let admin = create_super_admin().await?;
+        let broadcasts = broadcast::fake();
+
+        let create_resp = app
+            .post("/cp/settings/tokens")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({
+                "name": "reject-test-bot",
+                "scopes": ["mcp:read", "mcp:write", "mcp:publish"],
+                "expiresInDays": 30
+            }))
+            .await;
+        create_resp.assert_created();
+        let plaintext = create_resp.json()["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let session_id = initialize_mcp_session(&app, &plaintext).await;
+
+        // Case A: Brand-new AI draft -> Reject & Discard deletes file from disk.
+        let new_payload = call_mcp_tool(
+            &app,
+            &plaintext,
+            &session_id,
+            10,
+            "upsert_entry",
+            json!({
+                "collection": "articles",
+                "slug": "unwanted-ai-draft",
+                "status": "published",
+                "data": {
+                    "title": "Unwanted AI Draft",
+                    "summary": "Should be discarded."
+                }
+            }),
+        )
+        .await;
+        let new_review_id = new_payload["editorial_review_id"].as_i64().unwrap();
+        let new_rel = new_payload["source_path"].as_str().unwrap();
+        assert!(dir.path().join(new_rel).exists());
+
+        let reject_new = app
+            .post(format!("/cp/ai/reviews/{new_review_id}/reject"))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "reason": "Off-topic draft." }))
+            .await;
+        reject_new.assert_ok();
+        let reject_new_json: Value = reject_new.json();
+        assert_eq!(reject_new_json["action"], "discarded");
+        assert!(!dir.path().join(new_rel).exists());
+        broadcasts.assert_broadcasted::<EditorialReviewUpdated>();
+
+        // Case B: Edit to existing draft entry -> captures baseline revision & Reject reverts cleanly.
+        let edit_payload = call_mcp_tool(
+            &app,
+            &plaintext,
+            &session_id,
+            11,
+            "upsert_entry",
+            json!({
+                "id": "01JW4EXISTDRAFT00000000001",
+                "collection": "articles",
+                "slug": "existing-draft",
+                "status": "published",
+                "data": {
+                    "title": "AI Proposed Replacement Title",
+                    "summary": "AI rewritten summary."
+                },
+                "body_markdown": "AI rewritten body."
+            }),
+        )
+        .await;
+        let edit_review_id = edit_payload["editorial_review_id"].as_i64().unwrap();
+
+        // Confirm `GET /cp/ai-inbox` exposes both `beforeData` and `afterData` for `FieldDiffViewer`.
+        let inbox = app
+            .get("/cp/ai-inbox")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .await;
+        inbox.assert_ok();
+        let inbox_json: Value = inbox.json();
+        let edit_review = inbox_json["reviews"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"].as_i64() == Some(edit_review_id))
+            .expect("edit review in inbox");
+        assert_eq!(edit_review["isNewEntry"], false);
+        assert_eq!(edit_review["beforeData"]["title"], "Original Draft Title");
+        assert_eq!(
+            edit_review["afterData"]["title"],
+            "AI Proposed Replacement Title"
+        );
+
+        let reject_edit = app
+            .post(format!("/cp/ai/reviews/{edit_review_id}/reject"))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "reason": "Keep original copy." }))
+            .await;
+        reject_edit.assert_ok();
+        assert_eq!(reject_edit.json()["action"], "reverted");
+
+        // Verify disk content restored cleanly to original draft title & status.
+        let restored_md = fs::read_to_string(
+            dir.path()
+                .join("content/collections/articles/existing-draft.md"),
+        )?;
+        assert!(restored_md.contains("Original Draft Title"));
+        assert!(!restored_md.contains("AI Proposed Replacement Title"));
+        assert!(restored_md.contains("status: draft"));
+
+        let row = EditorialReview::find(edit_review_id).await?.unwrap();
+        assert_eq!(row.status, "rejected");
+        assert_eq!(row.feedback.as_deref(), Some("Keep original copy."));
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn mcp_token_lifecycle_never_leaks_secrets_and_revocation_cuts_off_immediately()
+-> laravel::Result<()> {
+    let dir = build_workspace(true);
+    let app = build_app(dir.path());
+
+    app.scope(async || {
+        let admin = create_super_admin().await?;
+
+        // 1. Mint PAT.
+        let create_resp = app
+            .post("/cp/settings/tokens")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({
+                "name": "docs-sync",
+                "scopes": ["mcp:read", "mcp:write", "mcp:publish"],
+                "draftOnly": false,
+                "expiresInDays": 30,
+                "rateLimitRpm": 45
+            }))
+            .await;
+        create_resp.assert_created();
+        assert!(
+            create_resp
+                .header("cache-control")
+                .is_some_and(|v| v.contains("no-store"))
+        );
+        let create_json: Value = create_resp.json();
+        let plaintext = create_json["token"].as_str().unwrap().to_owned();
+        let expected_hash = hash_pat(&plaintext);
+        let token_id = create_json["record"]["id"].as_i64().unwrap();
+
+        // 2. Subsequent `GET /cp/settings/tokens` MUST NEVER contain plaintext or SHA-256 hash.
+        let list_resp = app
+            .get("/cp/settings/tokens")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .await;
+        list_resp.assert_ok();
+        let list_text = list_resp.text();
+        assert!(!list_text.contains(&plaintext));
+        assert!(!list_text.contains(&expected_hash));
+        assert!(list_text.contains("docs-sync"));
+
+        // 3. Token authenticates cleanly on Streamable HTTP `/mcp`.
+        let session_id = initialize_mcp_session(&app, &plaintext).await;
+
+        // 4. Toggle live Draft-only policy OFF via `PUT /cp/settings/tokens/policy` and verify
+        //    the `mcp:publish` token can now publish directly without restart (note: token was
+        //    created while site policy was ON so `token_row.draft_only` was forced true — create
+        //    a fresh non-draft-only token after disabling policy to verify live switch).
+        let policy_resp = app
+            .put("/cp/settings/tokens/policy")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "draftOnlyPolicy": false }))
+            .await;
+        policy_resp.assert_ok();
+        assert_eq!(policy_resp.json()["draftOnlyPolicy"], false);
+
+        let direct_tok_resp = app
+            .post("/cp/settings/tokens")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({
+                "name": "direct-publisher",
+                "scopes": ["mcp:read", "mcp:write", "mcp:publish"],
+                "draftOnly": false
+            }))
+            .await;
+        direct_tok_resp.assert_created();
+        let direct_pat = direct_tok_resp.json()["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let direct_sid = initialize_mcp_session(&app, &direct_pat).await;
+        let direct_out = call_mcp_tool(
+            &app,
+            &direct_pat,
+            &direct_sid,
+            20,
+            "upsert_entry",
+            json!({
+                "collection": "articles",
+                "slug": "live-direct-publish",
+                "status": "published",
+                "data": { "title": "Direct Live Article" }
+            }),
+        )
+        .await;
+        assert_eq!(direct_out["policy_downgraded_to_draft"], false);
+        assert_eq!(direct_out["status"], "published");
+
+        // 5. Revoke first PAT -> immediate next `/mcp` request returns `401 Unauthorized`!
+        let del_resp = app
+            .delete(format!("/cp/settings/tokens/{token_id}"))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .await;
+        del_resp.assert_ok();
+
+        let after_revoke = mcp_post(
+            &app,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/list",
+                "params": {}
+            }),
+        )
+        .header("Authorization", format!("Bearer {plaintext}"))
+        .header("Mcp-Session-Id", &session_id)
+        .await;
+        after_revoke.assert_unauthorized();
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn cp_git_endpoints_enforce_allowlist_and_commit_with_editor_attribution()
+-> laravel::Result<()> {
+    let dir = build_workspace(true);
+    init_git_repo(dir.path());
+    let app = build_app(dir.path());
+
+    app.scope(async || {
+        let admin = create_super_admin().await?;
+
+        // Modify an allowlisted flat file AND create a blocked `.env` file.
+        write_file(
+            dir.path(),
+            "content/collections/articles/welcome.md",
+            r#"---
+id: 01JW4WELCOME00000000000001
+blueprint: collections/articles/article
+slug: welcome
+status: published
+title: Welcome to Fieldnotes (Updated)
+summary: Updated welcome copy.
+---
+
+Published welcome body with fresh paragraph.
+"#,
+        );
+        write_file(dir.path(), ".env", "SECRET_KEY=never_commit_me\n");
+
+        // 1. `GET /cp/git` reports only allowlisted changes (never `.env`).
+        let git_resp = app
+            .get("/cp/git")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .await;
+        git_resp.assert_ok();
+        let git_json: Value = git_resp.json();
+        assert_eq!(git_json["summary"]["isRepo"], true);
+        let changes = git_json["changes"].as_array().expect("changes array");
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0]["path"], "content/collections/articles/welcome.md");
+
+        // 2. `GET /cp/git/diff` serves allowlisted file diff and rejects `.env` / traversal with 422.
+        let ok_diff = app
+            .get("/cp/git/diff?path=content/collections/articles/welcome.md")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .await;
+        ok_diff.assert_ok();
+        assert!(
+            ok_diff.json()["diff"]["unified"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Welcome to Fieldnotes (Updated)")
+        );
+
+        let blocked_env_diff = app
+            .get("/cp/git/diff?path=.env")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .await;
+        blocked_env_diff.assert_unprocessable();
+
+        let blocked_trav_diff = app
+            .get("/cp/git/diff?path=../etc/passwd")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .await;
+        blocked_trav_diff.assert_unprocessable();
+
+        // 3. `POST /cp/git/commit` rejects `.env` staging with 422.
+        let bad_commit = app
+            .post("/cp/git/commit")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({
+                "paths": [".env"],
+                "message": "oops secret"
+            }))
+            .await;
+        bad_commit.assert_unprocessable();
+
+        // 4. `POST /cp/git/commit` cleanly commits allowlisted content with authenticated attribution.
+        let good_commit = app
+            .post("/cp/git/commit")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({
+                "paths": ["content/collections/articles/welcome.md"],
+                "message": "content: refresh welcome article"
+            }))
+            .await;
+        good_commit.assert_ok();
+        let commit_json: Value = good_commit.json();
+        assert_eq!(commit_json["ok"], true);
+        assert_eq!(commit_json["commit"]["summary"], "content: refresh welcome article");
+
+        // 5. Subsequent `GET /cp/git` has zero remaining changes and lists the new commit by Samira Malik.
+        let after_resp = app
+            .get("/cp/git")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .await;
+        after_resp.assert_ok();
+        let after_json: Value = after_resp.json();
+        assert_eq!(after_json["changes"].as_array().unwrap().len(), 0);
+        let commits = after_json["commits"].as_array().unwrap();
+        assert_eq!(commits[0]["summary"], "content: refresh welcome article");
+        assert_eq!(commits[0]["authorName"], "Samira Malik");
+        assert_eq!(commits[0]["authorEmail"], "samira@fieldnotes.dev");
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn unauthorized_users_receive_403_across_git_ai_inbox_reviews_and_tokens()
+-> laravel::Result<()> {
+    let dir = build_workspace(true);
+    init_git_repo(dir.path());
+    let app = build_app(dir.path());
+
+    app.scope(async || {
+        let admin = create_super_admin().await?;
+        let unpriv_role = create!(Role {
+            handle: "reader_only",
+            title: "Reader",
+            permissions: json!(["entries.view:articles"]),
+        })
+        .await?;
+        let unpriv = create!(User {
+            name: "No Access User",
+            email: "noaccess@fieldnotes.dev",
+            password: "password-secret-123",
+        })
+        .await?;
+        assign_role(&unpriv, &unpriv_role).await?;
+
+        // Seed one token and one pending review as admin so we can test 403 on concrete IDs.
+        let tok_res = app
+            .post("/cp/settings/tokens")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({
+                "name": "seeded-token",
+                "scopes": ["mcp:read", "mcp:write", "mcp:publish"]
+            }))
+            .await;
+        tok_res.assert_created();
+        let tok_json: Value = tok_res.json();
+        let tok_id = tok_json["record"]["id"].as_i64().unwrap();
+        let pat = tok_json["token"].as_str().unwrap().to_owned();
+
+        let sid = initialize_mcp_session(&app, &pat).await;
+        let up = call_mcp_tool(
+            &app,
+            &pat,
+            &sid,
+            5,
+            "upsert_entry",
+            json!({
+                "collection": "articles",
+                "slug": "rbac-held-draft",
+                "status": "published",
+                "data": { "title": "RBAC Test Draft" }
+            }),
+        )
+        .await;
+        let review_id = up["editorial_review_id"].as_i64().unwrap();
+
+        // Git endpoints -> 403
+        app.get("/cp/git")
+            .acting_as(&unpriv)
+            .header("accept", "application/json")
+            .await
+            .assert_forbidden();
+        app.get("/cp/git/diff?path=content/collections/articles/welcome.md")
+            .acting_as(&unpriv)
+            .header("accept", "application/json")
+            .await
+            .assert_forbidden();
+        app.post("/cp/git/commit")
+            .acting_as(&unpriv)
+            .header("accept", "application/json")
+            .json(json!({ "paths": ["content/collections/articles/welcome.md"], "message": "nope" }))
+            .await
+            .assert_forbidden();
+
+        // AI Inbox & Review actions -> 403
+        app.get("/cp/ai-inbox")
+            .acting_as(&unpriv)
+            .header("accept", "application/json")
+            .await
+            .assert_forbidden();
+        app.post(format!("/cp/ai/reviews/{review_id}/approve"))
+            .acting_as(&unpriv)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await
+            .assert_forbidden();
+        app.post(format!("/cp/ai/reviews/{review_id}/reject"))
+            .acting_as(&unpriv)
+            .header("accept", "application/json")
+            .json(json!({ "reason": "nope" }))
+            .await
+            .assert_forbidden();
+
+        // MCP Token manager endpoints -> 403
+        app.get("/cp/settings/tokens")
+            .acting_as(&unpriv)
+            .header("accept", "application/json")
+            .await
+            .assert_forbidden();
+        app.post("/cp/settings/tokens")
+            .acting_as(&unpriv)
+            .header("accept", "application/json")
+            .json(json!({ "name": "evil", "scopes": ["mcp:read"] }))
+            .await
+            .assert_forbidden();
+        app.delete(format!("/cp/settings/tokens/{tok_id}"))
+            .acting_as(&unpriv)
+            .header("accept", "application/json")
+            .await
+            .assert_forbidden();
+        app.put("/cp/settings/tokens/policy")
+            .acting_as(&unpriv)
+            .header("accept", "application/json")
+            .json(json!({ "draftOnlyPolicy": false }))
+            .await
+            .assert_forbidden();
+
+        // Viewer with `ai.view` ONLY can read `/cp/ai-inbox` but MUST still get 403 on approve/reject & tokens!
+        let viewer_role = create!(Role {
+            handle: "ai_viewer",
+            title: "AI Viewer",
+            permissions: json!(["ai.view", "git.view"]),
+        })
+        .await?;
+        let viewer = create!(User {
+            name: "Viewer Only",
+            email: "viewer@fieldnotes.dev",
+            password: "password-secret-123",
+        })
+        .await?;
+        assign_role(&viewer, &viewer_role).await?;
+
+        app.get("/cp/ai-inbox")
+            .acting_as(&viewer)
+            .header("accept", "application/json")
+            .await
+            .assert_ok();
+        app.get("/cp/git")
+            .acting_as(&viewer)
+            .header("accept", "application/json")
+            .await
+            .assert_ok();
+        app.post("/cp/git/commit")
+            .acting_as(&viewer)
+            .header("accept", "application/json")
+            .json(json!({ "paths": ["content/collections/articles/welcome.md"], "message": "nope" }))
+            .await
+            .assert_forbidden();
+        app.post(format!("/cp/ai/reviews/{review_id}/approve"))
+            .acting_as(&viewer)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await
+            .assert_forbidden();
+        app.post(format!("/cp/ai/reviews/{review_id}/reject"))
+            .acting_as(&viewer)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await
+            .assert_forbidden();
+        app.get("/cp/settings/tokens")
+            .acting_as(&viewer)
+            .header("accept", "application/json")
+            .await
+            .assert_forbidden();
+
+        Ok(())
+    })
+    .await
+}

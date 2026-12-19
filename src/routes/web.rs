@@ -6,10 +6,11 @@ use laravel::prelude::*;
 use laravel::routing::Params;
 
 use crate::http::handlers::cp::{
-    assets as cp_assets, auth as cp_auth, blueprints as cp_blueprints, dashboard as cp_dashboard,
-    entries as cp_entries, git as cp_git, globals as cp_globals, navigations as cp_navigations,
-    preview as cp_preview, revisions as cp_revisions, search as cp_search, settings as cp_settings,
-    shared as cp_shared, sites as cp_sites, taxonomies as cp_taxonomies, workflows as cp_workflows,
+    ai_inbox as cp_ai_inbox, assets as cp_assets, auth as cp_auth, blueprints as cp_blueprints,
+    dashboard as cp_dashboard, entries as cp_entries, git as cp_git, globals as cp_globals,
+    navigations as cp_navigations, preview as cp_preview, revisions as cp_revisions,
+    search as cp_search, settings as cp_settings, shared as cp_shared, sites as cp_sites,
+    taxonomies as cp_taxonomies, workflows as cp_workflows,
 };
 use crate::http::handlers::media::{self, MediaTransformState};
 use crate::http::handlers::{public, seo};
@@ -233,6 +234,43 @@ pub fn cp_routes(route: &mut Router, cp_prefix: &str) {
                             .permission_label("commit flat-file changes")
                             .locked_section("git"),
                     );
+
+                // AI / MCP Activity Log, Draft Approval Inbox & Token Manager (`T5.7`).
+                route
+                    .get("/ai-inbox", cp_ai_inbox::index)
+                    .middleware(
+                        RequirePermission::new("ai.view")
+                            .or_permissions(&[
+                                "ai.manage",
+                                "mcp.view",
+                                "mcp.manage",
+                                "reviews.view",
+                                "reviews.approve",
+                                "reviews.manage",
+                                "settings.manage",
+                                "entries.publish",
+                            ])
+                            .resource("AI / MCP Inbox")
+                            .permission_label("view the AI / MCP Inbox")
+                            .locked_section("ai-inbox"),
+                    );
+                route.post("/ai/reviews/{id}/approve", cp_ai_inbox::approve_review);
+                route.post("/ai/reviews/{id}/reject", cp_ai_inbox::reject_review);
+
+                route
+                    .middleware(
+                        RequirePermission::new("mcp.manage")
+                            .or_permissions(&["settings.manage"])
+                            .resource("MCP Tokens")
+                            .permission_label("manage MCP access tokens")
+                            .locked_section("settings"),
+                    )
+                    .group(|route| {
+                        route.get("/settings/tokens", cp_ai_inbox::tokens_index);
+                        route.post("/settings/tokens", cp_ai_inbox::tokens_store);
+                        route.delete("/settings/tokens/{id}", cp_ai_inbox::tokens_destroy);
+                        route.put("/settings/tokens/policy", cp_ai_inbox::tokens_update_policy);
+                    });
 
                 // Brand Settings, Validation & Search Maintenance (`T4.11`).
                 route

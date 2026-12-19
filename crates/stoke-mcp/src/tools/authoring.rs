@@ -670,6 +670,8 @@ impl StokeMcpServer {
 
                 let existing_entry = resolved_id.as_deref().and_then(|id| graph.entry(id));
                 let before_hash = existing_entry.map(|e| e.content_hash.clone());
+                let before_snapshot = existing_entry
+                    .and_then(|e| self.content_store().serialize_entry_snapshot(e).ok());
 
                 let resolved_blueprint_key = params
                     .blueprint
@@ -779,6 +781,8 @@ impl StokeMcpServer {
                             site: saved.site.clone(),
                             author_id: caller.user_id,
                             notes: Some(notes),
+                            before_etag: before_hash.clone(),
+                            before_snapshot,
                         })
                         .await
                     {

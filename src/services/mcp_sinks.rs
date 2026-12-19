@@ -2,6 +2,7 @@
 //! Streamable HTTP MCP runtime (`T3.5`, `T3.6`).
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use laravel::model::create;
@@ -16,8 +17,21 @@ use tokio::sync::OnceCell;
 use crate::compat::workflow::chrono_to_jiff;
 use crate::events::{EditorialReviewUpdated, McpActionLogged};
 use crate::http::middleware::mcp_auth::McpAuthState;
-use crate::models::{AuditLog, EditorialReview};
+use crate::models::{AuditLog, EditorialReview, McpToken, Revision};
 use crate::state::AppState;
+
+fn is_mutating_mcp_tool(action: &str) -> bool {
+    matches!(
+        action,
+        "create_collection"
+            | "create_blueprint"
+            | "upsert_entry"
+            | "delete_entry"
+            | "upsert_global"
+            | "upsert_navigation"
+            | "scaffold_template"
+    )
+}
 
 /// SQL-backed [`McpAuditSink`] persisting every MCP tool and resource invocation into `audit_logs`.
 ///
@@ -50,6 +64,11 @@ impl McpAuditSink for SqlAuditSink {
             ctx.scope(async move {
                 let created_at = chrono_to_jiff(event.created_at)
                     .map_err(|err| format!("failed to convert audit created_at timestamp: {err}"))?;
+                let action_for_git = event.action.clone();
+                let target_for_git = event.target_path.clone();
+                let outcome_for_git = event.outcome.clone();
+                let actor_for_git = event.actor_id.clone();
+
                 create!(AuditLog {
                     actor_type: event.actor_type,
                     actor_id: event.actor_id,
@@ -65,6 +84,43 @@ impl McpAuditSink for SqlAuditSink {
                 })
                 .await
                 .map_err(|err| format!("failed to persist audit_logs row: {err}"))?;
+
+                // Best-effort `git.auto_commit` for successful allowlisted MCP flat-file writes (`T5.6`).
+                if outcome_for_git == "ok"
+                    && is_mutating_mcp_tool(&action_for_git)
+                    && let Some(raw_target) = target_for_git
+                {
+                    let norm = raw_target.trim().trim_start_matches('/').replace('\\', "/");
+                    if stoke_git::is_allowlisted_display_path(&norm)
+                        && let Ok(state) = laravel::resolve::<AppState>().await
+                    {
+                        let actor_label = match actor_for_git.as_deref() {
+                            Some("local_stdio") => Some("local-stdio".to_owned()),
+                            Some(raw) => {
+                                if let Some(id_str) = raw.strip_prefix("mcp_token:")
+                                    && let Ok(tid) = id_str.parse::<i64>()
+                                    && let Ok(Some(tok)) = McpToken::find(tid).await
+                                {
+                                    Some(tok.name)
+                                } else {
+                                    Some(raw.to_owned())
+                                }
+                            }
+                            None => None,
+                        };
+                        let stem = norm
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(&norm)
+                            .rsplit_once('.')
+                            .map_or(norm.as_str(), |(s, _)| s)
+                            .to_owned();
+                        let author = stoke_git::GitAuthor::mcp_agent(actor_label.as_deref());
+                        state
+                            .auto_commit_if_enabled(&[norm], "mcp", &action_for_git, &stem, &author)
+                            .await;
+                    }
+                }
                 Ok(())
             })
             .await
@@ -137,6 +193,38 @@ impl EditorialReviewSink for SqlEditorialReviewSink {
         let ctx = self.ctx.clone();
         Box::pin(async move {
             ctx.scope(async move {
+                let mut base_revision_id: Option<i64> = None;
+                let base_etag = request.before_etag.clone();
+
+                if let Some(ref yaml_snapshot) = request.before_snapshot {
+                    let snap_hash = blake3::hash(yaml_snapshot.as_bytes()).to_hex().to_string();
+                    let existing_rev = Revision::query()
+                        .filter(Revision::entry_id.eq(&request.entry_id))
+                        .filter(Revision::collection.eq(&request.collection))
+                        .filter(Revision::site.eq(&request.site))
+                        .filter(Revision::content_hash.eq(&snap_hash))
+                        .first()
+                        .await
+                        .ok()
+                        .flatten();
+
+                    if let Some(rev) = existing_rev {
+                        base_revision_id = Some(rev.id);
+                    } else if let Ok(rev) = create!(Revision {
+                        entry_id: request.entry_id.clone(),
+                        collection: request.collection.clone(),
+                        site: request.site.clone(),
+                        content_hash: snap_hash,
+                        yaml_snapshot: yaml_snapshot.clone(),
+                        author_id: None,
+                        message: Some("Baseline snapshot before MCP draft".to_owned()),
+                    })
+                    .await
+                    {
+                        base_revision_id = Some(rev.id);
+                    }
+                }
+
                 let row = create!(EditorialReview {
                     entry_id: request.entry_id,
                     collection: request.collection,
@@ -144,6 +232,8 @@ impl EditorialReviewSink for SqlEditorialReviewSink {
                     status: "in_review",
                     author_id: request.author_id,
                     notes: request.notes,
+                    base_etag: base_etag,
+                    base_revision_id: base_revision_id,
                 })
                 .await
                 .map_err(|err| format!("failed to persist editorial_reviews row: {err}"))?;
@@ -182,6 +272,15 @@ impl EditorialReviewSink for SqlEditorialReviewSink {
 /// Builds a Streamable HTTP [`StokeMcpServer`] wired to [`SqlAuditSink`], [`ReverbMcpEventHook`],
 /// [`SqlEditorialReviewSink`], and an auto-synced in-memory [`SqliteFts5Search`] index.
 pub async fn build_http_mcp_server(state: &AppState) -> Result<StokeMcpServer, String> {
+    build_http_mcp_server_with_policy_flag(state, None).await
+}
+
+/// Builds a Streamable HTTP [`StokeMcpServer`] optionally linked to a live atomic
+/// `draft_only_policy` flag from [`McpAuthState`].
+pub async fn build_http_mcp_server_with_policy_flag(
+    state: &AppState,
+    draft_only_flag: Option<Arc<AtomicBool>>,
+) -> Result<StokeMcpServer, String> {
     let ctx = laravel::context::Context::current()
         .ok_or_else(|| "cannot initialize HTTP MCP server outside laravel::context::Context".to_owned())?;
 
@@ -204,7 +303,7 @@ pub async fn build_http_mcp_server(state: &AppState) -> Result<StokeMcpServer, S
     ));
     let review_sink: Arc<dyn EditorialReviewSink> = Arc::new(SqlEditorialReviewSink::new(ctx));
 
-    Ok(StokeMcpServer::new(
+    let mut server = StokeMcpServer::new(
         Arc::clone(&state.content_store),
         Arc::clone(&state.templates),
         Arc::clone(&state.media_service),
@@ -212,7 +311,13 @@ pub async fn build_http_mcp_server(state: &AppState) -> Result<StokeMcpServer, S
         policy,
     )
     .with_audit_sink(audit_sink)
-    .with_review_sink(review_sink))
+    .with_review_sink(review_sink);
+
+    if let Some(flag) = draft_only_flag {
+        server = server.with_dynamic_draft_policy(flag);
+    }
+
+    Ok(server)
 }
 
 /// Container-registered singleton holding [`McpAuthState`] and the lazily initialized
@@ -248,7 +353,11 @@ impl McpHttpRuntime {
         let svc = self
             .service_cell
             .get_or_try_init(|| async move {
-                let server = build_http_mcp_server(app_state).await?;
+                let server = build_http_mcp_server_with_policy_flag(
+                    app_state,
+                    Some(auth_state.draft_only_flag()),
+                )
+                .await?;
                 let http_cfg = StreamableHttpServerConfig::default()
                     .with_sse_keep_alive(Some(Duration::from_secs(15)))
                     .with_sse_retry(Some(Duration::from_secs(3)))

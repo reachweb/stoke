@@ -216,7 +216,7 @@ fn format_revision_timestamp(ts: DateTime<Utc>, now: DateTime<Utc>) -> String {
     ts.format("%b %d").to_string()
 }
 
-fn field_map_to_json_value(data: &IndexMap<String, FieldValue>) -> Value {
+pub(crate) fn field_map_to_json_value(data: &IndexMap<String, FieldValue>) -> Value {
     let mut map = Map::with_capacity(data.len());
     for (k, v) in data {
         if let Ok(jv) = v.to_json_value() {

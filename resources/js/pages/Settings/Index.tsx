@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { Head, router, usePage } from '@inertiajs/react';
+import { Head, Link, router, usePage } from '@inertiajs/react';
 import {
     AlertCircle,
     AlertTriangle,
@@ -96,8 +96,25 @@ const SETTINGS_NAV_GROUPS: Array<{
  */
 export default function SettingsIndexPage() {
     const props = usePage<SettingsPageProps>().props;
+    const cpPrefix = props.brand?.cpPrefix?.replace(/\/+$/, '') || '/cp';
+    const tokensUrl = `${cpPrefix}/settings/tokens`;
 
-    const [activeTab, setActiveTab] = React.useState<SettingsTabKey>('general');
+    const [activeTab, setActiveTab] = React.useState<SettingsTabKey>(() => {
+        if (typeof window === 'undefined') return 'general';
+        const raw = new URLSearchParams(window.location.search).get('tab');
+        if (
+            raw === 'general' ||
+            raw === 'sites' ||
+            raw === 'users' ||
+            raw === 'presets' ||
+            raw === 'mcp' ||
+            raw === 'webhooks' ||
+            raw === 'maintenance'
+        ) {
+            return raw;
+        }
+        return 'general';
+    });
     const [brandName, setBrandName] = React.useState(props.brand.name);
     const [accentHex, setAccentHex] = React.useState(props.brand.accentHex);
     const [sites, setSites] = React.useState<SettingsSiteDto[]>(() => structuredClone(props.sites));
@@ -475,6 +492,21 @@ export default function SettingsIndexPage() {
                                     {group.items.map((item) => {
                                         const Icon = item.icon;
                                         const active = activeTab === item.key;
+                                        if (item.key === 'mcp') {
+                                            return (
+                                                <Link
+                                                    key={item.key}
+                                                    href={tokensUrl}
+                                                    className="flex w-full items-center gap-2.5 rounded-sm px-2.5 py-1.5 text-left text-[13px] text-ink-secondary transition-colors hover:bg-subtle hover:text-ink"
+                                                >
+                                                    <Icon
+                                                        className="h-3.5 w-3.5 shrink-0 text-ink-muted"
+                                                        strokeWidth={1.75}
+                                                    />
+                                                    <span className="truncate">{item.label}</span>
+                                                </Link>
+                                            );
+                                        }
                                         return (
                                             <button
                                                 key={item.key}
@@ -509,21 +541,31 @@ export default function SettingsIndexPage() {
                         <div className="mx-auto max-w-[820px] space-y-6 px-6 py-7">
                             {/* Mobile Tab Switcher */}
                             <div className="flex flex-wrap gap-1.5 md:hidden">
-                                {SETTINGS_NAV_GROUPS.flatMap((g) => g.items).map((item) => (
-                                    <button
-                                        key={item.key}
-                                        type="button"
-                                        onClick={() => setActiveTab(item.key)}
-                                        className={cn(
-                                            'rounded-sm border px-2.5 py-1 text-[12px] font-medium cursor-pointer',
-                                            activeTab === item.key
-                                                ? 'border-border-accent-soft bg-accent-soft text-ink font-medium'
-                                                : 'border-border bg-surface text-ink-secondary',
-                                        )}
-                                    >
-                                        {item.label}
-                                    </button>
-                                ))}
+                                {SETTINGS_NAV_GROUPS.flatMap((g) => g.items).map((item) =>
+                                    item.key === 'mcp' ? (
+                                        <Link
+                                            key={item.key}
+                                            href={tokensUrl}
+                                            className="rounded-sm border border-border bg-surface px-2.5 py-1 text-[12px] font-medium text-ink-secondary"
+                                        >
+                                            {item.label}
+                                        </Link>
+                                    ) : (
+                                        <button
+                                            key={item.key}
+                                            type="button"
+                                            onClick={() => setActiveTab(item.key)}
+                                            className={cn(
+                                                'rounded-sm border px-2.5 py-1 text-[12px] font-medium cursor-pointer',
+                                                activeTab === item.key
+                                                    ? 'border-border-accent-soft bg-accent-soft text-ink font-medium'
+                                                    : 'border-border bg-surface text-ink-secondary',
+                                            )}
+                                        >
+                                            {item.label}
+                                        </button>
+                                    ),
+                                )}
                             </div>
 
                             {activeTab === 'general' && (
@@ -1146,13 +1188,13 @@ export default function SettingsIndexPage() {
                                                 {props.mcp.rateLimitPerMinute} req/min
                                             </span>
                                         </div>
-                                        <div className="flex items-center justify-between">
+                                        <div className="flex items-center justify-between border-t border-border pt-3">
                                             <span className="text-ink-secondary">
-                                                Active PAT Tokens
+                                                Active PAT Tokens ({props.mcp.activeTokenCount})
                                             </span>
-                                            <span className="font-mono tabular-nums text-ink">
-                                                {props.mcp.activeTokenCount}
-                                            </span>
+                                            <Button asChild variant="outline" size="sm" className="h-8">
+                                                <Link href={tokensUrl}>Manage MCP tokens</Link>
+                                            </Button>
                                         </div>
                                     </div>
                                 </section>

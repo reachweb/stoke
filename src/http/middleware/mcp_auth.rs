@@ -2,6 +2,7 @@
 //! token-to-session binding, and per-token sliding-window rate limiting (`T3.6`, `R3.1` §4).
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -327,7 +328,7 @@ struct SessionBinding {
 #[derive(Debug)]
 pub struct McpAuthState {
     enabled: bool,
-    draft_only_policy: bool,
+    draft_only_policy: Arc<AtomicBool>,
     default_rate_limit_rpm: u32,
     raw_allowed_origins: Vec<String>,
     allowed_origin_rules: Vec<AllowedOriginRule>,
@@ -361,7 +362,7 @@ impl McpAuthState {
 
         Self {
             enabled: config.mcp.enabled,
-            draft_only_policy: config.mcp.draft_only_policy,
+            draft_only_policy: Arc::new(AtomicBool::new(config.mcp.draft_only_policy)),
             default_rate_limit_rpm: config.mcp.rate_limit_rpm.max(1),
             raw_allowed_origins,
             allowed_origin_rules,
@@ -377,6 +378,23 @@ impl McpAuthState {
     #[must_use]
     pub const fn is_enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// Returns whether the site-wide draft-only agent policy is currently active.
+    #[must_use]
+    pub fn is_draft_only_policy(&self) -> bool {
+        self.draft_only_policy.load(Ordering::Acquire)
+    }
+
+    /// Updates the site-wide draft-only agent policy live (takes effect immediately across all tokens).
+    pub fn set_draft_only_policy(&self, enabled: bool) {
+        self.draft_only_policy.store(enabled, Ordering::Release);
+    }
+
+    /// Returns a cloned handle to the live atomic `draft_only_policy` flag for [`StokeMcpServer`].
+    #[must_use]
+    pub fn draft_only_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.draft_only_policy)
     }
 
     /// Returns the raw configured `allowed_origins` list for `StreamableHttpServerConfig`.
@@ -744,7 +762,7 @@ impl Middleware for McpBearerAuth {
         // 5. Require at least one recognized MCP scope to access the `/mcp` endpoint
         //    (per-tool and per-resource handlers then enforce exact required scopes).
         let scopes = token_row.scope_list();
-        let draft_only = token_row.draft_only || auth_state.draft_only_policy;
+        let draft_only = token_row.draft_only || auth_state.is_draft_only_policy();
         let caller = McpCallerContext::from_token(
             token_row.id,
             token_row.user_id,

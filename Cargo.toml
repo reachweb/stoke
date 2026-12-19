@@ -170,6 +170,10 @@ path = "tests/integration/workflows_editorial.rs"
 name = "multisite"
 path = "tests/integration/multisite.rs"
 
+[[test]]
+name = "cp_ai_inbox"
+path = "tests/integration/cp_ai_inbox.rs"
+
 [dependencies]
 base64.workspace = true
 blake3.workspace = true

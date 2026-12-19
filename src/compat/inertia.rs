@@ -146,6 +146,24 @@ pub fn live_on_private<E: Broadcast>(prop: Prop, channel_name: &str) -> laravel:
     Ok(prop.live(inertia::on_channel::<E>(channel)))
 }
 
+/// Attach two Reverb private-channel live-reload listeners to an existing [`Prop`] with a
+/// configurable throttle duration in milliseconds (defaulting to `500ms` when `None`).
+pub fn live_on_private_pair<E1: Broadcast, E2: Broadcast>(
+    prop: Prop,
+    channel_name: &str,
+    throttle_ms: Option<u64>,
+) -> laravel::Result<Prop> {
+    let ch1 = Channel::private(channel_name)?;
+    let ch2 = Channel::private(channel_name)?;
+    let mut listeners = inertia::on_channel::<E1>(ch1);
+    listeners.extend(inertia::on_channel::<E2>(ch2));
+    let mut live_prop = prop.live(listeners);
+    if let Some(ms) = throttle_ms {
+        live_prop = live_prop.throttle(std::time::Duration::from_millis(ms));
+    }
+    Ok(live_prop)
+}
+
 /// Attach Reverb live-reload listeners derived from a concrete broadcast event instance.
 ///
 /// Uses all channels returned by `event.broadcast_on()` and the event's `broadcast_as()` name.

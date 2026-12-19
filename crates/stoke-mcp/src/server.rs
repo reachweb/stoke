@@ -5,7 +5,7 @@
 //! both transports as a pure-Rust crate, and exposes ergonomic transport runners.
 
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Instant;
 
@@ -54,6 +54,7 @@ pub struct StokeMcpServer {
     media_service: Arc<MediaService>,
     search_index: Arc<dyn SearchIndex>,
     policy: McpPolicy,
+    dynamic_draft_only: Option<Arc<AtomicBool>>,
     default_caller: McpCallerContext,
     pub(crate) audit_sink: Arc<dyn McpAuditSink>,
     review_sink: Arc<dyn EditorialReviewSink>,
@@ -94,6 +95,7 @@ impl StokeMcpServer {
             media_service,
             search_index,
             policy,
+            dynamic_draft_only: None,
             default_caller,
             audit_sink: Arc::new(NoopAuditSink),
             review_sink: Arc::new(NoopEditorialReviewSink),
@@ -124,6 +126,13 @@ impl StokeMcpServer {
         self
     }
 
+    /// Attaches a live atomic `draft_only_policy` flag toggled from CP Settings (`T5.7`).
+    #[must_use]
+    pub fn with_dynamic_draft_policy(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.dynamic_draft_only = Some(flag);
+        self
+    }
+
     /// Returns a reference to the [`ContentStore`].
     #[must_use]
     pub const fn content_store(&self) -> &Arc<ContentStore> {
@@ -150,8 +159,12 @@ impl StokeMcpServer {
 
     /// Returns the active server-wide [`McpPolicy`].
     #[must_use]
-    pub const fn policy(&self) -> McpPolicy {
-        self.policy
+    pub fn policy(&self) -> McpPolicy {
+        let mut policy = self.policy;
+        if let Some(ref flag) = self.dynamic_draft_only {
+            policy.draft_only_policy = flag.load(Ordering::Acquire);
+        }
+        policy
     }
 
     /// Returns the default (`stdio`) [`McpCallerContext`].
