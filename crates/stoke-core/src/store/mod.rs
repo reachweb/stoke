@@ -6,7 +6,8 @@ pub mod watcher;
 
 pub use content_store::{
     ContentStore, DEFAULT_ECHO_CAPACITY, DEFAULT_ECHO_TTL, DEFAULT_EVENT_CHANNEL_CAPACITY,
-    EchoSuppressionRing, StoreError, StoreEvent, UpsertEntryInput,
+    EchoSuppressionRing, ParsedEntrySnapshot, StoreError, StoreEvent, UpsertEntryInput,
+    parse_entry_snapshot,
 };
 pub use graph::{ContentGraph, MAX_LINEAGE_HOPS, normalize_uri};
 pub use watcher::{

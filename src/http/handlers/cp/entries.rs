@@ -49,6 +49,10 @@ use stoke_media::preset_url;
 
 use crate::compat::inertia::{FieldError, render_cp, to_invalid_input};
 use crate::events::EntrySaved;
+use crate::http::handlers::cp::revisions::{
+    ProvisionalAutosaveDto, delete_user_autosave, load_entry_revision_summary,
+    record_entry_revision_best_effort,
+};
 use crate::http::handlers::cp::shared::{
     ACTIVE_SITE_SESSION_KEY, extract_site_domain, initials_for_name, project_shared_user,
 };
@@ -345,6 +349,8 @@ pub struct EntryEditorPayloadDto {
     pub color_presets: Vec<String>,
     pub submit_url: String,
     pub delete_url: Option<String>,
+    pub revision_count: usize,
+    pub provisional_autosave: Option<ProvisionalAutosaveDto>,
 }
 
 /// Structured Collection Tree node DTO rendered by `Entries/Tree.tsx` (`T4.9`).
@@ -600,7 +606,7 @@ pub(crate) fn resolve_site(state: &AppState, session: &Session, requested: Optio
         .map_or_else(|| "default".to_owned(), |s| s.handle.clone())
 }
 
-fn status_slug(status: EntryStatus) -> &'static str {
+pub(crate) fn status_slug(status: EntryStatus) -> &'static str {
     match status {
         EntryStatus::Draft => "draft",
         EntryStatus::InReview => "in_review",
@@ -640,7 +646,7 @@ fn singularize_title(title: &str) -> String {
     trimmed.to_owned()
 }
 
-fn entry_display_title(entry: &Entry) -> String {
+pub(crate) fn entry_display_title(entry: &Entry) -> String {
     for key in ["title", "name", "heading"] {
         if let Some(FieldValue::String(s)) = entry.data.get(key)
             && !s.trim().is_empty()
@@ -691,7 +697,7 @@ fn entry_avatar_url(entry: &Entry) -> Option<String> {
     None
 }
 
-fn format_table_timestamp(ts: DateTime<Utc>, now: DateTime<Utc>) -> String {
+pub(crate) fn format_table_timestamp(ts: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let today = now.date_naive();
     let date = ts.date_naive();
     if date == today {
@@ -705,7 +711,7 @@ fn format_table_timestamp(ts: DateTime<Utc>, now: DateTime<Utc>) -> String {
     ts.format("%b %d, %H:%M").to_string()
 }
 
-fn format_relative_time(ts: DateTime<Utc>, now: DateTime<Utc>) -> String {
+pub(crate) fn format_relative_time(ts: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let delta = now.signed_duration_since(ts);
     let secs = delta.num_seconds();
     if secs < 60 {
@@ -1725,6 +1731,10 @@ async fn build_editor_payload(
             .await;
 
     let locales = build_locales_for_entry(state, graph, collection, site, entry_opt, cp_prefix);
+    let (revision_count, provisional_autosave) = match entry_opt {
+        Some(entry) => load_entry_revision_summary(&entry.id, user.id).await,
+        None => (0, None),
+    };
 
     EntryEditorPayloadDto {
         mode,
@@ -1741,6 +1751,8 @@ async fn build_editor_payload(
         color_presets: color_presets_from_config(state),
         submit_url,
         delete_url,
+        revision_count,
+        provisional_autosave,
     }
 }
 
@@ -1938,7 +1950,7 @@ pub(crate) async fn record_cp_audit(
 /// Best-effort: flat-file writes remain authoritative even if the Reverb server is disabled or
 /// temporarily unreachable, and `.to_others()` excludes the initiating browser tab when a valid
 /// `X-Socket-ID` header is attached.
-async fn broadcast_entry_saved(saved: &Entry, title: &str) {
+pub(crate) async fn broadcast_entry_saved(saved: &Entry, title: &str) {
     let event = EntrySaved {
         handle: saved.collection.clone(),
         entry_id: saved.id.clone(),
@@ -2368,7 +2380,20 @@ pub async fn bulk(
                     coercion_options: CoercionOptions::default(),
                 };
                 match state.content_store.upsert_entry(input).await {
-                    Ok(saved) => affected_ids.push(saved.id.clone()),
+                    Ok(saved) => {
+                        record_entry_revision_best_effort(
+                            &state,
+                            &saved,
+                            Some(user.id),
+                            Some(if next_status == EntryStatus::Published {
+                                "Bulk published via Control Panel".to_owned()
+                            } else {
+                                "Bulk moved to draft via Control Panel".to_owned()
+                            }),
+                        )
+                        .await;
+                        affected_ids.push(saved.id.clone());
+                    }
                     Err(err) => {
                         if let Some(errs) =
                             map_store_error_to_field_errors(&err, &collection_cfg.title, &entry.slug)
@@ -2622,6 +2647,8 @@ pub async fn create(
             colorPresets => payload.color_presets,
             submitUrl => payload.submit_url,
             deleteUrl => payload.delete_url,
+            revisionCount => payload.revision_count,
+            provisionalAutosave => payload.provisional_autosave,
         },
     )
     .into_response())
@@ -2759,6 +2786,17 @@ pub async fn store(
     };
 
     let title = entry_display_title(&saved);
+    record_entry_revision_best_effort(
+        &state,
+        &saved,
+        Some(user.id),
+        Some(if saved.status == EntryStatus::Published {
+            "Created and published via Control Panel".to_owned()
+        } else {
+            "Created via Control Panel".to_owned()
+        }),
+    )
+    .await;
     record_cp_audit(
         &user,
         "cp.entries.create",
@@ -2875,6 +2913,8 @@ pub async fn edit(
             colorPresets => payload.color_presets,
             submitUrl => payload.submit_url,
             deleteUrl => payload.delete_url,
+            revisionCount => payload.revision_count,
+            provisionalAutosave => payload.provisional_autosave,
         },
     )
     .into_response())
@@ -3030,6 +3070,18 @@ pub async fn update(
     };
 
     let title = entry_display_title(&saved);
+    record_entry_revision_best_effort(
+        &state,
+        &saved,
+        Some(user.id),
+        Some(if saved.status == EntryStatus::Published {
+            "Published via Control Panel".to_owned()
+        } else {
+            "Saved via Control Panel".to_owned()
+        }),
+    )
+    .await;
+    let _ = delete_user_autosave(&saved.id, user.id).await;
     record_cp_audit(
         &user,
         "cp.entries.update",

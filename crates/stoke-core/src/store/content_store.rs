@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
+use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -16,13 +17,15 @@ use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
 
 use crate::codec::{
-    CodecError, SYSTEM_KEYS, frontmatter_serializer_options, serialize_frontmatter,
+    CodecError, SYSTEM_KEYS, frontmatter_parse_options, frontmatter_serializer_options,
+    parse_frontmatter, serialize_frontmatter,
 };
 use crate::config::{ConfigError, StokeConfig};
 use crate::fs::{AtomicWriteError, SafePath, SafePathError, atomic_write_string};
 use crate::loader::{FilesystemLoader, LoaderError, MAX_ENTRY_FILE_BYTES};
 use crate::models::{
     CollectionConfig, CollectionTree, Entry, GlobalSet, ModelError, NavNode, NavTree, TreeNode,
+    is_effectively_empty_yaml, parse_flexible_datetime,
 };
 use crate::schema::{
     Blueprint, BlueprintError, CoercionOptions, EntryStatus, FieldValue, Fieldset,
@@ -477,6 +480,19 @@ impl ContentStore {
     #[must_use]
     pub fn load(&self) -> Arc<ContentGraph> {
         self.graph.load_full()
+    }
+
+    /// Deterministically serializes `entry` into its canonical flat-file Markdown/YAML snapshot
+    /// representation matching the exact bytes persisted on disk by [`Self::upsert_entry`].
+    pub fn serialize_entry_snapshot(&self, entry: &Entry) -> Result<String, StoreError> {
+        let graph = self.graph.load_full();
+        let blueprint = graph.resolve_collection_blueprint(&entry.blueprint, &entry.collection);
+        let is_yaml = entry
+            .source_path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml"));
+        serialize_entry_document(entry, None, blueprint.map(Arc::as_ref), &graph, is_yaml)
     }
 
     /// Lock-free snapshot load of the current [`StokeConfig`].
@@ -2038,6 +2054,97 @@ fn serialize_entry_document(
         let body = entry.body_markdown.as_deref().unwrap_or("");
         Ok(serialize_frontmatter(&map, body, &order_refs)?)
     }
+}
+
+/// Parsed fields extracted from a deterministic serialized revision snapshot (`revisions.yaml_snapshot`).
+#[derive(Debug, Clone)]
+pub struct ParsedEntrySnapshot {
+    pub id: Option<String>,
+    pub blueprint: Option<String>,
+    pub slug: Option<String>,
+    pub status: Option<EntryStatus>,
+    pub published_at: Option<DateTime<Utc>>,
+    pub origin_id: Option<String>,
+    pub updated_at: Option<DateTime<Utc>>,
+    pub updated_by: Option<String>,
+    pub data: IndexMap<String, FieldValue>,
+    pub body_markdown: Option<String>,
+}
+
+/// Safely parses a serialized Markdown-frontmatter or pure-YAML entry snapshot produced by
+/// [`ContentStore::serialize_entry_snapshot`] using YAML 1.2 DoS budgets (`serde-saphyr`).
+pub fn parse_entry_snapshot(raw: &str) -> Result<ParsedEntrySnapshot, StoreError> {
+    let cleaned = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+    let trimmed_start = cleaned.trim_start_matches(['\r', '\n']);
+
+    let (raw_map, body_markdown) =
+        if trimmed_start.starts_with("---\n") || trimmed_start.starts_with("---\r\n") || trimmed_start == "---" {
+            let doc = parse_frontmatter(cleaned)?;
+            let body = (!doc.body.is_empty()).then_some(doc.body);
+            (doc.data, body)
+        } else if is_effectively_empty_yaml(cleaned) {
+            (IndexMap::new(), None)
+        } else {
+            let parsed: Value =
+                serde_saphyr::from_str_with_options(cleaned, frontmatter_parse_options()).map_err(
+                    |err| StoreError::InvalidInput {
+                        message: format!("invalid revision snapshot YAML: {err}"),
+                    },
+                )?;
+            let map = match parsed {
+                Value::Null => IndexMap::new(),
+                Value::Object(obj) => obj.into_iter().collect(),
+                _ => {
+                    return Err(StoreError::InvalidInput {
+                        message: "revision snapshot YAML root must be a mapping".to_owned(),
+                    });
+                }
+            };
+            (map, None)
+        };
+
+    let str_opt = |key: &str| -> Option<String> {
+        raw_map
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+
+    let status = str_opt("status").and_then(|s| EntryStatus::from_str(&s).ok());
+    let published_at = str_opt("published_at")
+        .and_then(|s| parse_flexible_datetime(&s, "published_at").ok());
+    let updated_at = str_opt("updated_at")
+        .and_then(|s| parse_flexible_datetime(&s, "updated_at").ok());
+
+    let mut data = IndexMap::with_capacity(raw_map.len());
+    for (key, val) in &raw_map {
+        // Mirror `FilesystemLoader`: strip pure metadata envelope keys while keeping `title` and `slug`.
+        if matches!(
+            key.as_str(),
+            "id" | "blueprint" | "status" | "published_at" | "origin_id" | "updated_at" | "updated_by"
+        ) {
+            continue;
+        }
+        let fv = FieldValue::from_json_value(val).map_err(|err| StoreError::InvalidInput {
+            message: format!("invalid snapshot field '{key}': {err}"),
+        })?;
+        data.insert(key.clone(), fv);
+    }
+
+    Ok(ParsedEntrySnapshot {
+        id: str_opt("id"),
+        blueprint: str_opt("blueprint"),
+        slug: str_opt("slug"),
+        status,
+        published_at,
+        origin_id: str_opt("origin_id"),
+        updated_at,
+        updated_by: str_opt("updated_by"),
+        data,
+        body_markdown,
+    })
 }
 
 fn serialize_global_yaml(

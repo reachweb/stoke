@@ -334,6 +334,21 @@ export interface HydratedRelations {
     assets?: Record<string, AssetItemDto>;
 }
 
+export interface ProvisionalAutosave {
+    id: number;
+    entryId: string;
+    baseEtag?: string | null;
+    contentHash: string;
+    updatedAt: string;
+    updatedRelative: string;
+    slug: string;
+    status: string;
+    publishedAt?: string | null;
+    blueprint?: string | null;
+    data: Record<string, unknown>;
+    bodyMarkdown: string;
+}
+
 export interface EntryEditorPayload {
     mode: 'create' | 'edit';
     collection: CollectionMeta;
@@ -345,6 +360,8 @@ export interface EntryEditorPayload {
     colorPresets: string[];
     submitUrl: string;
     deleteUrl?: string | null;
+    revisionCount?: number;
+    provisionalAutosave?: ProvisionalAutosave | null;
 }
 
 export interface EntryFormValues {

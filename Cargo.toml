@@ -153,6 +153,10 @@ path = "tests/integration/channels_auth.rs"
 name = "live_preview"
 path = "tests/integration/live_preview.rs"
 
+[[test]]
+name = "revisions"
+path = "tests/integration/revisions.rs"
+
 [dependencies]
 base64.workspace = true
 blake3.workspace = true

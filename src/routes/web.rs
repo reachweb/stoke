@@ -8,7 +8,7 @@ use laravel::routing::Params;
 use crate::http::handlers::cp::{
     assets as cp_assets, auth as cp_auth, blueprints as cp_blueprints, dashboard as cp_dashboard,
     entries as cp_entries, globals as cp_globals, navigations as cp_navigations,
-    preview as cp_preview, search as cp_search, settings as cp_settings,
+    preview as cp_preview, revisions as cp_revisions, search as cp_search, settings as cp_settings,
     taxonomies as cp_taxonomies,
 };
 use crate::http::handlers::media::{self, MediaTransformState};
@@ -72,6 +72,15 @@ pub fn cp_routes(route: &mut Router, cp_prefix: &str) {
                 route.post("/preview/{token}", cp_preview::render_draft);
                 route.get("/preview/{token}", cp_preview::show);
                 route.delete("/preview/{token}", cp_preview::destroy_session);
+
+                // Drafts vs. Revisions Manager & Provisional Auto-Save (`T5.5`).
+                route.get("/entries/{id}/revisions", cp_revisions::index);
+                route.put("/entries/{id}/autosave", cp_revisions::upsert_autosave);
+                route.delete("/entries/{id}/autosave", cp_revisions::discard_autosave);
+                route.post(
+                    "/entries/{id}/revisions/{rev_id}/restore",
+                    cp_revisions::restore,
+                );
 
                 // Collections, Entry Editor & Structured Trees (`T4.5`, `T4.6`, `T4.7`, `T4.9`).
                 route.get("/collections/{handle}", cp_entries::index);

@@ -7,10 +7,13 @@ import {
     ChevronDown,
     ChevronRight,
     Clock,
+    Columns2,
     Eye,
+    FileClock,
     FileText,
     History,
     Languages,
+    Link2,
     Maximize2,
     Minimize2,
     PanelRight,
@@ -31,6 +34,11 @@ import { DateField } from '@/components/fields/DateField';
 import { MarkdownField } from '@/components/fields/MarkdownField';
 import { SlugField } from '@/components/fields/SlugField';
 import type { FieldRenderContext } from '@/components/fields/types';
+import { LivePreviewPane } from '@/components/studio/LivePreviewPane';
+import {
+    RevisionsDrawer,
+    type RestoredEntryPayload,
+} from '@/components/studio/RevisionsDrawer';
 import { SlideoutStackHost } from '@/components/studio/SlideoutDrawer';
 import {
     SlideoutStackProvider,
@@ -67,12 +75,14 @@ import {
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useHotkeys, useSaveScope } from '@/hooks/useHotkeys';
+import { SplitPreviewLayout } from '@/layouts/SplitPreviewLayout';
 import { StudioLayout } from '@/layouts/StudioLayout';
 import {
     applyServerErrorsToForm,
     createBlueprintAjvResolver,
     flattenFormErrors,
 } from '@/lib/blueprintResolver';
+import { buildCsrfHeaders, buildJsonHeaders } from '@/lib/csrf';
 import { cn } from '@/lib/utils';
 import type {
     BlueprintSectionDef,
@@ -80,6 +90,7 @@ import type {
     EntryEditorPayload,
     EntryFormValues,
     EntryLocale,
+    ProvisionalAutosave,
     ResolvedFieldDef,
     TermSummary,
 } from '@/types/blueprint';
@@ -87,6 +98,7 @@ import type { AssetItemDto } from '@/types/media';
 import type { SharedPageProps } from '@/types/inertia';
 
 const INSPECTOR_STORAGE_KEY = 'stoke-inspector-open';
+const AUTOSAVE_DEBOUNCE_MS = 30_000;
 
 const STATUS_OPTIONS = [
     { value: 'draft', label: 'Draft' },
@@ -201,6 +213,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
 
     const page = usePage<SharedPageProps>();
     const activeSite = page.props.activeSite;
+    const cpPrefix = (page.props.brand?.cpPrefix ?? '/cp').replace(/\/+$/, '');
     const { openEntrySlideout, hasDirtySlideouts } = useSlideoutStack();
 
     const mainSections = React.useMemo(
@@ -236,6 +249,16 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
 
     const [activeTab, setActiveTab] = React.useState<string>(mainSections[0]?.key ?? '');
     const [focusMode, setFocusMode] = React.useState(false);
+    const [splitPreviewOpen, setSplitPreviewOpen] = React.useState(false);
+    const [livePreviewUri, setLivePreviewUri] = React.useState<string | null>(entry.uri ?? null);
+    const [revisionsOpen, setRevisionsOpen] = React.useState(false);
+    const [revisionCount, setRevisionCount] = React.useState<number>(props.revisionCount ?? 0);
+    const [activeAutosave, setActiveAutosave] = React.useState<ProvisionalAutosave | null>(
+        props.provisionalAutosave ?? null,
+    );
+    const [pendingAutosaveBanner, setPendingAutosaveBanner] =
+        React.useState<ProvisionalAutosave | null>(props.provisionalAutosave ?? null);
+    const [discardingAutosave, setDiscardingAutosave] = React.useState(false);
     const [mobileDetailsOpen, setMobileDetailsOpen] = React.useState(false);
     const [deleteDialogOpen, setDeleteDialogOpen] = React.useState(false);
     const [deleting, setDeleting] = React.useState(false);
@@ -265,7 +288,13 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
     }, []);
 
     const toggleFocusMode = React.useCallback(() => {
+        setSplitPreviewOpen(false);
         setFocusMode((prev) => !prev);
+    }, []);
+
+    const toggleSplitPreview = React.useCallback(() => {
+        setFocusMode(false);
+        setSplitPreviewOpen((prev) => !prev);
     }, []);
 
     // Relation summary maps updated live when SlideoutDrawers save or new terms are created.
@@ -309,8 +338,21 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
         if (nextSig !== lastEntrySignatureRef.current) {
             lastEntrySignatureRef.current = nextSig;
             form.reset(buildInitialFormValues(props));
+            setLivePreviewUri(entry.uri ?? null);
+            setRevisionCount(props.revisionCount ?? 0);
+            setActiveAutosave(props.provisionalAutosave ?? null);
+            setPendingAutosaveBanner(props.provisionalAutosave ?? null);
         }
-    }, [entry.etag, entry.id, entry.site, form, props]);
+    }, [
+        entry.etag,
+        entry.id,
+        entry.site,
+        entry.uri,
+        form,
+        props,
+        props.provisionalAutosave,
+        props.revisionCount,
+    ]);
 
     const watchedData =
         (useWatch({ control: form.control, name: 'data' }) as
@@ -319,6 +361,9 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
     const watchedSlug = useWatch({ control: form.control, name: 'slug' }) ?? '';
     const watchedStatus = useWatch({ control: form.control, name: 'status' }) ?? entry.status;
     const watchedPublishedAt = useWatch({ control: form.control, name: 'publishedAt' });
+    const watchedBodyMarkdown = useWatch({ control: form.control, name: 'bodyMarkdown' }) ?? '';
+    const watchedBlueprint = useWatch({ control: form.control, name: 'blueprint' }) || entry.blueprint;
+    const watchedOriginId = useWatch({ control: form.control, name: 'originId' }) ?? entry.originId ?? null;
 
     const displayTitleText = promotedTitleField
         ? typeof watchedData[promotedTitleField.handle] === 'string'
@@ -346,6 +391,8 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
     // Refs for dual navigation guard (`beforeunload` + `router.on('before')`, `R4.1 §5.4`).
     const isOwnSaveVisitRef = React.useRef(false);
     const bypassLeaveGuardRef = React.useRef(false);
+    const autosaveAbortRef = React.useRef<AbortController | null>(null);
+    const autosaveSeqRef = React.useRef(0);
     const [pendingNavigationUrl, setPendingNavigationUrl] = React.useState<string | null>(null);
     const [savingAndLeaving, setSavingAndLeaving] = React.useState(false);
 
@@ -423,6 +470,10 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
             }
 
             return new Promise<boolean>((resolve) => {
+                // Cancel any pending background auto-save before an explicit save hits disk.
+                autosaveAbortRef.current?.abort();
+                autosaveSeqRef.current += 1;
+
                 void form.handleSubmit(
                     (validValues) => {
                         const finalStatus = overrideStatus ?? validValues.status;
@@ -449,6 +500,9 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                                     { ...validValues, status: finalStatus },
                                     { keepErrors: false, keepDirty: false },
                                 );
+                                setActiveAutosave(null);
+                                setPendingAutosaveBanner(null);
+                                setRevisionCount((c) => c + 1);
                                 resolve(true);
                             },
                             onError: (errors: Record<string, string>) => {
@@ -495,20 +549,171 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
         },
     });
 
-    // Global editor hotkeys (`Cmd+\` Inspector, `Cmd+.` Focus Mode, `Cmd+Shift+P` Preview).
-    const handleOpenPreview = React.useCallback(() => {
-        if (entry.uri && mode === 'edit') {
-            window.open(entry.uri, '_blank', 'noopener,noreferrer');
-        } else {
-            toast('Save this entry first to preview its route.');
-        }
-    }, [entry.uri, mode]);
-
+    // Global editor hotkeys (`Cmd+\` Inspector, `Cmd+.` Focus Mode, `Cmd+Shift+P` Split Live Preview).
     useHotkeys({
         onToggleInspector: toggleInspector,
         onToggleFocusMode: toggleFocusMode,
-        onTogglePreview: handleOpenPreview,
+        onTogglePreview: toggleSplitPreview,
     });
+
+    // Debounced 30s Provisional Draft Auto-Save (`T5.5` — writes strictly to SQL, never disk).
+    const autosaveDraftSnapshot = React.useMemo(
+        () =>
+            JSON.stringify({
+                slug: watchedSlug,
+                status: watchedStatus,
+                publishedAt: watchedPublishedAt ?? null,
+                blueprint: watchedBlueprint,
+                data: watchedData,
+                bodyMarkdown: watchedBodyMarkdown,
+            }),
+        [
+            watchedBlueprint,
+            watchedBodyMarkdown,
+            watchedData,
+            watchedPublishedAt,
+            watchedSlug,
+            watchedStatus,
+        ],
+    );
+
+    const canWriteAutosave =
+        mode === 'edit' && Boolean(entry.id) && collection.permissions.canEdit;
+
+    React.useEffect(() => {
+        if (!canWriteAutosave || !entry.id || !isDirty || saving) {
+            return undefined;
+        }
+        const entryIdForSave = entry.id;
+        const baseEtagForSave = entry.etag ?? null;
+        const timer = window.setTimeout(() => {
+            autosaveAbortRef.current?.abort();
+            const controller = new AbortController();
+            autosaveAbortRef.current = controller;
+            const seq = ++autosaveSeqRef.current;
+
+            const currentValues = form.getValues();
+            void fetch(`${cpPrefix}/entries/${encodeURIComponent(entryIdForSave)}/autosave`, {
+                method: 'PUT',
+                credentials: 'same-origin',
+                headers: buildJsonHeaders(),
+                body: JSON.stringify({
+                    slug: currentValues.slug.trim(),
+                    status: currentValues.status,
+                    publishedAt: currentValues.publishedAt,
+                    blueprint: currentValues.blueprint || entry.blueprint,
+                    data: currentValues.data,
+                    bodyMarkdown: currentValues.bodyMarkdown,
+                    baseEtag: baseEtagForSave,
+                }),
+                signal: controller.signal,
+            })
+                .then((res) => (res.ok ? res.json() : null))
+                .then((payload: { autosave?: ProvisionalAutosave | null } | null) => {
+                    if (seq !== autosaveSeqRef.current || controller.signal.aborted) return;
+                    if (payload?.autosave) {
+                        setActiveAutosave(payload.autosave);
+                    }
+                })
+                .catch(() => {
+                    // Provisional auto-save is best-effort and retries on subsequent edits.
+                });
+        }, AUTOSAVE_DEBOUNCE_MS);
+
+        return () => window.clearTimeout(timer);
+    }, [
+        autosaveDraftSnapshot,
+        canWriteAutosave,
+        cpPrefix,
+        entry.blueprint,
+        entry.etag,
+        entry.id,
+        form,
+        isDirty,
+        saving,
+    ]);
+
+    const handleResumeAutosave = React.useCallback(
+        (autosave: ProvisionalAutosave) => {
+            form.reset(
+                {
+                    slug: autosave.slug || entry.slug,
+                    status: form.getValues('status') || entry.status,
+                    publishedAt: autosave.publishedAt ?? entry.publishedAt ?? null,
+                    blueprint: autosave.blueprint || entry.blueprint,
+                    site: entry.site,
+                    originId: entry.originId ?? null,
+                    data: { ...(autosave.data ?? {}) },
+                    bodyMarkdown: autosave.bodyMarkdown ?? '',
+                },
+                { keepErrors: false, keepDirty: false },
+            );
+            // Mark form dirty so the resumed provisional draft can be saved or published cleanly.
+            form.setValue('data', { ...(autosave.data ?? {}) }, { shouldDirty: true });
+            setPendingAutosaveBanner(null);
+            toast('Resumed provisional auto-saved draft.');
+        },
+        [entry.blueprint, entry.originId, entry.publishedAt, entry.site, entry.slug, entry.status, form],
+    );
+
+    const handleDiscardAutosave = React.useCallback(async () => {
+        if (!entry.id || discardingAutosave) return;
+        setDiscardingAutosave(true);
+        autosaveAbortRef.current?.abort();
+        autosaveSeqRef.current += 1;
+        try {
+            const res = await fetch(`${cpPrefix}/entries/${encodeURIComponent(entry.id)}/autosave`, {
+                method: 'DELETE',
+                credentials: 'same-origin',
+                headers: {
+                    Accept: 'application/json',
+                    'X-Requested-With': 'XMLHttpRequest',
+                    ...buildCsrfHeaders(),
+                },
+            });
+            if (!res.ok) {
+                throw new Error(`HTTP ${res.status}`);
+            }
+            setActiveAutosave(null);
+            setPendingAutosaveBanner(null);
+            toast('Provisional auto-save discarded.');
+        } catch {
+            toast.error('Unable to discard provisional auto-save.');
+        } finally {
+            setDiscardingAutosave(false);
+        }
+    }, [cpPrefix, discardingAutosave, entry.id]);
+
+    const handleRevisionRestored = React.useCallback(
+        (restored: RestoredEntryPayload) => {
+            autosaveAbortRef.current?.abort();
+            autosaveSeqRef.current += 1;
+            setActiveAutosave(null);
+            setPendingAutosaveBanner(null);
+            setRevisionCount(restored.newRevisionNumber);
+            form.reset(
+                {
+                    slug: entry.slug,
+                    status: restored.status,
+                    publishedAt: restored.publishedAt ?? entry.publishedAt ?? null,
+                    blueprint: entry.blueprint,
+                    site: entry.site,
+                    originId: entry.originId ?? null,
+                    data: { ...(restored.data ?? {}) },
+                    bodyMarkdown: restored.bodyMarkdown ?? '',
+                },
+                { keepErrors: false, keepDirty: false },
+            );
+            isOwnSaveVisitRef.current = true;
+            router.reload({
+                only: ['entry', 'revisionCount', 'provisionalAutosave', 'hydratedRelations'],
+                onFinish: () => {
+                    isOwnSaveVisitRef.current = false;
+                },
+            });
+        },
+        [entry.blueprint, entry.originId, entry.publishedAt, entry.site, entry.slug, form],
+    );
 
     // Dual Unsaved-Changes Guard (`beforeunload` + Inertia `router.on('before')`, `frame:mi2f83c8z3`).
     const hasUnsaved = isDirty || hasDirtySlideouts;
@@ -748,17 +953,17 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                     </span>
                     <button
                         type="button"
-                        onClick={() =>
-                            toast(
-                                entry.updatedLabel
-                                    ? `Last updated ${entry.updatedLabel}${entry.updatedBy ? ` by ${entry.updatedBy}` : ''}`
-                                    : 'No revisions recorded yet.',
-                            )
-                        }
-                        className="inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 text-xs font-medium text-ink-secondary transition-colors hover:bg-subtle hover:text-ink cursor-pointer"
+                        disabled={mode === 'create' || !entry.id}
+                        onClick={() => setRevisionsOpen(true)}
+                        className="inline-flex items-center gap-1.5 rounded-sm px-1.5 py-0.5 text-xs font-medium text-ink-secondary transition-colors hover:bg-subtle hover:text-ink disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
                     >
                         <History className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
                         <span>History</span>
+                        {revisionCount > 0 && (
+                            <span className="rounded-sm border border-border bg-subtle px-1 font-mono text-[10px] leading-4 text-ink-muted tabular-nums">
+                                {revisionCount}
+                            </span>
+                        )}
                     </button>
                 </div>
             )}
@@ -1055,10 +1260,236 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
         ? getErrorMessageAtPath(form.formState.errors, `data.${promotedTitleField.handle}`)
         : undefined;
 
+    const resolvedPreviewUri = livePreviewUri || entry.uri || `/${watchedSlug || 'preview'}`;
+
+    const editorColumn = (
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-canvas">
+            {/* Sticky Horizontal Section Tabs + Locale Switcher */}
+            {(mainSections.length > 1 || localeSwitcher) && (
+                <BlueprintSectionTabs
+                    sections={mainSections}
+                    activeSectionKey={activeTab}
+                    onSelectSection={setActiveTab}
+                    flattenedErrors={flattenedErrors}
+                    data={watchedData}
+                    excludeHandles={excludeTitleSet}
+                    extra={localeSwitcher}
+                    className={cn(focusMode && 'justify-center')}
+                />
+            )}
+
+            {/* Provisional Auto-Save Resume / Discard Banner (`T5.5`) */}
+            {pendingAutosaveBanner && mode === 'edit' && (
+                <div
+                    role="status"
+                    data-testid="entry-autosave-banner"
+                    className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-warning-border bg-warning-soft px-4 py-2 text-xs sm:px-6"
+                >
+                    <div className="flex min-w-0 items-center gap-2 text-ink-secondary">
+                        <FileClock
+                            className="h-3.5 w-3.5 shrink-0 text-draft"
+                            strokeWidth={1.5}
+                            aria-hidden="true"
+                        />
+                        <span className="truncate">
+                            Provisional draft auto-saved {pendingAutosaveBanner.updatedRelative}{' '}
+                            (not yet published).
+                        </span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-3">
+                        <button
+                            type="button"
+                            onClick={() => handleResumeAutosave(pendingAutosaveBanner)}
+                            className="font-medium text-accent transition-opacity hover:opacity-80 cursor-pointer"
+                        >
+                            Resume draft
+                        </button>
+                        <button
+                            type="button"
+                            disabled={discardingAutosave}
+                            onClick={() => void handleDiscardAutosave()}
+                            className="font-medium text-ink-secondary transition-colors hover:text-ink disabled:opacity-50 cursor-pointer"
+                        >
+                            {discardingAutosave ? 'Discarding…' : 'Discard auto-save'}
+                        </button>
+                    </div>
+                </div>
+            )}
+
+            {/* Scrollable `68ch` Canvas */}
+            <div
+                ref={canvasRef}
+                data-editor-canvas=""
+                className={cn(
+                    'flex-1 overflow-y-auto pb-24 pt-6',
+                    splitPreviewOpen
+                        ? 'px-6 lg:px-8 lg:pt-8'
+                        : 'px-4 sm:px-8 lg:px-12 lg:pt-10',
+                )}
+            >
+                <form
+                    onSubmit={(e) => {
+                        e.preventDefault();
+                        void submitEntry();
+                    }}
+                    noValidate
+                    className={cn(
+                        'mx-auto w-full space-y-6',
+                        isWideBuilderCanvas
+                            ? 'max-w-[880px]'
+                            : 'max-w-[var(--editor-prose-max)]',
+                    )}
+                >
+                    {/* Primary Section Eyebrow + Borderless Display Title (`frame:8b0s8m1xx1`, `dgj56fw6qs`, `x3jnuw562v`) */}
+                    {promotedTitleField &&
+                        (mainSections.length <= 1 || activeTab === mainSections[0]?.key) && (
+                            <div
+                                data-field-path={`data.${promotedTitleField.handle}`}
+                                className="space-y-2.5"
+                            >
+                                {!splitPreviewOpen && (
+                                    <div className="flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-[0.6px] text-ink-muted">
+                                        <FileText
+                                            className="h-3.5 w-3.5 shrink-0"
+                                            strokeWidth={1.75}
+                                            aria-hidden="true"
+                                        />
+                                        <span className="font-semibold">{collection.title}</span>
+                                        <span>·</span>
+                                        <span className="truncate normal-case tracking-normal">
+                                            {entry.sourcePath}
+                                        </span>
+                                    </div>
+                                )}
+
+                                <Controller
+                                    control={form.control}
+                                    name={`data.${promotedTitleField.handle}`}
+                                    render={({ field: rhfField }) => (
+                                        <textarea
+                                            ref={(node) => {
+                                                titleTextareaRef.current = node;
+                                                rhfField.ref(node);
+                                            }}
+                                            id={`editor-${promotedTitleField.handle}`}
+                                            rows={1}
+                                            disabled={!canWrite || saving}
+                                            value={
+                                                typeof rhfField.value === 'string'
+                                                    ? rhfField.value
+                                                    : ''
+                                            }
+                                            onChange={(e) => rhfField.onChange(e.target.value)}
+                                            onBlur={rhfField.onBlur}
+                                            onKeyDown={(e) => {
+                                                if (e.key === 'Enter') {
+                                                    e.preventDefault();
+                                                    const container = canvasRef.current;
+                                                    if (!container) return;
+                                                    const candidates = Array.from(
+                                                        container.querySelectorAll<HTMLElement>(
+                                                            'textarea, input:not([type="hidden"]), [contenteditable="true"]',
+                                                        ),
+                                                    ).filter(
+                                                        (el) =>
+                                                            el !== titleTextareaRef.current &&
+                                                            !el.hasAttribute('disabled'),
+                                                    );
+                                                    candidates[0]?.focus();
+                                                }
+                                            }}
+                                            placeholder={`Untitled ${collection.singularTitle.toLowerCase()}…`}
+                                            aria-label={promotedTitleField.display}
+                                            aria-invalid={Boolean(promotedTitleError)}
+                                            className="block w-full resize-none overflow-hidden border-0 bg-transparent p-0 text-[1.875rem] font-bold leading-[1.2] tracking-[-0.025em] text-ink placeholder:text-ink-disabled focus:outline-none disabled:opacity-60"
+                                        />
+                                    )}
+                                />
+
+                                {splitPreviewOpen && (
+                                    <div className="inline-flex max-w-full items-center gap-1.5 rounded-sm border border-border bg-subtle px-2 py-0.5 font-mono text-xs text-ink-secondary">
+                                        <Link2
+                                            className="h-3 w-3 shrink-0 text-ink-muted"
+                                            strokeWidth={1.5}
+                                            aria-hidden="true"
+                                        />
+                                        <span className="truncate">{resolvedPreviewUri}</span>
+                                    </div>
+                                )}
+
+                                {promotedTitleError && (
+                                    <p role="alert" className="text-xs font-medium text-danger">
+                                        {promotedTitleError}
+                                    </p>
+                                )}
+                            </div>
+                        )}
+
+                    {/* Dynamic Blueprint Section Form */}
+                    <BlueprintForm
+                        blueprint={blueprint}
+                        form={form}
+                        context={fieldContext}
+                        placement="main"
+                        activeTab={activeTab}
+                        onActiveTabChange={setActiveTab}
+                        hideTabBar
+                        excludeFieldHandles={excludeTitleHandles}
+                        idPrefix="main"
+                        disabled={!canWrite || saving}
+                        renderSectionHeader={(section) =>
+                            isSeoSection(section) ? (
+                                <div className="space-y-1 pb-1">
+                                    <h2 className="text-lg font-semibold tracking-[-0.01em] text-ink">
+                                        Search &amp; sharing
+                                    </h2>
+                                    <p className="text-sm text-ink-muted">
+                                        How this entry appears in search results and when
+                                        it&apos;s shared.
+                                    </p>
+                                </div>
+                            ) : null
+                        }
+                        renderSectionFooter={(section) =>
+                            isSeoSection(section) ? renderSeoPreview() : null
+                        }
+                    />
+
+                    {/* Fallback Markdown Body Editor when Blueprint omits a body/content field */}
+                    {!hasBodyFieldInMain &&
+                        (mainSections.length <= 1 || activeTab === mainSections[0]?.key) && (
+                            <Controller
+                                control={form.control}
+                                name="bodyMarkdown"
+                                render={({ field: rhfField }) => (
+                                    <MarkdownField
+                                        field={{
+                                            handle: 'body_markdown',
+                                            display: 'Body',
+                                            type: 'markdown',
+                                            required: false,
+                                        }}
+                                        name="bodyMarkdown"
+                                        id="entry-body-markdown"
+                                        value={rhfField.value}
+                                        onChange={(nextVal) => rhfField.onChange(nextVal ?? '')}
+                                        onBlur={rhfField.onBlur}
+                                        disabled={!canWrite || saving}
+                                        context={fieldContext}
+                                    />
+                                )}
+                            />
+                        )}
+                </form>
+            </div>
+        </div>
+    );
+
     return (
         <StudioLayout
             activeSection="collections"
             focusMode={focusMode}
+            collapseRail={splitPreviewOpen}
             noMainScroll
             customTopBar={({ openCommandPalette, userMenu }) => (
                 <>
@@ -1118,7 +1549,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                         )}
                     </div>
 
-                    {/* Desktop Top Bar (`frame:dgj56fw6qs`, `frame:8b0s8m1xx1`, >=1024px) */}
+                    {/* Desktop Top Bar (`frame:dgj56fw6qs`, `frame:8b0s8m1xx1`, `frame:x3jnuw562v`, >=1024px) */}
                     <div className="hidden w-full items-center gap-3 lg:flex">
                         <nav
                             aria-label="Breadcrumb"
@@ -1134,7 +1565,18 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                             <span className="max-w-[260px] truncate font-medium text-ink">
                                 {pageHeadingTitle}
                             </span>
+                            {splitPreviewOpen && isDirty && (
+                                <span
+                                    title="Unsaved changes"
+                                    className="ml-1 h-1.5 w-1.5 shrink-0 rounded-full bg-accent"
+                                    aria-label="Unsaved changes"
+                                />
+                            )}
                         </nav>
+
+                        {splitPreviewOpen && (
+                            <StatusChip status={watchedStatus || 'draft'} />
+                        )}
 
                         {/* Focus Mode Saved Status */}
                         {focusMode && (
@@ -1168,7 +1610,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                             </div>
                         )}
 
-                        {!focusMode && (
+                        {!focusMode && !splitPreviewOpen && (
                             <div className="ml-auto flex items-center gap-2">
                                 <button
                                     type="button"
@@ -1187,7 +1629,8 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                                     type="button"
                                     variant="ghost"
                                     size="sm"
-                                    onClick={handleOpenPreview}
+                                    aria-pressed={splitPreviewOpen}
+                                    onClick={toggleSplitPreview}
                                     className="gap-1.5 text-ink-secondary"
                                 >
                                     <Eye className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
@@ -1247,9 +1690,42 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                         <div
                             className={cn(
                                 'flex items-center gap-2.5',
-                                focusMode && 'ml-auto',
+                                (focusMode || splitPreviewOpen) && 'ml-auto',
                             )}
                         >
+                            {/* Split Preview Active Toggle + Secondary Save (`frame:x3jnuw562v`) */}
+                            {splitPreviewOpen && (
+                                <>
+                                    <button
+                                        type="button"
+                                        aria-pressed={splitPreviewOpen}
+                                        onClick={toggleSplitPreview}
+                                        className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border-accent-soft bg-accent-soft px-2.5 text-xs font-medium text-accent transition-colors hover:opacity-90 cursor-pointer"
+                                    >
+                                        <Columns2
+                                            className="h-3.5 w-3.5"
+                                            strokeWidth={1.5}
+                                            aria-hidden="true"
+                                        />
+                                        <span>Split Preview</span>
+                                        <Kbd className="border-border-accent-soft bg-surface/80 text-accent">
+                                            ⌘⇧P
+                                        </Kbd>
+                                    </button>
+                                    {canWrite && (
+                                        <Button
+                                            type="button"
+                                            variant="secondary"
+                                            size="sm"
+                                            disabled={saving}
+                                            onClick={() => void submitEntry(watchedStatus || 'draft')}
+                                        >
+                                            {saving ? 'Saving…' : 'Save'}
+                                        </Button>
+                                    )}
+                                </>
+                            )}
+
                             {focusMode && (
                                 <Tooltip>
                                     <TooltipTrigger asChild>
@@ -1271,7 +1747,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                             )}
 
                             {/* Unsaved changes quiet indicator + Discard (`frame:dgj56fw6qs` / `f5i469orqq`) */}
-                            {!focusMode && isDirty && (
+                            {!focusMode && !splitPreviewOpen && isDirty && (
                                 <div className="flex items-center gap-2.5 text-xs">
                                     <span className="inline-flex items-center gap-1.5 text-ink-muted tabular-nums">
                                         <span
@@ -1343,6 +1819,19 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                                                 <span>Schedule</span>
                                             </DropdownMenuItem>
                                             <DropdownMenuSeparator />
+                                            {mode === 'edit' && entry.id && (
+                                                <DropdownMenuItem
+                                                    onSelect={() => setRevisionsOpen(true)}
+                                                >
+                                                    <History className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
+                                                    <span>Revisions ({revisionCount})</span>
+                                                </DropdownMenuItem>
+                                            )}
+                                            <DropdownMenuItem onSelect={toggleSplitPreview}>
+                                                {splitPreviewOpen
+                                                    ? 'Close Split Preview'
+                                                    : 'Open Split Preview'}
+                                            </DropdownMenuItem>
                                             <DropdownMenuItem onSelect={toggleFocusMode}>
                                                 {focusMode ? 'Exit Focus Mode' : 'Enter Focus Mode'}
                                             </DropdownMenuItem>
@@ -1351,7 +1840,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                                 </div>
                             )}
 
-                            {!focusMode && userMenu}
+                            {!focusMode && !splitPreviewOpen && userMenu}
                         </div>
                     </div>
                 </>
@@ -1359,195 +1848,44 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
         >
             <Head title={`${pageHeadingTitle} · ${collection.title}`} />
 
-            <div className="flex min-h-0 flex-1 overflow-hidden">
-                {/* Main Ghost-Inspired `68ch` Writing Canvas Column */}
-                <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-canvas">
-                    {/* Sticky Horizontal Section Tabs + Locale Switcher */}
-                    {(mainSections.length > 1 || localeSwitcher) && (
-                        <BlueprintSectionTabs
-                            sections={mainSections}
-                            activeSectionKey={activeTab}
-                            onSelectSection={setActiveTab}
-                            flattenedErrors={flattenedErrors}
+            {splitPreviewOpen ? (
+                <SplitPreviewLayout
+                    editorPane={editorColumn}
+                    previewPane={
+                        <LivePreviewPane
+                            collection={collection.handle}
+                            entryId={entry.id ?? null}
+                            site={entry.site}
+                            blueprint={watchedBlueprint}
+                            slug={watchedSlug}
+                            status={watchedStatus}
+                            publishedAt={watchedPublishedAt ?? null}
+                            originId={watchedOriginId}
                             data={watchedData}
-                            excludeHandles={excludeTitleSet}
-                            extra={localeSwitcher}
-                            className={cn(focusMode && 'justify-center')}
+                            bodyMarkdown={watchedBodyMarkdown}
+                            isDirty={isDirty || Boolean(activeAutosave)}
+                            fallbackUri={entry.uri ?? null}
+                            cpPrefix={cpPrefix}
+                            onUriChange={setLivePreviewUri}
                         />
-                    )}
+                    }
+                />
+            ) : (
+                <div className="flex min-h-0 flex-1 overflow-hidden">
+                    {editorColumn}
 
-                    {/* Scrollable `68ch` Canvas */}
-                    <div
-                        ref={canvasRef}
-                        data-editor-canvas=""
-                        className="flex-1 overflow-y-auto px-4 pb-24 pt-6 sm:px-8 lg:px-12 lg:pt-10"
-                    >
-                        <form
-                            onSubmit={(e) => {
-                                e.preventDefault();
-                                void submitEntry();
-                            }}
-                            noValidate
-                            className={cn(
-                                'mx-auto w-full space-y-6',
-                                isWideBuilderCanvas
-                                    ? 'max-w-[880px]'
-                                    : 'max-w-[var(--editor-prose-max)]',
-                            )}
+                    {/* Collapsible 336px Desktop Right Meta Inspector (`>=1024px`) */}
+                    {!focusMode && inspectorOpen && (
+                        <aside
+                            aria-label="Entry details inspector"
+                            data-testid="entry-meta-inspector"
+                            className="hidden w-[var(--inspector-width)] shrink-0 flex-col overflow-y-auto border-l border-border bg-surface lg:flex"
                         >
-                            {/* Primary Section Eyebrow + Borderless Display Title (`frame:8b0s8m1xx1`, `dgj56fw6qs`) */}
-                            {promotedTitleField &&
-                                (mainSections.length <= 1 ||
-                                    activeTab === mainSections[0]?.key) && (
-                                    <div
-                                        data-field-path={`data.${promotedTitleField.handle}`}
-                                        className="space-y-2.5"
-                                    >
-                                        <div className="flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-[0.6px] text-ink-muted">
-                                            <FileText
-                                                className="h-3.5 w-3.5 shrink-0"
-                                                strokeWidth={1.75}
-                                                aria-hidden="true"
-                                            />
-                                            <span className="font-semibold">
-                                                {collection.title}
-                                            </span>
-                                            <span>·</span>
-                                            <span className="truncate normal-case tracking-normal">
-                                                {entry.sourcePath}
-                                            </span>
-                                        </div>
-
-                                        <Controller
-                                            control={form.control}
-                                            name={`data.${promotedTitleField.handle}`}
-                                            render={({ field: rhfField }) => (
-                                                <textarea
-                                                    ref={(node) => {
-                                                        titleTextareaRef.current = node;
-                                                        rhfField.ref(node);
-                                                    }}
-                                                    id={`editor-${promotedTitleField.handle}`}
-                                                    rows={1}
-                                                    disabled={!canWrite || saving}
-                                                    value={
-                                                        typeof rhfField.value === 'string'
-                                                            ? rhfField.value
-                                                            : ''
-                                                    }
-                                                    onChange={(e) =>
-                                                        rhfField.onChange(e.target.value)
-                                                    }
-                                                    onBlur={rhfField.onBlur}
-                                                    onKeyDown={(e) => {
-                                                        if (e.key === 'Enter') {
-                                                            e.preventDefault();
-                                                            const container = canvasRef.current;
-                                                            if (!container) return;
-                                                            const candidates = Array.from(
-                                                                container.querySelectorAll<HTMLElement>(
-                                                                    'textarea, input:not([type="hidden"]), [contenteditable="true"]',
-                                                                ),
-                                                            ).filter(
-                                                                (el) =>
-                                                                    el !== titleTextareaRef.current &&
-                                                                    !el.hasAttribute('disabled'),
-                                                            );
-                                                            candidates[0]?.focus();
-                                                        }
-                                                    }}
-                                                    placeholder={`Untitled ${collection.singularTitle.toLowerCase()}…`}
-                                                    aria-label={promotedTitleField.display}
-                                                    aria-invalid={Boolean(promotedTitleError)}
-                                                    className="block w-full resize-none overflow-hidden border-0 bg-transparent p-0 text-[1.875rem] font-bold leading-[1.2] tracking-[-0.025em] text-ink placeholder:text-ink-disabled focus:outline-none disabled:opacity-60"
-                                                />
-                                            )}
-                                        />
-
-                                        {promotedTitleError && (
-                                            <p
-                                                role="alert"
-                                                className="text-xs font-medium text-danger"
-                                            >
-                                                {promotedTitleError}
-                                            </p>
-                                        )}
-                                    </div>
-                                )}
-
-                            {/* Dynamic Blueprint Section Form */}
-                            <BlueprintForm
-                                blueprint={blueprint}
-                                form={form}
-                                context={fieldContext}
-                                placement="main"
-                                activeTab={activeTab}
-                                onActiveTabChange={setActiveTab}
-                                hideTabBar
-                                excludeFieldHandles={excludeTitleHandles}
-                                idPrefix="main"
-                                disabled={!canWrite || saving}
-                                renderSectionHeader={(section) =>
-                                    isSeoSection(section) ? (
-                                        <div className="space-y-1 pb-1">
-                                            <h2 className="text-lg font-semibold tracking-[-0.01em] text-ink">
-                                                Search &amp; sharing
-                                            </h2>
-                                            <p className="text-sm text-ink-muted">
-                                                How this entry appears in search results and when
-                                                it&apos;s shared.
-                                            </p>
-                                        </div>
-                                    ) : null
-                                }
-                                renderSectionFooter={(section) =>
-                                    isSeoSection(section) ? renderSeoPreview() : null
-                                }
-                            />
-
-                            {/* Fallback Markdown Body Editor when Blueprint omits a body/content field */}
-                            {!hasBodyFieldInMain &&
-                                (mainSections.length <= 1 ||
-                                    activeTab === mainSections[0]?.key) && (
-                                    <Controller
-                                        control={form.control}
-                                        name="bodyMarkdown"
-                                        render={({ field: rhfField }) => (
-                                            <MarkdownField
-                                                field={{
-                                                    handle: 'body_markdown',
-                                                    display: 'Body',
-                                                    type: 'markdown',
-                                                    required: false,
-                                                }}
-                                                name="bodyMarkdown"
-                                                id="entry-body-markdown"
-                                                value={rhfField.value}
-                                                onChange={(nextVal) =>
-                                                    rhfField.onChange(nextVal ?? '')
-                                                }
-                                                onBlur={rhfField.onBlur}
-                                                disabled={!canWrite || saving}
-                                                context={fieldContext}
-                                            />
-                                        )}
-                                    />
-                                )}
-                        </form>
-                    </div>
+                            {renderInspectorBody(false)}
+                        </aside>
+                    )}
                 </div>
-
-                {/* Collapsible 336px Desktop Right Meta Inspector (`>=1024px`) */}
-                {!focusMode && inspectorOpen && (
-                    <aside
-                        aria-label="Entry details inspector"
-                        data-testid="entry-meta-inspector"
-                        className="hidden w-[var(--inspector-width)] shrink-0 flex-col overflow-y-auto border-l border-border bg-surface lg:flex"
-                    >
-                        {renderInspectorBody(false)}
-                    </aside>
-                )}
-            </div>
+            )}
 
             {/* Mobile Bottom "Details" Sheet (`<1024px`, matching `frame:av7yt46j02`) */}
             <Sheet open={mobileDetailsOpen} onOpenChange={setMobileDetailsOpen}>
@@ -1564,17 +1902,49 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                     </div>
                     <div className="flex items-center justify-between border-b border-border px-4 py-3">
                         <span className="text-[15px] font-semibold text-ink">Details</span>
-                        <button
-                            type="button"
-                            onClick={() => setMobileDetailsOpen(false)}
-                            className="text-sm font-medium text-accent transition-opacity hover:opacity-80 cursor-pointer"
-                        >
-                            Done
-                        </button>
+                        <div className="flex items-center gap-3">
+                            {mode === 'edit' && entry.id && (
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        setMobileDetailsOpen(false);
+                                        setRevisionsOpen(true);
+                                    }}
+                                    className="inline-flex items-center gap-1 text-xs font-medium text-ink-secondary hover:text-ink cursor-pointer"
+                                >
+                                    <History className="h-3.5 w-3.5" strokeWidth={1.5} aria-hidden="true" />
+                                    <span>History</span>
+                                </button>
+                            )}
+                            <button
+                                type="button"
+                                onClick={() => setMobileDetailsOpen(false)}
+                                className="text-sm font-medium text-accent transition-opacity hover:opacity-80 cursor-pointer"
+                            >
+                                Done
+                            </button>
+                        </div>
                     </div>
                     <div className="overflow-y-auto">{renderInspectorBody(true)}</div>
                 </SheetContent>
             </Sheet>
+
+            {/* Revisions & Provisional Auto-Save Drawer (`T5.5`, `frame:gf41rk97bi`, `frame:2pbre0d4qv`) */}
+            {mode === 'edit' && entry.id && (
+                <RevisionsDrawer
+                    open={revisionsOpen}
+                    onOpenChange={setRevisionsOpen}
+                    entryId={entry.id}
+                    blueprintFields={allFields}
+                    cpPrefix={cpPrefix}
+                    onRestored={handleRevisionRestored}
+                    onAutosaveDiscarded={() => {
+                        setActiveAutosave(null);
+                        setPendingAutosaveBanner(null);
+                    }}
+                    onResumeAutosave={handleResumeAutosave}
+                />
+            )}
 
             {/* Unsaved-Changes Leave Confirm Dialog (`frame:mi2f83c8z3`, 480px, no blur) */}
             <AlertDialog
