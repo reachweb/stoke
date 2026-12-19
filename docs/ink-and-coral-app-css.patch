@@ -1,0 +1,210 @@
+--- a/resources/css/app.css	2026-12-19 12:08:16
++++ b/resources/css/app.css	2026-12-19 12:08:16
+@@ -7,35 +7,39 @@
+    LAYER 1: PRIMITIVE TOKENS (Raw palette, typography, scale, radii, motion)
+    ============================================================================ */
+ :root {
+-  /* Warm Stone Neutrals */
+-  --p-stone-50: #FAFAF9;
+-  --p-stone-100: #F4F3F0;
+-  --p-stone-200: #E7E5E0;
+-  --p-stone-300: #D6D3CC;
+-  --p-stone-400: #A8A29E;
+-  --p-stone-500: #78716C;
+-  --p-stone-600: #57534E;
+-  --p-stone-700: #44403C;
+-  --p-stone-800: #292524;
+-  --p-stone-900: #1C1917;
+-  --p-stone-950: #0C0C0E;
++  /* Graphite Neutrals (cool, near-neutral) */
++  --p-graphite-50: #FAFAFB;
++  --p-graphite-100: #F2F2F4;
++  --p-graphite-200: #E4E4E8;
++  --p-graphite-300: #D3D3DA;
++  --p-graphite-400: #A1A1AB;
++  --p-graphite-500: #6B6B75;
++  --p-graphite-600: #56565F;
++  --p-graphite-700: #45454D;
++  --p-graphite-800: #303036;
++  --p-graphite-900: #1B1B1F;
++  --p-graphite-950: #0D0D0F;
+ 
+   /* Dark Obsidian Surfaces */
+-  --p-obsidian-950: #0C0C0E;
+-  --p-obsidian-900: #141417;
+-  --p-obsidian-850: #1B1B20;
+-  --p-obsidian-800: #24242B;
++  --p-obsidian-950: #0D0D0F;
++  --p-obsidian-900: #151518;
++  --p-obsidian-850: #1D1D21;
++  --p-obsidian-800: #26262C;
+   --p-obsidian-700: #32323C;
+ 
+-  /* Stoke Ember Brand Accent (Overridable via config/stoke.yaml CSS injection) */
+-  --p-ember-50: #FFF5F0;
+-  --p-ember-100: #FFE6D9;
+-  --p-ember-200: #E9C7B6;
+-  --p-ember-400: #F07542;
+-  --p-ember-500: #E26430;
+-  --p-ember-600: #C84E1D; /* 4.65:1 contrast with #FFFFFF */
+-  --p-ember-700: #A63D14;
++  /* Ink & Bone Accent (Overridable via config/stoke.yaml CSS injection) */
++  --p-ink-900: #1B1B1F; /* 17.17:1 contrast with #FFFFFF */
++  --p-ink-700: #3A3A42;
++  --p-ink-200: #C9C9D1;
++  --p-ink-100: #EFEFF2;
++  --p-ink-50: #F7F7F9;
++  --p-bone-100: #F5F5F6;
++  --p-bone-300: #D9D9DE;
+ 
++  /* Coral: robin logo and firedog ONLY. Too close to Danger for any UI use. */
++  --p-coral-500: #FF5A4D;
++  --p-coral-400: #FF6F62;
++
+   /* Functional Status & AI Spectrum */
+   --p-emerald-50: #ECFDF5;
+   --p-emerald-600: #047857; /* 5.48:1 contrast with #FFFFFF */
+@@ -73,36 +77,36 @@
+    LAYER 2: SEMANTIC TOKENS (Light Mode Default)
+    ============================================================================ */
+ :root {
+-  --bg-canvas: var(--p-stone-50);
++  --bg-canvas: var(--p-graphite-50);
+   --bg-surface: #FFFFFF;
+-  --bg-subtle: var(--p-stone-100);
++  --bg-subtle: var(--p-graphite-100);
+   --bg-elevated: #FFFFFF;
+-  --bg-interactive-hover: var(--p-stone-100);
+-  --bg-row-selected: #FDF6F2;
+-  --bg-scrim: rgb(28 25 23 / 0.42);
+-  --bg-scrim-light: rgb(28 25 23 / 0.32);
+-  --bg-floating-bar: var(--p-stone-900);
+-  --fg-floating-bar: #FAFAF9;
+-  --fg-floating-bar-muted: var(--p-stone-300);
++  --bg-interactive-hover: var(--p-graphite-100);
++  --bg-row-selected: var(--p-ink-50);
++  --bg-scrim: rgb(27 27 31 / 0.42);
++  --bg-scrim-light: rgb(27 27 31 / 0.32);
++  --bg-floating-bar: var(--p-graphite-900);
++  --fg-floating-bar: #FAFAFB;
++  --fg-floating-bar-muted: var(--p-graphite-300);
+   --fg-floating-bar-danger: var(--p-crimson-400);
+-  --border-floating-bar: var(--p-stone-800);
++  --border-floating-bar: var(--p-graphite-800);
+ 
+-  --fg-primary: var(--p-stone-900);
+-  --fg-secondary: var(--p-stone-600);
+-  --fg-muted: var(--p-stone-500);
+-  --fg-disabled: var(--p-stone-400);
++  --fg-primary: var(--p-graphite-900);
++  --fg-secondary: var(--p-graphite-600);
++  --fg-muted: var(--p-graphite-500);
++  --fg-disabled: var(--p-graphite-400);
+   --fg-on-accent: #FFFFFF;
+   --fg-on-ai: #FFFFFF;
+ 
+-  --border-subtle: var(--p-stone-200);
+-  --border-row: #EFEDE9;
+-  --border-strong: var(--p-stone-300);
+-  --border-focus: var(--p-ember-600);
+-  --border-accent-soft: var(--p-ember-200);
++  --border-subtle: var(--p-graphite-200);
++  --border-row: #EDEDF0;
++  --border-strong: var(--p-graphite-300);
++  --border-focus: var(--p-ink-900);
++  --border-accent-soft: var(--p-ink-200);
+ 
+-  --accent-primary: var(--p-ember-600);
+-  --accent-primary-hover: var(--p-ember-700);
+-  --accent-soft: var(--p-ember-50);
++  --accent-primary: var(--p-ink-900);
++  --accent-primary-hover: var(--p-ink-700);
++  --accent-soft: var(--p-ink-100);
+ 
+   --status-published: var(--p-emerald-600);
+   --status-published-soft: var(--p-emerald-50);
+@@ -119,15 +123,15 @@
+   --status-ai-soft: var(--p-violet-50);
+   --status-ai-border: var(--p-violet-200);
+ 
+-  --ring-accent: rgb(200 78 29 / 0.14);
++  --ring-accent: rgb(27 27 31 / 0.14);
+   --ring-danger: rgb(220 38 38 / 0.12);
+-  --scrollbar-thumb: rgb(120 113 108 / 0.35);
+-  --scrollbar-thumb-hover: rgb(120 113 108 / 0.6);
++  --scrollbar-thumb: rgb(113 113 123 / 0.35);
++  --scrollbar-thumb-hover: rgb(113 113 123 / 0.6);
+ 
+-  --elevation-sm: 0 1px 2px 0 rgb(28 25 23 / 0.05);
+-  --elevation-md: 0 6px 20px -4px rgb(28 25 23 / 0.08), 0 2px 6px -2px rgb(28 25 23 / 0.04);
+-  --elevation-dialog: 0 16px 48px rgb(28 25 23 / 0.18), 0 1px 2px rgb(28 25 23 / 0.06);
+-  --elevation-slideout: -8px 0 32px -4px rgb(28 25 23 / 0.14);
++  --elevation-sm: 0 1px 2px 0 rgb(27 27 31 / 0.05);
++  --elevation-md: 0 6px 20px -4px rgb(27 27 31 / 0.08), 0 2px 6px -2px rgb(27 27 31 / 0.04);
++  --elevation-dialog: 0 16px 48px rgb(27 27 31 / 0.18), 0 1px 2px rgb(27 27 31 / 0.06);
++  --elevation-slideout: -8px 0 32px -4px rgb(27 27 31 / 0.14);
+ }
+ 
+ /* ============================================================================
+@@ -139,31 +143,31 @@
+   --bg-subtle: var(--p-obsidian-850);
+   --bg-elevated: var(--p-obsidian-800);
+   --bg-interactive-hover: var(--p-obsidian-850);
+-  --bg-row-selected: rgb(240 117 66 / 0.10);
++  --bg-row-selected: rgb(245 245 246 / 0.10);
+   --bg-scrim: rgb(0 0 0 / 0.62);
+   --bg-scrim-light: rgb(0 0 0 / 0.55);
+   --bg-floating-bar: var(--p-obsidian-800);
+-  --fg-floating-bar: #F5F5F4;
+-  --fg-floating-bar-muted: #B5B2AC;
++  --fg-floating-bar: #F5F5F6;
++  --fg-floating-bar-muted: #B2B2BA;
+   --fg-floating-bar-danger: var(--p-crimson-400);
+   --border-floating-bar: var(--p-obsidian-700);
+ 
+-  --fg-primary: #F5F5F4;
+-  --fg-secondary: #B5B2AC;
+-  --fg-muted: #84807A;
+-  --fg-disabled: #5C5954;
+-  --fg-on-accent: #0C0C0E;
+-  --fg-on-ai: #0C0C0E;
++  --fg-primary: #F5F5F6;
++  --fg-secondary: #B2B2BA;
++  --fg-muted: #85858F;
++  --fg-disabled: #5C5C66;
++  --fg-on-accent: #0D0D0F;
++  --fg-on-ai: #0D0D0F;
+ 
+-  --border-subtle: #26262E;
++  --border-subtle: #2A2A30;
+   --border-row: #1F1F26;
+-  --border-strong: #373742;
+-  --border-focus: var(--p-ember-400);
+-  --border-accent-soft: rgb(240 117 66 / 0.35);
++  --border-strong: #3B3B44;
++  --border-focus: var(--p-bone-100);
++  --border-accent-soft: rgb(245 245 246 / 0.35);
+ 
+-  --accent-primary: var(--p-ember-400);
+-  --accent-primary-hover: #F5895C;
+-  --accent-soft: rgb(240 117 66 / 0.14);
++  --accent-primary: var(--p-bone-100);
++  --accent-primary-hover: var(--p-bone-300);
++  --accent-soft: rgb(245 245 246 / 0.14);
+ 
+   --status-published: var(--p-emerald-400);
+   --status-published-soft: rgb(52 211 153 / 0.12);
+@@ -180,10 +184,10 @@
+   --status-ai-soft: rgb(154 141 247 / 0.14);
+   --status-ai-border: rgb(154 141 247 / 0.32);
+ 
+-  --ring-accent: rgb(240 117 66 / 0.22);
++  --ring-accent: rgb(245 245 246 / 0.22);
+   --ring-danger: rgb(248 113 113 / 0.20);
+-  --scrollbar-thumb: rgb(132 128 122 / 0.35);
+-  --scrollbar-thumb-hover: rgb(132 128 122 / 0.6);
++  --scrollbar-thumb: rgb(133 133 143 / 0.35);
++  --scrollbar-thumb-hover: rgb(133 133 143 / 0.6);
+ 
+   --elevation-sm: 0 1px 2px 0 rgb(0 0 0 / 0.35);
+   --elevation-md: 0 8px 24px -4px rgb(0 0 0 / 0.55);
