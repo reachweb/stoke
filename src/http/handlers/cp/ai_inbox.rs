@@ -344,7 +344,12 @@ fn resolve_mcp_endpoint_url(state: &AppState, request: Option<&Request>) -> Stri
         && let Some(host) = req.headers().get("host").and_then(|h| h.to_str().ok())
     {
         let clean = host.trim();
-        if !clean.is_empty() && !clean.chars().any(char::is_whitespace) {
+        if let Ok(authority) = laravel::axum::http::uri::Authority::try_from(clean)
+            && !authority.host().is_empty()
+            && clean
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
+        {
             return format!("http://{clean}{http_path}");
         }
     }
@@ -935,7 +940,7 @@ pub async fn index(
         Some(500),
     )?;
 
-    Ok(render_cp(
+    let mut resp = render_cp(
         "AiInbox/Index",
         props! {
             activity => activity_prop,
@@ -944,7 +949,14 @@ pub async fn index(
             tokensUrl => tokens_url,
         },
     )
-    .into_response())
+    .into_response();
+    resp.headers_mut().insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store, max-age=0"),
+    );
+    resp.headers_mut()
+        .insert(PRAGMA, HeaderValue::from_static("no-cache"));
+    Ok(resp)
 }
 
 /// `POST /cp/ai/reviews/{id}/approve` — Atomically approve an AI/editorial draft review and publish
@@ -1501,7 +1513,7 @@ pub async fn tokens_index(
         ));
     }
 
-    Ok(render_cp(
+    let mut resp = render_cp(
         "Settings/Tokens",
         props! {
             tokens,
@@ -1517,7 +1529,14 @@ pub async fn tokens_index(
             settingsUrl => settings_url,
         },
     )
-    .into_response())
+    .into_response();
+    resp.headers_mut().insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store, max-age=0"),
+    );
+    resp.headers_mut()
+        .insert(PRAGMA, HeaderValue::from_static("no-cache"));
+    Ok(resp)
 }
 
 /// `POST /cp/settings/tokens` — Mint a new MCP Personal Access Token (`frame:2k6d5bpipq` -> `frame:0ng9zwo0tn`).
@@ -1548,22 +1567,26 @@ pub async fn tokens_store(
 
     // Validate scopes strictly against canonical Stoke MCP scopes.
     let mut canonical_scopes: Vec<String> = Vec::new();
-    for raw_scope in &payload.scopes {
-        match raw_scope.trim().parse::<McpScope>() {
-            Ok(parsed) => {
-                let s = parsed.as_str().to_owned();
-                if !canonical_scopes.contains(&s) {
-                    canonical_scopes.push(s);
+    if payload.scopes.len() > 16 {
+        errors.push(FieldError::new("scopes", "Too many scopes specified."));
+    } else {
+        for raw_scope in &payload.scopes {
+            match raw_scope.trim().parse::<McpScope>() {
+                Ok(parsed) => {
+                    let s = parsed.as_str().to_owned();
+                    if !canonical_scopes.contains(&s) {
+                        canonical_scopes.push(s);
+                    }
                 }
-            }
-            Err(_) => {
-                errors.push(FieldError::new(
-                    "scopes",
-                    format!(
-                        "Invalid scope '{}'. Allowed scopes: mcp:read, mcp:schema, mcp:write, mcp:publish.",
-                        raw_scope.trim()
-                    ),
-                ));
+                Err(_) => {
+                    errors.push(FieldError::new(
+                        "scopes",
+                        format!(
+                            "Invalid scope '{}'. Allowed scopes: mcp:read, mcp:schema, mcp:write, mcp:publish.",
+                            raw_scope.trim()
+                        ),
+                    ));
+                }
             }
         }
     }

@@ -602,17 +602,31 @@ async fn mcp_token_lifecycle_never_leaks_secrets_and_revocation_cuts_off_immedia
         let expected_hash = hash_pat(&plaintext);
         let token_id = create_json["record"]["id"].as_i64().unwrap();
 
-        // 2. Subsequent `GET /cp/settings/tokens` MUST NEVER contain plaintext or SHA-256 hash.
+        // 2. Subsequent `GET /cp/settings/tokens` MUST NEVER contain plaintext or SHA-256 hash,
+        //    and MUST emit `Cache-Control: private, no-store` on both API & Inertia responses.
         let list_resp = app
             .get("/cp/settings/tokens")
             .acting_as(&admin)
             .header("accept", "application/json")
             .await;
         list_resp.assert_ok();
+        assert!(
+            list_resp
+                .header("cache-control")
+                .is_some_and(|v| v.contains("no-store"))
+        );
         let list_text = list_resp.text();
         assert!(!list_text.contains(&plaintext));
         assert!(!list_text.contains(&expected_hash));
         assert!(list_text.contains("docs-sync"));
+
+        let html_tokens_resp = app.get("/cp/settings/tokens").acting_as(&admin).await;
+        html_tokens_resp.assert_ok();
+        assert!(
+            html_tokens_resp
+                .header("cache-control")
+                .is_some_and(|v| v.contains("no-store"))
+        );
 
         // 3. Token authenticates cleanly on Streamable HTTP `/mcp`.
         let session_id = initialize_mcp_session(&app, &plaintext).await;
@@ -759,7 +773,7 @@ Published welcome body with fresh paragraph.
             .await;
         blocked_trav_diff.assert_unprocessable();
 
-        // 3. `POST /cp/git/commit` rejects `.env` staging with 422.
+        // 3. `POST /cp/git/commit` rejects `.env` and pathspec wildcard globs with 422.
         let bad_commit = app
             .post("/cp/git/commit")
             .acting_as(&admin)
@@ -770,6 +784,17 @@ Published welcome body with fresh paragraph.
             }))
             .await;
         bad_commit.assert_unprocessable();
+
+        let glob_commit = app
+            .post("/cp/git/commit")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({
+                "paths": ["content/*"],
+                "message": "wildcard injection attempt"
+            }))
+            .await;
+        glob_commit.assert_unprocessable();
 
         // 4. `POST /cp/git/commit` cleanly commits allowlisted content with authenticated attribution.
         let good_commit = app

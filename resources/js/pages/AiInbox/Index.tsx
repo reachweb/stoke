@@ -171,7 +171,7 @@ export default function AiInboxPage() {
 
     // Graceful HTTP polling fallback whenever Reverb WebSockets are disabled or offline.
     const { status: realtimeStatus, isPolling } = usePollingFallback(() => {
-        router.reload({ only: ['activity', 'reviews', 'summary'] });
+        router.reload({ only: ['activity', 'reviews', 'summary', 'aiPendingCount'] });
     }, 4000);
 
     const [approvingId, setApprovingId] = React.useState<number | null>(null);
@@ -251,7 +251,7 @@ export default function AiInboxPage() {
                 return;
             }
             toast.success(body.message || `Approved and published "${review.entryTitle}".`);
-            router.reload({ only: ['activity', 'reviews', 'summary'] });
+            router.reload({ only: ['activity', 'reviews', 'summary', 'aiPendingCount'] });
         } catch {
             const msg = 'Network error while approving draft.';
             setActionError(msg);
@@ -296,7 +296,7 @@ export default function AiInboxPage() {
             setRejectDialogOpen(false);
             setRejectReason('');
             setRejectBacklinks(null);
-            router.reload({ only: ['activity', 'reviews', 'summary'] });
+            router.reload({ only: ['activity', 'reviews', 'summary', 'aiPendingCount'] });
         } catch {
             const msg = 'Network error while rejecting draft.';
             setActionError(msg);

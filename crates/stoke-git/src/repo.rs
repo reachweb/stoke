@@ -54,6 +54,9 @@ const INDEX_LOCK_BACKOFF_MS: [u64; INDEX_LOCK_MAX_ATTEMPTS] = [50, 100, 200, 400
 /// Number of context lines included around diff hunks.
 const DIFF_CONTEXT_LINES: usize = 3;
 
+/// Maximum number of paths accepted in a single `stage_and_commit` call.
+pub const MAX_STAGE_PATHS: usize = 500;
+
 /// Relative directory prefixes permitted for CP Git status, diffing, staging, and commits.
 pub const ALLOWED_PREFIXES: &[&str] = &[
     "content/",
@@ -430,10 +433,16 @@ fn normalize_and_check_lexical(raw_path: &str) -> Result<String, GitError> {
                         reason: "path must be valid UTF-8".to_owned(),
                     });
                 };
-                if s.is_empty() || s.contains(':') {
+                if s.is_empty()
+                    || s.contains(':')
+                    || s.contains('*')
+                    || s.contains('?')
+                    || s.contains('[')
+                    || s.contains(']')
+                {
                     return Err(GitError::DisallowedPath {
                         path: raw_path.to_owned(),
-                        reason: "path contains invalid segment or drive prefix".to_owned(),
+                        reason: "path contains invalid segment, drive prefix, or Git pathspec wildcard".to_owned(),
                     });
                 }
                 segments.push(s);
@@ -775,6 +784,14 @@ impl GitService {
     ) -> Result<CommitResult, GitError> {
         if paths.is_empty() {
             return Err(GitError::EmptyPathSelection);
+        }
+        if paths.len() > MAX_STAGE_PATHS {
+            return Err(GitError::DisallowedPath {
+                path: format!("<{} paths>", paths.len()),
+                reason: format!(
+                    "cannot stage more than {MAX_STAGE_PATHS} paths in a single commit"
+                ),
+            });
         }
 
         let sanitized_message = sanitize_commit_message(message)?;
@@ -1732,23 +1749,27 @@ async fn run_git_once(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
-        // Strict non-interactive & network-disabled environment guards (`R5.1 §3.2`).
+        // Strict non-interactive, literal-pathspec & network-disabled guards (`R5.1 §3.2`).
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ASKPASS", "/usr/bin/false")
         .env("SSH_ASKPASS", "/usr/bin/false")
         .env("GIT_SSH_COMMAND", "false")
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("LC_ALL", "C")
         .env("GIT_AUTHOR_NAME", &author.name)
         .env("GIT_AUTHOR_EMAIL", &author.email)
         .env("GIT_COMMITTER_NAME", &author.name)
         .env("GIT_COMMITTER_EMAIL", &author.email)
-        // Hardened per-invocation Git config flags (disable ext protocol, gpg pinentry, and hooks).
+        // Hardened per-invocation Git config flags (disable ext protocol, gpg pinentry, fsmonitor, and hooks).
         .arg("-c")
         .arg("protocol.ext.allow=never")
         .arg("-c")
         .arg("commit.gpgsign=false")
         .arg("-c")
         .arg("core.hooksPath=/dev/null")
+        .arg("-c")
+        .arg("core.fsmonitor=false")
         .arg("-c")
         .arg(format!("user.name={}", author.name))
         .arg("-c")
@@ -2002,6 +2023,11 @@ mod tests {
             "content\\evil.md",
             "-rf",
             "--all",
+            "content/*",
+            "content/collections/articles/*.md",
+            "content/collections/articles/h?llo.md",
+            "content/collections/articles/[a-z].md",
+            ":(top)content/collections/articles/hello.md",
             "content/foo\0bar.md",
             "",
         ] {

@@ -13,6 +13,7 @@ use std::sync::Arc;
 use chrono::Utc;
 use laravel::auth::Authenticated;
 use laravel::container::Inject;
+use laravel::http::header::{CACHE_CONTROL, PRAGMA, HeaderValue};
 use laravel::http::{IntoResponse, Redirect, Request, Response, StatusCode};
 use laravel::inertia::{self, Inertia, props};
 use serde::{Deserialize, Serialize};
@@ -402,7 +403,7 @@ pub async fn index(
             .unwrap_or_default()
     });
 
-    Ok(render_cp(
+    let mut resp = render_cp(
         "Git/Index",
         props! {
             summary,
@@ -416,7 +417,14 @@ pub async fn index(
             diffUrl => diff_url,
         },
     )
-    .into_response())
+    .into_response();
+    resp.headers_mut().insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store, max-age=0"),
+    );
+    resp.headers_mut()
+        .insert(PRAGMA, HeaderValue::from_static("no-cache"));
+    Ok(resp)
 }
 
 /// `GET /cp/git/diff?path=<rel_path>` — Returns the structured hunk & unified diff for a single
