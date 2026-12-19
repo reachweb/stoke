@@ -1,0 +1,114 @@
+# =============================================================================
+# Stoke CMS — Production-Ready Local & Self-Hosted Docker Compose Stack
+# =============================================================================
+# Usage:
+#   1. Copy `.env.example` to `.env` and set strong random values for:
+#        APP_KEY (e.g. `stoke key:generate`)
+#        STOKE_MEDIA_SIGNING_KEY (32+ random bytes)
+#        REVERB_APP_ID / REVERB_APP_KEY / REVERB_APP_SECRET (when using reverb)
+#   2. SQLite default (zero external DB):
+#        docker compose up -d --build
+#   3. With Reverb live-preview & presence WebSocket sidecar:
+#        docker compose --profile reverb up -d --build
+#   4. With PostgreSQL operational database (and Reverb):
+#        DB_CONNECTION=pgsql DATABASE_URL=postgres://stoke:change-me@postgres:5432/stoke \
+#          docker compose --profile postgres --profile reverb up -d --build
+#   5. Run migrations once against a fresh database:
+#        docker compose exec stoke stoke migrate --force
+
+services:
+  stoke:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+      args:
+        INCLUDE_GIT: "${STOKE_DOCKER_INCLUDE_GIT:-false}"
+    image: stoke-cms:local
+    restart: unless-stopped
+    ports:
+      - "${STOKE_HTTP_PORT:-8000}:8000"
+    environment:
+      APP_NAME: "${APP_NAME:-Stoke}"
+      APP_ENV: "${APP_ENV:-production}"
+      APP_DEBUG: "${APP_DEBUG:-false}"
+      APP_URL: "${APP_URL:-http://127.0.0.1:8000}"
+      APP_KEY: "${APP_KEY:?Set APP_KEY in .env before starting Stoke in production}"
+      STOKE_MEDIA_SIGNING_KEY: "${STOKE_MEDIA_SIGNING_KEY:-}"
+      DB_CONNECTION: "${DB_CONNECTION:-sqlite}"
+      DB_DATABASE: "${DB_DATABASE:-/app/storage/stoke.sqlite}"
+      DATABASE_URL: "${DATABASE_URL:-}"
+      SESSION_DRIVER: "${SESSION_DRIVER:-database}"
+      CACHE_STORE: "${CACHE_STORE:-database}"
+      QUEUE_CONNECTION: "${QUEUE_CONNECTION:-database}"
+      BROADCAST_CONNECTION: "${BROADCAST_CONNECTION:-discard}"
+      REVERB_APP_ID: "${REVERB_APP_ID:-}"
+      REVERB_APP_KEY: "${REVERB_APP_KEY:-}"
+      REVERB_APP_SECRET: "${REVERB_APP_SECRET:-}"
+      REVERB_HOST: "${REVERB_HOST:-reverb}"
+      REVERB_PORT: "${REVERB_PORT:-8080}"
+      REVERB_SCHEME: "${REVERB_SCHEME:-http}"
+      STOKE_BRAND_NAME: "${STOKE_BRAND_NAME:-Stoke}"
+      STOKE_CP_PREFIX: "${STOKE_CP_PREFIX:-/cp}"
+      STOKE_CACHE_ENABLED: "${STOKE_CACHE_ENABLED:-true}"
+      STOKE_CACHE_TTL_SECONDS: "${STOKE_CACHE_TTL_SECONDS:-3600}"
+      STOKE_MCP_ENABLED: "${STOKE_MCP_ENABLED:-true}"
+      STOKE_MCP_HTTP_PATH: "${STOKE_MCP_HTTP_PATH:-/mcp}"
+      STOKE_MCP_DRAFT_ONLY: "${STOKE_MCP_DRAFT_ONLY:-false}"
+      STOKE_MCP_ALLOWED_ORIGINS: "${STOKE_MCP_ALLOWED_ORIGINS:-}"
+      STOKE_MCP_RATE_LIMIT_RPM: "${STOKE_MCP_RATE_LIMIT_RPM:-120}"
+    volumes:
+      - ./config/stoke.yaml:/app/config/stoke.yaml:ro
+      - ./blueprints:/app/blueprints
+      - ./fieldsets:/app/fieldsets
+      - ./blocks:/app/blocks
+      - ./content:/app/content
+      - ./templates:/app/templates
+      - stoke_storage:/app/storage
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/up"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+  reverb:
+    image: stoke-cms:local
+    profiles: ["reverb"]
+    restart: unless-stopped
+    depends_on:
+      stoke:
+        condition: service_healthy
+    command: ["reverb:start", "--host", "0.0.0.0", "--port", "8080"]
+    ports:
+      - "${REVERB_PUBLIC_PORT:-8080}:8080"
+    environment:
+      APP_ENV: "${APP_ENV:-production}"
+      APP_KEY: "${APP_KEY:?Set APP_KEY in .env before starting Reverb}"
+      BROADCAST_CONNECTION: "reverb"
+      REVERB_APP_ID: "${REVERB_APP_ID:?Set REVERB_APP_ID when running the reverb profile}"
+      REVERB_APP_KEY: "${REVERB_APP_KEY:?Set REVERB_APP_KEY when running the reverb profile}"
+      REVERB_APP_SECRET: "${REVERB_APP_SECRET:?Set REVERB_APP_SECRET when running the reverb profile}"
+      REVERB_HOST: "0.0.0.0"
+      REVERB_PORT: "8080"
+      REVERB_SCHEME: "${REVERB_SCHEME:-http}"
+
+  postgres:
+    image: postgres:16-alpine
+    profiles: ["postgres"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: "${POSTGRES_DB:-stoke}"
+      POSTGRES_USER: "${POSTGRES_USER:-stoke}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD when running the postgres profile}"
+    volumes:
+      - stoke_postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-stoke} -d ${POSTGRES_DB:-stoke}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  stoke_storage:
+  stoke_postgres:

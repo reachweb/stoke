@@ -1,0 +1,130 @@
+# syntax=docker/dockerfile:1.7
+# =============================================================================
+# Stoke CMS — Multi-Stage Production Dockerfile
+# =============================================================================
+# Targets:
+#   - `runtime` (default): minimal debian:bookworm-slim non-root image with
+#     ca-certificates, curl healthcheck (/up), and optional git (INCLUDE_GIT=true).
+#   - `runtime-distroless`: ultra-lean gcr.io/distroless/cc-debian12:nonroot
+#     image (< 50 MB total, zero shell/package manager; use external HTTP /up probes).
+#
+# Notes:
+#   - Never bake `.env`, `APP_KEY`, `STOKE_MEDIA_SIGNING_KEY`, or `storage/stoke.sqlite`
+#     into the image. Supply secrets at runtime via environment variables or secret mounts.
+#   - Setting `--build-arg INCLUDE_GIT=true` installs `git` (~35-40 MB overhead) for
+#     deployments that enable in-CP flat-file commits (`git.enabled: true`).
+
+ARG NODE_VERSION=22-alpine
+ARG RUST_VERSION=1.99-bookworm
+
+# -----------------------------------------------------------------------------
+# Stage 1: Build Control Panel frontend assets (Vite + React 19 + Tailwind v4)
+# -----------------------------------------------------------------------------
+FROM node:${NODE_VERSION} AS frontend-builder
+
+WORKDIR /app
+
+COPY package.json package-lock.json tsconfig.json vite.config.ts ./
+RUN npm ci --no-audit --no-fund
+
+COPY resources ./resources
+RUN npm run build
+
+# -----------------------------------------------------------------------------
+# Stage 2: Compile stripped Rust release binary (`stoke`)
+# -----------------------------------------------------------------------------
+FROM rust:${RUST_VERSION} AS rust-builder
+
+WORKDIR /app
+
+# Copy workspace manifests, source crates, embedded migrations, brand favicon,
+# and embedded `.agents/skills/*/SKILL.md` files required at compile time.
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY src ./src
+COPY database ./database
+COPY resources/brand ./resources/brand
+COPY .agents/skills ./.agents/skills
+
+RUN cargo build --release --locked --bin stoke \
+    && strip /app/target/release/stoke
+
+# Prepare non-root writable workspace layout for distroless & slim targets.
+RUN mkdir -p \
+    /rootfs/app/blueprints \
+    /rootfs/app/fieldsets \
+    /rootfs/app/blocks \
+    /rootfs/app/content \
+    /rootfs/app/templates \
+    /rootfs/app/storage/app/public/assets \
+    /rootfs/app/storage/cache/images \
+    /rootfs/app/storage/cache/html \
+    /rootfs/app/storage/logs
+
+# -----------------------------------------------------------------------------
+# Stage 3a: Ultra-lean Distroless Runtime (< 50 MB target, zero shell)
+# Build with: `docker build --target runtime-distroless -t stoke:distroless .`
+# -----------------------------------------------------------------------------
+FROM gcr.io/distroless/cc-debian12:nonroot AS runtime-distroless
+
+WORKDIR /app
+
+ENV APP_ENV=production \
+    APP_DEBUG=false \
+    DB_CONNECTION=sqlite \
+    DB_DATABASE=/app/storage/stoke.sqlite \
+    STOKE_CP_PREFIX=/cp
+
+COPY --from=rust-builder --chown=65532:65532 /rootfs/app /app
+COPY --from=rust-builder /app/target/release/stoke /usr/local/bin/stoke
+COPY --from=frontend-builder --chown=65532:65532 /app/public/build /app/public/build
+COPY --chown=65532:65532 resources/views/app.html /app/resources/views/app.html
+COPY --chown=65532:65532 config/stoke.yaml /app/config/stoke.yaml
+
+USER 65532:65532
+
+EXPOSE 8000
+
+ENTRYPOINT ["/usr/local/bin/stoke"]
+CMD ["serve", "--host", "0.0.0.0", "--port", "8000"]
+
+# -----------------------------------------------------------------------------
+# Stage 3b: Minimal Debian Slim Runtime (default; includes /up HEALTHCHECK)
+# Optional Git commit support: `docker build --build-arg INCLUDE_GIT=true .`
+# -----------------------------------------------------------------------------
+FROM debian:bookworm-slim AS runtime
+
+ARG INCLUDE_GIT=false
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && if [ "$INCLUDE_GIT" = "true" ]; then \
+         apt-get install -y --no-install-recommends git; \
+       fi \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10001 stoke \
+    && useradd --system --uid 10001 --gid 10001 --home-dir /app --shell /usr/sbin/nologin stoke
+
+WORKDIR /app
+
+ENV APP_ENV=production \
+    APP_DEBUG=false \
+    DB_CONNECTION=sqlite \
+    DB_DATABASE=/app/storage/stoke.sqlite \
+    STOKE_CP_PREFIX=/cp
+
+COPY --from=rust-builder --chown=10001:10001 /rootfs/app /app
+COPY --from=rust-builder /app/target/release/stoke /usr/local/bin/stoke
+COPY --from=frontend-builder --chown=10001:10001 /app/public/build /app/public/build
+COPY --chown=10001:10001 resources/views/app.html /app/resources/views/app.html
+COPY --chown=10001:10001 config/stoke.yaml /app/config/stoke.yaml
+
+USER stoke:stoke
+
+EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["curl", "-fsS", "http://127.0.0.1:8000/up"]
+
+ENTRYPOINT ["/usr/local/bin/stoke"]
+CMD ["serve", "--host", "0.0.0.0", "--port", "8000"]

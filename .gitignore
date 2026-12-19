@@ -12,6 +12,7 @@
 /public/build/
 /public/hot
 /bootstrap/ssr/
+/dist/
 
 # Operational Runtime Storage
 /storage/stoke.sqlite

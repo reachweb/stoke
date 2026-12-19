@@ -1,0 +1,315 @@
+# Stoke CMS — Deployment Guide
+
+> **Framework status:** Stoke runs on `laravel-rust` `v0.1.5` (public beta). Test upgrades against `cargo test --workspace` and your staging environment before rolling out changes.
+
+Stoke ships as a single compiled Rust binary (`stoke`) paired with prebuilt Control Panel assets (`public/build/`). Because content lives in plain Markdown/YAML files and operational state lives in SQLite or PostgreSQL, you can deploy Stoke in four shapes:
+
+1. **Single-binary Linux VPS** (`systemd` + Caddy or Nginx + SQLite WAL)
+2. **Docker / Docker Compose** (`Dockerfile` + `docker-compose.yml` + optional Reverb & Postgres)
+3. **Laravel Cloud / Managed PaaS** (container or Rust buildpack deployment)
+4. **Hybrid Static Export + Headless / Private Control Panel** (`stoke build --static` -> Cloudflare Pages, Netlify, or S3)
+
+---
+
+## 1. Required Production Environment Variables
+
+Never commit `.env` or bake secrets into container images. Stoke fails closed outside `APP_ENV=local` and `APP_ENV=testing` if required signing keys are missing.
+
+| Variable | Required in Prod | Purpose |
+| :--- | :---: | :--- |
+| `APP_ENV` | Yes | Set to `production`. Disables Vite HMR CSP origins and ephemeral fallback keys. |
+| `APP_DEBUG` | Yes | Set to `false`. |
+| `APP_URL` | Yes | Public canonical origin (e.g. `https://cms.example.com`). Used for canonicals, cookies, and MCP `Host`/`Origin` allowlists. |
+| `APP_KEY` | Yes | Application encryption/session key (`stoke key:generate`). |
+| `STOKE_MEDIA_SIGNING_KEY` | Recommended | Dedicated HMAC-SHA256 key for `/img/custom/*` signed image URLs (falls back to `APP_KEY` if unset; rotating independently avoids invalidating sessions). |
+| `DB_CONNECTION` | Yes | `sqlite` (default single-node) or `pgsql` (multi-node). |
+| `DB_DATABASE` / `DATABASE_URL` | Yes | Path to SQLite file (e.g. `/var/lib/stoke/storage/stoke.sqlite`) or Postgres connection URI. |
+| `BROADCAST_CONNECTION` | Optional | `reverb` for split-screen Live Preview, co-editor presence, and `.live()` AI Inbox; `discard` to degrade gracefully to HTTP polling. |
+| `REVERB_APP_ID`, `REVERB_APP_KEY`, `REVERB_APP_SECRET`, `REVERB_HOST`, `REVERB_PORT`, `REVERB_SCHEME` | When `BROADCAST_CONNECTION=reverb` | Reverb WebSocket server credentials and public endpoint. `REVERB_APP_SECRET` and `REVERB_APP_ID` are never sent to browsers. |
+| `STOKE_CACHE_ENABLED` / `STOKE_CACHE_TTL_SECONDS` | Optional | Enable in-memory tag-invalidated static HTML response cache (`true`, default TTL `3600` seconds). |
+| `STOKE_MCP_ENABLED` | Optional | Enable/disable embedded MCP server (`true` / `false`). |
+| `STOKE_MCP_HTTP_PATH` | Optional | Streamable HTTP mount path (default `/mcp`). |
+| `STOKE_MCP_ALLOWED_ORIGINS` | When remote `/mcp` is used | Comma-separated explicit `Origin` allowlist (`https://cms.example.com,https://studio.example.com`). Never use `*`. |
+| `STOKE_MCP_DRAFT_ONLY` | Recommended for public sites | Set `true` so remote MCP agents can only create/update drafts routed through the CP AI Approval Inbox (`/cp/ai-inbox`). |
+| `STOKE_MCP_RATE_LIMIT_RPM` | Optional | Default per-token requests-per-minute ceiling (default `120`). |
+
+---
+
+## 2. Single-Binary VPS Deployment (`systemd` + Reverse Proxy)
+
+### Build Release Artifacts
+
+```bash
+# Build Control Panel assets (outputs public/build/)
+npm ci && npm run build
+
+# Build stripped release binary (outputs target/release/stoke)
+cargo build --release --locked --bin stoke
+strip target/release/stoke
+```
+
+### Server Directory Layout
+
+```text
+/srv/stoke/
+├── bin/stoke                  # Release binary (chmod 755)
+├── config/stoke.yaml          # Brand, sites, media presets, cache, MCP policy
+├── blueprints/                # Git-tracked YAML Blueprints
+├── fieldsets/                 # Git-tracked reusable Fieldsets
+├── blocks/                    # Git-tracked global Block schemas
+├── content/                   # Git-tracked Markdown/YAML content
+├── templates/                 # Git-tracked Zero-JS MiniJinja templates
+├── resources/views/app.html   # Root view for Inertia Control Panel
+├── public/build/              # Built Vite CP assets + manifest
+├── storage/
+│   ├── app/public/assets/     # Uploaded media + .meta/*.yaml sidecars
+│   ├── cache/images/          # Content-addressed BLAKE3 image derivatives
+│   └── stoke.sqlite           # Operational SQLite DB (WAL mode)
+└── .env                       # chmod 600, owned by stoke:stoke
+```
+
+Initialize the database and create the first super-admin (or open `/cp/setup` on first visit):
+
+```bash
+sudo -u stoke /srv/stoke/bin/stoke migrate --force
+sudo -u stoke /srv/stoke/bin/stoke user:create \
+  --name "Site Admin" \
+  --email "admin@example.com" \
+  --password "<at-least-12-chars>" \
+  --super
+```
+
+### `systemd` Units
+
+`/etc/systemd/system/stoke.service`:
+
+```ini
+[Unit]
+Description=Stoke CMS Web Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=stoke
+Group=stoke
+WorkingDirectory=/srv/stoke
+EnvironmentFile=/srv/stoke/.env
+ExecStart=/srv/stoke/bin/stoke serve --host 127.0.0.1 --port 8000
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/srv/stoke/content /srv/stoke/blueprints /srv/stoke/fieldsets /srv/stoke/blocks /srv/stoke/templates /srv/stoke/storage
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Optional Reverb WebSocket sidecar (`/etc/systemd/system/stoke-reverb.service`):
+
+```ini
+[Unit]
+Description=Stoke CMS Reverb WebSocket Server
+After=network-online.target stoke.service
+
+[Service]
+Type=simple
+User=stoke
+Group=stoke
+WorkingDirectory=/srv/stoke
+EnvironmentFile=/srv/stoke/.env
+ExecStart=/srv/stoke/bin/stoke reverb:start --host 127.0.0.1 --port 8080
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+```
+
+If you use durable scheduled publishing or queued jobs, run a worker unit alongside `stoke.service`:
+
+```ini
+ExecStart=/srv/stoke/bin/stoke queue:work
+```
+
+Enable and verify:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now stoke stoke-reverb
+curl -fsS http://127.0.0.1:8000/up
+```
+
+### Reverse Proxy (Caddy)
+
+Caddy handles TLS automatically and proxies both HTTP traffic and Reverb WebSocket upgrades (`/app/*`):
+
+```caddyfile
+example.com {
+    encode zstd gzip
+
+    # Reverb WebSocket endpoint (matches Pusher/Reverb protocol path)
+    @reverb path /app/*
+    handle @reverb {
+        reverse_proxy 127.0.0.1:8080
+    }
+
+    # Stoke HTTP app (public site, /img/*, /cp/*, /api/v1/*, /mcp, /up)
+    handle {
+        reverse_proxy 127.0.0.1:8000 {
+            header_up Host {host}
+            header_up X-Forwarded-Proto {scheme}
+            header_up X-Forwarded-For {remote_host}
+        }
+    }
+}
+```
+
+### Reverse Proxy (Nginx)
+
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name example.com;
+
+    client_max_body_size 32m;
+
+    # Reverb WebSocket upgrade
+    location /app/ {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 60s;
+    }
+
+    # Streamable HTTP MCP endpoint (disable response buffering for SSE streams)
+    location = /mcp {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_http_version 1.1;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+
+    # Public delivery, /img/*, /api/v1/*, /cp/*, /up
+    location / {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+}
+```
+
+### SQLite WAL Backups
+
+Flat-file content (`content/`, `blueprints/`, `fieldsets/`, `blocks/`, `templates/`, `config/`, and asset `.meta/*.yaml` sidecars) is backed up naturally via Git. For the operational SQLite database (`users`, `roles`, `mcp_tokens`, `audit_logs`, `editorial_reviews`, `revisions`), use SQLite's online backup command rather than raw `cp` so WAL frames are captured consistently:
+
+```bash
+sqlite3 /srv/stoke/storage/stoke.sqlite ".backup '/var/backups/stoke/stoke-$(date -u +%Y%m%dT%H%M%SZ).sqlite'"
+```
+
+---
+
+## 3. Docker & Docker Compose Deployment
+
+### Multi-Stage Image Targets (`Dockerfile`)
+
+- **`runtime` (default, `debian:bookworm-slim`)**: Runs as non-root `stoke` (UID `10001`), includes `ca-certificates` and `curl` for built-in `/up` `HEALTHCHECK`. Pass `--build-arg INCLUDE_GIT=true` only if you need in-CP Git commits (`git.enabled: true`); note that installing `git` adds roughly 35–40 MB to the runtime image.
+- **`runtime-distroless` (`gcr.io/distroless/cc-debian12:nonroot`)**: Runs as UID `65532` with zero shell or package manager and stays under ~50 MB total (stripped Rust binary + `public/build/` + distroless base). Pair with orchestrator HTTP health probes against `GET /up`.
+
+```bash
+# Default slim runtime (with /up HEALTHCHECK)
+docker build -t stoke-cms:latest .
+
+# Ultra-lean distroless runtime (< 50 MB target)
+docker build --target runtime-distroless -t stoke-cms:distroless .
+```
+
+### Self-Hosted Compose Stack (`docker-compose.yml`)
+
+```bash
+cp .env.example .env
+# Edit .env: set APP_ENV=production, APP_DEBUG=false, strong APP_KEY and STOKE_MEDIA_SIGNING_KEY
+
+# Single-node SQLite stack
+docker compose up -d --build
+docker compose exec stoke stoke migrate --force
+
+# Add Reverb live preview & presence sidecar
+BROADCAST_CONNECTION=reverb docker compose --profile reverb up -d --build
+
+# Multi-node operational database with PostgreSQL + Reverb
+DB_CONNECTION=pgsql \
+DATABASE_URL=postgres://stoke:strong-password@postgres:5432/stoke \
+POSTGRES_PASSWORD=strong-password \
+BROADCAST_CONNECTION=reverb \
+  docker compose --profile postgres --profile reverb up -d --build
+```
+
+---
+
+## 4. Laravel Cloud & Managed PaaS Notes
+
+Stoke follows the standard `laravel-rust` root crate layout (`Cargo.toml`, `src/main.rs`, `src/app.rs`, `database/migrations/`, `public/build/`, health endpoint `/up`). When deploying to Laravel Cloud, Fly.io, Railway, or Render:
+
+- **Build command:** `npm ci && npm run build && cargo build --release --locked --bin stoke` (or deploy directly via the provided `Dockerfile`).
+- **Release / pre-deploy command:** `stoke migrate --force`.
+- **Start command:** `stoke serve --host 0.0.0.0 --port ${PORT:-8000}`.
+- **Health check path:** `GET /up` (returns `200 OK` without session or database overhead).
+- **Persistent storage / multi-replica note:** On ephemeral container filesystems (e.g. horizontal replicas), treat Git as the source of truth for flat-file content, attach PostgreSQL (`DB_CONNECTION=pgsql`) for operational tables, and configure an S3-compatible disk (`storage.disks.*.driver: s3`) for uploaded assets.
+
+---
+
+## 5. Hybrid Static Export (`stoke build --static`) + Headless / Private CP
+
+Stoke can run its Control Panel and MCP server privately (locally, behind VPN, or on an internal admin host) while publishing a 100% static, zero-JS bundle to an edge CDN (Cloudflare Pages, Netlify, Vercel static output, or S3 + CloudFront).
+
+### Generate the Static Bundle
+
+```bash
+# Validate first (fails on broken links, schema violations, or warnings)
+stoke validate --strict
+
+# Export all published routes, sitemap.xml, robots.txt, rss/*.xml, 404.html,
+# and pre-rendered /img/* WebP/AVIF/JPEG derivatives into ./dist
+stoke build --static --clean --out dist --base-url https://example.com
+```
+
+What `stoke build --static` guarantees:
+- **Draft & schedule isolation:** Only `status: published` entries with `published_at <= now` are exported. `draft`, `in_review`, `scheduled`, `archived`, and future-dated entries are never written to `dist/`, `sitemap.xml`, or `rss/*.xml`.
+- **Clean static URLs:** `/` -> `index.html`, `/about` -> `about/index.html`, `/articles/hello` -> `articles/hello/index.html`, `/404.html` -> `404.html`.
+- **Pre-rendered images with static-host-safe paths:** Named presets (`/img/thumb/...`, `/img/og/...`) are written directly to `dist/img/{preset}/{path}`. Signed custom responsive transforms (`/img/custom/...?...`) emitted by `picture()` or `| image(...)` are pre-rendered into deterministic query-free files (`dist/img/custom/...-<hash>.webp`/`.avif`) and rewritten across `src`, `srcset`, `<source>`, and Open Graph meta tags.
+- **Post-export integrity check:** Every exported HTML page is re-parsed from disk to confirm zero broken internal links or missing static image files inside `dist/`.
+
+### Deploy `dist/` to Static Hosts
+
+- **Cloudflare Pages:**
+  ```bash
+  wrangler pages deploy dist --project-name my-stoke-site
+  ```
+- **Netlify:**
+  ```bash
+  netlify deploy --prod --dir=dist
+  ```
+- **AWS S3 + CloudFront:**
+  ```bash
+  aws s3 sync dist/ s3://my-stoke-bucket/ --delete \
+    --exclude "img/*" --cache-control "public, max-age=300"
+  aws s3 sync dist/img/ s3://my-stoke-bucket/img/ --delete \
+    --cache-control "public, max-age=31536000, immutable"
+  ```
+
+### Automated Rebuild Loop via Webhooks
+
+Pair a private Stoke CP instance with `config/webhooks.yaml` (`entry.published`, `entry.updated`, `entry.deleted`) pointing at your CI deploy hook (Cloudflare Pages Deploy Hook, Netlify Build Hook, or GitHub Actions `repository_dispatch`) so every editorial publish triggers `stoke validate --strict && stoke build --static --clean --out dist --base-url https://example.com` automatically.

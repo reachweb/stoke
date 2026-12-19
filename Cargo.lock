@@ -6808,6 +6808,7 @@ dependencies = [
 name = "stoke-templates"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "chrono",
  "html5ever",
  "indexmap",

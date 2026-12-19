@@ -1,16 +1,17 @@
-//! Console command registrations (`init`, `validate`, `mcp`, `token:create`, `skills:sync`, `stoke:*`).
+//! Console command registrations (`init`, `validate`, `build`, `mcp`, `token:create`, `skills:sync`, `user:create`, `stoke:*`).
 
 use laravel::console::Commands;
 
 use crate::console::{
-    InitCommand, McpCommand, SkillsSyncCommand, TokenCreateCommand, UserCreateCommand,
-    ValidateCommand,
+    BuildCommand, InitCommand, McpCommand, SkillsSyncCommand, TokenCreateCommand,
+    UserCreateCommand, ValidateCommand,
 };
 
 /// Registers Stoke CLI console commands with the `laravel-rust` command registry.
 pub fn register(commands: &mut Commands) {
     commands.add::<InitCommand>();
     commands.add::<ValidateCommand>();
+    commands.add::<BuildCommand>();
     commands.add::<McpCommand>();
     commands.add::<TokenCreateCommand>();
     commands.add::<SkillsSyncCommand>();

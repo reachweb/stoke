@@ -1,0 +1,34 @@
+# Build & dependency caches (never ship into image context)
+target/
+node_modules/
+dist/
+public/build/
+public/hot
+
+# Git metadata & local secrets (never bake secrets or local DBs into images)
+.git/
+.gitignore
+.env
+.env.*
+!.env.example
+
+# Local runtime state & caches
+storage/stoke.sqlite
+storage/stoke.sqlite-*
+storage/cache/
+storage/logs/
+*.log
+
+# Editor & OS artifacts
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# Docs & research notes not required at compile time
+docs/
+tests/
+benches/
+scripts/
+CMS_IMPLEMENTATION_PLAN.md

@@ -12,6 +12,7 @@ pub mod links;
 pub mod lint;
 pub mod router;
 pub mod seo;
+pub mod static_export;
 
 pub use cascade::{CascadeRequest, DataCascade, ResolvedNavNode, augmented_value_to_json};
 pub use engine::{
@@ -37,6 +38,11 @@ pub use seo::{
     generate_robots_txt_for_host, generate_rss_xml, generate_sitemap_xml,
     generate_sitemap_xml_for_host, next_sitemap_scheduled_publish_at, normalize_bcp47_locale,
     serialize_json_ld_safe,
+};
+pub use static_export::{
+    RenderedStaticImage, StaticBrokenLink, StaticExportError, StaticExportOptions,
+    StaticExportReport, StaticExporter, StaticImageRenderer, StaticImageRequest,
+    parse_srcset_urls, uri_to_static_html_path, validate_and_prepare_out_dir,
 };
 
 /// Crate version identifier for diagnostics.
