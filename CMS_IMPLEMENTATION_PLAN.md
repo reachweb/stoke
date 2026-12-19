@@ -18,8 +18,8 @@ Update counts and statuses as tasks are completed. Pick the first unchecked task
 | **Phase 3** | Embedded Rust MCP Server (`stdio` + Streamable HTTP) & Agent Skills | `1R + 8T` | 9 | `9 / 9` | `Complete` |
 | **Phase 4** | Control Panel Design System & Authoring MVP | `1R + 11T` | 12 | `12 / 12` | `Complete` |
 | **Phase 5** | Split-Screen Live Preview (Reverb), Durable Workflows, Git & Polish | `1R + 8T` | 9 | `9 / 9` | `Complete` |
-| **Phase 6** | End-to-End Agent Benchmark, Security Hardening & Production Readiness | `1R + 5T` | 6 | `0 / 6` | `Not Started` |
-| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`60 / 66`** | **`In Progress`** |
+| **Phase 6** | End-to-End Agent Benchmark, Security Hardening & Production Readiness | `1R + 5T` | 6 | `2 / 6` | `In Progress` |
+| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`62 / 66`** | **`In Progress`** |
 
 ---
 
@@ -1737,7 +1737,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
 
 ### Phase 6: End-to-End Agent Benchmark, Security Hardening & Production Readiness (6 Tasks: 1 Research + 5 Build)
 
-- [ ] **R6.1 — [Research] CMS Adversarial Threat Model & AI Agent Benchmark Scoring Rubric**
+- [x] **R6.1 — [Research] CMS Adversarial Threat Model & AI Agent Benchmark Scoring Rubric**
   - **Depends on:** T3.8, T5.7
   - **Files:** `docs/research/R6.1_threat_model_and_agent_benchmark_rubric.md`
   - **Steps:**
@@ -1745,7 +1745,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     2. Define the quantitative "Zero-to-Site" AI Agent Benchmark rubric: first-pass schema validity %, validation-error self-repair turn count, total MCP tool calls, tokens per generated page, broken-link/missing-alt rate, and HTML/SEO validity score—plus baseline prompt fixtures for running live agent evaluations.
   - **Verification:** `docs/research/R6.1_threat_model_and_agent_benchmark_rubric.md` maps every threat vector to a concrete automated test assertion in `T6.1` and every benchmark metric to `T6.3`.
 
-- [ ] **T6.1 — Security Audit & Hardening Suite (Path Traversal, XSS, SVG/SSRF, DNS Rebinding, HMAC Media, MCP Scopes)**
+- [x] **T6.1 — Security Audit & Hardening Suite (Path Traversal, XSS, SVG/SSRF, DNS Rebinding, HMAC Media, MCP Scopes)**
   - **Depends on:** R6.1, T2.6, T3.6, T4.3, T5.6
   - **Files:** `tests/integration/security_suite.rs`, `src/http/middleware/security_headers.rs`
   - **Steps:**
