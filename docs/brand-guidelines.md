@@ -1,4 +1,4 @@
-# Stoke Brand Guidelines v1.2
+# Stoke Brand Guidelines v1.3
 
 > Last updated: 2026-12-19
 > Status: Draft
@@ -11,7 +11,7 @@
 |---------|-------|
 | Name | Stoke (never "STOKE"; say "Stoke CMS" only where the category is not obvious) |
 | Primary Color | Ink `#1B1B1F` (light) / Bone `#F5F5F6` (dark) |
-| Signature Color | Coral `#FF5A4D` (light) / `#FF6F62` (dark): the robin's breast and the firedog's log, not the UI |
+| Signature Color | Coral `#FF5A4D` (light) / `#FF6F62` (dark): the robin's breast, the firedog's log, and whatever is selected or on in the UI |
 | Secondary Color | AI Violet `#6D5CE7` / `#9A8DF7`: reserved for AI/MCP, never decoration |
 | Neutrals | Graphite, a cool near-neutral grey |
 | Logo | The robin plus "Stoke", in `resources/brand/` (see [Logo Usage](#3-logo-usage)) |
@@ -77,7 +77,7 @@ The flat-file CMS that agents and editors both understand.
 
 ### How the Palette Works
 
-Black does the work and one coral spot does the talking. Screens are ink, white and grey. Status colors are the only other colors an editor sees, so they are easy to spot.
+Black does the work and coral marks state. Buttons are ink, surfaces are white and grey, and coral shows what is **selected, active or on**. An editor can find their place on a screen by looking for the coral.
 
 ### Primary Colors
 
@@ -90,13 +90,20 @@ Black does the work and one coral spot does the talking. Screens are ink, white 
 
 ### Signature Color
 
-| Name | Hex | RGB | Usage |
-|------|-----|-----|-------|
-| Coral | #FF5A4D | rgb(255,90,77) | Logo and firedog on light; large shapes in brand material |
-| Coral (dark) | #FF6F62 | rgb(255,111,98) | Logo and firedog on dark |
-| Coral Tint | #FFF6F4 | rgb(255,246,244) | Backgrounds in brand material only |
+| Name | Hex | Usage |
+|------|-----|-------|
+| Coral | #FF5A4D (dark: #FF6F62) | Logo and firedog. Fills in the UI: checked boxes, radio dots, switches that are on, step markers, drop targets, the 3px bar beside the active nav item and selected rows |
+| Coral Strong | #EE4436 (dark: #FF8075) | Coral icons and thin lines: active nav icon, link underlines, text caret, outline of a selected tile |
+| Coral Soft | #FFEFEB (dark: coral at 13%) | Background of the active nav item and active filters |
+| Coral Row | #FFF5F2 (dark: coral at 8%) | Background of selected table rows |
 
-**Coral stays out of the Control Panel**, apart from the logo and firedog. In dark mode it is almost the same color as Danger (`#F87171`), and Coral Tint is almost the same as the error background. Never use it for a button, link, badge, selection, focus ring or text.
+**The rules**
+
+- **Coral means selected, active or on.** Never use it for buttons, small text, badges or notices.
+- **Put Ink on coral, never white.** Ink reaches 5.58:1; white only 3.08:1.
+- **Focus is Ink or Bone, never coral.** A coral outline around a field looks like an error.
+- **Links are ink with a coral underline.**
+- **Notices that aren't errors or warnings are grey:** "auto-saved draft", "Not pushed", "New".
 
 ### Secondary Colors
 
@@ -115,8 +122,6 @@ Violet never marks a workflow status, a link, a selection or a decoration. If it
 | Surface | #FFFFFF | #151518 | Cards, rail, inputs |
 | Subtle | #F2F2F4 | #1D1D21 | Hover, quiet fills |
 | Elevated | #FFFFFF | #26262C | Popovers, menus |
-| Accent Soft | #EFEFF2 | Bone at 14% | Active nav, chips, selected filters |
-| Row Selected | #F7F7F9 | Bone at 10% | Selected table rows |
 | Text | #1B1B1F | #F5F5F6 | Headings, body text |
 | Text Secondary | #56565F | #B2B2BA | Secondary text |
 | Text Muted | #6B6B75 | #85858F | Captions, timestamps, placeholders |
@@ -125,11 +130,7 @@ Violet never marks a workflow status, a link, a selection or a decoration. If it
 
 ### Meaning Without Color
 
-The accent is the same color as text, so shape has to carry meaning:
-
-- Links inside text are always underlined.
-- Selected tabs have an underline. Selected nav items and filters have a soft fill and heavier weight.
-- On the dark floating bar, the main button is white with Ink text.
+Color never works alone. Selected nav items also get heavier weight, selected tabs an underline, selected rows a checked box, and links an underline. On the dark floating bar, the main button is white with Ink text.
 
 ### Semantic Colors
 
@@ -139,7 +140,7 @@ The accent is the same color as text, so shape has to carry meaning:
 | Draft | #B45309 | Amber + dashed circle (dark `#FBBF24`) |
 | In Review | #B45309 | Amber + eye icon: not live, same family as Draft |
 | Scheduled | #4F46E5 | Indigo + clock (dark `#818CF8`) |
-| Danger | #DC2626 | Destructive actions and errors only (dark `#F87171`) |
+| Danger | #A8123A | Crimson. Destructive actions and errors only (dark `#FFA3BE`; soft fill `#FBE9EF`, border `#F0C2D0`). Filled Delete buttons use white text on `#A8123A`, or on `#D02F5C` in dark mode |
 
 Status is never color alone: always an icon or dot plus a label.
 
@@ -154,11 +155,17 @@ Measured with WCAG 2.1 relative luminance:
 | Canvas dark `#0D0D0F` on Bone (filled button, dark) | 17.82:1 | AAA |
 | Text Muted `#6B6B75` on Canvas / Subtle | 5.05:1 / 4.71:1 | AA |
 | Text Muted dark `#85858F` on Surface / Subtle | 4.99:1 / 4.60:1 | AA |
-| Danger / AI Violet on Row Selected `#F7F7F9` | 4.51:1 / 4.53:1 | AA |
-| Danger / AI Violet on Accent Soft `#EFEFF2` | **4.21:1 / 4.22:1** | **Fails AA for text**: keep status labels off Accent Soft |
-| Coral on Ink (robin, light) | 5.58:1 | Graphic |
-| Coral on white | 3.08:1 | Graphic only, never text |
-| Published / Draft / Scheduled / Danger / Violet on white | 5.48 / 5.02 / 6.29 / 4.83 / 4.84 | AA |
+| Ink on Coral `#FF5A4D` | 5.58:1 | AA |
+| White on Coral | **3.08:1** | **Fails AA for text**: always use Ink |
+| Coral Strong `#EE4436` on white / Coral Soft | 3.81:1 / 3.41:1 | Icons and lines only (needs 3:1) |
+| Status labels on Coral Row `#FFF5F2` | 4.52:1 or better | AA |
+| AI Violet on Coral Soft `#FFEFEB` | **4.34:1** | **Fails AA for text**: keep status labels off Coral Soft |
+| Danger `#A8123A` on white / its soft fill | 7.47:1 / 6.40:1 | AAA / AA |
+| Danger dark `#FFA3BE` on Surface | 9.75:1 | AAA |
+| White on dark Delete button `#D02F5C` | 4.95:1 | AA |
+| Published / Draft / Scheduled / Violet on white | 5.48 / 5.02 / 6.29 / 4.84 | AA |
+
+**Why Danger is crimson:** the old red (`#DC2626`) sat close to coral. Crimson doubles the distance between them, also for people with red-green color blindness, and is darker than coral, so the two differ even in greyscale.
 
 A custom `brand.accent_hex` must clear 4.5:1 against white for filled buttons. The CP's accent override already validates this; keep that gate.
 
@@ -445,6 +452,7 @@ Square composition on near-black (#0D0D0F): a single coral (#FF6F62) sphere cent
 
 | Version | Date | Changes |
 |---------|------|---------|
+| 1.3 | 2026-12-19 | Coral now marks selected, active and on states in the Control Panel; Danger moved from red to crimson; focus is always Ink or Bone |
 | 1.2 | 2026-12-19 | Replaced the Ember and Warm Stone palette with Ink and Coral. Ember was too close to Claude, Laravel, TinaCMS and Craft, and to our own Draft and Danger colors |
 | 1.1 | 2026-12-19 | Replaced the interim "S" monogram with the robin logo; added files, construction, sizes, colors and the firedog mascot |
 | 1.0 | 2026-12-18 | Initial guidelines, derived from `CMS_IMPLEMENTATION_PLAN.md`, `resources/css/app.css` and the Paraframe board |
