@@ -17,9 +17,9 @@ Update counts and statuses as tasks are completed. Pick the first unchecked task
 | **Phase 2** | Templating, Public Routing, Media Pipeline & SEO | `2R + 9T` | 11 | `11 / 11` | `Complete` |
 | **Phase 3** | Embedded Rust MCP Server (`stdio` + Streamable HTTP) & Agent Skills | `1R + 8T` | 9 | `9 / 9` | `Complete` |
 | **Phase 4** | Control Panel Design System & Authoring MVP | `1R + 11T` | 12 | `12 / 12` | `Complete` |
-| **Phase 5** | Split-Screen Live Preview (Reverb), Durable Workflows, Git & Polish | `1R + 8T` | 9 | `7 / 9` | `In Progress` |
+| **Phase 5** | Split-Screen Live Preview (Reverb), Durable Workflows, Git & Polish | `1R + 8T` | 9 | `9 / 9` | `Complete` |
 | **Phase 6** | End-to-End Agent Benchmark, Security Hardening & Production Readiness | `1R + 5T` | 6 | `0 / 6` | `Not Started` |
-| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`58 / 66`** | **`In Progress`** |
+| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`60 / 66`** | **`In Progress`** |
 
 ---
 
@@ -1702,7 +1702,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     4. Restore rules: restoring brings back the revision's content only and keeps the entry's current status and publish date; it is saved as a new immutable revision (no snapshot is deleted) and replaces any provisional auto-save. The dialog warns when an auto-save will be replaced and, on a Published entry, that the change goes live immediately.
   - **Verification:** `cargo test --test revisions` saves 3 sequential entry edits, asserts 3 immutable snapshots exist, and restores revision #1 cleanly with deterministic YAML output.
 
-- [ ] **T5.6 — Build Git Integration Crate (`stoke-git`) & CP Git Status / Diff / Commit Viewer**
+- [x] **T5.6 — Build Git Integration Crate (`stoke-git`) & CP Git Status / Diff / Commit Viewer**
   - **Depends on:** T0.3, T0.5, R5.1, T4.2
   - **Files:** `crates/stoke-git/Cargo.toml`, `crates/stoke-git/src/lib.rs`, `crates/stoke-git/src/repo.rs`, `src/http/handlers/cp/git.rs`, `resources/js/pages/Git/Index.tsx`
   - **Paraframe Frames:** `frame:up1fxjped7` (Git: changes)
@@ -1712,7 +1712,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Build `Git/Index.tsx` Inertia page showing modified flat files, tokenized diff viewer, commit message box, commit button, and recent commit log (loaded via `inertia::defer` so navigation is instant).
   - **Verification:** `cargo test -p stoke-git` initializes a temp Git repo, modifies content files, asserts accurate status/diff output, commits cleanly, and rejects attempts to stage `.env`.
 
-- [ ] **T5.7 — Build AI / MCP Activity Log, Token Manager & Draft Approval Inbox in Control Panel**
+- [x] **T5.7 — Build AI / MCP Activity Log, Token Manager & Draft Approval Inbox in Control Panel**
   - **Depends on:** T3.5, T3.6, T5.1, T5.4, T5.5
   - **Files:** `src/http/handlers/cp/ai_inbox.rs`, `resources/js/pages/AiInbox/Index.tsx`, `resources/js/pages/Settings/Tokens.tsx`
   - **Paraframe Frames:** `frame:1f1inwko08` (AI / MCP Inbox: dark), `frame:g9a0kmamko` (Settings: MCP tokens), `frame:2k6d5bpipq` (Settings: create token), `frame:0ng9zwo0tn` (Settings: token created)
