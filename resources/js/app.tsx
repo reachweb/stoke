@@ -110,17 +110,27 @@ if (typeof document !== 'undefined') {
     configureRealtime(readInitialReverbConfigFromDom());
     socketId.resolveUsing(() => getRealtimeSocketId());
 
-    const stopThemeSync = subscribeTheme(() => {});
-    const stopBrandSync = router.on('navigate', (event) => {
-        const brand = event.detail.page.props.brand as SharedBrand | undefined;
+    const syncPageRuntime = (pageProps: Record<string, unknown>) => {
+        const brand = pageProps.brand as SharedBrand | undefined;
         applyBrandAccent(brand?.accentHex);
-        const reverb = event.detail.page.props.reverb as SharedReverbConfig | undefined;
+        const reverb = pageProps.reverb as SharedReverbConfig | undefined;
         configureRealtime(reverb);
+    };
+
+    const stopThemeSync = subscribeTheme(() => {});
+    // Sync before page swap so `live` props on login/logout or `replace: true` visits see
+    // the updated Reverb client before Inertia subscribes.
+    const stopBeforeUpdateSync = router.on('beforeUpdate', (event) => {
+        syncPageRuntime(event.detail.page.props as Record<string, unknown>);
+    });
+    const stopNavigateSync = router.on('navigate', (event) => {
+        syncPageRuntime(event.detail.page.props as Record<string, unknown>);
     });
 
     import.meta.hot?.dispose(() => {
         stopThemeSync();
-        stopBrandSync();
+        stopBeforeUpdateSync();
+        stopNavigateSync();
         disconnectRealtime();
     });
 

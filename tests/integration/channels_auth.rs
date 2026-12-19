@@ -418,6 +418,7 @@ async fn channel_auth_enforces_rbac_token_ownership_hmac_and_sanitized_presence(
         // Mint preview tokens bound to specific users and collections.
         let elena_preview_token = state.preview_store.mint_cp_session(
             articles_editor.id,
+            None,
             Some("articles".to_owned()),
             Some("default".to_owned()),
             Some("/articles/field-types".to_owned()),
@@ -426,6 +427,7 @@ async fn channel_auth_enforces_rbac_token_ownership_hmac_and_sanitized_presence(
         );
         let elena_forbidden_collection_token = state.preview_store.mint_cp_session(
             articles_editor.id,
+            None,
             Some("pages".to_owned()),
             Some("default".to_owned()),
             Some("/about".to_owned()),
@@ -434,6 +436,7 @@ async fn channel_auth_enforces_rbac_token_ownership_hmac_and_sanitized_presence(
         );
         let expired_preview_token = state.preview_store.mint_cp_session(
             articles_editor.id,
+            None,
             Some("articles".to_owned()),
             Some("default".to_owned()),
             Some("/articles/field-types".to_owned()),
@@ -444,10 +447,31 @@ async fn channel_auth_enforces_rbac_token_ownership_hmac_and_sanitized_presence(
         state.preview_store.insert(PreviewOverlay {
             token_id: unowned_public_token.clone(),
             owner_user_id: None,
+            owner_session_hash: None,
             collection: Some("articles".to_owned()),
             site: Some("default".to_owned()),
             uri: Some("/articles/field-types".to_owned()),
             entry: None,
+            expires_at: now + Duration::minutes(15),
+        });
+
+        // Contradictory overlay: declares `collection: articles` while embedding a `pages` entry.
+        let page_entry = state
+            .content_store
+            .load()
+            .entries_by_id
+            .get(PAGE_ID)
+            .cloned()
+            .expect("seeded page entry");
+        let mismatched_overlay_token = "01JMISMATCH000000000000001".to_owned();
+        state.preview_store.insert(PreviewOverlay {
+            token_id: mismatched_overlay_token.clone(),
+            owner_user_id: Some(articles_editor.id),
+            owner_session_hash: None,
+            collection: Some("articles".to_owned()),
+            site: Some("default".to_owned()),
+            uri: Some("/about".to_owned()),
+            entry: Some(page_entry),
             expires_at: now + Duration::minutes(15),
         });
 
@@ -514,10 +538,11 @@ async fn channel_auth_enforces_rbac_token_ownership_hmac_and_sanitized_presence(
             .await
             .assert_forbidden();
 
-        // Expired preview token, unowned public preview overlay, unknown token, dotted token -> 403.
+        // Expired preview token, unowned public preview overlay, mismatched overlay, unknown token, dotted token -> 403.
         for rejected in [
             format!("private-cp.preview.{expired_preview_token}"),
             format!("private-cp.preview.{unowned_public_token}"),
+            format!("private-cp.preview.{mismatched_overlay_token}"),
             "private-cp.preview.01JUNKNOWN0000000000000000".to_owned(),
             "private-cp.preview.token.with.dots".to_owned(),
         ] {
@@ -816,6 +841,59 @@ async fn broadcasting_auth_enforces_csrf_on_cross_site_requests_and_accepts_xsrf
             }))
             .await;
         assert_eq!(stale_meta_rejected.status(), 419);
+
+        // 4. Session-bound preview tokens authorize ONLY inside the session that minted them,
+        //    failing closed even for the same user in a second distinct login session.
+        let session_a_id = login_resp
+            .cookie("laravel_session")
+            .expect("login response sets session cookie");
+        let state = laravel::resolve::<AppState>().await?;
+        let session_bound_token = state.preview_store.mint_cp_session(
+            admin.id,
+            Some(session_a_id.as_str()),
+            Some("articles".to_owned()),
+            Some("default".to_owned()),
+            Some("/articles/field-types".to_owned()),
+            None,
+            Duration::minutes(15),
+        );
+        let preview_channel = format!("private-cp.preview.{session_bound_token}");
+
+        // Session A succeeds.
+        app.post("/broadcasting/auth")
+            .with_cookies_from(&login_resp)
+            .json(json!({
+                "socket_id": TEST_SOCKET_ID,
+                "channel_name": preview_channel,
+            }))
+            .await
+            .assert_ok();
+
+        // A second independent login session (Session B) for the SAME user is rejected (403).
+        let login_page_b = app.get("/cp/login").await;
+        let login_resp_b = app
+            .post("/cp/login")
+            .with_cookies_from(&login_page_b)
+            .form([
+                ("email", admin.email.as_str()),
+                ("password", "ChannelsCsrfPass2026!"),
+            ])
+            .await;
+        login_resp_b.assert_redirect();
+        assert_ne!(
+            login_resp_b.cookie("laravel_session").as_deref(),
+            Some(session_a_id.as_str()),
+            "distinct logins must produce distinct session IDs"
+        );
+
+        app.post("/broadcasting/auth")
+            .with_cookies_from(&login_resp_b)
+            .json(json!({
+                "socket_id": TEST_SOCKET_ID,
+                "channel_name": preview_channel,
+            }))
+            .await
+            .assert_forbidden();
 
         Ok(())
     })

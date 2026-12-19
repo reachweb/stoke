@@ -38,7 +38,7 @@ import {
     tiptapDocToAesopNodes,
     type AesopNode,
 } from '@/lib/aesopCodec';
-import { readCsrfToken } from '@/lib/csrf';
+import { buildCsrfHeaders } from '@/lib/csrf';
 import { cn } from '@/lib/utils';
 import type { ResolvedBlockDef } from '@/types/blueprint';
 
@@ -291,10 +291,8 @@ export function AesopEditor({
                     const headers: Record<string, string> = {
                         Accept: 'application/json',
                         'X-Requested-With': 'XMLHttpRequest',
+                        ...buildCsrfHeaders(),
                     };
-                    const { xsrfCookie, metaToken } = readCsrfToken();
-                    if (xsrfCookie) headers['X-XSRF-TOKEN'] = xsrfCookie;
-                    if (metaToken) headers['X-CSRF-TOKEN'] = metaToken;
 
                     const resp = await fetch(uploadUrl, {
                         method: 'POST',

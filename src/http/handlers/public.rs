@@ -217,6 +217,7 @@ pub fn register_preview_overlay(state: &AppState, entry: Entry, ttl: Duration) -
     state.preview_store.insert(PreviewOverlay {
         token_id: token_id.clone(),
         owner_user_id: None,
+        owner_session_hash: None,
         collection,
         site,
         uri,

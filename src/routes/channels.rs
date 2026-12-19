@@ -22,6 +22,7 @@ use laravel::auth::Authenticated;
 use laravel::broadcast::{Channels, Member};
 use laravel::container::Inject;
 use laravel::routing::Params;
+use laravel::session::Session;
 use serde::Serialize;
 
 use crate::http::handlers::cp::shared::initials_for_name;
@@ -120,23 +121,35 @@ async fn user_has_any_entry_access(user: &User, collections: &[String]) -> larav
         .any(|handle| roles_allow_any(user, &roles, COLLECTION_ACCESS_PERMISSIONS, Some(handle))))
 }
 
-/// Authorizes `private-cp.preview.{token}` strictly for the authenticated user who minted the
-/// active, non-expired preview token (plus live collection RBAC re-verification).
+/// Authorizes `private-cp.preview.{token}` strictly for the authenticated user (and session,
+/// when session-bound) who minted the active, non-expired preview token, plus live collection
+/// RBAC re-verification.
 async fn authorize_preview(
     Params(token): Params<String>,
     Authenticated(user): Authenticated<User>,
+    session: Session,
     state: Inject<AppState>,
 ) -> laravel::Result<bool> {
     if !is_valid_preview_channel_token(&token) {
         return Ok(false);
     }
 
-    let Some(overlay) = state
-        .preview_store
-        .authorize_owner(&token, user.id, Utc::now())
-    else {
+    let session_id = session.id();
+    let Some(overlay) = state.preview_store.authorize_owner(
+        &token,
+        user.id,
+        Some(session_id.as_str()),
+        Utc::now(),
+    ) else {
         return Ok(false);
     };
+
+    // Fail closed if an overlay declares a collection that contradicts its embedded entry.
+    if let (Some(col), Some(entry)) = (overlay.collection.as_deref(), overlay.entry.as_ref())
+        && col != entry.collection
+    {
+        return Ok(false);
+    }
 
     let graph = state.content_store.load();
     let scoped_collection = overlay

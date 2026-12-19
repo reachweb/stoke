@@ -1,4 +1,4 @@
-import { buildJsonHeaders, readCsrfToken } from '@/lib/csrf';
+import { buildCsrfHeaders, buildJsonHeaders } from '@/lib/csrf';
 import type {
     AssetBacklink,
     AssetItemDto,
@@ -134,15 +134,14 @@ export async function uploadAssetFile({
         formData.append('replace_path', replacePath.trim());
     }
 
-    const { xsrfCookie, metaToken } = readCsrfToken();
+    const csrfHeaders = buildCsrfHeaders();
 
     if (useFetch || typeof XMLHttpRequest === 'undefined') {
         const headers: Record<string, string> = {
             Accept: 'application/json',
             'X-Requested-With': 'XMLHttpRequest',
+            ...csrfHeaders,
         };
-        if (xsrfCookie) headers['X-XSRF-TOKEN'] = xsrfCookie;
-        if (metaToken) headers['X-CSRF-TOKEN'] = metaToken;
 
         const resp = await fetch(uploadUrl, {
             method: 'POST',
@@ -166,8 +165,9 @@ export async function uploadAssetFile({
         xhr.withCredentials = true;
         xhr.setRequestHeader('Accept', 'application/json');
         xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
-        if (xsrfCookie) xhr.setRequestHeader('X-XSRF-TOKEN', xsrfCookie);
-        if (metaToken) xhr.setRequestHeader('X-CSRF-TOKEN', metaToken);
+        for (const [headerName, headerValue] of Object.entries(csrfHeaders)) {
+            xhr.setRequestHeader(headerName, headerValue);
+        }
 
         xhr.upload.onprogress = (ev) => {
             if (ev.lengthComputable && ev.total > 0) {

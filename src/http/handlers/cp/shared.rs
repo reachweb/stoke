@@ -202,8 +202,15 @@ impl SharedReverbConfig {
             return Self::disabled();
         };
 
+        let app_id = settings.app_id.trim();
         let key = settings.key.trim();
-        if key.is_empty() || settings.secret.trim().is_empty() {
+        if app_id.is_empty()
+            || !app_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            || key.is_empty()
+            || settings.secret.trim().is_empty()
+        {
             return Self::disabled();
         }
 
@@ -213,6 +220,9 @@ impl SharedReverbConfig {
         if !matches!(parsed.scheme(), "http" | "https")
             || !parsed.username().is_empty()
             || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+            || parsed.path() != "/"
         {
             return Self::disabled();
         }
@@ -654,6 +664,19 @@ mod tests {
         broadcasting.add_connection(
             "reverb",
             Reverb::new("app-1", "pub-key", "sec-1").endpoint("http://user:pass@localhost:8080"),
+        );
+        assert!(!SharedReverbConfig::from_broadcasting(&broadcasting, "", true).enabled);
+
+        // Missing/invalid app_id or non-origin endpoint with path/query fails closed to disabled.
+        broadcasting.add_connection(
+            "reverb",
+            Reverb::new("", "pub-key", "sec-1").endpoint("http://localhost:8080"),
+        );
+        assert!(!SharedReverbConfig::from_broadcasting(&broadcasting, "", true).enabled);
+
+        broadcasting.add_connection(
+            "reverb",
+            Reverb::new("app-1", "pub-key", "sec-1").endpoint("http://localhost:8080/extra?a=1"),
         );
         assert!(!SharedReverbConfig::from_broadcasting(&broadcasting, "", true).enabled);
     }

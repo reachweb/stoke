@@ -8,11 +8,13 @@ use std::sync::{Arc, OnceLock, RwLock};
 use chrono::{DateTime, Utc};
 use laravel::config::app::Environment;
 use laravel::config::{Config, Env};
+use sha2::{Digest as _, Sha256};
 use stoke_core::config::{ConfigError, MediaConfig, MediaFit, StokeConfig};
 use stoke_core::fs::SafePath;
 use stoke_core::models::Entry;
 use stoke_core::search::{SearchError, SearchIndex, SqliteFts5Search};
 use stoke_core::store::{ContentStore, StoreError};
+use subtle::ConstantTimeEq;
 use tokio::sync::OnceCell;
 use stoke_media::{
     DEFAULT_TRANSFORM_QUALITY, ImageTransformer, LocalMediaDisk, MAX_SIDECAR_BYTES, MediaService,
@@ -47,6 +49,16 @@ pub fn is_valid_preview_channel_token(token_id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
+/// Hashes an opaque session identifier with SHA-256 so raw session IDs are never stored
+/// in preview overlays or emitted in debug logs.
+#[must_use]
+pub fn hash_preview_session_id(session_id: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"stoke.preview.session.v1\n");
+    hasher.update(session_id.as_bytes());
+    hasher.finalize().into()
+}
+
 /// Transient in-memory draft preview overlay stored in [`PreviewOverlayStore`].
 ///
 /// Never touches disk or mutates the live `ArcSwap<ContentGraph>` inside [`ContentStore`].
@@ -59,6 +71,12 @@ pub struct PreviewOverlay {
     /// Private Reverb channel `cp.preview.{token}` requires `owner_user_id == Some(user.id)` so
     /// no other user can subscribe to another editor's transient draft preview.
     pub owner_user_id: Option<i64>,
+    /// Optional SHA-256 digest of the Control Panel session ID that minted this preview token.
+    ///
+    /// When set, `cp.preview.{token}` authorization also enforces a constant-time match against
+    /// the subscribing request's active session ID so tokens cannot be replayed across sessions
+    /// or after logout/login session rotation.
+    pub owner_session_hash: Option<[u8; 32]>,
     /// Optional collection handle associated with this preview session (for live RBAC re-checks).
     pub collection: Option<String>,
     /// Optional site handle scope (defaults to the overlay entry's site when present).
@@ -84,12 +102,15 @@ impl PreviewOverlayStore {
         Self::default()
     }
 
-    /// Mints a new dot-free ULID preview session bound to `owner_user_id` and stores it until
-    /// `Utc::now() + ttl`, returning the opaque `token_id` safe for `private-cp.preview.{token}`.
+    /// Mints a new dot-free ULID preview session bound to `owner_user_id` (and optionally to the
+    /// active CP `owner_session_id`) and stores it until `Utc::now() + ttl`, returning the opaque
+    /// `token_id` safe for `private-cp.preview.{token}`.
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub fn mint_cp_session(
         &self,
         owner_user_id: i64,
+        owner_session_id: Option<&str>,
         collection: Option<String>,
         site: Option<String>,
         uri: Option<String>,
@@ -100,9 +121,14 @@ impl PreviewOverlayStore {
         let effective_collection = collection
             .or_else(|| entry.as_ref().map(|item| item.collection.clone()));
         let effective_site = site.or_else(|| entry.as_ref().map(|item| item.site.clone()));
+        let owner_session_hash = owner_session_id
+            .map(str::trim)
+            .filter(|sid| !sid.is_empty())
+            .map(hash_preview_session_id);
         self.insert(PreviewOverlay {
             token_id: token_id.clone(),
             owner_user_id: Some(owner_user_id),
+            owner_session_hash,
             collection: effective_collection,
             site: effective_site,
             uri,
@@ -145,23 +171,36 @@ impl PreviewOverlayStore {
             .cloned()
     }
 
-    /// Looks up a non-expired [`PreviewOverlay`] only if `token_id` is syntactically valid and
-    /// explicitly owned by `user_id` (`overlay.owner_user_id == Some(user_id)`).
+    /// Looks up a non-expired [`PreviewOverlay`] only if `token_id` is syntactically valid,
+    /// explicitly owned by `user_id` (`overlay.owner_user_id == Some(user_id)`), and (when bound
+    /// to a session) matches `session_id` in constant time.
     ///
-    /// Fails closed on malformed tokens, expired overlays, unowned public preview tokens, or
-    /// overlays owned by any other user.
+    /// Fails closed on malformed tokens, expired overlays, unowned public preview tokens,
+    /// cross-session replay attempts, or overlays owned by any other user.
     #[must_use]
     pub fn authorize_owner(
         &self,
         token_id: &str,
         user_id: i64,
+        session_id: Option<&str>,
         now: DateTime<Utc>,
     ) -> Option<PreviewOverlay> {
         if !is_valid_preview_channel_token(token_id) {
             return None;
         }
-        self.get(token_id, now)
-            .filter(|overlay| overlay.owner_user_id == Some(user_id))
+        self.get(token_id, now).filter(|overlay| {
+            if overlay.owner_user_id != Some(user_id) {
+                return false;
+            }
+            if let Some(expected_hash) = overlay.owner_session_hash {
+                let Some(actual_sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) else {
+                    return false;
+                };
+                let actual_hash = hash_preview_session_id(actual_sid);
+                return bool::from(actual_hash.ct_eq(&expected_hash));
+            }
+            true
+        })
     }
 
     /// Removes and returns a stored preview overlay by `token_id`.
