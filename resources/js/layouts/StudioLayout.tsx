@@ -377,7 +377,7 @@ export function StudioLayout({
     const handleSwitchSite = (site: SharedSite): void => {
         if (site.handle === activeSite.handle) return;
         router.post(
-            `${cpPrefix}/site`,
+            `${cpPrefix}/sites/switch`,
             { site: site.handle },
             { preserveScroll: true, preserveState: false },
         );
@@ -894,7 +894,7 @@ export function StudioLayout({
 
                     if (customTopBar) {
                         return (
-                            <header className="sticky top-0 z-20 flex h-[var(--topbar-height)] shrink-0 items-center border-b border-border bg-surface/95 px-3 backdrop-blur-sm lg:px-5">
+                            <header className="sticky top-0 z-20 flex h-[var(--topbar-height)] shrink-0 items-center border-b border-border bg-surface px-3 lg:px-5">
                                 {customTopBar({
                                     openCommandPalette: () => setPaletteOpen(true),
                                     openMobileNav: () => setMobileDrawerOpen(true),
@@ -905,7 +905,7 @@ export function StudioLayout({
                     }
 
                     return (
-                        <header className="sticky top-0 z-20 flex h-[var(--topbar-height)] shrink-0 items-center gap-3 border-b border-border bg-surface/95 px-4 backdrop-blur-sm lg:gap-4 lg:px-6">
+                        <header className="sticky top-0 z-20 flex h-[var(--topbar-height)] shrink-0 items-center gap-3 border-b border-border bg-surface px-4 lg:gap-4 lg:px-6">
                             {/* Mobile Hamburger */}
                             <button
                                 type="button"

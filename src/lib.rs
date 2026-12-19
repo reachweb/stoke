@@ -8,3 +8,4 @@ pub mod routes;
 pub mod services;
 pub mod state;
 pub mod testing;
+pub mod workflows;

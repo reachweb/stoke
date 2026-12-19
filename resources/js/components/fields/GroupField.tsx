@@ -1,4 +1,5 @@
 import { FieldRenderer, gridSpanClassForWidth } from '@/components/fields/FieldRenderer';
+import { FieldLocalizationBadges } from '@/components/fields/FieldWrapper';
 import type { FieldComponentProps } from '@/components/fields/types';
 import { isFieldVisible } from '@/lib/conditions';
 import { cn } from '@/lib/utils';
@@ -26,6 +27,12 @@ export function GroupField({
             : {};
     const effectiveRoot = rootData ?? groupData;
     const childFields = field.fields ?? [];
+    const localization = context?.localization;
+    const isTopLevel = /^data\.[^.]+$/.test(name);
+    const showLocalization = Boolean(isTopLevel && localization?.isLocalized);
+    const isInherited = Boolean(
+        showLocalization && localization?.nonLocalizableHandles.has(field.handle),
+    );
 
     const handleChildChange = (childHandle: string, nextChildVal: unknown) => {
         onChange({
@@ -38,18 +45,30 @@ export function GroupField({
         <fieldset
             id={id}
             data-field-path={name}
+            data-localization-state={
+                isInherited ? 'inherited' : showLocalization ? 'localizable' : undefined
+            }
             disabled={disabled}
             className={cn(
-                'rounded-md border bg-surface p-4',
+                'rounded-md border p-4',
+                isInherited ? 'bg-subtle/60' : 'bg-surface',
                 error ? 'border-danger ring-3 ring-danger/15' : 'border-border',
             )}
         >
-            <legend className="px-1 text-[13px] font-semibold text-ink">
-                {field.display}
-                {field.required && (
-                    <span className="ml-0.5 text-accent" aria-hidden="true">
-                        *
-                    </span>
+            <legend className="flex flex-wrap items-center gap-2 px-1 text-[13px] font-semibold text-ink">
+                <span>
+                    {field.display}
+                    {field.required && (
+                        <span className="ml-0.5 text-accent" aria-hidden="true">
+                            *
+                        </span>
+                    )}
+                </span>
+                {showLocalization && localization && (
+                    <FieldLocalizationBadges
+                        handle={field.handle}
+                        localization={localization}
+                    />
                 )}
             </legend>
 

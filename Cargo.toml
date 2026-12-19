@@ -157,6 +157,18 @@ path = "tests/integration/live_preview.rs"
 name = "revisions"
 path = "tests/integration/revisions.rs"
 
+[[test]]
+name = "optimistic_locking"
+path = "tests/integration/optimistic_locking.rs"
+
+[[test]]
+name = "workflows_editorial"
+path = "tests/integration/workflows_editorial.rs"
+
+[[test]]
+name = "multisite"
+path = "tests/integration/multisite.rs"
+
 [dependencies]
 base64.workspace = true
 blake3.workspace = true

@@ -6,7 +6,6 @@ import {
     CheckCircle2,
     ChevronDown,
     ChevronRight,
-    Clock,
     Columns2,
     Eye,
     FileClock,
@@ -15,9 +14,9 @@ import {
     Languages,
     Link2,
     Maximize2,
+    MessageSquare,
     Minimize2,
     PanelRight,
-    Plus,
     Search,
     SlidersHorizontal,
     Trash2,
@@ -31,14 +30,39 @@ import {
     getErrorMessageAtPath,
 } from '@/components/fields/BlueprintForm';
 import { DateField } from '@/components/fields/DateField';
+import {
+    FieldLocalizationBadges,
+    FieldLocalizationContext,
+} from '@/components/fields/FieldWrapper';
 import { MarkdownField } from '@/components/fields/MarkdownField';
 import { SlugField } from '@/components/fields/SlugField';
-import type { FieldRenderContext } from '@/components/fields/types';
+import type {
+    FieldLocalizationRenderMeta,
+    FieldRenderContext,
+} from '@/components/fields/types';
+import {
+    ConflictFieldReviewDrawer,
+    ConflictResolutionModal,
+    type ConflictLatestEntry,
+    type EntryConflictState,
+} from '@/components/studio/ConflictResolutionModal';
 import { LivePreviewPane } from '@/components/studio/LivePreviewPane';
+import {
+    LocalizationPanel,
+    TranslationChangesDrawer,
+    type TranslationReviewSavePayload,
+} from '@/components/studio/LocalizationPanel';
+import { PresenceAvatarStack, PresenceBanner } from '@/components/studio/PresenceBanner';
+import {
+    PublishPopover,
+    ReviewerActionBar,
+    ReviewInspectorCard,
+} from '@/components/studio/PublishPopover';
 import {
     RevisionsDrawer,
     type RestoredEntryPayload,
 } from '@/components/studio/RevisionsDrawer';
+import { SiteSwitcher } from '@/components/studio/SiteSwitcher';
 import { SlideoutStackHost } from '@/components/studio/SlideoutDrawer';
 import {
     SlideoutStackProvider,
@@ -60,7 +84,6 @@ import {
     DropdownMenu,
     DropdownMenuContent,
     DropdownMenuItem,
-    DropdownMenuSeparator,
     DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Kbd } from '@/components/ui/kbd';
@@ -74,6 +97,7 @@ import {
 } from '@/components/ui/select';
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { useEntryPresence } from '@/hooks/useEntryPresence';
 import { useHotkeys, useSaveScope } from '@/hooks/useHotkeys';
 import { SplitPreviewLayout } from '@/layouts/SplitPreviewLayout';
 import { StudioLayout } from '@/layouts/StudioLayout';
@@ -95,7 +119,7 @@ import type {
     TermSummary,
 } from '@/types/blueprint';
 import type { AssetItemDto } from '@/types/media';
-import type { SharedPageProps } from '@/types/inertia';
+import type { SharedPageProps, SharedSite } from '@/types/inertia';
 
 const INSPECTOR_STORAGE_KEY = 'stoke-inspector-open';
 const AUTOSAVE_DEBOUNCE_MS = 30_000;
@@ -197,6 +221,33 @@ function formatPreviewDate(iso: string | null | undefined): string | null {
     return `${months[mIdx]} ${day}, ${match[1]}`;
 }
 
+function extractConflictPayload(
+    rawData: unknown,
+    localValues: EntryFormValues,
+): EntryConflictState | null {
+    if (!rawData || typeof rawData !== 'object') {
+        return null;
+    }
+    const record = rawData as Record<string, unknown>;
+    if (record.error !== 'etag_mismatch' || !record.latest || typeof record.latest !== 'object') {
+        return null;
+    }
+    const latest = record.latest as ConflictLatestEntry;
+    if (typeof latest.etag !== 'string') {
+        return null;
+    }
+    return {
+        expected: typeof record.expected === 'string' ? record.expected : '',
+        actual: typeof record.actual === 'string' ? record.actual : latest.etag,
+        message:
+            typeof record.message === 'string'
+                ? record.message
+                : 'This entry was modified since you opened it.',
+        latest,
+        localValues,
+    };
+}
+
 function EntryEditorWorkspace(props: EntryEditorPayload) {
     const {
         mode,
@@ -263,6 +314,30 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
     const [deleteDialogOpen, setDeleteDialogOpen] = React.useState(false);
     const [deleting, setDeleting] = React.useState(false);
     const [saving, setSaving] = React.useState(false);
+
+    // T5.3: Optimistic concurrency ETag + 409 conflict modal / field review drawer state.
+    const [currentEtag, setCurrentEtag] = React.useState<string | null>(entry.etag ?? null);
+    const [conflictState, setConflictState] = React.useState<EntryConflictState | null>(null);
+    const [conflictModalOpen, setConflictModalOpen] = React.useState(false);
+    const [conflictDrawerOpen, setConflictDrawerOpen] = React.useState(false);
+    const [conflictDrawerReadOnly, setConflictDrawerReadOnly] = React.useState(false);
+
+    // T5.4: Durable publishing / editorial review action state.
+    const [workflowBusy, setWorkflowBusy] = React.useState(false);
+    const [publishPopoverOpen, setPublishPopoverOpen] = React.useState(false);
+
+    // T5.8: Multi-site localization creation + translation changes review drawer state.
+    const [localizingSite, setLocalizingSite] = React.useState<string | null>(null);
+    const [translationDrawerOpen, setTranslationDrawerOpen] = React.useState(false);
+    const [savingTranslation, setSavingTranslation] = React.useState(false);
+
+    // T5.3: Multi-user live presence over Reverb (`cp.entry.{collection}.{id}`).
+    const { coEditors, isConnected: presenceConnected } = useEntryPresence({
+        collection: collection.handle,
+        entryId: entry.id,
+        currentUserId: page.props.auth?.user?.id,
+        enabled: mode === 'edit',
+    });
 
     const [inspectorOpen, setInspectorOpen] = React.useState<boolean>(() => {
         if (typeof window === 'undefined') return true;
@@ -338,6 +413,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
         if (nextSig !== lastEntrySignatureRef.current) {
             lastEntrySignatureRef.current = nextSig;
             form.reset(buildInitialFormValues(props));
+            setCurrentEtag(entry.etag ?? null);
             setLivePreviewUri(entry.uri ?? null);
             setRevisionCount(props.revisionCount ?? 0);
             setActiveAutosave(props.provisionalAutosave ?? null);
@@ -467,6 +543,92 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
         [jumpToErrorPath],
     );
 
+    const submitEntryValues = React.useCallback(
+        (
+            validValues: EntryFormValues,
+            overrideStatus?: string,
+            etagOverride?: string | null,
+        ): Promise<boolean> => {
+            if (saving) return Promise.resolve(false);
+            return new Promise<boolean>((resolve) => {
+                const finalStatus = overrideStatus ?? validValues.status;
+                const submittedValues: EntryFormValues = {
+                    ...validValues,
+                    status: finalStatus,
+                };
+                const effectiveEtag =
+                    etagOverride !== undefined ? etagOverride : currentEtag;
+
+                setSaving(true);
+                isOwnSaveVisitRef.current = true;
+
+                const requestBody = {
+                    slug: validValues.slug.trim(),
+                    status: finalStatus,
+                    publishedAt: validValues.publishedAt,
+                    blueprint: validValues.blueprint || entry.blueprint,
+                    site: validValues.site || entry.site,
+                    originId: validValues.originId,
+                    data: validValues.data,
+                    bodyMarkdown: validValues.bodyMarkdown,
+                    expectedEtag: effectiveEtag ?? undefined,
+                };
+
+                const visitOptions = {
+                    preserveScroll: true,
+                    preserveState: true,
+                    headers:
+                        mode === 'edit' && effectiveEtag
+                            ? { 'If-Match': `"${effectiveEtag}"` }
+                            : undefined,
+                    onSuccess: () => {
+                        form.reset(submittedValues, { keepErrors: false, keepDirty: false });
+                        setActiveAutosave(null);
+                        setPendingAutosaveBanner(null);
+                        setConflictModalOpen(false);
+                        setConflictDrawerOpen(false);
+                        setConflictState(null);
+                        setRevisionCount((c) => c + 1);
+                        resolve(true);
+                    },
+                    onError: (errors: Record<string, string>) => {
+                        const { firstErrorPath, count } = applyServerErrorsToForm(
+                            errors,
+                            form.setError,
+                        );
+                        notifyValidationErrors(firstErrorPath, Math.max(1, count));
+                        resolve(false);
+                    },
+                    onHttpException: (response: { status?: number; data?: unknown }) => {
+                        if (response?.status === 409) {
+                            const parsed = extractConflictPayload(response.data, submittedValues);
+                            if (parsed) {
+                                setConflictState(parsed);
+                                setConflictDrawerOpen(false);
+                                setConflictModalOpen(true);
+                                resolve(false);
+                                return false;
+                            }
+                        }
+                        return undefined;
+                    },
+                    onFinish: () => {
+                        setSaving(false);
+                        isOwnSaveVisitRef.current = false;
+                    },
+                };
+
+                const payload = requestBody as unknown as Parameters<typeof router.post>[1];
+                if (mode === 'create') {
+                    router.post(submitUrl, payload, visitOptions);
+                } else {
+                    router.put(submitUrl, payload, visitOptions);
+                }
+            });
+        },
+        [currentEtag, entry.blueprint, entry.site, form, mode, notifyValidationErrors, saving, submitUrl],
+    );
+
     const submitEntry = React.useCallback(
         (overrideStatus?: string): Promise<boolean> => {
             if (saving) return Promise.resolve(false);
@@ -481,55 +643,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
 
                 void form.handleSubmit(
                     (validValues) => {
-                        const finalStatus = overrideStatus ?? validValues.status;
-                        setSaving(true);
-                        isOwnSaveVisitRef.current = true;
-
-                        const requestBody = {
-                            slug: validValues.slug.trim(),
-                            status: finalStatus,
-                            publishedAt: validValues.publishedAt,
-                            blueprint: validValues.blueprint || entry.blueprint,
-                            site: validValues.site || entry.site,
-                            originId: validValues.originId,
-                            data: validValues.data,
-                            bodyMarkdown: validValues.bodyMarkdown,
-                            expectedEtag: entry.etag ?? undefined,
-                        };
-
-                        const visitOptions = {
-                            preserveScroll: true,
-                            preserveState: true,
-                            onSuccess: () => {
-                                form.reset(
-                                    { ...validValues, status: finalStatus },
-                                    { keepErrors: false, keepDirty: false },
-                                );
-                                setActiveAutosave(null);
-                                setPendingAutosaveBanner(null);
-                                setRevisionCount((c) => c + 1);
-                                resolve(true);
-                            },
-                            onError: (errors: Record<string, string>) => {
-                                const { firstErrorPath, count } = applyServerErrorsToForm(
-                                    errors,
-                                    form.setError,
-                                );
-                                notifyValidationErrors(firstErrorPath, Math.max(1, count));
-                                resolve(false);
-                            },
-                            onFinish: () => {
-                                setSaving(false);
-                                isOwnSaveVisitRef.current = false;
-                            },
-                        };
-
-                        const payload = requestBody as unknown as Parameters<typeof router.post>[1];
-                        if (mode === 'create') {
-                            router.post(submitUrl, payload, visitOptions);
-                        } else {
-                            router.put(submitUrl, payload, visitOptions);
-                        }
+                        void submitEntryValues(validValues, overrideStatus).then(resolve);
                     },
                     (clientErrors) => {
                         const flat = flattenFormErrors(clientErrors);
@@ -539,7 +653,524 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                 )();
             });
         },
-        [entry.blueprint, entry.etag, entry.site, form, mode, notifyValidationErrors, saving, submitUrl],
+        [form, notifyValidationErrors, saving, submitEntryValues],
+    );
+
+    // T5.3 Conflict Resolution actions (`frame:5gdd8s0umz` & `frame:o2iajxn4qe`).
+    const handleConflictReloadLatest = React.useCallback(() => {
+        if (!conflictState) return;
+        const { latest } = conflictState;
+        autosaveAbortRef.current?.abort();
+        autosaveSeqRef.current += 1;
+        form.reset(
+            {
+                slug: latest.slug,
+                status: latest.status,
+                publishedAt: latest.publishedAt ?? null,
+                blueprint: form.getValues('blueprint') || entry.blueprint,
+                site: entry.site,
+                originId: entry.originId ?? null,
+                data: { ...(latest.data ?? {}) },
+                bodyMarkdown: latest.bodyMarkdown ?? '',
+            },
+            { keepErrors: false, keepDirty: false },
+        );
+        setCurrentEtag(latest.etag);
+        if (latest.hydratedRelations) {
+            setEntriesByRef(latest.hydratedRelations.entries ?? {});
+            setTermsByRef(latest.hydratedRelations.terms ?? {});
+            setAssetsByPath(latest.hydratedRelations.assets ?? {});
+        }
+        setConflictModalOpen(false);
+        setConflictDrawerOpen(false);
+        setConflictState(null);
+        toast('Reloaded latest version from disk.');
+        isOwnSaveVisitRef.current = true;
+        router.reload({
+            only: [
+                'entry',
+                'locales',
+                'revisionCount',
+                'provisionalAutosave',
+                'hydratedRelations',
+                'activeSchedule',
+                'activeReview',
+                'latestFeedbackReview',
+                'localization',
+            ],
+            onFinish: () => {
+                isOwnSaveVisitRef.current = false;
+            },
+        });
+    }, [conflictState, entry.blueprint, entry.originId, entry.site, form]);
+
+    const handleConflictReloadAndReview = React.useCallback(() => {
+        if (!conflictState) return;
+        setConflictModalOpen(false);
+        setConflictDrawerReadOnly(false);
+        setConflictDrawerOpen(true);
+    }, [conflictState]);
+
+    const handleConflictViewDiff = React.useCallback(() => {
+        if (!conflictState) return;
+        setConflictModalOpen(false);
+        setConflictDrawerReadOnly(true);
+        setConflictDrawerOpen(true);
+    }, [conflictState]);
+
+    const handleConflictOverwrite = React.useCallback(() => {
+        if (!conflictState || saving) return;
+        void submitEntryValues(
+            conflictState.localValues,
+            conflictState.localValues.status,
+            conflictState.latest.etag,
+        );
+    }, [conflictState, saving, submitEntryValues]);
+
+    const handleConflictSaveMerged = React.useCallback(
+        (mergedValues: EntryFormValues, latestEtag: string) => {
+            if (saving) return;
+            void submitEntryValues(mergedValues, mergedValues.status, latestEtag);
+        },
+        [saving, submitEntryValues],
+    );
+
+    // T5.4 Durable Editorial & Scheduled Publishing Workflow helpers.
+    const reloadEntryWorkflowProps = React.useCallback(() => {
+        isOwnSaveVisitRef.current = true;
+        router.reload({
+            only: [
+                'entry',
+                'locales',
+                'revisionCount',
+                'provisionalAutosave',
+                'hydratedRelations',
+                'activeSchedule',
+                'activeReview',
+                'latestFeedbackReview',
+                'reviewers',
+                'localization',
+            ],
+            onFinish: () => {
+                isOwnSaveVisitRef.current = false;
+            },
+        });
+    }, []);
+
+    const executeWorkflowTransition = React.useCallback(
+        async (
+            endpointSuffix: 'publish' | 'schedule' | 'draft' | 'submit-review',
+            extraBody: Record<string, unknown> = {},
+            fallbackStatus?: string,
+        ): Promise<boolean> => {
+            if (workflowBusy || saving) return false;
+            if (mode === 'create' || !entry.id) {
+                return submitEntry(fallbackStatus);
+            }
+            if (typeof window !== 'undefined') {
+                window.dispatchEvent(new CustomEvent('stoke:flush-editors'));
+            }
+            autosaveAbortRef.current?.abort();
+            autosaveSeqRef.current += 1;
+
+            const currentValues = form.getValues();
+            setWorkflowBusy(true);
+            try {
+                const headers: Record<string, string> = {
+                    ...buildJsonHeaders(),
+                    ...(currentEtag ? { 'If-Match': `"${currentEtag}"` } : {}),
+                };
+                const url = `${cpPrefix}/collections/${encodeURIComponent(collection.handle)}/entries/${encodeURIComponent(entry.id)}/${endpointSuffix}`;
+                const response = await fetch(url, {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers,
+                    body: JSON.stringify({
+                        slug: currentValues.slug.trim(),
+                        publishedAt: currentValues.publishedAt,
+                        data: currentValues.data,
+                        bodyMarkdown: currentValues.bodyMarkdown,
+                        expectedEtag: currentEtag ?? undefined,
+                        ...extraBody,
+                    }),
+                });
+                const payload = (await response.json().catch(() => ({}))) as Record<
+                    string,
+                    unknown
+                >;
+
+                if (response.status === 409) {
+                    const parsed = extractConflictPayload(payload, currentValues);
+                    if (parsed) {
+                        setPublishPopoverOpen(false);
+                        setConflictState(parsed);
+                        setConflictDrawerOpen(false);
+                        setConflictModalOpen(true);
+                        return false;
+                    }
+                    toast.error(
+                        typeof payload.message === 'string'
+                            ? payload.message
+                            : 'Entry could not be updated due to a conflict.',
+                    );
+                    return false;
+                }
+
+                if (response.status === 422) {
+                    const errs =
+                        payload.errors && typeof payload.errors === 'object'
+                            ? (payload.errors as Record<string, string>)
+                            : {};
+                    const { firstErrorPath, count } = applyServerErrorsToForm(
+                        errs,
+                        form.setError,
+                    );
+                    if (count > 0) {
+                        notifyValidationErrors(firstErrorPath, count);
+                    } else {
+                        toast.error(
+                            typeof payload.message === 'string'
+                                ? payload.message
+                                : 'Please fix the highlighted fields before continuing.',
+                        );
+                    }
+                    return false;
+                }
+
+                if (!response.ok) {
+                    toast.error(
+                        typeof payload.message === 'string'
+                            ? payload.message
+                            : `Unable to complete action (HTTP ${response.status}).`,
+                    );
+                    return false;
+                }
+
+                const nextStatus =
+                    typeof payload.status === 'string'
+                        ? payload.status
+                        : fallbackStatus ?? currentValues.status;
+                const nextPublishedAt =
+                    typeof payload.publishedAt === 'string'
+                        ? payload.publishedAt
+                        : payload.publishedAt === null
+                          ? null
+                          : currentValues.publishedAt;
+                if (typeof payload.etag === 'string') {
+                    setCurrentEtag(payload.etag);
+                }
+                form.reset(
+                    {
+                        ...currentValues,
+                        status: nextStatus,
+                        publishedAt: nextPublishedAt,
+                    },
+                    { keepErrors: false, keepDirty: false },
+                );
+                setActiveAutosave(null);
+                setPendingAutosaveBanner(null);
+                setPublishPopoverOpen(false);
+                if (typeof payload.message === 'string' && payload.message.trim()) {
+                    toast.success(payload.message);
+                }
+                reloadEntryWorkflowProps();
+                return true;
+            } catch {
+                toast.error('Network error while updating publishing workflow.');
+                return false;
+            } finally {
+                setWorkflowBusy(false);
+            }
+        },
+        [
+            collection.handle,
+            cpPrefix,
+            currentEtag,
+            entry.id,
+            form,
+            mode,
+            notifyValidationErrors,
+            reloadEntryWorkflowProps,
+            saving,
+            submitEntry,
+            workflowBusy,
+        ],
+    );
+
+    const handleReviewDecision = React.useCallback(
+        async (decision: 'approve' | 'request_changes', feedback?: string) => {
+            const activeReview = props.activeReview;
+            if (!activeReview || workflowBusy) return;
+            setWorkflowBusy(true);
+            try {
+                const response = await fetch(
+                    `${cpPrefix}/reviews/${encodeURIComponent(String(activeReview.id))}/decide`,
+                    {
+                        method: 'POST',
+                        credentials: 'same-origin',
+                        headers: buildJsonHeaders(),
+                        body: JSON.stringify({
+                            decision,
+                            feedback: feedback?.trim() || undefined,
+                        }),
+                    },
+                );
+                const payload = (await response.json().catch(() => ({}))) as Record<
+                    string,
+                    unknown
+                >;
+                if (!response.ok) {
+                    toast.error(
+                        typeof payload.message === 'string'
+                            ? payload.message
+                            : `Unable to submit review decision (HTTP ${response.status}).`,
+                    );
+                    return;
+                }
+                if (typeof payload.etag === 'string') {
+                    setCurrentEtag(payload.etag);
+                }
+                const resolvedEntryStatus =
+                    typeof payload.entryStatus === 'string'
+                        ? payload.entryStatus
+                        : typeof payload.status === 'string'
+                          ? payload.status
+                          : null;
+                if (resolvedEntryStatus) {
+                    form.setValue('status', resolvedEntryStatus, { shouldDirty: false });
+                }
+                toast.success(
+                    typeof payload.message === 'string'
+                        ? payload.message
+                        : decision === 'approve'
+                          ? 'Entry approved and published.'
+                          : 'Changes requested and sent back to Draft.',
+                );
+                reloadEntryWorkflowProps();
+            } catch {
+                toast.error('Network error while recording review decision.');
+            } finally {
+                setWorkflowBusy(false);
+            }
+        },
+        [cpPrefix, form, props.activeReview, reloadEntryWorkflowProps, workflowBusy],
+    );
+
+    // T5.8 Multi-Site Localization creation & translation review handlers.
+    const handleLocalizeSite = React.useCallback(
+        async (targetSite: string) => {
+            if (!entry.id || localizingSite) return;
+            setLocalizingSite(targetSite);
+            try {
+                const response = await fetch(
+                    `${cpPrefix}/entries/${encodeURIComponent(entry.id)}/localize/${encodeURIComponent(targetSite)}`,
+                    {
+                        method: 'POST',
+                        credentials: 'same-origin',
+                        headers: buildJsonHeaders(),
+                        body: JSON.stringify({}),
+                    },
+                );
+                const payload = (await response.json().catch(() => ({}))) as Record<
+                    string,
+                    unknown
+                >;
+
+                const existingUrl =
+                    typeof payload.editUrl === 'string'
+                        ? payload.editUrl
+                        : typeof payload.existingEditUrl === 'string'
+                          ? payload.existingEditUrl
+                          : null;
+                if (response.status === 409 && existingUrl) {
+                    toast(
+                        typeof payload.message === 'string'
+                            ? payload.message
+                            : 'Localization already exists — opening it.',
+                    );
+                    router.visit(existingUrl);
+                    return;
+                }
+
+                if (!response.ok) {
+                    toast.error(
+                        typeof payload.message === 'string'
+                            ? payload.message
+                            : `Unable to create localization (HTTP ${response.status}).`,
+                    );
+                    return;
+                }
+
+                toast.success(
+                    typeof payload.message === 'string'
+                        ? payload.message
+                        : `Created ${targetSite.toUpperCase()} localization.`,
+                );
+                if (typeof payload.editUrl === 'string') {
+                    router.visit(payload.editUrl);
+                } else {
+                    reloadEntryWorkflowProps();
+                }
+            } catch {
+                toast.error('Network error while creating localization.');
+            } finally {
+                setLocalizingSite(null);
+            }
+        },
+        [cpPrefix, entry.id, localizingSite, reloadEntryWorkflowProps],
+    );
+
+    const handleSaveTranslationChanges = React.useCallback(
+        async ({ editedFields, acknowledgedFields }: TranslationReviewSavePayload) => {
+            if (!entry.id || savingTranslation) return;
+            const editedEntries = Object.entries(editedFields);
+            if (editedEntries.length === 0 && acknowledgedFields.length === 0) {
+                setTranslationDrawerOpen(false);
+                return;
+            }
+
+            setSavingTranslation(true);
+            try {
+                // 1. Apply any edited translation strings and save to disk first.
+                if (editedEntries.length > 0) {
+                    const currentValues = form.getValues();
+                    const nextData: Record<string, unknown> = { ...(currentValues.data ?? {}) };
+                    let nextBody = currentValues.bodyMarkdown ?? '';
+                    for (const [handle, value] of editedEntries) {
+                        if (handle === 'body_markdown') {
+                            nextBody = value;
+                        } else {
+                            nextData[handle] = value;
+                        }
+                    }
+
+                    const putRes = await fetch(submitUrl, {
+                        method: 'PUT',
+                        credentials: 'same-origin',
+                        headers: {
+                            ...buildJsonHeaders(),
+                            ...(currentEtag ? { 'If-Match': `"${currentEtag}"` } : {}),
+                        },
+                        body: JSON.stringify({
+                            slug: currentValues.slug.trim(),
+                            status: currentValues.status,
+                            publishedAt: currentValues.publishedAt,
+                            blueprint: currentValues.blueprint || entry.blueprint,
+                            site: currentValues.site || entry.site,
+                            originId: currentValues.originId,
+                            data: nextData,
+                            bodyMarkdown: nextBody,
+                            expectedEtag: currentEtag ?? undefined,
+                        }),
+                    });
+
+                    const putPayload = (await putRes.json().catch(() => ({}))) as Record<
+                        string,
+                        unknown
+                    >;
+                    if (putRes.status === 409) {
+                        const parsed = extractConflictPayload(putPayload, {
+                            ...currentValues,
+                            data: nextData,
+                            bodyMarkdown: nextBody,
+                        });
+                        if (parsed) {
+                            setTranslationDrawerOpen(false);
+                            setConflictState(parsed);
+                            setConflictDrawerOpen(false);
+                            setConflictModalOpen(true);
+                            return;
+                        }
+                    }
+                    if (!putRes.ok) {
+                        toast.error(
+                            typeof putPayload.message === 'string'
+                                ? putPayload.message
+                                : `Unable to save translation (HTTP ${putRes.status}).`,
+                        );
+                        return;
+                    }
+
+                    if (typeof putPayload.etag === 'string') {
+                        setCurrentEtag(putPayload.etag);
+                    }
+                    form.reset(
+                        {
+                            ...currentValues,
+                            data: nextData,
+                            bodyMarkdown: nextBody,
+                        },
+                        { keepErrors: false, keepDirty: false },
+                    );
+                }
+
+                // 2. Acknowledge explicitly checked outdated fields in SQL (without touching untouched ones).
+                if (acknowledgedFields.length > 0) {
+                    const ackRes = await fetch(
+                        `${cpPrefix}/entries/${encodeURIComponent(entry.id)}/localization/acknowledge`,
+                        {
+                            method: 'POST',
+                            credentials: 'same-origin',
+                            headers: buildJsonHeaders(),
+                            body: JSON.stringify({ fields: acknowledgedFields }),
+                        },
+                    );
+                    const ackPayload = (await ackRes.json().catch(() => ({}))) as Record<
+                        string,
+                        unknown
+                    >;
+                    if (!ackRes.ok) {
+                        toast.error(
+                            typeof ackPayload.message === 'string'
+                                ? ackPayload.message
+                                : `Unable to mark fields up to date (HTTP ${ackRes.status}).`,
+                        );
+                        return;
+                    }
+                }
+
+                setTranslationDrawerOpen(false);
+                toast.success(
+                    acknowledgedFields.length > 0
+                        ? `Saved translation and marked ${acknowledgedFields.length} ${acknowledgedFields.length === 1 ? 'field' : 'fields'} up to date.`
+                        : 'Saved translation updates.',
+                );
+                reloadEntryWorkflowProps();
+            } catch {
+                toast.error('Network error while saving translation.');
+            } finally {
+                setSavingTranslation(false);
+            }
+        },
+        [
+            cpPrefix,
+            currentEtag,
+            entry.blueprint,
+            entry.id,
+            entry.site,
+            form,
+            reloadEntryWorkflowProps,
+            savingTranslation,
+            submitUrl,
+        ],
+    );
+
+    const handleSelectTopBarSite = React.useCallback(
+        (site: SharedSite, matchedLocale?: EntryLocale) => {
+            if (matchedLocale?.editUrl && !matchedLocale.isCurrent) {
+                router.visit(matchedLocale.editUrl);
+                return;
+            }
+            if (site.handle === activeSite?.handle) {
+                return;
+            }
+            router.post(
+                `${cpPrefix}/sites/switch`,
+                { site: site.handle },
+                { preserveScroll: true, preserveState: false },
+            );
+        },
+        [activeSite?.handle, cpPrefix],
     );
 
     // Register main Entry Editor save scope at priority 0 (`R4.1 §5.4` — Slideouts override at `10 + depth`).
@@ -807,12 +1438,34 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
         });
     };
 
+    const localizationFieldMeta = React.useMemo<FieldLocalizationRenderMeta | null>(() => {
+        if (!props.localization?.isLocalized) return null;
+        const outdatedHandles = new Set(
+            (props.localization.outdatedFields ?? []).map((f) => f.handle),
+        );
+        const nonLocalizableHandles = new Set<string>(
+            props.localization.nonLocalizableFields ?? [],
+        );
+        for (const field of allFields) {
+            if (field.localizable === false && field.handle !== 'slug') {
+                nonLocalizableHandles.add(field.handle);
+            }
+        }
+        return {
+            isLocalized: true,
+            originCode: props.localization.originCode ?? 'EN',
+            outdatedHandles,
+            nonLocalizableHandles,
+        };
+    }, [allFields, props.localization]);
+
     const fieldContext = React.useMemo<FieldRenderContext>(
         () => ({
             site: entry.site,
             collectionTitle: collection.title,
             routePattern: collection.route,
             colorPresets,
+            localization: localizationFieldMeta,
             entriesByRef,
             termsByRef,
             assetsByPath,
@@ -861,6 +1514,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
             colorPresets,
             entriesByRef,
             entry.site,
+            localizationFieldMeta,
             openEntrySlideout,
             termsByRef,
         ],
@@ -871,6 +1525,19 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
     const canPublish = collection.permissions.canPublish;
     const primaryActionLabel = canPublish ? 'Publish' : 'Save Draft';
     const primaryTargetStatus = canPublish ? 'published' : watchedStatus === 'published' ? 'draft' : watchedStatus;
+    const activeReview = props.activeReview ?? null;
+    const latestFeedbackReview = props.latestFeedbackReview ?? null;
+    const activeSchedule = props.activeSchedule ?? null;
+    const reviewers = props.reviewers ?? [];
+    const showReviewerActionBar = Boolean(
+        mode === 'edit' &&
+            activeReview &&
+            activeReview.status === 'in_review' &&
+            activeReview.canDecide,
+    );
+    const allSites = page.props.sites ?? [];
+    const showTopBarSiteSwitcher = allSites.length > 1 && Boolean(activeSite);
+    const isLocalizedEntry = Boolean(props.localization?.isLocalized);
 
     const currentLocale: EntryLocale | undefined =
         locales.find((l) => l.isCurrent) ?? locales[0];
@@ -885,9 +1552,9 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
         [excludeTitleHandles],
     );
 
-    // Locale Switcher dropdown in right slot of horizontal Section Tabs bar (`frame:8b0s8m1xx1`, `dgj56fw6qs`).
+    // Locale Switcher dropdown in right slot of horizontal Section Tabs bar when top-bar SiteSwitcher is absent.
     const localeSwitcher =
-        locales.length > 0 && currentLocale ? (
+        !showTopBarSiteSwitcher && locales.length > 0 && currentLocale ? (
             <DropdownMenu>
                 <DropdownMenuTrigger asChild>
                     <button
@@ -951,6 +1618,57 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
     // Shared Meta Inspector contents (rendered inside 336px desktop panel & `<1024px` bottom Sheet).
     const renderInspectorBody = (mobile: boolean) => (
         <div className="space-y-5 p-4 lg:p-5">
+            {/* Editorial Review Card (`T5.4`, `frame:gsalcuvja8`) */}
+            {mode === 'edit' && activeReview?.status === 'in_review' && (
+                <ReviewInspectorCard
+                    review={activeReview}
+                    onViewChanges={() => {
+                        if (mobile) setMobileDetailsOpen(false);
+                        setRevisionsOpen(true);
+                    }}
+                />
+            )}
+
+            {/* Reviewer Feedback Callout when changes were requested (`T5.4`) */}
+            {mode === 'edit' &&
+                watchedStatus === 'draft' &&
+                latestFeedbackReview?.feedback && (
+                    <div
+                        data-testid="inspector-review-feedback"
+                        className="space-y-1.5 rounded-md border border-warning-border bg-warning-soft p-3 text-xs"
+                    >
+                        <div className="flex items-center gap-1.5 font-medium text-draft">
+                            <MessageSquare className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                            <span>
+                                Changes requested
+                                {latestFeedbackReview.reviewerName
+                                    ? ` by ${latestFeedbackReview.reviewerName}`
+                                    : ''}
+                            </span>
+                        </div>
+                        <p className="leading-relaxed text-ink-secondary">
+                            &ldquo;{latestFeedbackReview.feedback}&rdquo;
+                        </p>
+                    </div>
+                )}
+
+            {/* Top-positioned Multi-Site Localizations Panel on localized entries (`T5.8`, `frame:1wo4w6opw7`) */}
+            {isLocalizedEntry && locales.length > 0 && (
+                <div className="border-b border-border pb-4">
+                    <LocalizationPanel
+                        locales={locales}
+                        localization={props.localization}
+                        canLocalize={mode === 'edit' && Boolean(entry.id) && canWrite}
+                        localizingSite={localizingSite}
+                        onLocalizeSite={handleLocalizeSite}
+                        onOpenReviewChanges={() => {
+                            if (mobile) setMobileDetailsOpen(false);
+                            setTranslationDrawerOpen(true);
+                        }}
+                    />
+                </div>
+            )}
+
             {!mobile && (
                 <div className="flex items-center justify-between">
                     <span className="text-[11px] font-medium uppercase tracking-[0.6px] text-ink-muted">
@@ -1090,88 +1808,20 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                 />
             )}
 
-            {/* Locales Panel (`frame:dgj56fw6qs` & `frame:f5i469orqq`) */}
-            {locales.length > 0 && (
-                <div className="space-y-2.5 border-t border-border pt-4">
-                    <div className="flex items-center justify-between">
-                        <span className="text-[11px] font-medium uppercase tracking-[0.6px] text-ink-muted">
-                            Locales
-                        </span>
-                        <span className="text-xs text-ink-muted">Manage</span>
-                    </div>
-                    <div className="space-y-1.5">
-                        {locales.map((loc) => {
-                            const published = loc.status === 'published';
-                            const exists = Boolean(loc.entryId);
-                            return (
-                                <div
-                                    key={loc.site}
-                                    className="flex items-center justify-between gap-2 rounded-sm py-1 text-[13px]"
-                                >
-                                    <div className="flex min-w-0 items-center gap-2">
-                                        <span className="grid h-5 min-w-[26px] shrink-0 place-items-center rounded-sm border border-border bg-subtle px-1 font-mono text-[10px] font-semibold text-ink-secondary">
-                                            {loc.code}
-                                        </span>
-                                        <span className="truncate font-medium text-ink">
-                                            {loc.name}
-                                        </span>
-                                        {loc.isOrigin && (
-                                            <span className="text-[11px] text-ink-muted">
-                                                Origin
-                                            </span>
-                                        )}
-                                    </div>
-
-                                    {published ? (
-                                        <span className="inline-flex shrink-0 items-center gap-1 rounded-sm border border-border bg-surface px-2 py-0.5 text-[11px] font-medium text-published">
-                                            <CheckCircle2
-                                                className="h-3 w-3"
-                                                strokeWidth={2}
-                                                aria-hidden="true"
-                                            />
-                                            <span>Published</span>
-                                        </span>
-                                    ) : exists ? (
-                                        loc.editUrl && !loc.isCurrent ? (
-                                            <Link
-                                                href={loc.editUrl}
-                                                className="inline-flex shrink-0 items-center gap-1 rounded-sm border border-border bg-surface px-2 py-0.5 text-[11px] font-medium text-scheduled transition-colors hover:bg-subtle"
-                                            >
-                                                <Languages
-                                                    className="h-3 w-3"
-                                                    strokeWidth={1.75}
-                                                    aria-hidden="true"
-                                                />
-                                                <span>Translated</span>
-                                            </Link>
-                                        ) : (
-                                            <span className="inline-flex shrink-0 items-center gap-1 rounded-sm border border-border bg-surface px-2 py-0.5 text-[11px] font-medium text-scheduled">
-                                                <Languages
-                                                    className="h-3 w-3"
-                                                    strokeWidth={1.75}
-                                                    aria-hidden="true"
-                                                />
-                                                <span>Translated</span>
-                                            </span>
-                                        )
-                                    ) : loc.editUrl ? (
-                                        <Link
-                                            href={loc.editUrl}
-                                            className="inline-flex shrink-0 items-center gap-1 rounded-sm border border-dashed border-border-strong px-2 py-0.5 text-[11px] font-medium text-ink-muted transition-colors hover:border-ink-secondary hover:text-ink"
-                                        >
-                                            <Plus className="h-3 w-3" aria-hidden="true" />
-                                            <span>Missing</span>
-                                        </Link>
-                                    ) : (
-                                        <span className="inline-flex shrink-0 items-center gap-1 rounded-sm border border-dashed border-border px-2 py-0.5 text-[11px] text-ink-muted">
-                                            <Plus className="h-3 w-3" aria-hidden="true" />
-                                            <span>Missing</span>
-                                        </span>
-                                    )}
-                                </div>
-                            );
-                        })}
-                    </div>
+            {/* Multi-Site Localizations Panel on origin / non-localized entries (`T5.8`) */}
+            {!isLocalizedEntry && locales.length > 0 && (
+                <div className="border-t border-border pt-4">
+                    <LocalizationPanel
+                        locales={locales}
+                        localization={props.localization}
+                        canLocalize={mode === 'edit' && Boolean(entry.id) && canWrite}
+                        localizingSite={localizingSite}
+                        onLocalizeSite={handleLocalizeSite}
+                        onOpenReviewChanges={() => {
+                            if (mobile) setMobileDetailsOpen(false);
+                            setTranslationDrawerOpen(true);
+                        }}
+                    />
                 </div>
             )}
 
@@ -1353,17 +2003,25 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                                 className="space-y-2.5"
                             >
                                 {!splitPreviewOpen && (
-                                    <div className="flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-[0.6px] text-ink-muted">
-                                        <FileText
-                                            className="h-3.5 w-3.5 shrink-0"
-                                            strokeWidth={1.75}
-                                            aria-hidden="true"
-                                        />
-                                        <span className="font-semibold">{collection.title}</span>
-                                        <span>·</span>
-                                        <span className="truncate normal-case tracking-normal">
-                                            {entry.sourcePath}
-                                        </span>
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <div className="flex min-w-0 items-center gap-1.5 font-mono text-[11px] uppercase tracking-[0.6px] text-ink-muted">
+                                            <FileText
+                                                className="h-3.5 w-3.5 shrink-0"
+                                                strokeWidth={1.75}
+                                                aria-hidden="true"
+                                            />
+                                            <span className="font-semibold">{collection.title}</span>
+                                            <span>·</span>
+                                            <span className="truncate normal-case tracking-normal">
+                                                {entry.sourcePath}
+                                            </span>
+                                        </div>
+                                        {localizationFieldMeta?.isLocalized && (
+                                            <FieldLocalizationBadges
+                                                handle={promotedTitleField.handle}
+                                                localization={localizationFieldMeta}
+                                            />
+                                        )}
                                     </div>
                                 )}
 
@@ -1378,7 +2036,16 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                                             }}
                                             id={`editor-${promotedTitleField.handle}`}
                                             rows={1}
-                                            disabled={!canWrite || saving}
+                                            disabled={
+                                                !canWrite ||
+                                                saving ||
+                                                Boolean(
+                                                    localizationFieldMeta?.isLocalized &&
+                                                        localizationFieldMeta.nonLocalizableHandles.has(
+                                                            promotedTitleField.handle,
+                                                        ),
+                                                )
+                                            }
                                             value={
                                                 typeof rhfField.value === 'string'
                                                     ? rhfField.value
@@ -1463,27 +2130,29 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                     {/* Fallback Markdown Body Editor when Blueprint omits a body/content field */}
                     {!hasBodyFieldInMain &&
                         (mainSections.length <= 1 || activeTab === mainSections[0]?.key) && (
-                            <Controller
-                                control={form.control}
-                                name="bodyMarkdown"
-                                render={({ field: rhfField }) => (
-                                    <MarkdownField
-                                        field={{
-                                            handle: 'body_markdown',
-                                            display: 'Body',
-                                            type: 'markdown',
-                                            required: false,
-                                        }}
-                                        name="bodyMarkdown"
-                                        id="entry-body-markdown"
-                                        value={rhfField.value}
-                                        onChange={(nextVal) => rhfField.onChange(nextVal ?? '')}
-                                        onBlur={rhfField.onBlur}
-                                        disabled={!canWrite || saving}
-                                        context={fieldContext}
-                                    />
-                                )}
-                            />
+                            <FieldLocalizationContext.Provider value={localizationFieldMeta}>
+                                <Controller
+                                    control={form.control}
+                                    name="bodyMarkdown"
+                                    render={({ field: rhfField }) => (
+                                        <MarkdownField
+                                            field={{
+                                                handle: 'body_markdown',
+                                                display: 'Body',
+                                                type: 'markdown',
+                                                required: false,
+                                            }}
+                                            name="bodyMarkdown"
+                                            id="entry-body-markdown"
+                                            value={rhfField.value}
+                                            onChange={(nextVal) => rhfField.onChange(nextVal ?? '')}
+                                            onBlur={rhfField.onBlur}
+                                            disabled={!canWrite || saving}
+                                            context={fieldContext}
+                                        />
+                                    )}
+                                />
+                            </FieldLocalizationContext.Provider>
                         )}
                 </form>
             </div>
@@ -1554,8 +2223,18 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                         )}
                     </div>
 
-                    {/* Desktop Top Bar (`frame:dgj56fw6qs`, `frame:8b0s8m1xx1`, `frame:x3jnuw562v`, >=1024px) */}
-                    <div className="hidden w-full items-center gap-3 lg:flex">
+                    {/* Desktop Top Bar (`frame:dgj56fw6qs`, `5gdd8s0umz`, `bplwonqujf`, `gsalcuvja8`, `1wo4w6opw7`, >=1024px) */}
+                    <div className="hidden w-full items-center gap-2.5 lg:flex">
+                        {showTopBarSiteSwitcher && activeSite && (
+                            <SiteSwitcher
+                                sites={allSites}
+                                activeSite={activeSite}
+                                cpPrefix={cpPrefix}
+                                entryLocales={locales}
+                                onSelectSite={handleSelectTopBarSite}
+                            />
+                        )}
+
                         <nav
                             aria-label="Breadcrumb"
                             className="flex min-w-0 items-center gap-1.5 text-[13px] text-ink-muted"
@@ -1567,7 +2246,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                                 {collection.title}
                             </Link>
                             <ChevronRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                            <span className="max-w-[260px] truncate font-medium text-ink">
+                            <span className="max-w-[220px] truncate font-medium text-ink">
                                 {pageHeadingTitle}
                             </span>
                             {splitPreviewOpen && isDirty && (
@@ -1579,8 +2258,12 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                             )}
                         </nav>
 
-                        {splitPreviewOpen && (
-                            <StatusChip status={watchedStatus || 'draft'} />
+                        {(mode === 'edit' || splitPreviewOpen) && (
+                            <StatusChip status={watchedStatus || 'draft'} variant="pill" size="sm" />
+                        )}
+
+                        {mode === 'edit' && coEditors.length > 0 && (
+                            <PresenceAvatarStack members={coEditors} />
                         )}
 
                         {/* Focus Mode Saved Status */}
@@ -1778,75 +2461,53 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                                 </div>
                             )}
 
-                            {/* Ember Publish Split Button */}
-                            {canWrite && (
-                                <div className="inline-flex items-stretch rounded-md shadow-sm">
-                                    <Button
-                                        type="button"
-                                        size="sm"
-                                        disabled={saving}
-                                        onClick={() => void submitEntry(primaryTargetStatus)}
-                                        className="rounded-r-none border-r border-on-accent/20 px-3.5"
-                                    >
-                                        {saving ? 'Saving…' : primaryActionLabel}
-                                    </Button>
-                                    <DropdownMenu>
-                                        <DropdownMenuTrigger asChild>
-                                            <Button
-                                                type="button"
-                                                size="sm"
-                                                disabled={saving}
-                                                aria-label="More save options"
-                                                className="rounded-l-none px-2"
-                                            >
-                                                <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
-                                            </Button>
-                                        </DropdownMenuTrigger>
-                                        <DropdownMenuContent align="end" className="w-48">
-                                            {canPublish && (
-                                                <DropdownMenuItem
-                                                    onSelect={() => void submitEntry('published')}
-                                                >
-                                                    Publish now
-                                                </DropdownMenuItem>
-                                            )}
-                                            <DropdownMenuItem
-                                                onSelect={() => void submitEntry('draft')}
-                                            >
-                                                Save as Draft
-                                            </DropdownMenuItem>
-                                            <DropdownMenuItem
-                                                onSelect={() => void submitEntry('in_review')}
-                                            >
-                                                Submit for Review
-                                            </DropdownMenuItem>
-                                            <DropdownMenuItem
-                                                onSelect={() => void submitEntry('scheduled')}
-                                            >
-                                                <Clock className="h-3.5 w-3.5 text-scheduled" aria-hidden="true" />
-                                                <span>Schedule</span>
-                                            </DropdownMenuItem>
-                                            <DropdownMenuSeparator />
-                                            {mode === 'edit' && entry.id && (
-                                                <DropdownMenuItem
-                                                    onSelect={() => setRevisionsOpen(true)}
-                                                >
-                                                    <History className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
-                                                    <span>Revisions ({revisionCount})</span>
-                                                </DropdownMenuItem>
-                                            )}
-                                            <DropdownMenuItem onSelect={toggleSplitPreview}>
-                                                {splitPreviewOpen
-                                                    ? 'Close Split Preview'
-                                                    : 'Open Split Preview'}
-                                            </DropdownMenuItem>
-                                            <DropdownMenuItem onSelect={toggleFocusMode}>
-                                                {focusMode ? 'Exit Focus Mode' : 'Enter Focus Mode'}
-                                            </DropdownMenuItem>
-                                        </DropdownMenuContent>
-                                    </DropdownMenu>
-                                </div>
-                            )}
+                            {/* Assigned Reviewer Action Bar (`frame:gsalcuvja8`) OR Ghost Publish Split Popover (`frame:bplwonqujf`, `qiawk7eah0`, `u23ae2d2bi`) */}
+                            {showReviewerActionBar && activeReview ? (
+                                <ReviewerActionBar
+                                    review={activeReview}
+                                    busy={workflowBusy || saving}
+                                    onApproveAndPublish={() => handleReviewDecision('approve')}
+                                    onRequestChanges={(feedback) =>
+                                        handleReviewDecision('request_changes', feedback)
+                                    }
+                                />
+                            ) : canWrite ? (
+                                <PublishPopover
+                                    status={watchedStatus || 'draft'}
+                                    siteDomain={activeSite?.domain || 'example.com'}
+                                    canPublish={canPublish}
+                                    canEdit={canWrite}
+                                    busy={workflowBusy || saving}
+                                    disabled={saving || workflowBusy}
+                                    activeSchedule={activeSchedule}
+                                    reviewers={reviewers}
+                                    open={publishPopoverOpen}
+                                    onOpenChange={setPublishPopoverOpen}
+                                    onPublishNow={() => {
+                                        void executeWorkflowTransition('publish', {}, 'published');
+                                    }}
+                                    onSchedule={(publishAtIso) => {
+                                        void executeWorkflowTransition(
+                                            'schedule',
+                                            { publishAt: publishAtIso },
+                                            'scheduled',
+                                        );
+                                    }}
+                                    onSubmitForReview={({ reviewerId, note }) => {
+                                        void executeWorkflowTransition(
+                                            'submit-review',
+                                            {
+                                                reviewerId,
+                                                note: note.trim() || undefined,
+                                            },
+                                            'in_review',
+                                        );
+                                    }}
+                                    onRevertToDraft={() => {
+                                        void executeWorkflowTransition('draft', {}, 'draft');
+                                    }}
+                                />
+                            ) : null}
 
                             {!focusMode && !splitPreviewOpen && userMenu}
                         </div>
@@ -1855,6 +2516,11 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
             )}
         >
             <Head title={`${pageHeadingTitle} · ${collection.title}`} />
+
+            {/* Multi-User Live Presence Banner (`T5.3`, `frame:5gdd8s0umz`) */}
+            {mode === 'edit' && (
+                <PresenceBanner coEditors={coEditors} isConnected={presenceConnected} />
+            )}
 
             {splitPreviewOpen ? (
                 <SplitPreviewLayout
@@ -1951,6 +2617,43 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                         setPendingAutosaveBanner(null);
                     }}
                     onResumeAutosave={handleResumeAutosave}
+                />
+            )}
+
+            {/* Optimistic Concurrency 409 Conflict Modal & Field Review Drawer (`T5.3`, `frame:5gdd8s0umz`, `frame:o2iajxn4qe`) */}
+            <ConflictResolutionModal
+                open={conflictModalOpen}
+                conflict={conflictState}
+                blueprintFields={allFields}
+                saving={saving}
+                onOpenChange={setConflictModalOpen}
+                onReloadAndReview={handleConflictReloadAndReview}
+                onReloadLatest={handleConflictReloadLatest}
+                onViewFieldDiff={handleConflictViewDiff}
+                onOverwriteWithMine={handleConflictOverwrite}
+            />
+            <ConflictFieldReviewDrawer
+                open={conflictDrawerOpen}
+                readOnly={conflictDrawerReadOnly}
+                conflict={conflictState}
+                blueprintFields={allFields}
+                saving={saving}
+                onOpenChange={setConflictDrawerOpen}
+                onSwitchToResolve={() => setConflictDrawerReadOnly(false)}
+                onSaveMerged={handleConflictSaveMerged}
+            />
+
+            {/* Multi-Site Translation Changes Review Drawer (`T5.8`, `frame:026ak1gury`) */}
+            {mode === 'edit' && entry.id && isLocalizedEntry && (
+                <TranslationChangesDrawer
+                    open={translationDrawerOpen}
+                    onOpenChange={setTranslationDrawerOpen}
+                    localization={props.localization}
+                    currentSiteCode={currentLocale?.code ?? entry.site.toUpperCase()}
+                    currentData={watchedData}
+                    currentBodyMarkdown={watchedBodyMarkdown}
+                    saving={savingTranslation}
+                    onSaveTranslation={handleSaveTranslationChanges}
                 />
             )}
 

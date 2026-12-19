@@ -12,4 +12,6 @@ pub mod revisions;
 pub mod search;
 pub mod settings;
 pub mod shared;
+pub mod sites;
 pub mod taxonomies;
+pub mod workflows;

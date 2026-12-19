@@ -56,6 +56,15 @@ use crate::http::handlers::cp::revisions::{
 use crate::http::handlers::cp::shared::{
     ACTIVE_SITE_SESSION_KEY, extract_site_domain, initials_for_name, project_shared_user,
 };
+use crate::http::handlers::cp::sites::{
+    EntryLocalizationDto, delete_localization_states_for_entry, load_localization_context_for_entry,
+    load_outdated_counts_for_entries, sync_origin_entry_lineage, walk_to_root_origin,
+};
+use crate::http::handlers::cp::workflows::{
+    EditorialReviewSummaryDto, EntryScheduleDto, ReviewerOptionDto, cancel_open_reviews_for_entry,
+    cleanup_entry_workflows_on_delete, load_eligible_reviewers, load_entry_workflow_context,
+};
+use crate::workflows::cancel_active_schedule_for_entry;
 use crate::models::{AuditLog, EditorialReview, Role, User};
 use crate::state::AppState;
 
@@ -301,6 +310,7 @@ pub struct EntryLocaleDto {
     pub status: Option<String>,
     pub entry_id: Option<String>,
     pub edit_url: Option<String>,
+    pub outdated_count: usize,
 }
 
 /// Entry payload rendered in `Entries/Edit.tsx` and returned from Slideout JSON endpoints.
@@ -351,6 +361,11 @@ pub struct EntryEditorPayloadDto {
     pub delete_url: Option<String>,
     pub revision_count: usize,
     pub provisional_autosave: Option<ProvisionalAutosaveDto>,
+    pub active_schedule: Option<EntryScheduleDto>,
+    pub active_review: Option<EditorialReviewSummaryDto>,
+    pub latest_feedback_review: Option<EditorialReviewSummaryDto>,
+    pub reviewers: Vec<ReviewerOptionDto>,
+    pub localization: EntryLocalizationDto,
 }
 
 /// Structured Collection Tree node DTO rendered by `Entries/Tree.tsx` (`T4.9`).
@@ -569,6 +584,185 @@ pub(crate) fn not_found_response(request: &Request, message: &str) -> Response {
         );
     }
     (StatusCode::NOT_FOUND, message.to_owned()).into_response()
+}
+
+/// Extracts and normalizes an ETag token from HTTP `If-Match` (stripping optional weak `W/` prefix
+/// and surrounding quotes) and/or request body `expected_etag`.
+///
+/// Fails closed if BOTH `If-Match` and `expected_etag` are provided with conflicting values
+/// (returning `Err(header_etag)` so callers immediately reject the ambiguous request with `409`).
+pub(crate) fn resolve_expected_etag(
+    request: &Request,
+    body_expected_etag: Option<&str>,
+) -> Result<Option<String>, String> {
+    let normalize = |raw: &str| -> Option<String> {
+        let trimmed = raw.trim();
+        let without_weak = trimmed
+            .strip_prefix("W/")
+            .or_else(|| trimmed.strip_prefix("w/"))
+            .unwrap_or(trimmed)
+            .trim();
+        let unquoted = without_weak
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(without_weak)
+            .trim();
+        if unquoted.is_empty() || unquoted == "*" {
+            None
+        } else {
+            Some(unquoted.to_owned())
+        }
+    };
+
+    let header_etag = request.header("if-match").and_then(normalize);
+    let body_etag = body_expected_etag.and_then(normalize);
+
+    match (header_etag, body_etag) {
+        (Some(h), Some(b)) if h != b => Err(h),
+        (Some(h), _) => Ok(Some(h)),
+        (None, Some(b)) => Ok(Some(b)),
+        (None, None) => Ok(None),
+    }
+}
+
+/// Latest persisted remote snapshot attached to HTTP `409 Conflict` responses (`T5.3`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictLatestEntryDto {
+    pub id: String,
+    pub slug: String,
+    pub status: String,
+    pub published_at: Option<String>,
+    pub updated_at: String,
+    pub updated_relative: String,
+    pub updated_by: Option<String>,
+    pub etag: String,
+    pub data: Value,
+    pub body_markdown: String,
+    pub hydrated_relations: HydratedRelationsDto,
+}
+
+/// Builds a rich HTTP `409 Conflict` JSON response carrying the latest persisted entry snapshot
+/// (`latest`) so the Entry Editor can open the non-destructive conflict modal & field review drawer
+/// (`frame:5gdd8s0umz`, `frame:o2iajxn4qe`) without modifying disk.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn build_etag_conflict_response(
+    state: &AppState,
+    collection_cfg: &CollectionConfig,
+    entry_id: &str,
+    expected: String,
+    actual: Option<String>,
+    user: &User,
+    roles: &[Role],
+    cp_prefix: &str,
+) -> Response {
+    let latest_graph = state.content_store.load();
+    let latest_entry = latest_graph
+        .entries_by_id
+        .get(entry_id)
+        .filter(|e| e.collection == collection_cfg.handle);
+
+    let latest = if let Some(remote) = latest_entry {
+        let bp = resolve_blueprint_for_collection(&latest_graph, collection_cfg, Some(&remote.blueprint));
+        let blueprint_dto = resolve_blueprint_dto(&latest_graph, &bp);
+        let all_fields: Vec<ResolvedFieldDto> = blueprint_dto
+            .sections
+            .iter()
+            .flat_map(|s| s.fields.iter().cloned())
+            .collect();
+
+        let data_value = build_effective_editor_data(&latest_graph, remote, &all_fields);
+        let mut hydrated_entries = HashMap::new();
+        let mut hydrated_terms = HashMap::new();
+        hydrate_relations_for_data(
+            &latest_graph,
+            &all_fields,
+            &data_value,
+            &remote.site,
+            cp_prefix,
+            user,
+            roles,
+            &mut hydrated_entries,
+            &mut hydrated_terms,
+        );
+        let mut asset_paths = Vec::new();
+        collect_asset_paths_for_data(&all_fields, &data_value, &mut asset_paths);
+        let hydrated_assets = crate::http::handlers::cp::assets::hydrate_assets_map(
+            state,
+            &latest_graph,
+            &asset_paths,
+            cp_prefix,
+        )
+        .await;
+
+        let now = Utc::now();
+        let elapsed_secs = now.signed_duration_since(remote.updated_at).num_seconds().max(0);
+        let updated_relative = if elapsed_secs < 60 {
+            format!("{elapsed_secs}s ago")
+        } else {
+            format_relative_time(remote.updated_at, now)
+        };
+
+        Some(ConflictLatestEntryDto {
+            id: remote.id.clone(),
+            slug: remote.slug.clone(),
+            status: status_slug(remote.status).to_owned(),
+            published_at: remote.published_at.map(|dt| dt.to_rfc3339()),
+            updated_at: remote.updated_at.to_rfc3339(),
+            updated_relative,
+            updated_by: remote.updated_by.clone(),
+            etag: remote.content_hash.clone(),
+            data: data_value,
+            body_markdown: remote.body_markdown.clone().unwrap_or_default(),
+            hydrated_relations: HydratedRelationsDto {
+                entries: hydrated_entries,
+                terms: hydrated_terms,
+                assets: hydrated_assets,
+            },
+        })
+    } else {
+        None
+    };
+
+    json_no_store(
+        StatusCode::CONFLICT,
+        json!({
+            "error": "etag_mismatch",
+            "expected": expected,
+            "actual": actual,
+            "message": "Saving now would overwrite changes made since you opened this draft.",
+            "latest": latest,
+        }),
+    )
+}
+
+/// Builds the editor's effective JSON data map for `entry`, resolving non-localizable fields
+/// from the root origin when `entry.origin_id.is_some()` so localized editors display live
+/// synced values without mutating the localized flat file (`T5.8`).
+pub(crate) fn build_effective_editor_data(
+    graph: &ContentGraph,
+    entry: &Entry,
+    fields: &[ResolvedFieldDto],
+) -> Value {
+    let mut data_map = Map::new();
+    for (k, v) in &entry.data {
+        if let Ok(jv) = v.to_json_value() {
+            data_map.insert(k.clone(), jv);
+        }
+    }
+
+    if entry.origin_id.is_some() {
+        for field in fields {
+            if !field.localizable && field.handle != "slug" {
+                let inherited = graph.resolve_entry_field(entry, &field.handle);
+                if let Ok(jv) = inherited.to_json_value() {
+                    data_map.insert(field.handle.clone(), jv);
+                }
+            }
+        }
+    }
+
+    Value::Object(data_map)
 }
 
 pub(crate) fn json_no_store(status: StatusCode, body: impl Serialize) -> Response {
@@ -1503,11 +1697,22 @@ fn find_entry_by_ref<'a>(
     {
         return Some(entry);
     }
-    graph.entries_by_id.values().find(|e| {
+    if let Some(entry) = graph.entries_by_id.values().find(|e| {
         e.slug == reference
             && e.site == site
             && (allowed_cols.is_empty() || allowed_cols.iter().any(|c| c == &e.collection))
-    }).map(Arc::as_ref)
+    }) {
+        return Some(entry.as_ref());
+    }
+    // Cross-site ID fallback for inherited non-localizable relations (`T5.8`): when a localized
+    // entry inherits e.g. `author: <en-author-id>` from its origin site, still hydrate the card.
+    graph
+        .entries_by_id
+        .get(reference)
+        .filter(|entry| {
+            allowed_cols.is_empty() || allowed_cols.iter().any(|c| c == &entry.collection)
+        })
+        .map(Arc::as_ref)
 }
 
 fn find_term_by_ref<'a>(
@@ -1528,7 +1733,7 @@ fn find_term_by_ref<'a>(
     }).map(Arc::as_ref)
 }
 
-fn build_locales_for_entry(
+async fn build_locales_for_entry(
     state: &AppState,
     graph: &ContentGraph,
     collection: &CollectionConfig,
@@ -1536,15 +1741,15 @@ fn build_locales_for_entry(
     entry: Option<&Entry>,
     cp_prefix: &str,
 ) -> Vec<EntryLocaleDto> {
-    let default_site = state
-        .config
+    let config = state.content_store.config();
+    let default_site = config
         .default_site()
         .map_or_else(|| "default".to_owned(), |s| s.handle.clone());
 
-    let origin_id = entry.and_then(|e| e.origin_id.as_deref().or(Some(e.id.as_str())));
+    let root_origin = entry.map(|e| walk_to_root_origin(graph, e));
+    let origin_id = root_origin.map(|e| e.id.as_str());
 
-    state
-        .config
+    let mut matched_entries: Vec<(&stoke_core::config::SiteConfig, Option<&Arc<Entry>>)> = config
         .sites
         .iter()
         .filter(|s| collection.sites.is_empty() || collection.sites.iter().any(|h| h == &s.handle))
@@ -1553,15 +1758,30 @@ fn build_locales_for_entry(
                 graph.entries_by_id.values().find(|candidate| {
                     candidate.collection == collection.handle
                         && candidate.site == s.handle
-                        && (candidate.id == oid || candidate.origin_id.as_deref() == Some(oid))
+                        && (candidate.id == oid
+                            || walk_to_root_origin(graph, candidate).id == oid)
                 })
             });
-            let is_origin = match entry {
-                Some(e) if e.origin_id.is_some() => {
-                    localized.is_some_and(|loc| Some(loc.id.as_str()) == e.origin_id.as_deref())
-                }
-                _ => s.handle == default_site,
+            (s, localized)
+        })
+        .collect();
+
+    let cluster_ids: Vec<String> = matched_entries
+        .iter()
+        .filter_map(|(_, loc)| loc.map(|e| e.id.clone()))
+        .collect();
+    let outdated_counts = load_outdated_counts_for_entries(&cluster_ids).await;
+
+    matched_entries
+        .drain(..)
+        .map(|(s, localized)| {
+            let is_origin = match root_origin {
+                Some(root) => localized.is_some_and(|loc| loc.id == root.id) || s.handle == root.site,
+                None => s.handle == default_site,
             };
+            let outdated_count = localized
+                .and_then(|e| outdated_counts.get(&e.id).copied())
+                .unwrap_or(0);
 
             EntryLocaleDto {
                 site: s.handle.clone(),
@@ -1578,6 +1798,7 @@ fn build_locales_for_entry(
                         collection.handle, e.id
                     )
                 }),
+                outdated_count,
             }
         })
         .collect()
@@ -1652,12 +1873,7 @@ async fn build_editor_payload(
     let now = Utc::now();
     let (mode, entry_dto, submit_url, delete_url) = match entry_opt {
         Some(entry) => {
-            let mut data_map = Map::new();
-            for (k, v) in &entry.data {
-                if let Ok(jv) = v.to_json_value() {
-                    data_map.insert(k.clone(), jv);
-                }
-            }
+            let data_value = build_effective_editor_data(graph, entry, &all_fields);
             let backlinks =
                 collect_backlinks_for_targets(graph, std::slice::from_ref(&entry.id), cp_prefix);
             let dto = EntryEditorDataDto {
@@ -1675,7 +1891,7 @@ async fn build_editor_payload(
                 updated_by: entry.updated_by.clone(),
                 source_path: entry.source_path.to_string_lossy().replace('\\', "/"),
                 etag: Some(entry.content_hash.clone()),
-                data: Value::Object(data_map),
+                data: data_value,
                 body_markdown: entry.body_markdown.clone().unwrap_or_default(),
                 backlinks,
             };
@@ -1730,12 +1946,39 @@ async fn build_editor_payload(
         crate::http::handlers::cp::assets::hydrate_assets_map(state, graph, &asset_paths, cp_prefix)
             .await;
 
-    let locales = build_locales_for_entry(state, graph, collection, site, entry_opt, cp_prefix);
+    let locales = build_locales_for_entry(state, graph, collection, site, entry_opt, cp_prefix).await;
     let (revision_count, provisional_autosave) = match entry_opt {
         Some(entry) => {
             load_entry_revision_summary(&entry.id, &entry.collection, &entry.site, user.id).await
         }
         None => (0, None),
+    };
+    let (active_schedule, active_review, latest_feedback_review) = match entry_opt {
+        Some(entry) => load_entry_workflow_context(&entry.id, &entry.site, user, roles).await,
+        None => (None, None, None),
+    };
+    let reviewers = load_eligible_reviewers(&collection.handle).await;
+    let localization = match entry_opt {
+        Some(entry) => {
+            load_localization_context_for_entry(state, graph, entry, &all_fields, cp_prefix).await
+        }
+        None => EntryLocalizationDto {
+            is_localized: false,
+            origin_entry_id: None,
+            origin_site: None,
+            origin_code: None,
+            origin_name: None,
+            origin_edit_url: None,
+            origin_updated_at: None,
+            origin_updated_relative: None,
+            origin_updated_by: None,
+            non_localizable_fields: all_fields
+                .iter()
+                .filter(|f| !f.localizable && f.handle != "slug")
+                .map(|f| f.handle.clone())
+                .collect(),
+            outdated_fields: Vec::new(),
+        },
     };
 
     EntryEditorPayloadDto {
@@ -1755,6 +1998,11 @@ async fn build_editor_payload(
         delete_url,
         revision_count,
         provisional_autosave,
+        active_schedule,
+        active_review,
+        latest_feedback_review,
+        reviewers,
+        localization,
     }
 }
 
@@ -2394,6 +2642,23 @@ pub async fn bulk(
                             }),
                         )
                         .await;
+                        if next_status != EntryStatus::Scheduled {
+                            let _ = cancel_active_schedule_for_entry(
+                                &saved.id,
+                                &saved.site,
+                                "bulk_status_changed",
+                            )
+                            .await;
+                        }
+                        if next_status != EntryStatus::InReview {
+                            let _ = cancel_open_reviews_for_entry(
+                                &saved.id,
+                                &saved.site,
+                                "bulk_status_changed",
+                            )
+                            .await;
+                        }
+                        sync_origin_entry_lineage(&state, entry, &saved, Some(&user.name)).await;
                         affected_ids.push(saved.id.clone());
                     }
                     Err(err) => {
@@ -2543,6 +2808,8 @@ pub async fn bulk(
                     .await
                     .map_err(|err| std::io::Error::other(err.to_string()))?;
                 delete_all_autosaves_for_entry(&entry.id).await;
+                cleanup_entry_workflows_on_delete(&entry.id, &entry.site).await;
+                delete_localization_states_for_entry(&entry.id).await;
                 affected_ids.push(entry.id.clone());
             }
 
@@ -2652,6 +2919,11 @@ pub async fn create(
             deleteUrl => payload.delete_url,
             revisionCount => payload.revision_count,
             provisionalAutosave => payload.provisional_autosave,
+            activeSchedule => payload.active_schedule,
+            activeReview => payload.active_review,
+            latestFeedbackReview => payload.latest_feedback_review,
+            reviewers => payload.reviewers,
+            localization => payload.localization,
         },
     )
     .into_response())
@@ -2918,6 +3190,11 @@ pub async fn edit(
             deleteUrl => payload.delete_url,
             revisionCount => payload.revision_count,
             provisionalAutosave => payload.provisional_autosave,
+            activeSchedule => payload.active_schedule,
+            activeReview => payload.active_review,
+            latestFeedbackReview => payload.latest_feedback_review,
+            reviewers => payload.reviewers,
+            localization => payload.localization,
         },
     )
     .into_response())
@@ -3021,6 +3298,23 @@ pub async fn update(
         Err(errs) => return Err(to_invalid_input(&errs, None).into()),
     };
 
+    let expected_etag = match resolve_expected_etag(&request, payload.expected_etag.as_deref()) {
+        Ok(tag) => tag,
+        Err(conflicting_header) => {
+            return Ok(build_etag_conflict_response(
+                &state,
+                collection_cfg,
+                &existing.id,
+                conflicting_header,
+                Some(existing.content_hash.clone()),
+                &user,
+                &roles,
+                cp_prefix,
+            )
+            .await);
+        }
+    };
+
     let before_hash = existing.content_hash.clone();
     let input = UpsertEntryInput {
         id: Some(existing.id.clone()),
@@ -3035,32 +3329,24 @@ pub async fn update(
         updated_by: Some(user.name.clone()),
         data,
         body_markdown: payload.body_markdown.or_else(|| existing.body_markdown.clone()),
-        expected_etag: payload.expected_etag.filter(|s| !s.trim().is_empty()),
+        expected_etag,
         coercion_options: CoercionOptions::default(),
     };
 
     let saved = match state.content_store.upsert_entry(input).await {
         Ok(entry) => entry,
         Err(StoreError::EtagMismatch { expected, actual }) => {
-            if wants_json_api(&request) {
-                return Ok(json_no_store(
-                    StatusCode::CONFLICT,
-                    json!({
-                        "error": "etag_mismatch",
-                        "expected": expected,
-                        "actual": actual,
-                        "message": "This entry was modified elsewhere. Reload to inspect the latest version.",
-                    }),
-                ));
-            }
-            return Err(to_invalid_input(
-                &[FieldError::new(
-                    "etag",
-                    "This entry was modified elsewhere. Reload before saving.",
-                )],
-                None,
+            return Ok(build_etag_conflict_response(
+                &state,
+                collection_cfg,
+                &existing.id,
+                expected,
+                actual,
+                &user,
+                &roles,
+                cp_prefix,
             )
-            .into());
+            .await);
         }
         Err(err) => {
             if let Some(errs) =
@@ -3073,6 +3359,12 @@ pub async fn update(
     };
 
     let title = entry_display_title(&saved);
+    if existing.status == EntryStatus::Scheduled && saved.status != EntryStatus::Scheduled {
+        let _ = cancel_active_schedule_for_entry(&saved.id, &saved.site, "status_changed").await;
+    }
+    if existing.status == EntryStatus::InReview && saved.status != EntryStatus::InReview {
+        let _ = cancel_open_reviews_for_entry(&saved.id, &saved.site, "status_changed").await;
+    }
     record_entry_revision_best_effort(
         &state,
         &saved,
@@ -3085,6 +3377,7 @@ pub async fn update(
     )
     .await;
     let _ = delete_user_autosave(&saved.id, user.id).await;
+    sync_origin_entry_lineage(&state, existing, &saved, Some(&user.name)).await;
     record_cp_audit(
         &user,
         "cp.entries.update",
@@ -3254,13 +3547,48 @@ pub async fn destroy(
         }
     }
 
+    let delete_expected_etag = match resolve_expected_etag(&request, payload.expected_etag.as_deref()) {
+        Ok(tag) => tag,
+        Err(conflicting) => {
+            return Ok(build_etag_conflict_response(
+                &state,
+                collection_cfg,
+                &existing.id,
+                conflicting,
+                Some(existing.content_hash.clone()),
+                &user,
+                &roles,
+                cp_prefix,
+            )
+            .await);
+        }
+    };
+
     let title = entry_display_title(existing);
-    state
+    match state
         .content_store
-        .delete_entry(&id, payload.expected_etag.as_deref())
+        .delete_entry(&id, delete_expected_etag.as_deref())
         .await
-        .map_err(|err| std::io::Error::other(err.to_string()))?;
+    {
+        Ok(_) => {}
+        Err(StoreError::EtagMismatch { expected, actual }) => {
+            return Ok(build_etag_conflict_response(
+                &state,
+                collection_cfg,
+                &existing.id,
+                expected,
+                actual,
+                &user,
+                &roles,
+                cp_prefix,
+            )
+            .await);
+        }
+        Err(err) => return Err(std::io::Error::other(err.to_string()).into()),
+    }
     delete_all_autosaves_for_entry(&id).await;
+    cleanup_entry_workflows_on_delete(&id, &existing.site).await;
+    delete_localization_states_for_entry(&id).await;
 
     record_cp_audit(
         &user,

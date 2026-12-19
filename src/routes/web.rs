@@ -9,7 +9,7 @@ use crate::http::handlers::cp::{
     assets as cp_assets, auth as cp_auth, blueprints as cp_blueprints, dashboard as cp_dashboard,
     entries as cp_entries, globals as cp_globals, navigations as cp_navigations,
     preview as cp_preview, revisions as cp_revisions, search as cp_search, settings as cp_settings,
-    taxonomies as cp_taxonomies,
+    sites as cp_sites, taxonomies as cp_taxonomies, workflows as cp_workflows,
 };
 use crate::http::handlers::media::{self, MediaTransformState};
 use crate::http::handlers::{public, seo};
@@ -62,6 +62,7 @@ pub fn cp_routes(route: &mut Router, cp_prefix: &str) {
                 route.get("/", cp_dashboard::index);
                 route.post("/logout", cp_auth::logout);
                 route.post("/site", cp_auth::switch_site);
+                route.post("/sites/switch", cp_sites::switch_site);
                 route.get("/api/search", cp_search::search);
                 route.get("/api/relations/entries", cp_entries::search_relations);
                 route.get("/api/relations/terms", cp_taxonomies::search_relations);
@@ -81,6 +82,35 @@ pub fn cp_routes(route: &mut Router, cp_prefix: &str) {
                     "/entries/{id}/revisions/{rev_id}/restore",
                     cp_revisions::restore,
                 );
+
+                // Multi-Site Localization & Origin Drift Acknowledgement (`T5.8`).
+                route.post(
+                    "/entries/{id}/localize/{target_site}",
+                    cp_sites::localize_entry,
+                );
+                route.post(
+                    "/entries/{id}/localization/acknowledge",
+                    cp_sites::acknowledge_localization,
+                );
+
+                // Durable Editorial Approval & Scheduled Publishing Workflows (`T5.4`).
+                route.post(
+                    "/collections/{handle}/entries/{id}/publish",
+                    cp_workflows::publish_now,
+                );
+                route.post(
+                    "/collections/{handle}/entries/{id}/schedule",
+                    cp_workflows::schedule_entry,
+                );
+                route.post(
+                    "/collections/{handle}/entries/{id}/draft",
+                    cp_workflows::revert_to_draft,
+                );
+                route.post(
+                    "/collections/{handle}/entries/{id}/submit-review",
+                    cp_workflows::submit_for_review,
+                );
+                route.post("/reviews/{id}/decide", cp_workflows::decide_review);
 
                 // Collections, Entry Editor & Structured Trees (`T4.5`, `T4.6`, `T4.7`, `T4.9`).
                 route.get("/collections/{handle}", cp_entries::index);

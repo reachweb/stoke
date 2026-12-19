@@ -306,6 +306,69 @@ export interface EntryLocale {
     status?: string | null;
     entryId?: string | null;
     editUrl?: string | null;
+    outdatedCount?: number;
+}
+
+export interface EntryScheduleInfo {
+    scheduleNonce: string;
+    scheduledAt: string;
+    scheduledLabel: string;
+    workflowRunId?: string | null;
+}
+
+export interface EditorialReviewSummary {
+    id: number;
+    status: string;
+    workflowRunId?: string | null;
+    authorId?: number | null;
+    authorName: string;
+    authorInitials: string;
+    reviewerId?: number | null;
+    reviewerName?: string | null;
+    reviewerInitials?: string | null;
+    note?: string | null;
+    feedback?: string | null;
+    createdAt: string;
+    createdRelative: string;
+    decidedAt?: string | null;
+    isCurrentUserReviewer: boolean;
+    canDecide: boolean;
+    baseEtag?: string | null;
+    baseRevisionId?: number | null;
+    sinceLabel?: string | null;
+}
+
+export interface ReviewerOption {
+    id: number;
+    name: string;
+    email: string;
+    initials: string;
+    role: string;
+}
+
+export interface OutdatedFieldDiff {
+    handle: string;
+    label: string;
+    fieldType: string;
+    originPrevious: unknown;
+    originCurrent: unknown;
+    originUpdatedAt: string;
+    originUpdatedRelative: string;
+    originUpdatedBy?: string | null;
+}
+
+export interface EntryLocalizationMeta {
+    isLocalized: boolean;
+    originEntryId?: string | null;
+    originSite?: string | null;
+    originCode?: string | null;
+    originName?: string | null;
+    originEditUrl?: string | null;
+    originUpdatedAt?: string | null;
+    originUpdatedRelative?: string | null;
+    originUpdatedBy?: string | null;
+    nonLocalizableFields: string[];
+    outdatedFields: OutdatedFieldDiff[];
 }
 
 export interface EntryEditorData {
@@ -362,6 +425,11 @@ export interface EntryEditorPayload {
     deleteUrl?: string | null;
     revisionCount?: number;
     provisionalAutosave?: ProvisionalAutosave | null;
+    activeSchedule?: EntryScheduleInfo | null;
+    activeReview?: EditorialReviewSummary | null;
+    latestFeedbackReview?: EditorialReviewSummary | null;
+    reviewers?: ReviewerOption[];
+    localization?: EntryLocalizationMeta | null;
 }
 
 export interface EntryFormValues {

@@ -32,10 +32,12 @@ use stoke_core::store::{StoreError, UpsertEntryInput, parse_entry_snapshot};
 
 use crate::compat::inertia::{FieldError, to_invalid_input};
 use crate::compat::workflow::jiff_to_chrono;
+use crate::http::handlers::cp::sites::sync_origin_entry_lineage;
 use crate::http::handlers::cp::entries::{
     broadcast_entry_saved, entry_display_title, forbidden_response, format_relative_time,
     format_table_timestamp, json_no_store, load_user_roles, map_store_error_to_field_errors,
-    not_found_response, record_cp_audit, roles_allow_any, roles_allow_permission, status_slug,
+    not_found_response, record_cp_audit, resolve_expected_etag, roles_allow_any,
+    roles_allow_permission, status_slug,
 };
 use crate::http::handlers::cp::shared::{extract_site_domain, initials_for_name};
 use crate::models::{DraftAutosave, Revision, User};
@@ -883,6 +885,21 @@ pub async fn restore(
         restored_data.insert("slug".to_owned(), FieldValue::String(existing.slug.clone()));
     }
 
+    let expected_etag = match resolve_expected_etag(&request, payload.expected_etag.as_deref()) {
+        Ok(tag) => tag,
+        Err(conflicting) => {
+            return Ok(json_no_store(
+                StatusCode::CONFLICT,
+                json!({
+                    "error": "etag_mismatch",
+                    "expected": conflicting,
+                    "actual": existing.content_hash,
+                    "message": "This entry was modified elsewhere. Reload before restoring a revision.",
+                }),
+            ));
+        }
+    };
+
     let before_hash = existing.content_hash.clone();
     let input = UpsertEntryInput {
         id: Some(existing.id.clone()),
@@ -897,7 +914,7 @@ pub async fn restore(
         updated_by: Some(user.name.clone()),
         data: restored_data,
         body_markdown: parsed.body_markdown,
-        expected_etag: payload.expected_etag.filter(|s| !s.trim().is_empty()),
+        expected_etag,
         coercion_options: CoercionOptions::default(),
     };
 
@@ -959,6 +976,7 @@ pub async fn restore(
     )
     .await;
 
+    sync_origin_entry_lineage(&state, existing, &saved, Some(&user.name)).await;
     broadcast_entry_saved(&saved, &title).await;
 
     let now = Utc::now();

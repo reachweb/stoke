@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { Controller, useWatch, type Path, type UseFormReturn } from 'react-hook-form';
 import { FieldRenderer, gridSpanClassForWidth } from '@/components/fields/FieldRenderer';
+import { FieldLocalizationContext } from '@/components/fields/FieldWrapper';
 import type { FieldRenderContext } from '@/components/fields/types';
 import { flattenFormErrors } from '@/lib/blueprintResolver';
 import { isFieldVisible } from '@/lib/conditions';
@@ -298,6 +299,10 @@ export function BlueprintForm({
     const renderFieldControl = (field: ResolvedFieldDef) => {
         const dotPath = `data.${field.handle}` as Path<EntryFormValues>;
         const fieldId = `${idPrefix}-${field.handle}`;
+        const isInheritedFromOrigin = Boolean(
+            context?.localization?.isLocalized &&
+                context.localization.nonLocalizableHandles.has(field.handle),
+        );
 
         return (
             <Controller
@@ -313,7 +318,7 @@ export function BlueprintForm({
                         onChange={(nextVal) => rhfField.onChange(nextVal)}
                         onBlur={rhfField.onBlur}
                         error={getErrorAtPath(`data.${field.handle}`)}
-                        disabled={disabled}
+                        disabled={disabled || isInheritedFromOrigin}
                         rootData={watchedData}
                         localData={watchedData}
                         context={context}
@@ -329,7 +334,8 @@ export function BlueprintForm({
     }
 
     return (
-        <div className={cn('space-y-5', className)}>
+        <FieldLocalizationContext.Provider value={context?.localization ?? null}>
+            <div className={cn('space-y-5', className)}>
             {useTabs && !hideTabBar && (
                 <BlueprintSectionTabs
                     sections={sections}
@@ -393,6 +399,7 @@ export function BlueprintForm({
                     </section>
                 );
             })}
-        </div>
+            </div>
+        </FieldLocalizationContext.Provider>
     );
 }

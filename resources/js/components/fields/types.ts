@@ -5,6 +5,17 @@ import type {
 } from '@/types/blueprint';
 import type { AssetItemDto } from '@/types/media';
 
+export interface FieldLocalizationRenderMeta {
+    /** `true` when editing a non-origin localization entry (`originId !== null`). */
+    isLocalized: boolean;
+    /** Short uppercase origin site code (e.g. `EN`). */
+    originCode: string;
+    /** Top-level field handles whose origin value changed since last translator review. */
+    outdatedHandles: ReadonlySet<string>;
+    /** Top-level field handles with `localizable: false` (inherited automatically from origin). */
+    nonLocalizableHandles: ReadonlySet<string>;
+}
+
 export interface FieldRenderContext {
     /** Active site handle for relation searches and inline term creation. */
     site: string;
@@ -14,6 +25,8 @@ export interface FieldRenderContext {
     routePattern?: string | null;
     /** Color presets sourced from `config/stoke.yaml` (eliminating hardcoded hex literals in TSX). */
     colorPresets?: string[];
+    /** Multi-site localization state for inherited / localizable / outdated field chrome (`T5.8`). */
+    localization?: FieldLocalizationRenderMeta | null;
     /** Pre-hydrated entry summaries keyed by ID or slug. */
     entriesByRef?: Record<string, ElementSummary>;
     /** Pre-hydrated term summaries keyed by slug or ID. */
