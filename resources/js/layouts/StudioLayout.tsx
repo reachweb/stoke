@@ -74,6 +74,8 @@ export interface StudioLayoutProps {
     mobileAction?: React.ReactNode;
     /** Collapses the desktop left rail into a 56px (`w-14`) icon strip (`frame:8b0s8m1xx1`). */
     focusMode?: boolean;
+    /** Forces the desktop left rail into its 56px icon strip (e.g., Split Live Preview `frame:x3jnuw562v`). */
+    collapseRail?: boolean;
     /** Optional specialized top bar renderer (used by `Entries/Edit.tsx`). */
     customTopBar?: (helpers: StudioTopBarHelpers) => React.ReactNode;
     /** Disables outer `<main>` scrolling so split editors can manage independent scroll regions. */
@@ -157,6 +159,7 @@ export function StudioLayout({
     topBarActions,
     mobileAction,
     focusMode = false,
+    collapseRail = false,
     customTopBar,
     noMainScroll = false,
     contentClassName,
@@ -384,7 +387,7 @@ export function StudioLayout({
         router.post(`${cpPrefix}/logout`);
     };
 
-    const effectiveRailCollapsed = focusMode || railCollapsed;
+    const effectiveRailCollapsed = focusMode || collapseRail || railCollapsed;
 
     const renderNavList = (mobile: boolean) => {
         const collapsed = !mobile && effectiveRailCollapsed;
@@ -671,7 +674,7 @@ export function StudioLayout({
                     )}
                 >
                     {effectiveRailCollapsed ? (
-                        focusMode ? (
+                        focusMode || collapseRail ? (
                             <Tooltip>
                                 <TooltipTrigger asChild>
                                     <span className="inline-flex h-7 w-7 items-center justify-center">

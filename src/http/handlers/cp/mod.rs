@@ -7,6 +7,7 @@ pub mod dashboard;
 pub mod entries;
 pub mod globals;
 pub mod navigations;
+pub mod preview;
 pub mod search;
 pub mod settings;
 pub mod shared;

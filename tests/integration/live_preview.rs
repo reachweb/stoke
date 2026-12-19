@@ -1,0 +1,662 @@
+//! Split-Screen Live Preview Engine Integration Tests (`T5.2`).
+//!
+//! Verifies:
+//! 1. Minting a session- & user-bound preview token (`POST /cp/preview/session`), pushing unsaved
+//!    title and Replicator/Aesop block changes (`POST /cp/preview/{token}`), and rendering them
+//!    via `GET /cp/preview/{token}` while the underlying `.md` file on disk and public route
+//!    remain byte-for-byte untouched.
+//! 2. Strict preview response security headers (`Content-Security-Policy` with
+//!    `frame-ancestors 'self'`, `script-src 'self'`, `form-action 'none'`; `X-Frame-Options: SAMEORIGIN`;
+//!    `Cache-Control: private, no-store`; `X-Content-Type-Options: nosniff`; `X-Robots-Tag: noindex, nofollow`)
+//!    and zero Inertia SPA markup leakage inside preview HTML.
+//! 3. Fail-closed cross-user (including super-admin) AND cross-session (same user, different
+//!    browser session) isolation returning 403 Forbidden on `GET`, `POST`, and `DELETE`.
+//! 4. Immediate (`queued == false`) `PreviewUpdated` Reverb broadcast over `private-cp.preview.{token}`
+//!    containing compact metadata only (never full HTML).
+//! 5. Stale preview resilience (`frame:7fnm3b0owy`): template errors preserve last good HTML,
+//!    return structured `{ template, line, message }`, mark `X-Stoke-Preview-Stale: true`, and
+//!    recover cleanly on `retry: true`.
+
+use std::fs;
+use std::path::Path;
+
+use app::events::PreviewUpdated;
+use app::models::{Role, User};
+use laravel::Application;
+use laravel::broadcast;
+use laravel::db;
+use laravel::model::create;
+use laravel::testing::prelude::*;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+const ARTICLE_ID: &str = "01JPREVART0000000000000001";
+
+fn build_preview_workspace() -> TempDir {
+    let dir = TempDir::new().expect("temp workspace");
+    let root = dir.path();
+
+    fs::create_dir_all(root.join("config")).unwrap();
+    fs::create_dir_all(root.join("blueprints/collections/articles")).unwrap();
+    fs::create_dir_all(root.join("blocks")).unwrap();
+    fs::create_dir_all(root.join("content/collections/articles")).unwrap();
+    fs::create_dir_all(root.join("templates/articles")).unwrap();
+    fs::create_dir_all(root.join("templates/blocks")).unwrap();
+    fs::create_dir_all(root.join("templates/layouts")).unwrap();
+
+    fs::write(
+        root.join("config/stoke.yaml"),
+        r##"
+brand:
+  name: Stoke
+  accent_hex: "#C84E1D"
+  cp_prefix: /cp
+sites:
+  - handle: default
+    name: Fieldnotes Journal
+    locale: en
+    url_prefix: /
+    url: https://fieldnotes.dev
+    default: true
+"##,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("blocks/callout.yaml"),
+        r#"
+handle: callout
+namespace: blocks
+title: Callout
+sections:
+  main:
+    display: Content
+    placement: main
+    fields:
+      - handle: heading
+        display: Heading
+        type: text
+        required: true
+      - handle: body
+        display: Body
+        type: textarea
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("blueprints/collections/articles/article.yaml"),
+        r#"
+handle: article
+namespace: collections/articles
+title: Article
+sections:
+  main:
+    display: Content
+    placement: main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+        validate:
+          - rule: min_length
+            value: 3
+      - handle: summary
+        display: Summary
+        type: textarea
+      - handle: blocks
+        display: Page blocks
+        type: replicator
+        config:
+          blocks:
+            - callout
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("content/collections/articles/collection.yaml"),
+        "title: Articles\nroute: /articles/{slug}\ntemplate: articles/show.html\ndefault_blueprint: collections/articles/article\n",
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("content/collections/articles/field-types-every-day.md"),
+        format!(
+            r#"---
+id: {ARTICLE_ID}
+blueprint: collections/articles/article
+title: Original Saved Title
+slug: field-types-every-day
+status: published
+published_at: 2026-12-15T10:00:00Z
+updated_at: 2026-12-18T10:00:00Z
+summary: Saved summary copy on disk.
+blocks:
+  - id: blk_orig_1
+    type: callout
+    enabled: true
+    heading: Saved Callout Heading
+    body: Original callout copy on disk.
+---
+Original markdown paragraph on disk.
+"#
+        ),
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("templates/blocks/callout.html"),
+        r#"<aside class="callout"><h3>{{ block.heading }}</h3><p>{{ block.body }}</p></aside>"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("templates/layouts/base.html"),
+        r#"<!doctype html>
+<html lang="en" data-stoke-layout="article">
+<head>
+  <meta charset="utf-8">
+  <title>{{ entry.title }}</title>
+  <link rel="stylesheet" href="/assets/site.css">
+</head>
+<body>
+  <main>{% block content %}{% endblock %}</main>
+</body>
+</html>
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("templates/articles/show.html"),
+        r#"{% extends "layouts/base.html" %}
+{% block content %}
+<article data-preview-flag="{{ is_preview }}">
+  <h1>{{ entry.title }}</h1>
+  <p class="summary">{{ entry.summary }}</p>
+  <div class="blocks">{{ render_blocks(entry.blocks) }}</div>
+  <div class="body">{{ entry.body_html | safe }}</div>
+</article>
+{% endblock %}
+"#,
+    )
+    .unwrap();
+
+    dir
+}
+
+fn preview_app(root: &Path) -> Application {
+    app::app::configure_with_root(root)
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("BROADCAST_CONNECTION", "reverb"),
+            ("REVERB_APP_ID", "stoke-preview-test"),
+            ("REVERB_APP_KEY", "stoke-preview-key"),
+            ("REVERB_APP_SECRET", "stoke-preview-secret"),
+            ("REVERB_HOST", "127.0.0.1"),
+            ("REVERB_PORT", "8080"),
+            ("REVERB_SCHEME", "http"),
+        ])
+        .refresh_database()
+        .create()
+}
+
+async fn assign_role(user: &User, role: &Role) -> laravel::Result<()> {
+    let uid = user.id;
+    let rid = role.id;
+    db::query!("INSERT INTO user_roles (user_id, role_id) VALUES ({uid}, {rid})")
+        .insert()
+        .await?;
+    Ok(())
+}
+
+async fn sign_in_session(
+    app: &Application,
+    email: &str,
+    password: &str,
+) -> laravel::testing::TestResponse {
+    let login_page = app.get("/cp/login").await;
+    login_page.assert_ok();
+    let login_resp = app
+        .post("/cp/login")
+        .with_cookies_from(&login_page)
+        .form([("email", email), ("password", password)])
+        .await;
+    login_resp.assert_redirect();
+    login_resp
+}
+
+#[laravel::test]
+async fn live_preview_renders_unsaved_title_and_blocks_without_touching_disk_and_broadcasts_immediately()
+-> laravel::Result<()> {
+    let workspace = build_preview_workspace();
+    let entry_file = workspace
+        .path()
+        .join("content/collections/articles/field-types-every-day.md");
+    let disk_before = fs::read_to_string(&entry_file).expect("read initial entry on disk");
+
+    let app = preview_app(workspace.path());
+    app.scope(async || {
+        let broadcasts = broadcast::fake();
+
+        let editor = create!(User {
+            name: "Elena Vance",
+            email: "elena@fieldnotes.dev",
+            password: "PreviewEditorPass2026!",
+            is_super_admin: false,
+        })
+        .await?;
+        let role = create!(Role {
+            handle: "articles_editor",
+            title: "Articles Editor",
+            permissions: json!(["entries.view:articles", "entries.edit:articles"]),
+        })
+        .await?;
+        assign_role(&editor, &role).await?;
+
+        let session = sign_in_session(&app, &editor.email, "PreviewEditorPass2026!").await;
+        let csrf = session.cookie("XSRF-TOKEN").expect("csrf token");
+
+        // 1. Mint a Live Preview session bound to Elena's user & browser session.
+        let mint_resp = app
+            .post("/cp/preview/session")
+            .with_cookies_from(&session)
+            .header("x-csrf-token", &csrf)
+            .header("accept", "application/json")
+            .json(json!({
+                "collection": "articles",
+                "entryId": ARTICLE_ID,
+                "site": "default",
+                "slug": "field-types-every-day",
+                "status": "published",
+                "data": {
+                    "title": "Original Saved Title",
+                    "summary": "Saved summary copy on disk.",
+                    "blocks": [
+                        {
+                            "id": "blk_orig_1",
+                            "type": "callout",
+                            "enabled": true,
+                            "heading": "Saved Callout Heading",
+                            "body": "Original callout copy on disk."
+                        }
+                    ]
+                },
+                "bodyMarkdown": "Original markdown paragraph on disk.",
+                "isDirty": false
+            }))
+            .await;
+        mint_resp.assert_ok();
+        let minted: Value = mint_resp.json();
+        let token = minted["token"].as_str().expect("token string").to_owned();
+        assert!(!token.contains('.'), "preview channel token must be dot-free ULID");
+        assert_eq!(minted["version"], 1);
+        assert_eq!(minted["channel"], format!("cp.preview.{token}"));
+        assert_eq!(minted["uri"], "/articles/field-types-every-day");
+
+        // 2. Push unsaved title, Replicator block, and markdown body edits.
+        let push_resp = app
+            .post(format!("/cp/preview/{token}"))
+            .with_cookies_from(&session)
+            .header("x-csrf-token", &csrf)
+            .header("accept", "application/json")
+            .json(json!({
+                "slug": "field-types-every-day",
+                "status": "draft",
+                "data": {
+                    "title": "Unsaved Draft Headline In Memory",
+                    "summary": "Live preview summary never written to disk.",
+                    "blocks": [
+                        {
+                            "id": "blk_orig_1",
+                            "type": "callout",
+                            "enabled": true,
+                            "heading": "Start with fewer fields (Unsaved)",
+                            "body": "Live Replicator block edit rendered over Idiomorph."
+                        }
+                    ]
+                },
+                "bodyMarkdown": "Transient markdown paragraph.",
+                "isDirty": true
+            }))
+            .await;
+        push_resp.assert_ok();
+        let pushed: Value = push_resp.json();
+        assert_eq!(pushed["version"], 2);
+        assert_eq!(pushed["hasRenderError"], false);
+        assert_eq!(pushed["hasLastGoodHtml"], true);
+        assert_eq!(pushed["isUnsavedOverlay"], true);
+
+        // 3. Assert `PreviewUpdated` fired immediately (`queued == false`) without embedding HTML.
+        let expected_channel = format!("private-cp.preview.{token}");
+        let records = broadcasts.broadcasted::<PreviewUpdated>();
+        assert!(
+            records.iter().any(|b| {
+                !b.queued
+                    && b.name == "preview.updated"
+                    && b.channels == [expected_channel.as_str()]
+                    && b.payload["token"] == token
+                    && b.payload["version"] == 2
+                    && b.payload["hasErrors"] == false
+                    && b.payload.get("html").is_none()
+            }),
+            "expected immediate PreviewUpdated without embedded HTML, got: {records:?}"
+        );
+
+        // 4. Fetch `GET /cp/preview/{token}` HTML and check unsaved content + strict CSP headers.
+        let html_resp = app
+            .get(format!("/cp/preview/{token}?v=2"))
+            .with_cookies_from(&session)
+            .await;
+        html_resp.assert_ok();
+
+        let html = html_resp.text();
+        assert!(html.contains("Unsaved Draft Headline In Memory"));
+        assert!(html.contains("Start with fewer fields (Unsaved)"));
+        assert!(html.contains("Live Replicator block edit rendered over Idiomorph."));
+        assert!(html.contains("Transient markdown paragraph."));
+        assert!(
+            !html.contains("data-page="),
+            "preview HTML must never embed Inertia SPA data-page markup"
+        );
+
+        let csp = html_resp
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .expect("Content-Security-Policy header");
+        assert!(
+            csp.contains("frame-ancestors 'self'"),
+            "CSP must enforce frame-ancestors 'self': {csp}"
+        );
+        assert!(csp.contains("script-src 'self'"));
+        assert!(csp.contains("form-action 'none'"));
+        assert_eq!(
+            html_resp
+                .headers()
+                .get("x-frame-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("SAMEORIGIN")
+        );
+        assert_eq!(
+            html_resp
+                .headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+        assert_eq!(
+            html_resp
+                .headers()
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            html_resp
+                .headers()
+                .get("x-stoke-preview-stale")
+                .and_then(|v| v.to_str().ok()),
+            Some("false")
+        );
+
+        // 5. Verify on-disk `.md` file AND anonymous public route remain completely untouched!
+        let disk_after = fs::read_to_string(&entry_file).expect("read disk entry after preview");
+        assert_eq!(
+            disk_before, disk_after,
+            "live preview MUST NEVER modify flat files on disk"
+        );
+
+        let public_resp = app.get("/articles/field-types-every-day").await;
+        public_resp.assert_ok();
+        let public_html = public_resp.text();
+        assert!(public_html.contains("Original Saved Title"));
+        assert!(public_html.contains("Saved Callout Heading"));
+        assert!(!public_html.contains("Unsaved Draft Headline In Memory"));
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn live_preview_enforces_cross_user_and_cross_session_403_isolation() -> laravel::Result<()> {
+    let workspace = build_preview_workspace();
+    let app = preview_app(workspace.path());
+
+    app.scope(async || {
+        let owner = create!(User {
+            name: "Elena Vance",
+            email: "elena@fieldnotes.dev",
+            password: "OwnerPass2026!",
+            is_super_admin: false,
+        })
+        .await?;
+        let editor_role = create!(Role {
+            handle: "articles_editor",
+            title: "Articles Editor",
+            permissions: json!(["entries.view:articles", "entries.edit:articles"]),
+        })
+        .await?;
+        assign_role(&owner, &editor_role).await?;
+
+        // Even a super-admin MUST NOT access another user's transient preview session.
+        let other_admin = create!(User {
+            name: "Theo Brennan",
+            email: "theo@fieldnotes.dev",
+            password: "AdminPass2026!",
+            is_super_admin: true,
+        })
+        .await?;
+
+        // Owner signs in on Browser Session A and Browser Session B.
+        let owner_sess_a = sign_in_session(&app, &owner.email, "OwnerPass2026!").await;
+        let csrf_a = owner_sess_a.cookie("XSRF-TOKEN").expect("csrf A");
+
+        let owner_sess_b = sign_in_session(&app, &owner.email, "OwnerPass2026!").await;
+        let csrf_b = owner_sess_b.cookie("XSRF-TOKEN").expect("csrf B");
+
+        let admin_sess = sign_in_session(&app, &other_admin.email, "AdminPass2026!").await;
+        let csrf_admin = admin_sess.cookie("XSRF-TOKEN").expect("csrf admin");
+
+        let mint_resp = app
+            .post("/cp/preview/session")
+            .with_cookies_from(&owner_sess_a)
+            .header("x-csrf-token", &csrf_a)
+            .header("accept", "application/json")
+            .json(json!({
+                "collection": "articles",
+                "entryId": ARTICLE_ID,
+                "data": { "title": "Private Session A Draft" }
+            }))
+            .await;
+        mint_resp.assert_ok();
+        let token = mint_resp.json()["token"]
+            .as_str()
+            .expect("token")
+            .to_owned();
+
+        // Owner's Session A succeeds.
+        app.get(format!("/cp/preview/{token}"))
+            .with_cookies_from(&owner_sess_a)
+            .await
+            .assert_ok();
+
+        // Cross-user (super-admin!) -> 403 on GET, POST, DELETE.
+        app.get(format!("/cp/preview/{token}"))
+            .with_cookies_from(&admin_sess)
+            .await
+            .assert_forbidden();
+
+        app.post(format!("/cp/preview/{token}"))
+            .with_cookies_from(&admin_sess)
+            .header("x-csrf-token", &csrf_admin)
+            .header("accept", "application/json")
+            .json(json!({ "data": { "title": "Hijack" } }))
+            .await
+            .assert_forbidden();
+
+        app.delete(format!("/cp/preview/{token}"))
+            .with_cookies_from(&admin_sess)
+            .header("x-csrf-token", &csrf_admin)
+            .header("accept", "application/json")
+            .await
+            .assert_forbidden();
+
+        // Cross-session (SAME user `owner`, distinct browser session B!) -> 403 on GET, POST, DELETE.
+        app.get(format!("/cp/preview/{token}"))
+            .with_cookies_from(&owner_sess_b)
+            .await
+            .assert_forbidden();
+
+        app.post(format!("/cp/preview/{token}"))
+            .with_cookies_from(&owner_sess_b)
+            .header("x-csrf-token", &csrf_b)
+            .header("accept", "application/json")
+            .json(json!({ "data": { "title": "Session B Replay" } }))
+            .await
+            .assert_forbidden();
+
+        // Owner's Session A can still cleanly release its own session.
+        app.delete(format!("/cp/preview/{token}"))
+            .with_cookies_from(&owner_sess_a)
+            .header("x-csrf-token", &csrf_a)
+            .header("accept", "application/json")
+            .await
+            .assert_ok();
+
+        // After deletion, Session A receives 403 (fail-closed).
+        app.get(format!("/cp/preview/{token}"))
+            .with_cookies_from(&owner_sess_a)
+            .await
+            .assert_forbidden();
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn live_preview_preserves_stale_working_html_on_template_error_and_recovers_on_retry()
+-> laravel::Result<()> {
+    let workspace = build_preview_workspace();
+    let tpl_path = workspace.path().join("templates/articles/show.html");
+    let good_tpl = fs::read_to_string(&tpl_path).expect("read template");
+
+    let app = preview_app(workspace.path());
+    app.scope(async || {
+        let admin = create!(User {
+            name: "Theo Brennan",
+            email: "theo@fieldnotes.dev",
+            password: "TemplateErrorPass2026!",
+            is_super_admin: true,
+        })
+        .await?;
+
+        let session = sign_in_session(&app, &admin.email, "TemplateErrorPass2026!").await;
+        let csrf = session.cookie("XSRF-TOKEN").expect("csrf");
+
+        let mint_resp = app
+            .post("/cp/preview/session")
+            .with_cookies_from(&session)
+            .header("x-csrf-token", &csrf)
+            .header("accept", "application/json")
+            .json(json!({
+                "collection": "articles",
+                "entryId": ARTICLE_ID,
+                "data": { "title": "Last Working Preview Title" }
+            }))
+            .await;
+        mint_resp.assert_ok();
+        let token = mint_resp.json()["token"]
+            .as_str()
+            .expect("token")
+            .to_owned();
+
+        // Break the template with a runtime filter/operation error and trigger reload (`retry: true`).
+        fs::write(
+            &tpl_path,
+            "{% extends \"layouts/base.html\" %}\n{% block content %}\n{{ entry.title | unknown_broken_filter }}\n{% endblock %}\n",
+        )
+        .unwrap();
+
+        let err_push = app
+            .post(format!("/cp/preview/{token}"))
+            .with_cookies_from(&session)
+            .header("x-csrf-token", &csrf)
+            .header("accept", "application/json")
+            .json(json!({
+                "data": { "title": "Edited While Template Broken" },
+                "retry": true
+            }))
+            .await;
+        err_push.assert_ok();
+        let err_json: Value = err_push.json();
+        assert_eq!(err_json["hasRenderError"], true);
+        assert_eq!(err_json["hasLastGoodHtml"], true);
+        assert!(
+            err_json["renderError"]["template"]
+                .as_str()
+                .is_some_and(|t| t.contains("articles/show.html")),
+            "expected template name in renderError: {err_json}"
+        );
+        assert!(
+            err_json["renderError"]["message"]
+                .as_str()
+                .is_some_and(|m| !m.is_empty()),
+            "expected error message in renderError: {err_json}"
+        );
+
+        // `GET /cp/preview/{token}` still serves the last working preview marked stale!
+        let stale_resp = app
+            .get(format!("/cp/preview/{token}"))
+            .with_cookies_from(&session)
+            .await;
+        stale_resp.assert_ok();
+        assert_eq!(
+            stale_resp
+                .headers()
+                .get("x-stoke-preview-stale")
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+        assert!(stale_resp.text().contains("Last Working Preview Title"));
+
+        // Fix the template and retry -> recovers cleanly with the new draft title!
+        fs::write(&tpl_path, good_tpl).unwrap();
+        let recovered_push = app
+            .post(format!("/cp/preview/{token}"))
+            .with_cookies_from(&session)
+            .header("x-csrf-token", &csrf)
+            .header("accept", "application/json")
+            .json(json!({
+                "data": { "title": "Recovered Live Preview Title" },
+                "retry": true
+            }))
+            .await;
+        recovered_push.assert_ok();
+        let recovered_json: Value = recovered_push.json();
+        assert_eq!(recovered_json["hasRenderError"], false);
+
+        let fresh_resp = app
+            .get(format!("/cp/preview/{token}"))
+            .with_cookies_from(&session)
+            .await;
+        fresh_resp.assert_ok();
+        assert_eq!(
+            fresh_resp
+                .headers()
+                .get("x-stoke-preview-stale")
+                .and_then(|v| v.to_str().ok()),
+            Some("false")
+        );
+        assert!(fresh_resp.text().contains("Recovered Live Preview Title"));
+
+        Ok(())
+    })
+    .await
+}

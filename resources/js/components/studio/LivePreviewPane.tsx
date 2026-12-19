@@ -1,0 +1,970 @@
+import * as React from 'react';
+import {
+    AlertCircle,
+    Check,
+    Copy,
+    ExternalLink,
+    Monitor,
+    RotateCw,
+    Smartphone,
+    Tablet,
+    Unplug,
+} from 'lucide-react';
+import { toast } from 'sonner';
+import { Button } from '@/components/ui/button';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { buildCsrfHeaders, buildJsonHeaders } from '@/lib/csrf';
+import {
+    getRealtimeEcho,
+    getRealtimeSocketId,
+    isRealtimeEnabled,
+    shouldUsePollingFallback,
+    STOKE_EVENTS,
+    useRealtimeStatus,
+    type RealtimeStatus,
+} from '@/lib/echo';
+import { morphPreviewIframe } from '@/lib/previewMorph';
+import { cn } from '@/lib/utils';
+
+export type PreviewViewport = 'desktop' | 'tablet' | 'mobile';
+
+export interface PreviewWarningDto {
+    fieldPath?: string | null;
+    rule: string;
+    message: string;
+}
+
+export interface PreviewRenderErrorDto {
+    template?: string | null;
+    line?: number | null;
+    message: string;
+    occurredAt: string;
+}
+
+export interface PreviewSessionState {
+    token: string;
+    previewUrl: string;
+    channel: string;
+    collection: string;
+    entryId?: string | null;
+    site: string;
+    uri?: string | null;
+    version: number;
+    lastGoodVersion: number;
+    renderUs: number;
+    hasErrors: boolean;
+    hasRenderError: boolean;
+    hasLastGoodHtml: boolean;
+    layoutSignature: string;
+    warnings: PreviewWarningDto[];
+    renderError?: PreviewRenderErrorDto | null;
+    isUnsavedOverlay: boolean;
+    updatedAt: string;
+    lastGoodAt?: string | null;
+}
+
+interface PreviewUpdatedEventPayload {
+    token: string;
+    version: number;
+    renderUs: number;
+    hasErrors: boolean;
+    updatedAt: string;
+}
+
+export interface LivePreviewPaneProps {
+    collection: string;
+    entryId?: string | null;
+    site: string;
+    blueprint: string;
+    slug: string;
+    status: string;
+    publishedAt: string | null;
+    originId?: string | null;
+    data: Record<string, unknown>;
+    bodyMarkdown: string;
+    isDirty: boolean;
+    fallbackUri?: string | null;
+    cpPrefix?: string;
+    /** Debounce window in ms for pushing unsaved draft changes (default `150`). */
+    debounceMs?: number;
+    /** Polling fallback interval in ms when Reverb is disconnected/disabled (default `1500`). */
+    pollIntervalMs?: number;
+    /** Optional fetch override for deterministic tests. */
+    fetchImpl?: typeof fetch;
+    /** Optional realtime status override for deterministic UI state tests. */
+    realtimeStatusOverride?: RealtimeStatus;
+    /** Optional callback fired whenever the computed preview URI updates. */
+    onUriChange?: (uri: string | null) => void;
+    className?: string;
+}
+
+const VIEWPORT_OPTIONS: ReadonlyArray<{
+    id: PreviewViewport;
+    label: string;
+    icon: typeof Monitor;
+}> = [
+    { id: 'desktop', label: 'Desktop viewport', icon: Monitor },
+    { id: 'tablet', label: 'Tablet viewport (768px)', icon: Tablet },
+    { id: 'mobile', label: 'Mobile viewport (390px)', icon: Smartphone },
+];
+
+export function formatPreviewLatency(renderUs: number): string {
+    if (!Number.isFinite(renderUs) || renderUs <= 0) {
+        return '0.1ms';
+    }
+    if (renderUs < 1000) {
+        return `${Math.round(renderUs)}µs`;
+    }
+    const ms = renderUs / 1000;
+    return `${ms < 10 ? ms.toFixed(1) : Math.round(ms)}ms`;
+}
+
+function formatAgeSince(iso: string | null | undefined, nowMs: number): string {
+    if (!iso) return 'moments ago';
+    const parsed = Date.parse(iso);
+    if (Number.isNaN(parsed)) return 'moments ago';
+    const diffSec = Math.max(1, Math.round((nowMs - parsed) / 1000));
+    if (diffSec < 60) return `${diffSec}s ago`;
+    const mins = Math.round(diffSec / 60);
+    if (mins < 60) return `${mins}m ago`;
+    const hrs = Math.round(mins / 60);
+    return `${hrs}h ago`;
+}
+
+function isDroppedRealtimeStatus(status: RealtimeStatus): boolean {
+    return status === 'reconnecting' || status === 'disconnected' || status === 'failed';
+}
+
+function buildPreviewHeaders(): Record<string, string> {
+    const socketId = getRealtimeSocketId();
+    return buildJsonHeaders(socketId ? { 'X-Socket-ID': socketId } : {});
+}
+
+/**
+ * Real-time Split-Screen Live Preview Pane (`T5.2`).
+ *
+ * Implements Paraframe frames:
+ * - `frame:x3jnuw562v` (healthy split preview, Desktop/Tablet/Mobile switcher, `Idiomorph` latency)
+ * - `frame:7fnm3b0owy` (render error card above stale non-blurred last working preview)
+ * - `frame:0pw8gcnwuv` (amber `Reconnecting…` indicator + slim 1.5s polling fallback banner)
+ */
+export function LivePreviewPane({
+    collection,
+    entryId,
+    site,
+    blueprint,
+    slug,
+    status,
+    publishedAt,
+    originId,
+    data,
+    bodyMarkdown,
+    isDirty,
+    fallbackUri,
+    cpPrefix = '/cp',
+    debounceMs = 150,
+    pollIntervalMs = 1500,
+    fetchImpl,
+    realtimeStatusOverride,
+    onUriChange,
+    className,
+}: LivePreviewPaneProps) {
+    const normalizedPrefix = cpPrefix.replace(/\/+$/, '');
+    const doFetch = fetchImpl ?? globalThis.fetch;
+
+    const liveRealtimeStatus = useRealtimeStatus();
+    const realtimeStatus = realtimeStatusOverride ?? liveRealtimeStatus;
+    const isReconnecting = isDroppedRealtimeStatus(realtimeStatus);
+    const shouldPoll =
+        isReconnecting || (realtimeStatusOverride === undefined && shouldUsePollingFallback(realtimeStatus));
+
+    const [viewport, setViewport] = React.useState<PreviewViewport>('desktop');
+    const [sessionState, setSessionState] = React.useState<PreviewSessionState | null>(null);
+    const [iframeSrc, setIframeSrc] = React.useState<string | null>(null);
+    const [bootError, setBootError] = React.useState<string | null>(null);
+    const [isPushing, setIsPushing] = React.useState(false);
+    const [copiedDetails, setCopiedDetails] = React.useState(false);
+    const [nowMs, setNowMs] = React.useState<number>(() => Date.now());
+
+    const iframeRef = React.useRef<HTMLIFrameElement | null>(null);
+    const pendingScrollRef = React.useRef<{ x: number; y: number } | null>(null);
+    const lastAppliedVersionRef = React.useRef<number>(0);
+    const lastLoadedUrlRef = React.useRef<string | null>(null);
+    const pushSeqRef = React.useRef<number>(0);
+    const pushAbortRef = React.useRef<AbortController | null>(null);
+    const htmlAbortRef = React.useRef<AbortController | null>(null);
+    const sessionTokenRef = React.useRef<string | null>(null);
+    const sessionPreviewUrlRef = React.useRef<string | null>(null);
+    const mountedRef = React.useRef(true);
+
+    const latestDraftRef = React.useRef({
+        collection,
+        entryId: entryId ?? null,
+        site,
+        blueprint,
+        slug,
+        status,
+        publishedAt,
+        originId: originId ?? null,
+        data,
+        bodyMarkdown,
+        isDirty,
+    });
+    latestDraftRef.current = {
+        collection,
+        entryId: entryId ?? null,
+        site,
+        blueprint,
+        slug,
+        status,
+        publishedAt,
+        originId: originId ?? null,
+        data,
+        bodyMarkdown,
+        isDirty,
+    };
+
+    const draftSignature = React.useMemo(
+        () =>
+            JSON.stringify({
+                blueprint,
+                slug,
+                status,
+                publishedAt,
+                originId: originId ?? null,
+                data,
+                bodyMarkdown,
+                isDirty,
+            }),
+        [blueprint, bodyMarkdown, data, isDirty, originId, publishedAt, slug, status],
+    );
+
+    const lastPushedSignatureRef = React.useRef<string | null>(null);
+
+    React.useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+            mountedRef.current = false;
+        };
+    }, []);
+
+    // Tick relative age label ("from 40s ago") while a render error is displayed.
+    React.useEffect(() => {
+        if (!sessionState?.renderError) {
+            return undefined;
+        }
+        setNowMs(Date.now());
+        const timer = window.setInterval(() => {
+            setNowMs(Date.now());
+        }, 5000);
+        return () => window.clearInterval(timer);
+    }, [sessionState?.renderError]);
+
+    React.useEffect(() => {
+        onUriChange?.(sessionState?.uri ?? fallbackUri ?? null);
+    }, [fallbackUri, onUriChange, sessionState?.uri]);
+
+    const applyHtmlVersion = React.useCallback(
+        async (previewUrl: string, version: number, forceReload = false) => {
+            if (!previewUrl || version <= 0) return;
+            if (!forceReload && version <= lastAppliedVersionRef.current && lastLoadedUrlRef.current) {
+                return;
+            }
+
+            const versionedUrl = `${previewUrl}?v=${version}`;
+            const iframe = iframeRef.current;
+
+            // Initial load (no iframe src yet) or explicit reload: let the browser load `src` directly.
+            if (forceReload || !lastLoadedUrlRef.current || !iframe) {
+                lastAppliedVersionRef.current = version;
+                lastLoadedUrlRef.current = versionedUrl;
+                setIframeSrc(versionedUrl);
+                return;
+            }
+
+            htmlAbortRef.current?.abort();
+            const controller = new AbortController();
+            htmlAbortRef.current = controller;
+
+            try {
+                const res = await doFetch(versionedUrl, {
+                    method: 'GET',
+                    credentials: 'same-origin',
+                    headers: {
+                        Accept: 'text/html',
+                        'X-Requested-With': 'XMLHttpRequest',
+                    },
+                    signal: controller.signal,
+                });
+                if (!res.ok) {
+                    return;
+                }
+                const html = await res.text();
+                if (!mountedRef.current || controller.signal.aborted) {
+                    return;
+                }
+                if (version < lastAppliedVersionRef.current) {
+                    return;
+                }
+
+                lastAppliedVersionRef.current = version;
+                const currentIframe = iframeRef.current;
+                if (!currentIframe) {
+                    lastLoadedUrlRef.current = versionedUrl;
+                    setIframeSrc(versionedUrl);
+                    return;
+                }
+
+                morphPreviewIframe(currentIframe, html, (scrollX, scrollY) => {
+                    pendingScrollRef.current = { x: scrollX, y: scrollY };
+                    lastLoadedUrlRef.current = versionedUrl;
+                    setIframeSrc(versionedUrl);
+                });
+            } catch (error) {
+                if ((error as { name?: string })?.name === 'AbortError') {
+                    return;
+                }
+                // Fallback to direct iframe reload if fetch fails transiently.
+                lastAppliedVersionRef.current = version;
+                lastLoadedUrlRef.current = versionedUrl;
+                setIframeSrc(versionedUrl);
+            }
+        },
+        [doFetch],
+    );
+
+    const pushDraftToSession = React.useCallback(
+        async (options?: { retry?: boolean; forceHtml?: boolean }) => {
+            const token = sessionTokenRef.current;
+            if (!token) return;
+
+            pushAbortRef.current?.abort();
+            const controller = new AbortController();
+            pushAbortRef.current = controller;
+            const seq = ++pushSeqRef.current;
+            const draft = latestDraftRef.current;
+
+            setIsPushing(true);
+            try {
+                const res = await doFetch(`${normalizedPrefix}/preview/${encodeURIComponent(token)}`, {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: buildPreviewHeaders(),
+                    body: JSON.stringify({
+                        collection: draft.collection,
+                        entryId: draft.entryId,
+                        site: draft.site,
+                        blueprint: draft.blueprint,
+                        slug: draft.slug,
+                        status: draft.status,
+                        publishedAt: draft.publishedAt,
+                        originId: draft.originId,
+                        data: draft.data,
+                        bodyMarkdown: draft.bodyMarkdown,
+                        isDirty: draft.isDirty,
+                        retry: Boolean(options?.retry),
+                    }),
+                    signal: controller.signal,
+                });
+
+                if (!res.ok) {
+                    if (res.status === 403 && mountedRef.current && seq === pushSeqRef.current) {
+                        setBootError('Preview session expired. Refresh to start a new preview.');
+                    }
+                    return;
+                }
+
+                const next = (await res.json()) as PreviewSessionState;
+                if (!mountedRef.current || controller.signal.aborted || seq !== pushSeqRef.current) {
+                    return;
+                }
+
+                setBootError(null);
+                setSessionState(next);
+                sessionPreviewUrlRef.current = next.previewUrl;
+
+                if (!next.hasRenderError && next.hasLastGoodHtml) {
+                    void applyHtmlVersion(next.previewUrl, next.version, Boolean(options?.forceHtml));
+                }
+            } catch (error) {
+                if ((error as { name?: string })?.name !== 'AbortError' && mountedRef.current) {
+                    setBootError('Unable to reach the preview server.');
+                }
+            } finally {
+                if (mountedRef.current && seq === pushSeqRef.current) {
+                    setIsPushing(false);
+                }
+            }
+        },
+        [applyHtmlVersion, doFetch, normalizedPrefix],
+    );
+
+    // Mint a session- & user-bound Live Preview session when opening or switching entries.
+    React.useEffect(() => {
+        const controller = new AbortController();
+        lastAppliedVersionRef.current = 0;
+        lastLoadedUrlRef.current = null;
+        sessionTokenRef.current = null;
+        sessionPreviewUrlRef.current = null;
+        setSessionState(null);
+        setIframeSrc(null);
+        setBootError(null);
+
+        const initialDraft = latestDraftRef.current;
+        const initialSignature = JSON.stringify({
+            blueprint: initialDraft.blueprint,
+            slug: initialDraft.slug,
+            status: initialDraft.status,
+            publishedAt: initialDraft.publishedAt,
+            originId: initialDraft.originId,
+            data: initialDraft.data,
+            bodyMarkdown: initialDraft.bodyMarkdown,
+            isDirty: initialDraft.isDirty,
+        });
+
+        void (async () => {
+            try {
+                const res = await doFetch(`${normalizedPrefix}/preview/session`, {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: buildPreviewHeaders(),
+                    body: JSON.stringify(initialDraft),
+                    signal: controller.signal,
+                });
+                if (!res.ok) {
+                    if (mountedRef.current && !controller.signal.aborted) {
+                        setBootError(`Could not start live preview (HTTP ${res.status}).`);
+                    }
+                    return;
+                }
+                const created = (await res.json()) as PreviewSessionState;
+                if (!mountedRef.current || controller.signal.aborted) {
+                    return;
+                }
+                sessionTokenRef.current = created.token;
+                sessionPreviewUrlRef.current = created.previewUrl;
+                lastPushedSignatureRef.current = initialSignature;
+                setSessionState(created);
+
+                if (created.hasLastGoodHtml) {
+                    const initialUrl = `${created.previewUrl}?v=${created.version}`;
+                    lastAppliedVersionRef.current = created.version;
+                    lastLoadedUrlRef.current = initialUrl;
+                    setIframeSrc(initialUrl);
+                }
+            } catch (error) {
+                if ((error as { name?: string })?.name !== 'AbortError' && mountedRef.current) {
+                    setBootError('Could not connect to live preview.');
+                }
+            }
+        })();
+
+        return () => {
+            controller.abort();
+            pushAbortRef.current?.abort();
+            htmlAbortRef.current?.abort();
+            const tokenToRelease = sessionTokenRef.current;
+            sessionTokenRef.current = null;
+            if (tokenToRelease && typeof doFetch === 'function') {
+                void doFetch(`${normalizedPrefix}/preview/${encodeURIComponent(tokenToRelease)}`, {
+                    method: 'DELETE',
+                    credentials: 'same-origin',
+                    headers: {
+                        'X-Requested-With': 'XMLHttpRequest',
+                        ...buildCsrfHeaders(),
+                    },
+                    keepalive: true,
+                }).catch(() => {});
+            }
+        };
+    }, [collection, doFetch, entryId, normalizedPrefix, site]);
+
+    // Debounced (150ms) transient draft pushes whenever form fields change.
+    React.useEffect(() => {
+        if (!sessionState?.token) return undefined;
+        if (lastPushedSignatureRef.current === draftSignature) {
+            return undefined;
+        }
+        const timer = window.setTimeout(() => {
+            lastPushedSignatureRef.current = draftSignature;
+            void pushDraftToSession();
+        }, debounceMs);
+
+        return () => window.clearTimeout(timer);
+    }, [debounceMs, draftSignature, pushDraftToSession, sessionState?.token]);
+
+    // Subscribe to Reverb `private-cp.preview.{token}` for instant `.preview.updated` events.
+    React.useEffect(() => {
+        const token = sessionState?.token;
+        const channelName = sessionState?.channel;
+        if (!token || !channelName) return undefined;
+
+        const echoInstance = getRealtimeEcho();
+        if (!echoInstance || !isRealtimeEnabled()) {
+            return undefined;
+        }
+
+        const privateChannel = echoInstance.private(channelName);
+        const handleUpdated = (payload: PreviewUpdatedEventPayload) => {
+            if (!mountedRef.current || payload.token !== token) return;
+            const previewUrl = sessionPreviewUrlRef.current ?? `${normalizedPrefix}/preview/${token}`;
+
+            if (payload.hasErrors) {
+                // Fetch full JSON metadata so the render error card shows exact template/line/message.
+                void doFetch(`${previewUrl}?format=json`, {
+                    method: 'GET',
+                    credentials: 'same-origin',
+                    headers: { Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+                })
+                    .then((r) => (r.ok ? (r.json() as Promise<PreviewSessionState>) : null))
+                    .then((meta) => {
+                        if (meta && mountedRef.current) {
+                            setSessionState(meta);
+                        }
+                    })
+                    .catch(() => {});
+                return;
+            }
+
+            setSessionState((prev) =>
+                prev
+                    ? {
+                          ...prev,
+                          version: Math.max(prev.version, payload.version),
+                          renderUs: payload.renderUs,
+                          hasErrors: false,
+                          hasRenderError: false,
+                          renderError: null,
+                          updatedAt: payload.updatedAt,
+                          lastGoodAt: payload.updatedAt,
+                          hasLastGoodHtml: true,
+                      }
+                    : prev,
+            );
+            void applyHtmlVersion(previewUrl, payload.version);
+        };
+
+        privateChannel.listen(STOKE_EVENTS.PREVIEW_UPDATED, handleUpdated);
+        return () => {
+            try {
+                privateChannel.stopListening(STOKE_EVENTS.PREVIEW_UPDATED, handleUpdated);
+                echoInstance.leave(channelName);
+            } catch {
+                // Ignore teardown errors.
+            }
+        };
+    }, [applyHtmlVersion, doFetch, normalizedPrefix, sessionState?.channel, sessionState?.token]);
+
+    // Bounded 1,500ms HTTP polling fallback whenever Reverb is disconnected/reconnecting/disabled.
+    React.useEffect(() => {
+        const token = sessionState?.token;
+        const previewUrl = sessionState?.previewUrl;
+        if (!token || !previewUrl || !shouldPoll || pollIntervalMs <= 0) {
+            return undefined;
+        }
+
+        const pollSnapshot = async () => {
+            try {
+                const res = await doFetch(`${previewUrl}?format=json`, {
+                    method: 'GET',
+                    credentials: 'same-origin',
+                    headers: { Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+                });
+                if (!res.ok) return;
+                const latest = (await res.json()) as PreviewSessionState;
+                if (!mountedRef.current) return;
+                setSessionState(latest);
+                if (
+                    !latest.hasRenderError &&
+                    latest.hasLastGoodHtml &&
+                    latest.version > lastAppliedVersionRef.current
+                ) {
+                    void applyHtmlVersion(latest.previewUrl, latest.version);
+                }
+            } catch {
+                // Ignore transient poll errors; next tick retries.
+            }
+        };
+
+        const timer = window.setInterval(() => {
+            void pollSnapshot();
+        }, pollIntervalMs);
+
+        return () => window.clearInterval(timer);
+    }, [applyHtmlVersion, doFetch, pollIntervalMs, sessionState?.previewUrl, sessionState?.token, shouldPoll]);
+
+    const handleIframeLoad = React.useCallback(() => {
+        const pending = pendingScrollRef.current;
+        const win = iframeRef.current?.contentWindow;
+        if (pending && win && typeof win.scrollTo === 'function') {
+            pendingScrollRef.current = null;
+            try {
+                win.scrollTo({ left: pending.x, top: pending.y, behavior: 'instant' });
+            } catch {
+                try {
+                    win.scrollTo(pending.x, pending.y);
+                } catch {
+                    // Ignore scroll errors in JSDOM.
+                }
+            }
+        }
+    }, []);
+
+    const handleReconnectNow = React.useCallback(() => {
+        const echoInstance = getRealtimeEcho();
+        if (echoInstance) {
+            try {
+                const connector = echoInstance.connector as {
+                    pusher?: { connect?: () => void };
+                };
+                connector.pusher?.connect?.();
+            } catch {
+                // Ignore reconnect trigger errors.
+            }
+        }
+        void pushDraftToSession({ retry: false });
+    }, [pushDraftToSession]);
+
+    const handleCopyErrorDetails = React.useCallback(async () => {
+        const err = sessionState?.renderError;
+        if (!err) return;
+        const location = err.template
+            ? err.line
+                ? `${err.template}:${err.line}`
+                : err.template
+            : 'template';
+        const text = `${location}\n${err.message}`;
+        try {
+            if (navigator.clipboard?.writeText) {
+                await navigator.clipboard.writeText(text);
+            }
+            setCopiedDetails(true);
+            toast('Copied render error details.');
+            window.setTimeout(() => setCopiedDetails(false), 1800);
+        } catch {
+            toast.error('Could not copy error details.');
+        }
+    }, [sessionState?.renderError]);
+
+    const handleOpenInNewTab = React.useCallback(() => {
+        const target = sessionState?.previewUrl;
+        if (!target) {
+            toast('Preview session is still initializing.');
+            return;
+        }
+        window.open(target, '_blank', 'noopener,noreferrer');
+    }, [sessionState?.previewUrl]);
+
+    const displayUri = sessionState?.uri || fallbackUri || `/${slug || 'preview'}`;
+    const renderError = sessionState?.renderError ?? null;
+    const hasStaleWorkingPreview = Boolean(renderError && sessionState?.hasLastGoodHtml);
+    const errorLocation = renderError?.template
+        ? renderError.line
+            ? `${renderError.template}:${renderError.line}`
+            : renderError.template
+        : null;
+
+    return (
+        <section
+            aria-label="Live Preview"
+            data-live-preview-pane=""
+            className={cn('flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-subtle', className)}
+        >
+            {/* Compact 40px Single-Line Preview Toolbar (`frame:x3jnuw562v`, `7fnm3b0owy`, `0pw8gcnwuv`) */}
+            <div className="flex h-10 shrink-0 items-center gap-2 border-b border-border bg-surface px-3">
+                {/* Segmented Desktop / Tablet / Mobile Viewport Switcher */}
+                <div
+                    role="group"
+                    aria-label="Preview viewport width"
+                    className="inline-flex shrink-0 items-center rounded-sm border border-border bg-subtle p-0.5"
+                >
+                    {VIEWPORT_OPTIONS.map(({ id, label, icon: Icon }) => {
+                        const active = viewport === id;
+                        return (
+                            <Tooltip key={id}>
+                                <TooltipTrigger asChild>
+                                    <button
+                                        type="button"
+                                        aria-label={label}
+                                        aria-pressed={active}
+                                        onClick={() => setViewport(id)}
+                                        className={cn(
+                                            'inline-flex h-6 w-7 items-center justify-center rounded-[4px] transition-colors cursor-pointer',
+                                            active
+                                                ? 'bg-surface text-ink shadow-sm'
+                                                : 'text-ink-muted hover:text-ink',
+                                        )}
+                                    >
+                                        <Icon
+                                            className="h-3.5 w-3.5"
+                                            strokeWidth={1.5}
+                                            aria-hidden="true"
+                                        />
+                                    </button>
+                                </TooltipTrigger>
+                                <TooltipContent>{label}</TooltipContent>
+                            </Tooltip>
+                        );
+                    })}
+                </div>
+
+                {/* Monospace URL Bar + Unsaved Draft Overlay Pill */}
+                <div className="flex h-7 min-w-0 flex-1 items-center gap-2 rounded-sm border border-border bg-subtle/70 px-2.5">
+                    <span
+                        title={displayUri}
+                        className="min-w-0 flex-1 truncate font-mono text-xs text-ink-secondary"
+                    >
+                        {displayUri}
+                    </span>
+                    {(isDirty || sessionState?.isUnsavedOverlay) && (
+                        <span className="shrink-0 rounded-sm border border-warning-border bg-warning-soft px-1.5 py-0.5 text-[11px] font-medium leading-none text-draft">
+                            Unsaved Draft Overlay
+                        </span>
+                    )}
+                </div>
+
+                {/* Right Status Indicator + Refresh + Open in New Tab */}
+                <div className="flex shrink-0 items-center gap-2">
+                    {renderError ? (
+                        <span
+                            data-preview-status="error"
+                            className="inline-flex items-center gap-1.5 whitespace-nowrap text-xs font-medium text-danger"
+                        >
+                            <AlertCircle
+                                className="h-3.5 w-3.5 shrink-0"
+                                strokeWidth={1.5}
+                                aria-hidden="true"
+                            />
+                            <span>Render failed</span>
+                        </span>
+                    ) : isReconnecting ? (
+                        <span
+                            data-preview-status="reconnecting"
+                            className="inline-flex items-center gap-1.5 whitespace-nowrap text-xs font-medium text-draft"
+                        >
+                            <Unplug
+                                className="h-3.5 w-3.5 shrink-0"
+                                strokeWidth={1.5}
+                                aria-hidden="true"
+                            />
+                            <span>Reconnecting…</span>
+                        </span>
+                    ) : (
+                        <span
+                            data-preview-status="live"
+                            className="inline-flex items-center gap-1.5 whitespace-nowrap font-mono text-[11px] text-ink-muted tabular-nums"
+                        >
+                            <span
+                                className={cn(
+                                    'h-1.5 w-1.5 shrink-0 rounded-full',
+                                    isPushing ? 'bg-draft' : 'bg-published',
+                                )}
+                                aria-hidden="true"
+                            />
+                            <span>
+                                Idiomorph ·{' '}
+                                {sessionState
+                                    ? formatPreviewLatency(sessionState.renderUs)
+                                    : '…'}
+                            </span>
+                        </span>
+                    )}
+
+                    <Tooltip>
+                        <TooltipTrigger asChild>
+                            <button
+                                type="button"
+                                aria-label="Refresh preview"
+                                disabled={!sessionState?.token || isPushing}
+                                onClick={() => void pushDraftToSession({ retry: true, forceHtml: false })}
+                                className="inline-flex h-7 w-7 items-center justify-center rounded-sm text-ink-muted transition-colors hover:bg-subtle hover:text-ink disabled:opacity-50 cursor-pointer"
+                            >
+                                <RotateCw
+                                    className={cn('h-3.5 w-3.5', isPushing && 'animate-spin')}
+                                    strokeWidth={1.5}
+                                    aria-hidden="true"
+                                />
+                            </button>
+                        </TooltipTrigger>
+                        <TooltipContent>Refresh preview</TooltipContent>
+                    </Tooltip>
+
+                    <Tooltip>
+                        <TooltipTrigger asChild>
+                            <button
+                                type="button"
+                                aria-label="Open preview in new tab"
+                                disabled={!sessionState?.previewUrl}
+                                onClick={handleOpenInNewTab}
+                                className="inline-flex h-7 w-7 items-center justify-center rounded-sm text-ink-muted transition-colors hover:bg-subtle hover:text-ink disabled:opacity-50 cursor-pointer"
+                            >
+                                <ExternalLink
+                                    className="h-3.5 w-3.5"
+                                    strokeWidth={1.5}
+                                    aria-hidden="true"
+                                />
+                            </button>
+                        </TooltipTrigger>
+                        <TooltipContent>Open in new tab</TooltipContent>
+                    </Tooltip>
+                </div>
+            </div>
+
+            {/* Slim Amber Reconnecting Notice Strip (`frame:0pw8gcnwuv`) */}
+            {isReconnecting && (
+                <div
+                    role="status"
+                    data-preview-reconnecting-banner=""
+                    className="flex shrink-0 items-center justify-between gap-3 border-b border-warning-border bg-warning-soft px-3 py-1.5 text-xs"
+                >
+                    <p className="min-w-0 truncate text-ink-secondary">
+                        <strong className="font-semibold text-draft">
+                            Live connection lost.
+                        </strong>{' '}
+                        The preview now refreshes every 1.5s while we reconnect.
+                    </p>
+                    <button
+                        type="button"
+                        onClick={handleReconnectNow}
+                        className="shrink-0 rounded-sm border border-border-strong bg-surface px-2.5 py-1 text-xs font-medium text-ink transition-colors hover:bg-subtle cursor-pointer"
+                    >
+                        Reconnect now
+                    </button>
+                </div>
+            )}
+
+            {/* Main Preview Stage */}
+            <div className="flex min-h-0 flex-1 flex-col overflow-auto p-4">
+                {/* Calm Render Error Card above the faded stale preview (`frame:7fnm3b0owy`) */}
+                {renderError && (
+                    <div
+                        role="alert"
+                        data-preview-error-card=""
+                        className="mb-4 shrink-0 rounded-md border border-danger-border bg-surface p-4 shadow-sm"
+                    >
+                        <div className="flex items-start gap-2.5">
+                            <AlertCircle
+                                className="mt-0.5 h-4 w-4 shrink-0 text-danger"
+                                strokeWidth={1.5}
+                                aria-hidden="true"
+                            />
+                            <div className="min-w-0 flex-1">
+                                <h3 className="text-[13.5px] font-semibold leading-snug text-ink">
+                                    This page couldn&apos;t be rendered
+                                </h3>
+                                <p className="mt-0.5 text-xs text-ink-secondary">
+                                    {hasStaleWorkingPreview
+                                        ? `Showing the last working preview, from ${formatAgeSince(sessionState?.lastGoodAt, nowMs)}. Your edits are safe.`
+                                        : 'Fix the template error below to render this preview. Your edits are safe.'}
+                                </p>
+                            </div>
+                        </div>
+
+                        <div className="mt-3 flex flex-wrap items-center gap-2.5">
+                            <pre className="min-w-0 flex-1 overflow-x-auto rounded-sm border border-border bg-subtle px-3 py-2 font-mono text-xs leading-relaxed text-ink">
+                                {errorLocation ? `${errorLocation}\n` : ''}
+                                {renderError.message}
+                            </pre>
+
+                            <div className="flex shrink-0 items-center gap-2">
+                                <button
+                                    type="button"
+                                    onClick={() => void handleCopyErrorDetails()}
+                                    className="inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium text-ink-secondary transition-colors hover:bg-subtle hover:text-ink cursor-pointer"
+                                >
+                                    {copiedDetails ? (
+                                        <Check
+                                            className="h-3.5 w-3.5 text-published"
+                                            strokeWidth={1.5}
+                                            aria-hidden="true"
+                                        />
+                                    ) : (
+                                        <Copy
+                                            className="h-3.5 w-3.5"
+                                            strokeWidth={1.5}
+                                            aria-hidden="true"
+                                        />
+                                    )}
+                                    <span>Copy details</span>
+                                </button>
+
+                                <Button
+                                    type="button"
+                                    variant="secondary"
+                                    size="sm"
+                                    disabled={isPushing}
+                                    onClick={() => void pushDraftToSession({ retry: true })}
+                                    className="h-8 gap-1.5 text-xs"
+                                >
+                                    <RotateCw
+                                        className={cn('h-3.5 w-3.5', isPushing && 'animate-spin')}
+                                        strokeWidth={1.5}
+                                        aria-hidden="true"
+                                    />
+                                    <span>Try again</span>
+                                </Button>
+                            </div>
+                        </div>
+                    </div>
+                )}
+
+                {bootError && !renderError && (
+                    <div
+                        role="alert"
+                        className="mb-4 flex shrink-0 items-center justify-between gap-3 rounded-md border border-danger-border bg-surface px-4 py-3 text-xs text-ink-secondary shadow-sm"
+                    >
+                        <div className="flex items-center gap-2">
+                            <AlertCircle
+                                className="h-4 w-4 shrink-0 text-danger"
+                                strokeWidth={1.5}
+                                aria-hidden="true"
+                            />
+                            <span>{bootError}</span>
+                        </div>
+                        <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => void pushDraftToSession({ retry: true, forceHtml: true })}
+                        >
+                            Try again
+                        </Button>
+                    </div>
+                )}
+
+                {/* Viewport-Constrained Same-Origin Preview Iframe */}
+                <div className="flex min-h-0 flex-1 justify-center">
+                    <div
+                        data-preview-viewport={viewport}
+                        data-preview-stale={hasStaleWorkingPreview ? 'true' : 'false'}
+                        className={cn(
+                            'flex h-full min-h-[420px] flex-col overflow-hidden rounded-md border border-border bg-surface shadow-sm transition-[width,opacity] duration-150',
+                            viewport === 'desktop' && 'w-full',
+                            viewport === 'tablet' && 'w-[768px] max-w-full',
+                            viewport === 'mobile' && 'w-[390px] max-w-full',
+                            hasStaleWorkingPreview && 'opacity-50',
+                        )}
+                    >
+                        {iframeSrc ? (
+                            <iframe
+                                ref={iframeRef}
+                                title="Live preview"
+                                src={iframeSrc}
+                                onLoad={handleIframeLoad}
+                                className="h-full w-full flex-1 border-0 bg-surface"
+                            />
+                        ) : (
+                            <div className="flex flex-1 items-center justify-center p-8 text-xs text-ink-muted">
+                                {bootError
+                                    ? 'Preview unavailable.'
+                                    : renderError
+                                      ? 'No working preview snapshot yet.'
+                                      : 'Rendering live preview…'}
+                            </div>
+                        )}
+                    </div>
+                </div>
+            </div>
+        </section>
+    );
+}

@@ -28,6 +28,7 @@ use stoke_templates::{
 
 use crate::http::handlers::media::MediaTransformState;
 use crate::http::middleware::html_cache::StaticHtmlCache;
+use crate::services::preview_store::PreviewStore;
 
 /// Maximum number of concurrent transient draft preview overlays retained in memory.
 const MAX_PREVIEW_OVERLAYS: usize = 1024;
@@ -210,6 +211,84 @@ impl PreviewOverlayStore {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.remove(token_id)
+    }
+
+    /// Updates a CP preview session's transient `entry`, `uri`, and sliding `expires_at` only if
+    /// `token_id` is owned by `(user_id, session_id)` and not yet expired.
+    ///
+    /// Keeps `owner_user_id`, `owner_session_hash`, `collection`, and `site` immutable so a
+    /// preview token can never be re-scoped across users, sessions, or collections.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_cp_session(
+        &self,
+        token_id: &str,
+        user_id: i64,
+        session_id: Option<&str>,
+        entry: Option<Arc<Entry>>,
+        uri: Option<String>,
+        ttl: chrono::Duration,
+        now: DateTime<Utc>,
+    ) -> Option<PreviewOverlay> {
+        if !is_valid_preview_channel_token(token_id) {
+            return None;
+        }
+        let mut guard = self
+            .overlays
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|_, existing| existing.expires_at > now);
+
+        let overlay = guard.get_mut(token_id)?;
+        if overlay.owner_user_id != Some(user_id) {
+            return None;
+        }
+        if let Some(expected_hash) = overlay.owner_session_hash {
+            let actual_sid = session_id.map(str::trim).filter(|s| !s.is_empty())?;
+            let actual_hash = hash_preview_session_id(actual_sid);
+            if !bool::from(actual_hash.ct_eq(&expected_hash)) {
+                return None;
+            }
+        }
+        overlay.entry = entry;
+        overlay.uri = uri;
+        overlay.expires_at = now + ttl;
+        Some(overlay.clone())
+    }
+
+    /// Removes a CP preview session only if owned by `(user_id, session_id)`.
+    pub fn remove_owned(
+        &self,
+        token_id: &str,
+        user_id: i64,
+        session_id: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> bool {
+        if !is_valid_preview_channel_token(token_id) {
+            return false;
+        }
+        let mut guard = self
+            .overlays
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|_, existing| existing.expires_at > now);
+        let authorized = guard.get(token_id).is_some_and(|overlay| {
+            if overlay.owner_user_id != Some(user_id) {
+                return false;
+            }
+            if let Some(expected_hash) = overlay.owner_session_hash {
+                let Some(actual_sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) else {
+                    return false;
+                };
+                let actual_hash = hash_preview_session_id(actual_sid);
+                return bool::from(actual_hash.ct_eq(&expected_hash));
+            }
+            true
+        });
+        if authorized {
+            guard.remove(token_id);
+        }
+        authorized
     }
 
     /// Removes all stored preview overlays.
@@ -593,6 +672,8 @@ pub struct AppState {
     pub site_router: Arc<SiteRouter>,
     /// In-memory transient draft preview overlay registry (zero disk writes).
     pub preview_store: Arc<PreviewOverlayStore>,
+    /// Bounded TTL-evicting rendered snapshot cache for Split-Screen Live Preview (`T5.2`).
+    pub live_preview_store: Arc<PreviewStore>,
     /// Asset storage and sidecar metadata service.
     pub media_service: Arc<MediaService>,
     /// On-the-fly responsive image transform & BLAKE3 disk cache pipeline.
@@ -695,6 +776,7 @@ impl AppState {
             .map_err(|err| format!("failed to initialize Stoke ContentStore: {err}"))?;
         let site_router = Arc::new(SiteRouter::new());
         let preview_store = Arc::new(PreviewOverlayStore::new());
+        let live_preview_store = Arc::new(PreviewStore::new());
         let sitemap_cache = Arc::new(RwLock::new(HashMap::new()));
         let html_cache = Arc::new(StaticHtmlCache::from_config(&config.cache));
         let search_index = Arc::new(OnceCell::new());
@@ -706,6 +788,7 @@ impl AppState {
             content_store,
             site_router,
             preview_store,
+            live_preview_store,
             media_service,
             image_transformer,
             media_transform_state,

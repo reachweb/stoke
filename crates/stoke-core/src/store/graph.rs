@@ -495,7 +495,7 @@ impl ContentGraph {
 
     /// Resolves a collection blueprint by canonical key or short handle.
     #[must_use]
-    pub(crate) fn resolve_collection_blueprint(
+    pub fn resolve_collection_blueprint(
         &self,
         blueprint_key: &str,
         collection: &str,
@@ -1698,7 +1698,8 @@ impl ContentGraph {
     }
 
     /// Returns `true` if `blueprint` resolves a field with the given `handle`.
-    pub(crate) fn blueprint_declares_field(&self, blueprint: &Blueprint, handle: &str) -> bool {
+    #[must_use]
+    pub fn blueprint_declares_field(&self, blueprint: &Blueprint, handle: &str) -> bool {
         self.resolved_fields_for_blueprint(blueprint)
             .is_some_and(|resolved| resolved.iter().any(|rf| rf.field.handle == handle))
     }
@@ -1720,7 +1721,7 @@ impl ContentGraph {
     /// when `blueprint` does not explicitly declare a `"slug"` field (preventing spurious
     /// `unknown_field` errors on disk round-trips while keeping `"slug"` validation intact when
     /// the blueprint declares `"slug"`).
-    pub(crate) fn validate_entry_data_against_blueprint(
+    pub fn validate_entry_data_against_blueprint(
         &self,
         blueprint: &Blueprint,
         data: &IndexMap<String, FieldValue>,

@@ -8,7 +8,8 @@ use laravel::routing::Params;
 use crate::http::handlers::cp::{
     assets as cp_assets, auth as cp_auth, blueprints as cp_blueprints, dashboard as cp_dashboard,
     entries as cp_entries, globals as cp_globals, navigations as cp_navigations,
-    search as cp_search, settings as cp_settings, taxonomies as cp_taxonomies,
+    preview as cp_preview, search as cp_search, settings as cp_settings,
+    taxonomies as cp_taxonomies,
 };
 use crate::http::handlers::media::{self, MediaTransformState};
 use crate::http::handlers::{public, seo};
@@ -65,6 +66,12 @@ pub fn cp_routes(route: &mut Router, cp_prefix: &str) {
                 route.get("/api/relations/entries", cp_entries::search_relations);
                 route.get("/api/relations/terms", cp_taxonomies::search_relations);
                 route.post("/api/taxonomies/{handle}/terms", cp_taxonomies::store_term);
+
+                // Split-Screen Live Preview (`T5.2`).
+                route.post("/preview/session", cp_preview::create_session);
+                route.post("/preview/{token}", cp_preview::render_draft);
+                route.get("/preview/{token}", cp_preview::show);
+                route.delete("/preview/{token}", cp_preview::destroy_session);
 
                 // Collections, Entry Editor & Structured Trees (`T4.5`, `T4.6`, `T4.7`, `T4.9`).
                 route.get("/collections/{handle}", cp_entries::index);
