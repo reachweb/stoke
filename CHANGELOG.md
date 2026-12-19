@@ -1,0 +1,42 @@
+# Changelog
+
+All notable changes to **Stoke CMS** are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+---
+
+## [0.1.0] — 2026-12-19
+
+Initial complete release covering Phases 0–6 of Stoke CMS on `laravel-rust v0.1.5` (public beta).
+
+### Added
+
+- **Workspace & Core Flat-File Engine (Phases 0–1):**
+  - Modular Rust 2024 Cargo workspace (`stoke`, `stoke-core`, `stoke-templates`, `stoke-media`, `stoke-mcp`, `stoke-git`) with `src/compat/` adapters insulating `laravel-rust v0.1.5` Inertia, Durable Workflow, and Storage contracts.
+  - Brand & CMS configuration loader (`config/stoke.yaml`) supporting `${ENV_VAR}` interpolation, `STOKE_*` overrides, and strict YAML 1.2 validation (`serde-saphyr`).
+  - `SafePath` sandbox, atomic temp-file/`fsync`/`rename` writer, and deterministic `IndexMap` YAML frontmatter codec (zero-byte diffs on unchanged round-trips).
+  - Full schema engine: YAML Blueprints, Sections, reusable `import:` Fieldsets, global Blocks, all 18 native fieldtypes, `show_when`/`hide_when` two-scope conditions, runtime validator with field-path diagnostics, and Draft 2020-12 JSON Schema compiler.
+  - Lock-free `ContentStore` (`ArcSwap<ContentGraph>`) with secondary indexes, backlinks, debounced `notify` watcher with self-echo suppression, `EntryQuery`, cycle-safe `Augmenter`, and SQLite FTS5 BM25 search with XSS-safe `<mark>` snippets.
+- **Zero-JS Templating, Media Pipeline, SEO & Content API (Phase 2):**
+  - Multi-site `SiteRouter`, 7-layer `DataCascade`, CMS-owned MiniJinja `TemplateEngine` with `LazyEntry`, custom filters (`markdown`, `date_format`, `widont`, `truncate_words`, `reading_time`, `slugify`, `absolute_url`, `image`) and global functions (`collection`, `entry_by_id`, `nav`, `taxonomy`, `global`, `picture`, `render_blocks`, `seo_head`).
+  - Pure-Rust `stoke-media` pipeline: `MediaDisk`, `.meta/*.yaml` sidecar metadata, allowlist SVG sanitizer, HMAC-SHA256 signed `/img/custom/*` URLs, named presets (`/img/{preset}/*`), and linear-light `fast_image_resize` WebP/AVIF/JPEG/PNG transforms with BLAKE3 disk caching and 4-layer decompression-bomb guards.
+  - Zero-plugin SEO (`seo_head()`, Open Graph, Twitter Cards, reciprocal `hreflang`, JSON-LD `@graph`, `/sitemap.xml`, `/robots.txt`, `/rss/{collection}.xml`, `/{site_prefix}/rss/{collection}.xml`).
+  - `ProjectValidator`, `html5ever` `LinkChecker`, `stoke validate [--strict] [--json]`, read-only Public Content API (`/api/v1/content/*`), tag-invalidated `StaticHtmlCache`, and SSRF-hardened outgoing webhooks.
+- **Embedded MCP Server & Agent Skills (Phase 3):**
+  - Pure-Rust `rmcp` MCP server (`stoke-mcp`) supporting `stderr`-clean local `stdio` (`stoke mcp`) and fail-closed Streamable HTTP (`/mcp`) with DNS-rebinding (`Origin`/`Host`) checks, constant-time SHA-256 PAT authentication (`stoke token:create`), session binding, and per-token rate limiting.
+  - 16 annotated MCP tools, 6 `stoke://` resources, structured self-healing `McpToolError` envelopes, and draft-only agent policies.
+  - `stoke init` (`minimal`, `editorial`, `agency` presets) scaffolding `.mcp.json`, `AGENTS.md`, `CLAUDE.md`, and 6 embedded `.agents/skills/stoke-*/SKILL.md` skills synchronized via `stoke skills:sync`.
+- **Control Panel Studio (Phase 4):**
+  - React 19 + TypeScript + Tailwind CSS v4 + `shadcn/ui` + Inertia v3 authoring studio styled with the Ink & Coral three-layer CSS token system and white-label accent injection.
+  - Session auth, `/cp/setup` first-run wizard, `stoke user:create`, RBAC middleware, `Cmd+K` Command Palette + FTS5 search, LIFO `Cmd+S` save registry, Collection & Taxonomy `@tanstack/react-table` grids with bulk actions, and `Ajv2020` Blueprint-to-Form renderer across all 18 fieldtypes.
+  - TipTap v3 Aesop rich-text & inline block editor, `@dnd-kit` Replicator & Navigation/Page Tree builders, stacked Slideout Drawers, Asset Manager with interactive Focal Point Editor, Blueprint Visual Builder, Globals editor, and Brand Settings.
+- **Live Preview, Durable Workflows, Git, AI Inbox & Multi-Site (Phase 5):**
+  - Laravel Reverb WebSocket channels (`cp.preview.{token}`, `cp.entry.{collection}.{id}`, `cp.ai.inbox`), split-screen `Idiomorph` Live Preview with transient overlays and polling fallback, co-editor presence, and BLAKE3 ETag HTTP `409 Conflict` field-level merge review.
+  - Durable `ScheduledPublishWorkflow` (nonce-guarded rescheduling) and `EditorialApprovalWorkflow` (`editorial_reviews` + `PublishPopover`), provisional draft auto-saves vs. immutable revisions with field diff/restore.
+  - `stoke-git` (`gix` reads + allowlisted `git` commits) and CP Git diff/commit viewer, live `.live()` AI / MCP Activity & Approval Inbox (`/cp/ai-inbox`) and PAT manager (`/cp/settings/tokens`), and multi-site localization with `origin_id` drift review.
+- **Security Hardening, Benchmarks, Static Export & Production Readiness (Phase 6):**
+  - Adversarial security test suite (`tests/integration/security_suite.rs`) and per-request nonce-based CP `Content-Security-Policy` middleware (`StokeSecurityHeaders`).
+  - Reproducible 2,050-entry Criterion benchmark suite (`benches/content_engine.rs`), live HTTP load harness (`scripts/bench_http.sh`), and verified baselines in `docs/BENCHMARKS.md` (0.80 ms median / 1.11 ms p99 uncached rich article SSR; 171 ns static cache hits; 1.79 ms FTS5 search; 58.5 MiB physical memory).
+  - Automated "Zero-to-Site" MCP agent benchmark harness (`tests/agent_benchmark/zero_to_site.rs`) and live external agent prompt rubric (`tests/agent_benchmark/prompts/studio_site.md`).
+  - Context-free static site exporter (`stoke-templates::StaticExporter`, `stoke build --static`), multi-stage `Dockerfile` (`runtime` + `< 50 MB` `runtime-distroless`), `docker-compose.yml` (SQLite default + optional Reverb & Postgres profiles), and full operator documentation (`README.md`, `docs/QUICKSTART.md`, `docs/BLUEPRINT_REFERENCE.md`, `docs/MCP_GUIDE.md`, `docs/DESIGN_SYSTEM.md`, `docs/DEPLOYMENT.md`).

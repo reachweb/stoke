@@ -1,0 +1,128 @@
+# Stoke
+
+**Content as code. Editing as craft.**
+
+The flat-file CMS that agents and editors both understand — shipped as a single compiled Rust binary built on [`laravel-rust`](https://github.com/laravel/rust-framework) (`v0.1.5`, public beta).
+
+---
+
+## Why Stoke
+
+Stoke gives developers, editors, and coding agents one content system with plain files in Git as the shared source of truth:
+
+- **Plain Markdown & YAML in Git:** Entries, YAML Blueprints, reusable Fieldsets, global Blocks, Taxonomies, Globals, Navigation trees, and asset `.meta/*.yaml` sidecars serialize deterministically (`IndexMap` key order, atomic temp-file/`fsync`/`rename`). Round-tripping unchanged content produces a zero-byte Git diff.
+- **Zero-JS Public Delivery:** Public pages render purely server-side through a CMS-owned MiniJinja engine with a 7-layer Data Cascade, on-the-fly SIMD WebP/AVIF/JPEG image transforms (`fast_image_resize`), and built-in SEO (`seo_head()`, JSON-LD `@graph`, `hreflang`, `/sitemap.xml`, `/robots.txt`, `/rss/*.xml`). React and Inertia load exclusively on `/cp/*`.
+- **Studio Control Panel (`/cp`):** React 19 + TypeScript + Tailwind CSS v4 + `shadcn/ui` + TipTap v3 authoring studio over Inertia v3, featuring the Aesop rich-text & inline block editor, `@dnd-kit` Replicator & navigation trees, focal-point cropping, split-screen Live Preview over Reverb WebSockets, multi-user presence, optimistic ETag conflict resolution, durable editorial approvals & scheduled publishing, Git diff/commit viewer, and an AI / MCP Approval Inbox.
+- **Native Embedded MCP Server:** Every YAML Blueprint compiles deterministically to **JSON Schema Draft 2020-12** at runtime. The binary embeds an `rmcp` MCP server supporting zero-config local `stdio` (`stoke mcp`) and authenticated Streamable HTTP (`/mcp`) with scoped Personal Access Tokens, draft-only approval policies, structured self-healing error envelopes, 16 tools, and 6 `stoke://` resources.
+- **Hybrid Static Export:** Run `stoke build --static` to crawl all published routes, generate `/sitemap.xml`, `/robots.txt`, and `/rss/*.xml`, pre-render referenced `/img/*` WebP/AVIF/JPEG derivatives, and verify zero broken links for Cloudflare Pages, Netlify, or S3.
+
+---
+
+## 5-Minute Quickstart
+
+### Prerequisites
+
+- **Rust** `1.99+` (Edition `2024`)
+- **Node.js** `22+` and `npm` (for building the Control Panel frontend)
+
+### Build & Initialize a Site
+
+```bash
+# 1. Clone and build frontend + binary
+git clone <repo-url> stoke && cd stoke
+npm ci && npm run build
+cargo build --release --bin stoke
+
+# 2. Initialize a new workspace (presets: minimal, editorial, agency)
+mkdir -p ../my-site && cd ../my-site
+../stoke/target/release/stoke init --name "Fieldnotes" --preset editorial
+
+# 3. Configure environment and run operational SQLite migrations
+cp ../stoke/.env.example .env
+../stoke/target/release/stoke key:generate
+../stoke/target/release/stoke migrate --force
+
+# 4. Serve the public site and Control Panel (http://127.0.0.1:8000 and /cp/setup)
+../stoke/target/release/stoke serve
+```
+
+For local development with Vite HMR and the Rust server running together, use `laravel dev` (or run `npm run dev` alongside `cargo run -- serve`). See [`docs/QUICKSTART.md`](docs/QUICKSTART.md) for the complete walkthrough including first-run setup, `stoke validate --strict`, static export, and connecting Claude Code, Cursor, or Antigravity via `stoke mcp`.
+
+---
+
+## Architecture Overview
+
+### Storage Boundary: Flat Files for Content, SQL for Operations
+
+| Layer | Location | Storage | Purpose |
+| :--- | :--- | :--- | :--- |
+| **Content & Schemas** | `config/stoke.yaml`, `blueprints/`, `fieldsets/`, `blocks/`, `content/`, `templates/` | Git-tracked YAML 1.2 & Markdown | Single source of truth loaded into a lock-free `ArcSwap<ContentGraph>` with debounced `notify` reloads |
+| **Media & Sidecars** | `storage/app/public/assets/` + `.meta/*.yaml` | Local disk or S3 + Git-friendly YAML sidecars | Uploaded assets, alt text, captions, and normalized focal points |
+| **Operational State** | `storage/stoke.sqlite` (or PostgreSQL) | SQLite (default) / Postgres | Users, sessions, RBAC roles, SHA-256 `mcp_tokens`, `audit_logs`, `editorial_reviews`, `revisions`, durable workflow checkpoints, and SQLite FTS5 BM25 search |
+
+### Workspace Crates
+
+- `src/` — Host `laravel-rust` binary (`stoke`): HTTP handlers, stateless public/SEO/media/`/mcp` routes, CP Inertia handlers, RBAC & security middleware, Reverb channels, Durable Workflows, CLI commands, and `src/compat/` adapters.
+- `crates/stoke-core/` — Context-free flat-file engine: `SafePath`, atomic writer, strict YAML 1.2 (`serde-saphyr`), Blueprints/Fieldsets/Blocks, runtime validator, Draft 2020-12 JSON Schema compiler, `ContentStore` (`ArcSwap`), `notify` watcher, `EntryQuery`, `Augmenter`, SQLite FTS5 search, and `stoke init` scaffolding.
+- `crates/stoke-templates/` — Context-free public rendering: multi-site `SiteRouter`, 7-layer `DataCascade`, CMS-owned MiniJinja `TemplateEngine` (`LazyEntry`), filters/functions, `seo_head()` / JSON-LD / sitemap / RSS, `ProjectValidator`, `html5ever` `LinkChecker`, and `StaticExporter`.
+- `crates/stoke-media/` — Pure-Rust `MediaDisk`, `.meta/*.yaml` sidecars, allowlist SVG sanitizer, HMAC URL signer, and `fast_image_resize` + WebP/AVIF/JPEG/PNG pipeline with decompression-bomb guards.
+- `crates/stoke-mcp/` — Embedded `rmcp` MCP server (`stdio` + Streamable HTTP), 16 annotated tools, 6 `stoke://` resources, scope/policy enforcement, and self-healing `McpToolError` envelopes.
+- `crates/stoke-git/` — High-speed `gix` (Gitoxide) status/diff/log reads paired with allowlisted non-interactive `git` commits.
+- `resources/` — React 19 + TypeScript + Tailwind CSS v4 + `shadcn/ui` Control Panel SPA.
+
+---
+
+## Measured Performance Baselines
+
+Recorded on an Apple M4 Pro (12 cores, 24 GiB RAM, `rustc 1.100.1`, release profile) against a zero-error **2,050-entry** multi-collection corpus (`authors`, 200 nested `pages`, 1,200 dated `articles` with relations/taxonomies/Replicator blocks, 600 `docs`). Full methodology and percentile tables live in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+
+| Benchmark (2,050-entry corpus) | Median | `p99` | Target |
+| :--- | :---: | :---: | :---: |
+| Cold boot (`ContentGraph::build`) | **666.6 ms** | 875.7 ms | — |
+| Uncached rich article SSR (relations + `<picture>` + Replicator + `seo_head()`) | **797 µs** | **1.11 ms** | `< 2.0 ms` |
+| Uncached nested structured page SSR | **328 µs** | **0.38 ms** | `< 2.0 ms` |
+| Uncached articles archive (1,200 entries) | **247 µs** | **0.27 ms** | `< 2.0 ms` |
+| `StaticHtmlCache` HIT (`200 OK` & `304 Not Modified`) | **171 ns** | **< 0.001 ms** | `< 0.3 ms` |
+| SQLite FTS5 BM25 search + `<mark>` snippets | **1.79 ms** | **2.02 ms** | `< 5.0 ms` |
+| Image transform (`1600×900 -> 800×500` Lanczos3 WebP) | **33.95 ms** (cold) / **221 µs** (cache hit) | 32.60 ms | — |
+| Steady-state memory (2,050 entries + FTS5 + caches) | **58.5 MiB** (`phys_footprint`) / **73.0 MiB** RSS | — | — |
+
+---
+
+## Documentation
+
+| Guide | Covers |
+| :--- | :--- |
+| [`docs/QUICKSTART.md`](docs/QUICKSTART.md) | 5-minute walkthrough: `stoke init`, CP setup, authoring, `stoke validate --strict`, `stoke build --static`, and connecting an AI agent |
+| [`docs/BLUEPRINT_REFERENCE.md`](docs/BLUEPRINT_REFERENCE.md) | Collections, Taxonomies, Globals, Navigations, Trees, Fieldsets, Global Blocks, all 18 fieldtypes, `show_when`/`hide_when`, validation rules, JSON Schema 2020-12, and MiniJinja filters/functions/SEO |
+| [`docs/MCP_GUIDE.md`](docs/MCP_GUIDE.md) | Local `stdio` (`stoke mcp`), Streamable HTTP (`/mcp`), PAT scoping, `draft_only_policy` & AI Approval Inbox, all 16 tools & 6 `stoke://` resources, client configs, and the Zero-to-Site benchmark |
+| [`docs/DESIGN_SYSTEM.md`](docs/DESIGN_SYSTEM.md) | Control Panel Ink & Coral three-layer CSS token architecture, white-label accent overrides, status semantics, `shadcn/ui` primitives, keyboard shortcuts, and custom fieldtype extensions |
+| [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) | Single-binary VPS (`systemd` + Caddy/Nginx + Reverb + SQLite WAL backups), Docker & Compose, Laravel Cloud notes, and static export workflows |
+| [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) | Reproducible Criterion benchmarks (`benches/content_engine.rs`) and live HTTP load script (`scripts/bench_http.sh`) |
+| [`docs/LARAVEL_RUST_COMPAT.md`](docs/LARAVEL_RUST_COMPAT.md) | Verified `laravel-rust v0.1.5` contracts and `src/compat/` adapters |
+| [`CHANGELOG.md`](CHANGELOG.md) | Release notes for `v0.1.0` |
+
+---
+
+## Development & Verification
+
+```bash
+# Rust checks (workspace clippy + all unit & integration tests)
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+# Frontend checks (TypeScript, Vitest, Vite production bundle)
+npm run typecheck
+npm test
+npm run build
+
+# Benchmarks & automated Zero-to-Site MCP benchmark
+cargo bench --bench content_engine
+cargo test --test zero_to_site
+```
+
+---
+
+## License
+
+MIT — see workspace metadata in [`Cargo.toml`](Cargo.toml).
