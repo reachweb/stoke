@@ -17,9 +17,9 @@ Update counts and statuses as tasks are completed. Pick the first unchecked task
 | **Phase 2** | Templating, Public Routing, Media Pipeline & SEO | `2R + 9T` | 11 | `11 / 11` | `Complete` |
 | **Phase 3** | Embedded Rust MCP Server (`stdio` + Streamable HTTP) & Agent Skills | `1R + 8T` | 9 | `9 / 9` | `Complete` |
 | **Phase 4** | Control Panel Design System & Authoring MVP | `1R + 11T` | 12 | `12 / 12` | `Complete` |
-| **Phase 5** | Split-Screen Live Preview (Reverb), Durable Workflows, Git & Polish | `1R + 8T` | 9 | `2 / 9` | `In Progress` |
+| **Phase 5** | Split-Screen Live Preview (Reverb), Durable Workflows, Git & Polish | `1R + 8T` | 9 | `4 / 9` | `In Progress` |
 | **Phase 6** | End-to-End Agent Benchmark, Security Hardening & Production Readiness | `1R + 5T` | 6 | `0 / 6` | `Not Started` |
-| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`53 / 66`** | **`In Progress`** |
+| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`55 / 66`** | **`In Progress`** |
 
 ---
 
@@ -1599,7 +1599,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
 
 ### Phase 5: Split-Screen Live Preview (Reverb), Durable Workflows, Git & Polish (9 Tasks: 1 Research + 8 Build)
 
-> **Paraframe Design-First Gate:** Applies to all Phase 5 UI tasks (`T5.2`–`T5.8`). `T5.6` (`frame:up1fxjped7`) and `T5.7` (`frame:1f1inwko08`, `frame:g9a0kmamko`, `frame:0ng9zwo0tn`) already have approved frames on board **`Stoke`** (`01ma4hp9c1xcnp1pqp8j3hbcac`). For any screen, modal, drawer, or UI state not yet on Paraframe (e.g., `T5.2` Split-Screen Live Preview, `T5.3` Presence/409 Conflict Modal, `T5.4` Publish Popover, `T5.5` Revisions Drawer, `T5.8` Localization Panel), **pause before coding that UI** and provide a copy-pasteable Paraframe prompt first.
+> **Paraframe Design-First Gate:** Applies to all Phase 5 UI tasks (`T5.2`–`T5.8`). The frames listed under each task are its designs on board **`Stoke`** (`01ma4hp9c1xcnp1pqp8j3hbcac`); every task's main screens are designed. These smaller states have no frame and follow existing patterns: `T5.2` Tablet/Mobile preview widths, `T5.5` Unified diff view, `T5.6` nothing to commit and failed commit, `T5.7` empty AI Inbox and the confirmations for Reject & discard and revoking a token. For any other screen, modal, drawer, or UI state not yet on Paraframe, **pause before coding that UI** and provide a copy-pasteable Paraframe prompt first.
 
 - [x] **R5.1 — [Research] Spike Reverb Auth + `Idiomorph` Live Preview, Workflow Cancellation/Signals & `gix` Write Boundaries**
   - **Depends on:** R0.1, T4.6
@@ -1619,41 +1619,49 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Initialize `resources/js/lib/echo.ts` with `laravel-echo` + `pusher-js` pointing at the Laravel Rust Reverb host/port from env vars, gracefully degrading to HTTP polling when Reverb is disabled in minimal single-process deployments.
   - **Verification:** `cargo test --test channels_auth` verifies authorized channel subscriptions pass and unauthorized users receive 403; Echo client builds cleanly with zero TS errors.
 
-- [ ] **T5.2 — Build Split-Screen Live Preview Engine (Transient Draft Overlay, `Idiomorph` DOM Morph, Device Viewports)**
+- [x] **T5.2 — Build Split-Screen Live Preview Engine (Transient Draft Overlay, `Idiomorph` DOM Morph, Device Viewports)**
   - **Depends on:** T2.4, R5.1, T4.6, T5.1
   - **Files:** `src/http/handlers/cp/preview.rs`, `src/services/preview_store.rs`, `resources/js/layouts/SplitPreviewLayout.tsx`, `resources/js/components/studio/LivePreviewPane.tsx`
+  - **Paraframe Frames:** `frame:x3jnuw562v` (Entry Editor: split live preview, Desktop viewport), `frame:7fnm3b0owy` (Entry Editor: split preview, render error), `frame:0pw8gcnwuv` (Entry Editor: split preview, reconnecting)
   - **Steps:**
     1. Implement `PreviewStore` (TTL-evicting in-memory `DashMap<String, PreviewSnapshot>`) storing transient rendered HTML + validation warnings per editor session token without touching disk.
     2. Implement `POST /cp/preview/{token}` accepting unsaved form JSON, merging it as an overlay onto `Arc<ContentGraph>`, rendering MiniJinja in memory, caching the result, and broadcasting `PreviewUpdated { token, version, render_us }` via Reverb.
     3. Implement `GET /cp/preview/{token}` returning the rendered HTML with CSP `frame-ancestors 'self'`, and wire `LivePreviewPane.tsx` to apply updates via **Idiomorph** (`Idiomorph.morph(doc.documentElement, html)` per `R5.1`) for zero-flicker scroll-preserving updates (with full-reload fallback on layout change).
     4. Build `SplitPreviewLayout.tsx` using `react-resizable-panels` with debounced (150ms) preview pushes, Desktop/Tablet/Mobile viewport toggles, latency readout, and open-in-new-tab button.
+    5. Degraded states: on a render error keep the last working preview visible (marked stale) with the template, line, and message; when Reverb drops, show `Reconnecting…` and fall back to 1,500 ms polling per `R5.1`.
   - **Verification:** `cargo test --test live_preview` pushes unsaved title/block changes to `/cp/preview/{token}` and asserts rendered HTML reflects draft edits while the underlying `.md` file on disk remains untouched.
 
 - [ ] **T5.3 — Implement Multi-User Entry Presence Indicators & Optimistic Concurrency / Soft Locking**
   - **Depends on:** T1.7, T5.1
   - **Files:** `resources/js/hooks/useEntryPresence.ts`, `resources/js/components/studio/PresenceBanner.tsx`, `src/http/handlers/cp/entries.rs`
+  - **Paraframe Frames:** `frame:5gdd8s0umz` (Entry Editor: presence, 409 conflict), `frame:o2iajxn4qe` (Entry Editor: conflict, field review)
   - **Steps:**
     1. Join Reverb presence channel `cp.entry.{collection}.{id}` upon mounting `Entries/Edit.tsx` to display live avatar stacks of co-editors viewing or editing the same entry.
     2. Enforce `If-Match` / `expected_etag` (BLAKE3 `content_hash`) on `PUT /cp/collections/{handle}/entries/{id}` returning HTTP `409 Conflict` with latest remote data when another user or MCP agent updated the file concurrently.
-    3. Render a non-destructive conflict resolution modal in `Entries/Edit.tsx` offering **Reload Latest**, **View Field Diff**, or **Overwrite with My Version**.
+    3. Render a non-destructive conflict resolution modal in `Entries/Edit.tsx` offering **Reload & Review** (primary: load the latest and keep the editor's unsaved changes to go through field by field), **Reload Latest** (discard unsaved changes and load the file on disk), **View Field Diff**, or **Overwrite with My Version**.
+    4. Build the field review drawer opened by **Reload & Review**: each differing field is decided with **Keep mine** or **Use latest**, nothing is saved until every field is decided, and **Save merged version** saves against the latest ETag. **View Field Diff** opens the same drawer read-only.
   - **Verification:** `cargo test --test optimistic_locking` simulates two concurrent editors saving with stale ETags and verifies HTTP 409 response + payload integrity.
 
 - [ ] **T5.4 — Implement Durable Editorial Approval & Scheduled Publishing Workflows (`laravel::workflow`)**
   - **Depends on:** T0.2, T0.4, R5.1, T1.7, T5.1
   - **Files:** `src/workflows/scheduled_publish.rs`, `src/workflows/editorial_approval.rs`, `src/http/handlers/cp/workflows.rs`, `resources/js/components/studio/PublishPopover.tsx`
+  - **Paraframe Frames:** `frame:bplwonqujf` (Entry Editor: publish popover, schedule), `frame:qiawk7eah0` (Entry Editor: publish popover, review), `frame:u23ae2d2bi` (Entry Editor: publish popover, scheduled), `frame:gsalcuvja8` (Entry Editor: review, request changes)
   - **Steps:**
     1. Implement `ScheduledPublishWorkflow` (`#[workflow]`) taking `(entry_id, publish_at, schedule_nonce)`: executes `run.sleep(until_publish_at).await?`, then `run.step("publish_entry", ...)` verifying `schedule_nonce` still matches (safely no-oping cancelled/rescheduled runs per `R5.1`) before atomically flipping status to `Published`, emitting webhooks, and invalidating cache.
     2. Implement `EditorialApprovalWorkflow` (`#[workflow]`) creating an `editorial_reviews` record, notifying reviewers via Reverb/mail, pausing durably until approved/rejected via `POST /cp/reviews/{id}/decide` (using the `src/compat/workflow.rs` bridge from T0.2/R5.1), and automatically publishing or returning to draft with reviewer feedback.
-    3. Build Ghost-inspired `PublishPopover.tsx` in the editor top bar offering **Publish Now**, **Schedule for Later** (date/time picker), **Submit for Review**, and **Revert to Draft**.
+    3. Build Ghost-inspired `PublishPopover.tsx` in the editor top bar offering **Publish Now**, **Schedule for Later** (date/time picker), **Submit for Review** (reviewer picker + optional one-line note), and a last option that depends on the entry's status: **Keep as draft** when it is already a Draft, **Revert to draft** otherwise (In Review, Scheduled, Published). On a Scheduled entry the schedule option becomes **Change schedule** (reschedules with a new `schedule_nonce`) and **Revert to draft** cancels the schedule.
+    4. Build the reviewer's view in the Entry Editor: for the assigned reviewer, **Request changes** (feedback required; returns the entry to Draft and notifies the author) and **Approve & publish** replace the Publish button, with a review card in the Meta Inspector showing who asked, when, and their note.
   - **Verification:** `cargo test --test workflows_editorial` tests scheduled publish transition, rescheduled-nonce cancellation, and approval -> publish / reject -> draft state machines across simulated restarts.
 
-- [ ] **T5.5 — Build Drafts vs. Revisions Manager with Auto-Save & Side-by-Side Field Diffing**
+- [x] **T5.5 — Build Drafts vs. Revisions Manager with Auto-Save & Side-by-Side Field Diffing**
   - **Depends on:** T0.4, T1.7, T4.6
   - **Files:** `src/http/handlers/cp/revisions.rs`, `resources/js/components/studio/RevisionsDrawer.tsx`, `resources/js/components/studio/FieldDiffViewer.tsx`
+  - **Paraframe Frames:** `frame:gf41rk97bi` (Entry Editor: revisions, field diff), `frame:2pbre0d4qv` (Entry Editor: revisions, restore confirm)
   - **Steps:**
     1. Distinguish **Provisional Draft Auto-Saves** (debounced every 30s to `content/drafts/{id}.yaml` or DB scratchpad without polluting published files) from **Immutable Revisions** (snapshotted into `revisions` SQL table on every explicit save/publish).
     2. Implement `GET /cp/entries/{id}/revisions` and `POST /cp/entries/{id}/revisions/{rev_id}/restore`.
-    3. Build `RevisionsDrawer.tsx` and `FieldDiffViewer.tsx` (using `diff` library) displaying clean per-field side-by-side/unified visual diffs and one-click revision restore.
+    3. Build `RevisionsDrawer.tsx` and `FieldDiffViewer.tsx` (using `diff` library) displaying clean per-field side-by-side/unified visual diffs and revision restore behind a confirmation dialog.
+    4. Restore rules: restoring brings back the revision's content only and keeps the entry's current status and publish date; it is saved as a new immutable revision (no snapshot is deleted) and replaces any provisional auto-save. The dialog warns when an auto-save will be replaced and, on a Published entry, that the change goes live immediately.
   - **Verification:** `cargo test --test revisions` saves 3 sequential entry edits, asserts 3 immutable snapshots exist, and restores revision #1 cleanly with deterministic YAML output.
 
 - [ ] **T5.6 — Build Git Integration Crate (`stoke-git`) & CP Git Status / Diff / Commit Viewer**
@@ -1669,7 +1677,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
 - [ ] **T5.7 — Build AI / MCP Activity Log, Token Manager & Draft Approval Inbox in Control Panel**
   - **Depends on:** T3.5, T3.6, T5.1, T5.4, T5.5
   - **Files:** `src/http/handlers/cp/ai_inbox.rs`, `resources/js/pages/AiInbox/Index.tsx`, `resources/js/pages/Settings/Tokens.tsx`
-  - **Paraframe Frames:** `frame:1f1inwko08` (AI / MCP Inbox: dark), `frame:g9a0kmamko` (Settings: MCP tokens), `frame:0ng9zwo0tn` (Settings: token created)
+  - **Paraframe Frames:** `frame:1f1inwko08` (AI / MCP Inbox: dark), `frame:g9a0kmamko` (Settings: MCP tokens), `frame:2k6d5bpipq` (Settings: create token), `frame:0ng9zwo0tn` (Settings: token created)
   - **Steps:**
     1. Build `AiInbox/Index.tsx` using Inertia `.live(on: McpActionLogged)` so every MCP tool call and AI-authored draft appears in real time with the signature AI Violet indicator (`--status-ai`).
     2. Show field-level visual diff (reusing `FieldDiffViewer.tsx`) and one-click **Approve & Publish**, **Open in Editor**, or **Reject & Discard** actions for entries held by the Draft-Only Agent Policy.
@@ -1679,10 +1687,12 @@ Every task below is scoped for a single focused coding-agent or engineer session
 - [ ] **T5.8 — Implement Multi-Site Localization UI, Entry Lineage Sync & Fallback Indicators**
   - **Depends on:** T1.9, T4.6, T4.5
   - **Files:** `src/http/handlers/cp/sites.rs`, `resources/js/components/studio/SiteSwitcher.tsx`, `resources/js/components/studio/LocalizationPanel.tsx`
+  - **Paraframe Frames:** `frame:1wo4w6opw7` (Entry Editor: French localization), `frame:026ak1gury` (Entry Editor: review translation changes)
   - **Steps:**
     1. Add `POST /cp/entries/{id}/localize/{target_site}` creating a linked translation entry sharing `origin_id`, copying non-localizable fields automatically while flagging `localizable: true` fields for translation.
     2. Build `SiteSwitcher.tsx` in the top bar and `LocalizationPanel.tsx` inside the Entry Meta Inspector displaying translation status badges (`Translated`, `Missing`, `Outdated vs. Origin`) per configured site.
     3. Visually badge inherited non-localizable fields in `BlueprintForm.tsx` with a subtle link icon indicating sync from the origin site.
+    4. Sync rules: non-localizable fields inherit from the origin automatically; syncing never overwrites a localizable (translated) field. When a localizable field changes on the origin, mark that field `Outdated` in each localization and offer **Review changes**, which shows what changed on the origin beside the editable translation and leaves it as it is. A field stays `Outdated` until the translator marks it up to date.
   - **Verification:** `cargo test --test multisite` creates an `en` origin entry, localizes to `fr`, updates a non-localizable field on `en`, and asserts `fr` inherits/syncs properly while `/fr/...` resolves with `hreflang` alternates.
 
 ---
