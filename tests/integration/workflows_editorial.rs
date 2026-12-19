@@ -460,6 +460,17 @@ async fn revert_to_draft_cancels_active_schedule_and_makes_stale_run_noop() -> l
         let nonce = sched_json["scheduleNonce"].as_str().unwrap().to_owned();
         let run_id = sched_json["workflowRunId"].as_str().unwrap().to_owned();
 
+        // Stale ETag on `/draft` MUST return 409 Conflict and preserve the active schedule!
+        let stale_draft = app
+            .post(format!("/cp/collections/articles/entries/{ARTICLE_ID}/draft"))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .header("if-match", "\"stale-draft-etag\"")
+            .json(json!({}))
+            .await;
+        stale_draft.assert_status(409);
+        assert_eq!(EntrySchedule::query().count().await?, 1);
+
         // Revert to Draft cancels the schedule and deletes `entry_schedules`.
         let draft_res = app
             .post(format!("/cp/collections/articles/entries/{ARTICLE_ID}/draft"))
@@ -787,6 +798,22 @@ async fn workflow_rbac_and_validation_enforced_fail_closed() -> laravel::Result<
             .json(json!({ "publishAt": future }))
             .await;
         sched_denied.assert_forbidden();
+
+        // Author cannot bypass `/schedule` via `PUT /cp/collections/articles/entries/{id}` with `status: "scheduled"`.
+        let put_schedule_bypass = app
+            .put(format!("/cp/collections/articles/entries/{ARTICLE_ID}"))
+            .acting_as(&author)
+            .header("accept", "application/json")
+            .json(json!({
+                "slug": "winter-notes",
+                "status": "scheduled",
+                "blueprint": "collections/articles/article",
+                "site": "default",
+                "data": { "title": "Bypass Schedule" },
+                "bodyMarkdown": ""
+            }))
+            .await;
+        put_schedule_bypass.assert_forbidden();
 
         // 2. Scheduling a timestamp in the past returns 422 Unprocessable Entity.
         let past = (app::compat::workflow::jiff_to_chrono(laravel::now().timestamp())?

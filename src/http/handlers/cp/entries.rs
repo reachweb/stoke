@@ -2974,7 +2974,7 @@ pub async fn store(
         _ => EntryStatus::Draft,
     };
 
-    if status == EntryStatus::Published
+    if matches!(status, EntryStatus::Published | EntryStatus::Scheduled)
         && !roles_allow_permission(&user, &roles, "entries.publish", Some(&handle))
     {
         return Ok(forbidden_response(
@@ -2984,7 +2984,7 @@ pub async fn store(
             "entries.publish",
             Some(&handle),
             &collection_cfg.title,
-            &format!("publish entries in {}", collection_cfg.title),
+            &format!("publish or schedule entries in {}", collection_cfg.title),
             Some("collections"),
         )
         .await);
@@ -3258,7 +3258,11 @@ pub async fn update(
         _ => existing.status,
     };
 
-    if status == EntryStatus::Published
+    let requires_publish_perm =
+        matches!(status, EntryStatus::Published | EntryStatus::Scheduled)
+            || (matches!(existing.status, EntryStatus::Published | EntryStatus::Scheduled)
+                && status != existing.status);
+    if requires_publish_perm
         && !roles_allow_permission(&user, &roles, "entries.publish", Some(&handle))
     {
         return Ok(forbidden_response(
@@ -3268,7 +3272,10 @@ pub async fn update(
             "entries.publish",
             Some(&handle),
             &collection_cfg.title,
-            &format!("publish entries in {}", collection_cfg.title),
+            &format!(
+                "publish, schedule, or unpublish entries in {}",
+                collection_cfg.title
+            ),
             Some("collections"),
         )
         .await);

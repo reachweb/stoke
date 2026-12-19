@@ -362,6 +362,15 @@ async fn multisite_localize_lineage_sync_outdated_acknowledge_and_hreflang() -> 
         assert!(!fr_raw_md.contains("origin_previous_json"));
         assert!(!fr_raw_md.contains("reading_time:"));
 
+        // Empty `{ "fields": [] }` without `all: true` MUST fail closed with 422 (never silently clear all).
+        let ack_empty = app
+            .post(format!("/cp/entries/{fr_id}/localization/acknowledge"))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "fields": [] }))
+            .await;
+        ack_empty.assert_unprocessable();
+
         // 6. Partial acknowledge: mark ONLY `title` up to date -> `summary` stays Outdated!
         let ack_partial = app
             .post(format!("/cp/entries/{fr_id}/localization/acknowledge"))

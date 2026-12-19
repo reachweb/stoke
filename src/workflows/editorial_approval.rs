@@ -157,6 +157,8 @@ pub async fn apply_review_decision_idempotent(
         }
         let graph = state.content_store.load();
         if let Some(entry) = graph.entries_by_id.get(&review.entry_id).cloned()
+            && entry.collection == review.collection
+            && entry.site == review.site
             && entry.status == EntryStatus::InReview
         {
             let _ = state
@@ -219,7 +221,12 @@ pub async fn apply_review_decision_idempotent(
     }
 
     let graph = state.content_store.load();
-    let Some(existing) = graph.entries_by_id.get(&review.entry_id).cloned() else {
+    let Some(existing) = graph
+        .entries_by_id
+        .get(&review.entry_id)
+        .filter(|entry| entry.collection == review.collection && entry.site == review.site)
+        .cloned()
+    else {
         broadcast_review_updated(
             review.id,
             &review.entry_id,

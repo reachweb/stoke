@@ -1741,7 +1741,13 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                             <Select
                                 value={rhfField.value || 'draft'}
                                 onValueChange={(next) => rhfField.onChange(next)}
-                                disabled={!canWrite || saving}
+                                disabled={
+                                    !canWrite ||
+                                    saving ||
+                                    (!canPublish &&
+                                        (entry.status === 'published' ||
+                                            entry.status === 'scheduled'))
+                                }
                             >
                                 <SelectTrigger
                                     id={mobile ? 'mobile-entry-status' : 'entry-status'}
@@ -1757,7 +1763,11 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                                         <SelectItem
                                             key={opt.value}
                                             value={opt.value}
-                                            disabled={opt.value === 'published' && !canPublish}
+                                            disabled={
+                                                !canPublish &&
+                                                (opt.value === 'published' ||
+                                                    opt.value === 'scheduled')
+                                            }
                                         >
                                             <StatusChip status={opt.value} />
                                         </SelectItem>

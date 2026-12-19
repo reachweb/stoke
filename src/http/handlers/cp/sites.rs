@@ -308,22 +308,24 @@ pub(crate) async fn sync_origin_entry_lineage(
 
             if let Some(mut row) = existing_row {
                 // Preserve the earliest unacknowledged `origin_previous_json` so repeated origin
-                // edits before review never lose the initial diff baseline.
+                // edits before review never lose the initial diff baseline. If the origin value
+                // reverts back to that baseline, clear `is_outdated` cleanly.
                 let kept_prev = if row.is_outdated {
                     row.origin_previous_json.clone().or(Some(prev_json))
                 } else {
                     Some(prev_json)
                 };
+                let still_outdated = kept_prev.as_deref() != Some(next_json.as_str());
                 if let Err(err) = update!(row {
                     origin_entry_id: after.id.clone(),
                     collection: loc.collection.clone(),
                     site: loc.site.clone(),
-                    is_outdated: true,
+                    is_outdated: still_outdated,
                     origin_previous_json: kept_prev,
                     origin_current_json: Some(next_json),
                     origin_updated_at: now_ts,
                     origin_updated_by: actor.clone(),
-                    acknowledged_at: None,
+                    acknowledged_at: if still_outdated { None } else { Some(now_ts) },
                     acknowledged_by: None,
                 })
                 .await
@@ -898,7 +900,17 @@ pub async fn acknowledge_localization(
         .map(|f| f.trim().to_owned())
         .filter(|f| !f.is_empty())
         .collect();
-    let acknowledge_all = payload.all || requested_set.is_empty();
+    if !payload.all && requested_set.is_empty() {
+        return Err(to_invalid_input(
+            &[FieldError::new(
+                "fields",
+                "Specify at least one field handle to acknowledge, or set all: true.",
+            )],
+            None,
+        )
+        .into());
+    }
+    let acknowledge_all = payload.all;
 
     let rows = EntryLocalizationFieldState::query()
         .filter(EntryLocalizationFieldState::entry_id.eq(&entry.id))

@@ -998,14 +998,6 @@ pub async fn revert_to_draft(
         }
     };
 
-    // Delete `entry_schedules` BEFORE changing disk status so any waking workflow sees stale nonce.
-    let had_schedule = cancel_active_schedule_for_entry(&existing.id, &existing.site, "reverted_to_draft")
-        .await
-        .unwrap_or(false);
-    let cancelled_reviews = cancel_open_reviews_for_entry(&existing.id, &existing.site, "reverted_to_draft")
-        .await
-        .unwrap_or(0);
-
     let next_published_at = if existing.status == EntryStatus::Scheduled {
         None
     } else {
@@ -1048,6 +1040,18 @@ pub async fn revert_to_draft(
             return Err(std::io::Error::other(err.to_string()).into());
         }
     };
+
+    // Cancel active schedule and open reviews ONLY AFTER atomic ETag-guarded disk revert succeeds,
+    // so a rejected 409 request never destroys a live schedule or review (`ScheduledPublishWorkflow`
+    // also verifies `status == Scheduled` + `expected_etag`, eliminating any publish race).
+    let had_schedule =
+        cancel_active_schedule_for_entry(&saved.id, &saved.site, "reverted_to_draft")
+            .await
+            .unwrap_or(false);
+    let cancelled_reviews =
+        cancel_open_reviews_for_entry(&saved.id, &saved.site, "reverted_to_draft")
+            .await
+            .unwrap_or(0);
 
     let title = entry_display_title(&saved);
     let message = if had_schedule {
