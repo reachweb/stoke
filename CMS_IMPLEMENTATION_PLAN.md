@@ -18,8 +18,8 @@ Update counts and statuses as tasks are completed. Pick the first unchecked task
 | **Phase 3** | Embedded Rust MCP Server (`stdio` + Streamable HTTP) & Agent Skills | `1R + 8T` | 9 | `9 / 9` | `Complete` |
 | **Phase 4** | Control Panel Design System & Authoring MVP | `1R + 11T` | 12 | `12 / 12` | `Complete` |
 | **Phase 5** | Split-Screen Live Preview (Reverb), Durable Workflows, Git & Polish | `1R + 8T` | 9 | `9 / 9` | `Complete` |
-| **Phase 6** | End-to-End Agent Benchmark, Security Hardening & Production Readiness | `1R + 5T` | 6 | `4 / 6` | `In Progress` |
-| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`64 / 66`** | **`In Progress`** |
+| **Phase 6** | End-to-End Agent Benchmark, Security Hardening & Production Readiness | `1R + 5T` | 6 | `6 / 6` | `Complete` |
+| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`66 / 66`** | **`Complete`** |
 
 ---
 
@@ -1771,7 +1771,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Document how to run the same prompt live against external coding agents (Claude Code, Cursor, Antigravity) to score first-pass success rate, self-repair turns, and token/tool efficiency.
   - **Verification:** `cargo test --test zero_to_site` passes end-to-end in under 10 seconds with zero errors or warnings.
 
-- [ ] **T6.4 — Add Static Site Export (`stoke build --static`) & Production Deployment Artifacts**
+- [x] **T6.4 — Add Static Site Export (`stoke build --static`) & Production Deployment Artifacts**
   - **Depends on:** T2.7, T2.8, T6.1
   - **Files:** `crates/stoke-templates/src/static_export.rs`, `src/routes/console.rs`, `Dockerfile`, `docker-compose.yml`, `docs/DEPLOYMENT.md`
   - **Steps:**
@@ -1780,7 +1780,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Document single-binary VPS deployment, Laravel Cloud deployment, and hybrid static-export + headless-CP workflows in `docs/DEPLOYMENT.md`.
   - **Verification:** `cargo test --test static_export` exports the starter site into a temp `dist/` directory and verifies all HTML files, sitemap, and transformed WebP images exist with zero broken relative links.
 
-- [ ] **T6.5 — Write Operator Docs, Starter Kit Templates & Release Readiness Checklist**
+- [x] **T6.5 — Write Operator Docs, Starter Kit Templates & Release Readiness Checklist**
   - **Depends on:** T6.1, T6.2, T6.3, T6.4
   - **Files:** `README.md`, `docs/QUICKSTART.md`, `docs/BLUEPRINT_REFERENCE.md`, `docs/MCP_GUIDE.md`, `docs/DESIGN_SYSTEM.md`, `CHANGELOG.md`
   - **Steps:**
