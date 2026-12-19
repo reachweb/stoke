@@ -8,6 +8,7 @@ import {
     FileText,
     GitCommitHorizontal,
     Layers,
+    Plus,
     RefreshCw,
 } from 'lucide-react';
 import { McpBadge, StatusChip } from '@/components/studio/StatusChip';
@@ -70,19 +71,19 @@ export interface DashboardProps {
 function QuickCreateIcon({ icon }: { icon: DashboardQuickCreateItem['icon'] }) {
     switch (icon) {
         case 'article':
-            return <FileText className="h-4 w-4 text-ink-secondary" strokeWidth={1.75} aria-hidden="true" />;
+            return <FileText className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />;
         case 'page':
-            return <File className="h-4 w-4 text-ink-secondary" strokeWidth={1.75} aria-hidden="true" />;
+            return <File className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />;
         case 'changelog':
             return (
                 <GitCommitHorizontal
-                    className="h-4 w-4 text-ink-secondary"
+                    className="h-4 w-4"
                     strokeWidth={1.75}
                     aria-hidden="true"
                 />
             );
         default:
-            return <Layers className="h-4 w-4 text-ink-secondary" strokeWidth={1.75} aria-hidden="true" />;
+            return <Layers className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />;
     }
 }
 
@@ -202,19 +203,27 @@ export default function Dashboard({
                     <p className="mt-2 text-sm text-ink-secondary">{resolvedSubtitle}</p>
                 </div>
 
-                {resolvedQuickCreate.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-2 lg:ml-auto">
-                        <span className="mr-1 text-xs font-medium text-ink-muted">Create</span>
-                        {resolvedQuickCreate.map((item) => (
-                            <Button key={item.handle} variant="outline" asChild>
-                                <Link href={item.url}>
-                                    <QuickCreateIcon icon={item.icon} />
-                                    <span>{item.label}</span>
+                {resolvedQuickCreate.length > 0 && (() => {
+                    const [primary, ...secondary] = resolvedQuickCreate;
+                    return (
+                        <div className="flex flex-wrap items-center gap-2 lg:ml-auto">
+                            {secondary.map((item) => (
+                                <Button key={item.handle} variant="ghost" asChild>
+                                    <Link href={item.url}>
+                                        <QuickCreateIcon icon={item.icon} />
+                                        <span>New {item.label}</span>
+                                    </Link>
+                                </Button>
+                            ))}
+                            <Button key={primary.handle} asChild>
+                                <Link href={primary.url}>
+                                    <Plus className="h-4 w-4" strokeWidth={2} aria-hidden="true" />
+                                    <span>New {primary.label}</span>
                                 </Link>
                             </Button>
-                        ))}
-                    </div>
-                )}
+                        </div>
+                    );
+                })()}
             </section>
 
             {/* Project Health Strip */}

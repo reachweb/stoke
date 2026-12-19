@@ -175,7 +175,49 @@ describe('T4.2 StudioLayout, Dashboard & StudioPortalContext', () => {
         expect(screen.getByText('MCP Draft')).toBeInTheDocument();
         expect(screen.getByText('Project health')).toBeInTheDocument();
 
+        // On Home, no item in the studio rail is highlighted
+        const railNav = screen.getByRole('navigation', { name: 'Primary studio navigation' });
+        expect(railNav.querySelector('[aria-current="page"]')).toBeNull();
+
+        // Home quick-create: ghost buttons first, primary button ("New Article") last, no "Create" label
+        expect(screen.queryByText('Create')).not.toBeInTheDocument();
+        const newPageLink = screen.getByRole('link', { name: 'New Page' });
+        const newChangelogLink = screen.getByRole('link', { name: 'New Changelog entry' });
+        const newArticleLink = screen.getByRole('link', { name: 'New Article' });
+        expect(newPageLink.className).toContain('bg-transparent');
+        expect(newChangelogLink.className).toContain('bg-transparent');
+        expect(newArticleLink.className).toContain('bg-accent');
+        const quickCreateLinks = [newPageLink, newChangelogLink, newArticleLink];
+        expect(
+            quickCreateLinks[0].compareDocumentPosition(quickCreateLinks[1]) &
+                Node.DOCUMENT_POSITION_FOLLOWING,
+        ).toBeTruthy();
+        expect(
+            quickCreateLinks[1].compareDocumentPosition(quickCreateLinks[2]) &
+                Node.DOCUMENT_POSITION_FOLLOWING,
+        ).toBeTruthy();
+
         unmount();
+
+        // Single quick-create collection renders only the primary button
+        const singleRender = render(
+            <TooltipProvider>
+                <Dashboard
+                    quickCreate={[
+                        {
+                            handle: 'notes',
+                            label: 'Note',
+                            icon: 'article',
+                            url: '/cp/collections/notes/create',
+                        },
+                    ]}
+                />
+            </TooltipProvider>,
+        );
+        const onlyNewNote = screen.getByRole('link', { name: 'New Note' });
+        expect(onlyNewNote.className).toContain('bg-accent');
+        expect(screen.queryByRole('link', { name: 'New Page' })).not.toBeInTheDocument();
+        singleRender.unmount();
 
         // Dark mode smoke render
         setTheme('dark');
