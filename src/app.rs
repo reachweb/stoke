@@ -162,6 +162,7 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
                 .routes(move |route| routes::api::mcp_routes(route, &mcp_path))
                 .routes(routes::web::public_routes)
                 .web(move |route| routes::web::cp_routes(route, &cp_prefix))
+                .channels(routes::channels::routes)
                 .api(routes::api::routes)
                 .health("/up");
         })

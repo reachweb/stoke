@@ -24,6 +24,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
 use laravel::auth::Authenticated;
+use laravel::broadcast;
 use laravel::container::Inject;
 use laravel::http::header::{CACHE_CONTROL, HeaderValue, X_CONTENT_TYPE_OPTIONS};
 use laravel::http::{IntoResponse, Json, Redirect, Request, Response, StatusCode};
@@ -47,6 +48,7 @@ use stoke_core::store::{ContentGraph, StoreError, UpsertEntryInput};
 use stoke_media::preset_url;
 
 use crate::compat::inertia::{FieldError, render_cp, to_invalid_input};
+use crate::events::EntrySaved;
 use crate::http::handlers::cp::shared::{
     ACTIVE_SITE_SESSION_KEY, extract_site_domain, initials_for_name, project_shared_user,
 };
@@ -1931,6 +1933,35 @@ pub(crate) async fn record_cp_audit(
     .await;
 }
 
+/// Dispatches an immediate `EntrySaved` broadcast over `private-cp.collection.{handle}` (`T5.1`).
+///
+/// Best-effort: flat-file writes remain authoritative even if the Reverb server is disabled or
+/// temporarily unreachable, and `.to_others()` excludes the initiating browser tab when a valid
+/// `X-Socket-ID` header is attached.
+async fn broadcast_entry_saved(saved: &Entry, title: &str) {
+    let event = EntrySaved {
+        handle: saved.collection.clone(),
+        entry_id: saved.id.clone(),
+        site: saved.site.clone(),
+        slug: saved.slug.clone(),
+        title: title.to_owned(),
+        status: status_slug(saved.status).to_owned(),
+        etag: saved.content_hash.clone(),
+        updated_by: saved.updated_by.clone(),
+        updated_at: saved.updated_at.to_rfc3339(),
+    };
+
+    if let Err(err) = broadcast::event(event).to_others().await {
+        tracing::warn!(
+            target: "stoke::broadcast",
+            collection = %saved.collection,
+            entry_id = %saved.id,
+            error = %err,
+            "failed to broadcast EntrySaved event"
+        );
+    }
+}
+
 // ============================================================================
 // HTTP Handlers
 // ============================================================================
@@ -2737,6 +2768,7 @@ pub async fn store(
         Some(saved.content_hash.clone()),
     )
     .await;
+    broadcast_entry_saved(&saved, &title).await;
 
     let updated_graph = state.content_store.load();
     if wants_json_api(&request) {
@@ -3007,6 +3039,7 @@ pub async fn update(
         Some(saved.content_hash.clone()),
     )
     .await;
+    broadcast_entry_saved(&saved, &title).await;
 
     let updated_graph = state.content_store.load();
     let summary = build_element_summary(&updated_graph, &saved, cp_prefix);

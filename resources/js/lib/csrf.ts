@@ -33,23 +33,33 @@ export function readCsrfToken(): { xsrfCookie: string | null; metaToken: string 
 }
 
 /**
+ * Builds Laravel CSRF request headers, preferring the live `XSRF-TOKEN` cookie (`X-XSRF-TOKEN`)
+ * over the initial HTML `<meta name="csrf-token">` tag (`X-CSRF-TOKEN`).
+ *
+ * `PreventRequestForgery` evaluates `X-CSRF-TOKEN` before `X-XSRF-TOKEN`, so sending both headers
+ * simultaneously would fail with `419` after a session token rotation (e.g., login or setup)
+ * without a full document reload.
+ */
+export function buildCsrfHeaders(): Record<string, string> {
+    const { xsrfCookie, metaToken } = readCsrfToken();
+    if (xsrfCookie) {
+        return { 'X-XSRF-TOKEN': xsrfCookie };
+    }
+    if (metaToken) {
+        return { 'X-CSRF-TOKEN': metaToken };
+    }
+    return {};
+}
+
+/**
  * Builds standard JSON request headers carrying Laravel CSRF protection headers.
  */
 export function buildJsonHeaders(extra: Record<string, string> = {}): Record<string, string> {
-    const headers: Record<string, string> = {
+    return {
         Accept: 'application/json',
         'Content-Type': 'application/json',
         'X-Requested-With': 'XMLHttpRequest',
+        ...buildCsrfHeaders(),
         ...extra,
     };
-
-    const { xsrfCookie, metaToken } = readCsrfToken();
-    if (xsrfCookie) {
-        headers['X-XSRF-TOKEN'] = xsrfCookie;
-    }
-    if (metaToken) {
-        headers['X-CSRF-TOKEN'] = metaToken;
-    }
-
-    return headers;
 }

@@ -210,11 +210,14 @@ pub fn verify_preview_overlay_token<'a>(
 pub fn register_preview_overlay(state: &AppState, entry: Entry, ttl: Duration) -> String {
     let token_id = ulid::Ulid::new().to_string();
     let expires_at = Utc::now() + ttl;
+    let collection = Some(entry.collection.clone());
     let site = Some(entry.site.clone());
     let uri = entry.uri.as_deref().map(normalize_uri);
 
     state.preview_store.insert(PreviewOverlay {
         token_id: token_id.clone(),
+        owner_user_id: None,
+        collection,
         site,
         uri,
         entry: Some(Arc::new(entry)),

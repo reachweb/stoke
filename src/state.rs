@@ -30,13 +30,37 @@ use crate::http::middleware::html_cache::StaticHtmlCache;
 /// Maximum number of concurrent transient draft preview overlays retained in memory.
 const MAX_PREVIEW_OVERLAYS: usize = 1024;
 
+/// Maximum byte length for an opaque preview channel token ID (kept well below Reverb's
+/// `164`-char wire channel cap when prefixed with `private-cp.preview.`).
+pub const MAX_PREVIEW_CHANNEL_TOKEN_LEN: usize = 128;
+
+/// Validates that `token_id` is a safe, dot-free preview channel token (`[A-Za-z0-9_-]{1,128}`).
+///
+/// Rejects dots (which break `laravel-rust`'s dot-segmented channel matching), whitespace,
+/// control characters, and empty/oversized strings.
+#[must_use]
+pub fn is_valid_preview_channel_token(token_id: &str) -> bool {
+    !token_id.is_empty()
+        && token_id.len() <= MAX_PREVIEW_CHANNEL_TOKEN_LEN
+        && token_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
 /// Transient in-memory draft preview overlay stored in [`PreviewOverlayStore`].
 ///
 /// Never touches disk or mutates the live `ArcSwap<ContentGraph>` inside [`ContentStore`].
 #[derive(Debug, Clone)]
 pub struct PreviewOverlay {
-    /// Unique preview session token identifier.
+    /// Unique dot-free preview session token identifier (typically a 26-char ULID).
     pub token_id: String,
+    /// Authenticated Control Panel user ID who minted this preview session, if any.
+    ///
+    /// Private Reverb channel `cp.preview.{token}` requires `owner_user_id == Some(user.id)` so
+    /// no other user can subscribe to another editor's transient draft preview.
+    pub owner_user_id: Option<i64>,
+    /// Optional collection handle associated with this preview session (for live RBAC re-checks).
+    pub collection: Option<String>,
     /// Optional site handle scope (defaults to the overlay entry's site when present).
     pub site: Option<String>,
     /// Optional normalized URI this preview token authorizes.
@@ -58,6 +82,34 @@ impl PreviewOverlayStore {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Mints a new dot-free ULID preview session bound to `owner_user_id` and stores it until
+    /// `Utc::now() + ttl`, returning the opaque `token_id` safe for `private-cp.preview.{token}`.
+    #[must_use]
+    pub fn mint_cp_session(
+        &self,
+        owner_user_id: i64,
+        collection: Option<String>,
+        site: Option<String>,
+        uri: Option<String>,
+        entry: Option<Arc<Entry>>,
+        ttl: chrono::Duration,
+    ) -> String {
+        let token_id = ulid::Ulid::new().to_string();
+        let effective_collection = collection
+            .or_else(|| entry.as_ref().map(|item| item.collection.clone()));
+        let effective_site = site.or_else(|| entry.as_ref().map(|item| item.site.clone()));
+        self.insert(PreviewOverlay {
+            token_id: token_id.clone(),
+            owner_user_id: Some(owner_user_id),
+            collection: effective_collection,
+            site: effective_site,
+            uri,
+            entry,
+            expires_at: Utc::now() + ttl,
+        });
+        token_id
     }
 
     /// Inserts or replaces a transient preview overlay, pruning expired records and bounding memory.
@@ -91,6 +143,25 @@ impl PreviewOverlayStore {
             .get(token_id)
             .filter(|overlay| overlay.expires_at > now)
             .cloned()
+    }
+
+    /// Looks up a non-expired [`PreviewOverlay`] only if `token_id` is syntactically valid and
+    /// explicitly owned by `user_id` (`overlay.owner_user_id == Some(user_id)`).
+    ///
+    /// Fails closed on malformed tokens, expired overlays, unowned public preview tokens, or
+    /// overlays owned by any other user.
+    #[must_use]
+    pub fn authorize_owner(
+        &self,
+        token_id: &str,
+        user_id: i64,
+        now: DateTime<Utc>,
+    ) -> Option<PreviewOverlay> {
+        if !is_valid_preview_channel_token(token_id) {
+            return None;
+        }
+        self.get(token_id, now)
+            .filter(|overlay| overlay.owner_user_id == Some(user_id))
     }
 
     /// Removes and returns a stored preview overlay by `token_id`.

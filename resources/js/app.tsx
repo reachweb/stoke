@@ -1,6 +1,6 @@
 import { StrictMode, type CSSProperties } from 'react';
 import { createRoot } from 'react-dom/client';
-import { createInertiaApp, router, type ResolvedComponent } from '@inertiajs/react';
+import { createInertiaApp, router, socketId, type ResolvedComponent } from '@inertiajs/react';
 import { AlertCircle, AlertTriangle, CheckCircle2, Info } from 'lucide-react';
 import { Toaster } from 'sonner';
 import { TooltipProvider } from '@/components/ui/tooltip';
@@ -11,7 +11,14 @@ import {
     subscribeTheme,
     useTheme,
 } from '@/hooks/useTheme';
-import type { SharedBrand } from '@/types/inertia';
+import {
+    configureRealtime,
+    createStokeLiveOptions,
+    disconnectRealtime,
+    getRealtimeSocketId,
+    readInitialReverbConfigFromDom,
+} from '@/lib/echo';
+import type { SharedBrand, SharedReverbConfig } from '@/types/inertia';
 
 const TOASTER_STYLE = {
     '--normal-bg': 'var(--bg-elevated)',
@@ -100,21 +107,28 @@ async function resolvePage(name: string): Promise<ResolvedComponent> {
 
 if (typeof document !== 'undefined') {
     applyThemeToDocument(getTheme());
+    configureRealtime(readInitialReverbConfigFromDom());
+    socketId.resolveUsing(() => getRealtimeSocketId());
+
     const stopThemeSync = subscribeTheme(() => {});
     const stopBrandSync = router.on('navigate', (event) => {
         const brand = event.detail.page.props.brand as SharedBrand | undefined;
         applyBrandAccent(brand?.accentHex);
+        const reverb = event.detail.page.props.reverb as SharedReverbConfig | undefined;
+        configureRealtime(reverb);
     });
 
     import.meta.hot?.dispose(() => {
         stopThemeSync();
         stopBrandSync();
+        disconnectRealtime();
     });
 
     const nonce = getCspNonce();
 
     createInertiaApp({
         nonce,
+        live: createStokeLiveOptions(),
         title: (title, page) => {
             const pageBrand = page?.props?.brand as SharedBrand | undefined;
             const appName = resolveBrandName(pageBrand);
@@ -124,6 +138,8 @@ if (typeof document !== 'undefined') {
         setup({ el, App, props }) {
             const initialBrand = props.initialPage.props.brand as SharedBrand | undefined;
             applyBrandAccent(initialBrand?.accentHex);
+            const initialReverb = props.initialPage.props.reverb as SharedReverbConfig | undefined;
+            configureRealtime(initialReverb);
 
             createRoot(el).render(
                 <StrictMode>

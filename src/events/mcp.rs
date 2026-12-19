@@ -1,4 +1,4 @@
-//! Real-time MCP audit broadcast event for the Control Panel AI/MCP Inbox (`T3.5`).
+//! Real-time MCP audit & editorial review broadcast events for the Control Panel AI/MCP Inbox (`T3.5`, `T5.1`).
 
 use laravel::event::Event;
 use stoke_mcp::McpInboxEvent;
@@ -43,4 +43,33 @@ impl From<McpInboxEvent> for McpActionLogged {
             created_at: event.created_at.to_rfc3339(),
         }
     }
+}
+
+/// Broadcast immediately over private Reverb channel `cp.ai.inbox` whenever an editorial or
+/// AI-authored draft review is submitted, approved, rejected, or cancelled.
+#[derive(Debug, Clone, Event)]
+#[event(broadcast(
+    private = "cp.ai.inbox",
+    name = "editorial.review.updated",
+    immediately,
+))]
+pub struct EditorialReviewUpdated {
+    /// Primary key of the `editorial_reviews` record.
+    #[event(rename = "reviewId")]
+    pub review_id: i64,
+    /// Target entry ULID.
+    #[event(rename = "entryId")]
+    pub entry_id: String,
+    /// Collection handle containing the reviewed entry.
+    pub collection: String,
+    /// Site handle containing the reviewed entry.
+    pub site: String,
+    /// Review lifecycle state (`"in_review"`, `"approved"`, `"rejected"`, `"cancelled"`).
+    pub status: String,
+    /// Authenticated reviewer user ID once decided, or `None` while pending.
+    #[event(rename = "reviewerId")]
+    pub reviewer_id: Option<i64>,
+    /// RFC 3339 UTC timestamp of the review update.
+    #[event(rename = "updatedAt")]
+    pub updated_at: String,
 }

@@ -81,6 +81,17 @@ export interface SharedFlash {
     [key: string]: unknown;
 }
 
+export interface SharedReverbConfig {
+    enabled: boolean;
+    key: string | null;
+    wsHost: string | null;
+    wsPort: number | null;
+    wssPort: number | null;
+    wsPath: string;
+    forceTls: boolean;
+    authEndpoint: string;
+}
+
 export interface SharedPageProps {
     brand: SharedBrand;
     auth: SharedAuth;
@@ -89,6 +100,7 @@ export interface SharedPageProps {
     activeSite: SharedSite;
     flash: SharedFlash;
     aiPendingCount: number;
+    reverb?: SharedReverbConfig;
     errors: Record<string, string>;
     [key: string]: unknown;
 }

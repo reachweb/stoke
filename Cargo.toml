@@ -145,6 +145,10 @@ path = "tests/integration/cp_assets.rs"
 name = "cp_blueprints_globals"
 path = "tests/integration/cp_blueprints_globals.rs"
 
+[[test]]
+name = "channels_auth"
+path = "tests/integration/channels_auth.rs"
+
 [dependencies]
 base64.workspace = true
 blake3.workspace = true

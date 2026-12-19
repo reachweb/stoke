@@ -1,4 +1,4 @@
-//! Shared Control Panel Inertia v3 props builder (`T4.3`).
+//! Shared Control Panel Inertia v3 props builder (`T4.3`, `T5.1`).
 //!
 //! Shares strictly typed global props across every `/cp/*` request without ever using
 //! Inertia's reserved `head` prop name:
@@ -8,7 +8,9 @@
 //! - `sites` & `activeSite`
 //! - `flash` (`success`, `error`, `info`, `warning`, `toast`)
 //! - `aiPendingCount`
+//! - `reverb` (public browser WebSocket config; NEVER includes `REVERB_APP_SECRET` or `REVERB_APP_ID`)
 
+use laravel::config::broadcasting::{Broadcasting, ConnectionConfig};
 use laravel::http::Request;
 use laravel::inertia::{Props, props};
 use serde::Serialize;
@@ -146,6 +148,103 @@ pub struct SharedFlash {
     pub warning: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub toast: Option<Value>,
+}
+
+/// Public browser-safe Laravel Reverb WebSocket configuration shared as `props.reverb` (`T5.1`).
+///
+/// Strictly omits `REVERB_APP_SECRET` and `REVERB_APP_ID`. Always emitted with `enabled: false`
+/// for unauthenticated guests and whenever `BROADCAST_CONNECTION` is not a valid Reverb driver
+/// so the browser degrades cleanly to HTTP polling without attempting dead WebSocket connections.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedReverbConfig {
+    pub enabled: bool,
+    pub key: Option<String>,
+    pub ws_host: Option<String>,
+    pub ws_port: Option<u16>,
+    pub wss_port: Option<u16>,
+    pub ws_path: String,
+    pub force_tls: bool,
+    pub auth_endpoint: String,
+}
+
+impl SharedReverbConfig {
+    /// Disabled Reverb configuration prompting the browser client to degrade to HTTP polling.
+    #[must_use]
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            key: None,
+            ws_host: None,
+            ws_port: None,
+            wss_port: None,
+            ws_path: String::new(),
+            force_tls: false,
+            auth_endpoint: "/broadcasting/auth".to_owned(),
+        }
+    }
+
+    /// Derives browser-safe Reverb connection parameters from the application's broadcasting and
+    /// Reverb server configuration. Never reads or exposes `REVERB_APP_SECRET` or `REVERB_APP_ID`.
+    #[must_use]
+    pub fn from_broadcasting(
+        broadcasting: &Broadcasting,
+        server_path: &str,
+        authenticated: bool,
+    ) -> Self {
+        if !authenticated {
+            return Self::disabled();
+        }
+
+        let Some(ConnectionConfig::Reverb(settings)) =
+            broadcasting.connections.get(&broadcasting.default)
+        else {
+            return Self::disabled();
+        };
+
+        let key = settings.key.trim();
+        if key.is_empty() || settings.secret.trim().is_empty() {
+            return Self::disabled();
+        }
+
+        let Ok(parsed) = Url::parse(settings.endpoint.trim()) else {
+            return Self::disabled();
+        };
+        if !matches!(parsed.scheme(), "http" | "https")
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return Self::disabled();
+        }
+        let Some(host) = parsed.host_str() else {
+            return Self::disabled();
+        };
+        if host.is_empty() {
+            return Self::disabled();
+        }
+
+        let force_tls = parsed.scheme() == "https";
+        let port = parsed
+            .port_or_known_default()
+            .unwrap_or(if force_tls { 443 } else { 8080 });
+        let trimmed_path = server_path.trim().trim_matches('/');
+        let ws_path = if trimmed_path.is_empty() {
+            String::new()
+        } else {
+            format!("/{trimmed_path}")
+        };
+
+        Self {
+            enabled: true,
+            key: Some(key.to_owned()),
+            ws_host: Some(host.to_owned()),
+            ws_port: Some(port),
+            wss_port: Some(port),
+            ws_path,
+            force_tls,
+            auth_endpoint: "/broadcasting/auth".to_owned(),
+        }
+    }
 }
 
 /// Computes deterministic 1–2 character initials from a display name.
@@ -339,6 +438,13 @@ pub async fn build_shared_props(request: &Request) -> laravel::Result<Props> {
         0
     };
 
+    let app_config = laravel::config();
+    let reverb = SharedReverbConfig::from_broadcasting(
+        &app_config.broadcasting,
+        &app_config.reverb.path,
+        auth.user.is_some(),
+    );
+
     Ok(props! {
         brand,
         auth,
@@ -347,6 +453,7 @@ pub async fn build_shared_props(request: &Request) -> laravel::Result<Props> {
         activeSite => active_site,
         flash,
         aiPendingCount => ai_pending_count,
+        reverb,
     })
 }
 
@@ -452,5 +559,102 @@ async fn build_shared_nav(config: &StokeConfig, active_site: &str) -> SharedNav 
         navigations_count,
         assets_count,
         git,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use laravel::config::broadcasting::Reverb;
+
+    #[test]
+    fn reverb_config_is_disabled_for_unauthenticated_guests() {
+        let mut broadcasting = Broadcasting::default();
+        broadcasting.add_connection(
+            "reverb",
+            Reverb::new("stoke-app-id", "stoke-public-key", "super-secret-value")
+                .endpoint("http://127.0.0.1:8080"),
+        );
+        broadcasting.default = "reverb".into();
+
+        let cfg = SharedReverbConfig::from_broadcasting(&broadcasting, "", false);
+        assert!(!cfg.enabled);
+        assert!(cfg.key.is_none());
+        assert!(cfg.ws_host.is_none());
+
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        assert!(!json.contains("super-secret-value"));
+        assert!(!json.contains("stoke-app-id"));
+        assert!(!json.contains("stoke-public-key"));
+    }
+
+    #[test]
+    fn reverb_config_is_disabled_for_discard_and_log_drivers() {
+        let mut broadcasting = Broadcasting::default();
+        broadcasting.add_connection(
+            "reverb",
+            Reverb::new("stoke-app-id", "stoke-public-key", "super-secret-value"),
+        );
+
+        broadcasting.default = "discard".into();
+        assert!(!SharedReverbConfig::from_broadcasting(&broadcasting, "", true).enabled);
+
+        broadcasting.default = "log".into();
+        assert!(!SharedReverbConfig::from_broadcasting(&broadcasting, "", true).enabled);
+    }
+
+    #[test]
+    fn reverb_config_emits_public_fields_and_never_exposes_secret_or_app_id() {
+        let mut broadcasting = Broadcasting::default();
+        broadcasting.add_connection(
+            "reverb",
+            Reverb::new("stoke-private-app-id", "stoke-public-key", "reverb-top-secret-999")
+                .endpoint("https://ws.fieldnotes.test:9443"),
+        );
+        broadcasting.default = "reverb".into();
+
+        let cfg = SharedReverbConfig::from_broadcasting(&broadcasting, "/reverb/", true);
+        assert!(cfg.enabled);
+        assert_eq!(cfg.key.as_deref(), Some("stoke-public-key"));
+        assert_eq!(cfg.ws_host.as_deref(), Some("ws.fieldnotes.test"));
+        assert_eq!(cfg.ws_port, Some(9443));
+        assert_eq!(cfg.wss_port, Some(9443));
+        assert_eq!(cfg.ws_path, "/reverb");
+        assert!(cfg.force_tls);
+        assert_eq!(cfg.auth_endpoint, "/broadcasting/auth");
+
+        let serialized = serde_json::to_string(&cfg).expect("serialize");
+        assert!(!serialized.contains("reverb-top-secret-999"));
+        assert!(!serialized.contains("stoke-private-app-id"));
+        assert!(!serialized.contains("secret"));
+        assert!(!serialized.contains("appId"));
+    }
+
+    #[test]
+    fn reverb_config_handles_ipv6_and_rejects_incomplete_or_credentialed_endpoints() {
+        let mut broadcasting = Broadcasting::default();
+        broadcasting.add_connection(
+            "reverb",
+            Reverb::new("app-1", "pub-key", "sec-1").endpoint("http://[::1]:8080"),
+        );
+        broadcasting.default = "reverb".into();
+
+        let ipv6 = SharedReverbConfig::from_broadcasting(&broadcasting, "", true);
+        assert!(ipv6.enabled);
+        assert_eq!(ipv6.ws_host.as_deref(), Some("[::1]"));
+        assert_eq!(ipv6.ws_port, Some(8080));
+        assert!(!ipv6.force_tls);
+
+        broadcasting.add_connection(
+            "reverb",
+            Reverb::new("app-1", "pub-key", "").endpoint("http://localhost:8080"),
+        );
+        assert!(!SharedReverbConfig::from_broadcasting(&broadcasting, "", true).enabled);
+
+        broadcasting.add_connection(
+            "reverb",
+            Reverb::new("app-1", "pub-key", "sec-1").endpoint("http://user:pass@localhost:8080"),
+        );
+        assert!(!SharedReverbConfig::from_broadcasting(&broadcasting, "", true).enabled);
     }
 }

@@ -14,7 +14,7 @@ use stoke_mcp::{
 use tokio::sync::OnceCell;
 
 use crate::compat::workflow::chrono_to_jiff;
-use crate::events::McpActionLogged;
+use crate::events::{EditorialReviewUpdated, McpActionLogged};
 use crate::http::middleware::mcp_auth::McpAuthState;
 use crate::models::{AuditLog, EditorialReview};
 use crate::state::AppState;
@@ -147,6 +147,27 @@ impl EditorialReviewSink for SqlEditorialReviewSink {
                 })
                 .await
                 .map_err(|err| format!("failed to persist editorial_reviews row: {err}"))?;
+
+                let updated_at = crate::compat::workflow::jiff_to_chrono(row.updated_at)
+                    .unwrap_or_else(|_| chrono::Utc::now())
+                    .to_rfc3339();
+                let review_event = EditorialReviewUpdated {
+                    review_id: row.id,
+                    entry_id: row.entry_id.clone(),
+                    collection: row.collection.clone(),
+                    site: row.site.clone(),
+                    status: row.status.clone(),
+                    reviewer_id: row.reviewer_id,
+                    updated_at,
+                };
+                if let Err(err) = laravel::event::dispatch(review_event).await {
+                    tracing::warn!(
+                        target: "stoke::broadcast",
+                        review_id = row.id,
+                        error = %err,
+                        "failed to broadcast EditorialReviewUpdated event (continuing)"
+                    );
+                }
 
                 Ok(EditorialReviewReceipt {
                     review_id: Some(row.id),
