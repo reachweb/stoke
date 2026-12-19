@@ -44,7 +44,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy workspace manifests, build script, source crates, embedded migrations, brand favicon,
-# embedded `.agents/skills/*/SKILL.md`, and test/bench target stubs referenced in Cargo.toml.
+# embedded `.agents/skills/*/SKILL.md`, test/bench target stubs referenced in Cargo.toml,
+# and compiled Control Panel assets so `build.rs` embeds them directly into `stoke`.
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY crates ./crates
 COPY src ./src
@@ -54,6 +55,7 @@ COPY resources/views ./resources/views
 COPY .agents/skills ./.agents/skills
 COPY tests ./tests
 COPY benches ./benches
+COPY --from=frontend-builder /app/public/build ./public/build
 
 # Size-optimized stripped release build for minimal container footprint (zero effect on local dev builds).
 ENV CARGO_PROFILE_RELEASE_LTO=thin \

@@ -1,5 +1,9 @@
 # Stoke
 
+[![CI](https://github.com/reachweb/stoke/actions/workflows/ci.yml/badge.svg)](https://github.com/reachweb/stoke/actions/workflows/ci.yml)
+[![Release](https://github.com/reachweb/stoke/actions/workflows/release.yml/badge.svg)](https://github.com/reachweb/stoke/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](Cargo.toml)
+
 **Content as code. Editing as craft.**
 
 The flat-file CMS that agents and editors both understand — shipped as a single compiled Rust binary built on [`laravel-rust`](https://github.com/laravel/rust-framework) (`v0.1.5`, public beta).
@@ -20,16 +24,37 @@ Stoke gives developers, editors, and coding agents one content system with plain
 
 ## 5-Minute Quickstart
 
-### Prerequisites
+### Option A: Install Prebuilt Binary (GitHub Releases)
 
-- **Rust** `1.99+` (Edition `2024`)
-- **Node.js** `22+` and `npm` (for building the Control Panel frontend)
-
-### Build & Initialize a Site
+Tagged releases publish self-contained, stripped `stoke` binaries (with the compiled Control Panel embedded) for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin`, alongside multi-arch GHCR container images (`ghcr.io/reachweb/stoke`).
 
 ```bash
-# 1. Clone and build frontend + binary
-git clone <repo-url> stoke && cd stoke
+VERSION="v0.1.0"
+TARGET="aarch64-apple-darwin" # or x86_64-unknown-linux-gnu / aarch64-unknown-linux-gnu
+
+# 1. Download, verify SHA-256 checksum, and install the binary
+curl -fsSLO "https://github.com/reachweb/stoke/releases/download/${VERSION}/stoke-${VERSION}-${TARGET}.tar.gz"
+curl -fsSLO "https://github.com/reachweb/stoke/releases/download/${VERSION}/SHA256SUMS.txt"
+grep "stoke-${VERSION}-${TARGET}.tar.gz" SHA256SUMS.txt | shasum -a 256 -c - # Linux: sha256sum -c -
+tar -xzf "stoke-${VERSION}-${TARGET}.tar.gz"
+install -m 755 "stoke-${VERSION}-${TARGET}/stoke" /usr/local/bin/stoke
+
+# 2. Initialize a new workspace (presets: minimal, editorial, agency) and start serving
+mkdir -p my-site && cd my-site
+stoke init --name "Fieldnotes" --preset editorial
+cp "../stoke-${VERSION}-${TARGET}/.env.example" .env
+stoke key:generate
+stoke migrate --force
+stoke serve
+```
+
+### Option B: Build from Source
+
+Requires **Rust** `1.99+` (Edition `2024`) and **Node.js** `22+` (`npm`).
+
+```bash
+# 1. Clone and build frontend + self-contained binary
+git clone https://github.com/reachweb/stoke.git stoke && cd stoke
 npm ci && npm run build
 cargo build --release --bin stoke
 

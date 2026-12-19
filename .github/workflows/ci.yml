@@ -1,0 +1,184 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend:
+    name: Frontend (TypeScript, Vitest & Vite)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck Control Panel
+        run: npm run typecheck
+
+      - name: Run frontend unit tests
+        run: npm test
+
+      - name: Build Control Panel Vite bundle
+        run: npm run build
+
+      - name: Verify Vite build manifest
+        run: test -f public/build/manifest.json && test -d public/build/assets
+
+      - name: Upload built Control Panel assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: cp-frontend-build
+          path: public/build
+          retention-days: 1
+          if-no-files-found: error
+
+  rust:
+    name: Rust (Clippy, Tests & Zero-to-Site)
+    runs-on: ubuntu-latest
+    needs:
+      - frontend
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built Control Panel assets
+        uses: actions/download-artifact@v4
+        with:
+          name: cp-frontend-build
+          path: public/build
+
+      - name: Verify embedded Control Panel assets
+        run: test -f public/build/manifest.json && test -d public/build/assets
+
+      - name: Install nasm for ravif SIMD assembly
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm
+
+      - name: Setup Rust stable toolchain (1.99+)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Print Rust toolchain versions
+        run: rustc --version && cargo --version
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy across workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace unit and integration tests
+        run: cargo test --workspace
+
+      - name: Run Zero-to-Site MCP benchmark (R6.1 scorecard)
+        id: zero_to_site
+        env:
+          STOKE_BENCHMARK_OUT: target/benchmark/zero-to-site-scorecard.json
+        run: cargo test --test zero_to_site -- --nocapture
+
+      - name: Publish Zero-to-Site scorecard summary
+        if: steps.zero_to_site.outcome == 'success' || steps.zero_to_site.outcome == 'failure'
+        run: |
+          if [ -f target/benchmark/zero-to-site-scorecard.json ]; then
+            python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          import pathlib
+
+          data = json.loads(
+              pathlib.Path("target/benchmark/zero-to-site-scorecard.json").read_text(encoding="utf-8")
+          )
+          status = "PASS" if data.get("passed") else "FAIL"
+          print(f"### Zero-to-Site MCP Agent Benchmark ({status})\n")
+          print("| Check | Actual | Threshold | Status |")
+          print("| :--- | :--- | :--- | :---: |")
+          for check in data.get("checks", []):
+              mark = "PASS" if check.get("passed") else "FAIL"
+              unit = f" {check['unit']}" if check.get("unit") else ""
+              print(f"| {check['label']} | `{check['actual']}{unit}` | `{check['threshold']}` | {mark} |")
+          PY
+          fi
+
+      - name: Upload R6.1 Zero-to-Site JSON scorecard
+        if: steps.zero_to_site.outcome == 'success' || steps.zero_to_site.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: zero-to-site-scorecard
+          path: target/benchmark/zero-to-site-scorecard.json
+          retention-days: 14
+          if-no-files-found: warn
+
+  docker:
+    name: Docker & Compose Validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate docker-compose.yml (default & optional profiles)
+        run: |
+          APP_KEY="base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" \
+            docker compose config --quiet
+
+          APP_KEY="base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" \
+          REVERB_APP_ID="ci-app" \
+          REVERB_APP_KEY="ci-key" \
+          REVERB_APP_SECRET="ci-secret" \
+          POSTGRES_PASSWORD="ci-password" \
+            docker compose --profile reverb --profile postgres config --quiet
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Docker runtime target
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          target: runtime
+          load: true
+          push: false
+          tags: stoke-cms:ci-runtime
+          cache-from: type=gha,scope=docker-ci
+          cache-to: type=gha,mode=max,scope=docker-ci
+
+      - name: Build Docker runtime-distroless target
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          target: runtime-distroless
+          load: true
+          push: false
+          tags: stoke-cms:ci-distroless
+          cache-from: type=gha,scope=docker-ci
+          cache-to: type=gha,mode=max,scope=docker-ci
+
+      - name: Smoke test built container images
+        run: |
+          docker run --rm stoke-cms:ci-runtime --help >/dev/null
+          docker run --rm stoke-cms:ci-distroless --help >/dev/null

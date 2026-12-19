@@ -2,7 +2,7 @@
 
 > **Framework status:** Stoke runs on `laravel-rust` `v0.1.5` (public beta). Test upgrades against `cargo test --workspace` and your staging environment before rolling out changes.
 
-Stoke ships as a single compiled Rust binary (`stoke`) paired with prebuilt Control Panel assets (`public/build/`). Because content lives in plain Markdown/YAML files and operational state lives in SQLite or PostgreSQL, you can deploy Stoke in four shapes:
+Stoke ships as a single compiled Rust binary (`stoke`) with the compiled Control Panel (`public/build/`) and root Inertia shell embedded at build time (while still allowing on-disk `public/build/` or `resources/views/app.html` overrides when desired). Because content lives in plain Markdown/YAML files and operational state lives in SQLite or PostgreSQL, you can deploy Stoke in four shapes:
 
 1. **Single-binary Linux VPS** (`systemd` + Caddy or Nginx + SQLite WAL)
 2. **Docker / Docker Compose** (`Dockerfile` + `docker-compose.yml` + optional Reverb & Postgres)
@@ -38,10 +38,27 @@ Never commit `.env` or bake secrets into container images. Stoke fails closed ou
 
 ## 2. Single-Binary VPS Deployment (`systemd` + Reverse Proxy)
 
-### Build Release Artifacts
+### Option A: Download a Prebuilt Release Binary (Recommended)
+
+Tagged releases publish stripped, self-contained tarballs (`stoke-<tag>-<target>.tar.gz`) plus `SHA256SUMS.txt` on [GitHub Releases](https://github.com/reachweb/stoke/releases) for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin`. Each binary embeds the compiled Vite Control Panel bundle (`public/build/`) and `resources/views/app.html` shell so no separate frontend asset sync is required.
 
 ```bash
-# Build Control Panel assets (outputs public/build/)
+VERSION="v0.1.0"
+TARGET="x86_64-unknown-linux-gnu" # or aarch64-unknown-linux-gnu
+
+curl -fsSLO "https://github.com/reachweb/stoke/releases/download/${VERSION}/stoke-${VERSION}-${TARGET}.tar.gz"
+curl -fsSLO "https://github.com/reachweb/stoke/releases/download/${VERSION}/SHA256SUMS.txt"
+grep "stoke-${VERSION}-${TARGET}.tar.gz" SHA256SUMS.txt | sha256sum -c -
+tar -xzf "stoke-${VERSION}-${TARGET}.tar.gz"
+
+sudo install -d -o stoke -g stoke /srv/stoke/bin
+sudo install -m 755 -o stoke -g stoke "stoke-${VERSION}-${TARGET}/stoke" /srv/stoke/bin/stoke
+```
+
+### Option B: Build Release Artifacts from Source
+
+```bash
+# Build Control Panel assets first so `build.rs` embeds `public/build/` into `stoke`
 npm ci && npm run build
 
 # Build stripped release binary (outputs target/release/stoke)
@@ -53,15 +70,15 @@ strip target/release/stoke
 
 ```text
 /srv/stoke/
-├── bin/stoke                  # Release binary (chmod 755)
+├── bin/stoke                  # Self-contained release binary (chmod 755)
 ├── config/stoke.yaml          # Brand, sites, media presets, cache, MCP policy
 ├── blueprints/                # Git-tracked YAML Blueprints
 ├── fieldsets/                 # Git-tracked reusable Fieldsets
 ├── blocks/                    # Git-tracked global Block schemas
 ├── content/                   # Git-tracked Markdown/YAML content
 ├── templates/                 # Git-tracked Zero-JS MiniJinja templates
-├── resources/views/app.html   # Root view for Inertia Control Panel
-├── public/build/              # Built Vite CP assets + manifest
+├── resources/views/app.html   # Optional override (embedded in release binary)
+├── public/build/              # Optional override (embedded in release binary)
 ├── storage/
 │   ├── app/public/assets/     # Uploaded media + .meta/*.yaml sidecars
 │   ├── cache/images/          # Content-addressed BLAKE3 image derivatives
@@ -224,6 +241,36 @@ sqlite3 /srv/stoke/storage/stoke.sqlite ".backup '/var/backups/stoke/stoke-$(dat
 ---
 
 ## 3. Docker & Docker Compose Deployment
+
+### Prebuilt Multi-Arch Container Images (GHCR)
+
+Every tagged release publishes multi-architecture (`linux/amd64` and `linux/arm64`) images to GitHub Container Registry (`ghcr.io/reachweb/stoke`) directly from [`Dockerfile`](../Dockerfile), with Control Panel assets both served from `/app/public/build` and embedded inside `/usr/local/bin/stoke`:
+
+- **Default slim runtime (`runtime`)**: `ghcr.io/reachweb/stoke:0.1.0`, `ghcr.io/reachweb/stoke:0.1`, `ghcr.io/reachweb/stoke:latest`
+- **Distroless runtime (`runtime-distroless`)**: `ghcr.io/reachweb/stoke:0.1.0-distroless`, `ghcr.io/reachweb/stoke:0.1-distroless`, `ghcr.io/reachweb/stoke:distroless`
+
+```bash
+# Pull the slim runtime (or :0.1.0-distroless for distroless)
+docker pull ghcr.io/reachweb/stoke:0.1.0
+
+# Run migrations and start Stoke against your site directory
+docker run --rm --env-file .env \
+  -v "$(pwd)/storage:/app/storage" \
+  ghcr.io/reachweb/stoke:0.1.0 migrate --force
+
+docker run -d --name stoke --restart unless-stopped --env-file .env \
+  -p 8000:8000 \
+  -v "$(pwd)/config:/app/config" \
+  -v "$(pwd)/blueprints:/app/blueprints" \
+  -v "$(pwd)/fieldsets:/app/fieldsets" \
+  -v "$(pwd)/blocks:/app/blocks" \
+  -v "$(pwd)/content:/app/content" \
+  -v "$(pwd)/templates:/app/templates" \
+  -v "$(pwd)/storage:/app/storage" \
+  ghcr.io/reachweb/stoke:0.1.0
+```
+
+To use the prebuilt GHCR image with `docker-compose.yml` instead of building locally, replace `image: stoke-cms:local` (or add a `docker-compose.override.yml`) pointing at `ghcr.io/reachweb/stoke:0.1.0` and run `docker compose up -d`.
 
 ### Multi-Stage Image Targets (`Dockerfile`)
 
