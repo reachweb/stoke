@@ -286,7 +286,8 @@ pub async fn resolve(state: Inject<AppState>, request: Request) -> Response {
     }
     let is_head = *method == Method::HEAD;
 
-    let now = Utc::now();
+    let now = crate::compat::workflow::jiff_to_chrono(laravel::now().timestamp())
+        .unwrap_or_else(|_| Utc::now());
     let base_graph = state.content_store.load();
 
     let host = extract_host(&request).to_owned();

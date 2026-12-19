@@ -1,0 +1,836 @@
+//! Durable Editorial Approval & Scheduled Publishing Workflows Integration Tests (`T5.4`).
+//!
+//! Verifies:
+//! 1. `ScheduledPublishWorkflow`: scheduling via `POST /cp/collections/{handle}/entries/{id}/schedule`
+//!    persists an `entry_schedules` row (zero operational keys in the `.md` flat file), sleeps
+//!    durably (`app.travel(...)`), and upon wakeup atomically publishes the entry, appends a
+//!    `Revision`, records an `AuditLog`, invalidates static HTML cache, broadcasts `EntrySaved`,
+//!    and makes the public URL return 200 OK.
+//! 2. Rescheduling rotates `schedule_nonce` and cancels the previous workflow run; replaying a
+//!    stale-nonce run across a simulated restart exits safely with `SkippedStaleNonce` without
+//!    publishing early, while the latest nonce publishes on time.
+//! 3. Reverting to Draft (`POST .../draft`) cancels the active schedule and prevents stale runs
+//!    from publishing.
+//! 4. `EditorialApprovalWorkflow`: submitting for review (`POST .../submit-review`) broadcasts
+//!    `EditorialReviewUpdated` immediately and suspends waiting on the durable typed review token.
+//!    Requesting changes requires feedback (`422` when empty), reverts entry to Draft, records
+//!    feedback in SQL (never in `.md`), and completes the workflow with `ChangesRequested`.
+//!    Approving publishes idempotently (`ApprovedAndPublished`) and rejects duplicate decisions
+//!    with `409 Conflict`.
+//! 5. Fail-closed RBAC: users without `entries.publish` receive `403 Forbidden` on `/publish`,
+//!    `/schedule`, and `/reviews/{id}/decide`; unassigned publishers without `reviews.approve`
+//!    cannot decide another reviewer's review (`403`).
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+
+use app::compat::workflow::{WorkflowController, WorkflowRunStatus, review_token};
+use app::events::{EditorialReviewUpdated, EntrySaved};
+use app::http::middleware::html_cache::CachedHtmlResponse;
+use app::models::{AuditLog, EditorialReview, EntrySchedule, Revision, Role, User};
+use app::state::AppState;
+use app::workflows::{
+    EditorialApprovalOutcome, EditorialApprovalWorkflow, ReviewDecision, ScheduledPublishOutcome,
+    ScheduledPublishWorkflow,
+};
+use chrono::{Duration as ChronoDuration, Utc};
+use laravel::Application;
+use laravel::broadcast;
+use laravel::db;
+use laravel::model::create;
+use laravel::testing::prelude::*;
+use laravel::time::ToSpan;
+use serde_json::{Value, json};
+use stoke_core::schema::EntryStatus;
+use tempfile::TempDir;
+
+const ARTICLE_ID: &str = "01JWFLWART0000000000000001";
+
+fn build_workflows_workspace() -> TempDir {
+    let dir = TempDir::new().expect("temp workspace");
+    let root = dir.path();
+
+    fs::create_dir_all(root.join("config")).unwrap();
+    fs::create_dir_all(root.join("blueprints/collections/articles")).unwrap();
+    fs::create_dir_all(root.join("content/collections/articles")).unwrap();
+    fs::create_dir_all(root.join("templates/articles")).unwrap();
+
+    fs::write(
+        root.join("config/stoke.yaml"),
+        r##"
+brand:
+  name: Stoke
+  accent_hex: "#C84E1D"
+  cp_prefix: /cp
+sites:
+  - handle: default
+    name: Fieldnotes Journal
+    locale: en
+    url_prefix: /
+    url: https://fieldnotes.dev
+    default: true
+"##,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("blueprints/collections/articles/article.yaml"),
+        r#"
+handle: article
+namespace: collections/articles
+title: Article
+sections:
+  main:
+    display: Content
+    placement: main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+      - handle: summary
+        display: Summary
+        type: textarea
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("content/collections/articles/collection.yaml"),
+        "title: Articles\nroute: /articles/{slug}\ntemplate: articles/show\ndefault_blueprint: collections/articles/article\n",
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("templates/articles/show.html"),
+        "<!doctype html><html><body><h1>{{ entry.title }}</h1><p>{{ entry.summary }}</p></body></html>",
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("content/collections/articles/winter-notes.md"),
+        format!(
+            r#"---
+id: {ARTICLE_ID}
+blueprint: collections/articles/article
+title: Winter Notes on Flat Files
+slug: winter-notes
+status: draft
+updated_at: 2026-12-18T10:00:00Z
+summary: Early draft notes.
+---
+Draft body content.
+"#
+        ),
+    )
+    .unwrap();
+
+    dir
+}
+
+fn workflows_app(root: &Path) -> Application {
+    app::app::configure_with_root(root)
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("BROADCAST_CONNECTION", "reverb"),
+            ("REVERB_APP_ID", "stoke-wf-test"),
+            ("REVERB_APP_KEY", "stoke-wf-key"),
+            ("REVERB_APP_SECRET", "stoke-wf-secret"),
+            ("REVERB_HOST", "127.0.0.1"),
+            ("REVERB_PORT", "8080"),
+            ("REVERB_SCHEME", "http"),
+        ])
+        .refresh_database()
+        .create()
+}
+
+async fn assign_role(user: &User, role: &Role) -> laravel::Result<()> {
+    let uid = user.id;
+    let rid = role.id;
+    db::query!("INSERT INTO user_roles (user_id, role_id) VALUES ({uid}, {rid})")
+        .insert()
+        .await?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn scheduled_publish_workflow_sleeps_durably_and_publishes_cleanly() -> laravel::Result<()> {
+    let dir = build_workflows_workspace();
+    let app = workflows_app(dir.path());
+
+    app.scope(async || {
+        let publisher_role = create!(Role {
+            handle: "publisher",
+            title: "Publisher",
+            permissions: json!(["entries.view", "entries.edit", "entries.publish"]),
+        })
+        .await?;
+        let publisher = create!(User {
+            name: "Elena Vance",
+            email: "elena@fieldnotes.dev",
+            password: "password-secret-123",
+        })
+        .await?;
+        assign_role(&publisher, &publisher_role).await?;
+
+        let broadcasts = broadcast::fake();
+
+        // Prime static HTML cache so we can verify invalidation upon scheduled publish.
+        let state = laravel::resolve::<AppState>().await?;
+        let now_real = Utc::now();
+        let tags: HashSet<String> = [format!("entry:{ARTICLE_ID}"), "collection:articles".to_owned()]
+            .into_iter()
+            .collect();
+        state.html_cache.insert(
+            "default",
+            "/articles/winter-notes",
+            CachedHtmlResponse::new(
+                Arc::from(b"<html>stale-cached-placeholder</html>".as_slice()),
+                Arc::from("etag-stale"),
+                Arc::from("text/html; charset=utf-8"),
+                now_real,
+                now_real + ChronoDuration::hours(24),
+                tags,
+            ),
+        );
+        assert!(
+            state
+                .html_cache
+                .get("default", "/articles/winter-notes")
+                .is_some()
+        );
+
+        // Schedule publish 2 hours in the future (relative to `laravel::now()`).
+        let now_chrono =
+            app::compat::workflow::jiff_to_chrono(laravel::now().timestamp())?;
+        let publish_at = now_chrono + ChronoDuration::hours(2);
+
+        let sched_res = app
+            .post(format!("/cp/collections/articles/entries/{ARTICLE_ID}/schedule"))
+            .acting_as(&publisher)
+            .header("accept", "application/json")
+            .json(json!({
+                "publishAt": publish_at.to_rfc3339(),
+                "slug": "winter-notes",
+                "data": {
+                    "title": "Winter Notes on Flat Files",
+                    "summary": "Scheduled summary ready for morning drop."
+                }
+            }))
+            .await;
+        sched_res.assert_ok();
+        let sched_json: Value = sched_res.json();
+        assert_eq!(sched_json["status"], "scheduled");
+        let nonce = sched_json["scheduleNonce"]
+            .as_str()
+            .expect("scheduleNonce")
+            .to_owned();
+        assert!(sched_json["workflowRunId"].as_str().is_some());
+
+        // Flat file MUST stay clean: status=scheduled, zero operational nonce/workflow keys.
+        let raw_md =
+            fs::read_to_string(dir.path().join("content/collections/articles/winter-notes.md"))?;
+        assert!(raw_md.contains("status: scheduled"));
+        assert!(!raw_md.contains("schedule_nonce"));
+        assert!(!raw_md.contains("workflow_run_id"));
+
+        // Entry is still unpublished before `publish_at` elapses.
+        let before_public = app.get("/articles/winter-notes").await;
+        before_public.assert_not_found();
+
+        // Execute the durable `ScheduledPublishWorkflow` via `app.workflow(...)`.
+        let run = app
+            .workflow(ScheduledPublishWorkflow {
+                entry_id: ARTICLE_ID.to_owned(),
+                collection: "articles".to_owned(),
+                site: "default".to_owned(),
+                publish_at_rfc3339: publish_at.to_rfc3339(),
+                schedule_nonce: nonce.clone(),
+            })
+            .await;
+        run.assert_sleeping();
+
+        // Still scheduled after only 1 hour.
+        app.travel(1.hours());
+        run.advance().await.assert_sleeping();
+        assert_eq!(
+            state
+                .content_store
+                .load()
+                .entries_by_id
+                .get(ARTICLE_ID)
+                .unwrap()
+                .status,
+            EntryStatus::Scheduled
+        );
+
+        // Travel past `publish_at` (+2 more hours = +3 hours total) -> wakes and publishes!
+        app.travel(2.hours());
+        run.advance()
+            .await
+            .assert_completed_with(ScheduledPublishOutcome::Published);
+
+        let after = state
+            .content_store
+            .load()
+            .entries_by_id
+            .get(ARTICLE_ID)
+            .cloned()
+            .expect("published entry");
+        assert_eq!(after.status, EntryStatus::Published);
+
+        // Schedule row cleaned up, revision + audit log persisted, cache invalidated, EntrySaved emitted.
+        assert_eq!(EntrySchedule::query().count().await?, 0);
+        assert!(
+            Revision::query()
+                .filter(Revision::entry_id.eq(ARTICLE_ID))
+                .count()
+                .await?
+                >= 2
+        );
+        let audit_count = AuditLog::query()
+            .filter(AuditLog::action.eq("workflow.scheduled_publish"))
+            .count()
+            .await?;
+        assert_eq!(audit_count, 1);
+        assert!(
+            state
+                .html_cache
+                .get("default", "/articles/winter-notes")
+                .is_none()
+        );
+        broadcasts.assert_broadcasted::<EntrySaved>();
+
+        // Public route now renders live HTML (200 OK).
+        let after_public = app.get("/articles/winter-notes").await;
+        after_public.assert_ok();
+        assert!(
+            after_public
+                .text()
+                .contains("Scheduled summary ready for morning drop.")
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn reschedule_rotates_nonce_and_cancels_previous_run_so_stale_replay_is_noop()
+-> laravel::Result<()> {
+    let dir = build_workflows_workspace();
+    let app = workflows_app(dir.path());
+
+    app.scope(async || {
+        let admin = create!(User {
+            name: "Elena Vance",
+            email: "elena@fieldnotes.dev",
+            password: "password-secret-123",
+            is_super_admin: true,
+        })
+        .await?;
+
+        let now_chrono =
+            app::compat::workflow::jiff_to_chrono(laravel::now().timestamp())?;
+        let first_time = now_chrono + ChronoDuration::hours(1);
+        let second_time = now_chrono + ChronoDuration::hours(5);
+
+        // 1. Initial schedule (+1h).
+        let first_res = app
+            .post(format!("/cp/collections/articles/entries/{ARTICLE_ID}/schedule"))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "publishAt": first_time.to_rfc3339() }))
+            .await;
+        first_res.assert_ok();
+        let first_json: Value = first_res.json();
+        let nonce_1 = first_json["scheduleNonce"].as_str().unwrap().to_owned();
+        let run_id_1 = first_json["workflowRunId"].as_str().unwrap().to_owned();
+
+        // 2. Reschedule to +5h -> rotates nonce and cancels `run_id_1`.
+        let second_res = app
+            .post(format!("/cp/collections/articles/entries/{ARTICLE_ID}/schedule"))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "publishAt": second_time.to_rfc3339() }))
+            .await;
+        second_res.assert_ok();
+        let second_json: Value = second_res.json();
+        let nonce_2 = second_json["scheduleNonce"].as_str().unwrap().to_owned();
+        assert_ne!(nonce_1, nonce_2);
+        assert_eq!(second_json["rescheduled"], true);
+
+        assert_eq!(
+            WorkflowController::status_by_id_str(Some(&run_id_1)).await?,
+            Some(WorkflowRunStatus::Cancelled)
+        );
+
+        // 3. Simulate a restart / cancel-vs-step race where the old `nonce_1` run wakes at +2h.
+        let stale_run = app
+            .workflow(ScheduledPublishWorkflow {
+                entry_id: ARTICLE_ID.to_owned(),
+                collection: "articles".to_owned(),
+                site: "default".to_owned(),
+                publish_at_rfc3339: first_time.to_rfc3339(),
+                schedule_nonce: nonce_1,
+            })
+            .await;
+        app.travel(2.hours());
+        stale_run
+            .advance()
+            .await
+            .assert_completed_with(ScheduledPublishOutcome::SkippedStaleNonce);
+
+        // Entry MUST remain `Scheduled` (NOT published early!) and `entry_schedules` still holds `nonce_2`.
+        let state = laravel::resolve::<AppState>().await?;
+        assert_eq!(
+            state
+                .content_store
+                .load()
+                .entries_by_id
+                .get(ARTICLE_ID)
+                .unwrap()
+                .status,
+            EntryStatus::Scheduled
+        );
+        let active_row = EntrySchedule::query().first_or_fail().await?;
+        assert_eq!(active_row.schedule_nonce, nonce_2);
+
+        // 4. Advance past `second_time` (+4h more = +6h total) -> `nonce_2` run publishes cleanly.
+        let current_run = app
+            .workflow(ScheduledPublishWorkflow {
+                entry_id: ARTICLE_ID.to_owned(),
+                collection: "articles".to_owned(),
+                site: "default".to_owned(),
+                publish_at_rfc3339: second_time.to_rfc3339(),
+                schedule_nonce: nonce_2,
+            })
+            .await;
+        app.travel(4.hours());
+        current_run
+            .advance()
+            .await
+            .assert_completed_with(ScheduledPublishOutcome::Published);
+        assert_eq!(
+            state
+                .content_store
+                .load()
+                .entries_by_id
+                .get(ARTICLE_ID)
+                .unwrap()
+                .status,
+            EntryStatus::Published
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn revert_to_draft_cancels_active_schedule_and_makes_stale_run_noop() -> laravel::Result<()> {
+    let dir = build_workflows_workspace();
+    let app = workflows_app(dir.path());
+
+    app.scope(async || {
+        let admin = create!(User {
+            name: "Elena Vance",
+            email: "elena@fieldnotes.dev",
+            password: "password-secret-123",
+            is_super_admin: true,
+        })
+        .await?;
+
+        let now_chrono =
+            app::compat::workflow::jiff_to_chrono(laravel::now().timestamp())?;
+        let publish_at = now_chrono + ChronoDuration::hours(2);
+
+        let sched_res = app
+            .post(format!("/cp/collections/articles/entries/{ARTICLE_ID}/schedule"))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "publishAt": publish_at.to_rfc3339() }))
+            .await;
+        sched_res.assert_ok();
+        let sched_json: Value = sched_res.json();
+        let nonce = sched_json["scheduleNonce"].as_str().unwrap().to_owned();
+        let run_id = sched_json["workflowRunId"].as_str().unwrap().to_owned();
+
+        // Revert to Draft cancels the schedule and deletes `entry_schedules`.
+        let draft_res = app
+            .post(format!("/cp/collections/articles/entries/{ARTICLE_ID}/draft"))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        draft_res.assert_ok();
+        assert_eq!(draft_res.json()["status"], "draft");
+        assert_eq!(EntrySchedule::query().count().await?, 0);
+        assert_eq!(
+            WorkflowController::status_by_id_str(Some(&run_id)).await?,
+            Some(WorkflowRunStatus::Cancelled)
+        );
+
+        // Even if an old run replays after publish_at, it safely no-ops.
+        let replayed = app
+            .workflow(ScheduledPublishWorkflow {
+                entry_id: ARTICLE_ID.to_owned(),
+                collection: "articles".to_owned(),
+                site: "default".to_owned(),
+                publish_at_rfc3339: publish_at.to_rfc3339(),
+                schedule_nonce: nonce,
+            })
+            .await;
+        app.travel(3.hours());
+        replayed
+            .advance()
+            .await
+            .assert_completed_with(ScheduledPublishOutcome::SkippedStaleNonce);
+
+        let state = laravel::resolve::<AppState>().await?;
+        assert_eq!(
+            state
+                .content_store
+                .load()
+                .entries_by_id
+                .get(ARTICLE_ID)
+                .unwrap()
+                .status,
+            EntryStatus::Draft
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn editorial_approval_workflow_request_changes_and_approve_publish_across_restarts()
+-> laravel::Result<()> {
+    let dir = build_workflows_workspace();
+    let app = workflows_app(dir.path());
+
+    app.scope(async || {
+        let author_role = create!(Role {
+            handle: "author",
+            title: "Author",
+            permissions: json!(["entries.view:articles", "entries.edit:articles"]),
+        })
+        .await?;
+        let reviewer_role = create!(Role {
+            handle: "editor",
+            title: "Managing Editor",
+            permissions: json!([
+                "entries.view:articles",
+                "entries.edit:articles",
+                "entries.publish:articles"
+            ]),
+        })
+        .await?;
+
+        let author = create!(User {
+            name: "Samira Malik",
+            email: "sam@fieldnotes.dev",
+            password: "password-secret-123",
+        })
+        .await?;
+        let reviewer = create!(User {
+            name: "Elena Vance",
+            email: "elena@fieldnotes.dev",
+            password: "password-secret-123",
+        })
+        .await?;
+        assign_role(&author, &author_role).await?;
+        assign_role(&reviewer, &reviewer_role).await?;
+
+        let broadcasts = broadcast::fake();
+
+        // 1. Author submits for review assigning Elena with a one-line note.
+        let submit_res = app
+            .post(format!(
+                "/cp/collections/articles/entries/{ARTICLE_ID}/submit-review"
+            ))
+            .acting_as(&author)
+            .header("accept", "application/json")
+            .json(json!({
+                "reviewerId": reviewer.id,
+                "note": "Ready for copy-edit before Friday issue."
+            }))
+            .await;
+        submit_res.assert_created();
+        let submit_json: Value = submit_res.json();
+        let review_id_1 = submit_json["reviewId"].as_i64().expect("reviewId");
+        assert_eq!(submit_json["status"], "in_review");
+
+        broadcasts.assert_broadcasted::<EditorialReviewUpdated>();
+
+        // Flat file has `status: in_review` and ZERO operational review metadata.
+        let raw_md =
+            fs::read_to_string(dir.path().join("content/collections/articles/winter-notes.md"))?;
+        assert!(raw_md.contains("status: in_review"));
+        assert!(!raw_md.contains("reviewer_id"));
+        assert!(!raw_md.contains("feedback"));
+
+        // 2. Requesting changes without feedback fails closed with 422.
+        let empty_feedback = app
+            .post(format!("/cp/reviews/{review_id_1}/decide"))
+            .acting_as(&reviewer)
+            .header("accept", "application/json")
+            .json(json!({
+                "decision": "changes_requested",
+                "feedback": "   "
+            }))
+            .await;
+        empty_feedback.assert_unprocessable();
+
+        // 3. Assigned reviewer requests changes with feedback -> reverts to Draft + stores feedback in SQL.
+        let req_changes = app
+            .post(format!("/cp/reviews/{review_id_1}/decide"))
+            .acting_as(&reviewer)
+            .header("accept", "application/json")
+            .json(json!({
+                "decision": "changes_requested",
+                "feedback": "Please tighten the opening paragraph and verify metrics."
+            }))
+            .await;
+        req_changes.assert_ok();
+        assert_eq!(req_changes.json()["entryStatus"], "draft");
+
+        let review_1_row = EditorialReview::find_or_fail(review_id_1).await?;
+        assert_eq!(review_1_row.status, "rejected");
+        assert_eq!(
+            review_1_row.feedback.as_deref(),
+            Some("Please tighten the opening paragraph and verify metrics.")
+        );
+        assert!(review_1_row.decided_at.is_some());
+
+        // Double decision on already-decided review fails closed with 409 Conflict.
+        let double_decide = app
+            .post(format!("/cp/reviews/{review_id_1}/decide"))
+            .acting_as(&reviewer)
+            .header("accept", "application/json")
+            .json(json!({ "decision": "approved" }))
+            .await;
+        double_decide.assert_status(409);
+
+        // 4. Author revises and re-submits; verify durable `EditorialApprovalWorkflow` token wait/resume
+        //    across a simulated restart (`app.workflow` + `WorkflowController::resume_typed`).
+        let submit_2 = app
+            .post(format!(
+                "/cp/collections/articles/entries/{ARTICLE_ID}/submit-review"
+            ))
+            .acting_as(&author)
+            .header("accept", "application/json")
+            .json(json!({
+                "reviewerId": reviewer.id,
+                "note": "Tightened intro per feedback.",
+                "data": {
+                    "title": "Winter Notes on Flat Files",
+                    "summary": "Crisp tightened opening summary."
+                }
+            }))
+            .await;
+        submit_2.assert_created();
+        let review_id_2 = submit_2.json()["reviewId"].as_i64().unwrap();
+
+        // Create a standalone durable workflow instance to exercise the wait_for -> resume_typed
+        // state machine directly (simulating a worker waking up after process restart).
+        let synthetic_review = create!(EditorialReview {
+            entry_id: ARTICLE_ID,
+            collection: "articles",
+            site: "default",
+            status: "in_review",
+            author_id: Some(author.id),
+            reviewer_id: Some(reviewer.id),
+            notes: "Durable restart simulation.",
+        })
+        .await?;
+        let token = review_token::<ReviewDecision>(synthetic_review.id);
+        let wf_run = app
+            .workflow(EditorialApprovalWorkflow {
+                review_id: synthetic_review.id,
+                entry_id: ARTICLE_ID.to_owned(),
+                collection: "articles".to_owned(),
+                site: "default".to_owned(),
+            })
+            .await;
+        wf_run.assert_waiting_for(&token);
+
+        let delivered = WorkflowController::resume_typed(
+            token,
+            ReviewDecision::Approved {
+                reviewer_id: reviewer.id,
+                feedback: None,
+            },
+        )
+        .await?;
+        assert!(delivered);
+
+        wf_run
+            .advance()
+            .await
+            .assert_completed_with(EditorialApprovalOutcome::Published);
+
+        let state = laravel::resolve::<AppState>().await?;
+        let published_entry = state
+            .content_store
+            .load()
+            .entries_by_id
+            .get(ARTICLE_ID)
+            .cloned()
+            .expect("entry published");
+        assert_eq!(published_entry.status, EntryStatus::Published);
+
+        // Also test direct HTTP approval path after returning entry to in_review.
+        let revert = app
+            .post(format!("/cp/collections/articles/entries/{ARTICLE_ID}/draft"))
+            .acting_as(&reviewer)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        revert.assert_ok();
+
+        let submit_3 = app
+            .post(format!(
+                "/cp/collections/articles/entries/{ARTICLE_ID}/submit-review"
+            ))
+            .acting_as(&author)
+            .header("accept", "application/json")
+            .json(json!({ "reviewerId": reviewer.id }))
+            .await;
+        submit_3.assert_created();
+        let review_id_3 = submit_3.json()["reviewId"].as_i64().unwrap();
+        assert_ne!(review_id_3, review_id_2);
+
+        let approve_http = app
+            .post(format!("/cp/reviews/{review_id_3}/decide"))
+            .acting_as(&reviewer)
+            .header("accept", "application/json")
+            .json(json!({ "decision": "approved" }))
+            .await;
+        approve_http.assert_ok();
+        assert_eq!(approve_http.json()["entryStatus"], "published");
+
+        let review_3_row = EditorialReview::find_or_fail(review_id_3).await?;
+        assert_eq!(review_3_row.status, "approved");
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn workflow_rbac_and_validation_enforced_fail_closed() -> laravel::Result<()> {
+    let dir = build_workflows_workspace();
+    let app = workflows_app(dir.path());
+
+    app.scope(async || {
+        let author_role = create!(Role {
+            handle: "author_only",
+            title: "Author Only",
+            permissions: json!(["entries.view:articles", "entries.edit:articles"]),
+        })
+        .await?;
+        let publisher_role = create!(Role {
+            handle: "publisher",
+            title: "Publisher",
+            permissions: json!([
+                "entries.view:articles",
+                "entries.edit:articles",
+                "entries.publish:articles"
+            ]),
+        })
+        .await?;
+
+        let author = create!(User {
+            name: "Author NoPublish",
+            email: "author@fieldnotes.dev",
+            password: "password-secret-123",
+        })
+        .await?;
+        let assigned_reviewer = create!(User {
+            name: "Assigned Reviewer",
+            email: "assigned@fieldnotes.dev",
+            password: "password-secret-123",
+        })
+        .await?;
+        let other_publisher = create!(User {
+            name: "Other Publisher",
+            email: "other@fieldnotes.dev",
+            password: "password-secret-123",
+        })
+        .await?;
+        assign_role(&author, &author_role).await?;
+        assign_role(&assigned_reviewer, &publisher_role).await?;
+        assign_role(&other_publisher, &publisher_role).await?;
+
+        // 1. Author without `entries.publish` is rejected on `/publish` and `/schedule`.
+        let pub_denied = app
+            .post(format!("/cp/collections/articles/entries/{ARTICLE_ID}/publish"))
+            .acting_as(&author)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        pub_denied.assert_forbidden();
+
+        let future = (app::compat::workflow::jiff_to_chrono(laravel::now().timestamp())?
+            + ChronoDuration::hours(3))
+        .to_rfc3339();
+        let sched_denied = app
+            .post(format!("/cp/collections/articles/entries/{ARTICLE_ID}/schedule"))
+            .acting_as(&author)
+            .header("accept", "application/json")
+            .json(json!({ "publishAt": future }))
+            .await;
+        sched_denied.assert_forbidden();
+
+        // 2. Scheduling a timestamp in the past returns 422 Unprocessable Entity.
+        let past = (app::compat::workflow::jiff_to_chrono(laravel::now().timestamp())?
+            - ChronoDuration::hours(1))
+        .to_rfc3339();
+        let past_res = app
+            .post(format!("/cp/collections/articles/entries/{ARTICLE_ID}/schedule"))
+            .acting_as(&assigned_reviewer)
+            .header("accept", "application/json")
+            .json(json!({ "publishAt": past }))
+            .await;
+        past_res.assert_unprocessable();
+
+        // 3. Author submits for review assigned specifically to `assigned_reviewer`.
+        let submit = app
+            .post(format!(
+                "/cp/collections/articles/entries/{ARTICLE_ID}/submit-review"
+            ))
+            .acting_as(&author)
+            .header("accept", "application/json")
+            .json(json!({ "reviewerId": assigned_reviewer.id }))
+            .await;
+        submit.assert_created();
+        let review_id = submit.json()["reviewId"].as_i64().unwrap();
+
+        // Author cannot approve their own review (no `entries.publish`).
+        let author_decide = app
+            .post(format!("/cp/reviews/{review_id}/decide"))
+            .acting_as(&author)
+            .header("accept", "application/json")
+            .json(json!({ "decision": "approved" }))
+            .await;
+        author_decide.assert_forbidden();
+
+        // Another publisher NOT assigned to this review (and without `reviews.approve`) is rejected!
+        let unassigned_decide = app
+            .post(format!("/cp/reviews/{review_id}/decide"))
+            .acting_as(&other_publisher)
+            .header("accept", "application/json")
+            .json(json!({ "decision": "approved" }))
+            .await;
+        unassigned_decide.assert_forbidden();
+
+        Ok(())
+    })
+    .await
+}

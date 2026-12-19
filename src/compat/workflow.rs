@@ -132,4 +132,34 @@ impl WorkflowController {
     pub async fn cancel(run_id: RunId, reason: impl Into<String>) -> laravel::Result<bool> {
         workflow::cancel(run_id).reason(reason).await
     }
+
+    /// Parses a persisted workflow run ID string and best-effort cancels the corresponding run.
+    ///
+    /// Returns `Ok(true)` if the run existed and was cancelled, or `Ok(false)` if the ID was
+    /// absent/malformed or the run was already terminal.
+    pub async fn cancel_by_id_str(
+        raw_run_id: Option<&str>,
+        reason: impl Into<String>,
+    ) -> laravel::Result<bool> {
+        let Some(trimmed) = raw_run_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(false);
+        };
+        let Ok(run_id) = trimmed.parse::<RunId>() else {
+            return Ok(false);
+        };
+        Self::cancel(run_id, reason).await
+    }
+
+    /// Parses a persisted workflow run ID string and fetches its current [`WorkflowRunStatus`].
+    pub async fn status_by_id_str(
+        raw_run_id: Option<&str>,
+    ) -> laravel::Result<Option<WorkflowRunStatus>> {
+        let Some(trimmed) = raw_run_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let Ok(run_id) = trimmed.parse::<RunId>() else {
+            return Ok(None);
+        };
+        Self::status(run_id).await
+    }
 }

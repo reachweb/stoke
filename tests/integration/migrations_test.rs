@@ -35,6 +35,8 @@ async fn all_migrations_execute_cleanly_on_sqlite(_app: Application) -> laravel:
         "editorial_reviews",
         "revisions",
         "draft_autosaves",
+        "entry_schedules",
+        "entry_localization_field_states",
         "content_fts",
     ];
 
@@ -106,6 +108,15 @@ async fn all_migrations_execute_cleanly_on_sqlite(_app: Application) -> laravel:
         "draft_autosaves_entry_id_user_id_unique",
         "draft_autosaves_collection_site_index",
         "draft_autosaves_user_id_index",
+        "entry_schedules_entry_id_site_unique",
+        "entry_schedules_collection_site_index",
+        "entry_schedules_schedule_nonce_index",
+        "entry_schedules_workflow_run_id_index",
+        "entry_schedules_created_by_index",
+        "entry_localization_field_states_entry_id_field_handle_unique",
+        "entry_localization_field_states_origin_entry_id_is_outdated_index",
+        "entry_localization_field_states_entry_id_is_outdated_index",
+        "entry_localization_field_states_collection_site_index",
     ] {
         assert!(
             index_names.iter().any(|name| name == expected_index),
