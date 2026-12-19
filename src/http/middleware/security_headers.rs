@@ -139,7 +139,11 @@ impl StokeSecurityHeaders {
             None
         };
 
-        let mut script_src = format!("'self' 'nonce-{nonce}'");
+        let mut script_src = if is_safe_csp_nonce(nonce) {
+            format!("'self' 'nonce-{nonce}'")
+        } else {
+            String::from("'self'")
+        };
         let mut style_src = String::from("'self' 'unsafe-inline'");
         let mut img_src = String::from("'self' data: blob:");
         let mut font_src = String::from("'self' data:");
@@ -270,11 +274,18 @@ fn extract_reverb_ws_origin(broadcasting: &Broadcasting) -> Option<String> {
     format_origin(ws_scheme, &parsed)
 }
 
+fn is_safe_csp_nonce(nonce: &str) -> bool {
+    !nonce.is_empty()
+        && nonce
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+' | b'/' | b'='))
+}
+
 /// Reads `public/hot` in `Environment::Local` and returns `(http_origin, ws_origin)` for Vite HMR.
-/// Fails closed (returns `None`) if the file is missing, oversized, or contains an invalid origin.
+/// Fails closed (returns `None`) if the file is missing, a symlink, oversized, or contains an invalid origin.
 fn read_vite_hmr_origins(hot_file: &Path) -> Option<(String, String)> {
-    let meta = fs::metadata(hot_file).ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_HOT_FILE_BYTES as u64 {
+    let meta = fs::symlink_metadata(hot_file).ok()?;
+    if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > MAX_HOT_FILE_BYTES as u64 {
         return None;
     }
     let raw = fs::read_to_string(hot_file).ok()?;
@@ -290,11 +301,14 @@ fn read_vite_hmr_origins(hot_file: &Path) -> Option<(String, String)> {
     Some((http_origin, ws_origin))
 }
 
+fn contains_csp_forbidden_char(s: &str) -> bool {
+    s.chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, ';' | ',' | '\'' | '"'))
+}
+
 fn parse_clean_http_origin(raw: &str) -> Option<Url> {
     let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.is_empty()
-        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control() || c == ';')
-    {
+    if trimmed.is_empty() || contains_csp_forbidden_char(trimmed) {
         return None;
     }
     let parsed = Url::parse(trimmed).ok()?;
@@ -323,10 +337,7 @@ fn format_origin(scheme: &str, parsed: &Url) -> Option<String> {
         Some(p) if p != default_port => format!("{scheme}://{host}:{p}"),
         _ => format!("{scheme}://{host}"),
     };
-    if origin
-        .chars()
-        .any(|c| c.is_whitespace() || c.is_control() || c == ';')
-    {
+    if contains_csp_forbidden_char(&origin) {
         return None;
     }
     Some(origin)
@@ -426,6 +437,29 @@ mod tests {
 
         fs::write(&hot, "http://user:pass@127.0.0.1:5173").unwrap();
         assert!(read_vite_hmr_origins(&hot).is_none());
+
+        fs::write(&hot, "http://127.0.0.1:5173,default-src *").unwrap();
+        assert!(read_vite_hmr_origins(&hot).is_none());
+
+        // Nonce containing CSP metacharacters is rejected cleanly instead of injected.
+        let mw = StokeSecurityHeaders::new("/cp", false, hot.clone(), None);
+        let sanitized = mw.build_cp_csp("bad'; script-src 'unsafe-eval");
+        assert!(sanitized.contains("script-src 'self';"));
+        assert!(!sanitized.contains("bad'"));
+        assert!(!sanitized.contains("unsafe-eval"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let target = dir.path().join("real-hot");
+            fs::write(&target, "http://127.0.0.1:5173").unwrap();
+            let sym_hot = dir.path().join("sym-hot");
+            symlink(&target, &sym_hot).unwrap();
+            assert!(
+                read_vite_hmr_origins(&sym_hot).is_none(),
+                "symlinked public/hot must fail closed"
+            );
+        }
     }
 
     #[test]

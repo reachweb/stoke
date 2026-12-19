@@ -396,14 +396,38 @@ function resolveLocalRef(
         : null;
 }
 
+function isValidCalendarDate(value: string): boolean {
+    if (!ISO_DATE_RE.test(value)) {
+        return false;
+    }
+    const [yStr, mStr, dStr] = value.split('-');
+    const year = Number(yStr);
+    const month = Number(mStr);
+    const day = Number(dStr);
+    if (month < 1 || month > 12 || day < 1 || day > 31) {
+        return false;
+    }
+    const dt = new Date(Date.UTC(year, month - 1, day));
+    return (
+        dt.getUTCFullYear() === year &&
+        dt.getUTCMonth() === month - 1 &&
+        dt.getUTCDate() === day
+    );
+}
+
 function checkFormatValue(format: string, value: string): boolean {
     switch (format) {
         case 'email':
             return SIMPLE_EMAIL_RE.test(value);
         case 'date':
-            return ISO_DATE_RE.test(value) && !Number.isNaN(Date.parse(`${value}T00:00:00Z`));
-        case 'date-time':
-            return ISO_DATETIME_RE.test(value) && !Number.isNaN(Date.parse(value));
+            return isValidCalendarDate(value);
+        case 'date-time': {
+            if (!ISO_DATETIME_RE.test(value)) {
+                return false;
+            }
+            const datePart = value.slice(0, 10);
+            return isValidCalendarDate(datePart) && !Number.isNaN(Date.parse(value));
+        }
         case 'uri':
         case 'url':
             try {
@@ -506,20 +530,25 @@ function validateFallbackNode(
             );
         }
         if (typeof schema.pattern === 'string') {
+            let re: RegExp | null = null;
             try {
-                const re = new RegExp(schema.pattern, 'u');
-                if (!re.test(value)) {
-                    errors.push(
-                        makeError(
-                            instancePath,
-                            'pattern',
-                            { pattern: schema.pattern },
-                            `must match pattern "${schema.pattern}"`,
-                        ),
-                    );
-                }
+                re = new RegExp(schema.pattern, 'u');
             } catch {
-                // Ignore unsupported regex dialect; server-side validator enforces authoritatively.
+                try {
+                    re = new RegExp(schema.pattern);
+                } catch {
+                    re = null;
+                }
+            }
+            if (re && !re.test(value)) {
+                errors.push(
+                    makeError(
+                        instancePath,
+                        'pattern',
+                        { pattern: schema.pattern },
+                        `must match pattern "${schema.pattern}"`,
+                    ),
+                );
             }
         }
         if (typeof schema.format === 'string' && !checkFormatValue(schema.format, value)) {

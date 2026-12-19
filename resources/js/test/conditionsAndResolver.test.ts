@@ -366,6 +366,25 @@ describe('T4.6 blueprintResolver.ts — Draft 2020-12 AJV resolver & error mappi
                     seo: { meta_title: 'Valid SEO title' },
                 }),
             ).toBe(true);
+
+            // Rejects calendar-overflow date that JS Date.parse() silently rolls over (2026-02-31)
+            expect(
+                direct({
+                    title: 'Valid',
+                    tone: 'info',
+                    publish_on: '2026-02-31',
+                }),
+            ).toBe(false);
+
+            // Supports Blueprint regex patterns with escaped hyphens even under non-u fallback
+            const hyphenPatternValidator = createCspSafeValidator({
+                type: 'object',
+                properties: {
+                    code: { type: 'string', pattern: '^[a-z\\-]+$' },
+                },
+            });
+            expect(hyphenPatternValidator({ code: 'abc-def' })).toBe(true);
+            expect(hyphenPatternValidator({ code: 'INVALID_123' })).toBe(false);
         } finally {
             compileSpy.mockRestore();
         }
