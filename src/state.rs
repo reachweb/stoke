@@ -4,6 +4,7 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use laravel::config::app::Environment;
@@ -14,6 +15,7 @@ use stoke_core::fs::SafePath;
 use stoke_core::models::Entry;
 use stoke_core::search::{SearchError, SearchIndex, SqliteFts5Search};
 use stoke_core::store::{ContentStore, StoreError};
+use stoke_git::{GitAuthor, GitService, GitSummary};
 use subtle::ConstantTimeEq;
 use tokio::sync::OnceCell;
 use stoke_media::{
@@ -686,6 +688,10 @@ pub struct AppState {
     pub sitemap_cache: Arc<RwLock<HashMap<String, CachedSitemap>>>,
     /// Tag-indexed in-memory static HTML response cache for anonymous public pages.
     pub html_cache: Arc<StaticHtmlCache>,
+    /// Pure-Rust `gix` read + hardened `git` CLI write service for flat-file content (`T5.6`).
+    pub git_service: Arc<GitService>,
+    /// Short-TTL cached Git sidebar summary so every CP navigation stays sub-millisecond.
+    git_summary_cache: Arc<RwLock<Option<(Instant, GitSummary)>>>,
     /// Lazily initialized, auto-synced SQLite FTS5 search index backing `/cp/api/search`.
     search_index: Arc<OnceCell<Arc<SqliteFts5Search>>>,
 }
@@ -779,6 +785,8 @@ impl AppState {
         let live_preview_store = Arc::new(PreviewStore::new());
         let sitemap_cache = Arc::new(RwLock::new(HashMap::new()));
         let html_cache = Arc::new(StaticHtmlCache::from_config(&config.cache));
+        let git_service = Arc::new(GitService::new(root_dir.clone()));
+        let git_summary_cache = Arc::new(RwLock::new(None));
         let search_index = Arc::new(OnceCell::new());
 
         Ok(Self {
@@ -795,6 +803,8 @@ impl AppState {
             templates,
             sitemap_cache,
             html_cache,
+            git_service,
+            git_summary_cache,
             search_index,
         })
     }
@@ -857,6 +867,58 @@ impl AppState {
     /// Convenience accessor for the workspace root path.
     pub fn root(&self) -> &Path {
         self.root_dir.as_path()
+    }
+
+    /// Returns a short-TTL (3s) cached [`GitSummary`] for fast sidebar & header rendering.
+    pub async fn git_summary_cached(&self) -> GitSummary {
+        const GIT_SUMMARY_CACHE_TTL: Duration = Duration::from_secs(3);
+        let now = Instant::now();
+        if let Ok(guard) = self.git_summary_cache.read()
+            && let Some((cached_at, ref summary)) = *guard
+            && now.saturating_duration_since(cached_at) < GIT_SUMMARY_CACHE_TTL
+        {
+            return summary.clone();
+        }
+
+        let default_branch = self.content_store.config().git.branch.clone();
+        let summary = self.git_service.summary(&default_branch).await;
+        if let Ok(mut guard) = self.git_summary_cache.write() {
+            *guard = Some((Instant::now(), summary.clone()));
+        }
+        summary
+    }
+
+    /// Invalidates the cached [`GitSummary`] after commits or flat-file mutations.
+    pub fn invalidate_git_summary_cache(&self) {
+        if let Ok(mut guard) = self.git_summary_cache.write() {
+            *guard = None;
+        }
+    }
+
+    /// Triggers a best-effort `git.auto_commit` for `paths` when enabled in `config/stoke.yaml`.
+    ///
+    /// Never fails callers if the workspace is not a Git repo or `git.auto_commit` is `false`.
+    pub async fn auto_commit_if_enabled(
+        &self,
+        paths: &[String],
+        collection: &str,
+        action: &str,
+        slug: &str,
+        author: &GitAuthor,
+    ) {
+        let git_cfg = self.content_store.config().git.clone();
+        self.invalidate_git_summary_cache();
+        if !git_cfg.enabled || !git_cfg.auto_commit || paths.is_empty() {
+            return;
+        }
+        if self
+            .git_service
+            .auto_commit_paths(&git_cfg, paths, collection, action, slug, author)
+            .await
+            .is_some()
+        {
+            self.invalidate_git_summary_cache();
+        }
     }
 }
 

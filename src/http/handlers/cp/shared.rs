@@ -500,7 +500,7 @@ pub async fn build_shared_props(request: &Request) -> laravel::Result<Props> {
 }
 
 async fn build_shared_nav(config: &StokeConfig, active_site: &str) -> SharedNav {
-    let git = SharedGitSummary {
+    let fallback_git = SharedGitSummary {
         enabled: config.git.enabled,
         branch: config.git.branch.clone(),
         ahead: 0,
@@ -518,8 +518,20 @@ async fn build_shared_nav(config: &StokeConfig, active_site: &str) -> SharedNav 
             globals: Vec::new(),
             navigations_count: 0,
             assets_count: 0,
-            git,
+            git: fallback_git,
         };
+    };
+
+    let live_git = state.git_summary_cached().await;
+    let git = if live_git.is_repo {
+        SharedGitSummary {
+            enabled: true,
+            branch: live_git.branch,
+            ahead: live_git.ahead,
+            synced_label: live_git.synced_label,
+        }
+    } else {
+        fallback_git
     };
 
     let graph = state.content_store.load();

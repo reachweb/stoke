@@ -983,7 +983,7 @@ fn find_referencing_fields(source: &Entry, target: &Entry) -> Vec<String> {
     fields
 }
 
-fn collect_backlinks_for_targets(
+pub(crate) fn collect_backlinks_for_targets(
     graph: &ContentGraph,
     target_ids: &[String],
     cp_prefix: &str,
@@ -1404,7 +1404,7 @@ fn fallback_default_blueprint(collection: &CollectionConfig) -> Blueprint {
     }
 }
 
-fn resolve_blueprint_for_collection(
+pub(crate) fn resolve_blueprint_for_collection(
     graph: &ContentGraph,
     collection: &CollectionConfig,
     requested_key: Option<&str>,
@@ -3072,15 +3072,25 @@ pub async fn store(
         }),
     )
     .await;
+    let saved_rel = saved.source_path.to_string_lossy().replace('\\', "/");
     record_cp_audit(
         &user,
         "cp.entries.create",
-        Some(saved.source_path.to_string_lossy().replace('\\', "/")),
+        Some(saved_rel.clone()),
         Some(format!("Created '{title}' ({})", saved.slug)),
         None,
         Some(saved.content_hash.clone()),
     )
     .await;
+    state
+        .auto_commit_if_enabled(
+            &[saved_rel],
+            &saved.collection,
+            "create",
+            &saved.slug,
+            &stoke_git::GitAuthor::new(&user.name, &user.email),
+        )
+        .await;
     broadcast_entry_saved(&saved, &title).await;
 
     let updated_graph = state.content_store.load();
@@ -3385,15 +3395,29 @@ pub async fn update(
     .await;
     let _ = delete_user_autosave(&saved.id, user.id).await;
     sync_origin_entry_lineage(&state, existing, &saved, Some(&user.name)).await;
+    let saved_rel = saved.source_path.to_string_lossy().replace('\\', "/");
     record_cp_audit(
         &user,
         "cp.entries.update",
-        Some(saved.source_path.to_string_lossy().replace('\\', "/")),
+        Some(saved_rel.clone()),
         Some(format!("Updated '{title}' ({})", saved.slug)),
         Some(before_hash),
         Some(saved.content_hash.clone()),
     )
     .await;
+    state
+        .auto_commit_if_enabled(
+            &[saved_rel],
+            &saved.collection,
+            if saved.status == EntryStatus::Published {
+                "publish"
+            } else {
+                "update"
+            },
+            &saved.slug,
+            &stoke_git::GitAuthor::new(&user.name, &user.email),
+        )
+        .await;
     broadcast_entry_saved(&saved, &title).await;
 
     let updated_graph = state.content_store.load();
@@ -3597,15 +3621,25 @@ pub async fn destroy(
     cleanup_entry_workflows_on_delete(&id, &existing.site).await;
     delete_localization_states_for_entry(&id).await;
 
+    let deleted_rel = existing.source_path.to_string_lossy().replace('\\', "/");
     record_cp_audit(
         &user,
         "cp.entries.delete",
-        Some(existing.source_path.to_string_lossy().replace('\\', "/")),
+        Some(deleted_rel.clone()),
         Some(format!("Deleted '{title}'")),
         Some(existing.content_hash.clone()),
         None,
     )
     .await;
+    state
+        .auto_commit_if_enabled(
+            &[deleted_rel],
+            &existing.collection,
+            "delete",
+            &existing.slug,
+            &stoke_git::GitAuthor::new(&user.name, &user.email),
+        )
+        .await;
 
     if wants_json_api(&request) {
         return Ok(json_no_store(

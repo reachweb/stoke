@@ -5,6 +5,7 @@ pub mod auth;
 pub mod blueprints;
 pub mod dashboard;
 pub mod entries;
+pub mod git;
 pub mod globals;
 pub mod navigations;
 pub mod preview;

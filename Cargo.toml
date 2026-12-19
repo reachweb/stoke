@@ -23,6 +23,7 @@ blake3 = "1"
 chrono = { version = "0.4", features = ["serde"] }
 fast_image_resize = { version = "6.2", features = ["image", "rayon"] }
 getrandom = "0.4"
+gix = { version = "0.91", default-features = false, features = ["basic", "status", "revision", "blob-diff", "index", "attributes", "excludes", "sha1", "parallel"] }
 hex = "0.4"
 hmac = "0.13"
 http = "1"

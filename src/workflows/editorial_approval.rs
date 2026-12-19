@@ -249,12 +249,12 @@ pub async fn apply_review_decision_idempotent(
         });
     }
 
-    let reviewer_name = User::find(reviewer_id)
+    let (reviewer_name, reviewer_email) = User::find(reviewer_id)
         .await
         .ok()
         .flatten()
-        .map(|u| u.name)
-        .unwrap_or_else(|| "Reviewer".to_owned());
+        .map(|u| (u.name, u.email))
+        .unwrap_or_else(|| ("Reviewer".to_owned(), "cms@stoke.local".to_owned()));
 
     // Cancel any leftover scheduled publish row before transitioning status.
     let _ = cancel_active_schedule_for_entry(
@@ -339,6 +339,19 @@ pub async fn apply_review_decision_idempotent(
     }
 
     sync_origin_entry_lineage(state, &existing, &saved, Some(&reviewer_name)).await;
+    let saved_rel = saved.source_path.to_string_lossy().replace('\\', "/");
+    state
+        .auto_commit_if_enabled(
+            &[saved_rel],
+            &saved.collection,
+            match &decision {
+                ReviewDecision::Approved { .. } => "approve-publish",
+                ReviewDecision::ChangesRequested { .. } => "request-changes",
+            },
+            &saved.slug,
+            &stoke_git::GitAuthor::new(&reviewer_name, &reviewer_email),
+        )
+        .await;
     broadcast_entry_saved(&saved, &title).await;
     broadcast_review_updated(
         review.id,

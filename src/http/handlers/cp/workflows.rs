@@ -603,15 +603,25 @@ pub async fn publish_now(
     )
     .await;
     let _ = delete_user_autosave(&saved.id, user.id).await;
+    let saved_rel = saved.source_path.to_string_lossy().replace('\\', "/");
     record_cp_audit(
         &user,
         "cp.entries.publish",
-        Some(saved.source_path.to_string_lossy().replace('\\', "/")),
+        Some(saved_rel.clone()),
         Some(format!("Published '{title}' ({})", saved.slug)),
         Some(before_hash),
         Some(saved.content_hash.clone()),
     )
     .await;
+    state
+        .auto_commit_if_enabled(
+            &[saved_rel],
+            &saved.collection,
+            "publish",
+            &saved.slug,
+            &stoke_git::GitAuthor::new(&user.name, &user.email),
+        )
+        .await;
 
     state.html_cache.invalidate_tag(&format!("entry:{}", saved.id));
     state
@@ -872,6 +882,7 @@ pub async fn schedule_entry(
 
     record_entry_revision_best_effort(&state, &saved, Some(user.id), Some(action_msg.clone())).await;
     let _ = delete_user_autosave(&saved.id, user.id).await;
+    let saved_rel = saved.source_path.to_string_lossy().replace('\\', "/");
     record_cp_audit(
         &user,
         if was_reschedule {
@@ -879,12 +890,21 @@ pub async fn schedule_entry(
         } else {
             "cp.entries.schedule"
         },
-        Some(saved.source_path.to_string_lossy().replace('\\', "/")),
+        Some(saved_rel.clone()),
         Some(action_msg.clone()),
         Some(before_hash),
         Some(saved.content_hash.clone()),
     )
     .await;
+    state
+        .auto_commit_if_enabled(
+            &[saved_rel],
+            &saved.collection,
+            if was_reschedule { "reschedule" } else { "schedule" },
+            &saved.slug,
+            &stoke_git::GitAuthor::new(&user.name, &user.email),
+        )
+        .await;
     broadcast_entry_saved(&saved, &title).await;
 
     if wants_json_api(&request) {
@@ -1064,15 +1084,25 @@ pub async fn revert_to_draft(
 
     record_entry_revision_best_effort(&state, &saved, Some(user.id), Some(message.clone())).await;
     let _ = delete_user_autosave(&saved.id, user.id).await;
+    let saved_rel = saved.source_path.to_string_lossy().replace('\\', "/");
     record_cp_audit(
         &user,
         "cp.entries.revert_draft",
-        Some(saved.source_path.to_string_lossy().replace('\\', "/")),
+        Some(saved_rel.clone()),
         Some(message.clone()),
         Some(before_hash),
         Some(saved.content_hash.clone()),
     )
     .await;
+    state
+        .auto_commit_if_enabled(
+            &[saved_rel],
+            &saved.collection,
+            "revert-draft",
+            &saved.slug,
+            &stoke_git::GitAuthor::new(&user.name, &user.email),
+        )
+        .await;
 
     state.html_cache.invalidate_tag(&format!("entry:{}", saved.id));
     state

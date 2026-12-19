@@ -7,7 +7,7 @@ use laravel::routing::Params;
 
 use crate::http::handlers::cp::{
     assets as cp_assets, auth as cp_auth, blueprints as cp_blueprints, dashboard as cp_dashboard,
-    entries as cp_entries, globals as cp_globals, navigations as cp_navigations,
+    entries as cp_entries, git as cp_git, globals as cp_globals, navigations as cp_navigations,
     preview as cp_preview, revisions as cp_revisions, search as cp_search, settings as cp_settings,
     shared as cp_shared, sites as cp_sites, taxonomies as cp_taxonomies, workflows as cp_workflows,
 };
@@ -210,6 +210,29 @@ pub fn cp_routes(route: &mut Router, cp_prefix: &str) {
                         route.get("/blueprints/{*key}", cp_blueprints::edit);
                         route.put("/blueprints/{*key}", cp_blueprints::update);
                     });
+
+                // Git Status, Diff & Safe Commit Viewer (`T5.6`).
+                route
+                    .middleware(
+                        RequirePermission::new("git.view")
+                            .or_permissions(&["git.commit", "git.manage", "settings.manage"])
+                            .resource("Git")
+                            .permission_label("view Git status and history")
+                            .locked_section("git"),
+                    )
+                    .group(|route| {
+                        route.get("/git", cp_git::index);
+                        route.get("/git/diff", cp_git::diff);
+                    });
+                route
+                    .post("/git/commit", cp_git::commit)
+                    .middleware(
+                        RequirePermission::new("git.commit")
+                            .or_permissions(&["git.manage", "settings.manage"])
+                            .resource("Git")
+                            .permission_label("commit flat-file changes")
+                            .locked_section("git"),
+                    );
 
                 // Brand Settings, Validation & Search Maintenance (`T4.11`).
                 route

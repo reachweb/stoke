@@ -1,4 +1,15 @@
-//! Git repository inspection, diffing, and safe commit wrapper for flat-file content.
+//! Git repository inspection (`gix 0.91`) and safe non-interactive `git` CLI commit wrapper
+//! for flat-file Stoke CMS content (`T5.6`, `R5.1 §3`).
+
+pub mod repo;
+
+pub use repo::{
+    ALLOWED_PREFIXES, ChangedFile, CommitRecord, CommitResult, DEFAULT_LOG_LIMIT, DiffHunk,
+    DiffLine, DiffLineKind, FileChangeStatus, FileDiff, GitAuthor, GitError, GitService,
+    GitSummary, INDEX_LOCK_MAX_ATTEMPTS, MAX_COMMIT_MESSAGE_BYTES, MAX_DIFF_BYTES, MAX_LOG_LIMIT,
+    category_for_path, is_allowlisted_display_path, sanitize_commit_message,
+    validate_allowlisted_path,
+};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

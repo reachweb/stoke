@@ -1,0 +1,2242 @@
+//! Core Git repository inspection (`gix 0.91`) and hardened non-interactive `git` CLI
+//! commit execution (`T5.6`, `R5.1 §3`).
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs::{self, File};
+use std::io::Read as _;
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, TimeZone, Utc};
+use gix::bstr::ByteSlice as _;
+use gix::diff::blob::{Algorithm, InternedInput, diff_with_slider_heuristics};
+use gix::revision::walk::{CommitTimeOrder, Sorting};
+use gix::status::{Item as StatusItem, UntrackedFiles};
+use serde::{Deserialize, Serialize};
+use stoke_core::config::GitConfig;
+use stoke_core::fs::SafePath;
+use thiserror::Error;
+use tokio::process::Command;
+use tokio::sync::Mutex;
+
+/// Maximum per-file input size (1 MiB) inspected when generating text diffs.
+pub const MAX_DIFF_BYTES: usize = 1_048_576;
+
+/// Prefix length inspected for NUL bytes to detect binary files.
+const BINARY_PROBE_BYTES: usize = 8 * 1024;
+
+/// Maximum sanitized commit message length in bytes.
+pub const MAX_COMMIT_MESSAGE_BYTES: usize = 4_096;
+
+/// Maximum sanitized author name or email length in characters.
+const MAX_AUTHOR_FIELD_CHARS: usize = 128;
+
+/// Default maximum commit history entries returned by [`GitService::log`].
+pub const DEFAULT_LOG_LIMIT: usize = 25;
+
+/// Hard upper bound on commit history entries returned by [`GitService::log`].
+pub const MAX_LOG_LIMIT: usize = 100;
+
+/// Maximum commits walked when computing ahead/behind counts against upstream.
+const MAX_AHEAD_BEHIND_WALK: usize = 500;
+
+/// Hard timeout enforced on each non-interactive `git` CLI subprocess invocation.
+const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Maximum retry attempts when `.git/index.lock` is transiently held by another process.
+pub const INDEX_LOCK_MAX_ATTEMPTS: usize = 5;
+
+/// Exponential backoff delays (in milliseconds) between `.git/index.lock` retries.
+const INDEX_LOCK_BACKOFF_MS: [u64; INDEX_LOCK_MAX_ATTEMPTS] = [50, 100, 200, 400, 800];
+
+/// Number of context lines included around diff hunks.
+const DIFF_CONTEXT_LINES: usize = 3;
+
+/// Relative directory prefixes permitted for CP Git status, diffing, staging, and commits.
+pub const ALLOWED_PREFIXES: &[&str] = &[
+    "content/",
+    "blueprints/",
+    "fieldsets/",
+    "blocks/",
+    "templates/",
+    "config/",
+];
+
+/// Sensitive filename extensions blocked unconditionally across all paths.
+const BLOCKED_EXTENSIONS: &[&str] = &[
+    ".sqlite",
+    ".sqlite3",
+    ".sqlite-wal",
+    ".sqlite-shm",
+    ".db",
+    ".pem",
+    ".key",
+];
+
+/// Sensitive top-level directory prefixes blocked unconditionally.
+const BLOCKED_PREFIXES: &[&str] = &[
+    ".git/",
+    "storage/",
+    "node_modules/",
+    "target/",
+    "public/build/",
+];
+
+// =============================================================================
+// Error Types
+// =============================================================================
+
+/// Errors returned by [`GitService`] read or write operations.
+#[derive(Debug, Error)]
+pub enum GitError {
+    /// Target workspace root is not a Git repository (no parent climb performed).
+    #[error("workspace root '{root}' is not a Git repository")]
+    NotARepository { root: PathBuf },
+
+    /// Requested path violated allowlist, blocklist, symlink, traversal, or argument guards.
+    #[error("path '{path}' is not permitted for Git operations: {reason}")]
+    DisallowedPath { path: String, reason: String },
+
+    /// No allowlisted paths were selected for commit.
+    #[error("at least one allowlisted file path must be selected to commit")]
+    EmptyPathSelection,
+
+    /// Commit message was empty or invalid.
+    #[error("commit message is invalid: {reason}")]
+    InvalidCommitMessage { reason: String },
+
+    /// Nothing changed in the selected paths relative to HEAD.
+    #[error("nothing to commit for the selected paths")]
+    NothingToCommit,
+
+    /// `.git/index.lock` remained locked across all bounded retry attempts.
+    #[error(
+        "Git index lock '{path}' remained busy after {attempts} attempts; wait for any external Git command to finish and retry"
+    )]
+    IndexLocked { path: String, attempts: usize },
+
+    /// Non-interactive `git` subprocess exceeded its execution timeout.
+    #[error("git {subcommand} timed out after {timeout_secs}s")]
+    CommandTimeout {
+        subcommand: String,
+        timeout_secs: u64,
+    },
+
+    /// Non-interactive `git` subprocess exited with a non-zero status.
+    #[error("git {subcommand} failed: {stderr}")]
+    CommandFailed { subcommand: String, stderr: String },
+
+    /// Pure-Rust `gix` read operation failed.
+    #[error("Git repository read error: {message}")]
+    Gix { message: String },
+
+    /// Underlying filesystem or process spawn I/O error.
+    #[error("Git I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+// =============================================================================
+// Public Domain DTOs
+// =============================================================================
+
+/// Author identity attributed to a Stoke Git commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitAuthor {
+    pub name: String,
+    pub email: String,
+}
+
+impl GitAuthor {
+    /// Creates a new [`GitAuthor`].
+    #[must_use]
+    pub fn new(name: impl Into<String>, email: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            email: email.into(),
+        }
+    }
+
+    /// Canonical default attribution for Control Panel / system commits.
+    #[must_use]
+    pub fn stoke_default() -> Self {
+        Self::new("Stoke CMS", "cms@stoke.local")
+    }
+
+    /// Canonical attribution for MCP agent auto-commits.
+    #[must_use]
+    pub fn mcp_agent(actor_label: Option<&str>) -> Self {
+        let name = actor_label
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Stoke MCP Agent");
+        Self::new(name, "mcp@stoke.local")
+    }
+
+    /// Sanitizes author name and email, stripping control chars, newlines, and angle brackets.
+    #[must_use]
+    pub fn sanitized(&self) -> Self {
+        let clean_name = sanitize_author_field(&self.name);
+        let clean_email = sanitize_author_field(&self.email);
+        Self {
+            name: if clean_name.is_empty() {
+                "Stoke CMS".to_owned()
+            } else {
+                clean_name
+            },
+            email: if clean_email.is_empty() || !clean_email.contains('@') {
+                "cms@stoke.local".to_owned()
+            } else {
+                clean_email
+            },
+        }
+    }
+}
+
+/// Fast repository status summary for the CP Studio Rail & Git header.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitSummary {
+    pub is_repo: bool,
+    pub branch: String,
+    pub detached: bool,
+    pub unborn: bool,
+    pub ahead: usize,
+    pub behind: usize,
+    pub has_upstream: bool,
+    pub changed_count: usize,
+    pub last_commit_at: Option<DateTime<Utc>>,
+    pub last_commit_author: Option<String>,
+    pub synced_label: String,
+}
+
+impl GitSummary {
+    /// Fallback summary when the workspace is not a Git repository.
+    #[must_use]
+    pub fn not_a_repo(default_branch: &str) -> Self {
+        Self {
+            is_repo: false,
+            branch: if default_branch.trim().is_empty() {
+                "main".to_owned()
+            } else {
+                default_branch.trim().to_owned()
+            },
+            detached: false,
+            unborn: false,
+            ahead: 0,
+            behind: 0,
+            has_upstream: false,
+            changed_count: 0,
+            last_commit_at: None,
+            last_commit_author: None,
+            synced_label: "local files".to_owned(),
+        }
+    }
+}
+
+/// Kind of working-tree / index change detected on an allowlisted file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileChangeStatus {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+}
+
+impl FileChangeStatus {
+    /// Short single-letter badge matching Git porcelain & Paraframe `frame:up1fxjped7`.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Added => "A",
+            Self::Modified => "M",
+            Self::Deleted => "D",
+            Self::Renamed => "R",
+        }
+    }
+}
+
+/// Single allowlisted modified/added/deleted file in the workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangedFile {
+    pub path: String,
+    pub status: FileChangeStatus,
+    pub status_code: String,
+    pub category: String,
+    pub staged: bool,
+    pub unstaged: bool,
+    pub additions: usize,
+    pub deletions: usize,
+    pub is_binary: bool,
+}
+
+/// Classification of a single line inside a [`DiffHunk`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffLineKind {
+    Context,
+    Added,
+    Removed,
+}
+
+/// Single diff line with 1-based old/new line numbers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffLine {
+    pub kind: DiffLineKind,
+    pub old_line: Option<usize>,
+    pub new_line: Option<usize>,
+    pub content: String,
+}
+
+/// Contiguous unified diff hunk with `@@ -a,b +c,d @@` header and lines.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffHunk {
+    pub header: String,
+    pub old_start: usize,
+    pub old_lines: usize,
+    pub new_start: usize,
+    pub new_lines: usize,
+    pub lines: Vec<DiffLine>,
+}
+
+/// Structured and unified diff of a single allowlisted file against `HEAD`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileDiff {
+    pub path: String,
+    pub status: FileChangeStatus,
+    pub status_code: String,
+    pub is_binary: bool,
+    pub truncated: bool,
+    pub additions: usize,
+    pub deletions: usize,
+    pub hunks: Vec<DiffHunk>,
+    pub unified: String,
+}
+
+/// Single commit entry in repository history (`git log`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitRecord {
+    pub hash: String,
+    pub short_hash: String,
+    pub summary: String,
+    pub body: Option<String>,
+    pub author_name: String,
+    pub author_email: String,
+    pub committed_at: DateTime<Utc>,
+    pub is_unpushed: bool,
+    pub changed_files: Vec<String>,
+}
+
+/// Receipt returned after a successful hardened `stage_and_commit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitResult {
+    pub hash: String,
+    pub short_hash: String,
+    pub summary: String,
+    pub branch: String,
+    pub author_name: String,
+    pub author_email: String,
+    pub committed_files: Vec<String>,
+}
+
+// =============================================================================
+// Path Validation (Strict Allowlist + Hard Blocklist + Symlink Rejection)
+// =============================================================================
+
+/// Returns the display category (`content`, `blueprints`, `fieldsets`, `blocks`, `templates`,
+/// `config`) for an allowlisted relative POSIX path.
+#[must_use]
+pub fn category_for_path(rel_path: &str) -> &'static str {
+    if rel_path.starts_with("content/") {
+        "content"
+    } else if rel_path.starts_with("blueprints/") {
+        "blueprints"
+    } else if rel_path.starts_with("fieldsets/") {
+        "fieldsets"
+    } else if rel_path.starts_with("blocks/") {
+        "blocks"
+    } else if rel_path.starts_with("templates/") {
+        "templates"
+    } else if rel_path.starts_with("config/") {
+        "config"
+    } else {
+        "other"
+    }
+}
+
+/// Checks purely lexical allowlist/blocklist rules for a repository-relative POSIX path.
+///
+/// Used when filtering `gix` status/log entries before exposing them in the Control Panel.
+#[must_use]
+pub fn is_allowlisted_display_path(raw_path: &str) -> bool {
+    normalize_and_check_lexical(raw_path).is_ok()
+}
+
+/// Lexically validates a relative path against all Stoke Git allowlist and blocklist rules.
+fn normalize_and_check_lexical(raw_path: &str) -> Result<String, GitError> {
+    if raw_path.is_empty() {
+        return Err(GitError::DisallowedPath {
+            path: raw_path.to_owned(),
+            reason: "path must not be empty".to_owned(),
+        });
+    }
+    if raw_path.contains('\0') {
+        return Err(GitError::DisallowedPath {
+            path: raw_path.to_owned(),
+            reason: "path must not contain NUL bytes".to_owned(),
+        });
+    }
+    if raw_path.chars().any(char::is_control) {
+        return Err(GitError::DisallowedPath {
+            path: raw_path.to_owned(),
+            reason: "path must not contain control characters".to_owned(),
+        });
+    }
+    if raw_path.contains('\\') {
+        return Err(GitError::DisallowedPath {
+            path: raw_path.to_owned(),
+            reason: "backslashes are not permitted in Git paths".to_owned(),
+        });
+    }
+    if raw_path.starts_with('/') || Path::new(raw_path).is_absolute() {
+        return Err(GitError::DisallowedPath {
+            path: raw_path.to_owned(),
+            reason: "absolute paths are forbidden".to_owned(),
+        });
+    }
+    if raw_path.starts_with('-') {
+        return Err(GitError::DisallowedPath {
+            path: raw_path.to_owned(),
+            reason: "dash-prefixed paths are forbidden".to_owned(),
+        });
+    }
+
+    let mut segments: Vec<&str> = Vec::new();
+    for component in Path::new(raw_path).components() {
+        match component {
+            Component::Normal(seg) => {
+                let Some(s) = seg.to_str() else {
+                    return Err(GitError::DisallowedPath {
+                        path: raw_path.to_owned(),
+                        reason: "path must be valid UTF-8".to_owned(),
+                    });
+                };
+                if s.is_empty() || s.contains(':') {
+                    return Err(GitError::DisallowedPath {
+                        path: raw_path.to_owned(),
+                        reason: "path contains invalid segment or drive prefix".to_owned(),
+                    });
+                }
+                segments.push(s);
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(GitError::DisallowedPath {
+                    path: raw_path.to_owned(),
+                    reason: "parent directory traversal ('..') is forbidden".to_owned(),
+                });
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(GitError::DisallowedPath {
+                    path: raw_path.to_owned(),
+                    reason: "absolute or prefixed paths are forbidden".to_owned(),
+                });
+            }
+        }
+    }
+
+    if segments.is_empty() {
+        return Err(GitError::DisallowedPath {
+            path: raw_path.to_owned(),
+            reason: "path normalized to empty".to_owned(),
+        });
+    }
+
+    if segments[0].starts_with('-') {
+        return Err(GitError::DisallowedPath {
+            path: raw_path.to_owned(),
+            reason: "dash-prefixed path components are forbidden".to_owned(),
+        });
+    }
+
+    let normalized = segments.join("/");
+    let lower = normalized.to_ascii_lowercase();
+
+    // 1. Hard blocklist: forbidden directories, `.git`, `.env*`, and sensitive extensions.
+    for blocked_prefix in BLOCKED_PREFIXES {
+        if lower == blocked_prefix.trim_end_matches('/') || lower.starts_with(blocked_prefix) {
+            return Err(GitError::DisallowedPath {
+                path: raw_path.to_owned(),
+                reason: format!("path falls under blocked directory '{blocked_prefix}'"),
+            });
+        }
+    }
+
+    for seg in &segments {
+        let seg_lower = seg.to_ascii_lowercase();
+        if seg_lower == ".git" {
+            return Err(GitError::DisallowedPath {
+                path: raw_path.to_owned(),
+                reason: "'.git' internals cannot be staged or inspected".to_owned(),
+            });
+        }
+        if seg_lower == ".env" || seg_lower.starts_with(".env.") {
+            return Err(GitError::DisallowedPath {
+                path: raw_path.to_owned(),
+                reason: "environment secret files ('.env*') are strictly blocked".to_owned(),
+            });
+        }
+    }
+
+    for ext in BLOCKED_EXTENSIONS {
+        if lower.ends_with(ext) {
+            return Err(GitError::DisallowedPath {
+                path: raw_path.to_owned(),
+                reason: format!("sensitive file extension '{ext}' is strictly blocked"),
+            });
+        }
+    }
+
+    // 2. Explicit allowlist: only flat-file CMS directories may be staged/diffed.
+    if !ALLOWED_PREFIXES
+        .iter()
+        .any(|prefix| normalized.starts_with(prefix))
+    {
+        return Err(GitError::DisallowedPath {
+            path: raw_path.to_owned(),
+            reason: format!(
+                "path must reside under one of: {}",
+                ALLOWED_PREFIXES.join(", ")
+            ),
+        });
+    }
+
+    Ok(normalized)
+}
+
+/// Strictly validates `raw_path` against the Stoke Git allowlist, blocklist, `SafePath` sandbox,
+/// and per-component symlink rejection (`R5.1 §3.2`).
+///
+/// Works for existing files, untracked new files, and deleted tracked files whose parent
+/// directory may or may not still exist on disk.
+pub fn validate_allowlisted_path(repo_root: &Path, raw_path: &str) -> Result<String, GitError> {
+    let normalized = normalize_and_check_lexical(raw_path)?;
+
+    let canonical_root = fs::canonicalize(repo_root)?;
+    if !canonical_root.is_dir() {
+        return Err(GitError::NotARepository {
+            root: repo_root.to_path_buf(),
+        });
+    }
+
+    // Reject symlinks anywhere along the component chain (including in-repo symlinks!).
+    let mut current = canonical_root.clone();
+    for segment in normalized.split('/') {
+        current.push(segment);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(GitError::DisallowedPath {
+                        path: raw_path.to_owned(),
+                        reason: format!(
+                            "symlinks are forbidden in Git staging/diffing ('{}')",
+                            current.display()
+                        ),
+                    });
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // Remaining components do not exist on disk (e.g. deleted tracked file);
+                // ancestor chain up to here has already been verified symlink-free.
+                break;
+            }
+            Err(err) => return Err(GitError::Io(err)),
+        }
+    }
+
+    // Defense-in-depth: also validate through `stoke_core::fs::SafePath`.
+    let safe = SafePath::resolve(&canonical_root, &normalized).map_err(|err| {
+        GitError::DisallowedPath {
+            path: raw_path.to_owned(),
+            reason: err.to_string(),
+        }
+    })?;
+
+    let safe_rel = safe.relative().to_string_lossy().replace('\\', "/");
+    if safe_rel != normalized {
+        return Err(GitError::DisallowedPath {
+            path: raw_path.to_owned(),
+            reason: "resolved path diverged from normalized allowlisted path".to_owned(),
+        });
+    }
+
+    Ok(normalized)
+}
+
+/// Filters commit history paths to avoid exposing `.env*`, `.git`, or key/database filenames.
+fn is_safe_history_path(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with(".git/") || lower == ".git" {
+        return false;
+    }
+    if BLOCKED_EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) {
+        return false;
+    }
+    for seg in raw.split('/') {
+        let s = seg.to_ascii_lowercase();
+        if s == ".env" || s.starts_with(".env.") {
+            return false;
+        }
+    }
+    true
+}
+
+// =============================================================================
+// Input Sanitization Helpers
+// =============================================================================
+
+fn sanitize_author_field(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| !c.is_control() && !matches!(c, '<' | '>' | '\0'))
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(MAX_AUTHOR_FIELD_CHARS)
+        .collect()
+}
+
+/// Validates and sanitizes a user- or system-supplied commit message.
+pub fn sanitize_commit_message(raw: &str) -> Result<String, GitError> {
+    if raw.contains('\0') {
+        return Err(GitError::InvalidCommitMessage {
+            reason: "commit message must not contain NUL bytes".to_owned(),
+        });
+    }
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    if normalized
+        .chars()
+        .any(|c| c.is_control() && c != '\n' && c != '\t')
+    {
+        return Err(GitError::InvalidCommitMessage {
+            reason: "commit message contains disallowed control characters".to_owned(),
+        });
+    }
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return Err(GitError::InvalidCommitMessage {
+            reason: "commit message must not be empty".to_owned(),
+        });
+    }
+    if trimmed.len() > MAX_COMMIT_MESSAGE_BYTES {
+        return Err(GitError::InvalidCommitMessage {
+            reason: format!("commit message exceeds {MAX_COMMIT_MESSAGE_BYTES} bytes"),
+        });
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn sanitize_template_token(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| !c.is_control() && c != '\0')
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(120)
+        .collect()
+}
+
+// =============================================================================
+// GitService — Pure-Rust `gix` Reads + Hardened `git` CLI Writes
+// =============================================================================
+
+/// Thread-safe Git repository service for a single Stoke workspace.
+///
+/// - **Reads (`summary`, `status`, `diff_file`, `log`)**: 100% pure Rust via `gix 0.91`,
+///   offloaded to `tokio::task::spawn_blocking`, strictly read-only (never touches `.git/index.lock`),
+///   and never climbs into parent repositories.
+/// - **Writes (`stage_and_commit`, `auto_commit_paths`)**: serialized behind an in-process
+///   `tokio::sync::Mutex`, invoking non-interactive `git` CLI (`GIT_TERMINAL_PROMPT=0`,
+///   `-c core.hooksPath=/dev/null`, `-c commit.gpgsign=false`, `--only -- <paths>`) with
+///   strict allowlist/blocklist validation and bounded `.git/index.lock` retries.
+#[derive(Debug, Clone)]
+pub struct GitService {
+    root: Arc<PathBuf>,
+    write_lock: Arc<Mutex<()>>,
+}
+
+impl GitService {
+    /// Creates a [`GitService`] anchored at `root`.
+    #[must_use]
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: Arc::new(root.into()),
+            write_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    /// Returns the configured workspace root path.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        self.root.as_path()
+    }
+
+    /// Returns `true` if `self.root` is itself the working tree root of a Git repository
+    /// (never climbing into parent directories).
+    #[must_use]
+    pub fn is_repo_sync(&self) -> bool {
+        open_repo_exact(&self.root).is_ok()
+    }
+
+    /// Fast repository summary (branch, ahead/behind, changed allowlisted file count, last commit).
+    ///
+    /// Returns [`GitSummary::not_a_repo`] cleanly if the workspace is not a Git repository.
+    pub async fn summary(&self, default_branch: &str) -> GitSummary {
+        let root = Arc::clone(&self.root);
+        let fallback_branch = default_branch.to_owned();
+        tokio::task::spawn_blocking(move || read_summary_sync(&root, &fallback_branch))
+            .await
+            .unwrap_or_else(|_| GitSummary::not_a_repo(default_branch))
+    }
+
+    /// Synchronous summary helper for unit tests and CLI tools.
+    #[must_use]
+    pub fn summary_sync(&self, default_branch: &str) -> GitSummary {
+        read_summary_sync(&self.root, default_branch)
+    }
+
+    /// Lists all modified, added, and deleted files strictly within Stoke's flat-file allowlist,
+    /// deterministically sorted by path.
+    pub async fn status(&self) -> Result<Vec<ChangedFile>, GitError> {
+        let root = Arc::clone(&self.root);
+        tokio::task::spawn_blocking(move || read_status_sync(&root))
+            .await
+            .map_err(|err| GitError::Gix {
+                message: format!("status task failed: {err}"),
+            })?
+    }
+
+    /// Synchronous working-tree + index status helper.
+    pub fn status_sync(&self) -> Result<Vec<ChangedFile>, GitError> {
+        read_status_sync(&self.root)
+    }
+
+    /// Computes a structured hunk + unified diff between `HEAD` and the working tree for a single
+    /// allowlisted file path.
+    pub async fn diff_file(&self, rel_path: &str) -> Result<FileDiff, GitError> {
+        let root = Arc::clone(&self.root);
+        let path = rel_path.to_owned();
+        tokio::task::spawn_blocking(move || read_file_diff_sync(&root, &path))
+            .await
+            .map_err(|err| GitError::Gix {
+                message: format!("diff task failed: {err}"),
+            })?
+    }
+
+    /// Synchronous file diff helper.
+    pub fn diff_file_sync(&self, rel_path: &str) -> Result<FileDiff, GitError> {
+        read_file_diff_sync(&self.root, rel_path)
+    }
+
+    /// Reads recent commit history from `HEAD`, newest-first, capped at `limit` (1..=100).
+    pub async fn log(&self, limit: usize) -> Result<Vec<CommitRecord>, GitError> {
+        let root = Arc::clone(&self.root);
+        tokio::task::spawn_blocking(move || read_log_sync(&root, limit))
+            .await
+            .map_err(|err| GitError::Gix {
+                message: format!("log task failed: {err}"),
+            })?
+    }
+
+    /// Synchronous commit log helper.
+    pub fn log_sync(&self, limit: usize) -> Result<Vec<CommitRecord>, GitError> {
+        read_log_sync(&self.root, limit)
+    }
+
+    /// Stages and commits strictly the given allowlisted paths using hardened non-interactive `git`.
+    ///
+    /// - Rejects any non-allowlisted, blocklisted, symlinked, or traversal path before executing `git`.
+    /// - Uses `--only -- <paths>` so unrelated developer-staged changes are never swept in.
+    /// - Serializes writes behind an in-process mutex and retries `.git/index.lock` up to 5 times
+    ///   with exponential backoff (never deleting `.git/index.lock`).
+    pub async fn stage_and_commit(
+        &self,
+        paths: &[String],
+        message: &str,
+        author: &GitAuthor,
+    ) -> Result<CommitResult, GitError> {
+        if paths.is_empty() {
+            return Err(GitError::EmptyPathSelection);
+        }
+
+        let sanitized_message = sanitize_commit_message(message)?;
+        let clean_author = author.sanitized();
+
+        // Validate repo & every single path before acquiring lock or spawning git.
+        let canonical_root = {
+            let root = Arc::clone(&self.root);
+            tokio::task::spawn_blocking(move || {
+                let repo = open_repo_exact(&root)?;
+                let workdir = repo.workdir().ok_or_else(|| GitError::NotARepository {
+                    root: root.as_ref().clone(),
+                })?;
+                fs::canonicalize(workdir).map_err(GitError::Io)
+            })
+            .await
+            .map_err(|err| GitError::Gix {
+                message: format!("repo check task failed: {err}"),
+            })??
+        };
+
+        let mut validated_set = BTreeSet::new();
+        for raw in paths {
+            let clean = validate_allowlisted_path(&canonical_root, raw)?;
+            validated_set.insert(clean);
+        }
+        let validated_paths: Vec<String> = validated_set.into_iter().collect();
+
+        // Serialize in-process Git writes so concurrent CP/MCP mutations never contend.
+        let _guard = self.write_lock.lock().await;
+
+        // 1. Stage only the validated allowlisted paths (`git add -A -- <paths...>`).
+        let mut add_args: Vec<String> = Vec::with_capacity(validated_paths.len() + 3);
+        add_args.push("add".to_owned());
+        add_args.push("-A".to_owned());
+        add_args.push("--".to_owned());
+        add_args.extend(validated_paths.iter().cloned());
+
+        run_git_with_lock_retry(&canonical_root, "add", &add_args, &clean_author).await?;
+
+        // 2. Commit strictly those validated paths (`git commit -m <msg> --only -- <paths...>`).
+        let mut commit_args: Vec<String> = Vec::with_capacity(validated_paths.len() + 5);
+        commit_args.push("commit".to_owned());
+        commit_args.push("-m".to_owned());
+        commit_args.push(sanitized_message.clone());
+        commit_args.push("--only".to_owned());
+        commit_args.push("--".to_owned());
+        commit_args.extend(validated_paths.iter().cloned());
+
+        if let Err(err) =
+            run_git_with_lock_retry(&canonical_root, "commit", &commit_args, &clean_author).await
+        {
+            if let GitError::CommandFailed { ref stderr, .. } = err {
+                let lower = stderr.to_ascii_lowercase();
+                if lower.contains("nothing to commit")
+                    || lower.contains("no changes added to commit")
+                    || lower.contains("nothing added to commit")
+                {
+                    return Err(GitError::NothingToCommit);
+                }
+            }
+            return Err(err);
+        }
+
+        // 3. Read back the newly created HEAD commit via pure-Rust `gix`.
+        let root_for_read = canonical_root.clone();
+        let summary_line = sanitized_message
+            .lines()
+            .next()
+            .unwrap_or(&sanitized_message)
+            .to_owned();
+        let (hash, short_hash, branch) = tokio::task::spawn_blocking(move || {
+            let repo = open_repo_exact(&root_for_read)?;
+            let branch = read_branch_info(&repo).0;
+            let commit = repo.head_commit().map_err(|err| GitError::Gix {
+                message: format!("failed to read HEAD commit after commit: {err}"),
+            })?;
+            let hash = commit.id.to_string();
+            let short_hash = commit
+                .short_id()
+                .map(|p| p.to_string())
+                .unwrap_or_else(|_| hash.chars().take(7).collect());
+            Ok::<_, GitError>((hash, short_hash, branch))
+        })
+        .await
+        .map_err(|err| GitError::Gix {
+            message: format!("post-commit inspect task failed: {err}"),
+        })??;
+
+        Ok(CommitResult {
+            hash,
+            short_hash,
+            summary: summary_line,
+            branch,
+            author_name: clean_author.name,
+            author_email: clean_author.email,
+            committed_files: validated_paths,
+        })
+    }
+
+    /// Best-effort auto-commit helper triggered after CP/MCP flat-file saves when
+    /// `git.enabled && git.auto_commit` is active in `config/stoke.yaml`.
+    ///
+    /// Never propagates errors to callers so flat-file persistence always succeeds even if the
+    /// workspace is not a Git repository or an external Git command holds `.git/index.lock`.
+    pub async fn auto_commit_paths(
+        &self,
+        git_config: &GitConfig,
+        paths: &[String],
+        collection: &str,
+        action: &str,
+        slug: &str,
+        author: &GitAuthor,
+    ) -> Option<CommitResult> {
+        if !git_config.enabled || !git_config.auto_commit || paths.is_empty() {
+            return None;
+        }
+        if !self.is_repo_sync() {
+            return None;
+        }
+
+        let template = if git_config.commit_template.trim().is_empty() {
+            "content({collection}): {action} {slug}"
+        } else {
+            git_config.commit_template.as_str()
+        };
+        let message = template
+            .replace("{collection}", &sanitize_template_token(collection))
+            .replace("{action}", &sanitize_template_token(action))
+            .replace("{slug}", &sanitize_template_token(slug));
+
+        match self.stage_and_commit(paths, &message, author).await {
+            Ok(result) => Some(result),
+            Err(GitError::NothingToCommit | GitError::NotARepository { .. }) => None,
+            Err(err) => {
+                tracing::warn!(
+                    target: "stoke::git",
+                    error = %err,
+                    paths = ?paths,
+                    "best-effort git.auto_commit skipped"
+                );
+                None
+            }
+        }
+    }
+}
+
+// =============================================================================
+// Pure-Rust `gix 0.91` Read Implementations
+// =============================================================================
+
+/// Opens the Git repository rooted strictly at `root` without climbing into parent directories.
+fn open_repo_exact(root: &Path) -> Result<gix::Repository, GitError> {
+    let canonical_root = fs::canonicalize(root).map_err(|_| GitError::NotARepository {
+        root: root.to_path_buf(),
+    })?;
+
+    if !canonical_root.join(".git").exists() {
+        return Err(GitError::NotARepository {
+            root: root.to_path_buf(),
+        });
+    }
+
+    let repo = gix::open_opts(&canonical_root, gix::open::Options::isolated()).map_err(|_| {
+        GitError::NotARepository {
+            root: root.to_path_buf(),
+        }
+    })?;
+
+    let Some(workdir) = repo.workdir() else {
+        return Err(GitError::NotARepository {
+            root: root.to_path_buf(),
+        });
+    };
+    let canonical_workdir = fs::canonicalize(workdir).map_err(|_| GitError::NotARepository {
+        root: root.to_path_buf(),
+    })?;
+    if canonical_workdir != canonical_root {
+        return Err(GitError::NotARepository {
+            root: root.to_path_buf(),
+        });
+    }
+
+    Ok(repo)
+}
+
+/// Returns `(branch_name, detached, unborn)`.
+fn read_branch_info(repo: &gix::Repository) -> (String, bool, bool) {
+    let Ok(head) = repo.head() else {
+        return ("main".to_owned(), false, true);
+    };
+
+    let unborn = head.is_unborn();
+    let detached = head.is_detached();
+
+    if let Some(name) = head.referent_name() {
+        let short = name.shorten().to_str_lossy().into_owned();
+        (short, false, unborn)
+    } else if let Some(id) = head.id() {
+        let short = id.shorten_or_id().to_string();
+        (format!("HEAD ({short})"), true, false)
+    } else {
+        ("HEAD".to_owned(), detached, unborn)
+    }
+}
+
+/// Computes `(has_upstream, ahead, behind, unpushed_commit_ids)` via bounded `gix` rev-walks.
+fn compute_upstream_divergence(
+    repo: &gix::Repository,
+) -> (bool, usize, usize, HashSet<gix::ObjectId>) {
+    let Ok(Some(mut branch_ref)) = repo.head_ref() else {
+        return (false, 0, 0, HashSet::new());
+    };
+    let Ok(head_id) = branch_ref.peel_to_id() else {
+        return (false, 0, 0, HashSet::new());
+    };
+    let head_id = head_id.detach();
+
+    let upstream_ref = branch_ref
+        .remote_tracking_ref_name(gix::remote::Direction::Fetch)
+        .and_then(Result::ok)
+        .and_then(|name| repo.try_find_reference(name.as_ref()).ok().flatten());
+
+    let Some(mut upstream) = upstream_ref else {
+        return (false, 0, 0, HashSet::new());
+    };
+    let Ok(upstream_id) = upstream.peel_to_id() else {
+        return (false, 0, 0, HashSet::new());
+    };
+    let upstream_id = upstream_id.detach();
+
+    if head_id == upstream_id {
+        return (true, 0, 0, HashSet::new());
+    }
+
+    let mut unpushed = HashSet::new();
+    if let Ok(walk) = repo.rev_walk([head_id]).with_hidden([upstream_id]).all() {
+        for item in walk.take(MAX_AHEAD_BEHIND_WALK).flatten() {
+            unpushed.insert(item.id);
+        }
+    }
+
+    let mut behind = 0usize;
+    if let Ok(walk) = repo.rev_walk([upstream_id]).with_hidden([head_id]).all() {
+        for _ in walk.take(MAX_AHEAD_BEHIND_WALK).flatten() {
+            behind += 1;
+        }
+    }
+
+    let ahead = unpushed.len();
+    (true, ahead, behind, unpushed)
+}
+
+fn read_summary_sync(root: &Path, default_branch: &str) -> GitSummary {
+    let Ok(repo) = open_repo_exact(root) else {
+        return GitSummary::not_a_repo(default_branch);
+    };
+
+    let (branch, detached, unborn) = read_branch_info(&repo);
+    let (has_upstream, ahead, behind, _) = if unborn {
+        (false, 0, 0, HashSet::new())
+    } else {
+        compute_upstream_divergence(&repo)
+    };
+
+    let (last_commit_at, last_commit_author) = if unborn {
+        (None, None)
+    } else if let Ok(commit) = repo.head_commit() {
+        let committed_at = commit
+            .time()
+            .ok()
+            .and_then(|t| Utc.timestamp_opt(t.seconds, 0).single());
+        let author = commit
+            .author()
+            .ok()
+            .map(|sig| sig.name.to_str_lossy().into_owned());
+        (committed_at, author)
+    } else {
+        (None, None)
+    };
+
+    let changed_count = collect_status_entries(&repo, root, false)
+        .map(|items| items.len())
+        .unwrap_or(0);
+
+    let synced_label = if unborn {
+        if changed_count > 0 {
+            format!("{changed_count} uncommitted")
+        } else {
+            "unborn branch".to_owned()
+        }
+    } else if changed_count > 0 {
+        format!(
+            "{changed_count} {}",
+            if changed_count == 1 {
+                "change"
+            } else {
+                "changes"
+            }
+        )
+    } else if has_upstream && ahead > 0 {
+        format!("{ahead} ahead")
+    } else if has_upstream && behind > 0 {
+        format!("{behind} behind")
+    } else if let Some(ts) = last_commit_at {
+        format!("synced {}", format_short_age(ts, Utc::now()))
+    } else {
+        "clean".to_owned()
+    };
+
+    GitSummary {
+        is_repo: true,
+        branch,
+        detached,
+        unborn,
+        ahead,
+        behind,
+        has_upstream,
+        changed_count,
+        last_commit_at,
+        last_commit_author,
+        synced_label,
+    }
+}
+
+fn format_short_age(ts: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let secs = now.signed_duration_since(ts).num_seconds().max(0);
+    if secs < 60 {
+        "just now".to_owned()
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h ago", secs / 3600)
+    } else {
+        format!("{}d ago", secs / 86_400)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RawStatusEntry {
+    staged: bool,
+    unstaged: bool,
+    staged_status: Option<FileChangeStatus>,
+    unstaged_status: Option<FileChangeStatus>,
+}
+
+fn read_status_sync(root: &Path) -> Result<Vec<ChangedFile>, GitError> {
+    let repo = open_repo_exact(root)?;
+    collect_status_entries(&repo, root, true)
+}
+
+fn collect_status_entries(
+    repo: &gix::Repository,
+    root: &Path,
+    compute_diff_stats: bool,
+) -> Result<Vec<ChangedFile>, GitError> {
+    let canonical_root = fs::canonicalize(root)?;
+    let status_platform = repo
+        .status(gix::progress::Discard)
+        .map_err(|err| GitError::Gix {
+            message: format!("failed to initialize gix status: {err}"),
+        })?
+        .untracked_files(UntrackedFiles::Files);
+
+    let iter = status_platform
+        .into_iter(Vec::new())
+        .map_err(|err| GitError::Gix {
+            message: format!("failed to iterate gix status: {err}"),
+        })?;
+
+    let mut merged: BTreeMap<String, RawStatusEntry> = BTreeMap::new();
+
+    for item_res in iter {
+        let item = item_res.map_err(|err| GitError::Gix {
+            message: format!("gix status item error: {err}"),
+        })?;
+
+        let raw_path = item.location().to_str_lossy().replace('\\', "/");
+        let Ok(clean_path) = validate_allowlisted_path(&canonical_root, &raw_path) else {
+            continue;
+        };
+
+        match item {
+            StatusItem::TreeIndex(change) => {
+                use gix::diff::index::Change;
+                let st = match change {
+                    Change::Addition { .. } => FileChangeStatus::Added,
+                    Change::Deletion { .. } => FileChangeStatus::Deleted,
+                    Change::Modification { .. } => FileChangeStatus::Modified,
+                    Change::Rewrite { .. } => FileChangeStatus::Renamed,
+                };
+                let entry = merged.entry(clean_path).or_insert(RawStatusEntry {
+                    staged: false,
+                    unstaged: false,
+                    staged_status: None,
+                    unstaged_status: None,
+                });
+                entry.staged = true;
+                entry.staged_status = Some(st);
+            }
+            StatusItem::IndexWorktree(iw_item) => {
+                let Some(summary) = iw_item.summary() else {
+                    continue;
+                };
+                use gix::status::index_worktree::iter::Summary;
+                let st = match summary {
+                    Summary::Added | Summary::IntentToAdd | Summary::Copied => {
+                        FileChangeStatus::Added
+                    }
+                    Summary::Removed => FileChangeStatus::Deleted,
+                    Summary::Modified | Summary::TypeChange | Summary::Conflict => {
+                        FileChangeStatus::Modified
+                    }
+                    Summary::Renamed => FileChangeStatus::Renamed,
+                };
+                let entry = merged.entry(clean_path).or_insert(RawStatusEntry {
+                    staged: false,
+                    unstaged: false,
+                    staged_status: None,
+                    unstaged_status: None,
+                });
+                entry.unstaged = true;
+                entry.unstaged_status = Some(st);
+            }
+        }
+    }
+
+    let head_tree = repo.head_tree().ok();
+    let mut results = Vec::with_capacity(merged.len());
+
+    for (path, info) in merged {
+        let in_head = head_tree
+            .as_ref()
+            .and_then(|tree| tree.lookup_entry_by_path(&path).ok().flatten())
+            .is_some();
+        let on_disk = canonical_root.join(&path).is_file();
+
+        // If a newly staged file was subsequently deleted from the worktree and never in HEAD,
+        // skip it (net zero change vs HEAD).
+        if !in_head && !on_disk {
+            continue;
+        }
+
+        let effective_status = if !in_head && on_disk {
+            FileChangeStatus::Added
+        } else if in_head && !on_disk {
+            FileChangeStatus::Deleted
+        } else {
+            info.staged_status
+                .or(info.unstaged_status)
+                .unwrap_or(FileChangeStatus::Modified)
+        };
+
+        let (additions, deletions, is_binary) = if compute_diff_stats {
+            match compute_file_diff_with_tree(
+                &canonical_root,
+                head_tree.as_ref(),
+                &path,
+                effective_status,
+            ) {
+                Ok(diff) => (diff.additions, diff.deletions, diff.is_binary),
+                Err(_) => (0, 0, false),
+            }
+        } else {
+            (0, 0, false)
+        };
+
+        // If the file exists in both HEAD and worktree with zero net byte diff, skip it.
+        if in_head && on_disk && compute_diff_stats && !is_binary && additions == 0 && deletions == 0
+        {
+            let head_bytes = read_head_blob_bytes(head_tree.as_ref(), &path);
+            let work_bytes = read_worktree_bytes_capped(&canonical_root.join(&path)).ok();
+            if head_bytes.as_deref() == work_bytes.as_ref().map(|(b, _)| b.as_slice()) {
+                continue;
+            }
+        }
+
+        results.push(ChangedFile {
+            category: category_for_path(&path).to_owned(),
+            status: effective_status,
+            status_code: effective_status.code().to_owned(),
+            path,
+            staged: info.staged,
+            unstaged: info.unstaged,
+            additions,
+            deletions,
+            is_binary,
+        });
+    }
+
+    Ok(results)
+}
+
+fn read_head_blob_bytes(head_tree: Option<&gix::Tree<'_>>, rel_path: &str) -> Option<Vec<u8>> {
+    let entry = head_tree?.lookup_entry_by_path(rel_path).ok().flatten()?;
+    let obj = entry.object().ok()?;
+    if obj.kind != gix::object::Kind::Blob {
+        return None;
+    }
+    Some(obj.into_blob().take_data())
+}
+
+fn read_worktree_bytes_capped(abs_path: &Path) -> Result<(Vec<u8>, bool), std::io::Error> {
+    let file = File::open(abs_path)?;
+    let mut buf = Vec::new();
+    file.take((MAX_DIFF_BYTES + 1) as u64)
+        .read_to_end(&mut buf)?;
+    let truncated = buf.len() > MAX_DIFF_BYTES;
+    if truncated {
+        buf.truncate(MAX_DIFF_BYTES);
+    }
+    Ok((buf, truncated))
+}
+
+fn is_binary_bytes(bytes: &[u8]) -> bool {
+    let sample_len = bytes.len().min(BINARY_PROBE_BYTES);
+    bytes[..sample_len].contains(&0)
+}
+
+fn read_file_diff_sync(root: &Path, raw_path: &str) -> Result<FileDiff, GitError> {
+    let repo = open_repo_exact(root)?;
+    let canonical_root = fs::canonicalize(root)?;
+    let clean_path = validate_allowlisted_path(&canonical_root, raw_path)?;
+    let head_tree = repo.head_tree().ok();
+
+    let in_head = head_tree
+        .as_ref()
+        .and_then(|t| t.lookup_entry_by_path(&clean_path).ok().flatten())
+        .is_some();
+    let on_disk = canonical_root.join(&clean_path).is_file();
+    let status = match (in_head, on_disk) {
+        (false, true) => FileChangeStatus::Added,
+        (true, false) => FileChangeStatus::Deleted,
+        _ => FileChangeStatus::Modified,
+    };
+
+    compute_file_diff_with_tree(&canonical_root, head_tree.as_ref(), &clean_path, status)
+}
+
+fn compute_file_diff_with_tree(
+    canonical_root: &Path,
+    head_tree: Option<&gix::Tree<'_>>,
+    clean_path: &str,
+    status: FileChangeStatus,
+) -> Result<FileDiff, GitError> {
+    let mut truncated = false;
+
+    let old_bytes = read_head_blob_bytes(head_tree, clean_path).map(|mut b| {
+        if b.len() > MAX_DIFF_BYTES {
+            truncated = true;
+            b.truncate(MAX_DIFF_BYTES);
+        }
+        b
+    });
+
+    let abs_path = canonical_root.join(clean_path);
+    let new_bytes = match read_worktree_bytes_capped(&abs_path) {
+        Ok((bytes, was_trunc)) => {
+            if was_trunc {
+                truncated = true;
+            }
+            Some(bytes)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(GitError::Io(err)),
+    };
+
+    let old_slice = old_bytes.as_deref().unwrap_or(&[]);
+    let new_slice = new_bytes.as_deref().unwrap_or(&[]);
+
+    if is_binary_bytes(old_slice) || is_binary_bytes(new_slice) {
+        return Ok(FileDiff {
+            path: clean_path.to_owned(),
+            status,
+            status_code: status.code().to_owned(),
+            is_binary: true,
+            truncated,
+            additions: 0,
+            deletions: 0,
+            hunks: Vec::new(),
+            unified: format!("Binary file {clean_path} differs"),
+        });
+    }
+
+    let Ok(old_str) = std::str::from_utf8(old_slice) else {
+        return Ok(FileDiff {
+            path: clean_path.to_owned(),
+            status,
+            status_code: status.code().to_owned(),
+            is_binary: true,
+            truncated,
+            additions: 0,
+            deletions: 0,
+            hunks: Vec::new(),
+            unified: format!("Binary file {clean_path} differs"),
+        });
+    };
+    let Ok(new_str) = std::str::from_utf8(new_slice) else {
+        return Ok(FileDiff {
+            path: clean_path.to_owned(),
+            status,
+            status_code: status.code().to_owned(),
+            is_binary: true,
+            truncated,
+            additions: 0,
+            deletions: 0,
+            hunks: Vec::new(),
+            unified: format!("Binary file {clean_path} differs"),
+        });
+    };
+
+    let input = InternedInput::new(old_str, new_str);
+    let diff = diff_with_slider_heuristics(Algorithm::Histogram, &input);
+    let additions = diff.count_additions() as usize;
+    let deletions = diff.count_removals() as usize;
+
+    let raw_hunks: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> = diff
+        .hunks()
+        .map(|h| {
+            (
+                h.before.start as usize..h.before.end as usize,
+                h.after.start as usize..h.after.end as usize,
+            )
+        })
+        .collect();
+
+    let before_len = input.before.len();
+    let after_len = input.after.len();
+
+    // Group adjacent raw hunks whose context windows overlap or touch.
+    let mut grouped: Vec<Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>> = Vec::new();
+    for (b_rng, a_rng) in raw_hunks {
+        if let Some(last_group) = grouped.last_mut()
+            && let Some((prev_b, _)) = last_group.last()
+            && b_rng.start <= prev_b.end.saturating_add(DIFF_CONTEXT_LINES * 2)
+        {
+            last_group.push((b_rng, a_rng));
+            continue;
+        }
+        grouped.push(vec![(b_rng, a_rng)]);
+    }
+
+    let mut hunks = Vec::with_capacity(grouped.len());
+    let mut unified = String::new();
+
+    for group in grouped {
+        let first_b = group[0].0.start;
+        let first_a = group[0].1.start;
+        let last_b = group[group.len() - 1].0.end;
+        let last_a = group[group.len() - 1].1.end;
+
+        let ctx_b_start = first_b.saturating_sub(DIFF_CONTEXT_LINES);
+        let ctx_a_start = first_a.saturating_sub(DIFF_CONTEXT_LINES);
+        let ctx_b_end = (last_b + DIFF_CONTEXT_LINES).min(before_len);
+        let ctx_a_end = (last_a + DIFF_CONTEXT_LINES).min(after_len);
+
+        let old_lines_count = ctx_b_end.saturating_sub(ctx_b_start);
+        let new_lines_count = ctx_a_end.saturating_sub(ctx_a_start);
+        let old_start_1 = if old_lines_count == 0 {
+            ctx_b_start
+        } else {
+            ctx_b_start + 1
+        };
+        let new_start_1 = if new_lines_count == 0 {
+            ctx_a_start
+        } else {
+            ctx_a_start + 1
+        };
+
+        let header = format!(
+            "@@ -{old_start_1},{old_lines_count} +{new_start_1},{new_lines_count} @@"
+        );
+        unified.push_str(&header);
+        unified.push('\n');
+
+        let mut lines = Vec::new();
+        let mut cur_b = ctx_b_start;
+        let mut cur_a = ctx_a_start;
+
+        for (b_rng, a_rng) in group {
+            // Leading / interstitial context lines.
+            while cur_b < b_rng.start && cur_a < a_rng.start {
+                let text = strip_line_ending(input.interner[input.before[cur_b]]);
+                unified.push(' ');
+                unified.push_str(&text);
+                unified.push('\n');
+                lines.push(DiffLine {
+                    kind: DiffLineKind::Context,
+                    old_line: Some(cur_b + 1),
+                    new_line: Some(cur_a + 1),
+                    content: text,
+                });
+                cur_b += 1;
+                cur_a += 1;
+            }
+            // Removed lines.
+            while cur_b < b_rng.end {
+                let text = strip_line_ending(input.interner[input.before[cur_b]]);
+                unified.push('-');
+                unified.push_str(&text);
+                unified.push('\n');
+                lines.push(DiffLine {
+                    kind: DiffLineKind::Removed,
+                    old_line: Some(cur_b + 1),
+                    new_line: None,
+                    content: text,
+                });
+                cur_b += 1;
+            }
+            // Added lines.
+            while cur_a < a_rng.end {
+                let text = strip_line_ending(input.interner[input.after[cur_a]]);
+                unified.push('+');
+                unified.push_str(&text);
+                unified.push('\n');
+                lines.push(DiffLine {
+                    kind: DiffLineKind::Added,
+                    old_line: None,
+                    new_line: Some(cur_a + 1),
+                    content: text,
+                });
+                cur_a += 1;
+            }
+        }
+
+        // Trailing context lines.
+        while cur_b < ctx_b_end && cur_a < ctx_a_end {
+            let text = strip_line_ending(input.interner[input.before[cur_b]]);
+            unified.push(' ');
+            unified.push_str(&text);
+            unified.push('\n');
+            lines.push(DiffLine {
+                kind: DiffLineKind::Context,
+                old_line: Some(cur_b + 1),
+                new_line: Some(cur_a + 1),
+                content: text,
+            });
+            cur_b += 1;
+            cur_a += 1;
+        }
+
+        hunks.push(DiffHunk {
+            header,
+            old_start: old_start_1,
+            old_lines: old_lines_count,
+            new_start: new_start_1,
+            new_lines: new_lines_count,
+            lines,
+        });
+    }
+
+    Ok(FileDiff {
+        path: clean_path.to_owned(),
+        status,
+        status_code: status.code().to_owned(),
+        is_binary: false,
+        truncated,
+        additions,
+        deletions,
+        hunks,
+        unified,
+    })
+}
+
+fn strip_line_ending(line: &str) -> String {
+    line.strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .or_else(|| line.strip_suffix('\r'))
+        .unwrap_or(line)
+        .to_owned()
+}
+
+fn read_log_sync(root: &Path, limit: usize) -> Result<Vec<CommitRecord>, GitError> {
+    let repo = open_repo_exact(root)?;
+    let head = repo.head().map_err(|err| GitError::Gix {
+        message: format!("failed to inspect HEAD: {err}"),
+    })?;
+    if head.is_unborn() {
+        return Ok(Vec::new());
+    }
+    let Some(head_id) = head.id().map(|id| id.detach()) else {
+        return Ok(Vec::new());
+    };
+
+    let (_, _, _, unpushed_ids) = compute_upstream_divergence(&repo);
+    let capped_limit = limit.clamp(1, MAX_LOG_LIMIT);
+
+    let walk = repo
+        .rev_walk([head_id])
+        .sorting(Sorting::ByCommitTime(CommitTimeOrder::NewestFirst))
+        .all()
+        .map_err(|err| GitError::Gix {
+            message: format!("failed to start rev_walk: {err}"),
+        })?;
+
+    let mut records = Vec::new();
+    for info_res in walk.take(capped_limit) {
+        let info = info_res.map_err(|err| GitError::Gix {
+            message: format!("rev_walk iteration error: {err}"),
+        })?;
+        let commit = info.object().map_err(|err| GitError::Gix {
+            message: format!("failed to decode commit object: {err}"),
+        })?;
+
+        let hash = commit.id.to_string();
+        let short_hash = commit
+            .short_id()
+            .map(|p| p.to_string())
+            .unwrap_or_else(|_| hash.chars().take(7).collect());
+
+        let msg_ref = commit.message().map_err(|err| GitError::Gix {
+            message: format!("failed to decode commit message: {err}"),
+        })?;
+        let summary = msg_ref.title.to_str_lossy().trim().to_owned();
+        let body = msg_ref
+            .body
+            .map(|b| b.to_str_lossy().trim().to_owned())
+            .filter(|b| !b.is_empty());
+
+        let (author_name, author_email) = commit
+            .author()
+            .map(|sig| {
+                (
+                    sig.name.to_str_lossy().into_owned(),
+                    sig.email.to_str_lossy().into_owned(),
+                )
+            })
+            .unwrap_or_else(|_| ("Unknown".to_owned(), String::new()));
+
+        let committed_at = commit
+            .time()
+            .ok()
+            .and_then(|t| Utc.timestamp_opt(t.seconds, 0).single())
+            .unwrap_or_else(Utc::now);
+
+        let changed_files = collect_commit_changed_files(&repo, &commit);
+
+        records.push(CommitRecord {
+            is_unpushed: unpushed_ids.contains(&commit.id),
+            hash,
+            short_hash,
+            summary,
+            body,
+            author_name,
+            author_email,
+            committed_at,
+            changed_files,
+        });
+    }
+
+    Ok(records)
+}
+
+fn collect_commit_changed_files(repo: &gix::Repository, commit: &gix::Commit<'_>) -> Vec<String> {
+    let Ok(commit_tree) = commit.tree() else {
+        return Vec::new();
+    };
+    let parent_tree = commit
+        .parent_ids()
+        .next()
+        .and_then(|pid| pid.object().ok())
+        .and_then(|obj| obj.into_commit().tree().ok());
+
+    let mut opts = gix::diff::Options::default();
+    opts.track_path();
+
+    let Ok(changes) = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&commit_tree), Some(opts))
+    else {
+        return Vec::new();
+    };
+
+    let mut files: BTreeSet<String> = BTreeSet::new();
+    for change in changes {
+        let loc = change.location().to_str_lossy().replace('\\', "/");
+        if is_safe_history_path(&loc) {
+            files.insert(loc);
+        }
+    }
+    files.into_iter().collect()
+}
+
+// =============================================================================
+// Hardened Non-Interactive `git` CLI Subprocess Execution & `index.lock` Retry
+// =============================================================================
+
+async fn run_git_with_lock_retry(
+    canonical_root: &Path,
+    subcommand: &str,
+    args: &[String],
+    author: &GitAuthor,
+) -> Result<String, GitError> {
+    for (attempt, &base_delay_ms) in INDEX_LOCK_BACKOFF_MS.iter().enumerate() {
+        let output = run_git_once(canonical_root, subcommand, args, author).await?;
+        if output.status.success() {
+            return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+        }
+
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let combined = if stderr.is_empty() {
+            stdout
+        } else {
+            stderr.clone()
+        };
+
+        if is_index_lock_error(&combined) {
+            if attempt + 1 < INDEX_LOCK_MAX_ATTEMPTS {
+                let jitter_ms = u64::try_from((attempt * 7) % 25).unwrap_or(0);
+                let wait = Duration::from_millis(base_delay_ms + jitter_ms);
+                tracing::debug!(
+                    target: "stoke::git",
+                    subcommand,
+                    attempt = attempt + 1,
+                    wait_ms = wait.as_millis(),
+                    "transient .git/index.lock contention; retrying"
+                );
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+            return Err(GitError::IndexLocked {
+                path: ".git/index.lock".to_owned(),
+                attempts: INDEX_LOCK_MAX_ATTEMPTS,
+            });
+        }
+
+        return Err(GitError::CommandFailed {
+            subcommand: subcommand.to_owned(),
+            stderr: combined,
+        });
+    }
+
+    Err(GitError::IndexLocked {
+        path: ".git/index.lock".to_owned(),
+        attempts: INDEX_LOCK_MAX_ATTEMPTS,
+    })
+}
+
+fn is_index_lock_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("index.lock")
+        && (lower.contains("file exists")
+            || lower.contains("unable to create")
+            || lower.contains("another git process"))
+}
+
+async fn run_git_once(
+    canonical_root: &Path,
+    subcommand: &str,
+    args: &[String],
+    author: &GitAuthor,
+) -> Result<std::process::Output, GitError> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(canonical_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        // Strict non-interactive & network-disabled environment guards (`R5.1 §3.2`).
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "/usr/bin/false")
+        .env("SSH_ASKPASS", "/usr/bin/false")
+        .env("GIT_SSH_COMMAND", "false")
+        .env("LC_ALL", "C")
+        .env("GIT_AUTHOR_NAME", &author.name)
+        .env("GIT_AUTHOR_EMAIL", &author.email)
+        .env("GIT_COMMITTER_NAME", &author.name)
+        .env("GIT_COMMITTER_EMAIL", &author.email)
+        // Hardened per-invocation Git config flags (disable ext protocol, gpg pinentry, and hooks).
+        .arg("-c")
+        .arg("protocol.ext.allow=never")
+        .arg("-c")
+        .arg("commit.gpgsign=false")
+        .arg("-c")
+        .arg("core.hooksPath=/dev/null")
+        .arg("-c")
+        .arg(format!("user.name={}", author.name))
+        .arg("-c")
+        .arg(format!("user.email={}", author.email))
+        .args(args);
+
+    let child = cmd.spawn()?;
+    match tokio::time::timeout(GIT_COMMAND_TIMEOUT, child.wait_with_output()).await {
+        Ok(res) => res.map_err(GitError::Io),
+        Err(_) => Err(GitError::CommandTimeout {
+            subcommand: subcommand.to_owned(),
+            timeout_secs: GIT_COMMAND_TIMEOUT.as_secs(),
+        }),
+    }
+}
+
+// =============================================================================
+// Unit & Integration Tests (`cargo test -p stoke-git`)
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command as StdCommand;
+    use tempfile::TempDir;
+
+    fn git_setup(root: &Path, args: &[&str]) {
+        let output = StdCommand::new("git")
+            .current_dir(root)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["-c", "user.name=Init Bot", "-c", "user.email=init@stoke.test"])
+            .args(args)
+            .output()
+            .expect("spawn git setup command");
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn write_file(root: &Path, rel: &str, bytes: &[u8]) {
+        let abs = root.join(rel);
+        if let Some(parent) = abs.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&abs, bytes).unwrap();
+    }
+
+    fn init_fixture_repo() -> TempDir {
+        let dir = TempDir::new().unwrap();
+        git_setup(dir.path(), &["init", "-b", "main"]);
+        write_file(
+            dir.path(),
+            "content/collections/articles/hello.md",
+            b"---\ntitle: Hello Stoke\nstatus: draft\n---\nInitial body line.\n",
+        );
+        write_file(
+            dir.path(),
+            "blueprints/collections/articles/article.yaml",
+            b"handle: article\ntitle: Article\n",
+        );
+        git_setup(dir.path(), &["add", "."]);
+        git_setup(dir.path(), &["commit", "-m", "chore: initial content"]);
+        dir
+    }
+
+    #[tokio::test]
+    async fn status_diff_log_and_attributed_commit_work_end_to_end() {
+        let dir = init_fixture_repo();
+        let svc = GitService::new(dir.path());
+
+        // Initially clean
+        let summary = svc.summary("main").await;
+        assert!(summary.is_repo);
+        assert_eq!(summary.branch, "main");
+        assert!(!summary.unborn);
+        assert!(!summary.detached);
+        assert_eq!(summary.changed_count, 0);
+        assert!(svc.status().await.unwrap().is_empty());
+
+        // Modify an existing article, add a new article, delete blueprint, and create ignored sensitive files.
+        write_file(
+            dir.path(),
+            "content/collections/articles/hello.md",
+            b"---\ntitle: Hello Stoke\nstatus: published\n---\nInitial body line.\nSecond paragraph.\n",
+        );
+        write_file(
+            dir.path(),
+            "content/collections/articles/new-post.md",
+            b"---\ntitle: New Post\n---\nFresh post.\n",
+        );
+        fs::remove_file(dir.path().join("blueprints/collections/articles/article.yaml")).unwrap();
+        // Sensitive & non-allowlisted files MUST NOT appear in status
+        write_file(dir.path(), ".env", b"APP_KEY=super-secret\n");
+        write_file(dir.path(), "storage/stoke.sqlite", b"sqlite-bytes");
+        write_file(dir.path(), "README.md", b"outside allowlist");
+
+        let changes = svc.status().await.unwrap();
+        let paths: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "blueprints/collections/articles/article.yaml",
+                "content/collections/articles/hello.md",
+                "content/collections/articles/new-post.md",
+            ]
+        );
+        assert_eq!(changes[0].status, FileChangeStatus::Deleted);
+        assert_eq!(changes[0].status_code, "D");
+        assert_eq!(changes[1].status, FileChangeStatus::Modified);
+        assert_eq!(changes[1].status_code, "M");
+        assert_eq!(changes[1].additions, 2);
+        assert_eq!(changes[1].deletions, 1);
+        assert_eq!(changes[2].status, FileChangeStatus::Added);
+        assert_eq!(changes[2].status_code, "A");
+
+        // Diff modified file
+        let diff = svc
+            .diff_file("content/collections/articles/hello.md")
+            .await
+            .unwrap();
+        assert!(!diff.is_binary);
+        assert!(!diff.truncated);
+        assert_eq!(diff.additions, 2);
+        assert_eq!(diff.deletions, 1);
+        assert!(!diff.hunks.is_empty());
+        assert!(diff.unified.contains("-status: draft"));
+        assert!(diff.unified.contains("+status: published"));
+        assert!(diff.unified.contains("+Second paragraph."));
+
+        // Stage an unrelated outside file in git directly and verify `--only` does NOT sweep it into our commit!
+        git_setup(dir.path(), &["add", "README.md"]);
+
+        let author = GitAuthor::new("Theo Brennan", "theo@fieldnotes.dev");
+        let commit_res = svc
+            .stage_and_commit(
+                &[
+                    "content/collections/articles/hello.md".to_owned(),
+                    "content/collections/articles/new-post.md".to_owned(),
+                    "blueprints/collections/articles/article.yaml".to_owned(),
+                ],
+                "content: publish hello and add new post",
+                &author,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(commit_res.branch, "main");
+        assert_eq!(commit_res.author_name, "Theo Brennan");
+        assert_eq!(commit_res.author_email, "theo@fieldnotes.dev");
+        assert_eq!(commit_res.committed_files.len(), 3);
+        assert!(!commit_res.hash.is_empty());
+        assert!(!commit_res.short_hash.is_empty());
+
+        // Verify log reflects exact author & changed files (and did NOT commit README.md or .env)
+        let log = svc.log(10).await.unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].summary, "content: publish hello and add new post");
+        assert_eq!(log[0].author_name, "Theo Brennan");
+        assert_eq!(log[0].author_email, "theo@fieldnotes.dev");
+        assert!(
+            !log[0].changed_files.iter().any(|p| p == "README.md" || p == ".env"),
+            "unrelated staged file must never be swept into CMS commit: {:?}",
+            log[0].changed_files
+        );
+        assert!(log[0]
+            .changed_files
+            .contains(&"content/collections/articles/hello.md".to_owned()));
+
+        // Working tree allowlisted files are now clean
+        assert!(svc.status().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unborn_repository_handles_status_diff_log_and_initial_commit() {
+        let dir = TempDir::new().unwrap();
+        git_setup(dir.path(), &["init", "-b", "main"]);
+        write_file(
+            dir.path(),
+            "content/collections/pages/home.md",
+            b"---\ntitle: Home\n---\nWelcome!\n",
+        );
+
+        let svc = GitService::new(dir.path());
+        let summary = svc.summary("main").await;
+        assert!(summary.is_repo);
+        assert!(summary.unborn);
+        assert_eq!(summary.branch, "main");
+        assert_eq!(summary.changed_count, 1);
+
+        assert!(svc.log(10).await.unwrap().is_empty());
+
+        let changes = svc.status().await.unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].status, FileChangeStatus::Added);
+
+        let diff = svc
+            .diff_file("content/collections/pages/home.md")
+            .await
+            .unwrap();
+        assert_eq!(diff.status, FileChangeStatus::Added);
+        assert_eq!(diff.additions, 4);
+        assert_eq!(diff.deletions, 0);
+
+        let res = svc
+            .stage_and_commit(
+                &["content/collections/pages/home.md".to_owned()],
+                "content: initial home page",
+                &GitAuthor::mcp_agent(Some("editorial-bot via MCP")),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.author_name, "editorial-bot via MCP");
+        assert_eq!(res.author_email, "mcp@stoke.local");
+        assert_eq!(svc.log(10).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rejects_sensitive_paths_traversal_flags_and_symlinks() {
+        let dir = init_fixture_repo();
+        let outside = TempDir::new().unwrap();
+        write_file(outside.path(), "secret.txt", b"outside secret");
+        write_file(dir.path(), ".env", b"SECRET=1");
+        write_file(dir.path(), ".env.production", b"SECRET=2");
+        write_file(dir.path(), "config/.env", b"SECRET=3");
+        write_file(dir.path(), "storage/stoke.sqlite", b"db");
+        write_file(dir.path(), "storage/stoke.sqlite-wal", b"wal");
+        write_file(dir.path(), "content/leak.sqlite", b"db");
+        write_file(dir.path(), "config/private.key", b"key");
+        write_file(dir.path(), "src/main.rs", b"fn main() {}");
+
+        let svc = GitService::new(dir.path());
+        let author = GitAuthor::stoke_default();
+
+        for forbidden in [
+            ".env",
+            ".env.production",
+            "config/.env",
+            "config/.env.local",
+            "storage/stoke.sqlite",
+            "storage/stoke.sqlite-wal",
+            "content/leak.sqlite",
+            "config/private.key",
+            ".git/config",
+            "src/main.rs",
+            "../secret.txt",
+            "content/../../.env",
+            "/etc/passwd",
+            "content\\evil.md",
+            "-rf",
+            "--all",
+            "content/foo\0bar.md",
+            "",
+        ] {
+            let err = svc
+                .stage_and_commit(&[forbidden.to_owned()], "bad attempt", &author)
+                .await
+                .expect_err(&format!("expected '{forbidden}' to be rejected"));
+            assert!(
+                matches!(err, GitError::DisallowedPath { .. }),
+                "expected DisallowedPath for '{forbidden}', got {err:?}"
+            );
+            assert!(
+                matches!(
+                    svc.diff_file(forbidden).await,
+                    Err(GitError::DisallowedPath { .. })
+                ),
+                "diff_file must also reject '{forbidden}'"
+            );
+        }
+
+        // Symlink rejection (both escaping symlink and in-repo symlink inside content/)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let escape_link = dir.path().join("content/escape.md");
+            symlink(outside.path().join("secret.txt"), &escape_link).unwrap();
+            assert!(matches!(
+                svc.stage_and_commit(&["content/escape.md".to_owned()], "sym", &author)
+                    .await,
+                Err(GitError::DisallowedPath { .. })
+            ));
+
+            let internal_link = dir.path().join("content/alias.md");
+            symlink(
+                dir.path().join("content/collections/articles/hello.md"),
+                &internal_link,
+            )
+            .unwrap();
+            assert!(matches!(
+                svc.stage_and_commit(&["content/alias.md".to_owned()], "sym2", &author)
+                    .await,
+                Err(GitError::DisallowedPath { .. })
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn does_not_climb_into_parent_git_repository() {
+        let parent = init_fixture_repo();
+        let child_workspace = parent.path().join("nested_non_git_project");
+        fs::create_dir_all(&child_workspace).unwrap();
+
+        let svc = GitService::new(&child_workspace);
+        assert!(!svc.is_repo_sync());
+        let summary = svc.summary("main").await;
+        assert!(!summary.is_repo);
+        assert_eq!(summary.synced_label, "local files");
+        assert!(matches!(
+            svc.status().await,
+            Err(GitError::NotARepository { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn handles_binary_files_and_empty_or_unchanged_commits() {
+        let dir = init_fixture_repo();
+        write_file(
+            dir.path(),
+            "content/binary-blob.bin",
+            &[0x89, 0x50, 0x4E, 0x47, 0x00, 0x01, 0x02],
+        );
+        let svc = GitService::new(dir.path());
+        let diff = svc.diff_file("content/binary-blob.bin").await.unwrap();
+        assert!(diff.is_binary);
+        assert!(diff.hunks.is_empty());
+
+        // Empty commit message rejected
+        assert!(matches!(
+            svc.stage_and_commit(
+                &["content/binary-blob.bin".to_owned()],
+                "   \n  ",
+                &GitAuthor::stoke_default()
+            )
+            .await,
+            Err(GitError::InvalidCommitMessage { .. })
+        ));
+
+        // Unchanged file yields NothingToCommit
+        assert!(matches!(
+            svc.stage_and_commit(
+                &["content/collections/articles/hello.md".to_owned()],
+                "noop",
+                &GitAuthor::stoke_default()
+            )
+            .await,
+            Err(GitError::NothingToCommit)
+        ));
+    }
+
+    #[tokio::test]
+    async fn retries_transient_index_lock_and_never_deletes_persistent_lock() {
+        let dir = init_fixture_repo();
+        let svc = GitService::new(dir.path());
+        write_file(
+            dir.path(),
+            "content/collections/articles/hello.md",
+            b"---\ntitle: Updated While Locked\n---\nBody.\n",
+        );
+
+        let lock_path = dir.path().join(".git/index.lock");
+        fs::write(&lock_path, b"external-lock").unwrap();
+
+        // 1. Persistent lock -> fails after INDEX_LOCK_MAX_ATTEMPTS and preserves lock file!
+        let err = svc
+            .stage_and_commit(
+                &["content/collections/articles/hello.md".to_owned()],
+                "content: locked attempt",
+                &GitAuthor::stoke_default(),
+            )
+            .await
+            .expect_err("persistent index.lock must fail");
+        assert!(
+            matches!(
+                err,
+                GitError::IndexLocked {
+                    attempts: INDEX_LOCK_MAX_ATTEMPTS,
+                    ..
+                }
+            ),
+            "expected IndexLocked, got {err:?}"
+        );
+        assert!(
+            lock_path.exists(),
+            "GitService MUST NEVER delete .git/index.lock!"
+        );
+
+        // 2. Transient lock released after 120ms -> retry succeeds automatically!
+        let lock_to_release = lock_path.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = fs::remove_file(lock_to_release);
+        });
+
+        let ok = svc
+            .stage_and_commit(
+                &["content/collections/articles/hello.md".to_owned()],
+                "content: succeeds after lock release",
+                &GitAuthor::stoke_default(),
+            )
+            .await
+            .expect("transient lock retry should succeed");
+        assert_eq!(ok.summary, "content: succeeds after lock release");
+    }
+
+    #[tokio::test]
+    async fn auto_commit_helper_respects_config_and_fails_safely() {
+        let dir = init_fixture_repo();
+        let svc = GitService::new(dir.path());
+        write_file(
+            dir.path(),
+            "content/collections/articles/auto.md",
+            b"---\ntitle: Auto\n---\nAuto body.\n",
+        );
+
+        // Disabled -> None
+        let mut cfg = GitConfig::default();
+        assert!(
+            svc.auto_commit_paths(
+                &cfg,
+                &["content/collections/articles/auto.md".to_owned()],
+                "articles",
+                "create",
+                "auto",
+                &GitAuthor::stoke_default(),
+            )
+            .await
+            .is_none()
+        );
+
+        // Enabled + auto_commit: true -> commits cleanly with formatted template
+        cfg.enabled = true;
+        cfg.auto_commit = true;
+        let committed = svc
+            .auto_commit_paths(
+                &cfg,
+                &["content/collections/articles/auto.md".to_owned()],
+                "articles",
+                "create",
+                "auto",
+                &GitAuthor::new("Elena Vance", "elena@fieldnotes.dev"),
+            )
+            .await
+            .expect("auto_commit should succeed");
+        assert_eq!(committed.summary, "content(articles): create auto");
+        assert_eq!(committed.author_name, "Elena Vance");
+    }
+
+    #[tokio::test]
+    async fn tracks_upstream_ahead_count_and_unpushed_commits() {
+        let bare = TempDir::new().unwrap();
+        git_setup(bare.path(), &["init", "--bare"]);
+
+        let dir = init_fixture_repo();
+        let bare_url = bare.path().to_string_lossy().into_owned();
+        git_setup(dir.path(), &["remote", "add", "origin", &bare_url]);
+        git_setup(dir.path(), &["push", "-u", "origin", "main"]);
+
+        let svc = GitService::new(dir.path());
+        let initial_summary = svc.summary("main").await;
+        assert!(initial_summary.has_upstream);
+        assert_eq!(initial_summary.ahead, 0);
+        assert_eq!(initial_summary.behind, 0);
+
+        // Make 2 local commits -> ahead == 2, top 2 commits flagged `is_unpushed: true`
+        for idx in 1..=2 {
+            let rel = format!("content/collections/articles/post-{idx}.md");
+            write_file(dir.path(), &rel, format!("---\ntitle: Post {idx}\n---\nBody {idx}\n").as_bytes());
+            svc.stage_and_commit(
+                &[rel],
+                &format!("content: add post {idx}"),
+                &GitAuthor::new("Theo Brennan", "theo@fieldnotes.dev"),
+            )
+            .await
+            .unwrap();
+        }
+
+        let after_summary = svc.summary("main").await;
+        assert!(after_summary.has_upstream);
+        assert_eq!(after_summary.ahead, 2);
+        assert_eq!(after_summary.behind, 0);
+
+        let commits = svc.log(10).await.unwrap();
+        assert_eq!(commits.len(), 3);
+        assert!(commits[0].is_unpushed);
+        assert!(commits[1].is_unpushed);
+        assert!(!commits[2].is_unpushed);
+    }
+}
