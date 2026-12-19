@@ -17,9 +17,9 @@ Update counts and statuses as tasks are completed. Pick the first unchecked task
 | **Phase 2** | Templating, Public Routing, Media Pipeline & SEO | `2R + 9T` | 11 | `11 / 11` | `Complete` |
 | **Phase 3** | Embedded Rust MCP Server (`stdio` + Streamable HTTP) & Agent Skills | `1R + 8T` | 9 | `9 / 9` | `Complete` |
 | **Phase 4** | Control Panel Design System & Authoring MVP | `1R + 11T` | 12 | `12 / 12` | `Complete` |
-| **Phase 5** | Split-Screen Live Preview (Reverb), Durable Workflows, Git & Polish | `1R + 8T` | 9 | `4 / 9` | `In Progress` |
+| **Phase 5** | Split-Screen Live Preview (Reverb), Durable Workflows, Git & Polish | `1R + 8T` | 9 | `7 / 9` | `In Progress` |
 | **Phase 6** | End-to-End Agent Benchmark, Security Hardening & Production Readiness | `1R + 5T` | 6 | `0 / 6` | `Not Started` |
-| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`55 / 66`** | **`In Progress`** |
+| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`58 / 66`** | **`In Progress`** |
 
 ---
 
@@ -1631,7 +1631,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     5. Degraded states: on a render error keep the last working preview visible (marked stale) with the template, line, and message; when Reverb drops, show `Reconnecting…` and fall back to 1,500 ms polling per `R5.1`.
   - **Verification:** `cargo test --test live_preview` pushes unsaved title/block changes to `/cp/preview/{token}` and asserts rendered HTML reflects draft edits while the underlying `.md` file on disk remains untouched.
 
-- [ ] **T5.3 — Implement Multi-User Entry Presence Indicators & Optimistic Concurrency / Soft Locking**
+- [x] **T5.3 — Implement Multi-User Entry Presence Indicators & Optimistic Concurrency / Soft Locking**
   - **Depends on:** T1.7, T5.1
   - **Files:** `resources/js/hooks/useEntryPresence.ts`, `resources/js/components/studio/PresenceBanner.tsx`, `src/http/handlers/cp/entries.rs`
   - **Paraframe Frames:** `frame:5gdd8s0umz` (Entry Editor: presence, 409 conflict), `frame:o2iajxn4qe` (Entry Editor: conflict, field review)
@@ -1642,7 +1642,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     4. Build the field review drawer opened by **Reload & Review**: each differing field is decided with **Keep mine** or **Use latest**, nothing is saved until every field is decided, and **Save merged version** saves against the latest ETag. **View Field Diff** opens the same drawer read-only.
   - **Verification:** `cargo test --test optimistic_locking` simulates two concurrent editors saving with stale ETags and verifies HTTP 409 response + payload integrity.
 
-- [ ] **T5.4 — Implement Durable Editorial Approval & Scheduled Publishing Workflows (`laravel::workflow`)**
+- [x] **T5.4 — Implement Durable Editorial Approval & Scheduled Publishing Workflows (`laravel::workflow`)**
   - **Depends on:** T0.2, T0.4, R5.1, T1.7, T5.1
   - **Files:** `src/workflows/scheduled_publish.rs`, `src/workflows/editorial_approval.rs`, `src/http/handlers/cp/workflows.rs`, `resources/js/components/studio/PublishPopover.tsx`
   - **Paraframe Frames:** `frame:bplwonqujf` (Entry Editor: publish popover, schedule), `frame:qiawk7eah0` (Entry Editor: publish popover, review), `frame:u23ae2d2bi` (Entry Editor: publish popover, scheduled), `frame:gsalcuvja8` (Entry Editor: review, request changes)
@@ -1684,7 +1684,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Build `Settings/Tokens.tsx` allowing admins to mint, scope (`mcp:read`, `mcp:write`, `mcp:schema`, `mcp:publish`), toggle `draft_only`, copy once, and revoke Streamable HTTP MCP Personal Access Tokens, plus display copyable `.mcp.json` / remote client snippets.
   - **Verification:** `cargo test --test cp_ai_inbox` simulates an MCP Streamable HTTP `upsert_entry` under `draft_only_policy`, verifies it lands in `AiInbox`, approves it via `POST /cp/ai/reviews/{id}/approve`, and confirms the public route returns 200 OK.
 
-- [ ] **T5.8 — Implement Multi-Site Localization UI, Entry Lineage Sync & Fallback Indicators**
+- [x] **T5.8 — Implement Multi-Site Localization UI, Entry Lineage Sync & Fallback Indicators**
   - **Depends on:** T1.9, T4.6, T4.5
   - **Files:** `src/http/handlers/cp/sites.rs`, `resources/js/components/studio/SiteSwitcher.tsx`, `resources/js/components/studio/LocalizationPanel.tsx`
   - **Paraframe Frames:** `frame:1wo4w6opw7` (Entry Editor: French localization), `frame:026ak1gury` (Entry Editor: review translation changes)
