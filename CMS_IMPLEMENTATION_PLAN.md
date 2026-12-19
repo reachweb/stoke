@@ -17,9 +17,9 @@ Update counts and statuses as tasks are completed. Pick the first unchecked task
 | **Phase 2** | Templating, Public Routing, Media Pipeline & SEO | `2R + 9T` | 11 | `11 / 11` | `Complete` |
 | **Phase 3** | Embedded Rust MCP Server (`stdio` + Streamable HTTP) & Agent Skills | `1R + 8T` | 9 | `9 / 9` | `Complete` |
 | **Phase 4** | Control Panel Design System & Authoring MVP | `1R + 11T` | 12 | `12 / 12` | `Complete` |
-| **Phase 5** | Split-Screen Live Preview (Reverb), Durable Workflows, Git & Polish | `1R + 8T` | 9 | `0 / 9` | `Not Started` |
+| **Phase 5** | Split-Screen Live Preview (Reverb), Durable Workflows, Git & Polish | `1R + 8T` | 9 | `2 / 9` | `In Progress` |
 | **Phase 6** | End-to-End Agent Benchmark, Security Hardening & Production Readiness | `1R + 5T` | 6 | `0 / 6` | `Not Started` |
-| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`51 / 66`** | **`In Progress`** |
+| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`53 / 66`** | **`In Progress`** |
 
 ---
 
@@ -1601,7 +1601,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
 
 > **Paraframe Design-First Gate:** Applies to all Phase 5 UI tasks (`T5.2`–`T5.8`). `T5.6` (`frame:up1fxjped7`) and `T5.7` (`frame:1f1inwko08`, `frame:g9a0kmamko`, `frame:0ng9zwo0tn`) already have approved frames on board **`Stoke`** (`01ma4hp9c1xcnp1pqp8j3hbcac`). For any screen, modal, drawer, or UI state not yet on Paraframe (e.g., `T5.2` Split-Screen Live Preview, `T5.3` Presence/409 Conflict Modal, `T5.4` Publish Popover, `T5.5` Revisions Drawer, `T5.8` Localization Panel), **pause before coding that UI** and provide a copy-pasteable Paraframe prompt first.
 
-- [ ] **R5.1 — [Research] Spike Reverb Auth + `Idiomorph` Live Preview, Workflow Cancellation/Signals & `gix` Write Boundaries**
+- [x] **R5.1 — [Research] Spike Reverb Auth + `Idiomorph` Live Preview, Workflow Cancellation/Signals & `gix` Write Boundaries**
   - **Depends on:** R0.1, T4.6
   - **Files:** `docs/research/R5.1_realtime_workflows_git_spike.md`
   - **Steps:**
@@ -1610,7 +1610,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Audit `gix` (Gitoxide) current crate capabilities for status/diff/log vs safe `git` CLI invocation (`GIT_TERMINAL_PROMPT=0`, `--` path guards) for commits, plus concurrent `index.lock` retry handling.
   - **Verification:** `docs/research/R5.1_realtime_workflows_git_spike.md` documents verified Reverb auth contracts, the Idiomorph iframe morph bridge, the workflow reschedule guard pattern, and the `gix`/CLI boundary.
 
-- [ ] **T5.1 — Configure Laravel Reverb WebSocket Server, Echo Client & Private/Presence Channels**
+- [x] **T5.1 — Configure Laravel Reverb WebSocket Server, Echo Client & Private/Presence Channels**
   - **Depends on:** T0.2, R5.1, T4.3
   - **Files:** `src/routes/channels.rs`, `src/events/preview.rs`, `src/events/entry.rs`, `src/events/mcp.rs`, `resources/js/lib/echo.ts`
   - **Steps:**
