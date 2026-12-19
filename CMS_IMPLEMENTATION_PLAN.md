@@ -18,8 +18,8 @@ Update counts and statuses as tasks are completed. Pick the first unchecked task
 | **Phase 3** | Embedded Rust MCP Server (`stdio` + Streamable HTTP) & Agent Skills | `1R + 8T` | 9 | `9 / 9` | `Complete` |
 | **Phase 4** | Control Panel Design System & Authoring MVP | `1R + 11T` | 12 | `12 / 12` | `Complete` |
 | **Phase 5** | Split-Screen Live Preview (Reverb), Durable Workflows, Git & Polish | `1R + 8T` | 9 | `9 / 9` | `Complete` |
-| **Phase 6** | End-to-End Agent Benchmark, Security Hardening & Production Readiness | `1R + 5T` | 6 | `2 / 6` | `In Progress` |
-| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`62 / 66`** | **`In Progress`** |
+| **Phase 6** | End-to-End Agent Benchmark, Security Hardening & Production Readiness | `1R + 5T` | 6 | `4 / 6` | `In Progress` |
+| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`64 / 66`** | **`In Progress`** |
 
 ---
 
@@ -1753,7 +1753,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     2. Add strict security headers middleware (`X-Content-Type-Options: nosniff`, `Referrer-Policy`, `X-Frame-Options: SAMEORIGIN`, CSP with nonce on CP).
   - **Verification:** `cargo test --test security_suite` passes 100% of adversarial test cases with zero regressions.
 
-- [ ] **T6.2 — Performance Benchmarking Suite (Cold Boot, Read Throughput, MiniJinja p99, Image Pipeline, Memory)**
+- [x] **T6.2 — Performance Benchmarking Suite (Cold Boot, Read Throughput, MiniJinja p99, Image Pipeline, Memory)**
   - **Depends on:** T2.4, T2.6, T2.9
   - **Files:** `benches/content_engine.rs`, `scripts/bench_http.sh`, `docs/BENCHMARKS.md`
   - **Steps:**
@@ -1762,7 +1762,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Record baseline metrics and RSS memory footprint in `docs/BENCHMARKS.md`.
   - **Verification:** `cargo bench --bench content_engine` runs cleanly and meets all target latency and memory budgets.
 
-- [ ] **T6.3 — Implement Automated "Zero-to-Site" AI Agent Benchmark Harness**
+- [x] **T6.3 — Implement Automated "Zero-to-Site" AI Agent Benchmark Harness**
   - **Depends on:** R6.1, T3.7, T3.8, T5.7
   - **Files:** `tests/agent_benchmark/zero_to_site.rs`, `tests/agent_benchmark/prompts/studio_site.md`
   - **Steps:**
