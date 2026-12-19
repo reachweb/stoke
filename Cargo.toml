@@ -179,6 +179,10 @@ path = "tests/integration/cp_ai_inbox.rs"
 name = "security_suite"
 path = "tests/integration/security_suite.rs"
 
+[[test]]
+name = "zero_to_site"
+path = "tests/agent_benchmark/zero_to_site.rs"
+
 [[bench]]
 name = "content_engine"
 harness = false

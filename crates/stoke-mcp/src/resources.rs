@@ -93,7 +93,7 @@ pub async fn read_resource(
         })
         .await
         .map_err(|err| ErrorData::internal_error(format!("Site map task panicked: {err}"), None))?;
-        let text = serde_json::to_string_pretty(&payload)
+        let text = serde_json::to_string(&payload)
             .map_err(|err| ErrorData::internal_error(format!("JSON serialization failed: {err}"), None))?;
         return Ok(ReadResourceResult::new(vec![
             ResourceContents::text(text, trimmed).with_mime_type("application/json"),
@@ -102,7 +102,7 @@ pub async fn read_resource(
 
     if trimmed == "stoke://validation/report" {
         let payload = read_or_compute_validation_report(server).await?;
-        let text = serde_json::to_string_pretty(&payload)
+        let text = serde_json::to_string(&payload)
             .map_err(|err| ErrorData::internal_error(format!("JSON serialization failed: {err}"), None))?;
         return Ok(ReadResourceResult::new(vec![
             ResourceContents::text(text, trimmed).with_mime_type("application/json"),
@@ -178,7 +178,7 @@ fn read_blueprint_json_schema_resource(
         )
     })?;
 
-    let text = serde_json::to_string_pretty(&schema)
+    let text = serde_json::to_string(&schema)
         .map_err(|err| ErrorData::internal_error(format!("JSON serialization failed: {err}"), None))?;
 
     Ok(ReadResourceResult::new(vec![

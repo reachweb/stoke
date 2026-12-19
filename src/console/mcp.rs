@@ -74,7 +74,7 @@ pub struct McpCommand {
     pub draft_only: bool,
 
     /// Optional workspace root override (defaults to AppState::root() or current directory).
-    #[arg(long)]
+    #[arg(long, alias = "root")]
     pub path: Option<PathBuf>,
 }
 
@@ -377,6 +377,15 @@ mod tests {
         let help = app.command("mcp --help").await;
         help.assert_successful()
             .assert_output_contains("--read-only")
-            .assert_output_contains("--draft-only");
+            .assert_output_contains("--draft-only")
+            .assert_output_contains("--path");
+
+        let parsed_root = <McpCommand as clap::Parser>::try_parse_from([
+            "mcp",
+            "--root",
+            "/tmp/stoke-site",
+        ])
+        .expect("--root alias must parse into McpCommand::path");
+        assert_eq!(parsed_root.path, Some(PathBuf::from("/tmp/stoke-site")));
     }
 }
