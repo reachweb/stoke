@@ -5,6 +5,7 @@ import { cn } from '@/lib/utils';
 import type { ResolvedFieldDef } from '@/types/blueprint';
 
 export type DiffViewMode = 'side-by-side' | 'unified';
+export type DiffTone = 'diff' | 'conflict';
 
 export interface FieldDiffDescriptor {
     handle: string;
@@ -22,12 +23,28 @@ export interface FieldDiffViewerProps {
     leftLegend?: string;
     rightLegend?: string;
     viewMode: DiffViewMode;
+    /** `'diff'` (default) uses red/green removal/addition marks; `'conflict'` uses neutral solid/dashed underlines (`frame:o2iajxn4qe`). */
+    tone?: DiffTone;
+    /** Hide the top summary count + legend row when rendered by a parent header (`frame:o2iajxn4qe`). */
+    hideSummaryBar?: boolean;
+    /** Hide line-number gutters for compact prose conflict comparisons (`frame:o2iajxn4qe`). */
+    hideLineNumbers?: boolean;
+    /** Optional per-field chosen side (`'left' | 'right' | null`) to subtly dim the unchosen column. */
+    selectedSides?: Readonly<Record<string, 'left' | 'right' | null | undefined>>;
     /** When `false` (default), hides identical fields and displays only differing fields. */
     showUnchangedFields?: boolean;
     /** Empty state copy when no fields differ. */
     emptyMessage?: string;
-    /** Optional per-field action slot (reused by T5.3 conflict field review: "Keep mine" / "Use latest"). */
-    renderFieldAction?: (field: FieldDiffDescriptor) => React.ReactNode;
+    /** Optional per-field action slot in the card header (e.g. `"✓ Keeping yours"` / `"• Not chosen yet"`). */
+    renderFieldAction?: (field: FieldDiffDescriptor, diffCount: number) => React.ReactNode;
+    /** Optional per-field footer rendered inside each card (e.g. `"Keep mine"` / `"Use latest"` buttons in `frame:o2iajxn4qe`). */
+    renderFieldFooter?: (field: FieldDiffDescriptor) => React.ReactNode;
+    /** Optional custom renderer for a side's value (e.g. `StatusChip` for `status` field). */
+    renderSideValue?: (
+        field: FieldDiffDescriptor,
+        side: 'left' | 'right',
+        value: unknown,
+    ) => React.ReactNode | undefined;
     className?: string;
 }
 
@@ -636,12 +653,26 @@ function renderTextWithInlineCode(text: string): React.ReactNode {
     });
 }
 
-function renderTokenStream(tokens: readonly InlineToken[]): React.ReactNode {
+function renderTokenStream(
+    tokens: readonly InlineToken[],
+    tone: DiffTone = 'diff',
+): React.ReactNode {
     if (tokens.length === 0) {
         return <span className="text-ink-disabled">—</span>;
     }
     return tokens.map((tok, idx) => {
         if (tok.kind === 'removed') {
+            if (tone === 'conflict') {
+                return (
+                    <span
+                        key={idx}
+                        data-conflict-token="yours"
+                        className="border-b-2 border-accent pb-[1px] font-medium text-ink"
+                    >
+                        {renderTextWithInlineCode(tok.value)}
+                    </span>
+                );
+            }
             return (
                 <del
                     key={idx}
@@ -652,6 +683,17 @@ function renderTokenStream(tokens: readonly InlineToken[]): React.ReactNode {
             );
         }
         if (tok.kind === 'added') {
+            if (tone === 'conflict') {
+                return (
+                    <span
+                        key={idx}
+                        data-conflict-token="latest"
+                        className="border-b-2 border-dashed border-ink-secondary pb-[1px] font-medium text-ink"
+                    >
+                        {renderTextWithInlineCode(tok.value)}
+                    </span>
+                );
+            }
             return (
                 <ins
                     key={idx}
@@ -663,6 +705,115 @@ function renderTokenStream(tokens: readonly InlineToken[]): React.ReactNode {
         }
         return <React.Fragment key={idx}>{renderTextWithInlineCode(tok.value)}</React.Fragment>;
     });
+}
+
+/**
+ * Computes a single inline word diff between `previousValue` and `currentValue` for T5.8
+ * translation change review (`frame:026ak1gury`), showing removed and added phrases inline
+ * with both color and strikethrough/underline cues (never color alone).
+ */
+export function InlineOriginDiff({
+    previousValue,
+    currentValue,
+    className,
+}: {
+    previousValue: unknown;
+    currentValue: unknown;
+    className?: string;
+}) {
+    const prevText = React.useMemo(() => {
+        if (isAesopNodeArray(previousValue)) {
+            return previousValue
+                .map((node) =>
+                    node.kind === 'prose'
+                        ? proseMirrorNodeToText(node.node)
+                        : formatBlockFields(
+                              typeof node.type === 'string' ? node.type : 'block',
+                              (node.values as Record<string, unknown>) ?? {},
+                              node.enabled !== false,
+                          ).join('\n'),
+                )
+                .filter(Boolean)
+                .join('\n\n');
+        }
+        return serializeValueToLines(previousValue).join('\n');
+    }, [previousValue]);
+
+    const currText = React.useMemo(() => {
+        if (isAesopNodeArray(currentValue)) {
+            return currentValue
+                .map((node) =>
+                    node.kind === 'prose'
+                        ? proseMirrorNodeToText(node.node)
+                        : formatBlockFields(
+                              typeof node.type === 'string' ? node.type : 'block',
+                              (node.values as Record<string, unknown>) ?? {},
+                              node.enabled !== false,
+                          ).join('\n'),
+                )
+                .filter(Boolean)
+                .join('\n\n');
+        }
+        return serializeValueToLines(currentValue).join('\n');
+    }, [currentValue]);
+
+    const parts = React.useMemo(() => diffWords(prevText, currText), [prevText, currText]);
+
+    if (!prevText && !currText) {
+        return <span className="text-xs text-ink-disabled">—</span>;
+    }
+
+    return (
+        <div
+            data-inline-origin-diff=""
+            className={cn(
+                'break-words whitespace-pre-wrap text-[13.5px] leading-relaxed text-ink',
+                className,
+            )}
+        >
+            {parts.map((part, idx) => {
+                if (part.removed) {
+                    return (
+                        <del
+                            key={idx}
+                            className="rounded-[3px] bg-danger-soft px-0.5 text-danger line-through decoration-danger/70"
+                        >
+                            {renderTextWithInlineCode(part.value)}
+                        </del>
+                    );
+                }
+                if (part.added) {
+                    return (
+                        <ins
+                            key={idx}
+                            className="rounded-[3px] bg-published-soft px-0.5 text-published underline decoration-published/70 underline-offset-2"
+                        >
+                            {renderTextWithInlineCode(part.value)}
+                        </ins>
+                    );
+                }
+                return <React.Fragment key={idx}>{renderTextWithInlineCode(part.value)}</React.Fragment>;
+            })}
+        </div>
+    );
+}
+
+/** Counts distinct diff hunks within an analyzed field for badge labels (`1 diff`, `2 diffs`). */
+export function countFieldDiffHunks(field: FieldDiffDescriptor): number {
+    const analysis = analyzeFieldDiff(field);
+    if (!analysis.changed) return 0;
+    let hunks = 0;
+    for (const row of analysis.sideBySideRows) {
+        if (row.kind === 'equal') continue;
+        if (row.kind === 'modified') {
+            const leftRemoved = row.leftTokens.filter((t) => t.kind === 'removed').length;
+            const rightAdded = row.rightTokens.filter((t) => t.kind === 'added').length;
+            hunks += Math.max(leftRemoved, rightAdded, 1);
+        } else {
+            hunks += 1;
+        }
+    }
+    return Math.max(1, hunks);
 }
 
 function UnchangedBlocksFooter({ blocks }: { blocks: readonly UnchangedBlockSummary[] }) {
@@ -715,17 +866,41 @@ export function FieldDiffViewer({
     leftLegend,
     rightLegend,
     viewMode,
+    tone = 'diff',
+    hideSummaryBar = false,
+    hideLineNumbers = false,
+    selectedSides,
     showUnchangedFields = false,
     emptyMessage = 'No fields differ between these snapshots.',
     renderFieldAction,
+    renderFieldFooter,
+    renderSideValue,
     className,
 }: FieldDiffViewerProps) {
     const analyzed = React.useMemo(
         () =>
-            fields.map((field) => ({
-                field,
-                analysis: analyzeFieldDiff(field),
-            })),
+            fields.map((field) => {
+                const analysis = analyzeFieldDiff(field);
+                let hunkCount = 0;
+                if (analysis.changed) {
+                    for (const row of analysis.sideBySideRows) {
+                        if (row.kind === 'equal') continue;
+                        if (row.kind === 'modified') {
+                            const leftRemoved = row.leftTokens.filter(
+                                (t) => t.kind === 'removed',
+                            ).length;
+                            const rightAdded = row.rightTokens.filter(
+                                (t) => t.kind === 'added',
+                            ).length;
+                            hunkCount += Math.max(leftRemoved, rightAdded, 1);
+                        } else {
+                            hunkCount += 1;
+                        }
+                    }
+                    hunkCount = Math.max(1, hunkCount);
+                }
+                return { field, analysis, hunkCount };
+            }),
         [fields],
     );
 
@@ -758,74 +933,207 @@ export function FieldDiffViewer({
         <div
             data-field-diff-viewer=""
             data-view-mode={viewMode}
+            data-diff-tone={tone}
             className={cn('space-y-3', className)}
         >
-            {/* Summary Count + Color-Coded Legend (`frame:gf41rk97bi`) */}
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span className="font-medium text-ink tabular-nums">
-                    {diffCount} {diffCount === 1 ? 'field differs' : 'fields differ'}
-                </span>
-                <div className="flex items-center gap-1.5">
-                    <span className="rounded-sm bg-danger-soft px-1.5 py-0.5 text-[11px] font-medium text-danger line-through decoration-danger/70">
-                        {leftLegend ?? `Only in ${leftLabel}`}
+            {/* Summary Count + Color-Coded Legend (`frame:gf41rk97bi`, `frame:o2iajxn4qe`) */}
+            {!hideSummaryBar && (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-medium text-ink tabular-nums">
+                        {diffCount} {diffCount === 1 ? 'field differs' : 'fields differ'}
                     </span>
-                    <span className="rounded-sm bg-published-soft px-1.5 py-0.5 text-[11px] font-medium text-published underline decoration-published/70 underline-offset-2">
-                        {rightLegend ?? `Only in ${rightLabel}`}
-                    </span>
+                    <div className="flex items-center gap-2">
+                        {tone === 'conflict' ? (
+                            <>
+                                <span className="border-b-2 border-accent pb-[1px] text-[11px] font-medium text-ink">
+                                    {leftLegend ?? 'Only in yours'}
+                                </span>
+                                <span className="border-b-2 border-dashed border-ink-secondary pb-[1px] text-[11px] font-medium text-ink">
+                                    {rightLegend ?? 'Only in latest'}
+                                </span>
+                            </>
+                        ) : (
+                            <>
+                                <span className="rounded-sm bg-danger-soft px-1.5 py-0.5 text-[11px] font-medium text-danger line-through decoration-danger/70">
+                                    {leftLegend ?? `Only in ${leftLabel}`}
+                                </span>
+                                <span className="rounded-sm bg-published-soft px-1.5 py-0.5 text-[11px] font-medium text-published underline decoration-published/70 underline-offset-2">
+                                    {rightLegend ?? `Only in ${rightLabel}`}
+                                </span>
+                            </>
+                        )}
+                    </div>
                 </div>
-            </div>
+            )}
 
             {/* Per-Field Diff Cards */}
-            {visibleItems.map(({ field, analysis }) => (
-                <article
-                    key={field.handle}
-                    data-diff-field={field.handle}
-                    className="overflow-hidden rounded-md border border-border bg-surface shadow-sm"
-                >
-                    {/* Field Card Header */}
-                    <div className="flex items-center justify-between gap-2 border-b border-border bg-subtle/60 px-3 py-2">
-                        <div className="flex min-w-0 items-center gap-2">
-                            <span className="truncate font-mono text-xs font-semibold text-ink">
-                                {field.handle}
-                            </span>
-                        </div>
-                        <div className="flex shrink-0 items-center gap-2">
-                            <span className="text-xs text-ink-muted">
-                                {formatFieldTypeLabel(field.type)}
-                            </span>
-                            {renderFieldAction?.(field)}
-                        </div>
-                    </div>
+            {visibleItems.map(({ field, analysis, hunkCount }) => {
+                const chosenSide = selectedSides?.[field.handle] ?? null;
+                const customLeft = renderSideValue?.(field, 'left', field.leftValue);
+                const customRight = renderSideValue?.(field, 'right', field.rightValue);
+                const hasCustomSides = customLeft !== undefined || customRight !== undefined;
 
-                    {viewMode === 'side-by-side' ? (
-                        <div>
-                            <div className="grid grid-cols-2 divide-x divide-border border-b border-border bg-surface text-[11px] font-medium text-ink-muted">
-                                <div className="truncate px-3 py-1.5">{leftLabel}</div>
-                                <div className="truncate px-3 py-1.5">{rightLabel}</div>
+                return (
+                    <article
+                        key={field.handle}
+                        data-diff-field={field.handle}
+                        className="overflow-hidden rounded-md border border-border bg-surface shadow-sm"
+                    >
+                        {/* Field Card Header */}
+                        <div className="flex items-center justify-between gap-2 border-b border-border bg-subtle/60 px-3 py-2">
+                            <div className="flex min-w-0 items-center gap-2">
+                                <span className="truncate font-mono text-xs font-semibold text-ink">
+                                    {field.handle}
+                                </span>
+                                <span className="text-xs text-ink-muted">
+                                    {formatFieldTypeLabel(field.type)}
+                                </span>
+                                {tone === 'conflict' && hunkCount > 0 && (
+                                    <span className="rounded-sm border border-border bg-surface px-1.5 py-0.5 font-mono text-[10.5px] text-ink-secondary tabular-nums">
+                                        {hunkCount} {hunkCount === 1 ? 'diff' : 'diffs'}
+                                    </span>
+                                )}
                             </div>
+                            <div className="flex shrink-0 items-center gap-2">
+                                {renderFieldAction?.(field, hunkCount)}
+                            </div>
+                        </div>
 
+                        {viewMode === 'side-by-side' ? (
+                            <div>
+                                <div className="grid grid-cols-2 divide-x divide-border border-b border-border bg-surface text-[11px] font-medium text-ink-muted">
+                                    <div className="truncate px-3 py-1.5">{leftLabel}</div>
+                                    <div className="truncate px-3 py-1.5">{rightLabel}</div>
+                                </div>
+
+                                {hasCustomSides ? (
+                                    <div className="grid grid-cols-2 divide-x divide-border text-[13px]">
+                                        <div
+                                            className={cn(
+                                                'px-3 py-2.5',
+                                                chosenSide === 'right' && 'opacity-60',
+                                            )}
+                                        >
+                                            {customLeft ?? (
+                                                <span className="text-ink-disabled">—</span>
+                                            )}
+                                        </div>
+                                        <div
+                                            className={cn(
+                                                'px-3 py-2.5',
+                                                chosenSide === 'left' && 'opacity-60',
+                                            )}
+                                        >
+                                            {customRight ?? (
+                                                <span className="text-ink-disabled">—</span>
+                                            )}
+                                        </div>
+                                    </div>
+                                ) : (
+                                    <div className="divide-y divide-border-row text-[12.5px] leading-relaxed">
+                                        {analysis.sideBySideRows.length > 0 ? (
+                                            analysis.sideBySideRows.map((row, rIdx) => (
+                                                <div
+                                                    key={rIdx}
+                                                    className="grid grid-cols-2 divide-x divide-border"
+                                                >
+                                                    <div
+                                                        className={cn(
+                                                            'flex min-w-0 gap-2.5 px-3 py-2',
+                                                            chosenSide === 'right' &&
+                                                                'text-ink-muted opacity-65',
+                                                        )}
+                                                    >
+                                                        {!hideLineNumbers && (
+                                                            <span className="w-5 shrink-0 select-none text-right font-mono text-[11px] text-ink-muted tabular-nums">
+                                                                {row.leftLineNo ?? ''}
+                                                            </span>
+                                                        )}
+                                                        <div className="min-w-0 flex-1 break-words whitespace-pre-wrap text-ink">
+                                                            {renderTokenStream(
+                                                                row.leftTokens,
+                                                                tone,
+                                                            )}
+                                                        </div>
+                                                    </div>
+                                                    <div
+                                                        className={cn(
+                                                            'flex min-w-0 gap-2.5 px-3 py-2',
+                                                            chosenSide === 'left' &&
+                                                                'text-ink-muted opacity-65',
+                                                        )}
+                                                    >
+                                                        {!hideLineNumbers && (
+                                                            <span className="w-5 shrink-0 select-none text-right font-mono text-[11px] text-ink-muted tabular-nums">
+                                                                {row.rightLineNo ?? ''}
+                                                            </span>
+                                                        )}
+                                                        <div className="min-w-0 flex-1 break-words whitespace-pre-wrap text-ink">
+                                                            {renderTokenStream(
+                                                                row.rightTokens,
+                                                                tone,
+                                                            )}
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                            ))
+                                        ) : (
+                                            <div className="px-3 py-2.5 text-xs text-ink-muted">
+                                                No textual differences in prose.
+                                            </div>
+                                        )}
+                                    </div>
+                                )}
+                            </div>
+                        ) : (
                             <div className="divide-y divide-border-row text-[12.5px] leading-relaxed">
-                                {analysis.sideBySideRows.length > 0 ? (
-                                    analysis.sideBySideRows.map((row, rIdx) => (
+                                {analysis.unifiedRows.length > 0 ? (
+                                    analysis.unifiedRows.map((row, rIdx) => (
                                         <div
                                             key={rIdx}
-                                            className="grid grid-cols-2 divide-x divide-border"
+                                            className={cn(
+                                                'flex min-w-0 items-start gap-2 px-3 py-1.5',
+                                                tone === 'diff' &&
+                                                    row.kind === 'removed' &&
+                                                    'bg-danger-soft/45',
+                                                tone === 'diff' &&
+                                                    row.kind === 'added' &&
+                                                    'bg-published-soft/45',
+                                            )}
                                         >
-                                            <div className="flex min-w-0 gap-2.5 px-3 py-2">
-                                                <span className="w-5 shrink-0 select-none text-right font-mono text-[11px] text-ink-muted tabular-nums">
-                                                    {row.leftLineNo ?? ''}
-                                                </span>
-                                                <div className="min-w-0 flex-1 break-words whitespace-pre-wrap text-ink">
-                                                    {renderTokenStream(row.leftTokens)}
-                                                </div>
-                                            </div>
-                                            <div className="flex min-w-0 gap-2.5 px-3 py-2">
-                                                <span className="w-5 shrink-0 select-none text-right font-mono text-[11px] text-ink-muted tabular-nums">
-                                                    {row.rightLineNo ?? ''}
-                                                </span>
-                                                <div className="min-w-0 flex-1 break-words whitespace-pre-wrap text-ink">
-                                                    {renderTokenStream(row.rightTokens)}
-                                                </div>
+                                            {!hideLineNumbers && (
+                                                <>
+                                                    <span className="w-5 shrink-0 select-none text-right font-mono text-[11px] text-ink-muted tabular-nums">
+                                                        {row.leftLineNo ?? ''}
+                                                    </span>
+                                                    <span className="w-5 shrink-0 select-none text-right font-mono text-[11px] text-ink-muted tabular-nums">
+                                                        {row.rightLineNo ?? ''}
+                                                    </span>
+                                                </>
+                                            )}
+                                            <span
+                                                aria-hidden="true"
+                                                className={cn(
+                                                    'w-3 shrink-0 select-none text-center font-mono text-xs font-semibold',
+                                                    row.kind === 'removed' &&
+                                                        (tone === 'conflict'
+                                                            ? 'text-accent'
+                                                            : 'text-danger'),
+                                                    row.kind === 'added' &&
+                                                        (tone === 'conflict'
+                                                            ? 'text-ink-secondary'
+                                                            : 'text-published'),
+                                                    row.kind === 'equal' && 'text-ink-disabled',
+                                                )}
+                                            >
+                                                {row.kind === 'removed'
+                                                    ? '-'
+                                                    : row.kind === 'added'
+                                                      ? '+'
+                                                      : ' '}
+                                            </span>
+                                            <div className="min-w-0 flex-1 break-words whitespace-pre-wrap text-ink">
+                                                {renderTokenStream(row.tokens, tone)}
                                             </div>
                                         </div>
                                     ))
@@ -835,56 +1143,13 @@ export function FieldDiffViewer({
                                     </div>
                                 )}
                             </div>
-                        </div>
-                    ) : (
-                        <div className="divide-y divide-border-row text-[12.5px] leading-relaxed">
-                            {analysis.unifiedRows.length > 0 ? (
-                                analysis.unifiedRows.map((row, rIdx) => (
-                                    <div
-                                        key={rIdx}
-                                        className={cn(
-                                            'flex min-w-0 items-start gap-2 px-3 py-1.5',
-                                            row.kind === 'removed' && 'bg-danger-soft/45',
-                                            row.kind === 'added' && 'bg-published-soft/45',
-                                        )}
-                                    >
-                                        <span className="w-5 shrink-0 select-none text-right font-mono text-[11px] text-ink-muted tabular-nums">
-                                            {row.leftLineNo ?? ''}
-                                        </span>
-                                        <span className="w-5 shrink-0 select-none text-right font-mono text-[11px] text-ink-muted tabular-nums">
-                                            {row.rightLineNo ?? ''}
-                                        </span>
-                                        <span
-                                            aria-hidden="true"
-                                            className={cn(
-                                                'w-3 shrink-0 select-none text-center font-mono text-xs font-semibold',
-                                                row.kind === 'removed' && 'text-danger',
-                                                row.kind === 'added' && 'text-published',
-                                                row.kind === 'equal' && 'text-ink-disabled',
-                                            )}
-                                        >
-                                            {row.kind === 'removed'
-                                                ? '-'
-                                                : row.kind === 'added'
-                                                  ? '+'
-                                                  : ' '}
-                                        </span>
-                                        <div className="min-w-0 flex-1 break-words whitespace-pre-wrap text-ink">
-                                            {renderTokenStream(row.tokens)}
-                                        </div>
-                                    </div>
-                                ))
-                            ) : (
-                                <div className="px-3 py-2.5 text-xs text-ink-muted">
-                                    No textual differences in prose.
-                                </div>
-                            )}
-                        </div>
-                    )}
+                        )}
 
-                    <UnchangedBlocksFooter blocks={analysis.unchangedBlocks} />
-                </article>
-            ))}
+                        {renderFieldFooter?.(field)}
+                        <UnchangedBlocksFooter blocks={analysis.unchangedBlocks} />
+                    </article>
+                );
+            })}
         </div>
     );
 }
