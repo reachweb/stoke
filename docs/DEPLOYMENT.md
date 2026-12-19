@@ -25,7 +25,8 @@ Never commit `.env` or bake secrets into container images. Stoke fails closed ou
 | `DB_CONNECTION` | Yes | `sqlite` (default single-node) or `pgsql` (multi-node). |
 | `DB_DATABASE` / `DATABASE_URL` | Yes | Path to SQLite file (e.g. `/var/lib/stoke/storage/stoke.sqlite`) or Postgres connection URI. |
 | `BROADCAST_CONNECTION` | Optional | `reverb` for split-screen Live Preview, co-editor presence, and `.live()` AI Inbox; `discard` to degrade gracefully to HTTP polling. |
-| `REVERB_APP_ID`, `REVERB_APP_KEY`, `REVERB_APP_SECRET`, `REVERB_HOST`, `REVERB_PORT`, `REVERB_SCHEME`, `REVERB_APP_ALLOWED_ORIGINS` | When `BROADCAST_CONNECTION=reverb` | Reverb WebSocket credentials, public endpoint, and allowed browser origins (`reverb:start` defaults `REVERB_APP_ALLOWED_ORIGINS` to `*`, so restrict it to your Control Panel hostname in production). `REVERB_APP_SECRET` and `REVERB_APP_ID` are never sent to browsers. |
+| `REVERB_APP_ID`, `REVERB_APP_KEY`, `REVERB_APP_SECRET`, `REVERB_HOST`, `REVERB_PORT`, `REVERB_SCHEME`, `REVERB_APP_ALLOWED_ORIGINS` | When `BROADCAST_CONNECTION=reverb` | Reverb WebSocket credentials, internal server-to-Reverb publishing endpoint (`REVERB_HOST=127.0.0.1` behind a reverse proxy or `REVERB_HOST=reverb` in Docker Compose), and allowed browser origins (`reverb:start` defaults `REVERB_APP_ALLOWED_ORIGINS` to `*`, so restrict it to your Control Panel hostname in production). `REVERB_APP_SECRET` and `REVERB_APP_ID` are never sent to browsers. |
+| `STOKE_REVERB_PUBLIC_URL` | Optional (Recommended with proxy/Docker) | Browser-facing Reverb origin (`ws://` / `wss://` / `http://` / `https://`, e.g. `wss://cms.example.com` behind Caddy/Nginx or `ws://localhost:8080` in Docker Compose). Separates browser WebSockets and CP CSP `connect-src` from the internal `REVERB_HOST` publishing endpoint. Fails closed if malformed. |
 | `STOKE_CACHE_ENABLED` / `STOKE_CACHE_TTL_SECONDS` | Optional | Enable in-memory tag-invalidated static HTML response cache (`true`, default TTL `3600` seconds). |
 | `STOKE_MCP_ENABLED` | Optional | Enable/disable embedded MCP server (`true` / `false`). |
 | `STOKE_MCP_HTTP_PATH` | Optional | Streamable HTTP mount path (default `/mcp`). |
@@ -147,7 +148,7 @@ curl -fsS http://127.0.0.1:8000/up
 
 ### Reverse Proxy (Caddy)
 
-Caddy handles TLS automatically and proxies both HTTP traffic and Reverb WebSocket upgrades (`/app/*`):
+Caddy handles TLS automatically and proxies both HTTP traffic and Reverb WebSocket upgrades (`/app/*`). Set `REVERB_HOST=127.0.0.1`, `REVERB_PORT=8080`, `REVERB_SCHEME=http` (for internal publishing), `STOKE_REVERB_PUBLIC_URL=wss://example.com` (for browser WebSockets and CP CSP `connect-src`), and `REVERB_APP_ALLOWED_ORIGINS=example.com` in `.env`:
 
 ```caddyfile
 example.com {
@@ -248,6 +249,8 @@ docker compose up -d --build
 docker compose exec stoke stoke migrate --force
 
 # Add Reverb live preview & presence sidecar
+# In .env set: REVERB_HOST=reverb, REVERB_PORT=8080, REVERB_SCHEME=http,
+# and STOKE_REVERB_PUBLIC_URL=ws://127.0.0.1:8080 (or wss://cms.example.com behind TLS)
 BROADCAST_CONNECTION=reverb docker compose --profile reverb up -d --build
 
 # Multi-node operational database with PostgreSQL + Reverb

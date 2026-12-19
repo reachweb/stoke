@@ -8,8 +8,10 @@
 #        REVERB_APP_ID / REVERB_APP_KEY / REVERB_APP_SECRET (when using reverb)
 #   2. SQLite default (zero external DB):
 #        docker compose up -d --build
-#   3. With Reverb live-preview & presence WebSocket sidecar:
-#        docker compose --profile reverb up -d --build
+#   3. With Reverb live-preview & presence WebSocket sidecar (in `.env`, set
+#      REVERB_HOST=reverb for internal publishing and STOKE_REVERB_PUBLIC_URL=ws://127.0.0.1:8080
+#      or wss://cms.example.com for browser WebSockets):
+#        BROADCAST_CONNECTION=reverb docker compose --profile reverb up -d --build
 #   4. With PostgreSQL operational database (and Reverb):
 #        DB_CONNECTION=pgsql DATABASE_URL=postgres://stoke:change-me@postgres:5432/stoke \
 #          docker compose --profile postgres --profile reverb up -d --build
@@ -46,7 +48,9 @@ services:
       # Optional overrides (set in `.env` when needed; omitted here so empty defaults
       # never clobber `config/stoke.yaml` allowlists or SQLite `DB_DATABASE`):
       #   STOKE_MEDIA_SIGNING_KEY, DATABASE_URL, STOKE_MCP_ALLOWED_ORIGINS,
-      #   REVERB_APP_ID, REVERB_APP_KEY, REVERB_APP_SECRET, REVERB_HOST, REVERB_PORT, REVERB_SCHEME
+      #   REVERB_APP_ID, REVERB_APP_KEY, REVERB_APP_SECRET, REVERB_HOST, REVERB_PORT,
+      #   REVERB_SCHEME, STOKE_REVERB_PUBLIC_URL
+      STOKE_REVERB_PUBLIC_URL: "${STOKE_REVERB_PUBLIC_URL:-}"
       STOKE_BRAND_NAME: "${STOKE_BRAND_NAME:-Stoke}"
       STOKE_CP_PREFIX: "${STOKE_CP_PREFIX:-/cp}"
       STOKE_CACHE_ENABLED: "${STOKE_CACHE_ENABLED:-true}"
