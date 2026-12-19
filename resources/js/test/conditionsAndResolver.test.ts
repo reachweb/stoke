@@ -389,4 +389,40 @@ describe('T4.6 blueprintResolver.ts — Draft 2020-12 AJV resolver & error mappi
             compileSpy.mockRestore();
         }
     });
+
+    it('bypasses Ajv.compile completely without triggering eval when strict CSP meta nonce is present', async () => {
+        const meta = document.createElement('meta');
+        meta.setAttribute('name', 'csp-nonce');
+        meta.setAttribute('content', 'testNonce123456');
+        document.head.appendChild(meta);
+
+        const compileSpy = vi.spyOn(getStokeAjv(), 'compile');
+        try {
+            const resolver = createBlueprintAjvResolver(fields, jsonSchema, {
+                validateSlug: true,
+            });
+            expect(compileSpy).not.toHaveBeenCalled();
+
+            const invalid = await resolver(
+                {
+                    slug: 'valid-slug',
+                    data: {
+                        title: '',
+                        tone: 'warning',
+                        warning_heading: '',
+                        contact_email: 'not-an-email',
+                    },
+                },
+                undefined,
+                { fields: {}, shouldUseNativeValidation: false },
+            );
+            const paths = flattenFormErrors(invalid.errors).map((e) => e.path);
+            expect(paths).toContain('data.title');
+            expect(paths).toContain('data.warning_heading');
+            expect(paths).toContain('data.contact_email');
+        } finally {
+            compileSpy.mockRestore();
+            meta.remove();
+        }
+    });
 });

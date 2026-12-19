@@ -607,6 +607,28 @@ function validateFallbackNode(
                 ),
             );
         }
+        if (schema.uniqueItems === true && value.length > 1) {
+            const seen = new Set<string>();
+            let hasDuplicate = false;
+            for (const item of value) {
+                const key = typeof item === 'object' && item !== null ? JSON.stringify(item) : `${typeof item}:${String(item)}`;
+                if (seen.has(key)) {
+                    hasDuplicate = true;
+                    break;
+                }
+                seen.add(key);
+            }
+            if (hasDuplicate) {
+                errors.push(
+                    makeError(
+                        instancePath,
+                        'uniqueItems',
+                        {},
+                        'must NOT have duplicate items',
+                    ),
+                );
+            }
+        }
         if (schema.items && typeof schema.items === 'object' && !Array.isArray(schema.items)) {
             const itemSchema = schema.items as Record<string, unknown>;
             value.forEach((item, idx) => {
@@ -740,14 +762,30 @@ export function createCspSafeValidator(
     return fn;
 }
 
+function hasStrictCspNonceMeta(): boolean {
+    return (
+        typeof document !== 'undefined' &&
+        typeof document.querySelector === 'function' &&
+        document.querySelector('meta[name="csp-nonce"]') !== null
+    );
+}
+
 function compileSchemaWithCspFallback(
     jsonSchema: Record<string, unknown>,
 ): CompiledSchemaValidator {
+    // Under Stoke's strict nonce-based CSP (`script-src 'self' 'nonce-...'` without `'unsafe-eval'`),
+    // calling `Ajv.compile()` triggers a real browser `securitypolicyviolation` event AND logs a
+    // verbose `console.error("Error compiling schema, function code: ...")` BEFORE throwing.
+    // Detect `<meta name="csp-nonce">` up front and run the pure-JS Draft 2020-12 validator directly
+    // so zero `eval` / `new Function` attempts ever fire in browsers.
+    if (hasStrictCspNonceMeta()) {
+        return createCspSafeValidator(jsonSchema);
+    }
+
     try {
         return getStokeAjv().compile(jsonSchema);
     } catch (err: unknown) {
-        // Under strict CSP (`script-src 'self' 'nonce-...'` with zero `'unsafe-eval'`),
-        // `Ajv.compile()` throws an `EvalError` (or CSP SecurityError) on `new Function(...)`.
+        // Fallback for strict CSP environments without a `<meta name="csp-nonce">` tag.
         if (
             err instanceof EvalError ||
             (err instanceof Error &&

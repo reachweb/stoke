@@ -983,7 +983,11 @@ const PAGE_SHOW_HTML: &str = r#"{% extends "layouts/base.html" %}
   {% if entry.blocks %}
     {{ render_blocks(entry.blocks) }}
   {% endif %}
-  {% if entry.body_html %}
+  {% if entry.body and entry.body.html %}
+    <div class="prose">
+      {{ entry.body.html | safe }}
+    </div>
+  {% elif entry.body_html %}
     <div class="prose">
       {{ entry.body_html | safe }}
     </div>
@@ -1036,9 +1040,15 @@ fn render_article_show_template(has_tags: bool) -> String {
     {{% endif %}}
     {{% if entry.excerpt %}}<p>{{{{ entry.excerpt }}}}</p>{{% endif %}}
 {tags_block}  </header>
+  {{% if entry.body and entry.body.html %}}
+  <div>
+    {{{{ entry.body.html | safe }}}}
+  </div>
+  {{% elif entry.body_html %}}
   <div>
     {{{{ entry.body_html | safe }}}}
   </div>
+  {{% endif %}}
   <p><a href="/articles">Back to all articles</a></p>
 </article>
 {{% endblock %}}
@@ -1129,9 +1139,15 @@ const CASE_STUDIES_SHOW_HTML: &str = r#"{% extends "layouts/base.html" %}
   {% if entry.blocks %}
     {{ render_blocks(entry.blocks) }}
   {% endif %}
+  {% if entry.body and entry.body.html %}
+  <div>
+    {{ entry.body.html | safe }}
+  </div>
+  {% elif entry.body_html %}
   <div>
     {{ entry.body_html | safe }}
   </div>
+  {% endif %}
   <p><a href="/work">Back to Case Studies</a></p>
 </article>
 {% endblock %}

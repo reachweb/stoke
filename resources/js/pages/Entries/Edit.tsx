@@ -2137,8 +2137,10 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                         }
                     />
 
-                    {/* Fallback Markdown Body Editor when Blueprint omits a body/content field */}
-                    {!hasBodyFieldInMain &&
+                    {/* Fallback Markdown Body Editor when Blueprint omits a body/content field OR entry carries flat-file bodyMarkdown below frontmatter */}
+                    {(!hasBodyFieldInMain ||
+                        entry.bodyMarkdown.trim().length > 0 ||
+                        watchedBodyMarkdown.trim().length > 0) &&
                         (mainSections.length <= 1 || activeTab === mainSections[0]?.key) && (
                             <FieldLocalizationContext.Provider value={localizationFieldMeta}>
                                 <Controller
@@ -2148,7 +2150,9 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                                         <MarkdownField
                                             field={{
                                                 handle: 'body_markdown',
-                                                display: 'Body',
+                                                display: hasBodyFieldInMain
+                                                    ? 'Document Body (Markdown)'
+                                                    : 'Body',
                                                 type: 'markdown',
                                                 required: false,
                                             }}
