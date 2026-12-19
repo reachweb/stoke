@@ -380,7 +380,7 @@ export default function EntriesTree({
                             <div className="flex items-center gap-2.5 text-xs">
                                 <span className="inline-flex items-center gap-1.5 text-ink-muted">
                                     <span
-                                        className="h-1.5 w-1.5 rounded-full bg-accent"
+                                        className="h-1.5 w-1.5 rounded-full bg-signal"
                                         aria-hidden="true"
                                     />
                                     <span>Unsaved tree order</span>
@@ -542,7 +542,7 @@ export default function EntriesTree({
                                                 className={cn(
                                                     'h-4 w-4 shrink-0',
                                                     isDropTargetParent
-                                                        ? 'text-accent'
+                                                        ? 'text-signal-strong'
                                                         : 'text-ink-muted',
                                                 )}
                                                 strokeWidth={1.75}
@@ -551,7 +551,7 @@ export default function EntriesTree({
                                             <Link
                                                 href={item.node.meta.editUrl}
                                                 onClick={(e) => e.stopPropagation()}
-                                                className="truncate font-medium text-ink transition-colors hover:text-accent"
+                                                className="truncate font-medium text-ink underline-offset-2 transition-colors hover:underline hover:decoration-signal-strong"
                                             >
                                                 {item.node.label}
                                             </Link>
@@ -561,7 +561,7 @@ export default function EntriesTree({
                                                 </span>
                                             )}
                                             {isDropTargetParent && (
-                                                <span className="shrink-0 rounded-sm bg-accent/15 px-1.5 py-0.5 text-[11px] font-medium text-accent">
+                                                <span className="shrink-0 rounded-sm bg-subtle px-1.5 py-0.5 text-[11px] font-medium text-ink-secondary">
                                                     Drop target
                                                 </span>
                                             )}
@@ -592,10 +592,10 @@ export default function EntriesTree({
                                       )
                                     : node.meta.uri;
                                 return (
-                                    <div className="flex w-[360px] items-center justify-between gap-3 rounded-lg border-2 border-accent bg-surface px-3 py-2 text-[13.5px] shadow-md">
+                                    <div className="flex w-[360px] items-center justify-between gap-3 rounded-lg border-2 border-signal-strong bg-surface px-3 py-2 text-[13.5px] shadow-md">
                                         <div className="flex min-w-0 items-center gap-2">
                                             <GripVertical
-                                                className="h-3.5 w-3.5 shrink-0 text-accent"
+                                                className="h-3.5 w-3.5 shrink-0 text-signal-strong"
                                                 aria-hidden="true"
                                             />
                                             <Icon
@@ -657,8 +657,8 @@ export default function EntriesTree({
                                         <div className="mt-1.5 truncate text-ink-muted line-through">
                                             {activeDrag.activeNode.meta.uri}
                                         </div>
-                                        <div className="mt-0.5 truncate font-medium text-accent">
-                                            →{' '}
+                                        <div className="mt-0.5 truncate font-medium text-ink">
+                                            <span className="text-signal-strong">→</span>{' '}
                                             {computePageProjectedUri(
                                                 activeDrag.activeNode,
                                                 activeDrag.projection.parentId,

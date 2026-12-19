@@ -12,8 +12,8 @@ export const Checkbox = React.forwardRef<
         className={cn(
             'peer h-4 w-4 shrink-0 rounded-[4px] border border-border-strong bg-surface transition-colors cursor-pointer',
             'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-border-focus',
-            'data-[state=checked]:border-accent data-[state=checked]:bg-accent data-[state=checked]:text-on-accent',
-            'data-[state=indeterminate]:border-accent data-[state=indeterminate]:bg-accent data-[state=indeterminate]:text-on-accent',
+            'data-[state=checked]:border-signal data-[state=checked]:bg-signal data-[state=checked]:text-on-signal',
+            'data-[state=indeterminate]:border-signal data-[state=indeterminate]:bg-signal data-[state=indeterminate]:text-on-signal',
             'disabled:cursor-not-allowed disabled:opacity-50',
             className,
         )}

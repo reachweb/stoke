@@ -124,7 +124,7 @@ export function ColorField({
                                             className={cn(
                                                 'h-8 w-full rounded-sm border transition-transform hover:scale-105 cursor-pointer',
                                                 active
-                                                    ? 'border-accent ring-2 ring-accent ring-offset-1'
+                                                    ? 'border-signal-strong ring-2 ring-signal-strong ring-offset-1'
                                                     : 'border-border-strong',
                                             )}
                                             style={{ backgroundColor: swatch }}

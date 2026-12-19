@@ -127,7 +127,7 @@ function saveRecentItem(item: RecentPaletteItem): void {
 }
 
 /**
- * Safely renders matched query terms inside text using Ember underline `<mark>` spans
+ * Safely renders matched query terms inside text using Coral underline `<mark>` spans
  * without `dangerouslySetInnerHTML`.
  */
 function HighlightedText({ text, query }: { text: string; query: string }) {
@@ -153,7 +153,7 @@ function HighlightedText({ text, query }: { text: string; query: string }) {
                 idx % 2 === 1 ? (
                     <mark
                         key={idx}
-                        className="bg-transparent font-semibold text-inherit underline decoration-border-accent-soft decoration-2 underline-offset-[3px]"
+                        className="bg-transparent font-semibold text-inherit underline decoration-signal-strong decoration-2 underline-offset-[3px]"
                     >
                         {part}
                     </mark>

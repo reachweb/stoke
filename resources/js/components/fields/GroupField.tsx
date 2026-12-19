@@ -59,7 +59,7 @@ export function GroupField({
                 <span>
                     {field.display}
                     {field.required && (
-                        <span className="ml-0.5 text-accent" aria-hidden="true">
+                        <span className="ml-0.5 text-ink" aria-hidden="true">
                             *
                         </span>
                     )}

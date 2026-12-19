@@ -458,11 +458,11 @@ export function RevisionsDrawer({
                     {autosave && (
                         <div
                             data-testid="revisions-autosave-banner"
-                            className="flex shrink-0 items-center justify-between gap-3 border-b border-border bg-warning-soft/55 px-4 py-2 text-xs"
+                            className="flex shrink-0 items-center justify-between gap-3 border-b border-border bg-subtle px-4 py-2 text-xs"
                         >
                             <div className="flex min-w-0 items-center gap-2 text-ink-secondary">
                                 <FileClock
-                                    className="h-3.5 w-3.5 shrink-0 text-draft"
+                                    className="h-3.5 w-3.5 shrink-0 text-ink-muted"
                                     strokeWidth={1.5}
                                     aria-hidden="true"
                                 />
@@ -479,7 +479,7 @@ export function RevisionsDrawer({
                                             onResumeAutosave(autosave);
                                             onOpenChange(false);
                                         }}
-                                        className="font-medium text-accent transition-opacity hover:opacity-80 cursor-pointer"
+                                        className="font-medium text-ink underline decoration-signal-strong underline-offset-2 transition-colors hover:decoration-signal cursor-pointer"
                                     >
                                         Resume draft
                                     </button>
@@ -555,7 +555,7 @@ export function RevisionsDrawer({
                                                 className={cn(
                                                     'relative flex w-full flex-col gap-1.5 py-2.5 pl-8 pr-3 text-left transition-colors cursor-pointer',
                                                     isSelected
-                                                        ? 'bg-subtle/90'
+                                                        ? 'bg-row-selected shadow-[inset_3px_0_0_0_var(--signal)]'
                                                         : 'hover:bg-subtle/40',
                                                 )}
                                             >

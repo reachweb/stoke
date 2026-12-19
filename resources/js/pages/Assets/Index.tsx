@@ -468,12 +468,15 @@ function AssetsIndexContent() {
                         className={cn(
                             'flex w-full items-center gap-2 rounded-sm pr-2.5 py-1.5 text-left text-[13px] transition-colors cursor-pointer',
                             active
-                                ? 'bg-accent-soft text-accent font-medium'
+                                ? 'bg-accent-soft text-ink font-medium'
                                 : 'text-ink-secondary hover:bg-subtle hover:text-ink',
                         )}
                     >
                         {active ? (
-                            <FolderOpen className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                            <FolderOpen
+                                className="h-3.5 w-3.5 shrink-0 text-signal-strong"
+                                strokeWidth={1.75}
+                            />
                         ) : (
                             <Folder
                                 className="h-3.5 w-3.5 shrink-0 text-ink-muted"
@@ -577,11 +580,19 @@ function AssetsIndexContent() {
                                     className={cn(
                                         'flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-[13px] transition-colors cursor-pointer',
                                         !props.filters.folder
-                                            ? 'bg-accent-soft text-accent font-medium'
+                                            ? 'bg-accent-soft text-ink font-medium'
                                             : 'text-ink-secondary hover:bg-subtle hover:text-ink',
                                     )}
                                 >
-                                    <ImageIcon className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                                    <ImageIcon
+                                        className={cn(
+                                            'h-3.5 w-3.5 shrink-0',
+                                            !props.filters.folder
+                                                ? 'text-signal-strong'
+                                                : 'text-ink-muted',
+                                        )}
+                                        strokeWidth={1.75}
+                                    />
                                     <span className="flex-1 truncate">All assets</span>
                                     <span className="text-[11px] tabular-nums text-ink-muted">
                                         {summary.totalFiles}
@@ -726,7 +737,7 @@ function AssetsIndexContent() {
                                                 className={cn(
                                                     'h-8 rounded-sm border px-2.5 text-[12px] font-medium transition-colors cursor-pointer',
                                                     active
-                                                        ? 'border-accent/40 bg-accent-soft text-accent'
+                                                        ? 'border-border-accent-soft bg-accent-soft text-ink font-medium'
                                                         : 'border-border bg-surface text-ink-secondary hover:bg-subtle hover:text-ink',
                                                 )}
                                             >
@@ -769,7 +780,7 @@ function AssetsIndexContent() {
                                         aria-label="Sort assets"
                                         value={props.filters.sort}
                                         onChange={(e) => navigateFilters({ sort: e.target.value })}
-                                        className="h-8 rounded-sm border border-border bg-surface px-2.5 text-[12px] text-ink focus:border-accent focus:outline-none"
+                                        className="h-8 rounded-sm border border-border bg-surface px-2.5 text-[12px] text-ink focus:border-border-focus focus:outline-none"
                                     >
                                         <option value="newest">Newest first</option>
                                         <option value="oldest">Oldest first</option>
@@ -873,9 +884,9 @@ function AssetsIndexContent() {
                                                     if (asset.isImage) openFocalSlideout(asset);
                                                 }}
                                                 className={cn(
-                                                    'group flex flex-col overflow-hidden rounded-lg border bg-surface text-left transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent',
+                                                    'group flex flex-col overflow-hidden rounded-lg border bg-surface text-left transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus',
                                                     isSelected
-                                                        ? 'border-accent ring-2 ring-accent/25 shadow-xs'
+                                                        ? 'border-signal-strong ring-2 ring-signal-strong/25 shadow-xs'
                                                         : 'border-border hover:border-border-strong',
                                                 )}
                                             >
@@ -974,7 +985,7 @@ function AssetsIndexContent() {
                                                         className={cn(
                                                             'cursor-pointer transition-colors',
                                                             isSelected
-                                                                ? 'bg-accent-soft/50'
+                                                                ? 'bg-row-selected [&>td:first-child]:shadow-[inset_3px_0_0_0_var(--signal)]'
                                                                 : 'hover:bg-subtle/60',
                                                         )}
                                                     >
@@ -1052,9 +1063,9 @@ function AssetsIndexContent() {
                         {dragOverStage && (
                             <div
                                 data-testid="assets-drop-overlay"
-                                className="pointer-events-none absolute inset-4 z-20 flex flex-col items-center justify-center gap-2.5 rounded-xl border-2 border-dashed border-accent bg-surface/92 text-center shadow-lg"
+                                className="pointer-events-none absolute inset-4 z-20 flex flex-col items-center justify-center gap-2.5 rounded-xl border-2 border-dashed border-signal-strong bg-surface/92 text-center shadow-lg"
                             >
-                                <div className="grid h-12 w-12 place-items-center rounded-full bg-accent-soft text-accent">
+                                <div className="grid h-12 w-12 place-items-center rounded-full bg-accent-soft text-signal-strong">
                                     <Upload className="h-5 w-5" strokeWidth={1.75} />
                                 </div>
                                 <p className="text-[15px] font-semibold text-ink">
@@ -1082,7 +1093,7 @@ function AssetsIndexContent() {
                                     variant="ghost"
                                     size="sm"
                                     onClick={() => openFocalSlideout(selectedAsset)}
-                                    className="h-7 gap-1 px-2 text-[12px] text-accent hover:bg-accent-soft hover:text-accent"
+                                    className="h-7 gap-1 px-2 text-[12px] text-ink-secondary hover:bg-subtle hover:text-ink"
                                 >
                                     <Crosshair className="h-3.5 w-3.5" strokeWidth={1.75} />
                                     <span>Edit focal point</span>
@@ -1121,7 +1132,7 @@ function AssetsIndexContent() {
                                                 className="absolute inset-0 flex items-end justify-end bg-ink/0 p-2 opacity-0 transition-all group-hover:bg-ink/15 group-hover:opacity-100 cursor-pointer"
                                             >
                                                 <span className="inline-flex items-center gap-1 rounded-sm bg-surface/95 px-2 py-1 text-[11px] font-medium text-ink shadow-xs">
-                                                    <Crosshair className="h-3 w-3 text-accent" />
+                                                    <Crosshair className="h-3 w-3 text-signal-strong" />
                                                     <span>
                                                         Focal {formatFocalLabel(selectedAsset.focalPoint)}
                                                     </span>
@@ -1372,7 +1383,7 @@ function AssetsIndexContent() {
                         <div className="flex items-center justify-between border-b border-border px-4 py-2.5">
                             <div className="flex items-center gap-2 text-[12.5px] font-semibold text-ink">
                                 {activeUploadsCount > 0 ? (
-                                    <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin text-signal-strong" />
                                 ) : (
                                     <CheckCircle2 className="h-3.5 w-3.5 text-published" />
                                 )}
@@ -1434,7 +1445,7 @@ function AssetsIndexContent() {
                                                         'h-full rounded-full transition-all duration-150',
                                                         item.status === 'done'
                                                             ? 'bg-published'
-                                                            : 'bg-accent',
+                                                            : 'bg-signal',
                                                     )}
                                                 />
                                             </div>
@@ -1539,12 +1550,12 @@ function AssetsIndexContent() {
                         <AlertDialogFooter>
                             <AlertDialogCancel disabled={deleting}>Cancel</AlertDialogCancel>
                             <AlertDialogAction
+                                variant="destructive"
                                 disabled={deleting}
                                 onClick={(e) => {
                                     e.preventDefault();
                                     void handleConfirmDelete();
                                 }}
-                                className="bg-danger text-on-accent hover:bg-danger/90"
                             >
                                 {deleting
                                     ? 'Deleting…'

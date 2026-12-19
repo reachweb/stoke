@@ -87,7 +87,7 @@ export default function Setup() {
             {/* Step Indicator */}
             <div className="mb-6 flex items-center gap-2.5 text-xs font-medium">
                 <span className="inline-flex items-center gap-2 text-ink">
-                    <span className="grid h-5 w-5 place-items-center rounded-full border border-accent bg-accent text-[11px] font-semibold text-on-accent tabular-nums">
+                    <span className="grid h-5 w-5 place-items-center rounded-full border border-signal bg-signal text-[11px] font-semibold text-on-signal tabular-nums">
                         1
                     </span>
                     <span>
@@ -202,7 +202,7 @@ export default function Setup() {
                                   ? 'bg-published'
                                   : strength.score === 2
                                     ? 'bg-draft'
-                                    : 'bg-danger';
+                                    : 'bg-danger-fill';
                             return (
                                 <span
                                     key={segment}

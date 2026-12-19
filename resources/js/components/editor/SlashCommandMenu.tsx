@@ -526,7 +526,7 @@ export function SlashCommandMenu({ state, handleRef, onDismiss }: SlashCommandMe
                 <span
                     className={cn(
                         'grid h-6 w-6 shrink-0 place-items-center rounded-sm border bg-surface',
-                        active ? 'border-border-accent-soft text-accent' : 'border-border text-ink-muted',
+                        active ? 'border-border-accent-soft text-signal-strong' : 'border-border text-ink-muted',
                     )}
                 >
                     <Icon className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />

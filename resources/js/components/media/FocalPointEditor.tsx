@@ -83,7 +83,7 @@ export interface FocalPointEditorProps {
  * Interactive Focal Point & Asset Metadata Editor (`T4.10`, Paraframe `frame:su27jj6i0z`).
  *
  * Designed to render inside a Craft 5-style `SlideoutDrawer`:
- * - Click or drag the Ember crosshair over the image (or nudge via keyboard arrow keys)
+ * - Click or drag the Coral crosshair over the image (or nudge via keyboard arrow keys)
  * - Live focal-cropped 16:9 (Article card), 1:1 (Byline), and 4:5 (Social) preview frames
  * - Alt text (with live char counter), Caption, and Credit inputs persisted to `.meta/*.yaml`
  * - "Used in N entries" backlink list with status chips + safe 480px delete confirmation dialog
@@ -394,12 +394,12 @@ export function FocalPointEditor({
                                     <div
                                         aria-hidden="true"
                                         style={{ left: `${focal.x}%` }}
-                                        className="pointer-events-none absolute inset-y-0 w-px bg-accent/80"
+                                        className="pointer-events-none absolute inset-y-0 w-px bg-signal/80"
                                     />
                                     <div
                                         aria-hidden="true"
                                         style={{ top: `${focal.y}%` }}
-                                        className="pointer-events-none absolute inset-x-0 h-px bg-accent/80"
+                                        className="pointer-events-none absolute inset-x-0 h-px bg-signal/80"
                                     />
 
                                     {/* Crosshair circular handle */}
@@ -408,7 +408,7 @@ export function FocalPointEditor({
                                         data-testid="focal-point-handle"
                                         style={{ left: `${focal.x}%`, top: `${focal.y}%` }}
                                         className={cn(
-                                            'pointer-events-none absolute h-6 w-6 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-surface bg-accent shadow-md transition-transform',
+                                            'pointer-events-none absolute h-6 w-6 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-surface bg-signal shadow-md transition-transform',
                                             dragging && 'scale-110',
                                         )}
                                     />
@@ -551,7 +551,7 @@ export function FocalPointEditor({
                                             {ref.url ? (
                                                 <a
                                                     href={ref.url}
-                                                    className="truncate font-medium text-ink underline decoration-border-strong underline-offset-2 hover:text-accent hover:decoration-accent"
+                                                    className="truncate font-medium text-ink underline decoration-signal-strong underline-offset-2 hover:decoration-signal"
                                                 >
                                                     {ref.title}
                                                 </a>
@@ -595,7 +595,7 @@ export function FocalPointEditor({
                 </section>
             </div>
 
-            {/* Sticky Footer (`frame:su27jj6i0z`: Delete left, Cancel + Ember Save right) */}
+            {/* Sticky Footer (`frame:su27jj6i0z`: Delete left, Cancel + Save right) */}
             <div className="flex shrink-0 items-center justify-between gap-3 border-t border-border bg-surface px-6 py-3.5">
                 <div>
                     {canDelete && (
@@ -614,7 +614,7 @@ export function FocalPointEditor({
                 <div className="flex items-center gap-2.5">
                     {isDirty && (
                         <span className="hidden items-center gap-1.5 text-xs text-ink-muted sm:inline-flex tabular-nums">
-                            <span className="h-1.5 w-1.5 rounded-full bg-accent" aria-hidden="true" />
+                            <span className="h-1.5 w-1.5 rounded-full bg-signal" aria-hidden="true" />
                             <span>
                                 {dirtyCount} unsaved {dirtyCount === 1 ? 'change' : 'changes'}
                             </span>
@@ -713,12 +713,12 @@ export function FocalPointEditor({
                     <AlertDialogFooter>
                         <AlertDialogCancel disabled={deleting}>Cancel</AlertDialogCancel>
                         <AlertDialogAction
+                            variant="destructive"
                             disabled={deleting}
                             onClick={(e) => {
                                 e.preventDefault();
                                 void handleConfirmDelete();
                             }}
-                            className="bg-danger text-on-accent hover:bg-danger/90"
                         >
                             {deleting ? 'Deleting…' : 'Delete asset'}
                         </AlertDialogAction>

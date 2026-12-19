@@ -551,7 +551,7 @@ export function AesopEditor({
                 className={cn(
                     'relative rounded-md transition-colors',
                     dragOverCanvas &&
-                        'ring-2 ring-accent/40 ring-offset-2 ring-offset-canvas bg-accent-soft/20',
+                        'ring-2 ring-signal/40 ring-offset-2 ring-offset-canvas bg-accent-soft/20',
                     hasError && 'rounded-md border border-danger p-3 ring-3 ring-danger/15',
                     className,
                 )}
@@ -590,7 +590,7 @@ export function AesopEditor({
                                 className="flex items-center gap-3 rounded-md border border-dashed border-border-strong bg-subtle/60 px-3.5 py-2.5 text-xs text-ink-secondary"
                             >
                                 <Loader2
-                                    className="h-4 w-4 shrink-0 animate-spin text-accent"
+                                    className="h-4 w-4 shrink-0 animate-spin text-signal-strong"
                                     aria-hidden="true"
                                 />
                                 <div className="min-w-0 flex-1 space-y-1.5">
@@ -604,7 +604,7 @@ export function AesopEditor({
                                         />
                                     </div>
                                     <div className="h-1.5 w-full overflow-hidden rounded-full bg-border">
-                                        <div className="h-full w-2/3 animate-pulse rounded-full bg-accent" />
+                                        <div className="h-full w-2/3 animate-pulse rounded-full bg-signal" />
                                     </div>
                                 </div>
                             </div>

@@ -667,7 +667,7 @@ function renderTokenStream(
                     <span
                         key={idx}
                         data-conflict-token="yours"
-                        className="border-b-2 border-accent pb-[1px] font-medium text-ink"
+                        className="border-b-2 border-signal-strong pb-[1px] font-medium text-ink"
                     >
                         {renderTextWithInlineCode(tok.value)}
                     </span>
@@ -945,7 +945,7 @@ export function FieldDiffViewer({
                     <div className="flex items-center gap-2">
                         {tone === 'conflict' ? (
                             <>
-                                <span className="border-b-2 border-accent pb-[1px] text-[11px] font-medium text-ink">
+                                <span className="border-b-2 border-signal-strong pb-[1px] text-[11px] font-medium text-ink">
                                     {leftLegend ?? 'Only in yours'}
                                 </span>
                                 <span className="border-b-2 border-dashed border-ink-secondary pb-[1px] text-[11px] font-medium text-ink">
@@ -1117,7 +1117,7 @@ export function FieldDiffViewer({
                                                     'w-3 shrink-0 select-none text-center font-mono text-xs font-semibold',
                                                     row.kind === 'removed' &&
                                                         (tone === 'conflict'
-                                                            ? 'text-accent'
+                                                            ? 'text-signal-strong'
                                                             : 'text-danger'),
                                                     row.kind === 'added' &&
                                                         (tone === 'conflict'

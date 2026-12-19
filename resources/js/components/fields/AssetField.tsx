@@ -149,7 +149,7 @@ function AssetCardInner({
             data-asset-field-item={asset.path}
             className={cn(
                 'flex items-center gap-3 rounded-md border border-border bg-surface p-2.5 shadow-2xs transition-colors',
-                isDragging && 'border-accent ring-2 ring-accent/20 shadow-md',
+                isDragging && 'border-signal-strong ring-2 ring-signal/20 shadow-md',
             )}
         >
             {isMultiple && !disabled && (
@@ -556,14 +556,14 @@ export function AssetField({
                         className={cn(
                             'flex flex-col items-center justify-center gap-2.5 rounded-md border border-dashed px-4 py-5 text-center transition-colors',
                             dragOver
-                                ? 'border-accent bg-accent-soft/30'
-                                : 'border-border-strong bg-subtle/40 hover:border-accent/50',
+                                ? 'border-signal-strong bg-accent-soft/40'
+                                : 'border-border-strong bg-subtle/40 hover:border-border-focus',
                             error && 'border-danger',
                         )}
                     >
                         {uploading ? (
                             <div className="flex items-center gap-2 text-xs text-ink-secondary">
-                                <Loader2 className="h-4 w-4 animate-spin text-accent" />
+                                <Loader2 className="h-4 w-4 animate-spin text-signal-strong" />
                                 <span>Uploading asset…</span>
                             </div>
                         ) : (

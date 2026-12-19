@@ -400,12 +400,15 @@ export function MediaPickerModal({
                         className={cn(
                             'flex w-full items-center gap-2 rounded-sm pr-2 py-1.5 text-left text-[12.5px] transition-colors cursor-pointer',
                             active
-                                ? 'bg-accent-soft text-accent font-medium'
+                                ? 'bg-accent-soft text-ink font-medium'
                                 : 'text-ink-secondary hover:bg-subtle hover:text-ink',
                         )}
                     >
                         {active ? (
-                            <FolderOpen className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                            <FolderOpen
+                                className="h-3.5 w-3.5 shrink-0 text-signal-strong"
+                                strokeWidth={1.75}
+                            />
                         ) : (
                             <Folder
                                 className="h-3.5 w-3.5 shrink-0 text-ink-muted"
@@ -471,11 +474,19 @@ export function MediaPickerModal({
                                     className={cn(
                                         'flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[12.5px] transition-colors cursor-pointer',
                                         railFilter.kind === 'all'
-                                            ? 'bg-accent-soft text-accent font-medium'
+                                            ? 'bg-accent-soft text-ink font-medium'
                                             : 'text-ink-secondary hover:bg-subtle hover:text-ink',
                                     )}
                                 >
-                                    <ImageIcon className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                                    <ImageIcon
+                                        className={cn(
+                                            'h-3.5 w-3.5 shrink-0',
+                                            railFilter.kind === 'all'
+                                                ? 'text-signal-strong'
+                                                : 'text-ink-muted',
+                                        )}
+                                        strokeWidth={1.75}
+                                    />
                                     <span className="flex-1 truncate">All assets</span>
                                     <span className="text-[11px] tabular-nums text-ink-muted">
                                         {totalFiles}
@@ -487,11 +498,19 @@ export function MediaPickerModal({
                                     className={cn(
                                         'flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[12.5px] transition-colors cursor-pointer',
                                         railFilter.kind === 'recent'
-                                            ? 'bg-accent-soft text-accent font-medium'
+                                            ? 'bg-accent-soft text-ink font-medium'
                                             : 'text-ink-secondary hover:bg-subtle hover:text-ink',
                                     )}
                                 >
-                                    <Clock className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                                    <Clock
+                                        className={cn(
+                                            'h-3.5 w-3.5 shrink-0',
+                                            railFilter.kind === 'recent'
+                                                ? 'text-signal-strong'
+                                                : 'text-ink-muted',
+                                        )}
+                                        strokeWidth={1.75}
+                                    />
                                     <span className="flex-1 truncate">Recent</span>
                                 </button>
                             </div>
@@ -552,7 +571,7 @@ export function MediaPickerModal({
                                     aria-label="Filter asset type"
                                     value={mimeFilter}
                                     onChange={(e) => setMimeFilter(e.target.value)}
-                                    className="h-8 rounded-sm border border-border bg-surface px-2.5 text-[12px] text-ink focus:border-accent focus:outline-none"
+                                    className="h-8 rounded-sm border border-border bg-surface px-2.5 text-[12px] text-ink focus:border-border-focus focus:outline-none"
                                 >
                                     <option value="all">All types</option>
                                     <option value="images">Images</option>
@@ -632,7 +651,7 @@ export function MediaPickerModal({
                             <div className="flex-1 overflow-y-auto p-4">
                                 {loading ? (
                                     <div className="flex h-full items-center justify-center gap-2 text-xs text-ink-muted">
-                                        <Loader2 className="h-4 w-4 animate-spin text-accent" />
+                                        <Loader2 className="h-4 w-4 animate-spin text-signal-strong" />
                                         <span>Loading assets…</span>
                                     </div>
                                 ) : loadError ? (
@@ -672,9 +691,9 @@ export function MediaPickerModal({
                                                         }
                                                     }}
                                                     className={cn(
-                                                        'group relative flex flex-col overflow-hidden rounded-md border bg-surface text-left transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent',
+                                                        'group relative flex flex-col overflow-hidden rounded-md border bg-surface text-left transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus',
                                                         isSelected
-                                                            ? 'border-accent ring-2 ring-accent/25'
+                                                            ? 'border-signal-strong ring-2 ring-signal-strong/25'
                                                             : 'border-border hover:border-border-strong',
                                                     )}
                                                 >
@@ -715,7 +734,7 @@ export function MediaPickerModal({
                                                         )}
 
                                                         {isSelected && (
-                                                            <span className="absolute right-1.5 top-1.5 inline-flex h-5 w-5 items-center justify-center rounded-full bg-accent text-on-accent shadow-xs">
+                                                            <span className="absolute right-1.5 top-1.5 inline-flex h-5 w-5 items-center justify-center rounded-full bg-signal text-on-signal shadow-xs">
                                                                 <Check
                                                                     className="h-3 w-3"
                                                                     strokeWidth={2.5}
@@ -758,7 +777,7 @@ export function MediaPickerModal({
                                                     className={cn(
                                                         'flex w-full items-center gap-3 px-3 py-2 text-left transition-colors cursor-pointer',
                                                         isSelected
-                                                            ? 'bg-accent-soft/60'
+                                                            ? 'bg-row-selected shadow-[inset_3px_0_0_0_var(--signal)]'
                                                             : 'hover:bg-subtle/70',
                                                     )}
                                                 >
@@ -788,7 +807,7 @@ export function MediaPickerModal({
                                                         <div>{asset.sizeLabel}</div>
                                                     </div>
                                                     {isSelected && (
-                                                        <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-accent text-on-accent">
+                                                        <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-signal text-on-signal">
                                                             <Check
                                                                 className="h-3 w-3"
                                                                 strokeWidth={2.5}
@@ -804,8 +823,8 @@ export function MediaPickerModal({
 
                             {/* Drag-and-drop overlay */}
                             {dragOver && (
-                                <div className="pointer-events-none absolute inset-3 z-10 flex flex-col items-center justify-center gap-2 rounded-lg border-2 border-dashed border-accent bg-surface/90 text-center">
-                                    <Upload className="h-6 w-6 text-accent" strokeWidth={1.75} />
+                                <div className="pointer-events-none absolute inset-3 z-10 flex flex-col items-center justify-center gap-2 rounded-lg border-2 border-dashed border-signal-strong bg-surface/90 text-center">
+                                    <Upload className="h-6 w-6 text-signal-strong" strokeWidth={1.75} />
                                     <p className="text-[13px] font-semibold text-ink">
                                         Drop files to upload
                                     </p>

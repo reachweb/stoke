@@ -261,7 +261,7 @@ export default function SettingsIndexPage() {
                 <div className="flex flex-col justify-between gap-4 rounded-xl border border-border bg-surface p-5">
                     <div className="space-y-1.5">
                         <div className="flex items-center gap-2">
-                            <ShieldCheck className="h-4 w-4 text-accent" strokeWidth={1.75} />
+                            <ShieldCheck className="h-4 w-4 text-ink-secondary" strokeWidth={1.75} />
                             <h3 className="text-[14px] font-semibold text-ink">Validate Project</h3>
                         </div>
                         <p className="text-[12.5px] text-ink-secondary">
@@ -318,7 +318,7 @@ export default function SettingsIndexPage() {
                 <div className="flex flex-col justify-between gap-4 rounded-xl border border-border bg-surface p-5">
                     <div className="space-y-1.5">
                         <div className="flex items-center gap-2">
-                            <Database className="h-4 w-4 text-accent" strokeWidth={1.75} />
+                            <Database className="h-4 w-4 text-ink-secondary" strokeWidth={1.75} />
                             <h3 className="text-[14px] font-semibold text-ink">
                                 Rebuild FTS5 Search Index
                             </h3>
@@ -431,7 +431,7 @@ export default function SettingsIndexPage() {
                             <>
                                 <span className="hidden items-center gap-1.5 text-[12px] text-ink-muted sm:inline-flex">
                                     <span
-                                        className="h-1.5 w-1.5 rounded-full bg-accent"
+                                        className="h-1.5 w-1.5 rounded-full bg-signal"
                                         aria-hidden="true"
                                     />
                                     <span>Unsaved changes</span>
@@ -484,12 +484,15 @@ export default function SettingsIndexPage() {
                                                 className={cn(
                                                     'flex w-full items-center gap-2.5 rounded-sm px-2.5 py-1.5 text-left text-[13px] transition-colors cursor-pointer',
                                                     active
-                                                        ? 'bg-accent-soft font-medium text-accent'
+                                                        ? 'bg-accent-soft font-medium text-ink'
                                                         : 'text-ink-secondary hover:bg-subtle hover:text-ink',
                                                 )}
                                             >
                                                 <Icon
-                                                    className="h-3.5 w-3.5 shrink-0"
+                                                    className={cn(
+                                                        'h-3.5 w-3.5 shrink-0',
+                                                        active ? 'text-signal-strong' : 'text-ink-muted',
+                                                    )}
                                                     strokeWidth={1.75}
                                                 />
                                                 <span className="truncate">{item.label}</span>
@@ -514,7 +517,7 @@ export default function SettingsIndexPage() {
                                         className={cn(
                                             'rounded-sm border px-2.5 py-1 text-[12px] font-medium cursor-pointer',
                                             activeTab === item.key
-                                                ? 'border-accent/40 bg-accent-soft text-accent'
+                                                ? 'border-border-accent-soft bg-accent-soft text-ink font-medium'
                                                 : 'border-border bg-surface text-ink-secondary',
                                         )}
                                     >
@@ -725,7 +728,7 @@ export default function SettingsIndexPage() {
                                                                     {site.name}
                                                                 </span>
                                                                 {site.isDefault && (
-                                                                    <span className="rounded-xs border border-accent/30 bg-accent-soft px-1.5 py-0.5 text-[10px] font-semibold text-accent">
+                                                                    <span className="rounded-xs border border-border bg-subtle px-1.5 py-0.5 text-[10px] font-semibold text-ink-secondary">
                                                                         Default
                                                                     </span>
                                                                 )}
@@ -821,13 +824,13 @@ export default function SettingsIndexPage() {
                                                                 )
                                                             }
                                                             aria-label={`Set ${site.name} as default site`}
-                                                            className="accent-accent"
+                                                            className="accent-signal"
                                                         />
                                                         <span className="text-[13px] font-semibold text-ink">
                                                             {site.name || site.handle}
                                                         </span>
                                                         {site.isDefault && (
-                                                            <span className="rounded-xs bg-accent-soft px-1.5 py-0.5 text-[10px] font-semibold text-accent">
+                                                            <span className="rounded-xs border border-border bg-subtle px-1.5 py-0.5 text-[10px] font-semibold text-ink-secondary">
                                                                 Default
                                                             </span>
                                                         )}
@@ -976,7 +979,7 @@ export default function SettingsIndexPage() {
                                                     </div>
                                                     <div className="flex flex-wrap items-center gap-1.5">
                                                         {u.isSuperAdmin && (
-                                                            <span className="rounded-xs border border-accent/30 bg-accent-soft px-2 py-0.5 text-[11px] font-medium text-accent">
+                                                            <span className="rounded-xs border border-border bg-subtle px-2 py-0.5 text-[11px] font-medium text-ink-secondary">
                                                                 Super Admin
                                                             </span>
                                                         )}

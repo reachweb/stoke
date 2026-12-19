@@ -16,7 +16,7 @@ import { cn } from '@/lib/utils';
 const AVATAR_TONES = [
     'bg-ink text-surface',
     'bg-subtle text-ink-secondary',
-    'bg-accent-soft text-accent',
+    'bg-accent-soft text-ink',
 ] as const;
 
 export interface PresenceAvatarStackProps {

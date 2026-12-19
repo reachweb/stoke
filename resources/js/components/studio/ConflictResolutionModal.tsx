@@ -197,7 +197,7 @@ export interface ConflictResolutionModalProps {
     blueprintFields: readonly ResolvedFieldDef[];
     saving?: boolean;
     onOpenChange: (open: boolean) => void;
-    /** Primary Ember CTA: opens the field-by-field merge drawer keeping unsaved local changes. */
+    /** Primary CTA: opens the field-by-field merge drawer keeping unsaved local changes. */
     onReloadAndReview: () => void;
     /** Secondary action: discards local changes and reloads the latest remote entry. */
     onReloadLatest: () => void;
@@ -635,7 +635,7 @@ export function ConflictFieldReviewDrawer({
                                 <button
                                     type="button"
                                     onClick={onSwitchToResolve}
-                                    className="font-medium text-accent transition-opacity hover:opacity-80 cursor-pointer"
+                                    className="font-medium text-ink underline decoration-signal-strong underline-offset-2 transition-colors hover:decoration-signal cursor-pointer"
                                 >
                                     Resolve field by field
                                 </button>
@@ -666,7 +666,7 @@ export function ConflictFieldReviewDrawer({
                     )}
 
                     <div className="flex items-center gap-3">
-                        <span className="border-b-2 border-accent pb-[1px] text-[11px] font-medium text-ink">
+                        <span className="border-b-2 border-signal-strong pb-[1px] text-[11px] font-medium text-ink">
                             Only in yours
                         </span>
                         <span className="border-b-2 border-dashed border-ink-secondary pb-[1px] text-[11px] font-medium text-ink">
@@ -716,9 +716,9 @@ export function ConflictFieldReviewDrawer({
                                 );
                             }
                             return (
-                                <span className="inline-flex items-center gap-1.5 text-xs font-medium text-accent">
+                                <span className="inline-flex items-center gap-1.5 text-xs font-medium text-ink-secondary">
                                     <span
-                                        className="h-1.5 w-1.5 rounded-full bg-accent"
+                                        className="h-1.5 w-1.5 rounded-full bg-signal"
                                         aria-hidden="true"
                                     />
                                     <span>Not chosen yet</span>

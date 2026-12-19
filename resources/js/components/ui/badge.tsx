@@ -10,7 +10,7 @@ export const badgeVariants = cva(
                 default: 'border-border bg-surface text-ink',
                 subtle: 'border-border bg-subtle text-ink-secondary',
                 mono: 'border-border bg-subtle font-mono text-[11px] text-ink-secondary tabular-nums',
-                accent: 'border-border-accent-soft bg-accent-soft text-accent',
+                accent: 'border-border-accent-soft bg-accent-soft text-ink font-medium',
                 published: 'border-border bg-published-soft text-published',
                 draft: 'border-warning-border bg-warning-soft text-draft',
                 review: 'border-warning-border bg-warning-soft text-review',

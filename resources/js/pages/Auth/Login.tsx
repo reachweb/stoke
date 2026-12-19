@@ -85,7 +85,7 @@ export default function Login({
                     <button
                         type="button"
                         onClick={handleAskAdmin}
-                        className="font-medium text-ink underline decoration-border-strong underline-offset-[3px] hover:text-accent hover:decoration-accent cursor-pointer"
+                        className="font-medium text-ink underline decoration-signal-strong underline-offset-[3px] hover:decoration-signal cursor-pointer"
                     >
                         Ask your site admin
                     </button>
@@ -141,7 +141,7 @@ export default function Login({
                         <button
                             type="button"
                             onClick={handleForgotPassword}
-                            className="text-[13px] font-medium text-ink-secondary underline decoration-border-strong underline-offset-[3px] transition-colors hover:text-accent cursor-pointer"
+                            className="text-[13px] font-medium text-ink-secondary underline decoration-border-strong underline-offset-[3px] transition-colors hover:text-ink hover:decoration-signal-strong cursor-pointer"
                         >
                             Forgot password?
                         </button>

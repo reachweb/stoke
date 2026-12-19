@@ -109,19 +109,19 @@ export function SplitPreviewLayout({
                     onDoubleClick={handleResetSplit}
                     className={cn(
                         'group relative z-10 flex w-px shrink-0 cursor-col-resize items-center justify-center bg-border transition-colors',
-                        'hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-border-focus',
-                        'data-[separator=active]:bg-accent',
+                        'hover:bg-signal focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-border-focus',
+                        'data-[separator=active]:bg-signal',
                     )}
                 >
                     <span
                         aria-hidden="true"
                         className={cn(
                             'pointer-events-none flex h-8 w-2 items-center justify-center rounded-full border border-border-strong bg-surface shadow-sm transition-colors',
-                            'group-hover:border-accent group-hover:bg-accent-soft',
-                            'group-data-[separator=active]:border-accent group-data-[separator=active]:bg-accent-soft',
+                            'group-hover:border-signal group-hover:bg-accent-soft',
+                            'group-data-[separator=active]:border-signal group-data-[separator=active]:bg-accent-soft',
                         )}
                     >
-                        <span className="h-3.5 w-0.5 rounded-full bg-border-strong transition-colors group-hover:bg-accent group-data-[separator=active]:bg-accent" />
+                        <span className="h-3.5 w-0.5 rounded-full bg-border-strong transition-colors group-hover:bg-signal group-data-[separator=active]:bg-signal" />
                     </span>
                 </Separator>
 

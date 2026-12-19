@@ -53,7 +53,7 @@ export function TextField({
                     overLimit
                         ? 'font-semibold text-danger'
                         : nearLimit
-                          ? 'font-medium text-accent'
+                          ? 'font-medium text-draft'
                           : 'text-ink-muted',
                 )}
             >

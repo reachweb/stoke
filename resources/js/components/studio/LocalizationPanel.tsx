@@ -139,7 +139,7 @@ export function LocalizationPanel({
                                                 disabled={Boolean(localizingSite)}
                                                 data-testid={`localize-btn-${loc.site}`}
                                                 onClick={() => void onLocalizeSite(loc.site)}
-                                                className="inline-flex h-6 items-center gap-1 rounded-sm border border-border-accent-soft bg-surface px-2 text-[11px] font-medium text-accent transition-colors hover:bg-accent-soft disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
+                                                className="inline-flex h-6 items-center gap-1 rounded-sm border border-border-strong bg-surface px-2 text-[11px] font-medium text-ink transition-colors hover:bg-subtle disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
                                             >
                                                 <Plus
                                                     className="h-3 w-3"
@@ -561,7 +561,7 @@ export function TranslationChangesDrawer({
                                         <div className="space-y-1.5">
                                             <div className="flex items-center justify-between gap-2 text-xs">
                                                 <span className="flex items-center gap-1.5 text-ink-muted">
-                                                    <span className="font-mono text-[11px] font-semibold text-accent">
+                                                    <span className="font-mono text-[11px] font-semibold text-ink">
                                                         {currentSiteCode}
                                                     </span>
                                                     <span>Your translation</span>

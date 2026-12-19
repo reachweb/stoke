@@ -275,7 +275,7 @@ export default function BlueprintsIndexPage() {
                                         className={cn(
                                             'h-8 rounded-sm border px-2.5 text-[12px] font-medium transition-colors cursor-pointer',
                                             active
-                                                ? 'border-accent/40 bg-accent-soft text-accent'
+                                                ? 'border-border-accent-soft bg-accent-soft text-ink font-medium'
                                                 : 'border-border bg-surface text-ink-secondary hover:bg-subtle hover:text-ink',
                                         )}
                                     >
@@ -333,14 +333,14 @@ export default function BlueprintsIndexPage() {
                                                                 href={bp.editUrl}
                                                                 className="flex items-center gap-3"
                                                             >
-                                                                <span className="grid h-8 w-8 shrink-0 place-items-center rounded-md border border-border bg-subtle text-ink-secondary group-hover:border-accent/40 group-hover:text-accent">
+                                                                <span className="grid h-8 w-8 shrink-0 place-items-center rounded-md border border-border bg-subtle text-ink-secondary group-hover:border-border-strong group-hover:text-ink">
                                                                     <Icon
                                                                         className="h-4 w-4"
                                                                         strokeWidth={1.75}
                                                                     />
                                                                 </span>
                                                                 <div className="min-w-0">
-                                                                    <div className="font-semibold text-ink group-hover:text-accent transition-colors">
+                                                                    <div className="font-semibold text-ink underline-offset-2 group-hover:underline group-hover:decoration-signal-strong transition-colors">
                                                                         {bp.title}
                                                                     </div>
                                                                     <div className="font-mono text-[11.5px] text-ink-muted">
@@ -546,7 +546,7 @@ export default function BlueprintsIndexPage() {
                         <form onSubmit={handleCreateSubmit}>
                             <DialogHeader>
                                 <DialogTitle className="flex items-center gap-2">
-                                    <FileCode2 className="h-4 w-4 text-accent" />
+                                    <FileCode2 className="h-4 w-4 text-ink-secondary" />
                                     <span>
                                         {newKind === 'fieldset'
                                             ? 'New Fieldset'
@@ -593,7 +593,7 @@ export default function BlueprintsIndexPage() {
                                             id="new-bp-namespace"
                                             value={newNamespace}
                                             onChange={(e) => setNewNamespace(e.target.value)}
-                                            className="flex h-9 w-full rounded-md border border-border bg-surface px-3 text-[13px] text-ink focus:border-accent focus:outline-none"
+                                            className="flex h-9 w-full rounded-md border border-border bg-surface px-3 text-[13px] text-ink focus:border-border-focus focus:outline-none"
                                         >
                                             {props.namespaces.map((ns) => (
                                                 <option key={ns.value} value={ns.value}>

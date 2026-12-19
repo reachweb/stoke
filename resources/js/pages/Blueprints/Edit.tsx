@@ -214,8 +214,8 @@ function SortableFieldTile({
                     className={cn(
                         'flex items-center gap-2.5 rounded-md border border-dashed px-3 py-2.5 transition-all cursor-pointer',
                         selected
-                            ? 'border-accent bg-accent-soft/30 ring-2 ring-accent/20'
-                            : 'border-border-strong bg-subtle/50 hover:border-accent/60',
+                            ? 'border-signal-strong bg-row-selected ring-2 ring-signal/20'
+                            : 'border-border-strong bg-subtle/50 hover:border-border-focus',
                         isDragging && 'opacity-70 shadow-md',
                     )}
                 >
@@ -229,7 +229,13 @@ function SortableFieldTile({
                     >
                         <GripVertical className="h-3.5 w-3.5" />
                     </button>
-                    <Puzzle className="h-4 w-4 shrink-0 text-accent" strokeWidth={1.75} />
+                    <Puzzle
+                        className={cn(
+                            'h-4 w-4 shrink-0',
+                            selected ? 'text-signal-strong' : 'text-ink-secondary',
+                        )}
+                        strokeWidth={1.75}
+                    />
                     <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-2">
                             <span className="font-mono text-[12.5px] font-semibold text-ink">
@@ -283,7 +289,7 @@ function SortableFieldTile({
                 className={cn(
                     'group flex h-full flex-col justify-between gap-2 rounded-md border bg-surface p-3 transition-all cursor-pointer',
                     selected
-                        ? 'border-accent ring-2 ring-accent/20 bg-accent-soft/15'
+                        ? 'border-signal-strong ring-2 ring-signal/20 bg-row-selected'
                         : isReserved
                           ? 'border-danger bg-danger-soft/30'
                           : 'border-border hover:border-border-strong',
@@ -310,7 +316,7 @@ function SortableFieldTile({
                             {entry.required && (
                                 <span
                                     title="Required"
-                                    className="text-[12px] font-bold text-accent leading-none"
+                                    className="text-[12px] font-bold text-ink leading-none"
                                 >
                                     *
                                 </span>
@@ -348,7 +354,7 @@ function SortableFieldTile({
                             </span>
                         )}
                         {entry.show_when && (
-                            <span className="inline-flex items-center gap-0.5 text-accent">
+                            <span className="inline-flex items-center gap-0.5 text-ink-secondary">
                                 <Eye className="h-3 w-3" />
                                 <span>Conditional</span>
                             </span>
@@ -866,7 +872,7 @@ export default function BlueprintEditPage() {
                                 <div className="hidden items-center gap-2 sm:flex">
                                     <span className="inline-flex items-center gap-1.5 text-[12px] text-ink-muted">
                                         <span
-                                            className="h-1.5 w-1.5 rounded-full bg-accent"
+                                            className="h-1.5 w-1.5 rounded-full bg-signal"
                                             aria-hidden="true"
                                         />
                                         <span>Unsaved changes</span>
@@ -948,7 +954,7 @@ export default function BlueprintEditPage() {
                                                             {ft.value}
                                                         </div>
                                                     </div>
-                                                    <Plus className="h-3.5 w-3.5 shrink-0 text-ink-muted opacity-0 group-hover:opacity-100 group-hover:text-accent" />
+                                                    <Plus className="h-3.5 w-3.5 shrink-0 text-ink-muted opacity-0 group-hover:opacity-100 group-hover:text-ink" />
                                                 </button>
                                             ))}
                                         </div>
@@ -975,7 +981,7 @@ export default function BlueprintEditPage() {
                                                         type="button"
                                                         data-import-fieldset={fs.handle}
                                                         onClick={() => addFieldsetImport(fs.handle)}
-                                                        className="group flex w-full items-center justify-between gap-2 rounded-md border border-dashed border-border px-2.5 py-1.5 text-left transition-colors hover:border-accent/60 hover:bg-accent-soft/20 cursor-pointer"
+                                                        className="group flex w-full items-center justify-between gap-2 rounded-md border border-dashed border-border px-2.5 py-1.5 text-left transition-colors hover:border-border-strong hover:bg-subtle cursor-pointer"
                                                     >
                                                         <div className="min-w-0">
                                                             <div className="truncate text-[12px] font-medium text-ink">
@@ -985,7 +991,7 @@ export default function BlueprintEditPage() {
                                                                 import: {fs.handle} ({fs.fieldCount})
                                                             </div>
                                                         </div>
-                                                        <Plus className="h-3.5 w-3.5 shrink-0 text-accent" />
+                                                        <Plus className="h-3.5 w-3.5 shrink-0 text-ink-secondary" />
                                                     </button>
                                                 ))}
                                         </div>
@@ -1366,7 +1372,7 @@ export default function BlueprintEditPage() {
                                                             : cur,
                                                     )
                                                 }
-                                                className="flex h-9 w-full rounded-md border border-border bg-surface px-2.5 text-[13px] text-ink focus:border-accent focus:outline-none"
+                                                className="flex h-9 w-full rounded-md border border-border bg-surface px-2.5 text-[13px] text-ink focus:border-border-focus focus:outline-none"
                                             >
                                                 {props.fieldsets.map((fs) => (
                                                     <option key={fs.handle} value={fs.handle}>
@@ -1438,7 +1444,7 @@ export default function BlueprintEditPage() {
                                     </code>
                                     {preview.loading ? (
                                         <span className="inline-flex items-center gap-1.5 text-[11.5px] text-ink-muted">
-                                            <Loader2 className="h-3 w-3 animate-spin text-accent" />
+                                            <Loader2 className="h-3 w-3 animate-spin text-signal-strong" />
                                             <span>Compiling…</span>
                                         </span>
                                     ) : preview.valid ? (
@@ -1677,7 +1683,7 @@ function FieldConfigInspector({
                     id="field-cfg-type"
                     value={field.type}
                     onChange={(e) => onChange({ type: e.target.value as FieldType })}
-                    className="flex h-8 w-full rounded-md border border-border bg-surface px-2.5 text-[12.5px] text-ink focus:border-accent focus:outline-none"
+                    className="flex h-8 w-full rounded-md border border-border bg-surface px-2.5 text-[12.5px] text-ink focus:border-border-focus focus:outline-none"
                 >
                     {fieldTypes.map((ft) => (
                         <option key={ft.value} value={ft.value}>
@@ -1716,7 +1722,7 @@ function FieldConfigInspector({
                                 className={cn(
                                     'h-7 rounded-xs border font-mono text-[11px] tabular-nums transition-colors cursor-pointer',
                                     active
-                                        ? 'border-accent bg-accent-soft font-semibold text-accent'
+                                        ? 'border-border-accent-soft bg-accent-soft font-semibold text-ink'
                                         : 'border-border bg-surface text-ink-secondary hover:bg-subtle',
                                 )}
                             >
@@ -1779,7 +1785,7 @@ function FieldConfigInspector({
                                             onChange={() =>
                                                 toggleStringInConfigArray(configKey, blk.handle)
                                             }
-                                            className="accent-accent"
+                                            className="accent-signal"
                                         />
                                         <span className="font-medium text-ink">{blk.title}</span>
                                         <code className="ml-auto font-mono text-[10.5px] text-ink-muted">
@@ -1812,7 +1818,7 @@ function FieldConfigInspector({
                                         onChange={() =>
                                             toggleStringInConfigArray('collections', col.handle)
                                         }
-                                        className="accent-accent"
+                                        className="accent-signal"
                                     />
                                     <span className="text-ink">{col.title}</span>
                                 </label>
@@ -1841,7 +1847,7 @@ function FieldConfigInspector({
                                         onChange={() =>
                                             toggleStringInConfigArray('taxonomies', tax.handle)
                                         }
-                                        className="accent-accent"
+                                        className="accent-signal"
                                     />
                                     <span className="text-ink">{tax.title}</span>
                                 </label>
@@ -1900,7 +1906,7 @@ function FieldConfigInspector({
                                 nextObj[nextKey] = `Option ${optionsRecord.length + 1}`;
                                 updateConfig('options', nextObj);
                             }}
-                            className="text-[11.5px] font-medium text-accent hover:underline cursor-pointer"
+                            className="text-[11.5px] font-medium text-ink underline decoration-signal-strong underline-offset-2 hover:decoration-signal cursor-pointer"
                         >
                             + Add option
                         </button>

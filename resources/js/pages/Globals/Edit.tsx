@@ -346,7 +346,7 @@ function GlobalsEditContent() {
                                 <div className="hidden items-center gap-2 sm:flex">
                                     <span className="inline-flex items-center gap-1.5 text-[12px] text-ink-muted">
                                         <span
-                                            className="h-1.5 w-1.5 rounded-full bg-accent"
+                                            className="h-1.5 w-1.5 rounded-full bg-signal"
                                             aria-hidden="true"
                                         />
                                         <span className="tabular-nums">
@@ -459,7 +459,7 @@ function GlobalsEditContent() {
                                         className={cn(
                                             'inline-flex h-8 items-center rounded-sm border px-3 text-[12.5px] font-medium transition-colors',
                                             active
-                                                ? 'border-accent/40 bg-accent-soft text-accent'
+                                                ? 'border-border-accent-soft bg-accent-soft text-ink font-medium'
                                                 : 'border-border bg-surface text-ink-secondary hover:bg-subtle hover:text-ink',
                                         )}
                                     >

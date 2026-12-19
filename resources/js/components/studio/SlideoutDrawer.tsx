@@ -307,7 +307,7 @@ function EntrySlideoutBody({
     if (loading) {
         return (
             <div className="flex flex-1 items-center justify-center gap-2 py-16 text-sm text-ink-muted">
-                <Loader2 className="h-4 w-4 animate-spin text-accent" aria-hidden="true" />
+                <Loader2 className="h-4 w-4 animate-spin text-signal-strong" aria-hidden="true" />
                 <span>Loading entry…</span>
             </div>
         );
@@ -341,12 +341,12 @@ function EntrySlideoutBody({
                 />
             </div>
 
-            {/* Sticky Slideout Footer (`frame:0p7l0g5tgw`: Ember dot + unsaved count + Cancel + Save & Close) */}
+            {/* Sticky Slideout Footer (`frame:0p7l0g5tgw`: Coral dot + unsaved count + Cancel + Save & Close) */}
             <div className="flex shrink-0 items-center justify-end gap-3 border-t border-border bg-surface px-6 py-3.5">
                 {isDirty && (
                     <div className="mr-auto flex items-center gap-1.5 text-xs text-ink-muted tabular-nums">
                         <span
-                            className="h-1.5 w-1.5 rounded-full bg-accent"
+                            className="h-1.5 w-1.5 rounded-full bg-signal"
                             aria-hidden="true"
                         />
                         <span>

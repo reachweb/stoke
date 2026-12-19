@@ -167,7 +167,7 @@ function AddBlockBetweenBar({
                 className={cn(
                     'pointer-events-none absolute inset-x-0 top-1/2 -translate-y-1/2 border-t border-dashed transition-colors',
                     open
-                        ? 'border-accent'
+                        ? 'border-signal-strong'
                         : 'border-border group-hover/addbar:border-border-accent-soft',
                 )}
                 aria-hidden="true"
@@ -191,8 +191,8 @@ function AddBlockBetweenBar({
                         className={cn(
                             'relative inline-flex h-7 items-center gap-1 rounded-full border bg-surface px-3 text-xs font-medium shadow-sm transition-colors cursor-pointer',
                             open
-                                ? 'border-accent bg-accent-soft text-accent'
-                                : 'border-border-strong text-ink-secondary hover:border-accent hover:bg-accent-soft hover:text-accent',
+                                ? 'border-border-focus bg-surface text-ink ring-2 ring-border-focus/15'
+                                : 'border-border-strong text-ink-secondary hover:border-border-focus hover:bg-subtle hover:text-ink',
                         )}
                     >
                         <Plus className="h-3.5 w-3.5" strokeWidth={2} aria-hidden="true" />
@@ -269,7 +269,7 @@ function AddBlockBetweenBar({
                                                 className={cn(
                                                     'grid h-6 w-6 shrink-0 place-items-center rounded-sm border bg-surface',
                                                     active
-                                                        ? 'border-border-accent-soft text-accent'
+                                                        ? 'border-border-accent-soft text-signal-strong'
                                                         : 'border-border text-ink-muted',
                                                 )}
                                             >
@@ -385,7 +385,7 @@ function SortableReplicatorCard({
                 'overflow-hidden rounded-lg border bg-surface shadow-sm transition-colors',
                 hasErrors ? 'border-danger ring-3 ring-danger/15' : 'border-border',
                 !block.enabled && 'opacity-60',
-                isDragging && 'opacity-35 ring-2 ring-accent',
+                isDragging && 'opacity-35 ring-2 ring-signal',
             )}
         >
             {/* Block Card Header (`frame:xlnvbstl6m`) */}
@@ -427,7 +427,7 @@ function SortableReplicatorCard({
                         <BlockIcon
                             className={cn(
                                 'h-3.5 w-3.5',
-                                !collapsed && block.enabled ? 'text-accent' : 'text-ink-muted',
+                                !collapsed && block.enabled ? 'text-signal-strong' : 'text-ink-muted',
                             )}
                             strokeWidth={1.75}
                             aria-hidden="true"
@@ -805,7 +805,7 @@ export function ReplicatorBuilder({
                     <span className="text-[13px] font-semibold text-ink">
                         {label}
                         {required && (
-                            <span className="ml-0.5 text-accent" aria-hidden="true">
+                            <span className="ml-0.5 text-ink" aria-hidden="true">
                                 *
                             </span>
                         )}
@@ -942,10 +942,10 @@ export function ReplicatorBuilder({
                                     <div
                                         data-stoke-floating-overlay=""
                                         style={{ zIndex: floatingZIndex }}
-                                        className="flex items-center gap-2.5 rounded-lg border-2 border-accent bg-surface px-3.5 py-2.5 text-ink shadow-md"
+                                        className="flex items-center gap-2.5 rounded-lg border-2 border-signal-strong bg-surface px-3.5 py-2.5 text-ink shadow-md"
                                     >
                                         <GripVertical
-                                            className="h-4 w-4 text-accent"
+                                            className="h-4 w-4 text-signal-strong"
                                             strokeWidth={1.75}
                                             aria-hidden="true"
                                         />

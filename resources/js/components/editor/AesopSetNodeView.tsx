@@ -211,7 +211,7 @@ export function AesopSetNodeView({
                 hasFieldErrors
                     ? 'border-danger ring-3 ring-danger/15'
                     : selected
-                      ? 'border-accent ring-2 ring-accent/15'
+                      ? 'border-signal-strong ring-2 ring-signal/15'
                       : 'border-border',
                 !enabled && 'opacity-65',
             )}
@@ -239,7 +239,7 @@ export function AesopSetNodeView({
 
                     <span className="inline-flex shrink-0 items-center gap-1.5 rounded-sm border border-border bg-surface px-2 py-0.5 text-xs font-medium text-ink">
                         <BlockIcon
-                            className="h-3.5 w-3.5 text-accent"
+                            className="h-3.5 w-3.5 text-signal-strong"
                             strokeWidth={1.75}
                             aria-hidden="true"
                         />

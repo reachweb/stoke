@@ -202,7 +202,7 @@ export function SelectField({
                                         >
                                             <Check
                                                 className={cn(
-                                                    'h-3.5 w-3.5 shrink-0 text-accent',
+                                                    'h-3.5 w-3.5 shrink-0 text-signal-strong',
                                                     selected ? 'opacity-100' : 'opacity-0',
                                                 )}
                                                 strokeWidth={2}

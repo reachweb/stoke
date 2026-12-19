@@ -69,7 +69,7 @@ function renderInlineMarkdown(text: string): React.ReactNode[] {
                         href={href}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="font-medium text-accent underline underline-offset-4"
+                        className="font-medium text-ink underline decoration-signal-strong underline-offset-2 hover:decoration-signal"
                     >
                         {match[2]}
                     </a>,

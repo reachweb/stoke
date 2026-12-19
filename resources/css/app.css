@@ -329,6 +329,12 @@
     outline: 2px solid var(--border-focus);
     outline-offset: 2px;
   }
+
+  input,
+  textarea,
+  [contenteditable] {
+    caret-color: var(--signal-strong);
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -347,7 +353,7 @@
   font-family: var(--p-font-sans);
   font-size: 0.96875rem;
   line-height: 1.7;
-  caret-color: var(--accent-primary);
+  caret-color: var(--signal-strong);
 }
 
 .stoke-aesop-prose ::selection {
@@ -393,14 +399,14 @@
   color: var(--fg-primary);
   font-weight: 550;
   text-decoration: underline;
-  text-decoration-color: var(--border-strong);
+  text-decoration-color: var(--signal-strong);
   text-underline-offset: 3px;
   text-decoration-thickness: 1.5px;
 }
 
 .stoke-aesop-prose a:hover {
-  color: var(--accent-primary);
-  text-decoration-color: var(--accent-primary);
+  color: var(--fg-primary);
+  text-decoration-color: var(--signal);
 }
 
 .stoke-aesop-prose code {

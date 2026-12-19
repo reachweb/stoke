@@ -329,7 +329,7 @@ export default function Dashboard({
                                                 <td className="h-[var(--row-height-compact)] truncate pl-4 pr-3">
                                                     <Link
                                                         href={entry.url}
-                                                        className="block truncate font-medium text-ink hover:text-accent"
+                                                        className="block truncate font-medium text-ink underline-offset-2 hover:underline hover:decoration-signal-strong"
                                                     >
                                                         {entry.title}
                                                     </Link>
@@ -396,7 +396,7 @@ export default function Dashboard({
                                                 <td className="h-[var(--row-height-compact)] truncate pl-4 pr-3">
                                                     <Link
                                                         href={entry.url}
-                                                        className="block truncate font-medium text-ink hover:text-accent"
+                                                        className="block truncate font-medium text-ink underline-offset-2 hover:underline hover:decoration-signal-strong"
                                                     >
                                                         {entry.title}
                                                     </Link>
@@ -463,7 +463,7 @@ export default function Dashboard({
                                         <div className="flex items-center gap-2">
                                             <Link
                                                 href={item.url}
-                                                className="min-w-0 flex-1 truncate text-[13.5px] font-medium text-ink hover:text-accent"
+                                                className="min-w-0 flex-1 truncate text-[13.5px] font-medium text-ink underline-offset-2 hover:underline hover:decoration-signal-strong"
                                             >
                                                 {item.title}
                                             </Link>

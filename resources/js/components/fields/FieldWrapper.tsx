@@ -148,7 +148,7 @@ export function FieldWrapper({
                         <Label htmlFor={id} className="truncate">
                             {label}
                             {required && (
-                                <span className="ml-0.5 text-accent" aria-hidden="true">
+                                <span className="ml-0.5 text-ink" aria-hidden="true">
                                     *
                                 </span>
                             )}

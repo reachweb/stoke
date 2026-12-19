@@ -166,7 +166,7 @@ export function BlueprintSectionTabs({
                                 <span
                                     data-testid={`tab-error-badge-${section.key}`}
                                     aria-label={`${errCount} validation ${errCount === 1 ? 'error' : 'errors'}`}
-                                    className="grid h-[18px] min-w-[18px] place-items-center rounded-full bg-danger px-1 text-[11px] font-semibold leading-none text-on-accent tabular-nums"
+                                    className="grid h-[18px] min-w-[18px] place-items-center rounded-full bg-danger-fill px-1 text-[11px] font-semibold leading-none text-on-danger tabular-nums"
                                 >
                                     {errCount}
                                 </span>

@@ -426,10 +426,19 @@ export function StudioLayout({
                                     item.locked
                                         ? 'text-ink-disabled hover:bg-subtle/50'
                                         : active
-                                          ? 'bg-subtle text-ink'
+                                          ? 'bg-accent-soft text-ink font-medium'
                                           : 'text-ink-secondary hover:bg-interactive-hover hover:text-ink',
                                 )}
                             >
+                                {active && !item.locked && (
+                                    <span
+                                        className={cn(
+                                            'pointer-events-none absolute top-1.5 bottom-1.5 w-[3px] rounded-r-[3px] bg-signal',
+                                            collapsed ? '-left-2' : '-left-3',
+                                        )}
+                                        aria-hidden="true"
+                                    />
+                                )}
                                 <Icon
                                     className={cn(
                                         'shrink-0',
@@ -437,7 +446,9 @@ export function StudioLayout({
                                         item.locked
                                             ? 'text-ink-disabled'
                                             : active
-                                              ? 'text-accent'
+                                              ? item.key === 'ai-inbox'
+                                                  ? 'text-ai'
+                                                  : 'text-signal-strong'
                                               : 'text-ink-muted',
                                     )}
                                     strokeWidth={1.75}
@@ -600,7 +611,7 @@ export function StudioLayout({
                                         </div>
                                     </div>
                                     {site.handle === activeSite.handle && (
-                                        <Check className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+                                        <Check className="h-3.5 w-3.5 text-signal-strong" aria-hidden="true" />
                                     )}
                                 </DropdownMenuItem>
                             ))

@@ -256,7 +256,7 @@ function SortableTreeRow<TMeta>({
                         isDropTargetParent
                             ? 'bg-accent-soft border-border-accent-soft'
                             : isSelected
-                              ? 'bg-row-selected'
+                              ? 'bg-row-selected shadow-[inset_3px_0_0_0_var(--signal)]'
                               : 'hover:bg-subtle/50',
                     )}
                     style={{ paddingLeft: 12 + item.depth * TREE_INDENT_PX }}
@@ -380,7 +380,7 @@ function SortableTreeRow<TMeta>({
                 </div>
             )}
 
-            {/* Live Ember Indented Drop Guide Line + Depth Pill (`frame:x2r5ryqpcs`) */}
+            {/* Live Coral Indented Drop Guide Line + Depth Pill (`frame:x2r5ryqpcs`) */}
             {showDropIndicator && projection && (
                 <div
                     data-testid="tree-drop-indicator"
@@ -390,7 +390,7 @@ function SortableTreeRow<TMeta>({
                     <span
                         className={cn(
                             'h-2 w-2 shrink-0 rounded-full border-2 bg-surface',
-                            projection.dropAllowed ? 'border-accent' : 'border-danger',
+                            projection.dropAllowed ? 'border-signal' : 'border-danger',
                         )}
                         aria-hidden="true"
                     />
@@ -398,10 +398,10 @@ function SortableTreeRow<TMeta>({
                         className={cn(
                             'ml-1 inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium shadow-sm',
                             !projection.dropAllowed
-                                ? 'bg-danger text-on-accent'
+                                ? 'bg-danger-fill text-on-danger'
                                 : projection.depthClamped
-                                  ? 'bg-draft text-on-accent'
-                                  : 'bg-accent text-on-accent',
+                                  ? 'border border-warning-border bg-warning-soft text-draft'
+                                  : 'bg-signal text-on-signal',
                         )}
                     >
                         <CornerDownRight className="h-3 w-3 shrink-0" aria-hidden="true" />
@@ -418,7 +418,7 @@ function SortableTreeRow<TMeta>({
                     <span
                         className={cn(
                             'h-0.5 flex-1',
-                            projection.dropAllowed ? 'bg-accent' : 'bg-danger',
+                            projection.dropAllowed ? 'bg-signal' : 'bg-danger-fill',
                         )}
                         aria-hidden="true"
                     />

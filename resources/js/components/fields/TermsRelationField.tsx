@@ -261,7 +261,7 @@ export function TermsRelationField({
                                                     value={`__create_${query.trim()}`}
                                                     disabled={creating}
                                                     onSelect={() => void handleCreateInline()}
-                                                    className="gap-1.5 text-[13px] font-medium text-accent"
+                                                    className="gap-1.5 text-[13px] font-medium text-ink"
                                                 >
                                                     <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                                                     <span>

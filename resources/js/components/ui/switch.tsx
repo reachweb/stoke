@@ -11,7 +11,7 @@ export const Switch = React.forwardRef<
         className={cn(
             'peer inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-colors',
             'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-border-focus',
-            'data-[state=checked]:bg-accent data-[state=unchecked]:bg-border-strong',
+            'data-[state=checked]:bg-signal data-[state=unchecked]:bg-border-strong',
             'disabled:cursor-not-allowed disabled:opacity-50',
             className,
         )}

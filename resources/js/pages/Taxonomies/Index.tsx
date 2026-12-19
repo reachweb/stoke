@@ -508,7 +508,7 @@ export default function TaxonomiesIndex({
                                 <button
                                     type="button"
                                     onClick={clearFilters}
-                                    className="px-1.5 text-[13px] font-medium text-accent hover:text-accent-hover cursor-pointer"
+                                    className="px-1.5 text-[13px] font-medium text-ink underline decoration-signal-strong underline-offset-2 hover:decoration-signal cursor-pointer"
                                 >
                                     Clear filters
                                 </button>

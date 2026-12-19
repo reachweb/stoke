@@ -294,7 +294,7 @@ export function BubbleToolbar({
                     className={cn(
                         'inline-flex h-7 w-7 items-center justify-center rounded-sm transition-colors cursor-pointer',
                         state?.bold
-                            ? 'bg-accent-soft text-accent'
+                            ? 'bg-accent-soft text-signal-strong'
                             : 'text-ink-secondary hover:bg-subtle hover:text-ink',
                     )}
                 >
@@ -311,7 +311,7 @@ export function BubbleToolbar({
                     className={cn(
                         'inline-flex h-7 w-7 items-center justify-center rounded-sm transition-colors cursor-pointer',
                         state?.italic
-                            ? 'bg-accent-soft text-accent'
+                            ? 'bg-accent-soft text-signal-strong'
                             : 'text-ink-secondary hover:bg-subtle hover:text-ink',
                     )}
                 >
@@ -328,7 +328,7 @@ export function BubbleToolbar({
                     className={cn(
                         'inline-flex h-7 w-7 items-center justify-center rounded-sm transition-colors cursor-pointer',
                         state?.underline
-                            ? 'bg-accent-soft text-accent'
+                            ? 'bg-accent-soft text-signal-strong'
                             : 'text-ink-secondary hover:bg-subtle hover:text-ink',
                     )}
                 >
@@ -345,7 +345,7 @@ export function BubbleToolbar({
                     className={cn(
                         'inline-flex h-7 w-7 items-center justify-center rounded-sm transition-colors cursor-pointer',
                         state?.code
-                            ? 'bg-accent-soft text-accent'
+                            ? 'bg-accent-soft text-signal-strong'
                             : 'text-ink-secondary hover:bg-subtle hover:text-ink',
                     )}
                 >
@@ -369,7 +369,7 @@ export function BubbleToolbar({
                     className={cn(
                         'inline-flex h-7 w-7 items-center justify-center rounded-sm transition-colors cursor-pointer',
                         state?.link || linkOpen
-                            ? 'bg-accent-soft text-accent'
+                            ? 'bg-accent-soft text-signal-strong'
                             : 'text-ink-secondary hover:bg-subtle hover:text-ink',
                     )}
                 >
@@ -392,11 +392,15 @@ export function BubbleToolbar({
                         className={cn(
                             'inline-flex h-7 items-center gap-1 rounded-sm px-2 text-xs font-medium transition-colors cursor-pointer',
                             state?.headingLevel
-                                ? 'bg-accent-soft text-accent'
+                                ? 'bg-accent-soft text-ink'
                                 : 'text-ink-secondary hover:bg-subtle hover:text-ink',
                         )}
                     >
-                        <Heading className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                        <Heading
+                            className={cn('h-3.5 w-3.5', state?.headingLevel && 'text-signal-strong')}
+                            strokeWidth={1.75}
+                            aria-hidden="true"
+                        />
                         <span>{activeHeadingLabel}</span>
                         <ChevronDown className="h-3 w-3 text-ink-muted" aria-hidden="true" />
                     </button>
@@ -432,7 +436,7 @@ export function BubbleToolbar({
                                         className={cn(
                                             'flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-xs transition-colors cursor-pointer',
                                             active
-                                                ? 'bg-accent-soft font-medium text-accent'
+                                                ? 'bg-accent-soft font-medium text-ink'
                                                 : 'text-ink hover:bg-subtle',
                                         )}
                                     >
@@ -481,7 +485,7 @@ export function BubbleToolbar({
                                             'h-9 w-full rounded-sm border bg-surface pl-8 pr-2.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:outline-none',
                                             urlError
                                                 ? 'border-danger ring-2 ring-danger/20'
-                                                : 'border-accent ring-2 ring-accent/15',
+                                                : 'border-border-focus ring-2 ring-border-focus/15',
                                         )}
                                     />
                                 </div>
@@ -532,7 +536,7 @@ export function BubbleToolbar({
                                     value={entryQuery}
                                     onChange={(e) => setEntryQuery(e.target.value)}
                                     placeholder="Search entries by title or slug…"
-                                    className="h-9 w-full rounded-sm border border-border-strong bg-surface pl-8 pr-2.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
+                                    className="h-9 w-full rounded-sm border border-border-strong bg-surface pl-8 pr-2.5 text-xs text-ink placeholder:text-ink-muted focus:border-border-focus focus:outline-none"
                                 />
                             </div>
                             <div className="max-h-40 space-y-0.5 overflow-y-auto">

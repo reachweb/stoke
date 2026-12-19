@@ -93,7 +93,7 @@ export function SiteSwitcher({
                         strokeWidth={1.75}
                         aria-hidden="true"
                     />
-                    <span className="font-mono text-[11px] font-semibold text-accent">
+                    <span className="font-mono text-[11px] font-semibold text-ink">
                         {activeCode}
                     </span>
                     <span className="text-ink-disabled" aria-hidden="true">
@@ -161,7 +161,7 @@ export function SiteSwitcher({
                                 )}
                                 {isCurrent && (
                                     <Check
-                                        className="h-3.5 w-3.5 shrink-0 text-accent"
+                                        className="h-3.5 w-3.5 shrink-0 text-signal-strong"
                                         strokeWidth={2}
                                         aria-hidden="true"
                                     />

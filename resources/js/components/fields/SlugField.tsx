@@ -167,7 +167,7 @@ export function SlugField({
                     {locked ? (
                         <Lock className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
                     ) : (
-                        <Unlock className="h-3.5 w-3.5 text-accent" strokeWidth={1.75} aria-hidden="true" />
+                        <Unlock className="h-3.5 w-3.5 text-signal-strong" strokeWidth={1.75} aria-hidden="true" />
                     )}
                 </button>
             </div>

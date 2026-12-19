@@ -258,7 +258,7 @@ export default function EntriesIndex({
                             <Link
                                 href={item.editUrl}
                                 onClick={(e) => e.stopPropagation()}
-                                className="min-w-0 truncate font-medium text-ink transition-colors hover:text-accent"
+                                className="min-w-0 truncate font-medium text-ink underline-offset-2 transition-colors hover:underline hover:decoration-signal-strong"
                             >
                                 {item.title}
                             </Link>
@@ -680,7 +680,7 @@ export default function EntriesIndex({
                                                     key={site.handle}
                                                     value={site.handle}
                                                 >
-                                                    <span className="mr-2 font-mono text-xs text-accent">
+                                                    <span className="mr-2 font-mono text-xs text-ink-secondary">
                                                         {site.code}
                                                     </span>
                                                     {site.name}
@@ -695,7 +695,7 @@ export default function EntriesIndex({
                                 <button
                                     type="button"
                                     onClick={clearAllFilters}
-                                    className="px-1.5 text-[13px] font-medium text-accent transition-colors hover:text-accent-hover cursor-pointer"
+                                    className="px-1.5 text-[13px] font-medium text-ink underline decoration-signal-strong underline-offset-2 transition-colors hover:decoration-signal cursor-pointer"
                                 >
                                     Clear filters
                                 </button>
@@ -955,7 +955,7 @@ export default function EntriesIndex({
                                             size="sm"
                                             disabled={bulkPending}
                                             onClick={() => executeBulkAction('publish', selectedRows)}
-                                            className="h-7 gap-1.5 px-2.5 text-xs"
+                                            className="h-7 gap-1.5 border-transparent bg-white px-2.5 text-xs text-[var(--p-ink-900)] hover:border-transparent hover:bg-[var(--p-bone-100)]"
                                         >
                                             <Send className="h-3.5 w-3.5" aria-hidden="true" />
                                             <span>Publish</span>

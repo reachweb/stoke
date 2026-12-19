@@ -1563,7 +1563,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                         className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-surface px-2.5 text-xs transition-colors hover:bg-subtle cursor-pointer"
                     >
                         <Languages className="h-3.5 w-3.5 text-ink-muted" strokeWidth={1.75} aria-hidden="true" />
-                        <span className="font-mono text-[11px] font-semibold text-accent">
+                        <span className="font-mono text-[11px] font-semibold text-ink">
                             {currentLocale.code}
                         </span>
                         <span className="font-medium text-ink">{currentLocale.name}</span>
@@ -1948,11 +1948,11 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                 <div
                     role="status"
                     data-testid="entry-autosave-banner"
-                    className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-warning-border bg-warning-soft px-4 py-2 text-xs sm:px-6"
+                    className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-subtle px-4 py-2 text-xs sm:px-6"
                 >
                     <div className="flex min-w-0 items-center gap-2 text-ink-secondary">
                         <FileClock
-                            className="h-3.5 w-3.5 shrink-0 text-draft"
+                            className="h-3.5 w-3.5 shrink-0 text-ink-muted"
                             strokeWidth={1.5}
                             aria-hidden="true"
                         />
@@ -1965,7 +1965,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                         <button
                             type="button"
                             onClick={() => handleResumeAutosave(pendingAutosaveBanner)}
-                            className="font-medium text-accent transition-opacity hover:opacity-80 cursor-pointer"
+                            className="font-medium text-ink underline decoration-signal-strong underline-offset-2 transition-colors hover:decoration-signal cursor-pointer"
                         >
                             Resume draft
                         </button>
@@ -2194,10 +2194,10 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                                 {isDirty ? (
                                     <>
                                         <span
-                                            className="h-1.5 w-1.5 rounded-full bg-accent"
+                                            className="h-1.5 w-1.5 rounded-full bg-signal"
                                             aria-hidden="true"
                                         />
-                                        <span className="text-accent">Unsaved</span>
+                                        <span className="text-ink-muted">Unsaved</span>
                                     </>
                                 ) : (
                                     <>
@@ -2262,7 +2262,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                             {splitPreviewOpen && isDirty && (
                                 <span
                                     title="Unsaved changes"
-                                    className="ml-1 h-1.5 w-1.5 shrink-0 rounded-full bg-accent"
+                                    className="ml-1 h-1.5 w-1.5 shrink-0 rounded-full bg-signal"
                                     aria-label="Unsaved changes"
                                 />
                             )}
@@ -2282,7 +2282,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                                 {isDirty ? (
                                     <>
                                         <span
-                                            className="h-1.5 w-1.5 rounded-full bg-accent"
+                                            className="h-1.5 w-1.5 rounded-full bg-signal"
                                             aria-hidden="true"
                                         />
                                         <span className="tabular-nums">
@@ -2398,15 +2398,15 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                                         type="button"
                                         aria-pressed={splitPreviewOpen}
                                         onClick={toggleSplitPreview}
-                                        className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border-accent-soft bg-accent-soft px-2.5 text-xs font-medium text-accent transition-colors hover:opacity-90 cursor-pointer"
+                                        className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border-accent-soft bg-accent-soft px-2.5 text-xs font-medium text-ink transition-colors hover:opacity-90 cursor-pointer"
                                     >
                                         <Columns2
-                                            className="h-3.5 w-3.5"
+                                            className="h-3.5 w-3.5 text-signal-strong"
                                             strokeWidth={1.5}
                                             aria-hidden="true"
                                         />
                                         <span>Split Preview</span>
-                                        <Kbd className="border-border-accent-soft bg-surface/80 text-accent">
+                                        <Kbd className="border-border-accent-soft bg-surface/80 text-ink-secondary">
                                             ⌘⇧P
                                         </Kbd>
                                     </button>
@@ -2449,7 +2449,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                                 <div className="flex items-center gap-2.5 text-xs">
                                     <span className="inline-flex items-center gap-1.5 text-ink-muted tabular-nums">
                                         <span
-                                            className="h-1.5 w-1.5 rounded-full bg-accent"
+                                            className="h-1.5 w-1.5 rounded-full bg-signal"
                                             aria-hidden="true"
                                         />
                                         <span>
@@ -2603,7 +2603,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                             <button
                                 type="button"
                                 onClick={() => setMobileDetailsOpen(false)}
-                                className="text-sm font-medium text-accent transition-opacity hover:opacity-80 cursor-pointer"
+                                className="text-sm font-medium text-ink underline decoration-signal-strong underline-offset-2 transition-colors hover:decoration-signal cursor-pointer"
                             >
                                 Done
                             </button>

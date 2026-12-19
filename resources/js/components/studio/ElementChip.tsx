@@ -72,7 +72,7 @@ export function ElementChip({
                 <button
                     type="button"
                     onClick={() => onEditSlideout(element)}
-                    className="max-w-[200px] truncate font-medium text-ink transition-colors hover:text-accent cursor-pointer"
+                    className="max-w-[200px] truncate font-medium text-ink underline-offset-2 transition-colors hover:underline hover:decoration-signal-strong cursor-pointer"
                     title={`Edit ${element.title} in slideout`}
                 >
                     {element.title}

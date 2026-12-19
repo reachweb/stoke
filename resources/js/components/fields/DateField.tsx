@@ -239,7 +239,7 @@ export function DateField({
                                         className={cn(
                                             'grid h-8 w-8 place-items-center rounded-sm text-xs tabular-nums transition-colors cursor-pointer',
                                             isSelected
-                                                ? 'bg-accent font-semibold text-on-accent'
+                                                ? 'bg-signal font-semibold text-on-signal'
                                                 : 'text-ink hover:bg-subtle',
                                         )}
                                     >

@@ -16,10 +16,10 @@ export const buttonVariants = cva(
                     'bg-surface text-ink border border-border shadow-sm hover:bg-subtle',
                 ghost: 'bg-transparent text-ink-secondary border border-transparent hover:bg-subtle hover:text-ink',
                 destructive:
-                    'bg-danger text-on-accent border border-danger shadow-sm hover:opacity-90',
+                    'bg-danger-fill text-on-danger border border-danger-fill shadow-sm hover:bg-danger-fill/90 hover:border-danger-fill/90',
                 'destructive-ghost':
                     'bg-transparent text-danger border border-transparent hover:bg-danger-soft',
-                link: 'bg-transparent text-ink underline underline-offset-4 decoration-border-strong hover:text-accent hover:decoration-accent p-0 h-auto',
+                link: 'bg-transparent text-ink underline underline-offset-4 decoration-signal-strong hover:decoration-signal p-0 h-auto',
             },
             size: {
                 default: 'h-[var(--input-height)] px-4',

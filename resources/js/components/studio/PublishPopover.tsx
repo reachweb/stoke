@@ -3,7 +3,7 @@
  *
  * Strictly implements all four Paraframe T5.4 frames using Stoke's real `shadcn/ui` primitives
  * and 3-layer CSS tokens (zero hardcoded hex literals; In Review = amber + Eye, Scheduled = indigo +
- * Clock, primary CTAs = Ember, Violet strictly reserved for AI/MCP):
+ * Clock, primary CTAs = Ink/Bone, Violet strictly reserved for AI/MCP):
  * - `frame:bplwonqujf` — Publish popover, Schedule for later selected
  * - `frame:qiawk7eah0` — Publish popover, Submit for editorial review selected (reviewer picker + note)
  * - `frame:u23ae2d2bi` — Publish popover on a Scheduled entry (Change schedule + Revert to draft)
@@ -638,11 +638,11 @@ function RadioIndicator({ selected }: { selected: boolean }) {
             className={cn(
                 'mt-0.5 grid h-4 w-4 shrink-0 place-items-center rounded-full border transition-colors',
                 selected
-                    ? 'border-accent bg-accent'
+                    ? 'border-signal bg-signal'
                     : 'border-border-strong bg-surface',
             )}
         >
-            {selected && <span className="h-1.5 w-1.5 rounded-full bg-on-accent" />}
+            {selected && <span className="h-1.5 w-1.5 rounded-full bg-on-signal" />}
         </span>
     );
 }

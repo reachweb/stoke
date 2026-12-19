@@ -155,9 +155,9 @@ function computeNavProjectedPath(
 /**
  * Hierarchical Navigation Tree Builder page (`T4.9`, Paraframe `frame:x2r5ryqpcs`):
  * - Header: `NAVIGATION`, title + `main.yaml` mono pill, `Max depth` + item count badges,
- *   `+ Add Item`, Ember unsaved dot + `Discard`, and `Save Navigation`.
+ *   `+ Add Item`, Coral unsaved dot + `Discard`, and `Save Navigation`.
  * - Two-column workspace: left `TreeBuilder` (`28px` indent, `Collapse all`, `Preview`,
- *   live Ember drop line + `Nest inside "..." · Level N` pill) + right Inspector panel
+ *   live Coral drop line + `Nest inside "..." · Level N` pill) + right Inspector panel
  *   showing `DRAGGING` + `PATH AFTER DROP` while dragging or editable item fields at rest.
  */
 export default function NavigationsEdit({
@@ -431,7 +431,7 @@ export default function NavigationsEdit({
                                     <DropdownMenuTrigger asChild>
                                         <button
                                             type="button"
-                                            className="inline-flex items-center gap-2 text-[26px] font-semibold leading-tight tracking-[-0.02em] text-ink transition-colors hover:text-accent cursor-pointer"
+                                            className="inline-flex items-center gap-2 text-[26px] font-semibold leading-tight tracking-[-0.02em] text-ink underline-offset-4 transition-colors hover:underline hover:decoration-signal-strong cursor-pointer"
                                         >
                                             <span>{navigation.title}</span>
                                             <ChevronDown className="h-5 w-5 text-ink-muted" aria-hidden="true" />
@@ -479,7 +479,7 @@ export default function NavigationsEdit({
                         </div>
                     </div>
 
-                    {/* Header Actions (`frame:x2r5ryqpcs`: + Add Item, Ember unsaved dot + Discard, Save Navigation) */}
+                    {/* Header Actions (`frame:x2r5ryqpcs`: + Add Item, Coral unsaved dot + Discard, Save Navigation) */}
                     <div className="flex flex-wrap items-center gap-2.5 pt-2">
                         {canEdit && (
                             <Button
@@ -499,7 +499,7 @@ export default function NavigationsEdit({
                             <div className="flex items-center gap-2.5 text-xs">
                                 <span className="inline-flex items-center gap-1.5 text-ink-muted">
                                     <span
-                                        className="h-1.5 w-1.5 rounded-full bg-accent"
+                                        className="h-1.5 w-1.5 rounded-full bg-signal"
                                         aria-hidden="true"
                                     />
                                     <span>Unsaved changes</span>
@@ -632,7 +632,7 @@ export default function NavigationsEdit({
                                             className={cn(
                                                 'h-4 w-4 shrink-0',
                                                 isDropTargetParent
-                                                    ? 'text-accent'
+                                                    ? 'text-signal-strong'
                                                     : 'text-ink-muted',
                                             )}
                                             strokeWidth={1.75}
@@ -649,7 +649,7 @@ export default function NavigationsEdit({
                                             {item.node.label}
                                         </span>
                                         {isDropTargetParent && (
-                                            <span className="shrink-0 rounded-sm bg-accent/15 px-1.5 py-0.5 text-[11px] font-medium text-accent">
+                                            <span className="shrink-0 rounded-sm bg-subtle px-1.5 py-0.5 text-[11px] font-medium text-ink-secondary">
                                                 Drop target
                                             </span>
                                         )}
@@ -673,10 +673,10 @@ export default function NavigationsEdit({
                                     ? computeNavProjectedPath(node, projection.parentId, tree)
                                     : node.meta.resolvedPath;
                                 return (
-                                    <div className="flex w-[340px] items-center justify-between gap-3 rounded-lg border-2 border-accent bg-surface px-3 py-2 text-[13.5px] shadow-md">
+                                    <div className="flex w-[340px] items-center justify-between gap-3 rounded-lg border-2 border-signal-strong bg-surface px-3 py-2 text-[13.5px] shadow-md">
                                         <div className="flex min-w-0 items-center gap-2">
                                             <GripVertical
-                                                className="h-3.5 w-3.5 shrink-0 text-accent"
+                                                className="h-3.5 w-3.5 shrink-0 text-signal-strong"
                                                 aria-hidden="true"
                                             />
                                             <Icon
@@ -753,8 +753,8 @@ export default function NavigationsEdit({
                                             <div className="mt-1.5 truncate text-ink-muted line-through">
                                                 {activeNode.meta.resolvedPath}
                                             </div>
-                                            <div className="mt-0.5 truncate font-medium text-accent">
-                                                →{' '}
+                                            <div className="mt-0.5 truncate font-medium text-ink">
+                                                <span className="text-signal-strong">→</span>{' '}
                                                 {computeNavProjectedPath(
                                                     activeNode,
                                                     activeDrag.projection.parentId,
