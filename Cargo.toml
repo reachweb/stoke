@@ -179,6 +179,10 @@ path = "tests/integration/cp_ai_inbox.rs"
 name = "security_suite"
 path = "tests/integration/security_suite.rs"
 
+[[bench]]
+name = "content_engine"
+harness = false
+
 [dependencies]
 base64.workspace = true
 blake3.workspace = true
@@ -209,5 +213,7 @@ stoke-mcp.workspace = true
 stoke-git.workspace = true
 
 [dev-dependencies]
+criterion = { version = "0.8", features = ["async_tokio", "html_reports"] }
+image.workspace = true
 regex.workspace = true
 tempfile.workspace = true
