@@ -20,10 +20,10 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: npm
@@ -44,7 +44,7 @@ jobs:
         run: test -f public/build/manifest.json && test -d public/build/assets
 
       - name: Upload built Control Panel assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: cp-frontend-build
           path: public/build
@@ -61,10 +61,10 @@ jobs:
       CARGO_TERM_COLOR: always
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download built Control Panel assets
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: cp-frontend-build
           path: public/build
@@ -124,7 +124,7 @@ jobs:
 
       - name: Upload R6.1 Zero-to-Site JSON scorecard
         if: steps.zero_to_site.outcome == 'success' || steps.zero_to_site.outcome == 'failure'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: zero-to-site-scorecard
           path: target/benchmark/zero-to-site-scorecard.json
@@ -137,25 +137,24 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Validate docker-compose.yml (default & optional profiles)
+        env:
+          APP_KEY: "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+          REVERB_APP_ID: "ci-app"
+          REVERB_APP_KEY: "ci-key"
+          REVERB_APP_SECRET: "ci-secret"
+          POSTGRES_PASSWORD: "ci-password"
         run: |
-          APP_KEY="base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" \
-            docker compose config --quiet
-
-          APP_KEY="base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" \
-          REVERB_APP_ID="ci-app" \
-          REVERB_APP_KEY="ci-key" \
-          REVERB_APP_SECRET="ci-secret" \
-          POSTGRES_PASSWORD="ci-password" \
-            docker compose --profile reverb --profile postgres config --quiet
+          docker compose config --quiet
+          docker compose --profile reverb --profile postgres config --quiet
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Build Docker runtime target
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: ./Dockerfile
@@ -167,7 +166,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=docker-ci
 
       - name: Build Docker runtime-distroless target
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: ./Dockerfile
