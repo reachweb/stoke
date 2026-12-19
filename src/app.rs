@@ -1,14 +1,18 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use laravel::Application;
 use laravel::config::app::Environment;
+use laravel::config::database::ConnectionConfig as DbConnectionConfig;
 use laravel::config::{Config, Env};
 use laravel::container::{Container, Registrar};
 use laravel::foundation::{ApplicationBuilder, ServiceProvider};
 use laravel::model::Users;
 use stoke_core::config::StokeConfig;
+use stoke_core::store::ContentWatcher;
+use stoke_templates::TemplateWatcher;
 
+use crate::http::handlers::cp::shared::ReverbPublicUrl;
 use crate::http::middleware::html_cache::spawn_store_invalidation_listener;
 use crate::http::middleware::mcp_auth::McpAuthState;
 use crate::http::middleware::security_headers::StokeSecurityHeaders;
@@ -27,28 +31,97 @@ struct StokeCoreProvider {
     stoke_config: StokeConfig,
     resolved_key: Arc<OnceLock<Result<Arc<[u8]>, String>>>,
     resolved_mcp_env: Arc<OnceLock<(bool, Option<String>)>>,
+    resolved_reverb_public_url: Arc<OnceLock<Option<String>>>,
+    sqlite_parent_dir: Arc<OnceLock<PathBuf>>,
+    content_watcher: OnceLock<ContentWatcher>,
+    template_watcher: OnceLock<TemplateWatcher>,
     init_error: Arc<OnceLock<String>>,
 }
 
 impl StokeCoreProvider {
-    fn new(root_dir: PathBuf, stoke_config: StokeConfig) -> Self {
+    fn new(
+        root_dir: PathBuf,
+        stoke_config: StokeConfig,
+        resolved_reverb_public_url: Arc<OnceLock<Option<String>>>,
+    ) -> Self {
         Self {
             root_dir,
             stoke_config,
             resolved_key: Arc::new(OnceLock::new()),
             resolved_mcp_env: Arc::new(OnceLock::new()),
+            resolved_reverb_public_url,
+            sqlite_parent_dir: Arc::new(OnceLock::new()),
+            content_watcher: OnceLock::new(),
+            template_watcher: OnceLock::new(),
             init_error: Arc::new(OnceLock::new()),
         }
     }
 }
 
+/// Bridges Laravel-style `DB_CONNECTION=sqlite` + `DB_DATABASE=storage/stoke.sqlite` `.env`
+/// configuration into `laravel-rust`'s `Config::database` when `DATABASE_URL` is not explicitly set.
+fn ensure_sqlite_connection_from_db_database(
+    config: &mut Config,
+    env: &Env,
+    root_dir: &Path,
+) -> Option<PathBuf> {
+    if config.database.default != "sqlite" || config.database.connections.contains_key("sqlite") {
+        return None;
+    }
+
+    let db_database = env
+        .get::<String>("DB_DATABASE")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())?;
+
+    if db_database == ":memory:" {
+        let mut conn = DbConnectionConfig::new("sqlite::memory:");
+        conn.max_connections = 1;
+        config.database.add_connection("sqlite", conn);
+        return None;
+    }
+
+    if db_database.starts_with("sqlite:") {
+        config
+            .database
+            .add_connection("sqlite", DbConnectionConfig::new(db_database));
+        return None;
+    }
+
+    let resolved = if Path::new(&db_database).is_absolute() {
+        PathBuf::from(&db_database)
+    } else {
+        root_dir.join(&db_database)
+    };
+    let parent_dir = resolved.parent().map(Path::to_path_buf);
+    let url = if db_database.contains('?') {
+        format!("sqlite://{}", resolved.display())
+    } else {
+        format!("sqlite://{}?mode=rwc", resolved.display())
+    };
+    config
+        .database
+        .add_connection("sqlite", DbConnectionConfig::new(url));
+    parent_dir
+}
+
 impl ServiceProvider for StokeCoreProvider {
     fn config(&self, config: &mut Config, env: &Env) {
+        if let Some(parent_dir) =
+            ensure_sqlite_connection_from_db_database(config, env, &self.root_dir)
+        {
+            let _ = self.sqlite_parent_dir.set(parent_dir);
+        }
         let resolved = resolve_media_signing_key_from_config(config, env);
         let _ = self.resolved_key.set(resolved);
         let include_loopback = matches!(config.app.env, Environment::Local | Environment::Testing);
         let app_url = env.get::<String>("APP_URL");
         let _ = self.resolved_mcp_env.set((include_loopback, app_url));
+        let reverb_public_url = env
+            .get::<String>("STOKE_REVERB_PUBLIC_URL")
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+        let _ = self.resolved_reverb_public_url.set(reverb_public_url);
     }
 
     fn register(&self, app: &mut Registrar) {
@@ -61,6 +134,12 @@ impl ServiceProvider for StokeCoreProvider {
             .get()
             .cloned()
             .unwrap_or((false, None));
+        let reverb_public_url = self
+            .resolved_reverb_public_url
+            .get()
+            .cloned()
+            .flatten();
+        app.instance(ReverbPublicUrl(reverb_public_url));
         let mcp_auth_state = Arc::new(McpAuthState::from_config(
             &self.stoke_config,
             app_url.as_deref(),
@@ -96,6 +175,15 @@ impl ServiceProvider for StokeCoreProvider {
         if keyless_cli {
             return Ok(());
         }
+        if let Some(parent_dir) = self.sqlite_parent_dir.get()
+            && let Err(err) = std::fs::create_dir_all(parent_dir)
+        {
+            return Err(std::io::Error::other(format!(
+                "failed to create SQLite database directory {}: {err}",
+                parent_dir.display()
+            ))
+            .into());
+        }
         if let Ok(state) = app.resolve::<AppState>().await {
             let _html_cache_task = spawn_store_invalidation_listener(
                 Arc::clone(&state.html_cache),
@@ -104,6 +192,25 @@ impl ServiceProvider for StokeCoreProvider {
 
             if let Err(err) = state.search_index().await {
                 tracing::warn!(error = %err, "failed to pre-warm Control Panel FTS5 search index at boot");
+            }
+
+            if crate::console::is_serve_invocation(std::env::args_os()) {
+                match ContentWatcher::start(Arc::clone(&state.content_store)) {
+                    Ok(watcher) => {
+                        let _ = self.content_watcher.set(watcher);
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to start flat-file ContentWatcher");
+                    }
+                }
+                match state.templates.watch() {
+                    Ok(watcher) => {
+                        let _ = self.template_watcher.set(watcher);
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to start MiniJinja TemplateWatcher");
+                    }
+                }
             }
 
             let webhooks_path = state.root().join("config/webhooks.yaml");
@@ -153,6 +260,8 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
     let cp_prefix = stoke_config.brand.cp_prefix.clone();
     let cp_prefix_for_headers = cp_prefix.clone();
     let mcp_path = stoke_config.mcp.http_path.clone();
+    let resolved_reverb_public_url: Arc<OnceLock<Option<String>>> = Arc::new(OnceLock::new());
+    let reverb_public_url_for_headers = Arc::clone(&resolved_reverb_public_url);
 
     Application::configure()
         .with_migrations(laravel::db::migrations!("database/migrations"))
@@ -160,7 +269,14 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
             auth.session::<Users<User>>();
         })
         .with_providers(move |providers| {
-            providers.add(StokeCoreProvider::new(root_dir, stoke_config));
+            providers.add(StokeCoreProvider::new(
+                root_dir,
+                stoke_config,
+                resolved_reverb_public_url,
+            ));
+        })
+        .with_views(|views, _| {
+            views.namespace("stoke", laravel::embed!("resources/views"));
         })
         .with_commands(|commands, _| {
             routes::console::register(commands);
@@ -175,11 +291,62 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
                 .health("/up");
         })
         .with_middleware(move |middleware, config| {
+            let reverb_public_url = reverb_public_url_for_headers
+                .get()
+                .and_then(|v| v.as_deref());
             middleware
                 .remove::<laravel::http::middleware::SecurityHeaders>()
-                .prepend(StokeSecurityHeaders::from_config(
+                .prepend(StokeSecurityHeaders::from_config_with_reverb_public_url(
                     &cp_prefix_for_headers,
                     config,
+                    reverb_public_url,
                 ));
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_db_database_env_registers_connection_when_database_url_is_absent() {
+        let root = Path::new("/tmp/stoke-sqlite-test");
+        let mut config = Config::default();
+        config.database.default = "sqlite".to_owned();
+        let mut env = Env::default();
+        env.set(vec![(
+            "DB_DATABASE".to_owned(),
+            "storage/stoke.sqlite".to_owned(),
+        )]);
+
+        let parent = ensure_sqlite_connection_from_db_database(&mut config, &env, root);
+        assert_eq!(parent.as_deref(), Some(Path::new("/tmp/stoke-sqlite-test/storage")));
+        assert!(config.database.connections.contains_key("sqlite"));
+
+        // Existing sqlite connection (e.g. from DATABASE_URL) must NOT be clobbered.
+        let mut config_existing = Config::default();
+        config_existing.database.default = "sqlite".to_owned();
+        config_existing
+            .database
+            .add_connection("sqlite", DbConnectionConfig::new("sqlite::memory:"));
+        let existing_parent =
+            ensure_sqlite_connection_from_db_database(&mut config_existing, &env, root);
+        assert!(existing_parent.is_none());
+
+        // In-memory DB_DATABASE sets max_connections = 1 and needs no parent directory.
+        let mut config_mem = Config::default();
+        config_mem.database.default = "sqlite".to_owned();
+        let mut mem_env = Env::default();
+        mem_env.set(vec![("DB_DATABASE".to_owned(), ":memory:".to_owned())]);
+        let mem_parent =
+            ensure_sqlite_connection_from_db_database(&mut config_mem, &mem_env, root);
+        assert!(mem_parent.is_none());
+        assert_eq!(config_mem.database.connections["sqlite"].max_connections, 1);
+
+        // Non-sqlite default ignores DB_DATABASE.
+        let mut config_pg = Config::default();
+        config_pg.database.default = "pgsql".to_owned();
+        assert!(ensure_sqlite_connection_from_db_database(&mut config_pg, &env, root).is_none());
+        assert!(!config_pg.database.connections.contains_key("sqlite"));
+    }
 }

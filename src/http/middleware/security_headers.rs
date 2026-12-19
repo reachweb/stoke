@@ -65,15 +65,74 @@ pub struct StokeSecurityHeaders {
 
 impl StokeSecurityHeaders {
     /// Builds [`StokeSecurityHeaders`] from the configured CP mount prefix and loaded `laravel-rust`
-    /// application [`Config`].
+    /// application [`Config`], honoring `STOKE_REVERB_PUBLIC_URL` from the process environment if set.
     #[must_use]
     pub fn from_config(cp_prefix: &str, config: &Config) -> Self {
+        let public_url = std::env::var("STOKE_REVERB_PUBLIC_URL").ok();
+        Self::from_config_with_reverb_public_url(cp_prefix, config, public_url.as_deref())
+    }
+
+    /// Builds [`StokeSecurityHeaders`] from the configured CP mount prefix, loaded `laravel-rust`
+    /// application [`Config`], and an optional explicit `STOKE_REVERB_PUBLIC_URL` override so
+    /// Docker Compose (`REVERB_HOST=reverb`) and reverse-proxied deployments (`REVERB_HOST=127.0.0.1`)
+    /// can scope CSP `connect-src` to the browser-facing `ws://`/`wss://` origin.
+    #[must_use]
+    pub fn from_config_with_reverb_public_url(
+        cp_prefix: &str,
+        config: &Config,
+        reverb_public_url: Option<&str>,
+    ) -> Self {
         Self {
             cp_prefix: normalize_cp_prefix(cp_prefix),
             is_local_env: config.app.env == Environment::Local,
             hot_file_path: config.app.public_path("hot"),
-            reverb_ws_origin: extract_reverb_ws_origin(&config.broadcasting),
+            reverb_ws_origin: Self::extract_reverb_ws_origin(
+                &config.broadcasting,
+                reverb_public_url,
+            ),
         }
+    }
+
+    /// Extracts a safe `ws://host[:port]` or `wss://host[:port]` origin from Reverb broadcasting
+    /// settings when Reverb is the active default connection and properly configured.
+    ///
+    /// When `public_url` (`STOKE_REVERB_PUBLIC_URL`) is non-empty, validates it strictly as a clean
+    /// `http://`, `https://`, `ws://`, or `wss://` origin and emits the corresponding browser-facing
+    /// `ws://`/`wss://` origin (failing closed to `None` if malformed or unsafe). When `public_url`
+    /// is `None` or whitespace-only, derives the origin from `settings.endpoint`.
+    #[must_use]
+    pub fn extract_reverb_ws_origin(
+        broadcasting: &Broadcasting,
+        public_url: Option<&str>,
+    ) -> Option<String> {
+        let ConnectionConfig::Reverb(settings) =
+            broadcasting.connections.get(&broadcasting.default)?
+        else {
+            return None;
+        };
+
+        let app_id = settings.app_id.trim();
+        if app_id.is_empty()
+            || !app_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            || settings.key.trim().is_empty()
+            || settings.secret.trim().is_empty()
+        {
+            return None;
+        }
+
+        let internal = parse_clean_http_origin(settings.endpoint.trim())?;
+        let target = match public_url.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw_public) => parse_clean_reverb_public_origin(raw_public)?,
+            None => internal,
+        };
+        let ws_scheme = match target.scheme() {
+            "https" | "wss" => "wss",
+            "http" | "ws" => "ws",
+            _ => return None,
+        };
+        format_origin(ws_scheme, &target)
     }
 
     /// Builds [`StokeSecurityHeaders`] with explicit settings (primarily for unit tests).
@@ -245,35 +304,6 @@ fn is_html_response(headers: &HeaderMap) -> bool {
     media_type.eq_ignore_ascii_case("text/html")
 }
 
-/// Extracts a safe `ws://host[:port]` or `wss://host[:port]` origin from Reverb broadcasting
-/// settings when Reverb is the active default connection and properly configured.
-fn extract_reverb_ws_origin(broadcasting: &Broadcasting) -> Option<String> {
-    let ConnectionConfig::Reverb(settings) =
-        broadcasting.connections.get(&broadcasting.default)?
-    else {
-        return None;
-    };
-
-    let app_id = settings.app_id.trim();
-    if app_id.is_empty()
-        || !app_id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-        || settings.key.trim().is_empty()
-        || settings.secret.trim().is_empty()
-    {
-        return None;
-    }
-
-    let parsed = parse_clean_http_origin(settings.endpoint.trim())?;
-    let ws_scheme = if parsed.scheme() == "https" {
-        "wss"
-    } else {
-        "ws"
-    };
-    format_origin(ws_scheme, &parsed)
-}
-
 fn is_safe_csp_nonce(nonce: &str) -> bool {
     !nonce.is_empty()
         && nonce
@@ -306,13 +336,13 @@ fn contains_csp_forbidden_char(s: &str) -> bool {
         .any(|c| c.is_whitespace() || c.is_control() || matches!(c, ';' | ',' | '\'' | '"'))
 }
 
-fn parse_clean_http_origin(raw: &str) -> Option<Url> {
-    let trimmed = raw.trim().trim_end_matches('/');
+fn parse_clean_origin(raw: &str, allowed_schemes: &[&str]) -> Option<Url> {
+    let trimmed = raw.trim();
     if trimmed.is_empty() || contains_csp_forbidden_char(trimmed) {
         return None;
     }
     let parsed = Url::parse(trimmed).ok()?;
-    if !matches!(parsed.scheme(), "http" | "https")
+    if !allowed_schemes.contains(&parsed.scheme())
         || !parsed.username().is_empty()
         || parsed.password().is_some()
         || parsed.query().is_some()
@@ -323,6 +353,14 @@ fn parse_clean_http_origin(raw: &str) -> Option<Url> {
     }
     parsed.host_str().filter(|h| !h.is_empty())?;
     Some(parsed)
+}
+
+fn parse_clean_http_origin(raw: &str) -> Option<Url> {
+    parse_clean_origin(raw, &["http", "https"])
+}
+
+fn parse_clean_reverb_public_origin(raw: &str) -> Option<Url> {
+    parse_clean_origin(raw, &["http", "https", "ws", "wss"])
 }
 
 fn format_origin(scheme: &str, parsed: &Url) -> Option<String> {
@@ -472,6 +510,104 @@ mod tests {
         assert!(
             a.bytes()
                 .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+        );
+    }
+
+    #[test]
+    fn extract_reverb_ws_origin_supports_public_url_override_and_fails_closed() {
+        use laravel::config::broadcasting::Reverb;
+
+        let mut broadcasting = Broadcasting::default();
+        broadcasting.add_connection(
+            "reverb",
+            Reverb::new("stoke-app", "stoke-key", "stoke-secret").endpoint("http://reverb:8080"),
+        );
+        broadcasting.default = "reverb".into();
+
+        // Default (no public_url) derives from internal endpoint.
+        assert_eq!(
+            StokeSecurityHeaders::extract_reverb_ws_origin(&broadcasting, None).as_deref(),
+            Some("ws://reverb:8080")
+        );
+        // Whitespace-only override behaves as unset.
+        assert_eq!(
+            StokeSecurityHeaders::extract_reverb_ws_origin(&broadcasting, Some("   ")).as_deref(),
+            Some("ws://reverb:8080")
+        );
+        // Docker Compose browser override.
+        assert_eq!(
+            StokeSecurityHeaders::extract_reverb_ws_origin(
+                &broadcasting,
+                Some("ws://localhost:8080")
+            )
+            .as_deref(),
+            Some("ws://localhost:8080")
+        );
+        assert_eq!(
+            StokeSecurityHeaders::extract_reverb_ws_origin(
+                &broadcasting,
+                Some("http://127.0.0.1:8080/")
+            )
+            .as_deref(),
+            Some("ws://127.0.0.1:8080")
+        );
+        // Reverse proxy TLS override normalizes default port 443.
+        assert_eq!(
+            StokeSecurityHeaders::extract_reverb_ws_origin(
+                &broadcasting,
+                Some("wss://cms.example.com:443")
+            )
+            .as_deref(),
+            Some("wss://cms.example.com")
+        );
+        assert_eq!(
+            StokeSecurityHeaders::extract_reverb_ws_origin(
+                &broadcasting,
+                Some("https://cms.example.com")
+            )
+            .as_deref(),
+            Some("wss://cms.example.com")
+        );
+        assert_eq!(
+            StokeSecurityHeaders::extract_reverb_ws_origin(
+                &broadcasting,
+                Some("wss://ws.example.com:8443")
+            )
+            .as_deref(),
+            Some("wss://ws.example.com:8443")
+        );
+        assert_eq!(
+            StokeSecurityHeaders::extract_reverb_ws_origin(&broadcasting, Some("ws://[::1]:8080"))
+                .as_deref(),
+            Some("ws://[::1]:8080")
+        );
+
+        // Malformed or injection attempts MUST fail closed to None.
+        for bad in [
+            "javascript:alert(1)",
+            "wss://evil.com; script-src 'unsafe-inline'",
+            "wss://user:pass@evil.com",
+            "wss://evil.com/path",
+            "wss://evil.com?a=1",
+            "wss://evil.com#frag",
+            "wss://evil.com///",
+            "ftp://evil.com",
+        ] {
+            assert_eq!(
+                StokeSecurityHeaders::extract_reverb_ws_origin(&broadcasting, Some(bad)),
+                None,
+                "malformed STOKE_REVERB_PUBLIC_URL {bad:?} must fail closed"
+            );
+        }
+
+        // Disabled broadcasting driver ignores STOKE_REVERB_PUBLIC_URL.
+        broadcasting.default = "discard".into();
+        assert_eq!(
+            StokeSecurityHeaders::extract_reverb_ws_origin(
+                &broadcasting,
+                Some("wss://cms.example.com")
+            ),
+            None
         );
     }
 }

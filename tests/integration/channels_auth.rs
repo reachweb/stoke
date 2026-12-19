@@ -992,3 +992,166 @@ async fn shared_reverb_props_never_leak_secret_and_degrade_when_disabled_or_gues
         })
         .await
 }
+
+#[laravel::test]
+async fn reverb_public_url_separates_internal_publish_host_from_browser_props_and_csp()
+-> laravel::Result<()> {
+    let workspace = build_realtime_workspace();
+
+    // Part A: Docker Compose split (`REVERB_HOST=reverb` internally, `ws://localhost:8080` in browser).
+    let docker_app = app::app::configure_with_root(workspace.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("BROADCAST_CONNECTION", "reverb"),
+            ("REVERB_APP_ID", TEST_REVERB_APP_ID),
+            ("REVERB_APP_KEY", TEST_REVERB_APP_KEY),
+            ("REVERB_APP_SECRET", TEST_REVERB_APP_SECRET),
+            ("REVERB_HOST", "reverb"),
+            ("REVERB_PORT", "8080"),
+            ("REVERB_SCHEME", "http"),
+            ("STOKE_REVERB_PUBLIC_URL", "ws://localhost:8080"),
+        ])
+        .refresh_database()
+        .create();
+
+    docker_app
+        .scope(async || {
+            let admin = create!(User {
+                name: "Theo Brennan",
+                email: "theo@fieldnotes.dev",
+                password: "DockerReverbPass2026!",
+                is_super_admin: true,
+            })
+            .await?;
+
+            let resp = docker_app.get("/cp").acting_as(&admin).await;
+            resp.assert_ok();
+            let csp = resp
+                .header("content-security-policy")
+                .expect("CP HTML must emit CSP header");
+            assert!(
+                csp.contains("connect-src 'self' ws://localhost:8080;"),
+                "expected CSP connect-src to allow browser-facing ws://localhost:8080, got: {csp}"
+            );
+            assert!(
+                !csp.contains("reverb:8080"),
+                "internal Docker hostname must not leak into CSP: {csp}"
+            );
+
+            let page = AssertablePage::from_body(&resp.text());
+            let reverb = &page.page().props["reverb"];
+            assert_eq!(reverb["enabled"], true);
+            assert_eq!(reverb["key"], TEST_REVERB_APP_KEY);
+            assert_eq!(reverb["wsHost"], "localhost");
+            assert_eq!(reverb["wsPort"], 8080);
+            assert_eq!(reverb["wssPort"], 8080);
+            assert_eq!(reverb["forceTls"], false);
+            Ok::<(), laravel::Error>(())
+        })
+        .await?;
+
+    // Part B: Reverse-proxied TLS split (`REVERB_HOST=127.0.0.1` internally, `wss://cms.fieldnotes.test` in browser).
+    let proxy_app = app::app::configure_with_root(workspace.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("BROADCAST_CONNECTION", "reverb"),
+            ("REVERB_APP_ID", TEST_REVERB_APP_ID),
+            ("REVERB_APP_KEY", TEST_REVERB_APP_KEY),
+            ("REVERB_APP_SECRET", TEST_REVERB_APP_SECRET),
+            ("REVERB_HOST", "127.0.0.1"),
+            ("REVERB_PORT", "8080"),
+            ("REVERB_SCHEME", "http"),
+            ("STOKE_REVERB_PUBLIC_URL", "wss://cms.fieldnotes.test"),
+        ])
+        .refresh_database()
+        .create();
+
+    proxy_app
+        .scope(async || {
+            let admin = create!(User {
+                name: "Theo Brennan",
+                email: "theo@fieldnotes.dev",
+                password: "ProxyReverbPass2026!",
+                is_super_admin: true,
+            })
+            .await?;
+
+            let resp = proxy_app.get("/cp").acting_as(&admin).await;
+            resp.assert_ok();
+            let csp = resp
+                .header("content-security-policy")
+                .expect("CP HTML must emit CSP header");
+            assert!(
+                csp.contains("connect-src 'self' wss://cms.fieldnotes.test;"),
+                "expected CSP connect-src to allow wss://cms.fieldnotes.test, got: {csp}"
+            );
+            assert!(
+                !csp.contains("127.0.0.1:8080"),
+                "internal loopback Reverb host must not leak into CSP: {csp}"
+            );
+
+            let page = AssertablePage::from_body(&resp.text());
+            let reverb = &page.page().props["reverb"];
+            assert_eq!(reverb["enabled"], true);
+            assert_eq!(reverb["wsHost"], "cms.fieldnotes.test");
+            assert_eq!(reverb["wsPort"], 443);
+            assert_eq!(reverb["wssPort"], 443);
+            assert_eq!(reverb["forceTls"], true);
+            Ok::<(), laravel::Error>(())
+        })
+        .await?;
+
+    // Part C: Malformed/injection `STOKE_REVERB_PUBLIC_URL` fails closed across BOTH props and CSP.
+    let invalid_app = app::app::configure_with_root(workspace.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("BROADCAST_CONNECTION", "reverb"),
+            ("REVERB_APP_ID", TEST_REVERB_APP_ID),
+            ("REVERB_APP_KEY", TEST_REVERB_APP_KEY),
+            ("REVERB_APP_SECRET", TEST_REVERB_APP_SECRET),
+            ("REVERB_HOST", "reverb"),
+            ("REVERB_PORT", "8080"),
+            ("REVERB_SCHEME", "http"),
+            (
+                "STOKE_REVERB_PUBLIC_URL",
+                "wss://evil.test; script-src 'unsafe-inline'",
+            ),
+        ])
+        .refresh_database()
+        .create();
+
+    invalid_app
+        .scope(async || {
+            let admin = create!(User {
+                name: "Theo Brennan",
+                email: "theo@fieldnotes.dev",
+                password: "InvalidReverbPass2026!",
+                is_super_admin: true,
+            })
+            .await?;
+
+            let resp = invalid_app.get("/cp").acting_as(&admin).await;
+            resp.assert_ok();
+            let csp = resp
+                .header("content-security-policy")
+                .expect("CP HTML must emit CSP header");
+            assert!(
+                csp.contains("connect-src 'self';"),
+                "malformed STOKE_REVERB_PUBLIC_URL must fail closed in CSP, got: {csp}"
+            );
+            assert!(!csp.contains("evil.test"));
+            assert!(!csp.contains("reverb:8080"));
+
+            let page = AssertablePage::from_body(&resp.text());
+            assert_eq!(page.page().props["reverb"]["enabled"], false);
+            assert!(page.page().props["reverb"]["wsHost"].is_null());
+            Ok(())
+        })
+        .await
+}

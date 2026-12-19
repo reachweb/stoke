@@ -1,6 +1,7 @@
 pub mod app;
 pub mod compat;
 pub mod console;
+pub mod embedded_cp;
 pub mod events;
 pub mod http;
 pub mod models;

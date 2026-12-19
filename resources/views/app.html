@@ -29,8 +29,12 @@
         {% if brand_accent_css %}
         <style id="stoke-brand-accent"{% if nonce %} nonce="{{ nonce }}"{% endif %}>{{ brand_accent_css }}</style>
         {% endif %}
+        {% if embedded_vite_tags %}
+        {{ embedded_vite_tags }}
+        {% else %}
         {{ vite_react_refresh() }}
         {{ vite("resources/css/app.css", "resources/js/app.tsx") }}
+        {% endif %}
         {{ inertia_head }}
     </head>
     <body class="bg-canvas text-ink font-sans antialiased">

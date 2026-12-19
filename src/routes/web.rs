@@ -27,6 +27,7 @@ use crate::http::middleware::require_permission::{
 /// - `/img/custom/{*path}` and `/img/{preset}/{*path}` (signed/preset media transforms)
 /// - `.fallback(public::resolve)` (catch-all zero-JS MiniJinja public page delivery)
 pub fn public_routes(route: &mut Router) {
+    route.get("/build/assets/{*path}", crate::embedded_cp::serve_build_asset);
     route.get("/sitemap.xml", seo::sitemap);
     route.get("/robots.txt", seo::robots);
     route.get("/rss/{collection_xml}", seo::rss);

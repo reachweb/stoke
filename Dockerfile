@@ -50,6 +50,7 @@ COPY crates ./crates
 COPY src ./src
 COPY database ./database
 COPY resources/brand ./resources/brand
+COPY resources/views ./resources/views
 COPY .agents/skills ./.agents/skills
 COPY tests ./tests
 COPY benches ./benches

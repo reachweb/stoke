@@ -71,9 +71,39 @@ where
     )
 }
 
+/// Returns `true` when CLI arguments explicitly invoke `stoke serve` (excluding `--help`/`-V`).
+///
+/// Used by `StokeCoreProvider::boot` to start the live `ContentWatcher` and `TemplateWatcher`
+/// only for long-running web server processes (never during tests or short-lived CLI commands).
+#[must_use]
+pub fn is_serve_invocation<I, T>(args: I) -> bool
+where
+    I: IntoIterator<Item = T>,
+    T: AsRef<std::ffi::OsStr>,
+{
+    let mut first_subcommand: Option<String> = None;
+
+    for raw in args.into_iter().skip(1) {
+        let Some(arg) = raw.as_ref().to_str() else {
+            continue;
+        };
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg, "-h" | "--help" | "-V" | "--version") {
+            return false;
+        }
+        if first_subcommand.is_none() && !arg.starts_with('-') {
+            first_subcommand = Some(arg.to_owned());
+        }
+    }
+
+    matches!(first_subcommand.as_deref(), Some("serve"))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::is_keyless_cli_invocation;
+    use super::{is_keyless_cli_invocation, is_serve_invocation};
 
     #[test]
     fn keyless_cli_detection_allows_offline_commands_and_fails_closed_for_runtime_servers() {
@@ -95,5 +125,15 @@ mod tests {
         assert!(!is_keyless_cli_invocation(["stoke", "queue:work"]));
         assert!(!is_keyless_cli_invocation(["stoke", "token:create", "--name", "ci"]));
         assert!(!is_keyless_cli_invocation(["stoke", "user:create", "--name", "Admin"]));
+    }
+
+    #[test]
+    fn serve_invocation_detection_matches_live_web_server_only() {
+        assert!(is_serve_invocation(["stoke", "serve"]));
+        assert!(is_serve_invocation(["stoke", "serve", "--host", "127.0.0.1", "--port", "8000"]));
+        assert!(!is_serve_invocation(["stoke", "serve", "--help"]));
+        assert!(!is_serve_invocation(["stoke", "reverb:start"]));
+        assert!(!is_serve_invocation(["stoke", "migrate", "--force"]));
+        assert!(!is_serve_invocation(["stoke"]));
     }
 }

@@ -182,6 +182,11 @@ pub struct SharedFlash {
     pub toast: Option<Value>,
 }
 
+/// Resolved optional browser-facing Reverb origin (`STOKE_REVERB_PUBLIC_URL`) captured at boot
+/// from `.env` / test environment overrides so handlers stay isolated from process-global env.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReverbPublicUrl(pub Option<String>);
+
 /// Public browser-safe Laravel Reverb WebSocket configuration shared as `props.reverb` (`T5.1`).
 ///
 /// Strictly omits `REVERB_APP_SECRET` and `REVERB_APP_ID`. Always emitted with `enabled: false`
@@ -224,6 +229,24 @@ impl SharedReverbConfig {
         server_path: &str,
         authenticated: bool,
     ) -> Self {
+        Self::from_broadcasting_with_public_url(broadcasting, server_path, None, authenticated)
+    }
+
+    /// Derives browser-safe Reverb connection parameters from broadcasting settings and an optional
+    /// browser-facing `STOKE_REVERB_PUBLIC_URL` override (`http://`, `https://`, `ws://`, or
+    /// `wss://` origin).
+    ///
+    /// Separating internal server-to-Reverb publishing (`REVERB_HOST=reverb` in Docker Compose or
+    /// `REVERB_HOST=127.0.0.1` behind a reverse proxy) from the browser-facing WebSocket origin
+    /// lets browsers connect over the public host/TLS scheme while the app publishes internally.
+    /// Fails closed to [`Self::disabled`] if `public_url` is non-empty and malformed/unsafe.
+    #[must_use]
+    pub fn from_broadcasting_with_public_url(
+        broadcasting: &Broadcasting,
+        server_path: &str,
+        public_url: Option<&str>,
+        authenticated: bool,
+    ) -> Self {
         if !authenticated {
             return Self::disabled();
         }
@@ -246,29 +269,29 @@ impl SharedReverbConfig {
             return Self::disabled();
         }
 
-        let Ok(parsed) = Url::parse(settings.endpoint.trim()) else {
+        let Some(internal_origin) = parse_clean_reverb_origin(settings.endpoint.trim(), false)
+        else {
             return Self::disabled();
         };
-        if !matches!(parsed.scheme(), "http" | "https")
-            || !parsed.username().is_empty()
-            || parsed.password().is_some()
-            || parsed.query().is_some()
-            || parsed.fragment().is_some()
-            || parsed.path() != "/"
-        {
-            return Self::disabled();
-        }
-        let Some(host) = parsed.host_str() else {
-            return Self::disabled();
-        };
-        if host.is_empty() {
-            return Self::disabled();
-        }
 
-        let force_tls = parsed.scheme() == "https";
-        let port = parsed
+        let target_origin = match public_url.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw_public) => {
+                let Some(parsed) = parse_clean_reverb_origin(raw_public, true) else {
+                    return Self::disabled();
+                };
+                parsed
+            }
+            None => internal_origin,
+        };
+
+        let Some(host) = target_origin.host_str() else {
+            return Self::disabled();
+        };
+
+        let force_tls = matches!(target_origin.scheme(), "https" | "wss");
+        let port = target_origin
             .port_or_known_default()
-            .unwrap_or(if force_tls { 443 } else { 8080 });
+            .unwrap_or(if force_tls { 443 } else { 80 });
         let trimmed_path = server_path.trim().trim_matches('/');
         let ws_path = if trimmed_path.is_empty() {
             String::new()
@@ -287,6 +310,34 @@ impl SharedReverbConfig {
             auth_endpoint: "/broadcasting/auth".to_owned(),
         }
     }
+}
+
+fn parse_clean_reverb_origin(raw: &str, allow_ws_schemes: bool) -> Option<Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, ';' | ',' | '\'' | '"'))
+    {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    let valid_scheme = if allow_ws_schemes {
+        matches!(parsed.scheme(), "http" | "https" | "ws" | "wss")
+    } else {
+        matches!(parsed.scheme(), "http" | "https")
+    };
+    if !valid_scheme
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || (parsed.path() != "/" && !parsed.path().is_empty())
+    {
+        return None;
+    }
+    parsed.host_str().filter(|h| !h.is_empty())?;
+    Some(parsed)
 }
 
 /// Computes deterministic 1–2 character initials from a display name.
@@ -481,9 +532,17 @@ pub async fn build_shared_props(request: &Request) -> laravel::Result<Props> {
     };
 
     let app_config = laravel::config();
-    let reverb = SharedReverbConfig::from_broadcasting(
+    let reverb_public_url = match laravel::resolve::<ReverbPublicUrl>().await {
+        Ok(configured) => configured.0.clone(),
+        Err(_) => std::env::var("STOKE_REVERB_PUBLIC_URL")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty()),
+    };
+    let reverb = SharedReverbConfig::from_broadcasting_with_public_url(
         &app_config.broadcasting,
         &app_config.reverb.path,
+        reverb_public_url.as_deref(),
         auth.user.is_some(),
     );
 
@@ -723,5 +782,110 @@ mod tests {
             Reverb::new("app-1", "pub-key", "sec-1").endpoint("http://localhost:8080/extra?a=1"),
         );
         assert!(!SharedReverbConfig::from_broadcasting(&broadcasting, "", true).enabled);
+    }
+
+    #[test]
+    fn reverb_config_honors_public_url_override_and_fails_closed_on_invalid_override() {
+        let mut broadcasting = Broadcasting::default();
+        // Internal Docker Compose hostname (`reverb:8080`) over plain HTTP.
+        broadcasting.add_connection(
+            "reverb",
+            Reverb::new("stoke-app", "stoke-pub-key", "stoke-secret")
+                .endpoint("http://reverb:8080"),
+        );
+        broadcasting.default = "reverb".into();
+
+        // Docker Compose local browser override (`ws://localhost:8080`).
+        let docker_ws = SharedReverbConfig::from_broadcasting_with_public_url(
+            &broadcasting,
+            "",
+            Some("ws://localhost:8080"),
+            true,
+        );
+        assert!(docker_ws.enabled);
+        assert_eq!(docker_ws.ws_host.as_deref(), Some("localhost"));
+        assert_eq!(docker_ws.ws_port, Some(8080));
+        assert_eq!(docker_ws.wss_port, Some(8080));
+        assert!(!docker_ws.force_tls);
+
+        // Reverse-proxied TLS override (`wss://cms.example.com` or `https://cms.example.com`).
+        for raw in ["wss://cms.example.com", "https://cms.example.com/"] {
+            let tls = SharedReverbConfig::from_broadcasting_with_public_url(
+                &broadcasting,
+                "/ws",
+                Some(raw),
+                true,
+            );
+            assert!(tls.enabled, "expected {raw} to succeed");
+            assert_eq!(tls.ws_host.as_deref(), Some("cms.example.com"));
+            assert_eq!(tls.ws_port, Some(443));
+            assert_eq!(tls.wss_port, Some(443));
+            assert_eq!(tls.ws_path, "/ws");
+            assert!(tls.force_tls);
+        }
+
+        // Custom TLS port + IPv6 override.
+        let ipv6 = SharedReverbConfig::from_broadcasting_with_public_url(
+            &broadcasting,
+            "",
+            Some("wss://[::1]:8443"),
+            true,
+        );
+        assert!(ipv6.enabled);
+        assert_eq!(ipv6.ws_host.as_deref(), Some("[::1]"));
+        assert_eq!(ipv6.ws_port, Some(8443));
+        assert!(ipv6.force_tls);
+
+        // Empty/whitespace public URL falls back cleanly to internal endpoint.
+        let empty_override = SharedReverbConfig::from_broadcasting_with_public_url(
+            &broadcasting,
+            "",
+            Some("   "),
+            true,
+        );
+        assert!(empty_override.enabled);
+        assert_eq!(empty_override.ws_host.as_deref(), Some("reverb"));
+        assert_eq!(empty_override.ws_port, Some(8080));
+
+        // Non-empty malformed/unsafe public URLs MUST fail closed instead of falling back.
+        for bad in [
+            "javascript:alert(1)",
+            "ftp://cms.example.com",
+            "wss://user:pass@cms.example.com",
+            "wss://cms.example.com/app",
+            "wss://cms.example.com?x=1",
+            "wss://cms.example.com#frag",
+            "wss://cms.example.com; script-src *",
+            "not-a-url",
+        ] {
+            let res = SharedReverbConfig::from_broadcasting_with_public_url(
+                &broadcasting,
+                "",
+                Some(bad),
+                true,
+            );
+            assert!(!res.enabled, "malformed public_url {bad:?} must fail closed");
+        }
+
+        // Unauthenticated guests and non-reverb drivers remain disabled even with valid public_url.
+        assert!(
+            !SharedReverbConfig::from_broadcasting_with_public_url(
+                &broadcasting,
+                "",
+                Some("wss://cms.example.com"),
+                false,
+            )
+            .enabled
+        );
+        broadcasting.default = "discard".into();
+        assert!(
+            !SharedReverbConfig::from_broadcasting_with_public_url(
+                &broadcasting,
+                "",
+                Some("wss://cms.example.com"),
+                true,
+            )
+            .enabled
+        );
     }
 }
