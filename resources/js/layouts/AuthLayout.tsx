@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react';
 import { usePage } from '@inertiajs/react';
+import { StokeLogo, shouldUseStokeLogo } from '@/components/studio/StokeLogo';
 import type { SharedPageProps } from '@/types/inertia';
 
 export interface AuthLayoutProps {
@@ -52,21 +53,28 @@ export function AuthLayout({
             .join('')
             .padEnd(1, 'S');
     const brandInitial = brand.name.trim().charAt(0).toUpperCase() || 'S';
+    const useStokeLogo = shouldUseStokeLogo(brand);
     const version = brand.version ?? '0.1.0';
 
     if (variant === 'setup') {
         return (
             <div className="flex min-h-screen flex-col bg-canvas text-ink">
                 <header className="flex h-14 shrink-0 items-center gap-2.5 px-6">
-                    <span
-                        className="grid h-7 w-7 place-items-center rounded-sm bg-accent text-xs font-semibold text-on-accent shadow-sm"
-                        aria-hidden="true"
-                    >
-                        {brandInitial}
-                    </span>
-                    <span className="text-sm font-semibold tracking-[-0.2px] text-ink">
-                        {brand.name}
-                    </span>
+                    {useStokeLogo ? (
+                        <StokeLogo variant="logo" className="h-7 w-auto" />
+                    ) : (
+                        <>
+                            <span
+                                className="grid h-7 w-7 place-items-center rounded-sm bg-accent text-xs font-semibold text-on-accent shadow-sm"
+                                aria-hidden="true"
+                            >
+                                {brandInitial}
+                            </span>
+                            <span className="text-sm font-semibold tracking-[-0.2px] text-ink">
+                                {brand.name}
+                            </span>
+                        </>
+                    )}
                     <span className="rounded-sm border border-border bg-subtle px-1.5 font-mono text-[11px] leading-4 text-ink-secondary">
                         v{version}
                     </span>

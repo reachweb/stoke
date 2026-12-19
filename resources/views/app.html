@@ -8,6 +8,7 @@
         <meta name="csp-nonce" content="{{ nonce }}" />
         {% endif %}
         <title inertia>{{ page.props.brand.name | default("Stoke") }}</title>
+        <link rel="icon" type="image/svg+xml" href="{{ page.props.brand.cpPrefix | default('/cp') }}/favicon.svg" />
         <script{% if nonce %} nonce="{{ nonce }}"{% endif %}>
             (function () {
                 try {

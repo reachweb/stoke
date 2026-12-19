@@ -2,6 +2,7 @@ import '@inertiajs/core';
 
 export interface SharedBrand {
     name: string;
+    logoSvg?: string | null;
     accentHex: string;
     cpPrefix: string;
     version?: string;

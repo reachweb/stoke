@@ -9,7 +9,7 @@ use crate::http::handlers::cp::{
     assets as cp_assets, auth as cp_auth, blueprints as cp_blueprints, dashboard as cp_dashboard,
     entries as cp_entries, globals as cp_globals, navigations as cp_navigations,
     preview as cp_preview, revisions as cp_revisions, search as cp_search, settings as cp_settings,
-    sites as cp_sites, taxonomies as cp_taxonomies, workflows as cp_workflows,
+    shared as cp_shared, sites as cp_sites, taxonomies as cp_taxonomies, workflows as cp_workflows,
 };
 use crate::http::handlers::media::{self, MediaTransformState};
 use crate::http::handlers::{public, seo};
@@ -45,10 +45,12 @@ pub fn public_routes(route: &mut Router) {
 /// Register Control Panel routes under `cp_prefix` inside `routing.web(...)` with
 /// CP-scoped Inertia v3 middleware, session auth, and RBAC guards (`T4.2`, `T4.3`, `T4.4`).
 pub fn cp_routes(route: &mut Router, cp_prefix: &str) {
-    route
-        .prefix(cp_prefix)
-        .middleware(inertia::middleware(HandleInertiaRequests))
-        .group(|route| {
+    route.prefix(cp_prefix).group(|route| {
+        route.get("/favicon.svg", cp_shared::serve_favicon);
+
+        route
+            .middleware(inertia::middleware(HandleInertiaRequests))
+            .group(|route| {
             // Guest-only auth & first-run setup routes.
             route.middleware(CpRedirectIfAuthenticated).group(|route| {
                 route.get("/login", cp_auth::show_login);
@@ -225,6 +227,7 @@ pub fn cp_routes(route: &mut Router, cp_prefix: &str) {
                     });
             });
         });
+    });
 }
 
 /// Convenience wrapper mounting default `/cp` Control Panel routes (kept for compatibility).

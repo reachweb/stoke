@@ -115,6 +115,9 @@
   --signal-strong: var(--p-coral-600);
   --fg-on-signal: var(--p-ink-900);
 
+  --logo-body: var(--p-ink-900);
+  --logo-ember: var(--p-coral-500);
+
   --status-published: var(--p-emerald-600);
   --status-published-soft: var(--p-emerald-50);
   --status-draft: var(--p-amber-600);
@@ -180,6 +183,9 @@
 
   --signal: var(--p-coral-400);
   --signal-strong: var(--p-coral-300);
+
+  --logo-body: var(--p-bone-100);
+  --logo-ember: var(--p-coral-400);
 
   --status-published: var(--p-emerald-400);
   --status-published-soft: rgb(52 211 153 / 0.12);

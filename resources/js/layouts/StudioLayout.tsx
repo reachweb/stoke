@@ -26,6 +26,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { CommandPalette } from '@/components/studio/CommandPalette';
+import { StokeLogo, shouldUseStokeLogo } from '@/components/studio/StokeLogo';
 import {
     DropdownMenu,
     DropdownMenuContent,
@@ -371,6 +372,7 @@ export function StudioLayout({
     );
 
     const brandInitial = brand.name.trim().charAt(0).toUpperCase() || 'S';
+    const useStokeLogo = shouldUseStokeLogo(brand);
     const version = brand.version ?? '0.1.0';
     const currentTitle = breadcrumbs[breadcrumbs.length - 1]?.label ?? 'Home';
 
@@ -643,22 +645,38 @@ export function StudioLayout({
                 >
                     <Link
                         href={cpPrefix}
+                        aria-label={useStokeLogo ? 'Stoke' : effectiveRailCollapsed ? brand.name : undefined}
                         className="flex min-w-0 items-center gap-2.5 rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-border-focus"
                     >
-                        <span
-                            className="grid h-7 w-7 shrink-0 place-items-center rounded-sm bg-accent text-xs font-semibold text-on-accent shadow-sm"
-                            aria-hidden="true"
-                        >
-                            {brandInitial}
-                        </span>
-                        {!effectiveRailCollapsed && (
+                        {useStokeLogo ? (
+                            effectiveRailCollapsed ? (
+                                <StokeLogo variant="robin" decorative className="h-7 w-auto" />
+                            ) : (
+                                <>
+                                    <StokeLogo variant="logo" decorative className="h-7 w-auto" />
+                                    <span className="shrink-0 rounded-sm border border-border bg-subtle px-1.5 font-mono text-[11px] leading-4 text-ink-secondary">
+                                        v{version}
+                                    </span>
+                                </>
+                            )
+                        ) : (
                             <>
-                                <span className="truncate text-sm font-semibold tracking-[-0.2px] text-ink">
-                                    {brand.name}
+                                <span
+                                    className="grid h-7 w-7 shrink-0 place-items-center rounded-sm bg-accent text-xs font-semibold text-on-accent shadow-sm"
+                                    aria-hidden="true"
+                                >
+                                    {brandInitial}
                                 </span>
-                                <span className="shrink-0 rounded-sm border border-border bg-subtle px-1.5 font-mono text-[11px] leading-4 text-ink-secondary">
-                                    v{version}
-                                </span>
+                                {!effectiveRailCollapsed && (
+                                    <>
+                                        <span className="truncate text-sm font-semibold tracking-[-0.2px] text-ink">
+                                            {brand.name}
+                                        </span>
+                                        <span className="shrink-0 rounded-sm border border-border bg-subtle px-1.5 font-mono text-[11px] leading-4 text-ink-secondary">
+                                            v{version}
+                                        </span>
+                                    </>
+                                )}
                             </>
                         )}
                     </Link>
@@ -734,18 +752,25 @@ export function StudioLayout({
                     <div className="flex h-14 shrink-0 items-center gap-2.5 border-b border-border pl-4 pr-3">
                         <Link
                             href={cpPrefix}
+                            aria-label={useStokeLogo ? 'Stoke' : undefined}
                             onClick={() => setMobileDrawerOpen(false)}
                             className="flex items-center gap-2.5"
                         >
-                            <span
-                                className="grid h-7 w-7 place-items-center rounded-sm bg-accent text-xs font-semibold text-on-accent shadow-sm"
-                                aria-hidden="true"
-                            >
-                                {brandInitial}
-                            </span>
-                            <span className="text-[15px] font-semibold tracking-[-0.2px] text-ink">
-                                {brand.name}
-                            </span>
+                            {useStokeLogo ? (
+                                <StokeLogo variant="logo" decorative className="h-7 w-auto" />
+                            ) : (
+                                <>
+                                    <span
+                                        className="grid h-7 w-7 place-items-center rounded-sm bg-accent text-xs font-semibold text-on-accent shadow-sm"
+                                        aria-hidden="true"
+                                    >
+                                        {brandInitial}
+                                    </span>
+                                    <span className="text-[15px] font-semibold tracking-[-0.2px] text-ink">
+                                        {brand.name}
+                                    </span>
+                                </>
+                            )}
                             <span className="rounded-sm border border-border bg-subtle px-1.5 font-mono text-[11px] leading-4 text-ink-secondary">
                                 v{version}
                             </span>

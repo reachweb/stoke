@@ -5,15 +5,23 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/compone
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { setTheme } from '@/hooks/useTheme';
+import { AuthLayout } from '@/layouts/AuthLayout';
 import { StudioLayout } from '@/layouts/StudioLayout';
 import Dashboard from '@/pages/Dashboard';
-import type { SharedPageProps } from '@/types/inertia';
+import type { SharedBrand, SharedPageProps } from '@/types/inertia';
 
 const mockVisit = vi.fn();
 const mockPost = vi.fn();
 const mockReload = vi.fn();
 const mockToastSuccess = vi.fn();
 let currentMockFlash: Record<string, unknown> = {};
+let currentMockBrand: SharedBrand = {
+    name: 'Stoke',
+    logoSvg: null,
+    accentHex: '#1B1B1F',
+    cpPrefix: '/cp',
+    version: '0.1.0',
+};
 let currentMockUser = {
     id: 1,
     name: 'Theo Brennan',
@@ -27,12 +35,7 @@ let currentMockUser = {
 
 function buildMockSharedProps(): SharedPageProps {
     return {
-        brand: {
-            name: 'Stoke',
-            accentHex: '#1B1B1F',
-            cpPrefix: '/cp',
-            version: '0.1.0',
-        },
+        brand: currentMockBrand,
         auth: {
             user: currentMockUser,
         },
@@ -115,6 +118,13 @@ describe('T4.2 StudioLayout, Dashboard & StudioPortalContext', () => {
         mockReload.mockReset();
         mockToastSuccess.mockReset();
         currentMockFlash = {};
+        currentMockBrand = {
+            name: 'Stoke',
+            logoSvg: null,
+            accentHex: '#1B1B1F',
+            cpPrefix: '/cp',
+            version: '0.1.0',
+        };
         currentMockUser = {
             id: 1,
             name: 'Theo Brennan',
@@ -299,5 +309,77 @@ describe('T4.2 StudioLayout, Dashboard & StudioPortalContext', () => {
         expect(blueprintsLink).toHaveAttribute('title', 'Requires the blueprints.manage permission');
         expect(settingsLink).toHaveAttribute('title', 'Requires the settings.manage permission');
         expect(mockToastSuccess).toHaveBeenCalledWith('Welcome to Stoke, Sofia Marchetti!');
+    });
+
+    it('renders the robin logo for default Stoke branding and preserves custom site monograms', () => {
+        // Default Stoke brand: full robin+wordmark in expanded rail, accessible name "Stoke"
+        const { unmount } = render(
+            <TooltipProvider>
+                <StudioLayout breadcrumbs={[{ label: 'Home' }]} activeSection="home">
+                    <div>Default brand</div>
+                </StudioLayout>
+            </TooltipProvider>,
+        );
+        const homeLink = screen.getByRole('link', { name: 'Stoke' });
+        expect(homeLink.querySelector('svg[data-stoke-logo="logo"]')).not.toBeNull();
+        unmount();
+
+        // Collapsed rail shows the robin mark alone with accessible link name "Stoke"
+        const collapsed = render(
+            <TooltipProvider>
+                <StudioLayout breadcrumbs={[{ label: 'Home' }]} activeSection="home" collapseRail>
+                    <div>Collapsed rail</div>
+                </StudioLayout>
+            </TooltipProvider>,
+        );
+        const collapsedLink = screen.getByRole('link', { name: 'Stoke' });
+        expect(collapsedLink.querySelector('svg[data-stoke-logo="robin"]')).not.toBeNull();
+        collapsed.unmount();
+
+        // Setup AuthLayout header renders StokeLogo when default brand is active
+        const setupRender = render(
+            <AuthLayout variant="setup" routeLabel="/cp/setup">
+                <div>Setup form</div>
+            </AuthLayout>,
+        );
+        expect(setupRender.container.querySelector('svg[data-stoke-logo="logo"]')).not.toBeNull();
+        setupRender.unmount();
+
+        // Custom brand name falls back to monogram tile and name
+        currentMockBrand = {
+            name: 'Atelier CMS',
+            logoSvg: null,
+            accentHex: '#0F766E',
+            cpPrefix: '/cp',
+            version: '0.1.0',
+        };
+        const customNameRender = render(
+            <TooltipProvider>
+                <StudioLayout breadcrumbs={[{ label: 'Home' }]} activeSection="home">
+                    <div>Custom brand</div>
+                </StudioLayout>
+            </TooltipProvider>,
+        );
+        expect(customNameRender.container.querySelector('svg[data-stoke-logo]')).toBeNull();
+        expect(screen.getByText('Atelier CMS')).toBeInTheDocument();
+        customNameRender.unmount();
+
+        // Non-empty brand.logoSvg also disables the default Stoke robin logo
+        currentMockBrand = {
+            name: 'Stoke',
+            logoSvg: '<svg></svg>',
+            accentHex: '#1B1B1F',
+            cpPrefix: '/cp',
+            version: '0.1.0',
+        };
+        const customSvgRender = render(
+            <TooltipProvider>
+                <StudioLayout breadcrumbs={[{ label: 'Home' }]} activeSection="home">
+                    <div>Custom logo svg</div>
+                </StudioLayout>
+            </TooltipProvider>,
+        );
+        expect(customSvgRender.container.querySelector('svg[data-stoke-logo]')).toBeNull();
+        customSvgRender.unmount();
     });
 });

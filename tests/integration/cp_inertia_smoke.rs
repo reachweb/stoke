@@ -11,6 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use app::compat::inertia::render_cp;
+use app::http::handlers::cp::shared::{STOKE_FAVICON_SVG, serve_favicon};
 use app::http::middleware::inertia::HandleInertiaRequests;
 use app::state::AppState;
 use laravel::Application;
@@ -94,22 +95,12 @@ fn cp_smoke_app() -> Application {
 
             // Control Panel routes inside `web` with CP-scoped Inertia middleware.
             routing.web(|route| {
-                route
-                    .prefix("/cp")
-                    .middleware(inertia::middleware(HandleInertiaRequests))
-                    .group(|route| {
-                        route.get("/", async || -> Page {
-                            render_cp(
-                                "Dashboard",
-                                props! {
-                                    version => stoke_core::VERSION,
-                                    environment => "testing",
-                                },
-                            )
-                        });
-
-                        route
-                            .get("/csp-check", async || -> Page {
+                route.prefix("/cp").group(|route| {
+                    route.get("/favicon.svg", serve_favicon);
+                    route
+                        .middleware(inertia::middleware(HandleInertiaRequests))
+                        .group(|route| {
+                            route.get("/", async || -> Page {
                                 render_cp(
                                     "Dashboard",
                                     props! {
@@ -117,9 +108,21 @@ fn cp_smoke_app() -> Application {
                                         environment => "testing",
                                     },
                                 )
-                            })
-                            .middleware(TestCspNonceMiddleware("test-csp-nonce-123"));
-                    });
+                            });
+
+                            route
+                                .get("/csp-check", async || -> Page {
+                                    render_cp(
+                                        "Dashboard",
+                                        props! {
+                                            version => stoke_core::VERSION,
+                                            environment => "testing",
+                                        },
+                                    )
+                                })
+                                .middleware(TestCspNonceMiddleware("test-csp-nonce-123"));
+                        });
+                });
             });
         })
         .create()
@@ -190,6 +193,10 @@ async fn cp_initial_html_visit_renders_inertia_v3_root_view_and_built_vite_asset
     assert!(
         html.contains(r#"<title inertia>Stoke</title>"#),
         "root view must include Inertia fallback <title inertia> tag"
+    );
+    assert!(
+        html.contains(r#"<link rel="icon" type="image/svg+xml" href="/cp/favicon.svg" />"#),
+        "root view must link the Control Panel robin favicon"
     );
     assert!(
         !html.contains(r#"nonce="""#),
@@ -386,4 +393,31 @@ async fn handle_inertia_requests_shares_custom_stoke_config_brand(app: Applicati
             && csp_html.contains("--signal:#0F766E;"),
         "custom brand accent <style> tag must carry active CSP nonce, got:\n{csp_html}"
     );
+    assert!(
+        csp_html.contains(r#"<link rel="icon" type="image/svg+xml" href="/studio/favicon.svg" />"#),
+        "custom cp_prefix must be reflected in favicon href"
+    );
+}
+
+#[laravel::test(app = cp_smoke_app)]
+async fn cp_favicon_serves_svg_with_sandbox_csp(app: Application) {
+    let response = app.get("/cp/favicon.svg").await;
+    response.assert_ok();
+
+    let content_type = response
+        .header("content-type")
+        .expect("favicon must set content-type");
+    assert!(
+        content_type.contains("image/svg+xml"),
+        "expected image/svg+xml, got: {content_type}"
+    );
+    assert_eq!(response.header("x-content-type-options"), Some("nosniff"));
+    let csp = response
+        .header("content-security-policy")
+        .expect("favicon SVG must carry sandbox CSP");
+    assert!(
+        csp.contains("sandbox") && csp.contains("style-src 'unsafe-inline'"),
+        "unexpected favicon CSP: {csp}"
+    );
+    assert_eq!(response.text().as_bytes(), STOKE_FAVICON_SVG);
 }

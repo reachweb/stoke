@@ -11,7 +11,10 @@
 //! - `reverb` (public browser WebSocket config; NEVER includes `REVERB_APP_SECRET` or `REVERB_APP_ID`)
 
 use laravel::config::broadcasting::{Broadcasting, ConnectionConfig};
-use laravel::http::Request;
+use laravel::http::header::{
+    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderValue, X_CONTENT_TYPE_OPTIONS,
+};
+use laravel::http::{IntoResponse, Request, Response, StatusCode};
 use laravel::inertia::{Props, props};
 use serde::Serialize;
 use serde_json::Value;
@@ -24,12 +27,40 @@ use crate::state::AppState;
 /// Session key tracking the currently selected multi-site handle inside the Control Panel.
 pub const ACTIVE_SITE_SESSION_KEY: &str = "stoke.active_site";
 
+/// Raw bytes of `resources/brand/favicon.svg` embedded verbatim into the Stoke binary so
+/// `/cp/favicon.svg` works regardless of the runtime working directory.
+pub const STOKE_FAVICON_SVG: &[u8] = include_bytes!("../../../../resources/brand/favicon.svg");
+
+/// Serves `resources/brand/favicon.svg` for the Control Panel with strict SVG sandboxing
+/// (`style-src 'unsafe-inline'` allows the embedded `prefers-color-scheme: dark` media query).
+pub async fn serve_favicon() -> Response {
+    let mut response = (StatusCode::OK, STOKE_FAVICON_SVG).into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("image/svg+xml; charset=utf-8"),
+    );
+    headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=86400"),
+    );
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(
+        CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; sandbox"),
+    );
+    response
+}
+
 /// Control Panel branding metadata shared with every Inertia page as `props.brand`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SharedBrand {
     /// Display name shown in the Control Panel header and navigation.
     pub name: String,
+    /// Optional custom brand logo SVG override (`None` displays Stoke's robin logo when name is `"Stoke"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logo_svg: Option<String>,
     /// Primary brand accent hex color (`#RGB` or `#RRGGBB`).
     pub accent_hex: String,
     /// URL mount prefix for Control Panel routes (e.g., `"/cp"`).
@@ -42,6 +73,7 @@ impl From<&BrandConfig> for SharedBrand {
     fn from(brand: &BrandConfig) -> Self {
         Self {
             name: brand.name.clone(),
+            logo_svg: brand.logo_svg.clone(),
             accent_hex: brand.accent_hex.clone(),
             cp_prefix: brand.cp_prefix.clone(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
