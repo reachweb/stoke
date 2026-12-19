@@ -62,7 +62,7 @@ fn build_workflows_workspace() -> TempDir {
         r##"
 brand:
   name: Stoke
-  accent_hex: "#C84E1D"
+  accent_hex: "#1B1B1F"
   cp_prefix: /cp
 sites:
   - handle: default

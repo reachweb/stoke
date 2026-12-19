@@ -117,6 +117,19 @@ describe('T4.1 Three-Layer Design Tokens & WCAG AA Contrast', () => {
         // Light published emerald and dark published emerald
         expect(contrastRatio(resolveCssHex(css, ':root', '--status-published'), lightSurface)).toBeGreaterThanOrEqual(4.5);
         expect(contrastRatio(resolveCssHex(css, '.dark', '--status-published'), darkSurface)).toBeGreaterThanOrEqual(4.5);
+
+        // Ink on Coral signal and white on crimson danger-fill in light and dark modes
+        const lightSignal = resolveCssHex(css, ':root', '--signal');
+        const darkSignal = resolveCssHex(css, '.dark', '--signal');
+        const onSignal = resolveCssHex(css, ':root', '--fg-on-signal');
+        expect(contrastRatio(lightSignal, onSignal)).toBeGreaterThanOrEqual(4.5);
+        expect(contrastRatio(darkSignal, onSignal)).toBeGreaterThanOrEqual(4.5);
+
+        const lightDangerFill = resolveCssHex(css, ':root', '--status-danger-fill');
+        const darkDangerFill = resolveCssHex(css, '.dark', '--status-danger-fill');
+        const onDanger = resolveCssHex(css, ':root', '--fg-on-danger');
+        expect(contrastRatio(lightDangerFill, onDanger)).toBeGreaterThanOrEqual(4.5);
+        expect(contrastRatio(darkDangerFill, onDanger)).toBeGreaterThanOrEqual(4.5);
     });
 
     it('contains zero hardcoded hex colors in CP components, layouts, and pages', () => {
@@ -173,16 +186,45 @@ describe('T4.1 useTheme & Brand Accent Validation', () => {
     it('strictly validates brand accent hex and rejects CSS injection strings', () => {
         expect(isValidHexColor('#0F766E')).toBe(true);
         expect(isValidHexColor('#abc')).toBe(true);
-        expect(isValidHexColor('#C84E1D; } </style><script>alert(1)</script>')).toBe(false);
+        expect(isValidHexColor('#1B1B1F; } </style><script>alert(1)</script>')).toBe(false);
         expect(isValidHexColor('rgb(1,2,3)')).toBe(false);
-        expect(resolveBrandAccentTokens('#C84E1D')).toBeNull();
+        expect(resolveBrandAccentTokens('#1B1B1F')).toBeNull();
+        expect(resolveBrandAccentTokens('#1b1b1f')).toBeNull();
 
         applyBrandAccent('#0F766E');
         expect(document.documentElement.style.getPropertyValue('--accent-primary')).toBe('#0F766E');
         expect(document.documentElement.style.getPropertyValue('--fg-on-accent')).toBe('#FFFFFF');
+        expect(document.documentElement.style.getPropertyValue('--signal')).toBe('#0F766E');
+        expect(document.documentElement.style.getPropertyValue('--signal-strong')).toBe('#0F766E');
+        expect(document.documentElement.style.getPropertyValue('--fg-on-signal')).toBe('#FFFFFF');
+        expect(document.documentElement.style.getPropertyValue('--border-accent-soft')).toBe(
+            'rgb(15 118 110 / 0.35)',
+        );
+        expect(document.documentElement.style.getPropertyValue('--bg-row-selected')).toBe(
+            'rgb(15 118 110 / 0.08)',
+        );
 
-        // Malicious or default values clear custom overrides cleanly
+        // Bright custom accents use dark foreground on both buttons and signal fills
+        applyBrandAccent('#FBBF24');
+        expect(document.documentElement.style.getPropertyValue('--fg-on-accent')).toBe(
+            'var(--p-obsidian-950)',
+        );
+        expect(document.documentElement.style.getPropertyValue('--fg-on-signal')).toBe(
+            'var(--p-obsidian-950)',
+        );
+
+        // Malicious or default values clear all custom overrides cleanly
         applyBrandAccent('#0F766E; background: red');
         expect(document.documentElement.style.getPropertyValue('--accent-primary')).toBe('');
+        expect(document.documentElement.style.getPropertyValue('--signal')).toBe('');
+        expect(document.documentElement.style.getPropertyValue('--signal-strong')).toBe('');
+        expect(document.documentElement.style.getPropertyValue('--fg-on-signal')).toBe('');
+        expect(document.documentElement.style.getPropertyValue('--border-accent-soft')).toBe('');
+        expect(document.documentElement.style.getPropertyValue('--bg-row-selected')).toBe('');
+
+        applyBrandAccent('#0F766E');
+        applyBrandAccent('#1B1B1F');
+        expect(document.documentElement.style.getPropertyValue('--accent-primary')).toBe('');
+        expect(document.documentElement.style.getPropertyValue('--signal')).toBe('');
     });
 });

@@ -128,7 +128,7 @@ fn cp_smoke_app() -> Application {
 fn custom_brand_cp_app() -> Application {
     let mut config = StokeConfig::default();
     config.brand.name = "Atelier CMS".to_owned();
-    config.brand.accent_hex = "#A63D14".to_owned();
+    config.brand.accent_hex = "#0F766E".to_owned();
     config.brand.cp_prefix = "/studio".to_owned();
 
     Application::configure()
@@ -224,7 +224,7 @@ async fn cp_initial_html_visit_renders_inertia_v3_root_view_and_built_vite_asset
     let page = response.assert_inertia();
     page.component("Dashboard")
         .equals("brand.name", "Stoke")
-        .equals("brand.accentHex", "#C84E1D")
+        .equals("brand.accentHex", "#1B1B1F")
         .equals("brand.cpPrefix", "/cp")
         .equals("version", stoke_core::VERSION)
         .equals("environment", "testing");
@@ -264,7 +264,7 @@ async fn cp_inertia_json_visit_returns_dashboard_component_and_shared_brand(app:
     let payload: Value = response.json();
     assert_eq!(payload["component"], "Dashboard");
     assert_eq!(payload["props"]["brand"]["name"], "Stoke");
-    assert_eq!(payload["props"]["brand"]["accentHex"], "#C84E1D");
+    assert_eq!(payload["props"]["brand"]["accentHex"], "#1B1B1F");
     assert_eq!(payload["props"]["brand"]["cpPrefix"], "/cp");
     assert_eq!(payload["version"], expected_version);
 
@@ -361,13 +361,18 @@ async fn handle_inertia_requests_shares_custom_stoke_config_brand(app: Applicati
         .assert_inertia()
         .component("Dashboard")
         .equals("brand.name", "Atelier CMS")
-        .equals("brand.accentHex", "#A63D14")
+        .equals("brand.accentHex", "#0F766E")
         .equals("brand.cpPrefix", "/studio");
 
     let html = response.text();
     assert!(
         html.contains(r#"<style id="stoke-brand-accent">"#)
-            && html.contains("--accent-primary:#A63D14;"),
+            && html.contains("--accent-primary:#0F766E;")
+            && html.contains("--signal:#0F766E;")
+            && html.contains("--signal-strong:#0F766E;")
+            && html.contains("--fg-on-signal:#FFFFFF;")
+            && html.contains("--border-accent-soft:rgb(15 118 110 / 0.35);")
+            && html.contains("--bg-row-selected:rgb(15 118 110 / 0.08);"),
         "custom brand accent must inject first-byte <style id=\"stoke-brand-accent\"> override"
     );
 
@@ -377,7 +382,8 @@ async fn handle_inertia_requests_shares_custom_stoke_config_brand(app: Applicati
     let csp_html = csp_response.text();
     assert!(
         csp_html.contains(r#"<style id="stoke-brand-accent" nonce="brand-csp-nonce-456">"#)
-            && csp_html.contains("--accent-primary:#A63D14;"),
+            && csp_html.contains("--accent-primary:#0F766E;")
+            && csp_html.contains("--signal:#0F766E;"),
         "custom brand accent <style> tag must carry active CSP nonce, got:\n{csp_html}"
     );
 }

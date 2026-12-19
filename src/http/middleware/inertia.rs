@@ -10,10 +10,10 @@ use laravel::view::Html;
 pub use crate::http::handlers::cp::shared::SharedBrand;
 use crate::http::handlers::cp::shared::build_shared_props;
 
-/// Default Stoke Ember light-mode RGB (`#C84E1D`). When `brand.accent_hex` matches this value,
-/// we omit inline CSS overrides so `resources/css/app.css`'s calibrated light (`#C84E1D`) and
-/// dark (`#F07542`) ember tokens remain active.
-const DEFAULT_ACCENT_RGB: (u8, u8, u8) = (200, 78, 29);
+/// Default Stoke Ink light-mode RGB (`#1B1B1F`). When `brand.accent_hex` matches this value,
+/// we omit inline CSS overrides so `resources/css/app.css`'s calibrated light (`#1B1B1F` Ink +
+/// `#FF5A4D` Coral) and dark (`#F5F5F6` Bone + `#FF6F62` Coral) tokens remain active.
+const DEFAULT_ACCENT_RGB: (u8, u8, u8) = (27, 27, 31);
 
 /// Strictly parses a `#RGB` or `#RRGGBB` CSS hex color into `(r, g, b)` bytes.
 ///
@@ -67,7 +67,7 @@ fn scale_channel(channel: u8, factor: f64) -> u8 {
 /// Builds a server-side first-byte CSS custom property override block for a custom white-label
 /// `brand.accent_hex`, validated strictly via [`parse_strict_hex_rgb`].
 ///
-/// Returns `None` if `accent_hex` is invalid or matches the default Stoke Ember (`#C84E1D`).
+/// Returns `None` if `accent_hex` is invalid or matches the default Stoke Ink (`#1B1B1F`).
 /// Every byte emitted in the returned CSS is formatted exclusively from parsed `u8` RGB channels.
 #[must_use]
 pub fn build_brand_accent_css(accent_hex: &str) -> Option<String> {
@@ -82,15 +82,26 @@ pub fn build_brand_accent_css(accent_hex: &str) -> Option<String> {
 
     let lum = relative_luminance(r, g, b);
     let white_contrast = (1.0 + 0.05) / (lum + 0.05);
-    let dark_contrast = (lum + 0.05) / (0.0033 + 0.05);
+    let dark_contrast = (lum + 0.05) / (0.0041 + 0.05);
     let on_accent = if white_contrast >= dark_contrast {
         "#FFFFFF"
     } else {
-        "#0C0C0E"
+        "#0D0D0F"
     };
 
     Some(format!(
-        ":root,.dark{{--accent-primary:#{r:02X}{g:02X}{b:02X};--accent-primary-hover:#{hr:02X}{hg:02X}{hb:02X};--accent-soft:rgb({r} {g} {b} / 0.12);--border-focus:#{r:02X}{g:02X}{b:02X};--fg-on-accent:{on_accent};}}"
+        ":root,.dark{{\
+         --accent-primary:#{r:02X}{g:02X}{b:02X};\
+         --accent-primary-hover:#{hr:02X}{hg:02X}{hb:02X};\
+         --accent-soft:rgb({r} {g} {b} / 0.12);\
+         --border-accent-soft:rgb({r} {g} {b} / 0.35);\
+         --bg-row-selected:rgb({r} {g} {b} / 0.08);\
+         --border-focus:#{r:02X}{g:02X}{b:02X};\
+         --fg-on-accent:{on_accent};\
+         --signal:#{r:02X}{g:02X}{b:02X};\
+         --signal-strong:#{r:02X}{g:02X}{b:02X};\
+         --fg-on-signal:{on_accent};\
+         }}"
     ))
 }
 
@@ -142,7 +153,7 @@ mod tests {
 
     #[test]
     fn parse_strict_hex_rgb_accepts_valid_3_and_6_digit_hex_and_rejects_injections() {
-        assert_eq!(parse_strict_hex_rgb("#C84E1D"), Some((200, 78, 29)));
+        assert_eq!(parse_strict_hex_rgb("#1B1B1F"), Some((27, 27, 31)));
         assert_eq!(parse_strict_hex_rgb(" #0f766e "), Some((15, 118, 110)));
         assert_eq!(parse_strict_hex_rgb("#abc"), Some((170, 187, 204)));
 
@@ -152,9 +163,9 @@ mod tests {
             "red",
             "#12345",
             "#1234567",
-            "#C84E1D; } </style><script>alert(1)</script>",
+            "#1B1B1F; } </style><script>alert(1)</script>",
             "expression(alert(1))",
-            "rgb(200, 78, 29)",
+            "rgb(27, 27, 31)",
             "#GGGGGG",
             "#123\n}",
         ] {
@@ -169,17 +180,23 @@ mod tests {
 
     #[test]
     fn build_brand_accent_css_skips_default_and_formats_custom_colors_safely() {
-        assert_eq!(build_brand_accent_css("#C84E1D"), None);
-        assert_eq!(build_brand_accent_css("#c84e1d"), None);
+        assert_eq!(build_brand_accent_css("#1B1B1F"), None);
+        assert_eq!(build_brand_accent_css("#1b1b1f"), None);
 
         let dark_accent_css = build_brand_accent_css("#0F766E").expect("custom accent CSS");
         assert!(dark_accent_css.contains("--accent-primary:#0F766E;"));
         assert!(dark_accent_css.contains("--border-focus:#0F766E;"));
         assert!(dark_accent_css.contains("--fg-on-accent:#FFFFFF;"));
+        assert!(dark_accent_css.contains("--signal:#0F766E;"));
+        assert!(dark_accent_css.contains("--signal-strong:#0F766E;"));
+        assert!(dark_accent_css.contains("--fg-on-signal:#FFFFFF;"));
+        assert!(dark_accent_css.contains("--border-accent-soft:rgb(15 118 110 / 0.35);"));
+        assert!(dark_accent_css.contains("--bg-row-selected:rgb(15 118 110 / 0.08);"));
         assert!(!dark_accent_css.contains('<'));
 
         let bright_accent_css = build_brand_accent_css("#FBBF24").expect("bright accent CSS");
         assert!(bright_accent_css.contains("--accent-primary:#FBBF24;"));
-        assert!(bright_accent_css.contains("--fg-on-accent:#0C0C0E;"));
+        assert!(bright_accent_css.contains("--fg-on-accent:#0D0D0F;"));
+        assert!(bright_accent_css.contains("--fg-on-signal:#0D0D0F;"));
     }
 }

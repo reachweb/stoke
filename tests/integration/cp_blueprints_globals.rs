@@ -34,7 +34,7 @@ fn build_workspace() -> TempDir {
         r##"
 brand:
   name: Fieldnotes Studio
-  accent_hex: "#C84E1D"
+  accent_hex: "#1B1B1F"
   cp_prefix: /cp
 sites:
   - handle: default

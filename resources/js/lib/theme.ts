@@ -13,15 +13,20 @@ export interface ResolvedBrandAccent {
     primary: string;
     hover: string;
     soft: string;
+    borderSoft: string;
+    rowSelected: string;
+    signal: string;
+    signalStrong: string;
     onAccent: string;
+    onSignal: string;
 }
 
 const THEME_STORAGE_KEY = 'stoke-theme';
 const DARK_MEDIA_QUERY = '(prefers-color-scheme: dark)';
 const HEX_COLOR_PATTERN = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
-const DEFAULT_ACCENT_RGB: readonly [number, number, number] = [200, 78, 29];
+const DEFAULT_ACCENT_RGB: readonly [number, number, number] = [27, 27, 31];
 const WHITE_LUMINANCE = 1.0;
-const OBSIDIAN_950_LUMINANCE = 0.0033;
+const OBSIDIAN_950_LUMINANCE = 0.0041;
 
 type ThemeListener = () => void;
 
@@ -283,8 +288,8 @@ export function evaluateAccentContrast(hex: string): {
 
 /**
  * Compute derived semantic accent tokens for a custom white-label brand hex color.
- * Returns `null` for invalid strings or the default Stoke Ember (`#C84E1D`) so built-in
- * light/dark tokens remain untouched.
+ * Returns `null` for invalid strings or the default Stoke Ink (`#1B1B1F`) so built-in
+ * light/dark Ink and Coral tokens remain untouched.
  */
 export function resolveBrandAccentTokens(accentHex?: string | null): ResolvedBrandAccent | null {
     if (!isValidHexColor(accentHex)) {
@@ -303,26 +308,43 @@ export function resolveBrandAccentTokens(accentHex?: string | null): ResolvedBra
     const primary = formatHexRgb(r, g, b);
     const hover = formatHexRgb(r * 0.85, g * 0.85, b * 0.85);
     const soft = `rgb(${r} ${g} ${b} / 0.12)`;
+    const borderSoft = `rgb(${r} ${g} ${b} / 0.35)`;
+    const rowSelected = `rgb(${r} ${g} ${b} / 0.08)`;
 
     const accentLuminance = relativeLuminance(r, g, b);
     const whiteContrast = (WHITE_LUMINANCE + 0.05) / (accentLuminance + 0.05);
     const darkContrast = (accentLuminance + 0.05) / (OBSIDIAN_950_LUMINANCE + 0.05);
     const onAccent = whiteContrast >= darkContrast ? '#FFFFFF' : 'var(--p-obsidian-950)';
 
-    return { primary, hover, soft, onAccent };
+    return {
+        primary,
+        hover,
+        soft,
+        borderSoft,
+        rowSelected,
+        signal: primary,
+        signalStrong: primary,
+        onAccent,
+        onSignal: onAccent,
+    };
 }
 
 function clearCustomBrandAccent(style: CSSStyleDeclaration): void {
     style.removeProperty('--accent-primary');
     style.removeProperty('--accent-primary-hover');
     style.removeProperty('--accent-soft');
+    style.removeProperty('--border-accent-soft');
+    style.removeProperty('--bg-row-selected');
     style.removeProperty('--border-focus');
     style.removeProperty('--fg-on-accent');
+    style.removeProperty('--signal');
+    style.removeProperty('--signal-strong');
+    style.removeProperty('--fg-on-signal');
 }
 
 /**
- * Strictly validate a custom brand accent hex string and apply semantic accent CSS custom
- * properties with a WCAG-compliant on-accent foreground token when customized from the default.
+ * Strictly validate a custom brand accent hex string and apply semantic accent and signal CSS
+ * custom properties with WCAG-compliant foreground tokens when customized from the default.
  */
 export function applyBrandAccent(accentHex?: string): void {
     if (typeof document === 'undefined') {
@@ -334,12 +356,18 @@ export function applyBrandAccent(accentHex?: string): void {
 
     if (!resolved) {
         clearCustomBrandAccent(rootStyle);
+        document.getElementById('stoke-brand-accent')?.remove();
         return;
     }
 
     rootStyle.setProperty('--accent-primary', resolved.primary);
     rootStyle.setProperty('--accent-primary-hover', resolved.hover);
     rootStyle.setProperty('--accent-soft', resolved.soft);
+    rootStyle.setProperty('--border-accent-soft', resolved.borderSoft);
+    rootStyle.setProperty('--bg-row-selected', resolved.rowSelected);
     rootStyle.setProperty('--border-focus', resolved.primary);
     rootStyle.setProperty('--fg-on-accent', resolved.onAccent);
+    rootStyle.setProperty('--signal', resolved.signal);
+    rootStyle.setProperty('--signal-strong', resolved.signalStrong);
+    rootStyle.setProperty('--fg-on-signal', resolved.onSignal);
 }

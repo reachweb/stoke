@@ -16,9 +16,9 @@ function computeContrastBadge(hex: string): { ratio: string; grade: 'AAA' | 'AA'
     if (!isValidHexColor(sixOrThree)) return null;
     const [r, g, b] = parseHexRgb(sixOrThree);
     const lum = relativeLuminance(r, g, b);
-    // Evaluate best contrast against standard white (luminance 1.0) vs obsidian (luminance 0.0033).
+    // Evaluate best contrast against standard white (luminance 1.0) vs obsidian-950 (luminance 0.0041).
     const onWhite = (1.0 + 0.05) / (lum + 0.05);
-    const onDark = (lum + 0.05) / (0.0033 + 0.05);
+    const onDark = (lum + 0.05) / (0.0041 + 0.05);
     const best = Math.max(onWhite, onDark);
     const grade = best >= 7 ? 'AAA' : best >= 4.5 ? 'AA' : 'Low';
     return { ratio: `${best.toFixed(1)}:1`, grade };

@@ -35,7 +35,7 @@ const mockToastError = vi.fn();
 const mockToastSuccess = vi.fn();
 
 const sharedProps: SharedPageProps = {
-    brand: { name: 'Stoke', accentHex: '#C84E1D', cpPrefix: '/cp', version: '0.1.0' },
+    brand: { name: 'Stoke', accentHex: '#1B1B1F', cpPrefix: '/cp', version: '0.1.0' },
     auth: {
         user: {
             id: 1,

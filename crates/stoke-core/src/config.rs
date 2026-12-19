@@ -190,7 +190,7 @@ impl Default for BrandConfig {
         Self {
             name: "Stoke".to_string(),
             logo_svg: None,
-            accent_hex: "#C84E1D".to_string(),
+            accent_hex: "#1B1B1F".to_string(),
             cp_prefix: "/cp".to_string(),
         }
     }
@@ -1422,7 +1422,7 @@ mod tests {
         assert_eq!(from_braces, expected);
 
         assert_eq!(expected.brand.name, "Stoke");
-        assert_eq!(expected.brand.accent_hex, "#C84E1D");
+        assert_eq!(expected.brand.accent_hex, "#1B1B1F");
         assert_eq!(expected.brand.cp_prefix, "/cp");
         assert_eq!(expected.default_site().map(|s| s.handle.as_str()), Some("default"));
         assert_eq!(expected.storage.default_disk, "public");
@@ -1459,7 +1459,7 @@ mod tests {
             .expect("repo config/stoke.yaml must parse and validate cleanly");
 
         assert_eq!(config.brand.name, "Stoke");
-        assert_eq!(config.brand.accent_hex, "#C84E1D");
+        assert_eq!(config.brand.accent_hex, "#1B1B1F");
         assert_eq!(config.brand.cp_prefix, "/cp");
         assert_eq!(config.sites.len(), 1);
         assert_eq!(config.default_site().unwrap().handle, "default");

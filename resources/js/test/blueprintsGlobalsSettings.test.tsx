@@ -47,7 +47,7 @@ vi.mock('@inertiajs/react', () => ({
 const sharedBase: SharedPageProps = {
     brand: {
         name: 'Fieldnotes Studio',
-        accentHex: '#C84E1D',
+        accentHex: '#1B1B1F',
         cpPrefix: '/cp',
     },
     auth: {
@@ -432,9 +432,9 @@ describe('Globals/Edit & Settings/Index (T4.11)', () => {
         const settingsPayload: SettingsIndexPayload = {
             brand: {
                 name: 'Fieldnotes Studio',
-                accentHex: '#C84E1D',
+                accentHex: '#1B1B1F',
                 cpPrefix: '/cp',
-                accentPresets: ['#C84E1D', '#1D4ED8'],
+                accentPresets: ['#1B1B1F', '#1D4ED8'],
             },
             sites: [
                 {
@@ -553,7 +553,7 @@ describe('Globals/Edit & Settings/Index (T4.11)', () => {
             </TooltipProvider>,
         );
 
-        // Live WCAG AA badge renders for Ember #C84E1D
+        // Live WCAG AA badge renders for Ink #1B1B1F
         expect(screen.getByTestId('accent-contrast-badge')).toHaveTextContent('WCAG AA pass');
 
         // Trigger on-demand ProjectValidator

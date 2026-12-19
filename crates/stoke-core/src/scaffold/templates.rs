@@ -234,7 +234,7 @@ fn render_stoke_config(quoted_name: &str) -> String {
     format!(
         r##"brand:
   name: {quoted_name}
-  accent_hex: "#C84E1D"
+  accent_hex: "#1B1B1F"
   cp_prefix: /cp
 sites:
   - handle: default
@@ -888,7 +888,7 @@ const BASE_LAYOUT_HTML: &str = r#"<!doctype html>
   <meta name="viewport" content="width=device-width, initial-scale=1">
   {{ seo_head() }}
   <style>
-    :root { --bg: #FAFAF9; --surface: #FFFFFF; --ink: #1C1917; --muted: #57534E; --border: #E7E5E0; --accent: #C84E1D; }
+    :root { --bg: #FAFAFB; --surface: #FFFFFF; --ink: #1B1B1F; --muted: #56565F; --border: #E4E4E8; --accent: #1B1B1F; }
     * { box-sizing: border-box; }
     body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--ink); line-height: 1.65; }
     a { color: var(--accent); text-underline-offset: 3px; }

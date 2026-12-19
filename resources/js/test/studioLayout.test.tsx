@@ -29,7 +29,7 @@ function buildMockSharedProps(): SharedPageProps {
     return {
         brand: {
             name: 'Stoke',
-            accentHex: '#C84E1D',
+            accentHex: '#1B1B1F',
             cpPrefix: '/cp',
             version: '0.1.0',
         },
