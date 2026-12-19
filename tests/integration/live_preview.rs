@@ -656,6 +656,17 @@ async fn live_preview_preserves_stale_working_html_on_template_error_and_recover
         );
         assert!(fresh_resp.text().contains("Recovered Live Preview Title"));
 
+        // Oversized draft payload (> 2 MiB) is rejected with 413 Payload Too Large before deserialization.
+        let oversized = "x".repeat(2 * 1024 * 1024 + 1024);
+        let too_large_resp = app
+            .post(format!("/cp/preview/{token}"))
+            .with_cookies_from(&session)
+            .header("x-csrf-token", &csrf)
+            .header("accept", "application/json")
+            .json(json!({ "data": { "title": oversized } }))
+            .await;
+        too_large_resp.assert_status(413);
+
         Ok(())
     })
     .await

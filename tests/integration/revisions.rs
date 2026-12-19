@@ -22,7 +22,7 @@ use std::fs;
 use std::path::Path;
 
 use app::events::EntrySaved;
-use app::models::{AuditLog, Revision, Role, User};
+use app::models::{AuditLog, DraftAutosave, Revision, Role, User};
 use app::state::AppState;
 use laravel::Application;
 use laravel::broadcast;
@@ -565,6 +565,38 @@ async fn revisions_enforce_rbac_publish_gate_and_cross_entry_idor_protection() -
         .json(json!({}))
         .await
         .assert_not_found();
+
+        // 4. Deleting an entry purges any provisional `draft_autosaves` rows for that entry.
+        app.put(format!("/cp/entries/{ARTICLE_B_ID}/autosave"))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({
+                "slug": "draft-b",
+                "data": { "title": "Autosave To Clean Up On Delete" }
+            }))
+            .await
+            .assert_ok();
+        let before_delete = DraftAutosave::query()
+            .filter(DraftAutosave::entry_id.eq(ARTICLE_B_ID))
+            .first()
+            .await?;
+        assert!(before_delete.is_some());
+
+        app.delete(format!("/cp/collections/articles/entries/{ARTICLE_B_ID}"))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "force": true }))
+            .await
+            .assert_ok();
+
+        let after_delete = DraftAutosave::query()
+            .filter(DraftAutosave::entry_id.eq(ARTICLE_B_ID))
+            .first()
+            .await?;
+        assert!(
+            after_delete.is_none(),
+            "deleting an entry must remove orphaned draft_autosaves rows"
+        );
 
         Ok(())
     })

@@ -34,6 +34,7 @@ async fn all_migrations_execute_cleanly_on_sqlite(_app: Application) -> laravel:
         "audit_logs",
         "editorial_reviews",
         "revisions",
+        "draft_autosaves",
         "content_fts",
     ];
 
@@ -102,6 +103,9 @@ async fn all_migrations_execute_cleanly_on_sqlite(_app: Application) -> laravel:
         "revisions_entry_id_created_at_index",
         "revisions_entry_id_content_hash_index",
         "revisions_author_id_index",
+        "draft_autosaves_entry_id_user_id_unique",
+        "draft_autosaves_collection_site_index",
+        "draft_autosaves_user_id_index",
     ] {
         assert!(
             index_names.iter().any(|name| name == expected_index),

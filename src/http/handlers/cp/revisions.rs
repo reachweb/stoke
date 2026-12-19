@@ -302,18 +302,29 @@ pub(crate) async fn delete_user_autosave(entry_id: &str, user_id: i64) -> bool {
     row.delete().await.is_ok()
 }
 
+/// Removes all provisional auto-save rows across all users when an entry is permanently deleted.
+pub(crate) async fn delete_all_autosaves_for_entry(entry_id: &str) {
+    let _ = db::query!("DELETE FROM draft_autosaves WHERE entry_id = {entry_id}")
+        .delete()
+        .await;
+}
+
 /// Loads the total immutable snapshot count and the current user's active provisional auto-save
 /// (if any) for initializing `Entries/Edit.tsx`.
 pub(crate) async fn load_entry_revision_summary(
     entry_id: &str,
+    collection: &str,
+    site: &str,
     user_id: i64,
 ) -> (usize, Option<ProvisionalAutosaveDto>) {
-    let count: i64 = db::query!("SELECT COUNT(*) FROM revisions WHERE entry_id = {entry_id}")
-        .scalar()
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(0);
+    let count: i64 = db::query!(
+        "SELECT COUNT(*) FROM revisions WHERE entry_id = {entry_id} AND collection = {collection} AND site = {site}"
+    )
+    .scalar()
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(0);
     let rev_count = usize::try_from(count.max(0)).unwrap_or(0);
 
     let now = Utc::now();

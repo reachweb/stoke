@@ -342,6 +342,55 @@ describe('T5.2 LivePreviewPane', () => {
         ).toBeInTheDocument();
         expect(screen.getByRole('button', { name: 'Reconnect now' })).toBeInTheDocument();
     });
+
+    it('re-mints a fresh preview session when Try again is clicked after initial boot error', async () => {
+        let attempts = 0;
+        const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+            const url = String(input);
+            if (url.endsWith('/cp/preview/session') && init?.method === 'POST') {
+                attempts += 1;
+                if (attempts === 1) {
+                    return new Response('Server error', { status: 503 });
+                }
+                return new Response(JSON.stringify(makePreviewSession({ version: 1, renderUs: 400 })), {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                });
+            }
+            return new Response('{}', { status: 200 });
+        }) as unknown as typeof fetch;
+
+        render(
+            <TooltipProvider>
+                <LivePreviewPane
+                    collection="articles"
+                    entryId="01JENTRY000000000000000001"
+                    site="default"
+                    blueprint="collections/articles/article"
+                    slug="field-types-every-day"
+                    status="draft"
+                    publishedAt={null}
+                    data={{ title: 'Draft Title' }}
+                    bodyMarkdown=""
+                    isDirty
+                    realtimeStatusOverride="connected"
+                    pollIntervalMs={0}
+                    fetchImpl={fetchMock}
+                />
+            </TooltipProvider>,
+        );
+
+        expect(
+            await screen.findByText('Could not start live preview (HTTP 503).'),
+        ).toBeInTheDocument();
+
+        fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+
+        await waitFor(() => {
+            expect(attempts).toBe(2);
+            expect(screen.getByText('Idiomorph · 400µs')).toBeInTheDocument();
+        });
+    });
 });
 
 // ============================================================================

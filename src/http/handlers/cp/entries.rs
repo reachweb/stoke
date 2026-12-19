@@ -50,8 +50,8 @@ use stoke_media::preset_url;
 use crate::compat::inertia::{FieldError, render_cp, to_invalid_input};
 use crate::events::EntrySaved;
 use crate::http::handlers::cp::revisions::{
-    ProvisionalAutosaveDto, delete_user_autosave, load_entry_revision_summary,
-    record_entry_revision_best_effort,
+    ProvisionalAutosaveDto, delete_all_autosaves_for_entry, delete_user_autosave,
+    load_entry_revision_summary, record_entry_revision_best_effort,
 };
 use crate::http::handlers::cp::shared::{
     ACTIVE_SITE_SESSION_KEY, extract_site_domain, initials_for_name, project_shared_user,
@@ -1732,7 +1732,9 @@ async fn build_editor_payload(
 
     let locales = build_locales_for_entry(state, graph, collection, site, entry_opt, cp_prefix);
     let (revision_count, provisional_autosave) = match entry_opt {
-        Some(entry) => load_entry_revision_summary(&entry.id, user.id).await,
+        Some(entry) => {
+            load_entry_revision_summary(&entry.id, &entry.collection, &entry.site, user.id).await
+        }
         None => (0, None),
     };
 
@@ -2540,6 +2542,7 @@ pub async fn bulk(
                     .delete_entry(&entry.id, None)
                     .await
                     .map_err(|err| std::io::Error::other(err.to_string()))?;
+                delete_all_autosaves_for_entry(&entry.id).await;
                 affected_ids.push(entry.id.clone());
             }
 
@@ -3257,6 +3260,7 @@ pub async fn destroy(
         .delete_entry(&id, payload.expected_etag.as_deref())
         .await
         .map_err(|err| std::io::Error::other(err.to_string()))?;
+    delete_all_autosaves_for_entry(&id).await;
 
     record_cp_audit(
         &user,

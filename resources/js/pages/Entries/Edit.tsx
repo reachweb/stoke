@@ -393,6 +393,11 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
     const bypassLeaveGuardRef = React.useRef(false);
     const autosaveAbortRef = React.useRef<AbortController | null>(null);
     const autosaveSeqRef = React.useRef(0);
+    React.useEffect(() => {
+        return () => {
+            autosaveAbortRef.current?.abort();
+        };
+    }, []);
     const [pendingNavigationUrl, setPendingNavigationUrl] = React.useState<string | null>(null);
     const [savingAndLeaving, setSavingAndLeaving] = React.useState(false);
 
@@ -1757,6 +1762,9 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                                         <span>
                                             {dirtyCount} unsaved{' '}
                                             {dirtyCount === 1 ? 'change' : 'changes'}
+                                            {activeAutosave
+                                                ? ` · Auto-saved ${activeAutosave.updatedRelative}`
+                                                : ''}
                                         </span>
                                     </span>
                                     <button
@@ -1863,7 +1871,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                             originId={watchedOriginId}
                             data={watchedData}
                             bodyMarkdown={watchedBodyMarkdown}
-                            isDirty={isDirty || Boolean(activeAutosave)}
+                            isDirty={isDirty}
                             fallbackUri={entry.uri ?? null}
                             cpPrefix={cpPrefix}
                             onUriChange={setLivePreviewUri}

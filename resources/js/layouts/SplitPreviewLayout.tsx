@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { Group, Panel, Separator, type Layout } from 'react-resizable-panels';
+import { Group, Panel, Separator, useGroupRef, type Layout } from 'react-resizable-panels';
 import { cn } from '@/lib/utils';
 
 const SPLIT_LAYOUT_STORAGE_KEY = 'stoke-split-preview-layout';
@@ -56,6 +56,11 @@ export function SplitPreviewLayout({
     className,
 }: SplitPreviewLayoutProps) {
     const defaultLayout = React.useMemo(() => loadSavedSplitLayout(), []);
+    const groupRef = useGroupRef();
+
+    const handleResetSplit = React.useCallback(() => {
+        groupRef.current?.setLayout({ [EDITOR_PANEL_ID]: 50, [PREVIEW_PANEL_ID]: 50 });
+    }, [groupRef]);
 
     const handleLayoutChanged = React.useCallback((layout: Layout) => {
         if (typeof window === 'undefined') return;
@@ -83,6 +88,7 @@ export function SplitPreviewLayout({
         >
             <Group
                 id="stoke-entry-split-preview"
+                groupRef={groupRef}
                 orientation="horizontal"
                 defaultLayout={defaultLayout}
                 onLayoutChanged={handleLayoutChanged}
@@ -100,6 +106,7 @@ export function SplitPreviewLayout({
                 <Separator
                     id="stoke-split-preview-handle"
                     aria-label="Resize editor and live preview panes"
+                    onDoubleClick={handleResetSplit}
                     className={cn(
                         'group relative z-10 flex w-px shrink-0 cursor-col-resize items-center justify-center bg-border transition-colors',
                         'hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-border-focus',

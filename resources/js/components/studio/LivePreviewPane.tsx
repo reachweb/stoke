@@ -185,10 +185,12 @@ export function LivePreviewPane({
     const [isPushing, setIsPushing] = React.useState(false);
     const [copiedDetails, setCopiedDetails] = React.useState(false);
     const [nowMs, setNowMs] = React.useState<number>(() => Date.now());
+    const [sessionResetCounter, setSessionResetCounter] = React.useState(0);
 
     const iframeRef = React.useRef<HTMLIFrameElement | null>(null);
     const pendingScrollRef = React.useRef<{ x: number; y: number } | null>(null);
     const lastAppliedVersionRef = React.useRef<number>(0);
+    const lastKnownVersionRef = React.useRef<number>(0);
     const lastLoadedUrlRef = React.useRef<string | null>(null);
     const pushSeqRef = React.useRef<number>(0);
     const pushAbortRef = React.useRef<AbortController | null>(null);
@@ -369,7 +371,8 @@ export function LivePreviewPane({
 
                 if (!res.ok) {
                     if (res.status === 403 && mountedRef.current && seq === pushSeqRef.current) {
-                        setBootError('Preview session expired. Refresh to start a new preview.');
+                        sessionTokenRef.current = null;
+                        setBootError('Preview session expired. Try again to start a new preview.');
                     }
                     return;
                 }
@@ -378,6 +381,10 @@ export function LivePreviewPane({
                 if (!mountedRef.current || controller.signal.aborted || seq !== pushSeqRef.current) {
                     return;
                 }
+                if (next.version < lastKnownVersionRef.current) {
+                    return;
+                }
+                lastKnownVersionRef.current = next.version;
 
                 setBootError(null);
                 setSessionState(next);
@@ -403,6 +410,7 @@ export function LivePreviewPane({
     React.useEffect(() => {
         const controller = new AbortController();
         lastAppliedVersionRef.current = 0;
+        lastKnownVersionRef.current = 0;
         lastLoadedUrlRef.current = null;
         sessionTokenRef.current = null;
         sessionPreviewUrlRef.current = null;
@@ -443,6 +451,7 @@ export function LivePreviewPane({
                 }
                 sessionTokenRef.current = created.token;
                 sessionPreviewUrlRef.current = created.previewUrl;
+                lastKnownVersionRef.current = created.version;
                 lastPushedSignatureRef.current = initialSignature;
                 setSessionState(created);
 
@@ -477,7 +486,7 @@ export function LivePreviewPane({
                 }).catch(() => {});
             }
         };
-    }, [collection, doFetch, entryId, normalizedPrefix, site]);
+    }, [collection, doFetch, entryId, normalizedPrefix, sessionResetCounter, site]);
 
     // Debounced (150ms) transient draft pushes whenever form fields change.
     React.useEffect(() => {
@@ -507,6 +516,10 @@ export function LivePreviewPane({
         const privateChannel = echoInstance.private(channelName);
         const handleUpdated = (payload: PreviewUpdatedEventPayload) => {
             if (!mountedRef.current || payload.token !== token) return;
+            // Enforce strict monotonicity so out-of-order Reverb frames never regress state.
+            if (payload.version < lastKnownVersionRef.current) {
+                return;
+            }
             const previewUrl = sessionPreviewUrlRef.current ?? `${normalizedPrefix}/preview/${token}`;
 
             if (payload.hasErrors) {
@@ -518,7 +531,12 @@ export function LivePreviewPane({
                 })
                     .then((r) => (r.ok ? (r.json() as Promise<PreviewSessionState>) : null))
                     .then((meta) => {
-                        if (meta && mountedRef.current) {
+                        if (
+                            meta &&
+                            mountedRef.current &&
+                            meta.version >= lastKnownVersionRef.current
+                        ) {
+                            lastKnownVersionRef.current = meta.version;
                             setSessionState(meta);
                         }
                     })
@@ -526,11 +544,12 @@ export function LivePreviewPane({
                 return;
             }
 
+            lastKnownVersionRef.current = payload.version;
             setSessionState((prev) =>
-                prev
+                prev && payload.version >= prev.version
                     ? {
                           ...prev,
-                          version: Math.max(prev.version, payload.version),
+                          version: payload.version,
                           renderUs: payload.renderUs,
                           hasErrors: false,
                           hasRenderError: false,
@@ -563,16 +582,23 @@ export function LivePreviewPane({
             return undefined;
         }
 
+        let activePollController: AbortController | null = null;
         const pollSnapshot = async () => {
+            activePollController?.abort();
+            const controller = new AbortController();
+            activePollController = controller;
             try {
                 const res = await doFetch(`${previewUrl}?format=json`, {
                     method: 'GET',
                     credentials: 'same-origin',
                     headers: { Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+                    signal: controller.signal,
                 });
                 if (!res.ok) return;
                 const latest = (await res.json()) as PreviewSessionState;
-                if (!mountedRef.current) return;
+                if (!mountedRef.current || controller.signal.aborted) return;
+                if (latest.version < lastKnownVersionRef.current) return;
+                lastKnownVersionRef.current = latest.version;
                 setSessionState(latest);
                 if (
                     !latest.hasRenderError &&
@@ -582,7 +608,7 @@ export function LivePreviewPane({
                     void applyHtmlVersion(latest.previewUrl, latest.version);
                 }
             } catch {
-                // Ignore transient poll errors; next tick retries.
+                // Ignore transient poll/abort errors; next tick retries.
             }
         };
 
@@ -590,7 +616,10 @@ export function LivePreviewPane({
             void pollSnapshot();
         }, pollIntervalMs);
 
-        return () => window.clearInterval(timer);
+        return () => {
+            window.clearInterval(timer);
+            activePollController?.abort();
+        };
     }, [applyHtmlVersion, doFetch, pollIntervalMs, sessionState?.previewUrl, sessionState?.token, shouldPoll]);
 
     const handleIframeLoad = React.useCallback(() => {
@@ -925,7 +954,13 @@ export function LivePreviewPane({
                             type="button"
                             variant="secondary"
                             size="sm"
-                            onClick={() => void pushDraftToSession({ retry: true, forceHtml: true })}
+                            onClick={() => {
+                                if (!sessionTokenRef.current) {
+                                    setSessionResetCounter((c) => c + 1);
+                                } else {
+                                    void pushDraftToSession({ retry: true, forceHtml: true });
+                                }
+                            }}
                         >
                             Try again
                         </Button>

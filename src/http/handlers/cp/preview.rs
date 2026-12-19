@@ -43,10 +43,11 @@ use stoke_templates::{
     TemplateError, entry_template_candidates_in_graph,
 };
 
+use crate::compat::inertia::{FieldError, to_invalid_input};
 use crate::events::PreviewUpdated;
 use crate::http::handlers::cp::entries::{
     json_map_to_field_values, json_no_store, load_user_roles, not_found_response, parse_query_map,
-    read_json_payload, resolve_site, roles_allow_any, wants_json_api,
+    resolve_site, roles_allow_any, wants_json_api,
 };
 use crate::http::handlers::cp::shared::extract_site_domain;
 use crate::models::User;
@@ -55,6 +56,9 @@ use crate::services::preview_store::{
     RecordPreviewSuccess, compute_layout_signature,
 };
 use crate::state::{AppState, hash_preview_session_id, is_valid_preview_channel_token};
+
+/// Maximum JSON request body accepted on Live Preview endpoints (2 MiB).
+const MAX_PREVIEW_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 
 /// Collection permissions granting read/authoring access to Live Preview for a collection.
 const PREVIEW_ACCESS_PERMISSIONS: &[&str] = &[
@@ -218,7 +222,10 @@ pub async fn create_session(
     mut request: Request,
 ) -> laravel::Result<Response> {
     let cp_prefix = state.config.brand.cp_prefix.trim_end_matches('/');
-    let payload: CreatePreviewSessionPayload = read_json_payload(&mut request).await?;
+    let payload: CreatePreviewSessionPayload = match read_bounded_preview_json(&mut request).await? {
+        Ok(parsed) => parsed,
+        Err(too_large) => return Ok(too_large),
+    };
     let collection_handle = payload.collection.trim().to_owned();
 
     let base_graph = state.content_store.load();
@@ -387,7 +394,10 @@ pub async fn render_draft(
         )));
     }
 
-    let payload: RenderDraftPreviewPayload = read_json_payload(&mut request).await?;
+    let payload: RenderDraftPreviewPayload = match read_bounded_preview_json(&mut request).await? {
+        Ok(parsed) => parsed,
+        Err(too_large) => return Ok(too_large),
+    };
 
     // Reject attempts to pivot an existing token across collections or sites.
     if let Some(ref req_col) = payload.collection
@@ -693,6 +703,32 @@ struct RenderSnapshotArgs<'a> {
     warnings: Vec<PreviewWarning>,
     is_unsaved_overlay: bool,
     now: DateTime<Utc>,
+}
+
+async fn read_bounded_preview_json<T: for<'de> Deserialize<'de>>(
+    request: &mut Request,
+) -> laravel::Result<Result<T, Response>> {
+    request.load_input().await?;
+    let bytes = request.content().map(|b| b.as_ref()).unwrap_or(&[]);
+    if bytes.len() > MAX_PREVIEW_REQUEST_BYTES {
+        return Ok(Err(json_no_store(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            json!({
+                "error": "payload_too_large",
+                "message": "Live preview payload exceeds the 2 MiB safety limit.",
+            }),
+        )));
+    }
+    let parsed = serde_json::from_slice::<T>(bytes).map_err(|err| {
+        to_invalid_input(
+            &[FieldError::new(
+                "payload",
+                format!("Invalid preview JSON payload: {err}"),
+            )],
+            None,
+        )
+    })?;
+    Ok(Ok(parsed))
 }
 
 fn preview_forbidden_json(message: &str) -> Response {

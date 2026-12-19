@@ -177,6 +177,16 @@ export function RevisionsDrawer({
     const [confirmOpen, setConfirmOpen] = React.useState(false);
     const [restoring, setRestoring] = React.useState(false);
     const [discardingAutosave, setDiscardingAutosave] = React.useState(false);
+    const fetchAbortRef = React.useRef<AbortController | null>(null);
+    const mountedRef = React.useRef(true);
+
+    React.useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+            mountedRef.current = false;
+            fetchAbortRef.current?.abort();
+        };
+    }, []);
 
     const pickDefaultSelection = React.useCallback((res: RevisionsIndexResponse): number | null => {
         if (res.revisions.length === 0) return null;
@@ -188,6 +198,9 @@ export function RevisionsDrawer({
 
     const fetchRevisions = React.useCallback(async () => {
         if (!entryId) return;
+        fetchAbortRef.current?.abort();
+        const controller = new AbortController();
+        fetchAbortRef.current = controller;
         setLoading(true);
         setLoadError(null);
         try {
@@ -200,12 +213,16 @@ export function RevisionsDrawer({
                         Accept: 'application/json',
                         'X-Requested-With': 'XMLHttpRequest',
                     },
+                    signal: controller.signal,
                 },
             );
             if (!res.ok) {
                 throw new Error(`Could not load revisions (HTTP ${res.status}).`);
             }
             const data = (await res.json()) as RevisionsIndexResponse;
+            if (!mountedRef.current || controller.signal.aborted) {
+                return;
+            }
             setPayload(data);
             setSelectedRevId((prev) => {
                 if (prev !== null && data.revisions.some((r) => r.id === prev)) {
@@ -214,16 +231,26 @@ export function RevisionsDrawer({
                 return pickDefaultSelection(data);
             });
         } catch (error) {
+            if (
+                !mountedRef.current ||
+                controller.signal.aborted ||
+                (error as { name?: string })?.name === 'AbortError'
+            ) {
+                return;
+            }
             setLoadError(
                 error instanceof Error ? error.message : 'Unable to load revision history.',
             );
         } finally {
-            setLoading(false);
+            if (mountedRef.current && !controller.signal.aborted) {
+                setLoading(false);
+            }
         }
     }, [doFetch, entryId, normalizedPrefix, pickDefaultSelection]);
 
     React.useEffect(() => {
         if (!open) {
+            fetchAbortRef.current?.abort();
             setConfirmOpen(false);
             return;
         }
@@ -233,6 +260,9 @@ export function RevisionsDrawer({
             return;
         }
         void fetchRevisions();
+        return () => {
+            fetchAbortRef.current?.abort();
+        };
     }, [fetchRevisions, initialResponse, open, pickDefaultSelection]);
 
     const revisions = payload?.revisions ?? [];
