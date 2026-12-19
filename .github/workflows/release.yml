@@ -237,21 +237,28 @@ jobs:
             gh release create "${args[@]}"
           fi
 
-  docker:
-    name: Publish Multi-Arch GHCR Images
+  docker-build:
+    name: Build GHCR Images (${{ matrix.platform }})
     needs:
-      - build
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
+      - frontend
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            platform_slug: amd64
+            os: ubuntu-latest
+          - platform: linux/arm64
+            platform_slug: arm64
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
     permissions:
       contents: read
       packages: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -263,6 +270,97 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Resolve lowercase GHCR repository
+        id: repo
+        run: |
+          echo "image=ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      - name: Extract OCI image labels
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ steps.repo.outputs.image }}
+
+      - name: Build and push runtime (${{ matrix.platform }}) by digest
+        id: build-runtime
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile
+          target: runtime
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ steps.repo.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=docker-release-${{ matrix.platform_slug }}
+          cache-to: type=gha,mode=max,scope=docker-release-${{ matrix.platform_slug }}
+
+      - name: Build and push runtime-distroless (${{ matrix.platform }}) by digest
+        id: build-distroless
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile
+          target: runtime-distroless
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ steps.repo.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=docker-release-${{ matrix.platform_slug }}
+          cache-to: type=gha,mode=max,scope=docker-release-${{ matrix.platform_slug }}
+
+      - name: Export pushed image digests
+        env:
+          PLATFORM_SLUG: ${{ matrix.platform_slug }}
+          RUNTIME_DIGEST: ${{ steps.build-runtime.outputs.digest }}
+          DISTROLESS_DIGEST: ${{ steps.build-distroless.outputs.digest }}
+        run: |
+          mkdir -p digests
+          test -n "$RUNTIME_DIGEST"
+          test -n "$DISTROLESS_DIGEST"
+          printf '%s\n' "$RUNTIME_DIGEST" > "digests/runtime-${PLATFORM_SLUG}.txt"
+          printf '%s\n' "$DISTROLESS_DIGEST" > "digests/distroless-${PLATFORM_SLUG}.txt"
+          cat "digests/runtime-${PLATFORM_SLUG}.txt" "digests/distroless-${PLATFORM_SLUG}.txt"
+
+      - name: Upload image digests
+        uses: actions/upload-artifact@v7
+        with:
+          name: docker-digests-${{ matrix.platform_slug }}
+          path: digests/*.txt
+          retention-days: 1
+          if-no-files-found: error
+
+  docker-merge:
+    name: Publish Multi-Arch GHCR Manifests
+    needs:
+      - build
+      - docker-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download per-arch image digests
+        uses: actions/download-artifact@v8
+        with:
+          pattern: docker-digests-*
+          path: digests
+          merge-multiple: true
+
       - name: Extract Docker metadata (runtime)
         id: meta-runtime
         uses: docker/metadata-action@v6
@@ -273,19 +371,6 @@ jobs:
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-
-      - name: Build and push multi-arch runtime image
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: ./Dockerfile
-          target: runtime
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta-runtime.outputs.tags }}
-          labels: ${{ steps.meta-runtime.outputs.labels }}
-          cache-from: type=gha,scope=docker-release
-          cache-to: type=gha,mode=max,scope=docker-release
 
       - name: Extract Docker metadata (runtime-distroless)
         id: meta-distroless
@@ -299,15 +384,193 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}-distroless
             type=raw,value=distroless,enable=${{ !contains(github.ref_name, '-') }}
 
-      - name: Build and push multi-arch runtime-distroless image
-        uses: docker/build-push-action@v7
+      - name: Create and push multi-arch OCI manifest lists
+        env:
+          RUNTIME_TAGS: ${{ steps.meta-runtime.outputs.tags }}
+          DISTROLESS_TAGS: ${{ steps.meta-distroless.outputs.tags }}
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          VERSION="${RELEASE_TAG#v}"
+
+          publish_manifest() {
+            local prefix="$1"
+            local tags_raw="$2"
+
+            local tag_args=()
+            local first_tag=""
+            while IFS= read -r tag; do
+              if [ -n "$tag" ]; then
+                tag_args+=(-t "$tag")
+                if [ -z "$first_tag" ]; then
+                  first_tag="$tag"
+                fi
+              fi
+            done <<< "$tags_raw"
+
+            local src_args=()
+            for f in digests/"${prefix}"-*.txt; do
+              digest="$(tr -d '[:space:]' < "$f")"
+              src_args+=("${IMAGE}@${digest}")
+            done
+
+            test "${#tag_args[@]}" -gt 0
+            test "${#src_args[@]}" -eq 2
+
+            docker buildx imagetools create \
+              --annotation "index:org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+              --annotation "index:org.opencontainers.image.version=${VERSION}" \
+              --annotation "index:org.opencontainers.image.licenses=MIT" \
+              "${tag_args[@]}" \
+              "${src_args[@]}"
+
+            docker buildx imagetools inspect "$first_tag"
+          }
+
+          publish_manifest "runtime" "$RUNTIME_TAGS"
+          publish_manifest "distroless" "$DISTROLESS_TAGS"
+
+  docker-verify:
+    name: Verify Published GHCR Images (${{ matrix.platform }})
+    needs:
+      - docker-merge
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            expected_arch: amd64
+            os: ubuntu-latest
+          - platform: linux/arm64
+            expected_arch: arm64
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      packages: read
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+      EXPECTED_ARCH: ${{ matrix.expected_arch }}
+    steps:
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
         with:
-          context: .
-          file: ./Dockerfile
-          target: runtime-distroless
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta-distroless.outputs.tags }}
-          labels: ${{ steps.meta-distroless.outputs.labels }}
-          cache-from: type=gha,scope=docker-release
-          cache-to: type=gha,mode=max,scope=docker-release
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull and verify runtime & runtime-distroless end-to-end
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          VERSION="${RELEASE_TAG#v}"
+
+          verify_variant() {
+            local variant="$1"
+            local tag="$2"
+            local uid="$3"
+            local port="$4"
+
+            echo "=== Verifying ${tag} (${variant}, expected arch=${EXPECTED_ARCH}, uid=${uid}) ==="
+            docker pull "$tag"
+            local actual_arch
+            actual_arch="$(docker image inspect "$tag" --format '{{.Architecture}}')"
+            echo "Pulled ${tag} architecture: ${actual_arch}"
+            test "$actual_arch" = "$EXPECTED_ARCH"
+
+            docker run --rm "$tag" --help >/dev/null
+
+            local workdir empty_build cname
+            workdir="$(mktemp -d)"
+            empty_build="$(mktemp -d)"
+            cname="stoke-verify-${variant}"
+            sudo chown -R "${uid}:${uid}" "$workdir"
+
+            local common_env=(
+              -e APP_ENV=production
+              -e APP_DEBUG=false
+              -e "APP_URL=http://127.0.0.1:${port}"
+              -e "APP_KEY=base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+              -e "STOKE_MEDIA_SIGNING_KEY=verify-media-signing-key-32-bytes-minimum"
+              -e DB_CONNECTION=sqlite
+              -e DB_DATABASE=/app/storage/stoke.sqlite
+              -e BROADCAST_CONNECTION=discard
+            )
+
+            docker run --rm "${common_env[@]}" \
+              -v "${workdir}:/work" \
+              "$tag" init --name "Docker Verify" --preset editorial --path /work --force
+
+            docker run --rm "${common_env[@]}" \
+              -v "${workdir}/config:/app/config" \
+              -v "${workdir}/blueprints:/app/blueprints" \
+              -v "${workdir}/fieldsets:/app/fieldsets" \
+              -v "${workdir}/blocks:/app/blocks" \
+              -v "${workdir}/content:/app/content" \
+              -v "${workdir}/templates:/app/templates" \
+              -v "${workdir}/storage:/app/storage" \
+              "$tag" migrate --force
+
+            docker rm -f "$cname" >/dev/null 2>&1 || true
+            docker run -d --name "$cname" "${common_env[@]}" \
+              -p "127.0.0.1:${port}:8000" \
+              -v "${workdir}/config:/app/config" \
+              -v "${workdir}/blueprints:/app/blueprints" \
+              -v "${workdir}/fieldsets:/app/fieldsets" \
+              -v "${workdir}/blocks:/app/blocks" \
+              -v "${workdir}/content:/app/content" \
+              -v "${workdir}/templates:/app/templates" \
+              -v "${workdir}/storage:/app/storage" \
+              -v "${empty_build}:/app/public/build:ro" \
+              "$tag"
+
+            local ready=0
+            for _ in $(seq 1 30); do
+              if curl -fsS "http://127.0.0.1:${port}/up" >/dev/null 2>&1; then
+                ready=1
+                break
+              fi
+              sleep 1
+            done
+            if [ "$ready" -ne 1 ]; then
+              echo "ERROR: ${tag} failed /up readiness check"
+              docker logs "$cname" || true
+              docker rm -f "$cname" >/dev/null 2>&1 || true
+              sudo rm -rf "$workdir" "$empty_build"
+              return 1
+            fi
+
+            local home_html sitemap_xml cp_html asset_path
+            if ! home_html="$(curl -fsS "http://127.0.0.1:${port}/")" \
+              || ! grep -q "Docker Verify" <<< "$home_html" \
+              || ! sitemap_xml="$(curl -fsS "http://127.0.0.1:${port}/sitemap.xml")" \
+              || ! grep -q "<urlset" <<< "$sitemap_xml" \
+              || ! cp_html="$(curl -fsS "http://127.0.0.1:${port}/cp/setup")" \
+              || ! grep -q "/build/assets/" <<< "$cp_html"; then
+              echo "ERROR: HTTP verification failed for ${tag}"
+              docker logs "$cname" || true
+              docker rm -f "$cname" >/dev/null 2>&1 || true
+              sudo rm -rf "$workdir" "$empty_build"
+              return 1
+            fi
+
+            local asset_matches
+            asset_matches="$(grep -oE '/build/assets/[A-Za-z0-9._-]+\.(js|css)' <<< "$cp_html" || true)"
+            IFS= read -r asset_path <<< "$asset_matches"
+            echo "Verified embedded CP asset path: ${asset_path}"
+            if [ -z "$asset_path" ] || ! curl -fsS "http://127.0.0.1:${port}${asset_path}" >/dev/null; then
+              echo "ERROR: Embedded CP asset fetch failed for ${tag} (${asset_path})"
+              docker logs "$cname" || true
+              docker rm -f "$cname" >/dev/null 2>&1 || true
+              sudo rm -rf "$workdir" "$empty_build"
+              return 1
+            fi
+
+            docker rm -f "$cname" >/dev/null 2>&1 || true
+            sudo rm -rf "$workdir" "$empty_build"
+            echo "PASS: ${tag} (${actual_arch}) verified end-to-end!"
+          }
+
+          verify_variant "runtime" "${IMAGE}:${VERSION}" 10001 18081
+          verify_variant "distroless" "${IMAGE}:${VERSION}-distroless" 65532 18082
