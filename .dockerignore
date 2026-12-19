@@ -27,8 +27,7 @@ Thumbs.db
 *.swp
 
 # Docs & research notes not required at compile time
+# (Keep tests/ and benches/ in build context so Cargo validates explicit [[test]]/[[bench]] targets.)
 docs/
-tests/
-benches/
 scripts/
 CMS_IMPLEMENTATION_PLAN.md

@@ -25,7 +25,7 @@ Never commit `.env` or bake secrets into container images. Stoke fails closed ou
 | `DB_CONNECTION` | Yes | `sqlite` (default single-node) or `pgsql` (multi-node). |
 | `DB_DATABASE` / `DATABASE_URL` | Yes | Path to SQLite file (e.g. `/var/lib/stoke/storage/stoke.sqlite`) or Postgres connection URI. |
 | `BROADCAST_CONNECTION` | Optional | `reverb` for split-screen Live Preview, co-editor presence, and `.live()` AI Inbox; `discard` to degrade gracefully to HTTP polling. |
-| `REVERB_APP_ID`, `REVERB_APP_KEY`, `REVERB_APP_SECRET`, `REVERB_HOST`, `REVERB_PORT`, `REVERB_SCHEME` | When `BROADCAST_CONNECTION=reverb` | Reverb WebSocket server credentials and public endpoint. `REVERB_APP_SECRET` and `REVERB_APP_ID` are never sent to browsers. |
+| `REVERB_APP_ID`, `REVERB_APP_KEY`, `REVERB_APP_SECRET`, `REVERB_HOST`, `REVERB_PORT`, `REVERB_SCHEME`, `REVERB_APP_ALLOWED_ORIGINS` | When `BROADCAST_CONNECTION=reverb` | Reverb WebSocket credentials, public endpoint, and allowed browser origins (`reverb:start` defaults `REVERB_APP_ALLOWED_ORIGINS` to `*`, so restrict it to your Control Panel hostname in production). `REVERB_APP_SECRET` and `REVERB_APP_ID` are never sent to browsers. |
 | `STOKE_CACHE_ENABLED` / `STOKE_CACHE_TTL_SECONDS` | Optional | Enable in-memory tag-invalidated static HTML response cache (`true`, default TTL `3600` seconds). |
 | `STOKE_MCP_ENABLED` | Optional | Enable/disable embedded MCP server (`true` / `false`). |
 | `STOKE_MCP_HTTP_PATH` | Optional | Streamable HTTP mount path (default `/mcp`). |
@@ -101,7 +101,8 @@ RestartSec=3
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ReadWritePaths=/srv/stoke/content /srv/stoke/blueprints /srv/stoke/fieldsets /srv/stoke/blocks /srv/stoke/templates /srv/stoke/storage
+ReadWritePaths=/srv/stoke/config /srv/stoke/content /srv/stoke/blueprints /srv/stoke/fieldsets /srv/stoke/blocks /srv/stoke/templates /srv/stoke/storage
+# Omit `/srv/stoke/config` above if you manage `config/stoke.yaml` strictly through Git and want CP Brand/MCP settings read-only.
 
 [Install]
 WantedBy=multi-user.target
@@ -226,13 +227,13 @@ sqlite3 /srv/stoke/storage/stoke.sqlite ".backup '/var/backups/stoke/stoke-$(dat
 ### Multi-Stage Image Targets (`Dockerfile`)
 
 - **`runtime` (default, `debian:bookworm-slim`)**: Runs as non-root `stoke` (UID `10001`), includes `ca-certificates` and `curl` for built-in `/up` `HEALTHCHECK`. Pass `--build-arg INCLUDE_GIT=true` only if you need in-CP Git commits (`git.enabled: true`); note that installing `git` adds roughly 35–40 MB to the runtime image.
-- **`runtime-distroless` (`gcr.io/distroless/cc-debian12:nonroot`)**: Runs as UID `65532` with zero shell or package manager and stays under ~50 MB total (stripped Rust binary + `public/build/` + distroless base). Pair with orchestrator HTTP health probes against `GET /up`.
+- **`runtime-distroless` (`gcr.io/distroless/cc-debian12:nonroot`)**: Runs as UID `65532` with zero shell or package manager, built with `LTO=thin`, `opt-level=s`, and stripped symbols to keep the single-binary + `public/build/` + distroless runtime image compact (typically ~45–60 MB depending on architecture, bundling SQLite, PostgreSQL, S3, SIMD WebP/AVIF, `gix`, and `rmcp`). Pair with orchestrator HTTP health probes against `GET /up`.
 
 ```bash
 # Default slim runtime (with /up HEALTHCHECK)
 docker build -t stoke-cms:latest .
 
-# Ultra-lean distroless runtime (< 50 MB target)
+# Ultra-lean distroless runtime
 docker build --target runtime-distroless -t stoke-cms:distroless .
 ```
 

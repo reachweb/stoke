@@ -826,7 +826,55 @@ pub fn validate_and_prepare_out_dir(
         });
     }
 
-    // Check every existing ancestor component of `out_dir` — `out_dir` itself must NOT be a symlink.
+    // Reject symlinked ancestor components strictly beneath `workspace_root` BEFORE creating any
+    // directories so `--out evil_link/dist --clean` cannot follow a symlink out of the workspace.
+    if let Some(ws_root) = workspace_root {
+        let rel_owned = out_dir
+            .strip_prefix(ws_root)
+            .ok()
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                let canon_ws = fs::canonicalize(ws_root).ok()?;
+                out_dir.strip_prefix(&canon_ws).ok().map(Path::to_path_buf)
+            });
+        if let Some(rel) = rel_owned {
+            let base = if out_dir.starts_with(ws_root) {
+                ws_root.to_path_buf()
+            } else {
+                fs::canonicalize(ws_root).unwrap_or_else(|_| ws_root.to_path_buf())
+            };
+            let mut cursor = base;
+            for comp in rel.components() {
+                if let Component::Normal(seg) = comp {
+                    cursor.push(seg);
+                    if let Ok(meta) = fs::symlink_metadata(&cursor) {
+                        if meta.file_type().is_symlink() {
+                            return Err(StaticExportError::UnsafeOutputDir {
+                                path: raw_display,
+                                reason: format!(
+                                    "output directory path traverses symbolic link '{}'",
+                                    cursor.display()
+                                ),
+                            });
+                        }
+                        if !meta.is_dir() {
+                            return Err(StaticExportError::UnsafeOutputDir {
+                                path: raw_display,
+                                reason: format!(
+                                    "output directory ancestor '{}' exists and is not a directory",
+                                    cursor.display()
+                                ),
+                            });
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Check `out_dir` itself — it must NOT be a symlink or a regular file.
     if let Ok(meta) = fs::symlink_metadata(out_dir) {
         if meta.file_type().is_symlink() {
             return Err(StaticExportError::UnsafeOutputDir {
@@ -842,22 +890,20 @@ pub fn validate_and_prepare_out_dir(
         }
     }
 
-    // Create output directory (if missing) ONLY after confirming it won't overwrite workspace_root.
+    // Resolve nearest existing ancestor before creating any directories so we never create or
+    // clobber directories inside/above `workspace_root`.
     if let Some(ws_root) = workspace_root
         && let Ok(canon_ws) = fs::canonicalize(ws_root)
+        && let Some(candidate) = resolve_candidate_out_path(out_dir)
+        && (candidate == canon_ws || canon_ws.starts_with(&candidate))
     {
-        // Pre-check against already-existing out_dir or normalized join.
-        if let Ok(canon_existing) = fs::canonicalize(out_dir)
-            && (canon_existing == canon_ws || canon_ws.starts_with(&canon_existing))
-        {
-            return Err(StaticExportError::UnsafeOutputDir {
-                path: raw_display,
-                reason: format!(
-                    "refusing to export into or above workspace root '{}'",
-                    canon_ws.display()
-                ),
-            });
-        }
+        return Err(StaticExportError::UnsafeOutputDir {
+            path: raw_display,
+            reason: format!(
+                "refusing to export into or above workspace root '{}'",
+                canon_ws.display()
+            ),
+        });
     }
 
     if !out_dir.exists() {
@@ -902,6 +948,29 @@ pub fn validate_and_prepare_out_dir(
     }
 
     Ok(canonical_out)
+}
+
+fn resolve_candidate_out_path(out_dir: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = fs::canonicalize(out_dir) {
+        return Some(canon);
+    }
+    let abs = if out_dir.is_absolute() {
+        out_dir.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(out_dir)
+    };
+    let mut missing_suffix = Vec::new();
+    let mut probe = abs.as_path();
+    while !probe.exists() {
+        let name = probe.file_name()?;
+        missing_suffix.push(name.to_os_string());
+        probe = probe.parent()?;
+    }
+    let mut resolved = fs::canonicalize(probe).ok()?;
+    for seg in missing_suffix.into_iter().rev() {
+        resolved.push(seg);
+    }
+    Some(resolved)
 }
 
 fn clean_directory_contents_safe(dir: &Path, depth: usize) -> Result<(), StaticExportError> {
@@ -2476,5 +2545,32 @@ sites:
             bad_asset.export().await,
             Err(StaticExportError::UnsafePath { .. })
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_ancestor_escape_before_creating_out_dir() {
+        use std::os::unix::fs::symlink;
+
+        let workspace = TempDir::new().expect("workspace");
+        let outside = TempDir::new().expect("outside");
+        let sentinel = outside.path().join("sentinel.txt");
+        fs::write(&sentinel, "do not touch").expect("write sentinel");
+
+        let link_path = workspace.path().join("evil_link");
+        symlink(outside.path(), &link_path).expect("create symlink");
+
+        let escaped_target = link_path.join("dist");
+        let err = validate_and_prepare_out_dir(&escaped_target, Some(workspace.path()), true)
+            .expect_err("symlink ancestor escape must fail closed");
+        assert!(matches!(err, StaticExportError::UnsafeOutputDir { .. }));
+        assert!(
+            !outside.path().join("dist").exists(),
+            "must not create directory through symlink escape"
+        );
+        assert!(
+            sentinel.is_file(),
+            "must not modify or clean files outside workspace"
+        );
     }
 }

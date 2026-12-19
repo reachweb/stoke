@@ -6,7 +6,8 @@
 #   - `runtime` (default): minimal debian:bookworm-slim non-root image with
 #     ca-certificates, curl healthcheck (/up), and optional git (INCLUDE_GIT=true).
 #   - `runtime-distroless`: ultra-lean gcr.io/distroless/cc-debian12:nonroot
-#     image (< 50 MB total, zero shell/package manager; use external HTTP /up probes).
+#     image (size-optimized LTO + stripped binary, zero shell/package manager;
+#     use external HTTP /up probes).
 #
 # Notes:
 #   - Never bake `.env`, `APP_KEY`, `STOKE_MEDIA_SIGNING_KEY`, or `storage/stoke.sqlite`
@@ -37,14 +38,27 @@ FROM rust:${RUST_VERSION} AS rust-builder
 
 WORKDIR /app
 
-# Copy workspace manifests, source crates, embedded migrations, brand favicon,
-# and embedded `.agents/skills/*/SKILL.md` files required at compile time.
-COPY Cargo.toml Cargo.lock ./
+# Install nasm in builder stage only so `ravif` SIMD assembly builds on x86_64 Linux.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends nasm \
+    && rm -rf /var/lib/apt/lists/*
+
+# Copy workspace manifests, build script, source crates, embedded migrations, brand favicon,
+# embedded `.agents/skills/*/SKILL.md`, and test/bench target stubs referenced in Cargo.toml.
+COPY Cargo.toml Cargo.lock build.rs ./
 COPY crates ./crates
 COPY src ./src
 COPY database ./database
 COPY resources/brand ./resources/brand
 COPY .agents/skills ./.agents/skills
+COPY tests ./tests
+COPY benches ./benches
+
+# Size-optimized stripped release build for minimal container footprint (zero effect on local dev builds).
+ENV CARGO_PROFILE_RELEASE_LTO=thin \
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+    CARGO_PROFILE_RELEASE_OPT_LEVEL=s \
+    CARGO_PROFILE_RELEASE_STRIP=symbols
 
 RUN cargo build --release --locked --bin stoke \
     && strip /app/target/release/stoke
@@ -62,7 +76,7 @@ RUN mkdir -p \
     /rootfs/app/storage/logs
 
 # -----------------------------------------------------------------------------
-# Stage 3a: Ultra-lean Distroless Runtime (< 50 MB target, zero shell)
+# Stage 3a: Ultra-lean Distroless Runtime (LTO + stripped binary, zero shell)
 # Build with: `docker build --target runtime-distroless -t stoke:distroless .`
 # -----------------------------------------------------------------------------
 FROM gcr.io/distroless/cc-debian12:nonroot AS runtime-distroless

@@ -84,11 +84,17 @@ impl ServiceProvider for StokeCoreProvider {
     }
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
-        if let Some(Err(msg)) = self.resolved_key.get() {
+        let keyless_cli = crate::console::is_keyless_cli_invocation(std::env::args_os());
+        if !keyless_cli
+            && let Some(Err(msg)) = self.resolved_key.get()
+        {
             return Err(std::io::Error::other(msg.clone()).into());
         }
         if let Some(msg) = self.init_error.get() {
             return Err(std::io::Error::other(msg.clone()).into());
+        }
+        if keyless_cli {
+            return Ok(());
         }
         if let Ok(state) = app.resolve::<AppState>().await {
             let _html_cache_task = spawn_store_invalidation_listener(
