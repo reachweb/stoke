@@ -551,7 +551,7 @@ export function FocalPointEditor({
                                             {ref.url ? (
                                                 <a
                                                     href={ref.url}
-                                                    className="truncate font-medium text-ink underline decoration-signal-strong underline-offset-2 hover:decoration-signal"
+                                                    className="truncate font-medium text-ink underline decoration-border-strong underline-offset-2 transition-colors hover:decoration-signal-strong"
                                                 >
                                                     {ref.title}
                                                 </a>

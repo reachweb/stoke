@@ -28,7 +28,7 @@ export function shouldUseStokeLogo(
 
 /**
  * Inline Stoke robin logo verbatim from `resources/brand/stoke-{logo,robin}-{light,dark}.svg`.
- * Colors map to dedicated `--logo-body` and `--logo-ember` CSS tokens so light/dark artwork
+ * Colors map to dedicated `--logo-body` and `--logo-coral` CSS tokens so light/dark artwork
  * switches automatically under `.dark` and stays immune to custom white-label `brand.accent_hex`.
  */
 export function StokeLogo({ variant, className, decorative = false }: StokeLogoProps) {
@@ -45,7 +45,7 @@ export function StokeLogo({ variant, className, decorative = false }: StokeLogoP
             className={cn('block h-7 w-auto shrink-0', className)}
         >
             <path fill="var(--logo-body)" d={ROBIN_BODY_PATH} />
-            <circle cx="649" cy="587" r="190" fill="var(--logo-ember)" />
+            <circle cx="649" cy="587" r="190" fill="var(--logo-coral)" />
             {isFullLogo && <path fill="var(--logo-body)" d={WORDMARK_PATH} />}
         </svg>
     );

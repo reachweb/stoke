@@ -19,7 +19,7 @@ export const buttonVariants = cva(
                     'bg-danger-fill text-on-danger border border-danger-fill shadow-sm hover:bg-danger-fill/90 hover:border-danger-fill/90',
                 'destructive-ghost':
                     'bg-transparent text-danger border border-transparent hover:bg-danger-soft',
-                link: 'bg-transparent text-ink underline underline-offset-4 decoration-signal-strong hover:decoration-signal p-0 h-auto',
+                link: 'bg-transparent text-ink underline underline-offset-4 decoration-border-strong hover:decoration-signal-strong p-0 h-auto',
             },
             size: {
                 default: 'h-[var(--input-height)] px-4',

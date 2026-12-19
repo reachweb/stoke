@@ -39,28 +39,28 @@ function StudioToaster() {
             icons={{
                 success: (
                     <CheckCircle2
-                        className="h-4 w-4 text-status-published"
+                        className="h-4 w-4 text-published"
                         strokeWidth={1.75}
                         aria-hidden="true"
                     />
                 ),
                 error: (
                     <AlertCircle
-                        className="h-4 w-4 text-status-danger"
+                        className="h-4 w-4 text-danger"
                         strokeWidth={1.75}
                         aria-hidden="true"
                     />
                 ),
                 warning: (
                     <AlertTriangle
-                        className="h-4 w-4 text-status-review"
+                        className="h-4 w-4 text-review"
                         strokeWidth={1.75}
                         aria-hidden="true"
                     />
                 ),
                 info: (
                     <Info
-                        className="h-4 w-4 text-status-info"
+                        className="h-4 w-4 text-info"
                         strokeWidth={1.75}
                         aria-hidden="true"
                     />
@@ -69,7 +69,7 @@ function StudioToaster() {
             toastOptions={{
                 classNames: {
                     toast: 'bg-elevated text-ink border border-border shadow-md rounded-md font-sans',
-                    description: 'text-ink-secondary',
+                    description: '!text-ink-secondary',
                     actionButton: 'bg-accent text-on-accent',
                     cancelButton: 'bg-subtle text-ink-secondary',
                 },

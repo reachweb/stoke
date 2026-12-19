@@ -85,7 +85,7 @@ export default function Login({
                     <button
                         type="button"
                         onClick={handleAskAdmin}
-                        className="font-medium text-ink underline decoration-signal-strong underline-offset-[3px] hover:decoration-signal cursor-pointer"
+                        className="font-medium text-ink underline decoration-border-strong underline-offset-[3px] transition-colors hover:decoration-signal-strong cursor-pointer"
                     >
                         Ask your site admin
                     </button>

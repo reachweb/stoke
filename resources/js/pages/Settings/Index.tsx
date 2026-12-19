@@ -484,7 +484,7 @@ export default function SettingsIndexPage() {
                                                 className={cn(
                                                     'flex w-full items-center gap-2.5 rounded-sm px-2.5 py-1.5 text-left text-[13px] transition-colors cursor-pointer',
                                                     active
-                                                        ? 'bg-accent-soft font-medium text-ink'
+                                                        ? 'bg-subtle font-medium text-ink'
                                                         : 'text-ink-secondary hover:bg-subtle hover:text-ink',
                                                 )}
                                             >
