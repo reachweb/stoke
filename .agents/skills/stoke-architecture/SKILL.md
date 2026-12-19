@@ -58,7 +58,7 @@ String values support `${ENV_VAR}` and `${ENV_VAR:-default}` interpolation. Envi
 ```yaml
 brand:
   name: Stoke Studio
-  accent_hex: "#C84E1D"
+  accent_hex: "#1B1B1F"
   cp_prefix: /cp
 sites:
   - handle: default

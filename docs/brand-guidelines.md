@@ -3,7 +3,7 @@
 > Last updated: 2026-12-19
 > Status: Draft
 > Scope: the Stoke product brand (README, docs, CLI, Control Panel chrome, launch material).
-> Source of truth for color and type values: `resources/css/app.css`. This file explains them. Exception while the Ink and Coral change is being rolled out: this file leads until the steps in `docs/ink-and-coral-handoff.md` are done.
+> Source of truth for color and type values: `resources/css/app.css`. This file explains them.
 
 ## Quick Reference
 
@@ -213,8 +213,6 @@ A robin standing upright, with a coral ember for a breast, beside the name "Stok
 In an old folk tale a robin fans a dying fire with its wings to keep it alive, and the heat turns its breast red. That is stoking: small, patient work that keeps something going. Tell the story once, on an about page or in a talk. Don't explain it next to the logo.
 
 The name is drawn from Gabarito ExtraBold (SIL Open Font License) with its own spacing, and converted to outlines. Gabarito belongs to the logo only. It is not a brand typeface, so never set headings or UI in it, and never retype the logo.
-
-> **In the product today:** the Control Panel still renders the interim "S" monogram in CSS. Swapping in the robin is open work (see [Consistency Notes](#consistency-notes-found-while-writing-this)).
 
 ### Files
 
@@ -443,10 +441,8 @@ Square composition on near-black (#0D0D0F): a single coral (#FF6F62) sphere cent
 ## Consistency Notes (found while writing this)
 
 1. **Error phrasing is mixed in the CP:** 4× "Unable to …", 4× "Failed to …", 1× "Couldn't …" in `resources/js`. Standardize on "Couldn't …" plus a next step.
-2. **The CP and the plan still use the old Ember palette.** `resources/css/app.css`, `CMS_IMPLEMENTATION_PLAN.md` and the CP skill need the Ink and Coral change in `docs/ink-and-coral-handoff.md`.
-3. **Newsreader is referenced but not bundled.** Either add `@fontsource-variable/newsreader` or drop it from the stack.
-4. **The CP doesn't use the new logo yet.** It still renders the "S" monogram in CSS and ships no favicon. The same handoff covers it. Keep each site's own monogram (see Brand Architecture).
-5. **The logo has no trademark clearance.** Have it checked before a public launch, especially against other bird marks.
+2. **Newsreader is referenced but not bundled.** Either add `@fontsource-variable/newsreader` or drop it from the stack.
+3. **The logo has no trademark clearance.** Have it checked before a public launch, especially against other bird marks.
 
 ## Changelog
 

@@ -15,14 +15,14 @@ The Control Panel (`/cp/*`) is a React 19 + TypeScript + Tailwind CSS v4 + `shad
 
 ## Three-Layer Design Token Architecture (`resources/css/app.css`)
 
-Stoke follows the **"Warm Studio Atelier"** visual system: warm stone light mode, deep obsidian dark mode, Stoke Ember primary accent (`#C84E1D` light / `#F07542` dark, WCAG AA >= 4.5:1), and AI Violet (`#6D5CE7` / `#9A8DF7`) reserved exclusively for MCP/agent activity.
+Stoke follows the **"Quiet Studio" (Ink and Coral)** visual system: cool Graphite light mode (`#FAFAFB`), near-black Obsidian dark mode (`#0D0D0F`), Ink (`#1B1B1F`) / Bone (`#F5F5F6`) primary buttons and focus rings, Coral (`#FF5A4D` light / `#FF6F62` dark, with Ink `#1B1B1F` on top — never white) strictly for selected, active, and on states, Crimson (`#A8123A` light / `#D02F5C` dark `danger-fill` with white text) for destructive actions and errors, and AI Violet (`#6D5CE7` / `#9A8DF7`) reserved exclusively for MCP/agent activity.
 
-1. **Layer 1 — Primitives (`--p-*`):** Raw stone, obsidian, ember, status, and font family scales inside `:root`.
-2. **Layer 2 — Semantics:** Theme-aware variables (`--surface`, `--surface-elevated`, `--ink`, `--ink-muted`, `--border`, `--accent-primary`, `--ai-accent`) switched cleanly between light and `.dark`.
-3. **Layer 3 — Component / Tailwind v4 (`@theme inline`):** Maps semantic tokens to Tailwind utilities (`bg-surface`, `text-ink`, `border-border`, `bg-accent`).
-4. **White-label brand override:** `config/stoke.yaml` `brand.accent_hex` injects via `<style nonce="{{ csp_nonce() }}">` in `resources/views/app.html`.
+1. **Layer 1 — Primitives (`--p-*`):** Raw graphite, obsidian, ink, bone, coral, status, and font family scales inside `:root`.
+2. **Layer 2 — Semantics:** Theme-aware variables (`--bg-surface`, `--bg-elevated`, `--fg-primary`, `--fg-muted`, `--border-subtle`, `--border-focus`, `--accent-primary`, `--signal`, `--signal-strong`, `--fg-on-signal`, `--status-danger-fill`, `--fg-on-danger`, `--status-ai`, `--logo-body`, `--logo-ember`) switched cleanly between light and `.dark`.
+3. **Layer 3 — Component / Tailwind v4 (`@theme inline`):** Maps semantic tokens to Tailwind utilities (`bg-surface`, `text-ink`, `border-border`, `bg-accent` for buttons, `bg-signal` / `text-signal-strong` / `text-on-signal` for state, `bg-danger-fill` / `text-on-danger` for filled destructive buttons).
+4. **White-label brand override:** Custom `config/stoke.yaml` `brand.accent_hex` (anything other than default `#1B1B1F`) injects via `<style id="stoke-brand-accent" nonce="{{ csp_nonce() }}">` in `resources/views/app.html` and overrides both `accent` and `signal` tokens (`--signal`, `--signal-strong`, `--fg-on-signal`, `--border-accent-soft`, `--bg-row-selected`) while leaving `--logo-body` and `--logo-ember` untouched.
 
-**Token rule:** Never hardcode hex/RGB colors inside `resources/js/` React components. Always reference semantic Tailwind classes backed by Layer 2/3 tokens.
+**Token rule:** Never hardcode hex/RGB colors inside `resources/js/` React components. Always reference semantic Tailwind classes backed by Layer 2/3 tokens. Never use coral for buttons, small text, badges, neutral notices, or focus outlines.
 
 ## Mandatory `src/compat/` Adapters (`laravel-rust v0.1.5`)
 

@@ -843,8 +843,8 @@ A fresh AI coding agent tasked with *"Build a 3-section studio marketing site wi
 
 ### Visual Direction & Three-Layer Design Tokens
 
-**Aesthetic Direction — "Warm Studio Atelier":**
-Calm, tactile editorial clarity inspired by Linear's spatial precision, Craft 5's scannable cards/chips, and Ghost's distraction-free prose canvas. Warm stone neutrals in light mode avoid sterile clinical glare; deep obsidian charcoal in dark mode keeps long editing sessions effortless. The signature **Stoke Ember** terracotta-amber accent (`#D95D2B` light / `#F07542` dark, WCAG AA compliant with white text on filled CTAs and ≥ 4.5:1 on surfaces) anchors primary actions, while **AI Violet-Cyan** (`#6D5CE7` / `#8B7CF6`) unmistakably identifies MCP/agent-authored drafts and activity.
+**Aesthetic Direction — "Quiet Studio" (Ink and Coral):**
+Calm, tactile editorial clarity inspired by Linear's spatial precision, Craft 5's scannable cards/chips, and Ghost's distraction-free prose canvas. Cool near-neutral Graphite greys in light mode (`#FAFAFB`) and near-black Obsidian (`#0D0D0F`) in dark mode keep long editing sessions effortless. **Ink** (`#1B1B1F` light) and **Bone** (`#F5F5F6` dark) anchor primary actions and focus rings, **Coral** (`#FF5A4D` light / `#FF6F62` dark, with Ink `#1B1B1F` on top — never white) marks selected, active, or on states, **Crimson** (`#A8123A` light / `#D02F5C` dark filled Delete, `#FFA3BE` dark text) signals danger clearly apart from coral, and **AI Violet** (`#6D5CE7` / `#9A8DF7`) unmistakably identifies MCP/agent-authored drafts and activity.
 
 #### CSS Three-Layer Token Specification (`resources/css/app.css`)
 
@@ -855,33 +855,40 @@ Calm, tactile editorial clarity inspired by Linear's spatial precision, Craft 5'
    LAYER 1: PRIMITIVE TOKENS (Raw palette, typography, scale, radii, motion)
    ============================================================================ */
 :root {
-  /* Warm Stone Neutrals */
-  --p-stone-50: #FAFAF9;
-  --p-stone-100: #F4F3F0;
-  --p-stone-200: #E7E5E0;
-  --p-stone-300: #D6D3CC;
-  --p-stone-400: #A8A29E;
-  --p-stone-500: #78716C;
-  --p-stone-600: #57534E;
-  --p-stone-700: #44403C;
-  --p-stone-800: #292524;
-  --p-stone-900: #1C1917;
-  --p-stone-950: #0C0C0E;
+  /* Graphite Neutrals (cool, near-neutral) */
+  --p-graphite-50: #FAFAFB;
+  --p-graphite-100: #F2F2F4;
+  --p-graphite-200: #E4E4E8;
+  --p-graphite-300: #D3D3DA;
+  --p-graphite-400: #A1A1AB;
+  --p-graphite-500: #6B6B75;
+  --p-graphite-600: #56565F;
+  --p-graphite-700: #45454D;
+  --p-graphite-800: #303036;
+  --p-graphite-900: #1B1B1F;
+  --p-graphite-950: #0D0D0F;
 
   /* Dark Obsidian Surfaces */
-  --p-obsidian-950: #0C0C0E;
-  --p-obsidian-900: #141417;
-  --p-obsidian-850: #1B1B20;
-  --p-obsidian-800: #24242B;
+  --p-obsidian-950: #0D0D0F;
+  --p-obsidian-900: #151518;
+  --p-obsidian-850: #1D1D21;
+  --p-obsidian-800: #26262C;
   --p-obsidian-700: #32323C;
 
-  /* Stoke Ember Brand Accent (Overridable via config/stoke.yaml CSS injection) */
-  --p-ember-50: #FFF5F0;
-  --p-ember-100: #FFE6D9;
-  --p-ember-500: #E26430;
-  --p-ember-600: #C84E1D; /* 4.65:1 contrast with #FFFFFF */
-  --p-ember-700: #A63D14;
-  --p-ember-400: #F07542;
+  /* Ink & Bone Accent (Overridable via config/stoke.yaml CSS injection) */
+  --p-ink-900: #1B1B1F; /* 17.17:1 contrast with #FFFFFF */
+  --p-ink-700: #3A3A42;
+  --p-bone-100: #F5F5F6;
+  --p-bone-300: #D9D9DE;
+
+  /* Coral signal: selected, active or on. Never buttons, small text, notices or focus. */
+  --p-coral-50: #FFF5F2;
+  --p-coral-100: #FFEFEB;
+  --p-coral-200: #FFB9B0;
+  --p-coral-300: #FF8075;
+  --p-coral-400: #FF6F62;
+  --p-coral-500: #FF5A4D; /* put Ink on it (5.58:1), never white (3.08:1) */
+  --p-coral-600: #EE4436; /* icons and thin lines: 3.81:1 on #FFFFFF */
 
   /* Functional Status & AI Spectrum */
   --p-emerald-600: #047857; /* 5.48:1 contrast on white (synced with resources/css/app.css) */
@@ -892,13 +899,16 @@ Calm, tactile editorial clarity inspired by Linear's spatial precision, Craft 5'
   --p-indigo-400: #818CF8;
   --p-violet-600: #6D5CE7; /* AI / MCP Agent Indicator */
   --p-violet-400: #9A8DF7;
-  --p-crimson-600: #DC2626;
-  --p-crimson-400: #F87171;
+  --p-crimson-50: #FBE9EF;
+  --p-crimson-200: #F0C2D0;
+  --p-crimson-600: #A8123A; /* kept clear of coral; 7.47:1 on #FFFFFF */
+  --p-crimson-500: #D02F5C; /* filled Delete on dark: 4.95:1 with #FFFFFF */
+  --p-crimson-400: #FFA3BE;
 
   /* Typography Families */
-  --p-font-sans: "Inter", "Geist", -apple-system, BlinkMacSystemFont, sans-serif;
+  --p-font-sans: "Inter Variable", "Inter", "Geist", -apple-system, BlinkMacSystemFont, sans-serif;
   --p-font-serif: "Newsreader", "Source Serif 4", Georgia, serif;
-  --p-font-mono: "JetBrains Mono", "Geist Mono", ui-monospace, monospace;
+  --p-font-mono: "JetBrains Mono Variable", "JetBrains Mono", "Geist Mono", ui-monospace, monospace;
 
   /* Radii & Motion */
   --p-radius-sm: 0.375rem;   /* 6px - chips, inputs */
@@ -912,35 +922,46 @@ Calm, tactile editorial clarity inspired by Linear's spatial precision, Craft 5'
    LAYER 2: SEMANTIC TOKENS (Light Mode Default)
    ============================================================================ */
 :root {
-  --bg-canvas: var(--p-stone-50);
+  --bg-canvas: var(--p-graphite-50);
   --bg-surface: #FFFFFF;
-  --bg-subtle: var(--p-stone-100);
+  --bg-subtle: var(--p-graphite-100);
   --bg-elevated: #FFFFFF;
-  --bg-interactive-hover: var(--p-stone-100);
+  --bg-interactive-hover: var(--p-graphite-100);
+  --bg-row-selected: var(--p-coral-50);
 
-  --fg-primary: var(--p-stone-900);
-  --fg-secondary: var(--p-stone-600);
-  --fg-muted: var(--p-stone-500);
+  --fg-primary: var(--p-graphite-900);
+  --fg-secondary: var(--p-graphite-600);
+  --fg-muted: var(--p-graphite-500);
   --fg-on-accent: #FFFFFF;
 
-  --border-subtle: var(--p-stone-200);
-  --border-strong: var(--p-stone-300);
-  --border-focus: var(--p-ember-600);
+  --border-subtle: var(--p-graphite-200);
+  --border-strong: var(--p-graphite-300);
+  --border-focus: var(--p-ink-900);
+  --border-accent-soft: var(--p-coral-200);
 
-  --accent-primary: var(--p-ember-600);
-  --accent-primary-hover: var(--p-ember-700);
-  --accent-soft: var(--p-ember-50);
+  --accent-primary: var(--p-ink-900);
+  --accent-primary-hover: var(--p-ink-700);
+  --accent-soft: var(--p-coral-100);
+
+  --signal: var(--p-coral-500);
+  --signal-strong: var(--p-coral-600);
+  --fg-on-signal: var(--p-ink-900);
+
+  --logo-body: var(--p-ink-900);
+  --logo-ember: var(--p-coral-500);
 
   --status-published: var(--p-emerald-600);
   --status-draft: var(--p-amber-600);
   --status-scheduled: var(--p-indigo-600);
   --status-review: var(--p-amber-600); /* Amber + eye icon; Violet reserved strictly for AI/MCP */
   --status-danger: var(--p-crimson-600);
+  --status-danger-fill: var(--p-crimson-600);
+  --fg-on-danger: #FFFFFF;
   --status-ai: var(--p-violet-600);
 
-  --shadow-sm: 0 1px 2px 0 rgb(28 25 23 / 0.05);
-  --shadow-md: 0 6px 20px -4px rgb(28 25 23 / 0.08), 0 2px 6px -2px rgb(28 25 23 / 0.04);
-  --shadow-slideout: -8px 0 32px -4px rgb(28 25 23 / 0.14);
+  --elevation-sm: 0 1px 2px 0 rgb(27 27 31 / 0.05);
+  --elevation-md: 0 6px 20px -4px rgb(27 27 31 / 0.08), 0 2px 6px -2px rgb(27 27 31 / 0.04);
+  --elevation-slideout: -8px 0 32px -4px rgb(27 27 31 / 0.14);
 }
 
 /* ============================================================================
@@ -952,30 +973,39 @@ Calm, tactile editorial clarity inspired by Linear's spatial precision, Craft 5'
   --bg-subtle: var(--p-obsidian-850);
   --bg-elevated: var(--p-obsidian-800);
   --bg-interactive-hover: var(--p-obsidian-850);
+  --bg-row-selected: rgb(255 111 98 / 0.08);
 
-  --fg-primary: #F5F5F4;
-  --fg-secondary: #B5B2AC;
-  --fg-muted: #84807A;
-  --fg-on-accent: #0C0C0E;
+  --fg-primary: #F5F5F6;
+  --fg-secondary: #B2B2BA;
+  --fg-muted: #85858F;
+  --fg-on-accent: #0D0D0F;
 
-  --border-subtle: #26262E;
-  --border-strong: #373742;
-  --border-focus: var(--p-ember-400);
+  --border-subtle: #2A2A30;
+  --border-strong: #3B3B44;
+  --border-focus: var(--p-bone-100);
+  --border-accent-soft: rgb(255 111 98 / 0.35);
 
-  --accent-primary: var(--p-ember-400);
-  --accent-primary-hover: #F5895C;
-  --accent-soft: rgb(240 117 66 / 0.14);
+  --accent-primary: var(--p-bone-100);
+  --accent-primary-hover: var(--p-bone-300);
+  --accent-soft: rgb(255 111 98 / 0.13);
+
+  --signal: var(--p-coral-400);
+  --signal-strong: var(--p-coral-300);
+
+  --logo-body: var(--p-bone-100);
+  --logo-ember: var(--p-coral-400);
 
   --status-published: var(--p-emerald-400);
   --status-draft: var(--p-amber-400);
   --status-scheduled: var(--p-indigo-400);
   --status-review: var(--p-amber-400); /* Amber + eye icon; Violet reserved strictly for AI/MCP */
   --status-danger: var(--p-crimson-400);
+  --status-danger-fill: var(--p-crimson-500);
   --status-ai: var(--p-violet-400);
 
-  --shadow-sm: 0 1px 2px 0 rgb(0 0 0 / 0.35);
-  --shadow-md: 0 8px 24px -4px rgb(0 0 0 / 0.55);
-  --shadow-slideout: -12px 0 40px -4px rgb(0 0 0 / 0.65);
+  --elevation-sm: 0 1px 2px 0 rgb(0 0 0 / 0.35);
+  --elevation-md: 0 8px 24px -4px rgb(0 0 0 / 0.55);
+  --elevation-slideout: -12px 0 40px -4px rgb(0 0 0 / 0.65);
 }
 
 /* ============================================================================
@@ -995,19 +1025,27 @@ Calm, tactile editorial clarity inspired by Linear's spatial precision, Craft 5'
   --color-surface: var(--bg-surface);
   --color-subtle: var(--bg-subtle);
   --color-elevated: var(--bg-elevated);
+  --color-row-selected: var(--bg-row-selected);
   --color-ink: var(--fg-primary);
   --color-ink-secondary: var(--fg-secondary);
   --color-ink-muted: var(--fg-muted);
   --color-border: var(--border-subtle);
   --color-border-strong: var(--border-strong);
+  --color-border-focus: var(--border-focus);
+  --color-border-accent-soft: var(--border-accent-soft);
   --color-accent: var(--accent-primary);
   --color-accent-hover: var(--accent-primary-hover);
   --color-accent-soft: var(--accent-soft);
+  --color-signal: var(--signal);
+  --color-signal-strong: var(--signal-strong);
+  --color-on-signal: var(--fg-on-signal);
   --color-published: var(--status-published);
   --color-draft: var(--status-draft);
   --color-scheduled: var(--status-scheduled);
   --color-review: var(--status-review);
   --color-danger: var(--status-danger);
+  --color-danger-fill: var(--status-danger-fill);
+  --color-on-danger: var(--fg-on-danger);
   --color-ai: var(--status-ai);
 
   --font-sans: var(--p-font-sans);
@@ -1463,7 +1501,7 @@ Every task below is scoped for a single focused coding-agent or engineer session
 
 > **Paraframe Visual Source of Truth:** Board **`Stoke`** (`board_id: 01ma4hp9c1xcnp1pqp8j3hbcac`, 41 ready frames + locked Design Guide). Before building any UI task below, call `paraframe::get_instructions`, `paraframe::get_design_guide(board_id="01ma4hp9c1xcnp1pqp8j3hbcac")`, and `paraframe::get_frame_guide(frames=[...])` + `get_frame_screenshot` for the task's listed frames. Build using Stoke's real React 19 + Inertia v3 + `shadcn/ui` + 3-layer token stack (never copy raw mockup HTML), then compare rendered screens at `1440×900` (and `390×844` for mobile frames) region-by-region against the Paraframe screenshots.
 > **Design-First Gate (Missing Screens / States):** Whenever implementing a Control Panel screen, drawer, modal, or significant UI state that is **not yet designed on the Paraframe board** (across Phase 4 or Phase 5), **pause before coding that UI** and output a self-contained, copy-pasteable Paraframe prompt (referencing the board's Design Guide, exact viewport size, states, realistic Fieldnotes Journal content, and required interactions) so the user can design and approve it in Paraframe first.
-> **Locked Design Guide Alignments:** `In Review` uses amber + eye icon (Violet `#6D5CE7`/`#9A8DF7` is reserved strictly for AI/MCP); Published light emerald `#047857`; primary actions always Ember; confirm dialogs `480px` wide / `12px` radius / dimmed backdrop (no blur); stacked slideouts offset `24px` left per layer (max 3 deep); below `1024px` (`lg`), rail -> slide-in drawer, meta inspector -> "Details" bottom sheet, tables -> stacked rows.
+> **Locked Design Guide Alignments:** `In Review` uses amber + eye icon (Violet `#6D5CE7`/`#9A8DF7` is reserved strictly for AI/MCP); Published light emerald `#047857`; primary actions always Ink (`#1B1B1F` light) or Bone (`#F5F5F6` dark); Coral (`#FF5A4D`/`#FF6F62` with dark Ink text, never white) marks selected, active, or on states; focus rings are always Ink or Bone (never coral); filled Delete buttons use crimson `danger-fill` (`#A8123A` light / `#D02F5C` dark) with white text; confirm dialogs `480px` wide / `12px` radius / dimmed backdrop (no blur); stacked slideouts offset `24px` left per layer (max 3 deep); below `1024px` (`lg`), rail -> slide-in drawer, meta inspector -> "Details" bottom sheet, tables -> stacked rows.
 
 - [x] **R4.1 — [Research] Spike TipTap v3 React NodeViews, Radix Focus-Trapping, Tree DnD & Inertia v3 Form Protocol**
   - **Depends on:** T0.6
