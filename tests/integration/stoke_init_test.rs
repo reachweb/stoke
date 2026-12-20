@@ -83,6 +83,7 @@ async fn stoke_init_all_three_presets_pass_strict_validate_with_zero_errors_and_
             "templates/blocks/hero.html",
             "templates/blocks/callout.html",
             ".mcp.json",
+            "herd.yml",
             "AGENTS.md",
             "CLAUDE.md",
         ];
@@ -93,7 +94,11 @@ async fn stoke_init_all_three_presets_pass_strict_validate_with_zero_errors_and_
             );
         }
 
-        // Verify Zero-JS public layout invariant.
+        // Verify Laravel Herd config file.
+        let herd_yml = fs::read_to_string(workspace.path().join("herd.yml")).unwrap();
+        assert_eq!(herd_yml, "app_server:\n  command: stoke serve --port {{port}}\n");
+
+        // Verify Zero-JS public layout invariant and responsive header padding.
         let base_html =
             fs::read_to_string(workspace.path().join("templates/layouts/base.html")).unwrap();
         assert!(
@@ -101,6 +106,42 @@ async fn stoke_init_all_three_presets_pass_strict_validate_with_zero_errors_and_
             "starter public layout must remain Zero-JS"
         );
         assert!(base_html.contains("{{ seo_head() }}"));
+        assert!(base_html.contains("padding-inline: 1.5rem;"));
+        assert!(base_html.contains("padding-block: 1rem;"));
+
+        // Verify starter blueprints do not duplicate the Markdown body field.
+        let article_bp = fs::read_to_string(
+            workspace
+                .path()
+                .join("blueprints/collections/articles/article.yaml"),
+        )
+        .unwrap();
+        assert!(
+            !article_bp.contains("handle: body"),
+            "starter article blueprint must not duplicate the Markdown document body"
+        );
+        let page_bp = fs::read_to_string(
+            workspace
+                .path()
+                .join("blueprints/collections/pages/page.yaml"),
+        )
+        .unwrap();
+        assert!(
+            !page_bp.contains("handle: body"),
+            "starter page blueprint must not duplicate the Markdown document body"
+        );
+
+        // Verify public starter site carries no Stoke branding in footer or site tagline.
+        let site_global =
+            fs::read_to_string(workspace.path().join("content/globals/site.yaml")).unwrap();
+        assert!(
+            !site_global.contains("Built with Stoke") && !site_global.contains("powered by Stoke"),
+            "starter site global must not carry Stoke branding: {site_global}"
+        );
+
+        // Verify config/stoke.yaml derives canonical URL from APP_URL.
+        let stoke_yaml = fs::read_to_string(workspace.path().join("config/stoke.yaml")).unwrap();
+        assert!(stoke_yaml.contains("${APP_URL:-http://127.0.0.1:8000}"));
 
         // Verify portable .mcp.json (`R3.1 §5.4`), AGENTS.md (<=150 lines), CLAUDE.md (<=30 lines).
         let mcp_json: serde_json::Value = serde_json::from_str(
@@ -233,4 +274,56 @@ async fn skills_sync_checks_refreshes_outdated_skills_and_preserves_custom_skill
         EMBEDDED_SKILLS[0].content
     );
     assert!(custom_path.is_file(), "custom user skill must remain untouched");
+}
+
+#[laravel::test]
+async fn starter_site_uses_app_url_for_canonical_and_og_url_tags() -> laravel::Result<()> {
+    let workspace = TempDir::new().expect("target workspace");
+    let opts = stoke_core::scaffold::ScaffoldOptions {
+        name: "Fieldnotes".to_owned(),
+        preset: ScaffoldPreset::Editorial,
+        force: false,
+    };
+    stoke_core::scaffold::init_workspace(workspace.path(), &opts).expect("init workspace");
+
+    let app = app::app::configure_with_root(workspace.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("APP_URL", "https://fieldnotes.test"),
+        ])
+        .create();
+
+    let home = app.get("/").await;
+    home.assert_ok();
+    let html = home.text();
+    assert!(
+        html.contains(r#"<link rel="canonical" href="https://fieldnotes.test/">"#),
+        "expected canonical URL to reflect APP_URL, got:\n{html}"
+    );
+    assert!(
+        html.contains(r#"<meta property="og:url" content="https://fieldnotes.test/">"#),
+        "expected og:url to reflect APP_URL, got:\n{html}"
+    );
+    assert!(
+        !html.contains("http://localhost:8000"),
+        "rendered starter page must not hardcode http://localhost:8000:\n{html}"
+    );
+    assert!(
+        !html.contains("Built with Stoke"),
+        "rendered starter page must not include Stoke footer branding:\n{html}"
+    );
+
+    let article = app.get("/articles/welcome-to-stoke").await;
+    article.assert_ok();
+    let article_html = article.text();
+    assert!(
+        article_html.contains(
+            r#"<link rel="canonical" href="https://fieldnotes.test/articles/welcome-to-stoke">"#
+        ),
+        "expected article canonical URL to reflect APP_URL, got:\n{article_html}"
+    );
+
+    Ok(())
 }

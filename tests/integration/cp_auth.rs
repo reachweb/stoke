@@ -412,3 +412,103 @@ async fn cli_user_create_super_creates_authenticated_super_admin(
 
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// 5. Database Cache Store Login Rate Limiting & Unmigrated DB 503 Guidance
+// ---------------------------------------------------------------------------
+
+fn database_cache_auth_app() -> Application {
+    app::app::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("SESSION_DRIVER", "database"),
+            ("CACHE_STORE", "database"),
+            ("QUEUE_CONNECTION", "database"),
+        ])
+        .refresh_database()
+        .create()
+}
+
+#[laravel::test(app = database_cache_auth_app)]
+async fn cp_login_succeeds_with_database_cache_store(app: Application) -> laravel::Result<()> {
+    create!(User {
+        name: "Cache Test Admin",
+        email: "cache-admin@fieldnotes.dev",
+        password: "StrongCachePassword2026!",
+        is_super_admin: true,
+    })
+    .await?;
+
+    // Wrong password hits rate_limit::hit against the `cache` SQL table (must not 500).
+    let bad = app
+        .post("/cp/login")
+        .from("/cp/login")
+        .form([
+            ("email", "cache-admin@fieldnotes.dev"),
+            ("password", "wrong-password"),
+        ])
+        .await;
+    bad.assert_redirect();
+    bad.assert_guest();
+
+    // Correct password clears rate limit and authenticates cleanly.
+    let ok = app
+        .post("/cp/login")
+        .form([
+            ("email", "cache-admin@fieldnotes.dev"),
+            ("password", "StrongCachePassword2026!"),
+        ])
+        .await;
+    ok.assert_redirect().assert_authenticated();
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn unmigrated_database_shows_clear_503_on_cp_while_public_stays_stateless()
+-> laravel::Result<()> {
+    let workspace = tempfile::TempDir::new().expect("temp workspace");
+    let opts = stoke_core::scaffold::ScaffoldOptions {
+        name: "Unmigrated Site".to_owned(),
+        preset: stoke_core::scaffold::ScaffoldPreset::Minimal,
+        force: false,
+    };
+    stoke_core::scaffold::init_workspace(workspace.path(), &opts).expect("init workspace");
+
+    let app = app::app::configure_with_root(workspace.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("SESSION_DRIVER", "database"),
+            ("CACHE_STORE", "database"),
+        ])
+        .create();
+
+    // Public site works without any SQL migrations.
+    let home = app.get("/").await;
+    home.assert_ok();
+
+    let cp_html = app.get("/cp").await;
+    cp_html.assert_status(503);
+    cp_html.assert_see("stoke migrate --force");
+
+    let login_html = app.get("/cp/login").await;
+    login_html.assert_status(503);
+    login_html.assert_see("stoke migrate --force");
+
+    let cp_json = app.get("/cp").header("accept", "application/json").await;
+    cp_json.assert_status(503);
+    let body: Value = cp_json.json();
+    assert_eq!(body["error"], "DATABASE_NOT_MIGRATED");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("stoke migrate --force")
+    );
+
+    Ok(())
+}

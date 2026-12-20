@@ -7,6 +7,8 @@ use laravel::config::database::ConnectionConfig as DbConnectionConfig;
 use laravel::config::{Config, Env};
 use laravel::container::{Container, Registrar};
 use laravel::foundation::{ApplicationBuilder, ServiceProvider};
+use laravel::http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderValue, X_CONTENT_TYPE_OPTIONS};
+use laravel::http::{IntoResponse, Response, StatusCode};
 use laravel::model::Users;
 use stoke_core::config::StokeConfig;
 use stoke_core::store::ContentWatcher;
@@ -29,6 +31,7 @@ use crate::state::{AppState, resolve_media_signing_key_from_config};
 struct StokeCoreProvider {
     root_dir: PathBuf,
     stoke_config: StokeConfig,
+    resolved_stoke_config: Arc<OnceLock<StokeConfig>>,
     resolved_key: Arc<OnceLock<Result<Arc<[u8]>, String>>>,
     resolved_mcp_env: Arc<OnceLock<(bool, Option<String>)>>,
     resolved_reverb_public_url: Arc<OnceLock<Option<String>>>,
@@ -42,11 +45,13 @@ impl StokeCoreProvider {
     fn new(
         root_dir: PathBuf,
         stoke_config: StokeConfig,
+        resolved_stoke_config: Arc<OnceLock<StokeConfig>>,
         resolved_reverb_public_url: Arc<OnceLock<Option<String>>>,
     ) -> Self {
         Self {
             root_dir,
             stoke_config,
+            resolved_stoke_config,
             resolved_key: Arc::new(OnceLock::new()),
             resolved_mcp_env: Arc::new(OnceLock::new()),
             resolved_reverb_public_url,
@@ -112,6 +117,22 @@ impl ServiceProvider for StokeCoreProvider {
         {
             let _ = self.sqlite_parent_dir.set(parent_dir);
         }
+        // Reload `config/stoke.yaml` AFTER `laravel-rust` has loaded `.env` and test
+        // `.with_env(...)` overrides so `${APP_URL:-...}` and `STOKE_*` overrides resolve
+        // against the active environment instead of only pre-dotenv process env.
+        let config_path = self.root_dir.join("config/stoke.yaml");
+        match StokeConfig::load_from_file_or_default_with_env(&config_path, |key| {
+            env.get::<String>(key)
+        }) {
+            Ok(resolved_cfg) => {
+                let _ = self.resolved_stoke_config.set(resolved_cfg);
+            }
+            Err(err) => {
+                let _ = self
+                    .init_error
+                    .set(format!("invalid Stoke configuration: {err}"));
+            }
+        }
         let resolved = resolve_media_signing_key_from_config(config, env);
         let _ = self.resolved_key.set(resolved);
         let include_loopback = matches!(config.app.env, Environment::Local | Environment::Testing);
@@ -125,6 +146,11 @@ impl ServiceProvider for StokeCoreProvider {
     }
 
     fn register(&self, app: &mut Registrar) {
+        let active_stoke_config = self
+            .resolved_stoke_config
+            .get()
+            .cloned()
+            .unwrap_or_else(|| self.stoke_config.clone());
         let signing_key = match self.resolved_key.get() {
             Some(Ok(key)) => Arc::clone(key),
             _ => Arc::from(&[][..]),
@@ -141,15 +167,15 @@ impl ServiceProvider for StokeCoreProvider {
             .flatten();
         app.instance(ReverbPublicUrl(reverb_public_url));
         let mcp_auth_state = Arc::new(McpAuthState::from_config(
-            &self.stoke_config,
+            &active_stoke_config,
             app_url.as_deref(),
             include_loopback,
         ));
         app.instance(McpHttpRuntime::new(mcp_auth_state));
-        app.instance(self.stoke_config.clone());
+        app.instance(active_stoke_config.clone());
         match AppState::try_from_config_with_signing_key(
             self.root_dir.clone(),
-            self.stoke_config.clone(),
+            active_stoke_config,
             signing_key,
         ) {
             Ok(state) => {
@@ -195,6 +221,8 @@ impl ServiceProvider for StokeCoreProvider {
             }
 
             if crate::console::is_serve_invocation(std::env::args_os()) {
+                warn_if_operational_tables_missing().await;
+
                 match ContentWatcher::start(Arc::clone(&state.content_store)) {
                     Ok(watcher) => {
                         let _ = self.content_watcher.set(watcher);
@@ -259,7 +287,9 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
     });
     let cp_prefix = stoke_config.brand.cp_prefix.clone();
     let cp_prefix_for_headers = cp_prefix.clone();
+    let cp_prefix_for_errors = cp_prefix.clone();
     let mcp_path = stoke_config.mcp.http_path.clone();
+    let resolved_stoke_config: Arc<OnceLock<StokeConfig>> = Arc::new(OnceLock::new());
     let resolved_reverb_public_url: Arc<OnceLock<Option<String>>> = Arc::new(OnceLock::new());
     let reverb_public_url_for_headers = Arc::clone(&resolved_reverb_public_url);
 
@@ -272,6 +302,7 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
             providers.add(StokeCoreProvider::new(
                 root_dir,
                 stoke_config,
+                resolved_stoke_config,
                 resolved_reverb_public_url,
             ));
         })
@@ -290,6 +321,17 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
                 .api(routes::api::routes)
                 .health("/up");
         })
+        .with_errors(move |errors, _| {
+            let cp_prefix = cp_prefix_for_errors.clone();
+            errors.respond(move |response, error, request| {
+                if is_cp_request_path(request.path(), &cp_prefix)
+                    && is_missing_operational_table_error(error)
+                {
+                    return render_migrations_required_response(request);
+                }
+                response
+            });
+        })
         .with_middleware(move |middleware, config| {
             let reverb_public_url = reverb_public_url_for_headers
                 .get()
@@ -302,6 +344,134 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
                     reverb_public_url,
                 ));
         })
+}
+
+const CORE_OPERATIONAL_TABLES: &[&str] = &["sessions", "users", "cache"];
+
+async fn warn_if_operational_tables_missing() {
+    let Ok(conn) = laravel::db::default_connection() else {
+        return;
+    };
+    let mut missing = Vec::new();
+    for &table in CORE_OPERATIONAL_TABLES {
+        match conn.schema().has_table(table).await {
+            Ok(false) => missing.push(table),
+            Ok(true) => {}
+            Err(err) => {
+                tracing::warn!(
+                    table,
+                    error = %err,
+                    "could not verify operational database tables at startup"
+                );
+                return;
+            }
+        }
+    }
+    if !missing.is_empty() {
+        tracing::warn!(
+            missing_tables = ?missing,
+            "Operational database tables are missing. Run `stoke migrate --force` to enable the Control Panel."
+        );
+    }
+}
+
+fn is_cp_request_path(path: &str, cp_prefix: &str) -> bool {
+    let prefix = cp_prefix.trim_end_matches('/');
+    if prefix.is_empty() {
+        return true;
+    }
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn is_missing_operational_table_error(error: &laravel::Error) -> bool {
+    let combined = format!("{error:#} {error:?}").to_ascii_lowercase();
+    let looks_missing_table = combined.contains("no such table:")
+        || (combined.contains("relation \"") && combined.contains("does not exist"))
+        || (combined.contains("table '") && combined.contains("doesn't exist"));
+    if !looks_missing_table {
+        return false;
+    }
+    const OPERATIONAL_TABLES: &[&str] = &[
+        "sessions",
+        "users",
+        "roles",
+        "user_roles",
+        "cache",
+        "cache_locks",
+        "jobs",
+        "mcp_tokens",
+        "audit_logs",
+        "editorial_reviews",
+        "revisions",
+        "draft_autosaves",
+        "entry_schedules",
+        "workflow_runs",
+        "content_fts",
+    ];
+    OPERATIONAL_TABLES.iter().any(|t| combined.contains(t))
+}
+
+const MIGRATIONS_REQUIRED_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Database migrations required</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #FAFAFB; color: #1B1B1F; line-height: 1.6; }
+    main { max-width: 36rem; margin: 4rem auto; padding: 0 1.5rem; }
+    .card { background: #FFFFFF; border: 1px solid #E4E4E8; border-radius: 0.75rem; padding: 1.75rem; }
+    h1 { margin: 0 0 0.75rem; font-size: 1.25rem; line-height: 1.3; }
+    p { margin: 0 0 1rem; color: #56565F; font-size: 0.95rem; }
+    pre { margin: 0 0 1rem; padding: 0.75rem 1rem; background: #F2F2F4; border: 1px solid #E4E4E8; border-radius: 0.5rem; overflow-x: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9rem; color: #1B1B1F; }
+    @media (prefers-color-scheme: dark) {
+      body { background: #0D0D0F; color: #F5F5F6; }
+      .card { background: #151518; border-color: #2A2A30; }
+      p { color: #B2B2BA; }
+      pre { background: #1D1D21; border-color: #2A2A30; color: #F5F5F6; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="card">
+      <h1>Database migrations haven't been run yet</h1>
+      <p>The public site works without a database, but the Control Panel requires its operational tables. Run the command below in your site directory, then reload this page.</p>
+      <pre>stoke migrate --force</pre>
+      <p>After migrations finish, refresh to continue to Control Panel setup or sign-in.</p>
+    </div>
+  </main>
+</body>
+</html>
+"#;
+
+fn render_migrations_required_response(request: &laravel::http::Request) -> Response {
+    let mut response = if request.expects_json() {
+        let body = serde_json::json!({
+            "error": "DATABASE_NOT_MIGRATED",
+            "message": "Database migrations have not been run. Run `stoke migrate --force` and reload."
+        });
+        (StatusCode::SERVICE_UNAVAILABLE, laravel::http::Json(body)).into_response()
+    } else {
+        let mut resp = (StatusCode::SERVICE_UNAVAILABLE, MIGRATIONS_REQUIRED_HTML).into_response();
+        resp.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        resp
+    };
+    let headers = response.headers_mut();
+    headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    response
 }
 
 #[cfg(test)]

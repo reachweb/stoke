@@ -347,7 +347,14 @@ impl McpAuthState {
         app_url: Option<&str>,
         include_loopback_defaults: bool,
     ) -> Self {
-        let raw_allowed_origins = config.mcp.allowed_origins.clone();
+        let mut raw_allowed_origins: Vec<String> = Vec::new();
+        for origin in &config.mcp.allowed_origins {
+            let trimmed = origin.trim().trim_end_matches('/').to_owned();
+            if !trimmed.is_empty() && !raw_allowed_origins.iter().any(|existing| existing == &trimmed)
+            {
+                raw_allowed_origins.push(trimmed);
+            }
+        }
         let allowed_origin_rules = raw_allowed_origins
             .iter()
             .filter_map(|raw| parse_allowed_origin_rule(raw))

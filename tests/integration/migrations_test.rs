@@ -22,6 +22,12 @@ async fn all_migrations_execute_cleanly_on_sqlite(_app: Application) -> laravel:
 
     let expected_tables = [
         "sessions",
+        "cache",
+        "cache_locks",
+        "jobs",
+        "failed_jobs",
+        "job_batches",
+        "job_batch_jobs",
         "workflow_runs",
         "workflow_steps",
         "workflow_waits",
