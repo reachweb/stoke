@@ -157,6 +157,7 @@ impl StokeMcpServer {
                         template_path,
                         resolved_bp.as_ref(),
                         &graph,
+                        workspace_has_vite(self.content_store().root()),
                     ),
                 };
 
@@ -224,11 +225,19 @@ impl StokeMcpServer {
     }
 }
 
+fn workspace_has_vite(root: &std::path::Path) -> bool {
+    root.join("vite.config.js").is_file()
+        || root.join("vite.config.ts").is_file()
+        || root.join("public/build/manifest.json").is_file()
+        || root.join("public/build/.vite/manifest.json").is_file()
+}
+
 fn generate_starter_template(
     kind: ScaffoldTemplateKind,
     template_path: &str,
     blueprint: Option<&Blueprint>,
     graph: &ContentGraph,
+    has_vite: bool,
 ) -> (String, Vec<String>) {
     let resolved_fields: Vec<FieldDefinition> = blueprint
         .and_then(|bp| bp.resolve_fields(&graph.fieldsets, &graph.blocks).ok())
@@ -237,32 +246,39 @@ fn generate_starter_template(
 
     match kind {
         ScaffoldTemplateKind::Layout => {
-            let tpl = r#"<!doctype html>
-<html lang="{{ site.locale | default('en') }}">
+            let head_assets = if has_vite {
+                "\n  <link rel=\"icon\" type=\"image/svg+xml\" href=\"{{ asset('favicon.svg') }}\">\n  {{ vite('resources/css/site.css', 'resources/js/site.js') }}"
+            } else {
+                ""
+            };
+            let tpl = format!(
+                r#"<!doctype html>
+<html lang="{{{{ site.locale | default('en') }}}}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  {{ seo_head() }}
+  {{{{ seo_head() }}}}{head_assets}
 </head>
 <body>
   <header>
     <nav aria-label="Main">
-      <a href="/">{{ site.name }}</a>
-      {% for item in nav("main") %}
-        <a href="{{ item.url }}"{% if item.is_current %} aria-current="page"{% endif %}>{{ item.title }}</a>
-      {% endfor %}
+      <a href="/">{{{{ site.name }}}}</a>
+      {{% for item in nav("main") %}}
+        <a href="{{{{ item.url }}}}"{{% if item.is_current %}} aria-current="page"{{% endif %}}>{{{{ item.title }}}}</a>
+      {{% endfor %}}
     </nav>
   </header>
   <main>
-    {% block content %}{% endblock %}
+    {{% block content %}}{{% endblock %}}
   </main>
   <footer>
-    <p>&copy; {{ site.name }}</p>
+    <p>&copy; {{{{ site.name }}}}</p>
   </footer>
 </body>
 </html>
-"#;
-            (tpl.to_owned(), vec!["site".to_owned()])
+"#
+            );
+            (tpl, vec!["site".to_owned()])
         }
 
         ScaffoldTemplateKind::CollectionIndex => {

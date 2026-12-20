@@ -67,6 +67,51 @@ impl FromStr for ScaffoldPreset {
     }
 }
 
+/// Supported starter frontend toolchains for `stoke init --frontend <frontend>`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScaffoldFrontend {
+    /// Vite+ (`vp`) + Tailwind CSS v4 (`@tailwindcss/vite`) + progressive vanilla JS (`resources/js/site.js`).
+    #[default]
+    Vite,
+    /// Zero-Node static CSS (`public/css/site.css`), zero `package.json`, zero JS.
+    None,
+}
+
+impl ScaffoldFrontend {
+    /// Canonical lowercase CLI name for this frontend mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Vite => "vite",
+            Self::None => "none",
+        }
+    }
+
+    /// All supported frontend modes in canonical order.
+    pub const ALL: [Self; 2] = [Self::Vite, Self::None];
+}
+
+impl fmt::Display for ScaffoldFrontend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ScaffoldFrontend {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "vite" | "vite-plus" | "vite+" | "vp" => Ok(Self::Vite),
+            "none" | "static" | "zero-js" => Ok(Self::None),
+            other => Err(format!(
+                "invalid frontend '{other}': expected one of vite, none"
+            )),
+        }
+    }
+}
+
 /// Configuration options for [`init_workspace`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScaffoldOptions {
@@ -74,6 +119,8 @@ pub struct ScaffoldOptions {
     pub name: String,
     /// Starter preset (`minimal`, `editorial`, or `agency`).
     pub preset: ScaffoldPreset,
+    /// Public frontend toolchain (`vite` with Vite+ + Tailwind v4, or `none` for static CSS).
+    pub frontend: ScaffoldFrontend,
     /// When `false` (default), existing files are preserved untouched and reported in `skipped`.
     /// When `true`, existing files are atomically overwritten.
     pub force: bool,
@@ -84,6 +131,7 @@ impl Default for ScaffoldOptions {
         Self {
             name: "My Stoke Site".to_owned(),
             preset: ScaffoldPreset::default(),
+            frontend: ScaffoldFrontend::default(),
             force: false,
         }
     }
@@ -163,7 +211,7 @@ pub fn init_workspace(
 
     let mut report = ScaffoldReport::default();
 
-    for file in build_starter_files(&options.name, options.preset) {
+    for file in build_starter_files(&options.name, options.preset, options.frontend) {
         let safe = SafePath::resolve(root, &file.rel_path)?;
         let path = safe.as_path();
 
@@ -205,46 +253,68 @@ mod tests {
     #[tokio::test]
     async fn init_workspace_loads_cleanly_for_all_three_presets() {
         for preset in ScaffoldPreset::ALL {
-            let dir = TempDir::new().expect("temp dir");
-            let opts = ScaffoldOptions {
-                name: format!("Studio & Co ({preset})"),
-                preset,
-                force: false,
-            };
-            let report = init_workspace(dir.path(), &opts).expect("init workspace");
-            assert!(!report.created.is_empty());
-            assert!(report.skipped.is_empty());
-            assert!(report.overwritten.is_empty());
+            for frontend in ScaffoldFrontend::ALL {
+                let dir = TempDir::new().expect("temp dir");
+                let opts = ScaffoldOptions {
+                    name: format!("Studio & Co ({preset}/{frontend})"),
+                    preset,
+                    frontend,
+                    force: false,
+                };
+                let report = init_workspace(dir.path(), &opts).expect("init workspace");
+                assert!(!report.created.is_empty());
+                assert!(report.skipped.is_empty());
+                assert!(report.overwritten.is_empty());
 
-            // Verify ContentStore opens with zero load issues.
-            let store = ContentStore::open_from_disk(dir.path())
-                .await
-                .expect("ContentStore loads scaffolded workspace");
-            let graph = store.load();
-            assert!(
-                graph.validation_issues.is_empty(),
-                "preset {preset} had validation issues: {:#?}",
-                graph.validation_issues
-            );
+                // Verify ContentStore opens with zero load issues.
+                let store = ContentStore::open_from_disk(dir.path())
+                    .await
+                    .expect("ContentStore loads scaffolded workspace");
+                let graph = store.load();
+                assert!(
+                    graph.validation_issues.is_empty(),
+                    "preset {preset}/{frontend} had validation issues: {:#?}",
+                    graph.validation_issues
+                );
 
-            // Verify .mcp.json, AGENTS.md, CLAUDE.md, and all 6 skills exist.
-            let mcp_json: serde_json::Value = serde_json::from_str(
-                &std::fs::read_to_string(dir.path().join(".mcp.json")).expect(".mcp.json"),
-            )
-            .expect("valid .mcp.json");
-            assert_eq!(mcp_json["mcpServers"]["stoke"]["command"], "stoke");
-            assert_eq!(mcp_json["mcpServers"]["stoke"]["args"][0], "mcp");
-            assert!(mcp_json["mcpServers"]["stoke"].get("type").is_none());
+                // Verify .mcp.json, AGENTS.md, CLAUDE.md, and all 6 skills exist.
+                let mcp_json: serde_json::Value = serde_json::from_str(
+                    &std::fs::read_to_string(dir.path().join(".mcp.json")).expect(".mcp.json"),
+                )
+                .expect("valid .mcp.json");
+                assert_eq!(mcp_json["mcpServers"]["stoke"]["command"], "stoke");
+                assert_eq!(mcp_json["mcpServers"]["stoke"]["args"][0], "mcp");
+                assert!(mcp_json["mcpServers"]["stoke"].get("type").is_none());
 
-            let agents = std::fs::read_to_string(dir.path().join("AGENTS.md")).expect("AGENTS.md");
-            assert!(agents.lines().count() <= 150);
+                let agents =
+                    std::fs::read_to_string(dir.path().join("AGENTS.md")).expect("AGENTS.md");
+                assert!(agents.lines().count() <= 150);
 
-            let claude = std::fs::read_to_string(dir.path().join("CLAUDE.md")).expect("CLAUDE.md");
-            assert!(claude.starts_with("@AGENTS.md"));
-            assert!(claude.lines().count() <= 30);
+                let claude =
+                    std::fs::read_to_string(dir.path().join("CLAUDE.md")).expect("CLAUDE.md");
+                assert!(claude.starts_with("@AGENTS.md"));
+                assert!(claude.lines().count() <= 30);
 
-            for skill in EMBEDDED_SKILLS {
-                assert!(dir.path().join(skill.rel_path).is_file());
+                match frontend {
+                    ScaffoldFrontend::Vite => {
+                        assert!(dir.path().join("package.json").is_file());
+                        assert!(dir.path().join("vite.config.js").is_file());
+                        assert!(dir.path().join("resources/css/site.css").is_file());
+                        assert!(dir.path().join("resources/js/site.js").is_file());
+                        assert!(dir.path().join("public/build/manifest.json").is_file());
+                        assert!(dir.path().join("public/favicon.svg").is_file());
+                    }
+                    ScaffoldFrontend::None => {
+                        assert!(!dir.path().join("package.json").exists());
+                        assert!(!dir.path().join("vite.config.js").exists());
+                        assert!(dir.path().join("public/css/site.css").is_file());
+                        assert!(dir.path().join("public/favicon.svg").is_file());
+                    }
+                }
+
+                for skill in EMBEDDED_SKILLS {
+                    assert!(dir.path().join(skill.rel_path).is_file());
+                }
             }
         }
     }
@@ -257,6 +327,7 @@ mod tests {
         let opts = ScaffoldOptions {
             name: "Preserved Site".to_owned(),
             preset: ScaffoldPreset::Minimal,
+            frontend: ScaffoldFrontend::Vite,
             force: false,
         };
         let first = init_workspace(dir.path(), &opts).expect("first init");

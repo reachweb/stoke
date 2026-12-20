@@ -15,10 +15,10 @@ The flat-file CMS that agents and editors both understand — shipped as a singl
 Stoke gives developers, editors, and coding agents one content system with plain files in Git as the shared source of truth:
 
 - **Plain Markdown & YAML in Git:** Entries, YAML Blueprints, reusable Fieldsets, global Blocks, Taxonomies, Globals, Navigation trees, and asset `.meta/*.yaml` sidecars serialize deterministically (`IndexMap` key order, atomic temp-file/`fsync`/`rename`). Round-tripping unchanged content produces a zero-byte Git diff.
-- **Zero-JS Public Delivery:** Public pages render purely server-side through a CMS-owned MiniJinja engine with a 7-layer Data Cascade, on-the-fly SIMD WebP/AVIF/JPEG image transforms (`fast_image_resize`), and built-in SEO (`seo_head()`, JSON-LD `@graph`, `hreflang`, `/sitemap.xml`, `/robots.txt`, `/rss/*.xml`). React and Inertia load exclusively on `/cp/*`.
+- **Fast Public Delivery + Vite+ / Tailwind v4 Kickstart:** Public pages render purely server-side through a CMS-owned MiniJinja engine with a 7-layer Data Cascade, `vite()` / `asset()` helpers, on-the-fly SIMD WebP/AVIF/JPEG image transforms (`fast_image_resize`), and built-in SEO (`seo_head()`, JSON-LD `@graph`, `hreflang`, `/sitemap.xml`, `/robots.txt`, `/rss/*.xml`). `stoke init` scaffolds a Vite+ (`vp`) + Tailwind CSS v4 + progressive vanilla JS starter (plus a pre-compiled starter bundle and `--frontend none` zero-Node mode). React and Inertia load exclusively on `/cp/*` from isolated `/vendor/stoke-cp/` assets.
 - **Studio Control Panel (`/cp`):** React 19 + TypeScript + Tailwind CSS v4 + `shadcn/ui` + TipTap v3 authoring studio over Inertia v3, featuring the Aesop rich-text & inline block editor, `@dnd-kit` Replicator & navigation trees, focal-point cropping, split-screen Live Preview over Reverb WebSockets, multi-user presence, optimistic ETag conflict resolution, durable editorial approvals & scheduled publishing, Git diff/commit viewer, and an AI / MCP Approval Inbox.
 - **Native Embedded MCP Server:** Every YAML Blueprint compiles deterministically to **JSON Schema Draft 2020-12** at runtime. The binary embeds an `rmcp` MCP server supporting zero-config local `stdio` (`stoke mcp`) and authenticated Streamable HTTP (`/mcp`) with scoped Personal Access Tokens, draft-only approval policies, structured self-healing error envelopes, 16 tools, and 6 `stoke://` resources.
-- **Hybrid Static Export:** Run `stoke build --static` to crawl all published routes, generate `/sitemap.xml`, `/robots.txt`, and `/rss/*.xml`, pre-render referenced `/img/*` WebP/AVIF/JPEG derivatives, and verify zero broken links for Cloudflare Pages, Netlify, or S3.
+- **Hybrid Static Export:** Run `stoke build --static` to crawl all published routes, generate `/sitemap.xml`, `/robots.txt`, and `/rss/*.xml`, pre-render referenced `/img/*` WebP/AVIF/JPEG derivatives, copy `public/` static assets (`build/assets/*`, `favicon.svg`, fonts), and verify zero broken links for Cloudflare Pages, Netlify, or S3.
 
 ---
 
@@ -67,11 +67,13 @@ cp ../stoke/.env.example .env
 ../stoke/target/release/stoke key:generate
 ../stoke/target/release/stoke migrate --force
 
-# 4. Serve the public site and Control Panel (http://127.0.0.1:8000 and /cp/setup)
+# 4. Serve immediately with the prebuilt starter bundle, or run Vite+ HMR + Stoke together
 ../stoke/target/release/stoke serve
+# Or for live Tailwind CSS v4 + JS HMR:
+npm install && ../stoke/target/release/stoke dev
 ```
 
-For local development with Vite HMR and the Rust server running together, use `laravel dev` (or run `npm run dev` alongside `cargo run -- serve`). See [`docs/QUICKSTART.md`](docs/QUICKSTART.md) for the complete walkthrough including first-run setup, `stoke validate --strict`, static export, and connecting Claude Code, Cursor, or Antigravity via `stoke mcp`.
+See [`docs/QUICKSTART.md`](docs/QUICKSTART.md) for the complete walkthrough including first-run setup, `stoke dev`, `stoke validate --strict`, static export, and connecting Claude Code, Cursor, or Antigravity via `stoke mcp`.
 
 ---
 

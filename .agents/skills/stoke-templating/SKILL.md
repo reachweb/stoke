@@ -60,6 +60,8 @@ Variables merge from lowest to highest precedence. Later layers override earlier
 | `stoke_field` | `stoke_field(path, label=none)` — emits preview-only `data-stoke-field="<path>"` (plus optional HTML-escaped `data-stoke-label`) strictly during authenticated CP Live Preview renders; returns zero bytes on public SSR, static export, and MCP previews. |
 | `stoke_block` | `stoke_block(block, field=none)` — emits preview-only `data-stoke-block="<id>" data-stoke-block-type="<type>"` (plus optional `data-stoke-block-field`) for custom block loops; returns zero bytes outside CP Live Preview. |
 | `seo_head` | `seo_head(title=none, description=none, image=none, canonical=none, noindex=none)` — emits `<title>`, meta, OG, Twitter, `hreflang`, and JSON-LD. See `.agents/skills/stoke-media-seo/SKILL.md`. |
+| `vite` | `vite('resources/css/site.css', 'resources/js/site.js')` — emits Vite+ HMR tags in local dev (`public/hot`) or hashed `/build/assets/*` `<link>`/`<script type="module">` tags from `public/build/manifest.json` in production and static exports. |
+| `asset` | `asset('favicon.svg')` — resolves a static file path under `public/` to a safe root-relative URL (`/favicon.svg`). |
 
 ## Visual Click-to-Edit Markers (Split-Screen Live Preview)
 
@@ -85,7 +87,9 @@ Inside any block partial invoked by `render_blocks(entry.blocks)`:
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" type="image/svg+xml" href="{{ asset('favicon.svg') }}">
   {{ seo_head() }}
+  {{ vite('resources/css/site.css', 'resources/js/site.js') }}
 </head>
 <body>
   <header>
@@ -168,7 +172,7 @@ Inside any block partial invoked by `render_blocks(entry.blocks)`:
 
 ## Anti-Patterns
 
-- Never inject React, Inertia, or SPA `<script>` bundles into `templates/layouts/base.html`.
+- Never inject Control Panel React/Inertia bundles into `templates/layouts/base.html`; load public site CSS/JS via `vite()` or `asset()`.
 - Never write `{{ block.heading }}` inside `templates/blocks/*.html`; use `{{ values.heading }}`.
 - Never render raw `<img>` tags without `alt="..."` (`check_broken_links` flags missing `alt` attributes; use `alt=""` for purely decorative images or prefer `picture()`).
 - Never use raw `| safe` on plain `text` or `textarea` fields; use `| markdown` for Markdown fields.

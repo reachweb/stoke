@@ -40,7 +40,12 @@ Stoke is a compiled Rust flat-file CMS built on `laravel-rust`. Content, schemas
 │   └── trees/
 │       ├── collections/<col>.yaml   # Structured collection hierarchy
 │       └── navigations/<nav>.yaml   # Navigation menu trees
-├── templates/                       # Zero-JS public MiniJinja templates
+├── templates/                       # Public MiniJinja templates (Tailwind v4 + progressive JS)
+├── resources/
+│   ├── css/site.css                 # Tailwind CSS v4 entry (@tailwindcss/vite)
+│   └── js/site.js                   # Progressive vanilla JS entry (compiled by Vite+)
+├── public/                          # Static site files (favicon.svg) & Vite+ build (public/build/)
+├── package.json & vite.config.js    # Vite+ (vp) + Tailwind CSS v4 public site toolchain
 └── storage/app/public/assets/       # Public media files + .meta/<file>.yaml sidecars
 ```
 
@@ -120,14 +125,14 @@ mcp:
 
 | Command | Purpose |
 | :--- | :--- |
-| `stoke init [--name "..."] [--preset minimal\|editorial\|agency] [--force] [--path <dir>]` | Scaffold starter config, blueprints, content, Zero-JS templates, `.mcp.json`, `AGENTS.md`, `CLAUDE.md`, and skills, then auto-run `stoke validate`. |
-| `stoke validate [--strict] [--json] [--skip-links] [--path <dir>]` | Validate YAML syntax, Blueprints, content, templates, partials, relations, assets, and rendered links/alt text. Exits `0` on pass, `1` on failure. |
-| `stoke build --static [--out <dir>] [--clean] [--base-url <url>] [--path <dir>] [--json]` | Export all published routes, `/sitemap.xml`, `/robots.txt`, `/rss/*.xml`, `404.html`, and pre-rendered `/img/*` derivatives into a static deployable bundle. |
+| `stoke init [--name "..."] [--preset minimal\|editorial\|agency] [--frontend vite\|none] [--force] [--path <dir>]` | Scaffold starter config, blueprints, content, templates, Vite+ + Tailwind v4 (or static CSS) frontend, `.mcp.json`, `AGENTS.md`, `CLAUDE.md`, and skills, then auto-run `stoke validate`. |
+| `stoke dev [--host 127.0.0.1] [--port 8000] [--reverb] [--no-frontend]` | Run `stoke serve` and the site frontend dev server (`vp dev` / `npm run dev`) concurrently with prefixed logs and clean Ctrl-C shutdown. |
+| `stoke validate [--strict] [--json] [--skip-links] [--path <dir>]` | Validate YAML syntax, Blueprints, content, templates, partials, relations, assets, static `public/` assets, and rendered links/alt text. Exits `0` on pass, `1` on failure. |
+| `stoke build --static [--out <dir>] [--clean] [--base-url <url>] [--path <dir>] [--json]` | Export all published routes, `/sitemap.xml`, `/robots.txt`, `/rss/*.xml`, `404.html`, pre-rendered `/img/*` derivatives, and `public/` static assets into a static deployable bundle. |
 | `stoke mcp [--read-only] [--draft-only] [--path <dir>]` | Start the embedded `rmcp` server over `stdio` (all logs routed strictly to `stderr`; `stdout` carries only JSON-RPC). |
 | `stoke token:create --name "<name>" --scopes "<csv>" [--draft-only] [--rate-limit-rpm <rpm>] [--expires-in-days <n>] [--json]` | Mint a scoped Personal Access Token (`stoke_pat_...`) for Streamable HTTP `/mcp`; prints plaintext once to `stdout`. |
 | `stoke user:create --name "<name>" --email "<email>" --password "<pw>" [--super] [--role <handle>] [--json]` | Create a Control Panel user account in the operational database (minimum 12-character password). |
 | `stoke skills:sync [--check] [--no-overwrite] [--force] [--path <dir>]` | Refresh the 6 Stoke-managed `.agents/skills/stoke-*/SKILL.md` files from the binary after upgrades. |
-| `laravel dev` | Run the local Rust web server and Vite dev server together. |
 
 ## Embedded MCP Server (Tools, Resources & Security)
 

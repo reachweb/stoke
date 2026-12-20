@@ -82,6 +82,15 @@ async fn stoke_init_all_three_presets_pass_strict_validate_with_zero_errors_and_
             "templates/articles/show.html",
             "templates/blocks/hero.html",
             "templates/blocks/callout.html",
+            "package.json",
+            "vite.config.js",
+            "resources/css/site.css",
+            "resources/js/site.js",
+            "public/favicon.svg",
+            "public/build/manifest.json",
+            "public/build/assets/site-starter.css",
+            "public/build/assets/site-starter.js",
+            ".gitignore",
             ".mcp.json",
             "herd.yml",
             "AGENTS.md",
@@ -98,16 +107,57 @@ async fn stoke_init_all_three_presets_pass_strict_validate_with_zero_errors_and_
         let herd_yml = fs::read_to_string(workspace.path().join("herd.yml")).unwrap();
         assert_eq!(herd_yml, "app_server:\n  command: stoke serve --port {{port}}\n");
 
-        // Verify Zero-JS public layout invariant and responsive header padding.
+        // Verify Vite+ + Tailwind CSS v4 public layout uses site vite() / asset(), responsive
+        // header padding (`px-6 py-4`), and zero CP SPA bundles.
         let base_html =
             fs::read_to_string(workspace.path().join("templates/layouts/base.html")).unwrap();
         assert!(
-            !base_html.to_ascii_lowercase().contains("<script"),
-            "starter public layout must remain Zero-JS"
+            base_html.contains("vite('resources/css/site.css', 'resources/js/site.js')"),
+            "default Vite+ preset layout must load site assets via vite()"
         );
+        assert!(
+            base_html.contains("asset('favicon.svg')"),
+            "default layout must reference favicon via asset()"
+        );
+        assert!(
+            !base_html.contains("/vendor/stoke-cp/")
+                && !base_html.to_ascii_lowercase().contains("inertia"),
+            "public layout must never inject Control Panel Inertia/React bundles"
+        );
+        assert!(
+            !base_html.to_ascii_lowercase().contains("<script"),
+            "base.html must not hardcode raw inline <script> tags"
+        );
+
+        let pkg_json: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(workspace.path().join("package.json")).unwrap(),
+        )
+        .expect("valid starter package.json");
+        assert_eq!(pkg_json["scripts"]["dev"], "vp dev");
+        assert_eq!(pkg_json["scripts"]["build"], "vp build");
+        assert!(pkg_json["devDependencies"].get("vite-plus").is_some());
+        assert!(pkg_json["devDependencies"].get("@tailwindcss/vite").is_some());
+        assert!(pkg_json["devDependencies"].get("laravel-vite-plugin").is_some());
         assert!(base_html.contains("{{ seo_head() }}"));
-        assert!(base_html.contains("padding-inline: 1.5rem;"));
-        assert!(base_html.contains("padding-block: 1rem;"));
+        assert!(
+            base_html.contains("px-6 py-4"),
+            "starter header must keep non-overlapping horizontal and vertical padding"
+        );
+        let starter_css =
+            fs::read_to_string(workspace.path().join("public/build/assets/site-starter.css"))
+                .unwrap();
+        assert!(starter_css.contains(".px-6 { padding-left: 1.5rem; padding-right: 1.5rem; }"));
+        assert!(starter_css.contains(".py-4 { padding-top: 1rem; padding-bottom: 1rem; }"));
+
+        // Verify starter templates retain V2.1 visual click-to-edit markers.
+        let article_show_html =
+            fs::read_to_string(workspace.path().join("templates/articles/show.html")).unwrap();
+        assert!(article_show_html.contains("stoke_field('title')"));
+        assert!(article_show_html.contains("stoke_field('body')"));
+        let page_show_html =
+            fs::read_to_string(workspace.path().join("templates/pages/show.html")).unwrap();
+        assert!(page_show_html.contains("stoke_field('title')"));
+        assert!(page_show_html.contains("stoke_field('summary')"));
 
         // Verify starter blueprints do not duplicate the Markdown body field.
         let article_bp = fs::read_to_string(
@@ -282,6 +332,7 @@ async fn starter_site_uses_app_url_for_canonical_and_og_url_tags() -> laravel::R
     let opts = stoke_core::scaffold::ScaffoldOptions {
         name: "Fieldnotes".to_owned(),
         preset: ScaffoldPreset::Editorial,
+        frontend: stoke_core::scaffold::ScaffoldFrontend::default(),
         force: false,
     };
     stoke_core::scaffold::init_workspace(workspace.path(), &opts).expect("init workspace");
@@ -326,4 +377,46 @@ async fn starter_site_uses_app_url_for_canonical_and_og_url_tags() -> laravel::R
     );
 
     Ok(())
+}
+
+#[tokio::test]
+async fn stoke_init_frontend_none_scaffolds_zero_node_static_css_workspace() {
+    let host_dir = TempDir::new().expect("host temp dir");
+    let app = build_cli_app(host_dir.path());
+    let workspace = TempDir::new().expect("static workspace");
+
+    let init_res = app
+        .command(&format!(
+            "init --name \"Static Notes\" --preset editorial --frontend none --path {}",
+            workspace.path().display()
+        ))
+        .await;
+    init_res
+        .assert_successful()
+        .assert_error_output_contains("Automatic stoke validate PASSED");
+
+    assert!(!workspace.path().join("package.json").exists());
+    assert!(!workspace.path().join("vite.config.js").exists());
+    assert!(!workspace.path().join("public/build/manifest.json").exists());
+    assert!(workspace.path().join("public/css/site.css").is_file());
+    assert!(workspace.path().join("public/favicon.svg").is_file());
+
+    let base_html =
+        fs::read_to_string(workspace.path().join("templates/layouts/base.html")).unwrap();
+    assert!(base_html.contains("asset('css/site.css')"));
+    assert!(!base_html.contains("vite("));
+    assert!(!base_html.to_ascii_lowercase().contains("<script"));
+
+    let val_res = app
+        .command(&format!(
+            "validate --strict --json --path {}",
+            workspace.path().display()
+        ))
+        .await;
+    val_res.assert_successful();
+    let report: ValidateCommandReport =
+        serde_json::from_str(val_res.output()).expect("valid validate JSON");
+    assert!(report.valid);
+    assert_eq!(report.error_count, 0);
+    assert_eq!(report.warning_count, 0);
 }

@@ -1,6 +1,7 @@
-//! Stoke CLI console commands (`stoke init`, `stoke validate`, `stoke build`, `stoke mcp`, `stoke skills:sync`, `stoke token:create`, `stoke user:create`).
+//! Stoke CLI console commands (`stoke init`, `stoke dev`, `stoke validate`, `stoke build`, `stoke mcp`, `stoke skills:sync`, `stoke token:create`, `stoke user:create`).
 
 pub mod build;
+pub mod dev;
 pub mod init;
 pub mod mcp;
 pub mod skills;
@@ -9,6 +10,7 @@ pub mod user;
 pub mod validate;
 
 pub use build::{BuildCommand, BuildCommandReport, MediaImageRenderer, run_static_build};
+pub use dev::{DevCommand, FrontendPm, FrontendRunner, has_package_dev_script, resolve_frontend_runner};
 pub use init::InitCommand;
 pub use mcp::{
     McpCommand, build_mcp_server_for_workspace, build_mcp_server_from_state, init_stderr_tracing,
@@ -58,6 +60,8 @@ where
                 | "list"
                 | "init"
                 | "stoke:init"
+                | "dev"
+                | "stoke:dev"
                 | "validate"
                 | "stoke:validate"
                 | "build"
@@ -111,6 +115,7 @@ mod tests {
         assert!(is_keyless_cli_invocation(["stoke", "-V"]));
         assert!(is_keyless_cli_invocation(["stoke", "serve", "--help"]));
         assert!(is_keyless_cli_invocation(["stoke", "init", "--preset", "editorial"]));
+        assert!(is_keyless_cli_invocation(["stoke", "dev", "--port", "8000"]));
         assert!(is_keyless_cli_invocation(["stoke", "validate", "--strict"]));
         assert!(is_keyless_cli_invocation(["stoke", "build", "--static", "--out", "dist"]));
         assert!(is_keyless_cli_invocation(["stoke", "mcp", "--draft-only"]));

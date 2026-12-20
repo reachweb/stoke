@@ -50,7 +50,7 @@ mkdir -p ~/sites/fieldnotes && cd ~/sites/fieldnotes
 stoke init --name "Fieldnotes" --preset editorial
 ```
 
-`stoke init` is non-destructive by default (pass `--force` to overwrite existing files). In addition to `config/stoke.yaml`, Blueprints, sample content, and Zero-JS templates, it writes:
+`stoke init` is non-destructive by default (pass `--force` to overwrite existing files). By default (`--frontend vite`) it scaffolds a **Vite+ (`vp`) + Tailwind CSS v4 + progressive vanilla JS** starter (`package.json`, `vite.config.js`, `resources/css/site.css`, `resources/js/site.js`, `public/favicon.svg`, and a pre-compiled starter `public/build/` so `stoke serve` renders styled HTML before `npm install`). Pass `--frontend none` for a zero-Node static CSS site (`public/css/site.css`). In addition to `config/stoke.yaml`, Blueprints, sample content, and MiniJinja templates (`{{ vite(...) }}` / `{{ asset(...) }}`), it writes:
 
 - `.mcp.json` — Portable `stdio` MCP client configuration (`stoke mcp`)
 - `herd.yml` — Laravel Herd application server configuration (`stoke serve --port {{port}}`)
@@ -100,16 +100,23 @@ Create your first Control Panel administrator in either of two ways:
 
 ## 4. Run the Server & Author Content
 
-Start the web server:
+Start the web server immediately using the prebuilt starter bundle:
 
 ```bash
 stoke serve
 ```
 
-*(When developing inside the Stoke repo itself with hot frontend reloads, run `laravel dev`, or run `npm run dev` alongside `cargo run -- serve`.)*
+Or install frontend dependencies and run **Stoke + Vite+ HMR** together in one terminal (with live Tailwind CSS v4 and JS reloads):
+
+```bash
+npm install
+stoke dev
+```
+
+*(Pass `stoke dev --reverb` to also run the local Reverb WebSocket server for Split-Screen Live Preview. When developing Stoke's own Control Panel inside the Stoke repository, run `npm run dev` alongside `cargo run -- serve` — CP assets stay isolated under `/vendor/stoke-cp/` so they never collide with your site's `public/build/`.)*
 
 Open:
-- **Public site (Zero-JS HTML):** `http://127.0.0.1:8000/`
+- **Public site (MiniJinja + Tailwind v4):** `http://127.0.0.1:8000/`
 - **Control Panel (React + Inertia v3):** `http://127.0.0.1:8000/cp`
 - **Built-in SEO endpoints:** `/sitemap.xml`, `/robots.txt`, `/rss/articles.xml`
 - **Public Content API:** `/api/v1/content/collections/articles`
@@ -143,7 +150,7 @@ To generate a self-contained static site ready for Cloudflare Pages, Netlify, or
 stoke build --static --clean --out dist --base-url https://fieldnotes.example.com
 ```
 
-This writes clean-URL HTML files (`index.html`, `about/index.html`, `articles/index.html`, `404.html`), `sitemap.xml`, `robots.txt`, `rss/articles.xml`, and pre-rendered `/img/*` WebP/AVIF/JPEG derivatives into `dist/`, excluding all `draft`, `in_review`, `scheduled`, and future-dated entries, and verifies zero broken links on disk.
+This writes clean-URL HTML files (`index.html`, `about/index.html`, `articles/index.html`, `404.html`), `sitemap.xml`, `robots.txt`, `rss/articles.xml`, pre-rendered `/img/*` WebP/AVIF/JPEG derivatives, and `public/` static assets (`build/assets/*`, `favicon.svg`, fonts, CSS/JS) into `dist/`, excluding `public/hot`, Control Panel assets, and all `draft`, `in_review`, `scheduled`, and future-dated entries, and verifies zero broken links on disk.
 
 ---
 

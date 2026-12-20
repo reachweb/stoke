@@ -2,7 +2,7 @@
 
 > **Framework status:** Stoke runs on `laravel-rust` `v0.1.5` (public beta). Test upgrades against `cargo test --workspace` and your staging environment before rolling out changes.
 
-Stoke ships as a single compiled Rust binary (`stoke`) with the compiled Control Panel (`public/build/`) and root Inertia shell embedded at build time (while still allowing on-disk `public/build/` or `resources/views/app.html` overrides when desired). Because content lives in plain Markdown/YAML files and operational state lives in SQLite or PostgreSQL, you can deploy Stoke in four shapes:
+Stoke ships as a single compiled Rust binary (`stoke`) with the compiled Control Panel (`public/vendor/stoke-cp/`) and root Inertia shell embedded at build time (while still allowing on-disk `public/vendor/stoke-cp/` or `resources/views/app.html` overrides when desired, leaving `public/build/` and `public/hot` 100% owned by your public site). Because content lives in plain Markdown/YAML files and operational state lives in SQLite or PostgreSQL, you can deploy Stoke in four shapes:
 
 1. **Single-binary Linux VPS** (`systemd` + Caddy or Nginx + SQLite WAL)
 2. **Docker / Docker Compose** (`Dockerfile` + `docker-compose.yml` + optional Reverb & Postgres)
@@ -40,7 +40,7 @@ Never commit `.env` or bake secrets into container images. Stoke fails closed ou
 
 ### Option A: Download a Prebuilt Release Binary (Recommended)
 
-Tagged releases publish stripped, self-contained tarballs (`stoke-<tag>-<target>.tar.gz`) plus `SHA256SUMS.txt` on [GitHub Releases](https://github.com/reachweb/stoke/releases) for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin`. Each binary embeds the compiled Vite Control Panel bundle (`public/build/`) and `resources/views/app.html` shell so no separate frontend asset sync is required.
+Tagged releases publish stripped, self-contained tarballs (`stoke-<tag>-<target>.tar.gz`) plus `SHA256SUMS.txt` on [GitHub Releases](https://github.com/reachweb/stoke/releases) for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin`. Each binary embeds the compiled Control Panel bundle (`public/vendor/stoke-cp/`) and `resources/views/app.html` shell so no separate CP asset sync is required.
 
 ```bash
 VERSION="v0.1.0"
@@ -58,7 +58,7 @@ sudo install -m 755 -o stoke -g stoke "stoke-${VERSION}-${TARGET}/stoke" /srv/st
 ### Option B: Build Release Artifacts from Source
 
 ```bash
-# Build Control Panel assets first so `build.rs` embeds `public/build/` into `stoke`
+# Build Control Panel assets first so `build.rs` embeds `public/vendor/stoke-cp/` into `stoke`
 npm ci && npm run build
 
 # Build stripped release binary (outputs target/release/stoke)
@@ -78,7 +78,8 @@ strip target/release/stoke
 ├── content/                   # Git-tracked Markdown/YAML content
 ├── templates/                 # Git-tracked Zero-JS MiniJinja templates
 ├── resources/views/app.html   # Optional override (embedded in release binary)
-├── public/build/              # Optional override (embedded in release binary)
+├── public/build/              # Public site Vite+ build output (`npm run build`)
+├── public/vendor/stoke-cp/    # Optional CP override (embedded in release binary)
 ├── storage/
 │   ├── app/public/assets/     # Uploaded media + .meta/*.yaml sidecars
 │   ├── cache/images/          # Content-addressed BLAKE3 image derivatives
@@ -244,7 +245,7 @@ sqlite3 /srv/stoke/storage/stoke.sqlite ".backup '/var/backups/stoke/stoke-$(dat
 
 ### Prebuilt Multi-Arch Container Images (GHCR)
 
-Every tagged release publishes multi-architecture (`linux/amd64` and `linux/arm64`) images to GitHub Container Registry (`ghcr.io/reachweb/stoke`) directly from [`Dockerfile`](../Dockerfile), with Control Panel assets both served from `/app/public/build` and embedded inside `/usr/local/bin/stoke`:
+Every tagged release publishes multi-architecture (`linux/amd64` and `linux/arm64`) images to GitHub Container Registry (`ghcr.io/reachweb/stoke`) directly from [`Dockerfile`](../Dockerfile), with Control Panel assets both served from `/app/public/vendor/stoke-cp` and embedded inside `/usr/local/bin/stoke`:
 
 - **Default slim runtime (`runtime`)**: `ghcr.io/reachweb/stoke:0.1.0`, `ghcr.io/reachweb/stoke:0.1`, `ghcr.io/reachweb/stoke:latest`
 - **Distroless runtime (`runtime-distroless`)**: `ghcr.io/reachweb/stoke:0.1.0-distroless`, `ghcr.io/reachweb/stoke:0.1-distroless`, `ghcr.io/reachweb/stoke:distroless`

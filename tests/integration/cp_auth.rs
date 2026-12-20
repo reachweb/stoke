@@ -473,6 +473,7 @@ async fn unmigrated_database_shows_clear_503_on_cp_while_public_stays_stateless(
     let opts = stoke_core::scaffold::ScaffoldOptions {
         name: "Unmigrated Site".to_owned(),
         preset: stoke_core::scaffold::ScaffoldPreset::Minimal,
+        frontend: stoke_core::scaffold::ScaffoldFrontend::default(),
         force: false,
     };
     stoke_core::scaffold::init_workspace(workspace.path(), &opts).expect("init workspace");
@@ -520,6 +521,7 @@ async fn env_cp_prefix_override_aligns_routes_redirects_csp_and_503() -> laravel
     let opts = stoke_core::scaffold::ScaffoldOptions {
         name: "Custom Prefix Site".to_owned(),
         preset: stoke_core::scaffold::ScaffoldPreset::Minimal,
+        frontend: stoke_core::scaffold::ScaffoldFrontend::default(),
         force: false,
     };
     stoke_core::scaffold::init_workspace(workspace.path(), &opts).expect("init workspace");

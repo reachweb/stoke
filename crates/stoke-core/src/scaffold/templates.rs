@@ -1,10 +1,11 @@
 //! Starter workspace file generators for `stoke init` (`T3.7`).
 //!
-//! Produces deterministic, YAML 1.2 compliant, Zero-JS starter projects across all three presets
-//! (`minimal`, `editorial`, `agency`) that pass `stoke validate --strict` with zero errors and
-//! zero warnings out of the box.
+//! Produces deterministic, YAML 1.2 compliant starter projects across all three presets
+//! (`minimal`, `editorial`, `agency`) and both frontend modes (`vite` with Vite+ and Tailwind CSS
+//! v4 plus progressive vanilla JS, or `none` with standalone static CSS) that pass
+//! `stoke validate --strict` with zero errors and zero warnings out of the box.
 
-use crate::scaffold::ScaffoldPreset;
+use crate::scaffold::{ScaffoldFrontend, ScaffoldPreset};
 
 /// A single generated file ready to be written into a Stoke workspace.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,7 +34,11 @@ const ARTICLE_WELCOME_ID: &str = "01JFA000000000000000000010";
 /// Builds the complete ordered list of starter project files (excluding `.agents/skills/*`,
 /// which are written from [`crate::scaffold::skills::EMBEDDED_SKILLS`]).
 #[must_use]
-pub fn build_starter_files(site_name: &str, preset: ScaffoldPreset) -> Vec<ScaffoldFile> {
+pub fn build_starter_files(
+    site_name: &str,
+    preset: ScaffoldPreset,
+    frontend: ScaffoldFrontend,
+) -> Vec<ScaffoldFile> {
     let clean_name = sanitize_display_name(site_name);
     let quoted_name = yaml_quote(&clean_name);
 
@@ -159,8 +164,42 @@ pub fn build_starter_files(site_name: &str, preset: ScaffoldPreset) -> Vec<Scaff
         render_main_nav(has_agency),
     ));
 
-    // 5. Clean Zero-JS MiniJinja Templates
-    files.push(ScaffoldFile::new("templates/layouts/base.html", BASE_LAYOUT_HTML));
+    // 5. Public MiniJinja Templates & Frontend Kickstart Assets
+    files.push(ScaffoldFile::new(".gitignore", STARTER_GITIGNORE));
+    files.push(ScaffoldFile::new("public/favicon.svg", STARTER_FAVICON_SVG));
+
+    match frontend {
+        ScaffoldFrontend::Vite => {
+            files.push(ScaffoldFile::new("package.json", STARTER_PACKAGE_JSON));
+            files.push(ScaffoldFile::new("vite.config.js", STARTER_VITE_CONFIG_JS));
+            files.push(ScaffoldFile::new("resources/css/site.css", STARTER_SITE_CSS));
+            files.push(ScaffoldFile::new("resources/js/site.js", STARTER_SITE_JS));
+            files.push(ScaffoldFile::new(
+                "public/build/manifest.json",
+                STARTER_PREBUILT_MANIFEST_JSON,
+            ));
+            files.push(ScaffoldFile::new(
+                "public/build/assets/site-starter.css",
+                STARTER_PREBUILT_CSS,
+            ));
+            files.push(ScaffoldFile::new(
+                "public/build/assets/site-starter.js",
+                STARTER_SITE_JS,
+            ));
+            files.push(ScaffoldFile::new(
+                "templates/layouts/base.html",
+                BASE_LAYOUT_VITE_HTML,
+            ));
+        }
+        ScaffoldFrontend::None => {
+            files.push(ScaffoldFile::new("public/css/site.css", STARTER_PREBUILT_CSS));
+            files.push(ScaffoldFile::new(
+                "templates/layouts/base.html",
+                BASE_LAYOUT_STATIC_HTML,
+            ));
+        }
+    }
+
     files.push(ScaffoldFile::new(
         "templates/pages/home.html",
         render_home_template(has_agency),
@@ -207,7 +246,10 @@ pub fn build_starter_files(site_name: &str, preset: ScaffoldPreset) -> Vec<Scaff
     // 6. Cross-Agent AI Workspace & Local Server Files (`R3.1 §5.3–5.4`)
     files.push(ScaffoldFile::new(".mcp.json", MCP_JSON));
     files.push(ScaffoldFile::new("herd.yml", HERD_YML));
-    files.push(ScaffoldFile::new("AGENTS.md", render_agents_md(&clean_name, preset)));
+    files.push(ScaffoldFile::new(
+        "AGENTS.md",
+        render_agents_md(&clean_name, preset, frontend),
+    ));
     files.push(ScaffoldFile::new("CLAUDE.md", CLAUDE_MD));
 
     files
@@ -873,49 +915,362 @@ tree:
     )
 }
 
-const BASE_LAYOUT_HTML: &str = r#"<!doctype html>
+const STARTER_GITIGNORE: &str = r#"# Environment & Local Secrets
+.env
+.env.local
+.env.*.local
+
+# Node / Vite+ / Frontend Build Output
+/node_modules/
+/public/build/
+/public/hot
+/dist/
+
+# Operational Runtime State
+/storage/stoke.sqlite
+/storage/stoke.sqlite-shm
+/storage/stoke.sqlite-wal
+/storage/cache/
+/storage/logs/*
+!/storage/logs/.gitkeep
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+"#;
+
+const STARTER_FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
+  <rect width="32" height="32" rx="8" fill="#1B1B1F"/>
+  <path d="M9 21.5L16 9.5L23 21.5H9Z" fill="#FAFAFB"/>
+  <circle cx="16" cy="18.5" r="2.5" fill="#FF5A4D"/>
+</svg>
+"##;
+
+const STARTER_PACKAGE_JSON: &str = r#"{
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vp dev",
+    "build": "vp build",
+    "check": "vp check",
+    "check:fix": "vp check --fix"
+  },
+  "devDependencies": {
+    "@tailwindcss/typography": "^0.5.19",
+    "@tailwindcss/vite": "^4.3.5",
+    "laravel-vite-plugin": "^3.2.1",
+    "tailwindcss": "^4.3.5",
+    "vite": "npm:@voidzero-dev/vite-plus-core@latest",
+    "vite-plus": "^1.11.1"
+  },
+  "overrides": {
+    "vite": "npm:@voidzero-dev/vite-plus-core@latest"
+  }
+}
+"#;
+
+const STARTER_VITE_CONFIG_JS: &str = r#"import { defineConfig } from 'vite-plus';
+import laravel from 'laravel-vite-plugin';
+import tailwindcss from '@tailwindcss/vite';
+
+export default defineConfig({
+  plugins: [
+    laravel({
+      input: ['resources/css/site.css', 'resources/js/site.js'],
+      refresh: ['templates/**', 'content/**'],
+    }),
+    tailwindcss(),
+  ],
+  fmt: {
+    singleQuote: true,
+    ignorePatterns: [
+      'content/**',
+      'blueprints/**',
+      'fieldsets/**',
+      'blocks/**',
+      'config/**',
+      'templates/**',
+      '.agents/**',
+      'AGENTS.md',
+      'CLAUDE.md',
+      'herd.yml',
+      'public/build/**',
+      'dist/**',
+      'storage/**',
+    ],
+  },
+  lint: {
+    ignorePatterns: ['public/build/**', 'dist/**', 'storage/**'],
+  },
+});
+"#;
+
+const STARTER_SITE_CSS: &str = r##"@import 'tailwindcss';
+@plugin "@tailwindcss/typography";
+
+@source "../../templates/**/*.html";
+@source "../../templates/**/*.jinja";
+@source "../js/**/*.js";
+
+@theme {
+  --color-canvas: #fafafb;
+  --color-surface: #ffffff;
+  --color-ink: #1b1b1f;
+  --color-muted: #56565f;
+  --color-line: #e4e4e8;
+  --color-accent: #1b1b1f;
+  --color-signal: #ff5a4d;
+  --font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+@layer base {
+  html {
+    color: var(--color-ink);
+    background-color: var(--color-canvas);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  a {
+    text-underline-offset: 3px;
+  }
+}
+"##;
+
+const STARTER_SITE_JS: &str = r#"// Stoke public site entry point (compiled by Vite+).
+// Add vanilla ES modules here, or install progressive tools like Alpine.js or HTMX.
+
+function initMobileNav() {
+  const toggle = document.querySelector('[data-nav-toggle]');
+  const menu = document.querySelector('[data-nav-menu]');
+  if (!toggle || !menu) {
+    return;
+  }
+
+  const setOpen = (open) => {
+    toggle.setAttribute('aria-expanded', String(open));
+    menu.classList.toggle('hidden', !open);
+  };
+
+  toggle.addEventListener('click', () => {
+    const expanded = toggle.getAttribute('aria-expanded') === 'true';
+    setOpen(!expanded);
+  });
+
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && toggle.getAttribute('aria-expanded') === 'true') {
+      setOpen(false);
+      toggle.focus();
+    }
+  });
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', initMobileNav, { once: true });
+} else {
+  initMobileNav();
+}
+"#;
+
+const STARTER_PREBUILT_MANIFEST_JSON: &str = r#"{
+  "resources/css/site.css": {
+    "file": "assets/site-starter.css",
+    "src": "resources/css/site.css",
+    "isEntry": true
+  },
+  "resources/js/site.js": {
+    "file": "assets/site-starter.js",
+    "src": "resources/js/site.js",
+    "isEntry": true
+  }
+}
+"#;
+
+/// Pre-compiled starter stylesheet covering every utility class and prose rule used by the
+/// default templates so `stoke init && stoke serve` renders styled HTML before `npm install`.
+const STARTER_PREBUILT_CSS: &str = r##"/* Pre-compiled starter stylesheet (replaced automatically by `npm run build` / `vp build`). */
+:root {
+  --color-canvas: #fafafb;
+  --color-surface: #ffffff;
+  --color-ink: #1b1b1f;
+  --color-muted: #56565f;
+  --color-line: #e4e4e8;
+  --color-accent: #1b1b1f;
+  --color-signal: #ff5a4d;
+  --font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+*, *::before, *::after { box-sizing: border-box; }
+html { color: var(--color-ink); background-color: var(--color-canvas); font-family: var(--font-sans); line-height: 1.65; -webkit-font-smoothing: antialiased; }
+body { margin: 0; min-height: 100vh; display: flex; flex-direction: column; }
+a { color: inherit; text-underline-offset: 3px; }
+.hidden { display: none; }
+.flex { display: flex; }
+.inline-flex { display: inline-flex; }
+.grid { display: grid; }
+.flex-1 { flex: 1 1 0%; }
+.flex-col { flex-direction: column; }
+.flex-wrap { flex-wrap: wrap; }
+.items-center { align-items: center; }
+.justify-between { justify-content: space-between; }
+.justify-center { justify-content: center; }
+.gap-2 { gap: 0.5rem; }
+.gap-3 { gap: 0.75rem; }
+.gap-4 { gap: 1rem; }
+.gap-6 { gap: 1.5rem; }
+.space-y-3 > :not(:first-child) { margin-top: 0.75rem; }
+.space-y-4 > :not(:first-child) { margin-top: 1rem; }
+.space-y-6 > :not(:first-child) { margin-top: 1.5rem; }
+.space-y-8 > :not(:first-child) { margin-top: 2rem; }
+.space-y-10 > :not(:first-child) { margin-top: 2.5rem; }
+.mx-auto { margin-left: auto; margin-right: auto; }
+.mt-1 { margin-top: 0.25rem; }
+.mt-2 { margin-top: 0.5rem; }
+.mt-3 { margin-top: 0.75rem; }
+.mt-4 { margin-top: 1rem; }
+.mt-6 { margin-top: 1.5rem; }
+.mt-8 { margin-top: 2rem; }
+.mb-0 { margin-bottom: 0; }
+.w-full { width: 100%; }
+.max-w-5xl { max-width: 64rem; }
+.max-w-2xl { max-width: 42rem; }
+.max-w-\[68ch\] { max-width: 68ch; }
+.px-3 { padding-left: 0.75rem; padding-right: 0.75rem; }
+.px-5 { padding-left: 1.25rem; padding-right: 1.25rem; }
+.px-6 { padding-left: 1.5rem; padding-right: 1.5rem; }
+.py-1\.5 { padding-top: 0.375rem; padding-bottom: 0.375rem; }
+.py-2\.5 { padding-top: 0.625rem; padding-bottom: 0.625rem; }
+.py-4 { padding-top: 1rem; padding-bottom: 1rem; }
+.py-8 { padding-top: 2rem; padding-bottom: 2rem; }
+.py-12 { padding-top: 3rem; padding-bottom: 3rem; }
+.p-6 { padding: 1.5rem; }
+.p-8 { padding: 2rem; }
+.bg-canvas { background-color: var(--color-canvas); }
+.bg-surface { background-color: var(--color-surface); }
+.bg-accent { background-color: var(--color-accent); }
+.text-ink { color: var(--color-ink); }
+.text-muted { color: var(--color-muted); }
+.text-white { color: #ffffff; }
+.text-xs { font-size: 0.75rem; line-height: 1rem; }
+.text-sm { font-size: 0.875rem; line-height: 1.25rem; }
+.text-base { font-size: 1rem; line-height: 1.6rem; }
+.text-lg { font-size: 1.125rem; line-height: 1.75rem; }
+.text-xl { font-size: 1.25rem; line-height: 1.75rem; }
+.text-2xl { font-size: 1.5rem; line-height: 2rem; }
+.text-3xl { font-size: 1.875rem; line-height: 2.25rem; }
+.text-4xl { font-size: 2.25rem; line-height: 2.5rem; }
+.font-medium { font-weight: 500; }
+.font-semibold { font-weight: 600; }
+.font-bold { font-weight: 700; }
+.tracking-tight { letter-spacing: -0.025em; }
+.no-underline { text-decoration: none; }
+.underline { text-decoration: underline; }
+.border { border: 1px solid var(--color-line); }
+.border-b { border-bottom: 1px solid var(--color-line); }
+.border-t { border-top: 1px solid var(--color-line); }
+.border-l-4 { border-left: 4px solid var(--color-accent); }
+.border-line { border-color: var(--color-line); }
+.border-signal { border-color: var(--color-signal); }
+.rounded-lg { border-radius: 0.5rem; }
+.rounded-xl { border-radius: 0.75rem; }
+.rounded-2xl { border-radius: 1rem; }
+.rounded-full { border-radius: 9999px; }
+.shadow-xs { box-shadow: 0 1px 2px rgb(0 0 0 / 0.04); }
+.transition-colors { transition: color 150ms ease, background-color 150ms ease, border-color 150ms ease; }
+.hover\:text-ink:hover { color: var(--color-ink); }
+.hover\:underline:hover { text-decoration: underline; }
+.hover\:opacity-90:hover { opacity: 0.9; }
+nav a[aria-current="page"] { color: var(--color-ink); font-weight: 600; }
+.prose { max-width: 68ch; color: var(--color-ink); }
+.prose h1, .prose h2, .prose h3 { letter-spacing: -0.02em; line-height: 1.25; margin-top: 1.75em; margin-bottom: 0.5em; }
+.prose p, .prose ul, .prose ol { margin-top: 0; margin-bottom: 1rem; }
+.prose ul, .prose ol { padding-left: 1.35rem; }
+.prose code { font-family: var(--font-mono); font-size: 0.875em; background: #f2f2f5; padding: 0.15em 0.35em; border-radius: 0.25rem; }
+.prose a { text-decoration: underline; }
+@media (min-width: 640px) {
+  .sm\:flex { display: flex; }
+  .sm\:hidden { display: none; }
+  .sm\:py-16 { padding-top: 4rem; padding-bottom: 4rem; }
+  .sm\:p-10 { padding: 2.5rem; }
+  .sm\:text-4xl { font-size: 2.25rem; line-height: 2.5rem; }
+}
+"##;
+
+const BASE_LAYOUT_VITE_HTML: &str = r#"<!doctype html>
 <html lang="{{ site.locale | default('en') }}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" type="image/svg+xml" href="{{ asset('favicon.svg') }}">
   {{ seo_head() }}
-  <style>
-    :root { --bg: #FAFAFB; --surface: #FFFFFF; --ink: #1B1B1F; --muted: #56565F; --border: #E4E4E8; --accent: #1B1B1F; }
-    * { box-sizing: border-box; }
-    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--ink); line-height: 1.65; }
-    a { color: var(--accent); text-underline-offset: 3px; }
-    .container { max-width: 72rem; margin: 0 auto; padding-inline: 1.5rem; }
-    header.site-header { border-bottom: 1px solid var(--border); background: var(--surface); }
-    header.site-header .inner { display: flex; justify-content: space-between; align-items: center; padding-block: 1rem; gap: 1rem; }
-    .brand { font-weight: 700; text-decoration: none; color: var(--ink); }
-    nav.primary { display: flex; gap: 1.25rem; flex-wrap: wrap; }
-    nav.primary a { text-decoration: none; color: var(--muted); font-weight: 500; }
-    nav.primary a[aria-current="page"] { color: var(--ink); font-weight: 700; }
-    main { padding-block: 3rem 4rem; }
-    .prose { max-width: 68ch; }
-    .card { border: 1px solid var(--border); background: var(--surface); border-radius: 0.75rem; padding: 1.5rem; margin-bottom: 1.25rem; }
-    .cta { display: inline-block; padding: 0.65rem 1.25rem; background: var(--accent); color: #fff; border-radius: 0.5rem; text-decoration: none; font-weight: 600; }
-    footer.site-footer { border-top: 1px solid var(--border); padding: 2rem 0; color: var(--muted); font-size: 0.9rem; }
-  </style>
+  {{ vite('resources/css/site.css', 'resources/js/site.js') }}
 </head>
-<body>
-  <header class="site-header">
-    <div class="container inner">
-      <a class="brand" href="/">{{ globals.site.site_name | default(site.name) }}</a>
-      <nav class="primary" aria-label="Primary">
+<body class="min-h-screen flex flex-col bg-canvas text-ink">
+  <header class="border-b border-line bg-surface">
+    <div class="mx-auto max-w-5xl px-6 py-4 flex items-center justify-between gap-4">
+      <a class="font-bold tracking-tight text-ink no-underline" href="/">{{ globals.site.site_name | default(site.name) }}</a>
+      <nav class="hidden sm:flex items-center gap-6" aria-label="Primary">
         {% for item in nav('main') %}
-          <a href="{{ item.url }}"{% if item.is_current %} aria-current="page"{% endif %}>{{ item.title }}</a>
+          <a class="text-sm font-medium text-muted hover:text-ink no-underline transition-colors" href="{{ item.url }}"{% if item.is_current %} aria-current="page"{% endif %}>{{ item.title }}</a>
+        {% endfor %}
+      </nav>
+      <button
+        type="button"
+        class="sm:hidden inline-flex items-center justify-center rounded-lg border border-line bg-surface px-3 py-1.5 text-sm font-medium text-ink"
+        data-nav-toggle
+        aria-expanded="false"
+        aria-controls="mobile-nav"
+      >Menu</button>
+    </div>
+    <nav id="mobile-nav" class="hidden sm:hidden border-t border-line bg-surface px-6 py-4" data-nav-menu aria-label="Mobile">
+      <div class="flex flex-col gap-3">
+        {% for item in nav('main') %}
+          <a class="text-sm font-medium text-muted hover:text-ink no-underline" href="{{ item.url }}"{% if item.is_current %} aria-current="page"{% endif %}>{{ item.title }}</a>
+        {% endfor %}
+      </div>
+    </nav>
+  </header>
+  <main class="flex-1 w-full mx-auto max-w-5xl px-6 py-12 sm:py-16">
+    {% block content %}{% endblock %}
+  </main>
+  <footer class="border-t border-line py-8 text-sm text-muted">
+    <div class="mx-auto max-w-5xl px-6 space-y-3">
+      {% if globals.site.tagline %}<p class="mb-0">{{ globals.site.tagline }}</p>{% endif %}
+      {% if globals.site.footer_note %}<p class="mb-0">{{ globals.site.footer_note }}</p>{% endif %}
+    </div>
+  </footer>
+</body>
+</html>
+"#;
+
+const BASE_LAYOUT_STATIC_HTML: &str = r#"<!doctype html>
+<html lang="{{ site.locale | default('en') }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" type="image/svg+xml" href="{{ asset('favicon.svg') }}">
+  {{ seo_head() }}
+  <link rel="stylesheet" href="{{ asset('css/site.css') }}">
+</head>
+<body class="min-h-screen flex flex-col bg-canvas text-ink">
+  <header class="border-b border-line bg-surface">
+    <div class="mx-auto max-w-5xl px-6 py-4 flex flex-wrap items-center justify-between gap-4">
+      <a class="font-bold tracking-tight text-ink no-underline" href="/">{{ globals.site.site_name | default(site.name) }}</a>
+      <nav class="flex flex-wrap items-center gap-6" aria-label="Primary">
+        {% for item in nav('main') %}
+          <a class="text-sm font-medium text-muted hover:text-ink no-underline transition-colors" href="{{ item.url }}"{% if item.is_current %} aria-current="page"{% endif %}>{{ item.title }}</a>
         {% endfor %}
       </nav>
     </div>
   </header>
-  <main class="container">
+  <main class="flex-1 w-full mx-auto max-w-5xl px-6 py-12 sm:py-16">
     {% block content %}{% endblock %}
   </main>
-  <footer class="site-footer">
-    <div class="container">
-      <p>{{ globals.site.tagline | default('') }}</p>
-      <p>{{ globals.site.footer_note | default('') }}</p>
+  <footer class="border-t border-line py-8 text-sm text-muted">
+    <div class="mx-auto max-w-5xl px-6 space-y-3">
+      {% if globals.site.tagline %}<p class="mb-0">{{ globals.site.tagline }}</p>{% endif %}
+      {% if globals.site.footer_note %}<p class="mb-0">{{ globals.site.footer_note }}</p>{% endif %}
     </div>
   </footer>
 </body>
@@ -927,14 +1282,16 @@ fn render_home_template(has_agency: bool) -> String {
         r#"
   {% set projects = collection('case_studies', sort='title:asc', limit=3) %}
   {% if projects %}
-  <section aria-labelledby="featured-work">
-    <h2 id="featured-work">Featured Work</h2>
-    {% for project in projects %}
-      <article class="card">
-        <h3><a href="{{ project.uri }}">{{ project.title }}</a></h3>
-        <p>{{ project.summary }}</p>
-      </article>
-    {% endfor %}
+  <section class="space-y-4" aria-labelledby="featured-work">
+    <h2 id="featured-work" class="text-2xl font-semibold tracking-tight text-ink">Featured Work</h2>
+    <div class="grid gap-4">
+      {% for project in projects %}
+        <article class="rounded-xl border border-line bg-surface p-6 shadow-xs">
+          <h3 class="text-lg font-semibold tracking-tight"><a class="no-underline hover:underline" href="{{ project.uri }}">{{ project.title }}</a></h3>
+          <p class="mt-2 text-sm text-muted mb-0">{{ project.summary }}</p>
+        </article>
+      {% endfor %}
+    </div>
   </section>
   {% endif %}
 "#
@@ -945,23 +1302,29 @@ fn render_home_template(has_agency: bool) -> String {
         r#"{{% extends "layouts/base.html" %}}
 
 {{% block content %}}
-  {{{{ render_blocks(entry.blocks) }}}}
+<div class="space-y-10">
+  <div class="space-y-6">
+    {{{{ render_blocks(entry.blocks) }}}}
+  </div>
   {{% if entry.summary %}}
-  <p class="prose" {{{{ stoke_field('summary') }}}}>{{{{ entry.summary }}}}</p>
+  <p class="prose max-w-[68ch] text-base text-muted" {{{{ stoke_field('summary') }}}}>{{{{ entry.summary }}}}</p>
   {{% endif %}}
 {work_section}
   {{% set recent = collection('articles', sort='published_at:desc', limit=3) %}}
   {{% if recent %}}
-  <section aria-labelledby="latest-articles">
-    <h2 id="latest-articles">Latest Articles</h2>
-    {{% for post in recent %}}
-      <article class="card">
-        <h3><a href="{{{{ post.uri }}}}">{{{{ post.title | widont }}}}</a></h3>
-        {{% if post.excerpt %}}<p>{{{{ post.excerpt }}}}</p>{{% endif %}}
-      </article>
-    {{% endfor %}}
+  <section class="space-y-4" aria-labelledby="latest-articles">
+    <h2 id="latest-articles" class="text-2xl font-semibold tracking-tight text-ink">Latest Articles</h2>
+    <div class="grid gap-4">
+      {{% for post in recent %}}
+        <article class="rounded-xl border border-line bg-surface p-6 shadow-xs">
+          <h3 class="text-lg font-semibold tracking-tight"><a class="no-underline hover:underline" href="{{{{ post.uri }}}}">{{{{ post.title | widont }}}}</a></h3>
+          {{% if post.excerpt %}}<p class="mt-2 text-sm text-muted mb-0">{{{{ post.excerpt }}}}</p>{{% endif %}}
+        </article>
+      {{% endfor %}}
+    </div>
   </section>
   {{% endif %}}
+</div>
 {{% endblock %}}
 "#
     )
@@ -970,20 +1333,22 @@ fn render_home_template(has_agency: bool) -> String {
 const PAGE_SHOW_HTML: &str = r#"{% extends "layouts/base.html" %}
 
 {% block content %}
-<article>
-  <header>
-    <h1 {{ stoke_field('title') }}>{{ entry.title | widont }}</h1>
-    {% if entry.summary %}<p {{ stoke_field('summary') }}>{{ entry.summary }}</p>{% endif %}
+<article class="space-y-8">
+  <header class="space-y-3">
+    <h1 class="text-3xl sm:text-4xl font-bold tracking-tight text-ink" {{ stoke_field('title') }}>{{ entry.title | widont }}</h1>
+    {% if entry.summary %}<p class="text-lg text-muted max-w-2xl mb-0" {{ stoke_field('summary') }}>{{ entry.summary }}</p>{% endif %}
   </header>
   {% if entry.blocks %}
-    {{ render_blocks(entry.blocks) }}
+    <div class="space-y-6">
+      {{ render_blocks(entry.blocks) }}
+    </div>
   {% endif %}
   {% if entry.body and entry.body.html %}
-    <div class="prose" {{ stoke_field('body') }}>
+    <div class="prose max-w-[68ch]" {{ stoke_field('body') }}>
       {{ entry.body.html | safe }}
     </div>
   {% elif entry.body_html %}
-    <div class="prose" {{ stoke_field('body') }}>
+    <div class="prose max-w-[68ch]" {{ stoke_field('body') }}>
       {{ entry.body_html | safe }}
     </div>
   {% endif %}
@@ -994,18 +1359,20 @@ const PAGE_SHOW_HTML: &str = r#"{% extends "layouts/base.html" %}
 const ARTICLES_INDEX_HTML: &str = r#"{% extends "layouts/base.html" %}
 
 {% block content %}
-<section>
-  <h1>{{ collection.title }}</h1>
+<section class="space-y-6">
+  <h1 class="text-3xl sm:text-4xl font-bold tracking-tight text-ink">{{ collection.title }}</h1>
   {% set posts = collection('articles', sort='published_at:desc', limit=20) %}
-  {% for post in posts %}
-    <article class="card">
-      <h2><a href="{{ post.uri }}">{{ post.title | widont }}</a></h2>
-      {% if post.published_at %}
-        <p><time datetime="{{ post.published_at }}">{{ post.published_at | date_format("%B %-d, %Y") }}</time></p>
-      {% endif %}
-      {% if post.excerpt %}<p>{{ post.excerpt }}</p>{% endif %}
-    </article>
-  {% endfor %}
+  <div class="grid gap-4">
+    {% for post in posts %}
+      <article class="rounded-xl border border-line bg-surface p-6 shadow-xs">
+        <h2 class="text-xl font-semibold tracking-tight"><a class="no-underline hover:underline" href="{{ post.uri }}">{{ post.title | widont }}</a></h2>
+        {% if post.published_at %}
+          <p class="mt-1 text-xs text-muted"><time datetime="{{ post.published_at }}">{{ post.published_at | date_format("%B %-d, %Y") }}</time></p>
+        {% endif %}
+        {% if post.excerpt %}<p class="mt-3 text-sm text-muted mb-0">{{ post.excerpt }}</p>{% endif %}
+      </article>
+    {% endfor %}
+  </div>
 </section>
 {% endblock %}
 "#;
@@ -1013,9 +1380,9 @@ const ARTICLES_INDEX_HTML: &str = r#"{% extends "layouts/base.html" %}
 fn render_article_show_template(has_tags: bool) -> String {
     let tags_block = if has_tags {
         r#"    {% if entry.tags %}
-      <p {{ stoke_field('tags') }}>
+      <p class="flex flex-wrap gap-2 text-sm text-muted" {{ stoke_field('tags') }}>
         {% for tag in entry.tags %}
-          <a href="{{ tag.uri }}">#{{ tag.title }}</a>{% if not loop.last %}, {% endif %}
+          <a class="rounded-full border border-line bg-surface px-3 py-1.5 text-xs font-medium no-underline hover:text-ink" href="{{ tag.uri }}">#{{ tag.title }}</a>
         {% endfor %}
       </p>
     {% endif %}
@@ -1027,13 +1394,13 @@ fn render_article_show_template(has_tags: bool) -> String {
         r#"{{% extends "layouts/base.html" %}}
 
 {{% block content %}}
-<article class="prose">
-  <header>
-    <h1 {{{{ stoke_field('title') }}}}>{{{{ entry.title | widont }}}}</h1>
+<article class="prose max-w-[68ch] space-y-6">
+  <header class="space-y-3">
+    <h1 class="text-3xl sm:text-4xl font-bold tracking-tight text-ink" {{{{ stoke_field('title') }}}}>{{{{ entry.title | widont }}}}</h1>
     {{% if entry.published_at %}}
-      <p><time datetime="{{{{ entry.published_at }}}}" {{{{ stoke_field('published_at') }}}}>{{{{ entry.published_at | date_format("%B %-d, %Y") }}}}</time></p>
+      <p class="text-sm text-muted"><time datetime="{{{{ entry.published_at }}}}" {{{{ stoke_field('published_at') }}}}>{{{{ entry.published_at | date_format("%B %-d, %Y") }}}}</time></p>
     {{% endif %}}
-    {{% if entry.excerpt %}}<p {{{{ stoke_field('excerpt') }}}}>{{{{ entry.excerpt }}}}</p>{{% endif %}}
+    {{% if entry.excerpt %}}<p class="text-lg text-muted" {{{{ stoke_field('excerpt') }}}}>{{{{ entry.excerpt }}}}</p>{{% endif %}}
 {tags_block}  </header>
   {{% if entry.body and entry.body.html %}}
   <div {{{{ stoke_field('body') }}}}>
@@ -1044,43 +1411,43 @@ fn render_article_show_template(has_tags: bool) -> String {
     {{{{ entry.body_html | safe }}}}
   </div>
   {{% endif %}}
-  <p><a href="/articles">Back to all articles</a></p>
+  <p class="mt-8 text-sm"><a class="underline" href="/articles">Back to all articles</a></p>
 </article>
 {{% endblock %}}
 "#
     )
 }
 
-const BLOCK_HERO_HTML: &str = r#"<section class="card block-hero" data-block-id="{{ block.id }}">
-  <h1>{{ values.heading | widont }}</h1>
-  {% if values.lead %}<p>{{ values.lead }}</p>{% endif %}
+const BLOCK_HERO_HTML: &str = r#"<section class="rounded-2xl border border-line bg-surface p-8 sm:p-10 shadow-xs block-hero" data-block-id="{{ block.id }}">
+  <h1 class="text-3xl sm:text-4xl font-bold tracking-tight text-ink">{{ values.heading | widont }}</h1>
+  {% if values.lead %}<p class="mt-3 text-lg text-muted max-w-2xl">{{ values.lead }}</p>{% endif %}
   {% if values.cta_label and values.cta_url %}
-    <p><a class="cta" href="{{ values.cta_url }}">{{ values.cta_label }}</a></p>
+    <p class="mt-6 mb-0"><a class="inline-flex items-center rounded-lg bg-accent px-5 py-2.5 text-sm font-semibold text-white no-underline hover:opacity-90 transition-colors" href="{{ values.cta_url }}">{{ values.cta_label }}</a></p>
   {% endif %}
 </section>
 "#;
 
-const BLOCK_CALLOUT_HTML: &str = r#"<aside class="card block-callout" data-block-id="{{ block.id }}" data-tone="{{ values.tone | default('info') }}">
-  <h2>{{ values.title }}</h2>
-  <div class="prose">{{ values.body | markdown }}</div>
+const BLOCK_CALLOUT_HTML: &str = r#"<aside class="rounded-xl border border-line border-l-4 border-signal bg-surface p-6 shadow-xs block-callout" data-block-id="{{ block.id }}" data-tone="{{ values.tone | default('info') }}">
+  <h2 class="text-lg font-semibold tracking-tight text-ink">{{ values.title }}</h2>
+  <div class="mt-2 prose max-w-[68ch] text-sm text-muted">{{ values.body | markdown }}</div>
 </aside>
 "#;
 
-const BLOCK_FEATURE_GRID_HTML: &str = r#"<section class="card block-feature-grid" data-block-id="{{ block.id }}">
-  <h2>{{ values.heading | widont }}</h2>
-  {% if values.summary %}<p>{{ values.summary }}</p>{% endif %}
-  <div class="prose">{{ values.highlights | markdown }}</div>
+const BLOCK_FEATURE_GRID_HTML: &str = r#"<section class="rounded-xl border border-line bg-surface p-6 shadow-xs block-feature-grid" data-block-id="{{ block.id }}">
+  <h2 class="text-xl font-semibold tracking-tight text-ink">{{ values.heading | widont }}</h2>
+  {% if values.summary %}<p class="mt-2 text-sm text-muted">{{ values.summary }}</p>{% endif %}
+  <div class="mt-4 prose max-w-[68ch] text-sm">{{ values.highlights | markdown }}</div>
 </section>
 "#;
 
 const TAGS_INDEX_HTML: &str = r#"{% extends "layouts/base.html" %}
 
 {% block content %}
-<section>
-  <h1>{{ taxonomy.title }}</h1>
-  <ul>
+<section class="space-y-6">
+  <h1 class="text-3xl sm:text-4xl font-bold tracking-tight text-ink">{{ taxonomy.title }}</h1>
+  <ul class="flex flex-wrap gap-3">
     {% for item in taxonomy('tags') %}
-      <li><a href="{{ item.uri }}">{{ item.title }}</a></li>
+      <li><a class="inline-flex rounded-full border border-line bg-surface px-3 py-1.5 text-sm font-medium no-underline hover:underline" href="{{ item.uri }}">{{ item.title }}</a></li>
     {% endfor %}
   </ul>
 </section>
@@ -1090,17 +1457,21 @@ const TAGS_INDEX_HTML: &str = r#"{% extends "layouts/base.html" %}
 const TAGS_TERM_HTML: &str = r#"{% extends "layouts/base.html" %}
 
 {% block content %}
-<section>
-  <h1>{{ term.title }}</h1>
-  {% if term.description %}<p>{{ term.description }}</p>{% endif %}
+<section class="space-y-6">
+  <header class="space-y-2">
+    <h1 class="text-3xl sm:text-4xl font-bold tracking-tight text-ink">{{ term.title }}</h1>
+    {% if term.description %}<p class="text-base text-muted mb-0">{{ term.description }}</p>{% endif %}
+  </header>
   {% set tagged = collection('articles', taxonomy='tags', term=term.slug, sort='published_at:desc') %}
-  {% for post in tagged %}
-    <article class="card">
-      <h2><a href="{{ post.uri }}">{{ post.title }}</a></h2>
-      {% if post.excerpt %}<p>{{ post.excerpt }}</p>{% endif %}
-    </article>
-  {% endfor %}
-  <p><a href="/tags">All tags</a></p>
+  <div class="grid gap-4">
+    {% for post in tagged %}
+      <article class="rounded-xl border border-line bg-surface p-6 shadow-xs">
+        <h2 class="text-xl font-semibold tracking-tight"><a class="no-underline hover:underline" href="{{ post.uri }}">{{ post.title }}</a></h2>
+        {% if post.excerpt %}<p class="mt-2 text-sm text-muted mb-0">{{ post.excerpt }}</p>{% endif %}
+      </article>
+    {% endfor %}
+  </div>
+  <p class="text-sm"><a class="underline" href="/tags">All tags</a></p>
 </section>
 {% endblock %}
 "#;
@@ -1108,16 +1479,18 @@ const TAGS_TERM_HTML: &str = r#"{% extends "layouts/base.html" %}
 const CASE_STUDIES_INDEX_HTML: &str = r#"{% extends "layouts/base.html" %}
 
 {% block content %}
-<section>
-  <h1>{{ collection.title }}</h1>
+<section class="space-y-6">
+  <h1 class="text-3xl sm:text-4xl font-bold tracking-tight text-ink">{{ collection.title }}</h1>
   {% set items = collection('case_studies', sort='title:asc', limit=20) %}
-  {% for item in items %}
-    <article class="card">
-      <h2><a href="{{ item.uri }}">{{ item.title | widont }}</a></h2>
-      <p><strong>{{ item.client }}</strong> — {{ item.outcome }}</p>
-      <p>{{ item.summary }}</p>
-    </article>
-  {% endfor %}
+  <div class="grid gap-4">
+    {% for item in items %}
+      <article class="rounded-xl border border-line bg-surface p-6 shadow-xs">
+        <h2 class="text-xl font-semibold tracking-tight"><a class="no-underline hover:underline" href="{{ item.uri }}">{{ item.title | widont }}</a></h2>
+        <p class="mt-1 text-sm text-ink"><strong>{{ item.client }}</strong> — {{ item.outcome }}</p>
+        <p class="mt-2 text-sm text-muted mb-0">{{ item.summary }}</p>
+      </article>
+    {% endfor %}
+  </div>
 </section>
 {% endblock %}
 "#;
@@ -1125,25 +1498,27 @@ const CASE_STUDIES_INDEX_HTML: &str = r#"{% extends "layouts/base.html" %}
 const CASE_STUDIES_SHOW_HTML: &str = r#"{% extends "layouts/base.html" %}
 
 {% block content %}
-<article class="prose">
-  <header>
-    <h1 {{ stoke_field('title') }}>{{ entry.title | widont }}</h1>
-    <p><strong {{ stoke_field('client') }}>{{ entry.client }}</strong> — <span {{ stoke_field('outcome') }}>{{ entry.outcome }}</span></p>
-    <p {{ stoke_field('summary') }}>{{ entry.summary }}</p>
+<article class="space-y-8">
+  <header class="space-y-3">
+    <h1 class="text-3xl sm:text-4xl font-bold tracking-tight text-ink" {{ stoke_field('title') }}>{{ entry.title | widont }}</h1>
+    <p class="text-sm text-ink"><strong {{ stoke_field('client') }}>{{ entry.client }}</strong> — <span {{ stoke_field('outcome') }}>{{ entry.outcome }}</span></p>
+    <p class="text-lg text-muted max-w-2xl mb-0" {{ stoke_field('summary') }}>{{ entry.summary }}</p>
   </header>
   {% if entry.blocks %}
-    {{ render_blocks(entry.blocks) }}
+    <div class="space-y-6">
+      {{ render_blocks(entry.blocks) }}
+    </div>
   {% endif %}
   {% if entry.body and entry.body.html %}
-  <div {{ stoke_field('body') }}>
+  <div class="prose max-w-[68ch]" {{ stoke_field('body') }}>
     {{ entry.body.html | safe }}
   </div>
   {% elif entry.body_html %}
-  <div {{ stoke_field('body') }}>
+  <div class="prose max-w-[68ch]" {{ stoke_field('body') }}>
     {{ entry.body_html | safe }}
   </div>
   {% endif %}
-  <p><a href="/work">Back to Case Studies</a></p>
+  <p class="text-sm"><a class="underline" href="/work">Back to Case Studies</a></p>
 </article>
 {% endblock %}
 "#;
@@ -1151,10 +1526,10 @@ const CASE_STUDIES_SHOW_HTML: &str = r#"{% extends "layouts/base.html" %}
 const ERROR_404_HTML: &str = r#"{% extends "layouts/base.html" %}
 
 {% block content %}
-<section class="prose">
-  <h1>Page Not Found</h1>
-  <p>The page you requested could not be found.</p>
-  <p><a href="/">Return home</a></p>
+<section class="prose max-w-[68ch] space-y-4">
+  <h1 class="text-3xl font-bold tracking-tight text-ink">Page Not Found</h1>
+  <p class="text-base text-muted">The page you requested could not be found.</p>
+  <p class="text-sm"><a class="underline" href="/">Return home</a></p>
 </section>
 {% endblock %}
 "#;
@@ -1173,11 +1548,29 @@ const HERD_YML: &str = r#"app_server:
   command: stoke serve --port {{port}}
 "#;
 
-fn render_agents_md(clean_name: &str, preset: ScaffoldPreset) -> String {
+fn render_agents_md(
+    clean_name: &str,
+    preset: ScaffoldPreset,
+    frontend: ScaffoldFrontend,
+) -> String {
+    let frontend_row = match frontend {
+        ScaffoldFrontend::Vite => {
+            "| `resources/css/site.css`, `resources/js/site.js` | Public site Tailwind CSS v4 & progressive JS entries compiled by Vite+ (`vite.config.js`). |\n| `public/` | Static site files (`favicon.svg`) and compiled Vite+ output (`public/build/`, gitignored). |"
+        }
+        ScaffoldFrontend::None => {
+            "| `public/css/site.css`, `public/` | Static site stylesheet and public assets served directly without a Node build step. |"
+        }
+    };
+    let dev_cmd = match frontend {
+        ScaffoldFrontend::Vite => {
+            "- `stoke dev` — Run `stoke serve` and Vite+ (`npm run dev` / `vp dev`) together with HMR.\n- `npm run build` / `npm run check` — Build production Tailwind v4 + JS assets (`public/build/`) or lint/format with Vite+."
+        }
+        ScaffoldFrontend::None => "- `stoke serve` — Start the local Stoke HTTP server with live content/template reload.",
+    };
     format!(
         r#"# {clean_name} — Stoke CMS Agent Guide
 
-> Initialized with `stoke init --preset {preset}`. Keep this file concise; load domain skills from `.agents/skills/` on demand.
+> Initialized with `stoke init --preset {preset} --frontend {frontend}`. Keep this file concise; load domain skills from `.agents/skills/` on demand.
 
 ## Directory Map
 
@@ -1188,16 +1581,18 @@ fn render_agents_md(clean_name: &str, preset: ScaffoldPreset) -> String {
 | `fieldsets/` | Reusable field groups imported via `import:` (e.g. `fieldsets/seo.yaml`). |
 | `blocks/` | Global Replicator and Aesop block schemas (e.g. `blocks/hero.yaml`). |
 | `content/` | Flat-file Markdown entries, taxonomy terms, globals, and navigation/page trees. |
-| `templates/` | Zero-JS server-rendered MiniJinja HTML layouts, pages, and `blocks/*.html` partials. |
+| `templates/` | Server-rendered MiniJinja HTML layouts, pages, and `blocks/*.html` partials. |
+{frontend_row}
 | `storage/app/public/assets/` | Uploaded media files and `.meta/<filename>.yaml` sidecars. |
 
 ## Essential CLI Commands
 
-- `stoke validate --strict` — Validate YAML syntax, Blueprints, content, templates, and internal links.
+{dev_cmd}
+- `stoke validate --strict` — Validate YAML syntax, Blueprints, content, templates, static assets, and internal links.
+- `stoke build --static --clean --out dist` — Export static HTML, SEO feeds, `/img/*` derivatives, and `public/` assets.
 - `stoke mcp` (or `--draft-only` / `--read-only`) — Start the embedded `stdio` MCP server (`.mcp.json`).
 - `stoke token:create --name "<agent>" --scopes "mcp:read,mcp:write" --draft-only` — Mint a scoped HTTP `/mcp` PAT.
 - `stoke skills:sync` — Refresh `.agents/skills/stoke-*/SKILL.md` after upgrading Stoke.
-- `laravel dev` — Run the local Rust web server and Vite dev server together.
 
 ## Mandatory MCP Workflow
 
@@ -1216,7 +1611,7 @@ Read only the skill matching your current task before making edits:
 | :--- | :--- |
 | Workspace layout, `config/stoke.yaml`, routing, CLI, MCP transports | `.agents/skills/stoke-architecture/SKILL.md` |
 | Blueprints, fieldsets, global blocks, 18 fieldtypes, `show_when`, validation | `.agents/skills/stoke-blueprints/SKILL.md` |
-| MiniJinja templates, Data Cascade, filters, global functions, block partials | `.agents/skills/stoke-templating/SKILL.md` |
+| MiniJinja templates, Data Cascade, filters, global functions, `vite()`/`asset()` | `.agents/skills/stoke-templating/SKILL.md` |
 | Collections, taxonomies, globals, navs, structured trees, multi-site entries | `.agents/skills/stoke-content-modeling/SKILL.md` |
 | Media assets, `.meta/*.yaml`, focal points, `/img/*`, `seo_head()`, sitemaps | `.agents/skills/stoke-media-seo/SKILL.md` |
 | Control Panel React/Inertia, 3-layer design tokens, Reverb, Durable Workflows | `.agents/skills/stoke-control-panel/SKILL.md` |
@@ -1225,7 +1620,7 @@ Read only the skill matching your current task before making edits:
 
 - Never edit `storage/stoke.sqlite` directly; use CLI commands, CP routes, or MCP tools.
 - Never use YAML anchors/aliases (`&`/`*`) or merge keys (`<<`) in schemas or frontmatter.
-- Never inject SPA/React `<script>` bundles into public `templates/layouts/base.html`.
+- Never inject Control Panel React/Inertia bundles into public `templates/layouts/base.html`; load site assets with `vite()` or `asset()`.
 "#
     )
 }
