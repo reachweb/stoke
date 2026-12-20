@@ -76,8 +76,9 @@ strip target/release/stoke
 ├── fieldsets/                 # Git-tracked reusable Fieldsets
 ├── blocks/                    # Git-tracked global Block schemas
 ├── content/                   # Git-tracked Markdown/YAML content
-├── templates/                 # Git-tracked Zero-JS MiniJinja templates
-├── resources/views/app.html   # Optional override (embedded in release binary)
+├── templates/                 # Git-tracked MiniJinja public templates
+├── resources/                 # Site Tailwind CSS v4 & progressive JS sources (`--frontend vite`)
+├── resources/views/app.html   # Optional CP override (embedded in release binary)
 ├── public/build/              # Public site Vite+ build output (`npm run build`)
 ├── public/vendor/stoke-cp/    # Optional CP override (embedded in release binary)
 ├── storage/
@@ -276,7 +277,7 @@ To use the prebuilt GHCR image with `docker-compose.yml` instead of building loc
 ### Multi-Stage Image Targets (`Dockerfile`)
 
 - **`runtime` (default, `debian:bookworm-slim`)**: Runs as non-root `stoke` (UID `10001`), includes `ca-certificates` and `curl` for built-in `/up` `HEALTHCHECK`. Pass `--build-arg INCLUDE_GIT=true` only if you need in-CP Git commits (`git.enabled: true`); note that installing `git` adds roughly 35–40 MB to the runtime image.
-- **`runtime-distroless` (`gcr.io/distroless/cc-debian12:nonroot`)**: Runs as UID `65532` with zero shell or package manager, built with `LTO=thin`, `opt-level=s`, and stripped symbols to keep the single-binary + `public/build/` + distroless runtime image compact (typically ~45–60 MB depending on architecture, bundling SQLite, PostgreSQL, S3, SIMD WebP/AVIF, `gix`, and `rmcp`). Pair with orchestrator HTTP health probes against `GET /up`.
+- **`runtime-distroless` (`gcr.io/distroless/cc-debian12:nonroot`)**: Runs as UID `65532` with zero shell or package manager, built with `LTO=thin`, `opt-level=s`, and stripped symbols to keep the single-binary + `public/vendor/stoke-cp/` + distroless runtime image compact (typically ~45–60 MB depending on architecture, bundling SQLite, PostgreSQL, S3, SIMD WebP/AVIF, `gix`, and `rmcp`). Pair with orchestrator HTTP health probes against `GET /up`.
 
 ```bash
 # Default slim runtime (with /up HEALTHCHECK)
@@ -313,7 +314,7 @@ BROADCAST_CONNECTION=reverb \
 
 ## 4. Laravel Cloud & Managed PaaS Notes
 
-Stoke follows the standard `laravel-rust` root crate layout (`Cargo.toml`, `src/main.rs`, `src/app.rs`, `database/migrations/`, `public/build/`, health endpoint `/up`). When deploying to Laravel Cloud, Fly.io, Railway, or Render:
+Stoke follows the standard `laravel-rust` root crate layout (`Cargo.toml`, `src/main.rs`, `src/app.rs`, `database/migrations/`, `public/vendor/stoke-cp/` for the CP and `public/build/` for your site frontend, health endpoint `/up`). When deploying to Laravel Cloud, Fly.io, Railway, or Render:
 
 - **Build command:** `npm ci && npm run build && cargo build --release --locked --bin stoke` (or deploy directly via the provided `Dockerfile`).
 - **Release / pre-deploy command:** `stoke migrate --force`.

@@ -41,7 +41,7 @@ Optional: put `stoke` on your `PATH` (for example `export PATH="$PWD/target/rele
 
 Create an empty directory and scaffold a starter site. Stoke ships three presets:
 
-- `minimal` — Home (`/`), structured Pages (`/{parent_uri}/{slug}`), dated Articles (`/articles/{slug}`), `seo` fieldset, `hero` and `callout` blocks, and Zero-JS MiniJinja templates.
+- `minimal` — Home (`/`), structured Pages (`/{parent_uri}/{slug}`), dated Articles (`/articles/{slug}`), `seo` fieldset, `hero` and `callout` blocks, and MiniJinja templates (Tailwind CSS v4 via Vite+ by default, or Zero-JS static CSS with `--frontend none`).
 - `editorial` — Adds a `tags` taxonomy (`/tags/{slug}`), tag index/term templates, and multi-article fixtures.
 - `agency` — Adds `tags`, a `case_studies` collection (`/work/{slug}`), and a `feature_grid` block.
 
@@ -113,7 +113,7 @@ npm install
 stoke dev
 ```
 
-*(Pass `stoke dev --reverb` to also run the local Reverb WebSocket server for Split-Screen Live Preview. When developing Stoke's own Control Panel inside the Stoke repository, run `npm run dev` alongside `cargo run -- serve` — CP assets stay isolated under `/vendor/stoke-cp/` so they never collide with your site's `public/build/`.)*
+*(Pass `stoke dev --reverb` to also run the local Reverb WebSocket server for Split-Screen Live Preview. See [`docs/FRONTEND.md`](FRONTEND.md) for Tailwind CSS v4 customization, Vite+ checks, and adding Alpine.js or HTMX. When developing Stoke's own Control Panel inside the Stoke repository, run `npm run dev` alongside `cargo run -- serve` — CP assets stay isolated under `/vendor/stoke-cp/` so they never collide with your site's `public/build/`.)*
 
 Open:
 - **Public site (MiniJinja + Tailwind v4):** `http://127.0.0.1:8000/`

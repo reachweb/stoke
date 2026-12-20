@@ -120,14 +120,15 @@ Recorded on an Apple M4 Pro (12 cores, 24 GiB RAM, `rustc 1.100.1`, release prof
 
 | Guide | Covers |
 | :--- | :--- |
-| [`docs/QUICKSTART.md`](docs/QUICKSTART.md) | 5-minute walkthrough: `stoke init`, CP setup, authoring, `stoke validate --strict`, `stoke build --static`, and connecting an AI agent |
+| [`docs/QUICKSTART.md`](docs/QUICKSTART.md) | 5-minute walkthrough: `stoke init`, CP setup, authoring, `stoke dev`, `stoke validate --strict`, `stoke build --static`, and connecting an AI agent |
+| [`docs/FRONTEND.md`](docs/FRONTEND.md) | Public site frontend pipeline: Vite+ (`vp`), Tailwind CSS v4, progressive vanilla JS, `--frontend none`, `stoke dev`, `vite()`/`asset()` helpers, and CP `/vendor/stoke-cp/` isolation |
 | [`docs/BLUEPRINT_REFERENCE.md`](docs/BLUEPRINT_REFERENCE.md) | Collections, Taxonomies, Globals, Navigations, Trees, Fieldsets, Global Blocks, all 18 fieldtypes, `show_when`/`hide_when`, validation rules, JSON Schema 2020-12, and MiniJinja filters/functions/SEO |
 | [`docs/MCP_GUIDE.md`](docs/MCP_GUIDE.md) | Local `stdio` (`stoke mcp`), Streamable HTTP (`/mcp`), PAT scoping, `draft_only_policy` & AI Approval Inbox, all 16 tools & 6 `stoke://` resources, client configs, and the Zero-to-Site benchmark |
 | [`docs/DESIGN_SYSTEM.md`](docs/DESIGN_SYSTEM.md) | Control Panel Ink & Coral three-layer CSS token architecture, white-label accent overrides, status semantics, `shadcn/ui` primitives, keyboard shortcuts, and custom fieldtype extensions |
 | [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) | Single-binary VPS (`systemd` + Caddy/Nginx + Reverb + SQLite WAL backups), Docker & Compose, Laravel Cloud notes, and static export workflows |
 | [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) | Reproducible Criterion benchmarks (`benches/content_engine.rs`) and live HTTP load script (`scripts/bench_http.sh`) |
 | [`docs/LARAVEL_RUST_COMPAT.md`](docs/LARAVEL_RUST_COMPAT.md) | Verified `laravel-rust v0.1.5` contracts and `src/compat/` adapters |
-| [`CHANGELOG.md`](CHANGELOG.md) | Release notes for `v0.1.0` |
+| [`CHANGELOG.md`](CHANGELOG.md) | Release notes and unreleased changes |
 
 ---
 

@@ -6,6 +6,41 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- **Public Frontend Kickstart (Vite+ & Tailwind CSS v4):**
+  - Default `stoke init --frontend vite` starter scaffolding `package.json` (Vite+ `vp`, `@tailwindcss/vite`, `tailwindcss` v4, `@tailwindcss/typography`, `laravel-vite-plugin`), `vite.config.js` (with `fmt`/`lint` ignore patterns protecting CMS flat files), `resources/css/site.css`, `resources/js/site.js` (progressive vanilla ES module mobile nav), `public/favicon.svg`, Tailwind v4 MiniJinja templates, and a pre-compiled starter `public/build/` bundle so `stoke init && stoke validate --strict && stoke serve` works before `npm install`.
+  - Zero-Node static CSS mode (`stoke init --frontend none`) scaffolding `public/css/site.css` with zero `package.json` or JavaScript.
+  - Unified local development supervisor `stoke dev [--host] [--port] [--reverb] [--no-frontend] [--pm auto|vp|npm|pnpm|bun] [--path]` running `stoke serve`, Vite+ HMR, and optional Reverb concurrently with prefixed logs, Unix process-group `SIGTERM` shutdown, and stale `public/hot` cleanup.
+  - Context-free public template helpers `{{ vite(...) }}` (variadic & list args, mtime-cached manifest resolution, `modulepreload` & SRI `integrity`, `APP_ENV=local`-only `public/hot` HMR) and `{{ asset(...) }}` (percent-encoded `public/` URL resolution) in `crates/stoke-templates/src/vite.rs`.
+  - Dedicated developer guide in `docs/FRONTEND.md`.
+- **Control Panel Visual Click-to-Edit Overlays (`V2.1`):**
+  - Preview-only `{{ stoke_field(path, label=none) }}` and `{{ stoke_block(block, field=none) }}` MiniJinja helpers plus automatic `render_blocks()` root-tag instrumentation in CP Live Preview (zero `data-stoke-*` leakage on public SSR, static export, or MCP previews).
+  - Interactive Split-Screen Live Preview overlay (`PreviewClickToEditOverlay`), bidirectional editor-to-preview focus sync, block quick actions, and Inspector Details sheet.
+- **Local DX & Licensing:**
+  - `herd.yml` scaffolded by `stoke init` for one-step Laravel Herd local hosting, plus root MIT `LICENSE`.
+  - Operational `cache` and `jobs` SQL migrations and helpful HTTP `503` guidance on `/cp` when migrations have not yet been run.
+
+### Changed
+
+- **Control Panel Asset Isolation (`/vendor/stoke-cp/`):**
+  - Moved Control Panel Vite output and HMR hot file to `public/vendor/stoke-cp/` (URL prefix `/vendor/stoke-cp/`, hot file `public/vendor/stoke-cp/hot`) across `vite.config.ts`, `build.rs`, `src/embedded_cp.rs` (with mtime-cached on-disk manifest reads), `HandleInertiaRequests`, `StokeSecurityHeaders`, `Dockerfile`, and CI/release workflows so site developers completely own `public/build/` and `public/hot`.
+- **Validation, Live Preview & Static Export:**
+  - `LinkChecker` (`stoke validate`) forces manifest mode (`allow_vite_hmr = false`) and checks local `<link rel="stylesheet|icon|apple-touch-icon|modulepreload">`, `<script src>`, `<img>`, and `<a>` references against `public/` (with safe UTF-8 percent-decoding).
+  - Split-Screen Live Preview (`/cp/preview/{token}`) dynamically permits validated local `public/hot` HTTP/WebSocket origins in its iframe CSP strictly when `APP_ENV=local`.
+  - `StaticExporter` (`stoke build --static`) forces manifest mode and copies `public/**` assets (`build/assets/*`, `favicon.svg`, fonts) into `dist/` while excluding `public/hot`, `public/build/manifest.json`, dotfiles, symlinks, `public/vendor/stoke-cp/`, and already-claimed CMS paths.
+  - `scaffold_template` MCP tool auto-detects Vite workspaces and wires `vite()`/`asset()` into generated layouts.
+  - Starter `config/stoke.yaml` resolves site canonical URLs and MCP allowed origins from `${APP_URL:-http://127.0.0.1:8000}` and removes duplicate `body` fields and Stoke branding from starter content.
+
+### Fixed
+
+- Fixed `HtmlLinkSink` (`crates/stoke-templates/src/links.rs`) where duplicated tag arms inside the `<img>` attribute match could enter `Rawtext`/`Rcdata` mode on `<img style="..." title="...">` and skip validating the rest of the page.
+- Hardened `STOKE_CP_PREFIX` / `STOKE_MCP_HTTP_PATH` env resolution, `stdio` MCP workspace SQLite DB resolution, on-disk ETag verification, and CP Markdown body editing.
+
+---
+
 ## [0.1.0] — 2026-12-19
 
 Initial complete release covering Phases 0–6 of Stoke CMS on `laravel-rust v0.1.5` (public beta).

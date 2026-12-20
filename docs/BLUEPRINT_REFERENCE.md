@@ -321,5 +321,9 @@ Merged from lowest to highest priority (protected namespace keys `config`, `site
 | `taxonomy` | `taxonomy(handle)` | Returns taxonomy metadata and terms with visible entry counts |
 | `global` | `global(handle)` | Returns the resolved global set map |
 | `picture` | `picture(asset, preset="hero", sizes="100vw", class="", loading="lazy", alt=none, widths=[...])` | Emits responsive `<picture>` with AVIF & WebP `<source>`, fallback `<img>`, intrinsic dimensions, and sidecar `alt` |
-| `render_blocks` | `render_blocks(entry.blocks)` | Dispatches enabled Replicator/Aesop blocks to `templates/blocks/<type>.html` (read block fields as `values.<field>`) |
+| `render_blocks` | `render_blocks(entry.blocks)` | Dispatches enabled Replicator/Aesop blocks to `templates/blocks/<type>.html` (read block fields as `values.<field>`); auto-instruments root tags during CP Live Preview |
+| `stoke_field` | `stoke_field(path, label=none)` | Emits preview-only `data-stoke-field` (and optional `data-stoke-label`) strictly during authenticated CP Live Preview; zero bytes on public SSR, static export, and MCP previews |
+| `stoke_block` | `stoke_block(block, field=none)` | Emits preview-only `data-stoke-block` / `data-stoke-block-type` attributes for custom block loops during CP Live Preview; zero bytes outside CP Live Preview |
 | `seo_head` | `seo_head(title=none, description=none, image=none, canonical=none, noindex=none)` | Emits `<title>`, meta description, canonical, robots, Open Graph, Twitter Cards, reciprocal `hreflang`, RSS link, and `</script>`-safe JSON-LD `@graph` |
+| `vite` | `vite('resources/css/site.css', 'resources/js/site.js')` or `vite([...])` | Emits local Vite+ HMR tags in `APP_ENV=local` when `public/hot` is active, or hashed `/build/assets/*` `<link>`/`<script type="module">` tags (with `modulepreload` & SRI) from `public/build/manifest.json` in production, `stoke validate`, and `stoke build --static`. See [docs/FRONTEND.md](FRONTEND.md). |
+| `asset` | `asset('favicon.svg')` | Resolves a static file path under `public/` to a safe, percent-encoded root-relative URL (`/favicon.svg`) |
