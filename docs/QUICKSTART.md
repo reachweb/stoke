@@ -1,12 +1,29 @@
 # Stoke CMS — 5-Minute Quickstart
 
-This guide walks from a fresh build to a validated site, a signed-in Control Panel, a static export bundle, and a live local MCP connection for an AI coding agent.
+This guide walks from a fresh install to a validated site, a signed-in Control Panel, a static export bundle, and a live local MCP connection for an AI coding agent.
 
 > **Beta note:** Stoke builds on `laravel-rust v0.1.5` (public beta). Keep `APP_ENV=local` for local development and review [`docs/DEPLOYMENT.md`](DEPLOYMENT.md) before deploying to production.
 
 ---
 
-## 1. Build Stoke
+## 1. Install or Build Stoke
+
+### Option A: Install Prebuilt Binary (GitHub Releases)
+
+Tagged releases publish self-contained, stripped `stoke` binaries (with the compiled Control Panel embedded) for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, and `aarch64-unknown-linux-gnu`, alongside multi-arch GHCR container images (`ghcr.io/reachweb/stoke`).
+
+```bash
+VERSION="v0.1.0"
+TARGET="aarch64-apple-darwin" # or x86_64-unknown-linux-gnu / aarch64-unknown-linux-gnu
+
+curl -fsSLO "https://github.com/reachweb/stoke/releases/download/${VERSION}/stoke-${VERSION}-${TARGET}.tar.gz"
+curl -fsSLO "https://github.com/reachweb/stoke/releases/download/${VERSION}/SHA256SUMS.txt"
+grep "stoke-${VERSION}-${TARGET}.tar.gz" SHA256SUMS.txt | shasum -a 256 -c - # Linux: sha256sum -c -
+tar -xzf "stoke-${VERSION}-${TARGET}.tar.gz"
+install -m 755 "stoke-${VERSION}-${TARGET}/stoke" /usr/local/bin/stoke
+```
+
+### Option B: Build from Source
 
 Requires **Rust 1.99+** (Edition `2024`) and **Node.js 22+**.
 
@@ -16,7 +33,7 @@ npm ci && npm run build
 cargo build --release --bin stoke
 ```
 
-Optional: put `stoke` on your `PATH` (for example `export PATH="$PWD/target/release:$PATH"` or `cargo install --path .`) so `.mcp.json` and terminal commands invoke `stoke` directly.
+Optional: put `stoke` on your `PATH` (for example `export PATH="$PWD/target/release:$PATH"` or `cargo install --path .`) so `.mcp.json`, `herd.yml`, and terminal commands invoke `stoke` directly.
 
 ---
 
@@ -36,6 +53,7 @@ stoke init --name "Fieldnotes" --preset editorial
 `stoke init` is non-destructive by default (pass `--force` to overwrite existing files). In addition to `config/stoke.yaml`, Blueprints, sample content, and Zero-JS templates, it writes:
 
 - `.mcp.json` — Portable `stdio` MCP client configuration (`stoke mcp`)
+- `herd.yml` — Laravel Herd application server configuration (`stoke serve --port {{port}}`)
 - `AGENTS.md` and `CLAUDE.md` — Concise entry guides for coding agents
 - `.agents/skills/stoke-*/SKILL.md` — Six modular Agent Skills (`stoke-architecture`, `stoke-blueprints`, `stoke-content-modeling`, `stoke-templating`, `stoke-media-seo`, `stoke-control-panel`)
 

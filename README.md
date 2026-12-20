@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/reachweb/stoke/actions/workflows/ci.yml/badge.svg)](https://github.com/reachweb/stoke/actions/workflows/ci.yml)
 [![Release](https://github.com/reachweb/stoke/actions/workflows/release.yml/badge.svg)](https://github.com/reachweb/stoke/releases)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](Cargo.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 **Content as code. Editing as craft.**
 
@@ -150,4 +150,4 @@ cargo test --test zero_to_site
 
 ## License
 
-MIT — see workspace metadata in [`Cargo.toml`](Cargo.toml).
+MIT — see [`LICENSE`](LICENSE).
