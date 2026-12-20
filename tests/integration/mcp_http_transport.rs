@@ -892,6 +892,24 @@ async fn cli_token_create_and_token_revoke_support_console_search_and_revoke_htt
                 .expect("token row");
             assert!(token.revoked_at.is_some());
 
+            let create_audit = AuditLog::query()
+                .filter(AuditLog::action.eq("cli.mcp.token.create"))
+                .first()
+                .await
+                .expect("query create audit")
+                .expect("cli.mcp.token.create audit log");
+            assert_eq!(create_audit.actor_type, "cli");
+            assert!(create_audit.actor_id.is_none());
+            assert_eq!(create_audit.outcome, "ok");
+            assert!(
+                !create_audit
+                    .diff_summary
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(&plaintext),
+                "cli.mcp.token.create audit log must never record the plaintext token"
+            );
+
             let audit = AuditLog::query()
                 .filter(AuditLog::action.eq("cli.mcp.token.revoke"))
                 .first()

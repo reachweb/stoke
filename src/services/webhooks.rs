@@ -63,7 +63,13 @@ pub const HEADER_WEBHOOK_SIGNATURE: &str = "X-Stoke-Signature-256";
 pub const DEFAULT_WEBHOOK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Default number of retries on transient failures (network errors, HTTP 5xx, HTTP 429).
+///
+/// Corresponds to 4 total attempts (`1` initial + `3` retries), matching `tries = 4` and the 3
+/// backoff slots `[5s, 30s, 120s]` on [`DeliverWebhookJob`] and [`DeliverDeployWebhookJob`].
 pub const DEFAULT_WEBHOOK_MAX_RETRIES: u32 = 3;
+
+/// Maximum per-endpoint `max_retries` supported by queued webhook jobs (`tries = 4`).
+pub const MAX_QUEUED_WEBHOOK_RETRIES: u32 = DEFAULT_WEBHOOK_MAX_RETRIES;
 
 /// Default base delay for exponential backoff (`base_backoff * 2^attempt`).
 pub const DEFAULT_WEBHOOK_BASE_BACKOFF: Duration = Duration::from_millis(500);
@@ -262,7 +268,8 @@ impl WebhooksConfig {
         Ok(config)
     }
 
-    /// Validates that every configured endpoint has a non-empty, unique `id`.
+    /// Validates that every configured endpoint has a non-empty, unique `id` and a supported
+    /// `max_retries` value (`0..=3`, matching queued job `tries = 4`).
     pub fn validate(&self) -> Result<(), WebhookError> {
         let mut seen = std::collections::HashSet::with_capacity(self.endpoints.len());
         for ep in &self.endpoints {
@@ -275,6 +282,13 @@ impl WebhooksConfig {
             if !seen.insert(trimmed) {
                 return Err(WebhookError::Config(format!(
                     "duplicate webhook endpoint id '{trimmed}'"
+                )));
+            }
+            if let Some(max_retries) = ep.max_retries
+                && max_retries > MAX_QUEUED_WEBHOOK_RETRIES
+            {
+                return Err(WebhookError::Config(format!(
+                    "webhook endpoint '{trimmed}' max_retries ({max_retries}) exceeds queued job ceiling of {MAX_QUEUED_WEBHOOK_RETRIES}"
                 )));
             }
         }
@@ -1084,11 +1098,10 @@ impl WebhookDispatcher {
 
         let in_http_request = Context::current().is_some_and(|ctx| ctx.is_request());
         let mut dispatched = Vec::with_capacity(matching.len());
-        let mut delivery_ids = Vec::with_capacity(matching.len());
+        let mut immediate_delivery_ids = Vec::with_capacity(matching.len());
 
         for endpoint in matching {
             let delivery_id = ulid::Ulid::generate().to_string();
-            delivery_ids.push(delivery_id.clone());
 
             if let Some(coalesce_secs) = endpoint.effective_coalesce_seconds() {
                 let delay_secs = i64::try_from(coalesce_secs).unwrap_or(600);
@@ -1101,8 +1114,18 @@ impl WebhookDispatcher {
 
                 if in_http_request {
                     let finish_key = format!("stoke:webhook:deploy:{}", endpoint.id);
+                    let deferred_event = event.to_owned();
+                    let deferred_delivery_id = delivery_id.clone();
                     context::on_finish_for(&finish_key, move || async move {
                         job.dispatch().delay(delay_secs.seconds()).await?;
+                        if event::has_listeners::<WebhookDispatched>() {
+                            event::dispatch(WebhookDispatched {
+                                event: deferred_event,
+                                matched_endpoints: 1,
+                                delivery_ids: vec![deferred_delivery_id],
+                            })
+                            .await?;
+                        }
                         Ok(())
                     });
                     dispatched.push(QueuedWebhookDispatch {
@@ -1114,6 +1137,7 @@ impl WebhookDispatcher {
                     });
                 } else {
                     let job_id = job.dispatch().delay(delay_secs.seconds()).await?;
+                    immediate_delivery_ids.push(delivery_id.clone());
                     dispatched.push(QueuedWebhookDispatch {
                         endpoint_id: endpoint.id.clone(),
                         delivery_id,
@@ -1130,6 +1154,7 @@ impl WebhookDispatcher {
                     data: data.clone(),
                 };
                 let job_id = job.dispatch().await?;
+                immediate_delivery_ids.push(delivery_id.clone());
                 dispatched.push(QueuedWebhookDispatch {
                     endpoint_id: endpoint.id.clone(),
                     delivery_id,
@@ -1140,16 +1165,84 @@ impl WebhookDispatcher {
             }
         }
 
-        if has_dispatched_listeners {
+        if has_dispatched_listeners && (!immediate_delivery_ids.is_empty() || dispatched.is_empty()) {
             event::dispatch(WebhookDispatched {
                 event: event.to_owned(),
-                matched_endpoints: dispatched.len(),
-                delivery_ids,
+                matched_endpoints: immediate_delivery_ids.len(),
+                delivery_ids: immediate_delivery_ids,
             })
             .await?;
         }
 
         Ok(dispatched)
+    }
+
+    /// Synchronously schedules matching outgoing webhooks onto the active HTTP request's
+    /// `context::on_finish_for` hooks.
+    ///
+    /// - Deploy hooks (`coalesce_seconds > 0`) share the per-endpoint key
+    ///   `stoke:webhook:deploy:<id>`, so repeated mutations within a single HTTP request overwrite
+    ///   earlier callbacks and flush ONLY the final payload once the request completes.
+    /// - Standard hooks register under a unique per-delivery key (`stoke:webhook:std:<ulid>`) and
+    ///   flush at request completion without spawning detached tasks or holding `Context` cycles.
+    pub fn schedule_in_request(&self, event: &str, data: Value) {
+        let matching: Vec<&WebhookEndpoint> = self
+            .endpoints
+            .iter()
+            .filter(|ep| ep.matches_event(event))
+            .collect();
+
+        if matching.is_empty() {
+            return;
+        }
+
+        for endpoint in matching {
+            let delivery_id = ulid::Ulid::generate().to_string();
+            let event_owned = event.to_owned();
+
+            if let Some(coalesce_secs) = endpoint.effective_coalesce_seconds() {
+                let delay_secs = i64::try_from(coalesce_secs).unwrap_or(600);
+                let job = DeliverDeployWebhookJob {
+                    delivery_id: delivery_id.clone(),
+                    endpoint_id: endpoint.id.clone(),
+                    event: event_owned.clone(),
+                    data: data.clone(),
+                };
+                let finish_key = format!("stoke:webhook:deploy:{}", endpoint.id);
+                context::on_finish_for(&finish_key, move || async move {
+                    job.dispatch().delay(delay_secs.seconds()).await?;
+                    if event::has_listeners::<WebhookDispatched>() {
+                        event::dispatch(WebhookDispatched {
+                            event: event_owned,
+                            matched_endpoints: 1,
+                            delivery_ids: vec![delivery_id],
+                        })
+                        .await?;
+                    }
+                    Ok(())
+                });
+            } else {
+                let job = DeliverWebhookJob {
+                    delivery_id: delivery_id.clone(),
+                    endpoint_id: endpoint.id.clone(),
+                    event: event_owned.clone(),
+                    data: data.clone(),
+                };
+                let finish_key = format!("stoke:webhook:std:{delivery_id}");
+                context::on_finish_for(&finish_key, move || async move {
+                    job.dispatch().await?;
+                    if event::has_listeners::<WebhookDispatched>() {
+                        event::dispatch(WebhookDispatched {
+                            event: event_owned,
+                            matched_endpoints: 1,
+                            delivery_ids: vec![delivery_id],
+                        })
+                        .await?;
+                    }
+                    Ok(())
+                });
+            }
+        }
     }
 
     /// Maps a [`StoreEvent`] using `store.load()` and enqueues durable webhook jobs.
@@ -1221,48 +1314,174 @@ impl WebhookDispatcher {
         self.dispatch_event(&event_name, data).await
     }
 
+    /// Registers a leak-free synchronous [`stoke_core::store::StoreEventHook`] on `store` that
+    /// dispatches matching webhooks inside the mutating caller's active `Context`:
+    ///
+    /// - **HTTP requests (`ctx.is_request()`):** calls [`Self::schedule_in_request`] synchronously,
+    ///   coalescing deploy hooks via `context::on_finish_for` and flushing at request end with zero
+    ///   background tasks or `Context` reference cycles.
+    /// - **Non-request contexts (jobs, workflows, CLI, `app.scope`):** spawns a short-lived finite
+    ///   `laravel::task::spawn` that enqueues once and immediately drops its `Context`.
+    /// - **Out-of-context external watcher events (`Context::current().is_none()`):** forwards
+    ///   `(event_name, data)` to `out_of_context_tx` when supplied (active during `stoke serve`
+    ///   alongside `ContentWatcher`).
+    pub fn attach_store_hook(
+        dispatcher: Arc<Self>,
+        store: &ContentStore,
+        out_of_context_tx: Option<tokio::sync::mpsc::Sender<(String, Value)>>,
+    ) {
+        store.register_event_hook(Arc::new(move |store_event, graph| {
+            let active_ctx = Context::current();
+            let has_listeners = active_ctx
+                .as_ref()
+                .is_some_and(|_| event::has_listeners::<WebhookDispatched>());
+            if !dispatcher.has_active_endpoints() && !has_listeners {
+                return;
+            }
+
+            let (event_name, data) = map_store_event_to_webhook(store_event, graph, Utc::now());
+            if !dispatcher.has_matching_endpoints(&event_name) && !has_listeners {
+                return;
+            }
+
+            match active_ctx {
+                Some(ctx) if ctx.is_request() => {
+                    dispatcher.schedule_in_request(&event_name, data);
+                }
+                Some(_) => {
+                    let disp = Arc::clone(&dispatcher);
+                    drop(laravel::task::spawn(async move {
+                        if let Err(err) = disp.enqueue_event(&event_name, data).await {
+                            tracing::warn!(
+                                error = %err,
+                                event = %event_name,
+                                "failed to enqueue outgoing webhook job"
+                            );
+                        }
+                    }));
+                }
+                None => {
+                    if let Some(tx) = &out_of_context_tx
+                        && let Err(err) = tx.try_send((event_name.clone(), data))
+                    {
+                        tracing::warn!(
+                            error = %err,
+                            event = %event_name,
+                            "dropped out-of-context webhook event because serve queue channel is full or closed"
+                        );
+                    }
+                }
+            }
+        }));
+    }
+
+    /// Spawns a bounded consumer for out-of-context [`StoreEvent`] payloads (e.g. external
+    /// filesystem edits detected by `ContentWatcher` during `stoke serve`).
+    pub fn spawn_out_of_context_worker(
+        dispatcher: Arc<Self>,
+        mut rx: tokio::sync::mpsc::Receiver<(String, Value)>,
+    ) -> tokio::task::JoinHandle<()> {
+        laravel::task::spawn(async move {
+            while let Some((event_name, data)) = rx.recv().await {
+                if let Err(err) = dispatcher.enqueue_event(&event_name, data).await {
+                    tracing::warn!(
+                        error = %err,
+                        event = %event_name,
+                        "failed to enqueue out-of-context outgoing webhook job"
+                    );
+                }
+            }
+        })
+    }
+
+    /// Spawns a cancellable context-bound background listener subscribing to
+    /// [`ContentStore::subscribe`] and enqueuing durable webhook jobs until `shutdown` signals
+    /// `true` (or its sender drops) or the broadcast channel closes.
+    ///
+    /// Prefer [`Self::attach_store_hook`] for `ServiceProvider::boot` so no detached task holds a
+    /// strong `Context` reference cycle across application lifetimes.
+    pub fn spawn_queued_listener_with_shutdown(
+        dispatcher: Arc<Self>,
+        store: Arc<ContentStore>,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        Self::spawn_queued_listener_inner(dispatcher, store, Some(shutdown))
+    }
+
     /// Spawns a context-bound background listener subscribing to [`ContentStore::subscribe`] and
     /// enqueuing durable [`DeliverWebhookJob`] / [`DeliverDeployWebhookJob`] jobs onto Laravel's
     /// queue for every matching [`StoreEvent`].
     ///
-    /// Must be called inside a booted Laravel Rust context (e.g. `ServiceProvider::boot`).
+    /// Note: Because `laravel::task::spawn` captures the caller's `Context`, callers must abort
+    /// the returned `JoinHandle` (or use [`Self::spawn_queued_listener_with_shutdown`] /
+    /// [`Self::attach_store_hook`]) to release the `Application` cleanly on shutdown.
     pub fn spawn_queued_listener(
         dispatcher: Arc<Self>,
         store: Arc<ContentStore>,
+    ) -> tokio::task::JoinHandle<()> {
+        Self::spawn_queued_listener_inner(dispatcher, store, None)
+    }
+
+    fn spawn_queued_listener_inner(
+        dispatcher: Arc<Self>,
+        store: Arc<ContentStore>,
+        mut shutdown: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> tokio::task::JoinHandle<()> {
         let mut rx = store.subscribe();
         let store_weak = Arc::downgrade(&store);
         drop(store);
         laravel::task::spawn(async move {
             loop {
-                match rx.recv().await {
-                    Ok(event) => {
-                        let Some(st) = store_weak.upgrade() else {
-                            break;
-                        };
-                        match dispatcher.enqueue_store_event(&event, &st).await {
-                            Ok(dispatches) if !dispatches.is_empty() => {
-                                tracing::debug!(
-                                    count = dispatches.len(),
-                                    "queued outgoing webhook job(s)"
-                                );
+                let wait_shutdown = async {
+                    match shutdown.as_mut() {
+                        Some(sig) => {
+                            if *sig.borrow() {
+                                return;
                             }
-                            Ok(_) => {}
-                            Err(err) => {
-                                tracing::warn!(
-                                    error = %err,
-                                    "failed to enqueue outgoing webhook job"
-                                );
+                            while sig.changed().await.is_ok() {
+                                if *sig.borrow() {
+                                    return;
+                                }
                             }
                         }
+                        None => std::future::pending::<()>().await,
                     }
-                    Err(RecvError::Lagged(skipped)) => {
-                        tracing::warn!(
-                            skipped,
-                            "webhook queue listener lagged behind StoreEvent broadcast channel"
-                        );
+                };
+
+                tokio::select! {
+                    biased;
+                    () = wait_shutdown => break,
+                    recv = rx.recv() => {
+                        match recv {
+                            Ok(event) => {
+                                let Some(st) = store_weak.upgrade() else {
+                                    break;
+                                };
+                                match dispatcher.enqueue_store_event(&event, &st).await {
+                                    Ok(dispatches) if !dispatches.is_empty() => {
+                                        tracing::debug!(
+                                            count = dispatches.len(),
+                                            "queued outgoing webhook job(s)"
+                                        );
+                                    }
+                                    Ok(_) => {}
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            error = %err,
+                                            "failed to enqueue outgoing webhook job"
+                                        );
+                                    }
+                                }
+                            }
+                            Err(RecvError::Lagged(skipped)) => {
+                                tracing::warn!(
+                                    skipped,
+                                    "webhook queue listener lagged behind StoreEvent broadcast channel"
+                                );
+                            }
+                            Err(RecvError::Closed) => break,
+                        }
                     }
-                    Err(RecvError::Closed) => break,
                 }
             }
         })
@@ -1447,7 +1666,7 @@ impl DeliverWebhookJob {
     }
 }
 
-#[laravel::queue::job(queue = "webhooks", tries = 3, backoff = [5.seconds(), 30.seconds(), 120.seconds()])]
+#[laravel::queue::job(queue = "webhooks", tries = 4, backoff = [5.seconds(), 30.seconds(), 120.seconds()])]
 impl DeliverWebhookJob {
     async fn handle(
         self,
@@ -1497,7 +1716,7 @@ impl DeliverDeployWebhookJob {
 
 #[laravel::queue::job(
     queue = "webhooks",
-    tries = 3,
+    tries = 4,
     backoff = [5.seconds(), 30.seconds(), 120.seconds()],
     unique_for = 10.minutes()
 )]
@@ -1582,9 +1801,11 @@ async fn execute_queued_webhook_delivery(
                 context::add(CTX_HTTP_STATUS, i32::from(*code));
             }
             let sanitized = format_safe_delivery_error(&err);
-            let retry_budget_exhausted = endpoint
+            let max_retries = endpoint
                 .max_retries
-                .is_some_and(|max| attempt.number() > max);
+                .unwrap_or(dispatcher.config.default_max_retries)
+                .min(MAX_QUEUED_WEBHOOK_RETRIES);
+            let retry_budget_exhausted = attempt.number() > max_retries;
 
             if !is_retryable_webhook_error(&err) || retry_budget_exhausted {
                 attempt.fail(std::io::Error::other(sanitized));
@@ -1922,6 +2143,27 @@ endpoints:
 "#;
         let empty_err = WebhooksConfig::from_yaml_str(empty_yaml).unwrap_err();
         assert!(empty_err.to_string().contains("must not be empty"));
+
+        let excessive_retries_yaml = r#"
+endpoints:
+  - id: deploy
+    url: https://hooks.example.com/a
+    secret: s1
+    max_retries: 5
+    events: ["entry.published"]
+"#;
+        let retries_err = WebhooksConfig::from_yaml_str(excessive_retries_yaml).unwrap_err();
+        assert!(retries_err.to_string().contains("exceeds queued job ceiling"));
+
+        let max_allowed_yaml = r#"
+endpoints:
+  - id: deploy
+    url: https://hooks.example.com/a
+    secret: s1
+    max_retries: 3
+    events: ["entry.published"]
+"#;
+        assert!(WebhooksConfig::from_yaml_str(max_allowed_yaml).is_ok());
     }
 
     #[test]

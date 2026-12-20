@@ -1273,13 +1273,36 @@ async fn cli_user_create_secret_password_prompt_and_user_role_console_search(
     let handles: Vec<&str> = reloaded.roles.iter().map(|r| r.handle.as_str()).collect();
     assert_eq!(handles, vec!["author"]);
 
-    // Verify `cli.user.role.update` audit log entry was persisted.
+    // Verify `cli.user.create` and `cli.user.role.update` audit log entries were persisted
+    // with `actor_id = None` (CLI operator, never attributed to the target user) and zero password leakage.
+    let create_audit = AuditLog::query()
+        .filter(AuditLog::action.eq("cli.user.create"))
+        .first()
+        .await?
+        .expect("cli.user.create audit log");
+    assert_eq!(create_audit.actor_type, "cli");
+    assert!(create_audit.actor_id.is_none());
+    assert_eq!(create_audit.target_path.as_deref(), Some(format!("users/{user_id}").as_str()));
+    assert!(
+        !create_audit
+            .diff_summary
+            .as_deref()
+            .unwrap_or_default()
+            .contains("MaskedSecretPass2026!"),
+        "cli.user.create audit log must never contain plaintext password"
+    );
+
     let audit = AuditLog::query()
         .filter(AuditLog::action.eq("cli.user.role.update"))
         .first()
         .await?
         .expect("cli.user.role.update audit log");
     assert_eq!(audit.actor_type, "cli");
+    assert!(
+        audit.actor_id.is_none(),
+        "CLI privilege updates must record actor_id=None rather than blaming the target user"
+    );
+    assert_eq!(audit.target_path.as_deref(), Some(format!("users/{user_id}").as_str()));
     assert_eq!(audit.outcome, "ok");
 
     Ok(())

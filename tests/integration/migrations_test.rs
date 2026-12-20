@@ -889,3 +889,100 @@ async fn maintenance_prune_uses_chunk_by_id_is_scheduled_daily_and_search_reinde
 
     Ok(())
 }
+
+#[tokio::test]
+async fn maintenance_prune_honors_laravel_env_retention_and_fails_closed_on_invalid_values() {
+    use app::console::MaintenancePruneReport;
+    use laravel::time::Dates as _;
+    use tempfile::TempDir;
+
+    // 1. `STOKE_PRUNE_AUDIT_LOGS_DAYS=0` provided via Laravel `Env` (`.env` / `.with_env`) must
+    //    disable audit-log deletion even when no CLI `--audit-days` flag is passed.
+    let dir_zero = TempDir::new().expect("temp dir");
+    let app_zero = app::app::configure_with_root(dir_zero.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("APP_ENV", "testing"),
+            ("APP_KEY", "base64:dGVzdC1zdG9rZS1wcnVuZS1lbnYta2V5LTMyYnl0ZXM="),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("STOKE_PRUNE_AUDIT_LOGS_DAYS", "0"),
+        ])
+        .create();
+    app_zero.command("migrate --force").await.assert_successful();
+
+    app_zero
+        .scope(async || {
+            let old_180d = laravel::now().minus(180.days()).timestamp().to_string();
+            db::query!(
+                "INSERT INTO audit_logs (actor_type, action, diff_summary, outcome, created_at) \
+                 VALUES ('system', 'compliance.keep', 'must not be deleted', 'ok', {old_180d})"
+            )
+            .insert()
+            .await
+            .expect("insert old audit log");
+        })
+        .await;
+
+    let zero_res = app_zero.command("maintenance:prune --json").await;
+    zero_res.assert_successful();
+    let zero_report: MaintenancePruneReport =
+        serde_json::from_str(zero_res.output()).expect("parse zero prune json");
+    assert_eq!(zero_report.audit_logs.retention_days, 0);
+    assert_eq!(zero_report.audit_logs.rows, 0);
+
+    app_zero
+        .scope(async || {
+            assert_eq!(
+                AuditLog::query().count().await.expect("count audit_logs"),
+                1,
+                "STOKE_PRUNE_AUDIT_LOGS_DAYS=0 from Laravel Env must preserve aged audit logs"
+            );
+        })
+        .await;
+
+    // 2. Malformed retention env value must fail closed (exit code 1) and delete zero rows.
+    let dir_bad = TempDir::new().expect("temp dir");
+    let app_bad = app::app::configure_with_root(dir_bad.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("APP_ENV", "testing"),
+            ("APP_KEY", "base64:dGVzdC1zdG9rZS1wcnVuZS1iYWQta2V5LTMyYnl0ZXM="),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("STOKE_PRUNE_AUDIT_LOGS_DAYS", "never"),
+        ])
+        .create();
+    app_bad.command("migrate --force").await.assert_successful();
+
+    app_bad
+        .scope(async || {
+            let old_180d = laravel::now().minus(180.days()).timestamp().to_string();
+            db::query!(
+                "INSERT INTO audit_logs (actor_type, action, diff_summary, outcome, created_at) \
+                 VALUES ('system', 'compliance.keep', 'must survive bad env', 'ok', {old_180d})"
+            )
+            .insert()
+            .await
+            .expect("insert old audit log");
+        })
+        .await;
+
+    let bad_res = app_bad.command("maintenance:prune").await;
+    bad_res.assert_exit_code(1);
+    assert!(
+        bad_res.error_output().contains("STOKE_PRUNE_AUDIT_LOGS_DAYS"),
+        "expected invalid env error on stderr, got: {:?}",
+        bad_res.error_output()
+    );
+
+    app_bad
+        .scope(async || {
+            assert_eq!(
+                AuditLog::query().count().await.expect("count audit_logs"),
+                1,
+                "malformed retention env must fail closed without deleting audit logs"
+            );
+        })
+        .await;
+}

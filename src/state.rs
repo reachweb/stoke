@@ -441,17 +441,29 @@ pub fn resolve_media_signing_key() -> Arc<[u8]> {
     }
 }
 
+/// Maximum cached remote sidecar entries retained by [`SignedMediaUrlResolver`].
+const MAX_REMOTE_SIDECAR_CACHE_ENTRIES: usize = 2_048;
+
+/// TTL for remote (e.g. S3) sidecar metadata cached by [`SignedMediaUrlResolver`].
+///
+/// Entries are also invalidated immediately on asset upload, metadata edit, or delete via
+/// [`AppState::invalidate_media_metadata_cache`].
+const REMOTE_SIDECAR_CACHE_TTL: Duration = Duration::from_secs(60);
+
+type RemoteSidecarCache = Arc<RwLock<HashMap<String, (Instant, Option<ResolvedImageMeta>)>>>;
+
 /// Decoupled [`MediaUrlResolver`] implementation bridging `stoke-media` HMAC signing and sidecar
 /// metadata lookups into `stoke-templates` without coupling the two crates directly.
 ///
 /// Uses `MediaDisk::local_path` (backed by `laravel::storage::Disk::path` on local/fake disks) as
-/// a zero-overhead local fast path when `Some(path)`, falling back seamlessly to `MediaDisk::get_bytes`
-/// for remote object stores such as S3.
+/// a zero-overhead local fast path when `Some(path)`, falling back seamlessly to a bounded,
+/// TTL-cached `MediaDisk::get_bytes` lookup for remote object stores such as S3.
 #[derive(Clone)]
 pub struct SignedMediaUrlResolver {
     disk: Arc<dyn MediaDisk>,
     media_config: Arc<MediaConfig>,
     signing_key: Arc<[u8]>,
+    remote_sidecar_cache: RemoteSidecarCache,
 }
 
 impl std::fmt::Debug for SignedMediaUrlResolver {
@@ -490,6 +502,20 @@ impl SignedMediaUrlResolver {
             disk,
             media_config,
             signing_key,
+            remote_sidecar_cache: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    /// Invalidates cached remote sidecar metadata for a single normalized `asset_path`, or clears
+    /// the entire remote sidecar cache when `asset_path` is `None`.
+    pub fn invalidate_sidecar_cache(&self, asset_path: Option<&str>) {
+        if let Ok(mut guard) = self.remote_sidecar_cache.write() {
+            match asset_path.and_then(sanitize_asset_rel_path) {
+                Some(clean) => {
+                    guard.remove(&clean);
+                }
+                None => guard.clear(),
+            }
         }
     }
 }
@@ -598,20 +624,49 @@ impl MediaUrlResolver for SignedMediaUrlResolver {
         let sidecar_rel = sidecar_path_for(&clean).ok()?;
 
         // Prefer `Disk::path()` as an optional local fast path when `Some(path)`, falling back
-        // to async `MediaDisk::get_bytes` for remote object stores (S3 / Laravel Cloud).
-        let buf = if let Some(local_path) = self.disk.local_path(&sidecar_rel) {
-            read_bounded_local_file(&local_path, MAX_SIDECAR_BYTES)?
-        } else {
-            read_disk_bytes_sync(&self.disk, &sidecar_rel, MAX_SIDECAR_BYTES as u64)?
+        // to cached `MediaDisk::get_bytes` for remote object stores (S3 / Laravel Cloud).
+        if let Some(local_path) = self.disk.local_path(&sidecar_rel) {
+            let buf = read_bounded_local_file(&local_path, MAX_SIDECAR_BYTES)?;
+            return parse_resolved_sidecar(&buf);
+        }
+
+        let now = Instant::now();
+        if let Ok(guard) = self.remote_sidecar_cache.read()
+            && let Some((cached_at, cached_meta)) = guard.get(&clean)
+            && now.saturating_duration_since(*cached_at) < REMOTE_SIDECAR_CACHE_TTL
+        {
+            return cached_meta.clone();
+        }
+
+        let resolved = match read_disk_bytes_sync(&self.disk, &sidecar_rel, MAX_SIDECAR_BYTES as u64)
+        {
+            Ok(Some(buf)) => parse_resolved_sidecar(&buf),
+            Ok(None) => None,
+            Err(err) => {
+                tracing::warn!(
+                    asset_path = %clean,
+                    sidecar_path = %sidecar_rel,
+                    error = %err,
+                    "failed to read remote media sidecar metadata"
+                );
+                // Do not cache transient storage errors.
+                return None;
+            }
         };
-        let raw_yaml = String::from_utf8(buf).ok()?;
-        let asset_meta = parse_sidecar_yaml(&raw_yaml).ok()?;
-        Some(ResolvedImageMeta {
-            width: asset_meta.width,
-            height: asset_meta.height,
-            alt: asset_meta.alt,
-            focal_point: Some(asset_meta.focal_point),
-        })
+
+        if let Ok(mut guard) = self.remote_sidecar_cache.write() {
+            if guard.len() >= MAX_REMOTE_SIDECAR_CACHE_ENTRIES {
+                guard.retain(|_, (ts, _)| {
+                    now.saturating_duration_since(*ts) < REMOTE_SIDECAR_CACHE_TTL
+                });
+                if guard.len() >= MAX_REMOTE_SIDECAR_CACHE_ENTRIES {
+                    guard.clear();
+                }
+            }
+            guard.insert(clean, (now, resolved.clone()));
+        }
+
+        resolved
     }
 
     fn preset_dimensions(&self, preset: &str) -> Option<(Option<u32>, Option<u32>)> {
@@ -620,6 +675,17 @@ impl MediaUrlResolver for SignedMediaUrlResolver {
             .get(preset)
             .map(|p| (p.width, p.height))
     }
+}
+
+fn parse_resolved_sidecar(buf: &[u8]) -> Option<ResolvedImageMeta> {
+    let raw_yaml = std::str::from_utf8(buf).ok()?;
+    let asset_meta = parse_sidecar_yaml(raw_yaml).ok()?;
+    Some(ResolvedImageMeta {
+        width: asset_meta.width,
+        height: asset_meta.height,
+        alt: asset_meta.alt,
+        focal_point: Some(asset_meta.focal_point),
+    })
 }
 
 fn read_bounded_local_file(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
@@ -640,7 +706,7 @@ fn read_disk_bytes_sync(
     disk: &Arc<dyn MediaDisk>,
     rel_path: &str,
     max_bytes: u64,
-) -> Option<Vec<u8>> {
+) -> Result<Option<Vec<u8>>, String> {
     let disk = Arc::clone(disk);
     let path = rel_path.to_owned();
     let ctx = laravel::context::Context::current();
@@ -655,22 +721,22 @@ fn read_disk_bytes_sync(
     match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
             tokio::task::block_in_place(|| handle.block_on(run_in_ctx()))
-                .ok()
-                .flatten()
+                .map_err(|err| err.to_string())
         }
-        _ => std::thread::Builder::new()
-            .name("stoke-media-sidecar-read".to_owned())
-            .spawn(move || {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .ok()?;
-                rt.block_on(run_in_ctx()).ok().flatten()
-            })
-            .ok()?
-            .join()
-            .ok()
-            .flatten(),
+        _ => {
+            let join = std::thread::Builder::new()
+                .name("stoke-media-sidecar-read".to_owned())
+                .spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|err| format!("failed to build sidecar read runtime: {err}"))?;
+                    rt.block_on(run_in_ctx()).map_err(|err| err.to_string())
+                })
+                .map_err(|err| format!("failed to spawn sidecar read thread: {err}"))?;
+            join.join()
+                .map_err(|_| "sidecar read thread panicked".to_owned())?
+        }
     }
 }
 
@@ -756,6 +822,9 @@ pub struct AppState {
     pub image_transformer: Arc<ImageTransformer>,
     /// Stateless `/img/{preset}/{*path}` HTTP handler state (transformer + HMAC key).
     pub media_transform_state: MediaTransformState,
+    /// Media URL & sidecar metadata resolver shared with [`TemplateEngine`] (supports remote
+    /// sidecar cache invalidation on asset mutations).
+    media_resolver: Arc<SignedMediaUrlResolver>,
     /// CMS-owned MiniJinja template engine wired with [`SignedMediaUrlResolver`].
     pub templates: Arc<TemplateEngine>,
     /// Generation- and host-keyed in-memory cache for `/sitemap.xml` responses.
@@ -882,7 +951,7 @@ impl AppState {
             signing_key,
         ));
         let template_config = TemplateEngineConfig::default()
-            .with_media_resolver(media_resolver)
+            .with_media_resolver(Arc::clone(&media_resolver) as Arc<dyn MediaUrlResolver>)
             .with_public_dir(root_dir.join("public"))
             .with_vite_hmr(allow_vite_hmr);
         let templates = Arc::new(
@@ -914,6 +983,7 @@ impl AppState {
             media_service,
             image_transformer,
             media_transform_state,
+            media_resolver,
             templates,
             sitemap_cache,
             html_cache,
@@ -1056,12 +1126,20 @@ impl AppState {
         }
     }
 
-    /// Invalidates the cached recursive asset count after upload, delete, move, or rename.
+    /// Invalidates cached remote sidecar metadata for `asset_path` (or all cached sidecars when
+    /// `None`) after metadata edits, uploads, replacements, or deletions.
+    pub fn invalidate_media_metadata_cache(&self, asset_path: Option<&str>) {
+        self.media_resolver.invalidate_sidecar_cache(asset_path);
+    }
+
+    /// Invalidates the cached recursive asset count (and remote sidecar metadata cache) after
+    /// upload, delete, move, or rename.
     pub fn invalidate_assets_count_cache(&self) {
         if let Ok(mut guard) = self.assets_count_cache.write() {
             self.assets_count_epoch.fetch_add(1, Ordering::AcqRel);
             *guard = None;
         }
+        self.media_resolver.invalidate_sidecar_cache(None);
     }
 
     /// Triggers a best-effort `git.auto_commit` for `paths` when enabled in `config/stoke.yaml`.
@@ -1236,7 +1314,9 @@ mod tests {
     /// on both current-thread and multi-threaded Tokio runtimes.
     struct RemoteOnlySidecarDisk {
         sidecar_rel: String,
-        sidecar_bytes: Vec<u8>,
+        sidecar_bytes: std::sync::RwLock<Vec<u8>>,
+        reads: std::sync::atomic::AtomicUsize,
+        fail_reads: std::sync::atomic::AtomicBool,
     }
 
     impl MediaDisk for RemoteOnlySidecarDisk {
@@ -1253,7 +1333,16 @@ mod tests {
             path: &'a str,
             _max_bytes: u64,
         ) -> stoke_media::BoxFuture<'a, Result<Option<Vec<u8>>, stoke_media::MediaError>> {
-            let result = (path == self.sidecar_rel).then(|| self.sidecar_bytes.clone());
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            if self.fail_reads.load(Ordering::SeqCst) {
+                return Box::pin(async {
+                    Err(stoke_media::MediaError::Storage(
+                        "transient S3 timeout".to_owned(),
+                    ))
+                });
+            }
+            let result = (path == self.sidecar_rel)
+                .then(|| self.sidecar_bytes.read().expect("read bytes").clone());
             Box::pin(async move { Ok(result) })
         }
 
@@ -1296,7 +1385,7 @@ mod tests {
         }
     }
 
-    fn remote_sidecar_resolver() -> SignedMediaUrlResolver {
+    fn remote_sidecar_resolver_with_disk() -> (SignedMediaUrlResolver, Arc<RemoteOnlySidecarDisk>) {
         let meta = AssetMeta {
             alt: Some("Remote S3 sunrise".to_owned()),
             caption: None,
@@ -1312,14 +1401,23 @@ mod tests {
         };
         let disk = Arc::new(RemoteOnlySidecarDisk {
             sidecar_rel: sidecar_path_for("heroes/remote.jpg").unwrap(),
-            sidecar_bytes: serialize_sidecar_yaml(&meta).unwrap().into_bytes(),
+            sidecar_bytes: std::sync::RwLock::new(
+                serialize_sidecar_yaml(&meta).unwrap().into_bytes(),
+            ),
+            reads: std::sync::atomic::AtomicUsize::new(0),
+            fail_reads: std::sync::atomic::AtomicBool::new(false),
         });
         assert!(disk.local_path("heroes/remote.jpg").is_none());
-        SignedMediaUrlResolver::with_disk(
-            disk,
+        let resolver = SignedMediaUrlResolver::with_disk(
+            Arc::clone(&disk) as Arc<dyn MediaDisk>,
             Arc::new(MediaConfig::default()),
             Arc::from(&b"remote-s3-test-signing-key-32byte"[..]),
-        )
+        );
+        (resolver, disk)
+    }
+
+    fn remote_sidecar_resolver() -> SignedMediaUrlResolver {
+        remote_sidecar_resolver_with_disk().0
     }
 
     #[tokio::test]
@@ -1336,12 +1434,58 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn signed_media_url_resolver_reads_remote_s3_sidecar_on_multi_thread_runtime() {
-        let resolver = remote_sidecar_resolver();
-        let meta = resolver
+        let (resolver, disk) = remote_sidecar_resolver_with_disk();
+
+        // Repeated lookups within TTL hit the remote sidecar cache instead of re-fetching S3.
+        for _ in 0..3 {
+            let meta = resolver
+                .resolve_metadata("heroes/remote.jpg")
+                .expect("remote sidecar metadata on multi-thread runtime");
+            assert_eq!(meta.alt.as_deref(), Some("Remote S3 sunrise"));
+            assert_eq!(meta.width, Some(1200));
+            assert_eq!(meta.height, Some(800));
+        }
+        assert_eq!(
+            disk.reads.load(Ordering::SeqCst),
+            1,
+            "expected remote sidecar cache to coalesce repeated reads to 1 fetch"
+        );
+
+        // Invalidation forces the next lookup to re-read updated metadata.
+        let updated = AssetMeta {
+            alt: Some("Updated S3 sunset".to_owned()),
+            caption: None,
+            credit: None,
+            focal_point: [0.5, 0.5],
+            width: Some(1200),
+            height: Some(800),
+            mime: "image/jpeg".to_owned(),
+            bytes: 4096,
+            content_hash: None,
+            updated_at: None,
+            custom: Default::default(),
+        };
+        *disk.sidecar_bytes.write().expect("write bytes") =
+            serialize_sidecar_yaml(&updated).unwrap().into_bytes();
+        resolver.invalidate_sidecar_cache(Some("heroes/remote.jpg"));
+
+        let refreshed = resolver
             .resolve_metadata("heroes/remote.jpg")
-            .expect("remote sidecar metadata on multi-thread runtime");
-        assert_eq!(meta.alt.as_deref(), Some("Remote S3 sunrise"));
-        assert_eq!(meta.width, Some(1200));
-        assert_eq!(meta.height, Some(800));
+            .expect("refreshed remote sidecar");
+        assert_eq!(refreshed.alt.as_deref(), Some("Updated S3 sunset"));
+        assert_eq!(disk.reads.load(Ordering::SeqCst), 2);
+
+        // Transient storage errors must NOT be cached.
+        resolver.invalidate_sidecar_cache(None);
+        disk.fail_reads.store(true, Ordering::SeqCst);
+        assert!(resolver.resolve_metadata("heroes/remote.jpg").is_none());
+        assert_eq!(disk.reads.load(Ordering::SeqCst), 3);
+
+        disk.fail_reads.store(false, Ordering::SeqCst);
+        let recovered = resolver
+            .resolve_metadata("heroes/remote.jpg")
+            .expect("recovered after transient error");
+        assert_eq!(recovered.alt.as_deref(), Some("Updated S3 sunset"));
+        assert_eq!(disk.reads.load(Ordering::SeqCst), 4);
     }
 }

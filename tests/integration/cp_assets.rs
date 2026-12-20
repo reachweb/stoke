@@ -753,6 +753,44 @@ media:
     )
     .unwrap();
     fs::write(
+        root.join("content/collections/articles/collection.yaml"),
+        "title: Articles\nhandle: articles\nroute: \"/articles/{slug}\"\ndefault_blueprint: collections/articles/article\ntemplate: pic.html\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("blueprints/collections/articles/article.yaml"),
+        r##"handle: article
+namespace: collections/articles
+title: Article
+sections:
+  main:
+    display: Main
+    placement: main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+      - handle: cover
+        display: Cover
+        type: asset
+"##,
+    )
+    .unwrap();
+    fs::write(
+        root.join("content/collections/articles/s3-story.md"),
+        r##"---
+id: 01JS3VALIDASSET00000000001
+blueprint: collections/articles/article
+slug: s3-story
+status: published
+title: S3 Hosted Hero Story
+cover: editorial/s3-hero.png
+---
+"##,
+    )
+    .unwrap();
+    fs::write(
         root.join("templates/pic.html"),
         "{{ picture('editorial/s3-hero.png', preset='card') }}",
     )
@@ -842,7 +880,8 @@ media:
         img_resp.assert_ok();
         assert_eq!(img_resp.header("content-type"), Some("image/webp"));
 
-        // 6. Template `picture(...)` resolves sidecar alt text through `SignedMediaUrlResolver` on S3 disk.
+        // 6. Template `picture(...)` resolves sidecar alt text through `SignedMediaUrlResolver` on S3 disk,
+        //    and updating metadata invalidates any cached remote sidecar entry immediately.
         let rendered = state
             .templates
             .render_template("pic.html", json!({}))
@@ -852,10 +891,44 @@ media:
             "expected sidecar alt resolved via MediaDisk, got: {rendered}"
         );
 
-        // 7. Delete asset removes both object and sidecar from `fake_s3`.
+        app.put("/cp/assets/meta")
+            .header("Accept", "application/json")
+            .json(json!({
+                "path": "editorial/s3-hero.png",
+                "alt": "Updated cloud hero",
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_ok();
+
+        let rendered_updated = state
+            .templates
+            .render_template("pic.html", json!({}))
+            .expect("render picture after S3 sidecar metadata update");
+        assert!(
+            rendered_updated.contains(r#"alt="Updated cloud hero""#),
+            "expected remote sidecar cache invalidation after PUT /cp/assets/meta, got: {rendered_updated}"
+        );
+
+        // 6b. `POST /cp/settings/validate` validates referenced S3 assets against the S3 disk
+        //     (never falling back to empty local `storage/app/public/assets`).
+        let validate_resp = app
+            .post("/cp/settings/validate")
+            .header("Accept", "application/json")
+            .acting_as(&admin)
+            .await;
+        validate_resp.assert_ok();
+        let validate_json = validate_resp.json();
+        assert_eq!(
+            validate_json["errorCount"], 0,
+            "S3-backed validate_project must not report false missing-asset errors: {validate_json}"
+        );
+        assert_eq!(validate_json["valid"], true);
+
+        // 7. Delete asset (`force: true` since `s3-story.md` references it) removes both object and sidecar from `fake_s3`.
         app.delete("/cp/assets")
             .header("Accept", "application/json")
-            .json(json!({ "path": "editorial/s3-hero.png" }))
+            .json(json!({ "path": "editorial/s3-hero.png", "force": true }))
             .acting_as(&admin)
             .await
             .assert_ok();

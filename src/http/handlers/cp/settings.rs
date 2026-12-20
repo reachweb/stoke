@@ -474,6 +474,26 @@ pub async fn update(
     Ok(Redirect::to(format!("{cp_prefix}/settings")).into_response())
 }
 
+/// In-memory [`stoke_templates::AssetChecker`] built from a prefetched remote disk listing
+/// (e.g. S3) so `ProjectValidator::validate_all` never falls back to checking an empty local
+/// `storage/app/public/assets` directory on remote object-store deployments.
+struct PrefetchedAssetChecker {
+    existing_paths: std::collections::HashSet<String>,
+}
+
+impl stoke_templates::AssetChecker for PrefetchedAssetChecker {
+    fn asset_exists(&self, rel_path: &str) -> bool {
+        let trimmed = rel_path.trim();
+        if trimmed.starts_with("//") {
+            return false;
+        }
+        let clean = trimmed.strip_prefix('/').unwrap_or(trimmed);
+        stoke_media::normalize_asset_rel_path(clean)
+            .ok()
+            .is_some_and(|normalized| self.existing_paths.contains(&normalized))
+    }
+}
+
 /// `POST /cp/settings/validate` — Runs `ProjectValidator::validate_all` on demand.
 pub async fn validate_project(
     Authenticated(user): Authenticated<User>,
@@ -484,13 +504,37 @@ pub async fn validate_project(
     let templates = Arc::clone(&state.templates);
     let local_asset_root = state.media_service.disk().local_path("");
 
+    let prefetched_remote_paths: Option<std::collections::HashSet<String>> = if local_asset_root.is_some()
+    {
+        None
+    } else {
+        let keys = state
+            .media_service
+            .disk()
+            .list_files("", true)
+            .await
+            .map_err(|err| io::Error::other(format!("Failed to list remote media assets: {err}")))?;
+        let existing_paths = keys
+            .into_iter()
+            .filter(|k| !k.is_empty() && !k.ends_with('/') && !stoke_media::is_sidecar_path(k))
+            .filter_map(|k| {
+                let clean = k.trim().trim_start_matches('/');
+                stoke_media::normalize_asset_rel_path(clean).ok()
+            })
+            .collect();
+        Some(existing_paths)
+    };
+
     let report = tokio::task::spawn_blocking(move || {
-        let checker = local_asset_root.map(FilesystemAssetChecker::new);
-        ProjectValidator::validate_all(
-            &store,
-            &templates,
-            checker.as_ref().map(|c| c as &dyn stoke_templates::AssetChecker),
-        )
+        if let Some(asset_root) = local_asset_root {
+            let checker = FilesystemAssetChecker::new(asset_root);
+            ProjectValidator::validate_all(&store, &templates, Some(&checker))
+        } else {
+            let checker = PrefetchedAssetChecker {
+                existing_paths: prefetched_remote_paths.unwrap_or_default(),
+            };
+            ProjectValidator::validate_all(&store, &templates, Some(&checker))
+        }
     })
     .await
     .map_err(|err| io::Error::other(format!("Project validation task failed: {err}")))?;

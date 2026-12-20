@@ -19,6 +19,7 @@ use stoke_core::config::{ConfigError, MAX_AUTH_REMEMBER_DAYS, StokeConfig};
 use stoke_core::store::ContentWatcher;
 use stoke_templates::TemplateWatcher;
 
+use crate::console::PruneRetentionConfig;
 use crate::http::errors::{
     ApiErrorFormat, JsonErrorEnvelope, cp_json_error, format_handled_error,
     log_reported_server_error,
@@ -50,6 +51,7 @@ struct StokeCoreProvider {
     resolved_is_local_env: Arc<OnceLock<bool>>,
     resolved_reverb_public_url: Arc<OnceLock<Option<String>>>,
     resolved_reverb_hardening_env: Arc<OnceLock<ReverbHardeningEnv>>,
+    resolved_prune_retention: Arc<OnceLock<PruneRetentionConfig>>,
     sqlite_parent_dir: Arc<OnceLock<PathBuf>>,
     content_watcher: OnceLock<ContentWatcher>,
     template_watcher: OnceLock<TemplateWatcher>,
@@ -73,6 +75,7 @@ impl StokeCoreProvider {
             resolved_is_local_env: Arc::new(OnceLock::new()),
             resolved_reverb_public_url,
             resolved_reverb_hardening_env,
+            resolved_prune_retention: Arc::new(OnceLock::new()),
             sqlite_parent_dir: Arc::new(OnceLock::new()),
             content_watcher: OnceLock::new(),
             template_watcher: OnceLock::new(),
@@ -321,6 +324,9 @@ impl ServiceProvider for StokeCoreProvider {
             api_rpm: env.get::<u32>("STOKE_REVERB_API_RPM"),
         };
         let _ = self.resolved_reverb_hardening_env.set(reverb_hardening_env);
+        let _ = self
+            .resolved_prune_retention
+            .set(PruneRetentionConfig::from_env(env));
     }
 
     fn register(&self, app: &mut Registrar) {
@@ -344,6 +350,12 @@ impl ServiceProvider for StokeCoreProvider {
             .cloned()
             .flatten();
         app.instance(ReverbPublicUrl(reverb_public_url));
+        app.instance(
+            self.resolved_prune_retention
+                .get()
+                .cloned()
+                .unwrap_or_default(),
+        );
         let mcp_auth_state = Arc::new(McpAuthState::from_config(
             &active_stoke_config,
             app_url.as_deref(),
@@ -419,7 +431,8 @@ impl ServiceProvider for StokeCoreProvider {
                 tracing::warn!(error = %err, "failed to pre-warm Control Panel FTS5 search index at boot");
             }
 
-            if crate::console::is_serve_invocation(std::env::args_os()) {
+            let is_serve = crate::console::is_serve_invocation(std::env::args_os());
+            if is_serve {
                 warn_if_operational_tables_missing().await;
 
                 match ContentWatcher::start(Arc::clone(&state.content_store)) {
@@ -443,9 +456,21 @@ impl ServiceProvider for StokeCoreProvider {
             if let Ok(dispatcher) = app.resolve::<WebhookDispatcher>().await
                 && dispatcher.has_active_endpoints()
             {
-                let _webhook_task = WebhookDispatcher::spawn_queued_listener(
-                    Arc::new((*dispatcher).clone()),
-                    Arc::clone(&state.content_store),
+                let dispatcher_arc = Arc::new((*dispatcher).clone());
+                let out_of_context_tx = if is_serve {
+                    let (tx, rx) = tokio::sync::mpsc::channel(256);
+                    let _webhook_worker = WebhookDispatcher::spawn_out_of_context_worker(
+                        Arc::clone(&dispatcher_arc),
+                        rx,
+                    );
+                    Some(tx)
+                } else {
+                    None
+                };
+                WebhookDispatcher::attach_store_hook(
+                    dispatcher_arc,
+                    &state.content_store,
+                    out_of_context_tx,
                 );
             }
         }

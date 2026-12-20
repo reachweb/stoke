@@ -48,14 +48,8 @@ pub struct SearchReindexCommand {
 
 #[laravel::console::command(isolated, isolated_exit_code = 1)]
 impl SearchReindexCommand {
-    fn isolatable_id(&self) -> String {
-        let target = self
-            .path
-            .clone()
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-        crate::console::normalized_lock_id(&target)
-    }
-
+    // Deliberately omits `isolatable_id` so concurrent `search:reindex` runs serialize globally
+    // against the shared operational SQL `content_fts` table regardless of `--path`.
     fn isolation_lock_expires_at(&self) -> Span {
         10.minutes()
     }

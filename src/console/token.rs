@@ -15,7 +15,7 @@ use stoke_mcp::McpScope;
 
 use crate::console::user_role::search_user_matches;
 use crate::http::middleware::mcp_auth::generate_pat;
-use crate::models::{McpToken, User};
+use crate::models::{AuditLog, McpToken, User};
 use crate::state::AppState;
 
 /// CLI command creating a scoped Personal Access Token for Streamable HTTP `/mcp`.
@@ -160,6 +160,28 @@ impl TokenCreateCommand {
             expires_at: expires_at,
         })
         .await?;
+
+        let _ = create!(AuditLog {
+            actor_type: "cli",
+            actor_id: None,
+            transport: Some("cli".to_owned()),
+            action: "cli.mcp.token.create",
+            target_path: Some(format!("mcp_tokens/{}", created.id)),
+            diff_summary: Some(format!(
+                "Created MCP token '{}' (id={}, user_id={:?}, prefix={}, scopes=[{}], draft_only={})",
+                created.name,
+                created.id,
+                created.user_id,
+                created.token_prefix,
+                scopes.join(", "),
+                created.draft_only
+            )),
+            before_hash: None,
+            after_hash: None,
+            outcome: "ok",
+            duration_ms: None,
+        })
+        .await;
 
         if self.json {
             let payload = serde_json::to_string_pretty(&json!({

@@ -159,7 +159,7 @@ impl UserRoleCommand {
 
         let _ = create!(AuditLog {
             actor_type: "cli",
-            actor_id: Some(updated_user.id.to_string()),
+            actor_id: None,
             transport: Some("cli".to_owned()),
             action: "cli.user.role.update",
             target_path: Some(format!("users/{}", updated_user.id)),

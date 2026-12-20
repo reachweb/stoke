@@ -1831,7 +1831,10 @@ pub async fn update_meta(
     }
 
     let updated_meta = match state.media_service.update_meta(clean_path, patch).await {
-        Ok(meta) => meta,
+        Ok(meta) => {
+            state.invalidate_media_metadata_cache(Some(clean_path));
+            meta
+        }
         Err(err) => {
             let (status, message, code) = map_media_error_to_http(err)?;
             return Ok(cp_json_error(status, code, message));

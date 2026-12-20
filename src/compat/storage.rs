@@ -111,6 +111,13 @@ impl LaravelStorageDisk {
     }
 
     fn resolve(&self) -> laravel::Result<Disk> {
+        if laravel::context::Context::current().is_none() {
+            return Err(std::io::Error::other(format!(
+                "Laravel storage disk '{}' requires an active application Context",
+                self.disk_name
+            ))
+            .into());
+        }
         storage::disk(&self.disk_name)
     }
 }
@@ -575,5 +582,32 @@ mod tests {
                 .expect("get_meta after delete")
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn laravel_storage_disk_returns_error_instead_of_panicking_outside_context() {
+        let disk = LaravelStorageDisk::new("s3");
+        assert!(disk.local_path("heroes/a.jpg").expect("local_path").is_none());
+
+        let exists_err = disk
+            .exists("heroes/a.jpg")
+            .await
+            .expect_err("exists outside Context must return Err, not panic");
+        assert!(
+            exists_err.to_string().contains("Context"),
+            "unexpected error: {exists_err}"
+        );
+
+        let get_err = disk
+            .get_bytes("heroes/a.jpg", 1024)
+            .await
+            .expect_err("get_bytes outside Context must return Err, not panic");
+        assert!(get_err.to_string().contains("Context"));
+
+        let list_err = disk
+            .list_files("", true)
+            .await
+            .expect_err("list_files outside Context must return Err, not panic");
+        assert!(list_err.to_string().contains("Context"));
     }
 }

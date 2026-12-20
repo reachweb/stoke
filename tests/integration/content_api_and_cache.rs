@@ -27,8 +27,9 @@ use app::models::WebhookDelivery;
 use app::routes;
 use app::services::webhooks::{
     DeliverDeployWebhookJob, DeliverWebhookJob, HEADER_WEBHOOK_DELIVERY, HEADER_WEBHOOK_EVENT,
-    HEADER_WEBHOOK_SIGNATURE, HEADER_WEBHOOK_TIMESTAMP, WebhookDeliveryRecorded, WebhookDispatcher,
-    WebhookDispatcherConfig, WebhookEndpoint, WebhookError, verify_webhook_signature,
+    HEADER_WEBHOOK_SIGNATURE, HEADER_WEBHOOK_TIMESTAMP, WebhookDeliveryRecorded,
+    WebhookDispatched, WebhookDispatcher, WebhookDispatcherConfig, WebhookEndpoint, WebhookError,
+    verify_webhook_signature,
 };
 use app::state::AppState;
 use chrono::{Duration, Utc};
@@ -1104,6 +1105,12 @@ async fn webhook_dispatcher_delivers_signed_store_event_and_retries_503_with_bac
 #[tokio::test]
 async fn queued_webhooks_deduplicate_deploy_hooks_and_coalesce_via_on_finish_for() {
     let dir = TempDir::new().expect("temp workspace");
+    fs::create_dir_all(dir.path().join("content/collections/articles")).unwrap();
+    fs::write(
+        dir.path().join("content/collections/articles/collection.yaml"),
+        "title: Articles\nhandle: articles\nroute: \"/articles/{slug}\"\n",
+    )
+    .unwrap();
     let endpoints = vec![
         WebhookEndpoint {
             id: "audit-hook".to_owned(),
@@ -1137,6 +1144,9 @@ async fn queued_webhooks_deduplicate_deploy_hooks_and_coalesce_via_on_finish_for
         },
     ];
     let dispatcher = WebhookDispatcher::new(endpoints, WebhookDispatcherConfig::default());
+    let dispatched_deploy_ids: Arc<tokio::sync::Mutex<Vec<String>>> =
+        Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let dispatched_deploy_ids_listener = Arc::clone(&dispatched_deploy_ids);
 
     let app = app::app::configure_with_root(dir.path())
         .for_testing(env!("CARGO_MANIFEST_DIR"))
@@ -1151,6 +1161,15 @@ async fn queued_webhooks_deduplicate_deploy_hooks_and_coalesce_via_on_finish_for
             move |services| {
                 services.instance(disp);
             }
+        })
+        .with_events(move |events, _| {
+            let captured = Arc::clone(&dispatched_deploy_ids_listener);
+            events.listen(move |evt: laravel::event::Event<WebhookDispatched>| {
+                let captured = Arc::clone(&captured);
+                async move {
+                    captured.lock().await.extend(evt.delivery_ids.clone());
+                }
+            });
         })
         .with_routing(|routing, _| {
             routing.routes(|route| {
@@ -1168,6 +1187,37 @@ async fn queued_webhooks_deduplicate_deploy_hooks_and_coalesce_via_on_finish_for
                             deferred_count += res.iter().filter(|d| d.deferred_to_finish).count();
                         }
                         Ok(deferred_count.to_string())
+                    },
+                );
+                route.post(
+                    "/test/store-bulk-saves",
+                    async |state: laravel::container::Inject<AppState>| -> laravel::Result<String> {
+                        for idx in 1..=3 {
+                            state
+                                .content_store
+                                .upsert_entry(UpsertEntryInput {
+                                    id: None,
+                                    collection: "articles".to_owned(),
+                                    blueprint: None,
+                                    site: None,
+                                    origin_id: None,
+                                    slug: format!("batch-post-{idx}"),
+                                    status: EntryStatus::Published,
+                                    published_at: None,
+                                    updated_at: None,
+                                    updated_by: None,
+                                    data: IndexMap::from([(
+                                        "title".to_owned(),
+                                        FieldValue::String(format!("Batch Post {idx}")),
+                                    )]),
+                                    body_markdown: Some(format!("Body {idx}")),
+                                    expected_etag: None,
+                                    coercion_options: Default::default(),
+                                })
+                                .await
+                                .map_err(|err| std::io::Error::other(err.to_string()))?;
+                        }
+                        Ok("ok".to_owned())
                     },
                 );
             });
@@ -1213,8 +1263,10 @@ async fn queued_webhooks_deduplicate_deploy_hooks_and_coalesce_via_on_finish_for
     .await;
 
     // 2. Multiple mutations inside one HTTP request coalesce deploy dispatch via `context::on_finish_for`
-    //    so only the final payload (`generation = 4`) is flushed once the request completes.
+    //    so only the final payload (`generation = 4`) is flushed once the request completes, and
+    //    `WebhookDispatched` emits ONLY the winning delivery_id (4 standard + 1 deploy = 5 total).
     app.scope(async || {
+        dispatched_deploy_ids.lock().await.clear();
         let fake = laravel::queue::fake();
         let resp = app.post("/test/bulk-webhooks").await;
         resp.assert_ok();
@@ -1224,8 +1276,45 @@ async fn queued_webhooks_deduplicate_deploy_hooks_and_coalesce_via_on_finish_for
         fake.assert_pushed_times::<DeliverDeployWebhookJob>(1);
         let deploy = fake.pushed::<DeliverDeployWebhookJob>();
         assert_eq!(deploy[0].data["generation"], 4);
+
+        let emitted_ids = dispatched_deploy_ids.lock().await.clone();
+        assert_eq!(
+            emitted_ids.len(),
+            5,
+            "WebhookDispatched must omit superseded on_finish_for deploy callbacks"
+        );
+        assert!(emitted_ids.contains(&deploy[0].delivery_id));
     })
     .await;
+
+    // 3. Real production `ContentStore::upsert_entry` inside an HTTP request routes through
+    //    `attach_store_hook` -> `context::on_finish_for`, coalescing 3 saves into 1 deploy job
+    //    carrying the final entry (`batch-post-3`) while dispatching all 3 standard jobs.
+    app.scope(async || {
+        let fake = laravel::queue::fake();
+        let resp = app.post("/test/store-bulk-saves").await;
+        resp.assert_ok();
+
+        fake.assert_pushed_times::<DeliverWebhookJob>(3);
+        fake.assert_pushed_times::<DeliverDeployWebhookJob>(1);
+        let deploy = fake.pushed::<DeliverDeployWebhookJob>();
+        assert_eq!(deploy[0].data["slug"], "batch-post-3");
+    })
+    .await;
+
+    // 4. Dropping `app` must release `ContentStore` cleanly (zero `Context` Arc reference cycle).
+    let weak_store = app
+        .scope(async || {
+            let state = laravel::resolve::<AppState>().await.expect("state");
+            Arc::downgrade(&state.content_store)
+        })
+        .await;
+    drop(app);
+    tokio::task::yield_now().await;
+    assert!(
+        weak_store.upgrade().is_none(),
+        "active webhook hook must not form a Context -> ContentStore Arc leak cycle"
+    );
 }
 
 #[tokio::test]
@@ -1234,6 +1323,8 @@ async fn queued_webhook_worker_persists_job_processed_delivery_telemetry_and_blo
     let secret = "whsec_super_secret_worker_key";
 
     let (ok_url, recorded, _hits, server_ok) = spawn_mock_webhook_server(vec![(200, None)]).await;
+    let (retry_url, retry_recorded, _retry_hits, server_retry) =
+        spawn_mock_webhook_server(vec![(503, None), (200, None)]).await;
     let endpoints = vec![
         WebhookEndpoint {
             id: "loopback-ok".to_owned(),
@@ -1243,6 +1334,16 @@ async fn queued_webhook_worker_persists_job_processed_delivery_telemetry_and_blo
             enabled: true,
             timeout_ms: Some(3000),
             max_retries: Some(2),
+            coalesce_seconds: None,
+        },
+        WebhookEndpoint {
+            id: "loopback-retry".to_owned(),
+            url: retry_url,
+            secret: secret.to_owned(),
+            events: vec!["global.saved".to_owned()],
+            enabled: true,
+            timeout_ms: Some(3000),
+            max_retries: Some(3),
             coalesce_seconds: None,
         },
         WebhookEndpoint {
@@ -1398,9 +1499,83 @@ async fn queued_webhook_worker_persists_job_processed_delivery_telemetry_and_blo
     })
     .await;
 
+    // 3. Transient HTTP 503 transitions `webhook_deliveries` from `retrying` (attempt 1) to
+    //    `delivered` (attempt 2) after backoff, clearing `error_message` and updating `http_status`.
+    let retry_delivery_id = app
+        .scope(async || {
+            let disp = laravel::resolve::<WebhookDispatcher>().await.expect("dispatcher");
+            let dispatches = disp
+                .enqueue_event("global.saved", json!({ "handle": "site_settings" }))
+                .await
+                .expect("enqueue retry webhook");
+            assert_eq!(dispatches.len(), 1);
+            dispatches[0].delivery_id.clone()
+        })
+        .await;
+
+    // Attempt 1 -> HTTP 503 -> released for retry.
+    app.command("queue:work --queue=webhooks --max-jobs=1 --stop-when-empty")
+        .await
+        .assert_successful();
+
+    app.scope(async || {
+        let row = WebhookDelivery::query()
+            .filter(WebhookDelivery::delivery_id.eq(&retry_delivery_id))
+            .first()
+            .await
+            .expect("query retry delivery")
+            .expect("retrying row recorded by JobProcessed");
+        assert_eq!(row.endpoint_id, "loopback-retry");
+        assert_eq!(row.status, "retrying");
+        assert_eq!(row.http_status, Some(503));
+        assert_eq!(row.attempts, 1);
+        assert!(row.completed_at.is_none());
+        assert!(row.error_message.as_deref().unwrap_or_default().contains("503"));
+    })
+    .await;
+
+    // Advance clock past the 5s first backoff and execute attempt 2 -> HTTP 200.
+    app.travel(laravel::time::ToSpan::seconds(10));
+    app.command("queue:work --queue=webhooks --max-jobs=1 --stop-when-empty")
+        .await
+        .assert_successful();
+
+    tokio::time::timeout(StdDuration::from_secs(5), server_retry)
+        .await
+        .expect("mock retry server completed both attempts")
+        .expect("retry server task finished");
+
+    {
+        let reqs = retry_recorded.lock().await;
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(
+            reqs[0].headers[&HEADER_WEBHOOK_DELIVERY.to_ascii_lowercase()],
+            retry_delivery_id
+        );
+        assert_eq!(
+            reqs[1].headers[&HEADER_WEBHOOK_DELIVERY.to_ascii_lowercase()],
+            retry_delivery_id
+        );
+    }
+
+    app.scope(async || {
+        let row = WebhookDelivery::query()
+            .filter(WebhookDelivery::delivery_id.eq(&retry_delivery_id))
+            .first()
+            .await
+            .expect("query delivered retry row")
+            .expect("updated delivered row");
+        assert_eq!(row.status, "delivered");
+        assert_eq!(row.http_status, Some(200));
+        assert_eq!(row.attempts, 2);
+        assert!(row.completed_at.is_some());
+        assert!(row.error_message.is_none());
+    })
+    .await;
+
     assert_eq!(
         recorded_events.load(Ordering::SeqCst),
-        2,
-        "WebhookDeliveryRecorded listener should have fired for both processed webhook jobs"
+        4,
+        "WebhookDeliveryRecorded listener should have fired for all 4 processed job attempts"
     );
 }

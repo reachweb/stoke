@@ -4,6 +4,7 @@
 //! using keyset-paginated `Model::query()...chunk_by_id(chunk_size)` streams so large tables
 //! are cleaned with bounded memory and zero OFFSET-skip anomalies.
 
+use laravel::config::Env;
 use laravel::console::{Console, clap};
 use laravel::db;
 use laravel::stream::TryStreamExt;
@@ -11,6 +12,15 @@ use laravel::time::{Dates as _, Span, Timestamp, ToSpan};
 use serde::{Deserialize, Serialize};
 
 use crate::models::{AuditLog, DraftAutosave, WebhookDelivery};
+
+/// Environment variable configuring `draft_autosaves` retention in days (`0` disables).
+pub const ENV_PRUNE_AUTOSAVES_DAYS: &str = "STOKE_PRUNE_AUTOSAVES_DAYS";
+
+/// Environment variable configuring `webhook_deliveries` retention in days (`0` disables).
+pub const ENV_PRUNE_WEBHOOK_DELIVERIES_DAYS: &str = "STOKE_PRUNE_WEBHOOK_DELIVERIES_DAYS";
+
+/// Environment variable configuring `audit_logs` retention in days (`0` disables).
+pub const ENV_PRUNE_AUDIT_LOGS_DAYS: &str = "STOKE_PRUNE_AUDIT_LOGS_DAYS";
 
 /// Default retention window (days) for provisional `draft_autosaves`.
 pub const DEFAULT_PRUNE_AUTOSAVES_DAYS: u64 = 30;
@@ -25,6 +35,78 @@ pub const DEFAULT_PRUNE_AUDIT_LOGS_DAYS: u64 = 90;
 pub const DEFAULT_PRUNE_CHUNK_SIZE: u64 = 200;
 
 const MAX_PRUNE_CHUNK_SIZE: u64 = 5_000;
+
+/// Retention configuration resolved from `laravel::config::Env` (`.env`, process env, and test
+/// `.with_env(...)` overrides) during `StokeCoreProvider::config`.
+///
+/// Storing per-field parse results ensures unrelated commands never fail on a typo while
+/// `maintenance:prune` fails closed instead of silently falling back to destructive defaults.
+#[derive(Debug, Clone)]
+pub struct PruneRetentionConfig {
+    /// Parsed `STOKE_PRUNE_AUTOSAVES_DAYS` or validation error.
+    pub autosaves_days: Result<u64, String>,
+    /// Parsed `STOKE_PRUNE_WEBHOOK_DELIVERIES_DAYS` or validation error.
+    pub webhook_deliveries_days: Result<u64, String>,
+    /// Parsed `STOKE_PRUNE_AUDIT_LOGS_DAYS` or validation error.
+    pub audit_logs_days: Result<u64, String>,
+}
+
+impl Default for PruneRetentionConfig {
+    fn default() -> Self {
+        Self {
+            autosaves_days: Ok(DEFAULT_PRUNE_AUTOSAVES_DAYS),
+            webhook_deliveries_days: Ok(DEFAULT_PRUNE_WEBHOOK_DELIVERIES_DAYS),
+            audit_logs_days: Ok(DEFAULT_PRUNE_AUDIT_LOGS_DAYS),
+        }
+    }
+}
+
+impl PruneRetentionConfig {
+    /// Resolves retention windows from Laravel's active [`Env`] (honoring `.env` and test overrides).
+    #[must_use]
+    pub fn from_env(env: &Env) -> Self {
+        Self {
+            autosaves_days: parse_retention_env_value(
+                env.get::<String>(ENV_PRUNE_AUTOSAVES_DAYS).as_deref(),
+                ENV_PRUNE_AUTOSAVES_DAYS,
+                DEFAULT_PRUNE_AUTOSAVES_DAYS,
+            ),
+            webhook_deliveries_days: parse_retention_env_value(
+                env.get::<String>(ENV_PRUNE_WEBHOOK_DELIVERIES_DAYS)
+                    .as_deref(),
+                ENV_PRUNE_WEBHOOK_DELIVERIES_DAYS,
+                DEFAULT_PRUNE_WEBHOOK_DELIVERIES_DAYS,
+            ),
+            audit_logs_days: parse_retention_env_value(
+                env.get::<String>(ENV_PRUNE_AUDIT_LOGS_DAYS).as_deref(),
+                ENV_PRUNE_AUDIT_LOGS_DAYS,
+                DEFAULT_PRUNE_AUDIT_LOGS_DAYS,
+            ),
+        }
+    }
+
+    fn from_process_env() -> Self {
+        Self {
+            autosaves_days: parse_retention_env_value(
+                std::env::var(ENV_PRUNE_AUTOSAVES_DAYS).ok().as_deref(),
+                ENV_PRUNE_AUTOSAVES_DAYS,
+                DEFAULT_PRUNE_AUTOSAVES_DAYS,
+            ),
+            webhook_deliveries_days: parse_retention_env_value(
+                std::env::var(ENV_PRUNE_WEBHOOK_DELIVERIES_DAYS)
+                    .ok()
+                    .as_deref(),
+                ENV_PRUNE_WEBHOOK_DELIVERIES_DAYS,
+                DEFAULT_PRUNE_WEBHOOK_DELIVERIES_DAYS,
+            ),
+            audit_logs_days: parse_retention_env_value(
+                std::env::var(ENV_PRUNE_AUDIT_LOGS_DAYS).ok().as_deref(),
+                ENV_PRUNE_AUDIT_LOGS_DAYS,
+                DEFAULT_PRUNE_AUDIT_LOGS_DAYS,
+            ),
+        }
+    }
+}
 
 /// Per-table pruning summary returned inside [`MaintenancePruneReport`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,21 +185,33 @@ impl MaintenancePruneCommand {
             return Ok(1);
         }
 
-        let autosaves_days = resolve_retention_days(
-            self.autosaves_days,
-            "STOKE_PRUNE_AUTOSAVES_DAYS",
-            DEFAULT_PRUNE_AUTOSAVES_DAYS,
-        );
-        let webhooks_days = resolve_retention_days(
-            self.webhooks_days,
-            "STOKE_PRUNE_WEBHOOK_DELIVERIES_DAYS",
-            DEFAULT_PRUNE_WEBHOOK_DELIVERIES_DAYS,
-        );
-        let audit_days = resolve_retention_days(
-            self.audit_days,
-            "STOKE_PRUNE_AUDIT_LOGS_DAYS",
-            DEFAULT_PRUNE_AUDIT_LOGS_DAYS,
-        );
+        let env_cfg = match laravel::resolve::<PruneRetentionConfig>().await {
+            Ok(cfg) => (*cfg).clone(),
+            Err(_) => PruneRetentionConfig::from_process_env(),
+        };
+
+        let autosaves_days = match resolve_retention_days(self.autosaves_days, &env_cfg.autosaves_days) {
+            Ok(days) => days,
+            Err(msg) => {
+                console.error(msg);
+                return Ok(1);
+            }
+        };
+        let webhooks_days =
+            match resolve_retention_days(self.webhooks_days, &env_cfg.webhook_deliveries_days) {
+                Ok(days) => days,
+                Err(msg) => {
+                    console.error(msg);
+                    return Ok(1);
+                }
+            };
+        let audit_days = match resolve_retention_days(self.audit_days, &env_cfg.audit_logs_days) {
+            Ok(days) => days,
+            Err(msg) => {
+                console.error(msg);
+                return Ok(1);
+            }
+        };
 
         let conn = db::default_connection()?;
 
@@ -184,14 +278,33 @@ impl MaintenancePruneCommand {
     }
 }
 
-fn resolve_retention_days(flag: Option<u64>, env_key: &str, default_days: u64) -> u64 {
-    if let Some(days) = flag {
-        return days;
+fn parse_retention_env_value(
+    raw: Option<&str>,
+    env_key: &str,
+    default_days: u64,
+) -> Result<u64, String> {
+    let Some(raw_val) = raw else {
+        return Ok(default_days);
+    };
+    let trimmed = raw_val.trim();
+    if trimmed.is_empty() {
+        return Ok(default_days);
     }
-    std::env::var(env_key)
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .unwrap_or(default_days)
+    trimmed.parse::<u64>().map_err(|_| {
+        format!(
+            "Invalid value '{trimmed}' for {env_key}: expected a non-negative integer number of days (or 0 to disable pruning)."
+        )
+    })
+}
+
+fn resolve_retention_days(
+    flag: Option<u64>,
+    env_value: &Result<u64, String>,
+) -> Result<u64, String> {
+    if let Some(days) = flag {
+        return Ok(days);
+    }
+    env_value.clone()
 }
 
 fn cutoff_timestamp(days: u64) -> Timestamp {
@@ -226,13 +339,18 @@ async fn prune_draft_autosaves(
         }
         chunks += 1;
         let ids: Vec<i64> = batch.iter().map(|row| row.id).collect();
-        if !dry_run {
-            DraftAutosave::query()
+        if dry_run {
+            rows_pruned += batch.len() as u64;
+        } else {
+            // Re-assert `updated_at < cutoff` on the DELETE itself so an editor saving a stale
+            // draft between the chunk SELECT and DELETE can never lose their freshly updated work.
+            let deleted = DraftAutosave::query()
                 .filter(DraftAutosave::id.is_in(ids))
+                .filter(DraftAutosave::updated_at.lt(cutoff))
                 .delete()
                 .await?;
+            rows_pruned += deleted;
         }
-        rows_pruned += batch.len() as u64;
     }
 
     Ok(PruneTableSummary {
@@ -270,13 +388,16 @@ async fn prune_webhook_deliveries(
         }
         chunks += 1;
         let ids: Vec<i64> = batch.iter().map(|row| row.id).collect();
-        if !dry_run {
-            WebhookDelivery::query()
+        if dry_run {
+            rows_pruned += batch.len() as u64;
+        } else {
+            let deleted = WebhookDelivery::query()
                 .filter(WebhookDelivery::id.is_in(ids))
+                .filter(WebhookDelivery::created_at.lt(cutoff))
                 .delete()
                 .await?;
+            rows_pruned += deleted;
         }
-        rows_pruned += batch.len() as u64;
     }
 
     Ok(PruneTableSummary {
@@ -314,13 +435,16 @@ async fn prune_audit_logs(
         }
         chunks += 1;
         let ids: Vec<i64> = batch.iter().map(|row| row.id).collect();
-        if !dry_run {
-            AuditLog::query()
+        if dry_run {
+            rows_pruned += batch.len() as u64;
+        } else {
+            let deleted = AuditLog::query()
                 .filter(AuditLog::id.is_in(ids))
+                .filter(AuditLog::created_at.lt(cutoff))
                 .delete()
                 .await?;
+            rows_pruned += deleted;
         }
-        rows_pruned += batch.len() as u64;
     }
 
     Ok(PruneTableSummary {

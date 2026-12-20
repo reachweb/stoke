@@ -416,22 +416,41 @@ impl EchoSuppressionRing {
     }
 }
 
+/// Synchronous observer callback invoked on the mutating task/thread immediately after
+/// [`ContentStore`] swaps a new [`ContentGraph`] snapshot into its `ArcSwap`.
+///
+/// Hooks must be non-blocking and must not acquire `ContentStore`'s internal write lock.
+pub type StoreEventHook = Arc<dyn Fn(&StoreEvent, &ContentGraph) + Send + Sync>;
+
 /// Thread-safe handle to the in-memory [`ContentGraph`] and serialized atomic flat-file writer.
 ///
 /// - **Reads (`load`, `config`):** Completely lock-free via `ArcSwap`.
 /// - **Writes (`upsert_entry`, `delete_entry`, `save_*`, `reload_*`):** Serialized by an async
 ///   `tokio::sync::Mutex<()>`, validated before touching disk, persisted atomically via
-///   [`atomic_write_string`], published via atomic `ArcSwap::store`, and announced over a
-///   `tokio::sync::broadcast` channel.
-#[derive(Debug)]
+///   [`atomic_write_string`], published via atomic `ArcSwap::store`, and announced to synchronous
+///   event hooks plus a `tokio::sync::broadcast` channel.
 pub struct ContentStore {
     root: PathBuf,
     config: ArcSwap<StokeConfig>,
     graph: ArcSwap<ContentGraph>,
     write_lock: AsyncMutex<()>,
     events: broadcast::Sender<StoreEvent>,
+    event_hooks: std::sync::RwLock<Vec<StoreEventHook>>,
     echo_ring: std::sync::Mutex<EchoSuppressionRing>,
     has_disk_config: AtomicBool,
+}
+
+impl std::fmt::Debug for ContentStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContentStore")
+            .field("root", &self.root)
+            .field("generation", &self.graph.load().generation)
+            .field(
+                "event_hooks",
+                &self.event_hooks.read().map(|h| h.len()).unwrap_or(0),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 impl ContentStore {
@@ -450,6 +469,7 @@ impl ContentStore {
             graph: ArcSwap::from_pointee(graph),
             write_lock: AsyncMutex::new(()),
             events,
+            event_hooks: std::sync::RwLock::new(Vec::new()),
             echo_ring: std::sync::Mutex::new(EchoSuppressionRing::default()),
             has_disk_config: AtomicBool::new(has_disk_cfg),
         })
@@ -471,6 +491,7 @@ impl ContentStore {
             graph: ArcSwap::from_pointee(graph),
             write_lock: AsyncMutex::new(()),
             events,
+            event_hooks: std::sync::RwLock::new(Vec::new()),
             echo_ring: std::sync::Mutex::new(EchoSuppressionRing::default()),
             has_disk_config: AtomicBool::new(has_disk_cfg),
         })
@@ -511,6 +532,28 @@ impl ContentStore {
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<StoreEvent> {
         self.events.subscribe()
+    }
+
+    /// Registers a synchronous [`StoreEventHook`] invoked on the mutating caller's task/thread
+    /// immediately after each [`ContentGraph`] swap and before broadcast fan-out.
+    pub fn register_event_hook(&self, hook: StoreEventHook) {
+        if let Ok(mut hooks) = self.event_hooks.write() {
+            hooks.push(hook);
+        }
+    }
+
+    fn publish_graph_and_emit(&self, next: ContentGraph, event: StoreEvent) {
+        let next_arc = Arc::new(next);
+        self.graph.store(Arc::clone(&next_arc));
+        let hooks: Vec<StoreEventHook> = self
+            .event_hooks
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        for hook in hooks {
+            hook(&event, next_arc.as_ref());
+        }
+        let _ = self.events.send(event);
     }
 
     /// Records a self-initiated write in the echo-suppression ring.
@@ -964,13 +1007,15 @@ impl ContentStore {
                 .expect("inserted entry must exist after rebuild"),
         );
 
-        self.graph.store(Arc::new(next));
-        let _ = self.events.send(StoreEvent::EntryUpserted {
-            entry_id,
-            collection: stored_entry.collection.clone(),
-            site: stored_entry.site.clone(),
-            generation: new_generation,
-        });
+        self.publish_graph_and_emit(
+            next,
+            StoreEvent::EntryUpserted {
+                entry_id,
+                collection: stored_entry.collection.clone(),
+                site: stored_entry.site.clone(),
+                generation: new_generation,
+            },
+        );
 
         Ok(stored_entry)
     }
@@ -1010,13 +1055,15 @@ impl ContentStore {
         next.generation = current.generation + 1;
         let new_generation = next.generation;
 
-        self.graph.store(Arc::new(next));
-        let _ = self.events.send(StoreEvent::EntryDeleted {
-            entry_id: deleted.id.clone(),
-            collection: deleted.collection.clone(),
-            site: deleted.site.clone(),
-            generation: new_generation,
-        });
+        self.publish_graph_and_emit(
+            next,
+            StoreEvent::EntryDeleted {
+                entry_id: deleted.id.clone(),
+                collection: deleted.collection.clone(),
+                site: deleted.site.clone(),
+                generation: new_generation,
+            },
+        );
 
         Ok(deleted)
     }
@@ -1081,11 +1128,13 @@ impl ContentStore {
         next.generation = current.generation + 1;
         let new_generation = next.generation;
 
-        self.graph.store(Arc::new(next));
-        let _ = self.events.send(StoreEvent::BlueprintSaved {
-            key,
-            generation: new_generation,
-        });
+        self.publish_graph_and_emit(
+            next,
+            StoreEvent::BlueprintSaved {
+                key,
+                generation: new_generation,
+            },
+        );
 
         Ok(bp_arc)
     }
@@ -1156,11 +1205,13 @@ impl ContentStore {
         next.generation = current.generation + 1;
         let new_generation = next.generation;
 
-        self.graph.store(Arc::new(next));
-        let _ = self.events.send(StoreEvent::BlueprintSaved {
-            key,
-            generation: new_generation,
-        });
+        self.publish_graph_and_emit(
+            next,
+            StoreEvent::BlueprintSaved {
+                key,
+                generation: new_generation,
+            },
+        );
 
         Ok(fs_arc)
     }
@@ -1199,11 +1250,13 @@ impl ContentStore {
         next.generation = current.generation + 1;
         let new_generation = next.generation;
 
-        self.graph.store(Arc::new(next));
-        let _ = self.events.send(StoreEvent::CollectionSaved {
-            handle,
-            generation: new_generation,
-        });
+        self.publish_graph_and_emit(
+            next,
+            StoreEvent::CollectionSaved {
+                handle,
+                generation: new_generation,
+            },
+        );
 
         Ok(cfg_arc)
     }
@@ -1298,12 +1351,14 @@ impl ContentStore {
         next.generation = current.generation + 1;
         let new_generation = next.generation;
 
-        self.graph.store(Arc::new(next));
-        let _ = self.events.send(StoreEvent::GlobalSaved {
-            handle: global_arc.handle.clone(),
-            site: global_arc.site.clone(),
-            generation: new_generation,
-        });
+        self.publish_graph_and_emit(
+            next,
+            StoreEvent::GlobalSaved {
+                handle: global_arc.handle.clone(),
+                site: global_arc.site.clone(),
+                generation: new_generation,
+            },
+        );
 
         Ok(global_arc)
     }
@@ -1373,12 +1428,14 @@ impl ContentStore {
         next.generation = current.generation + 1;
         let new_generation = next.generation;
 
-        self.graph.store(Arc::new(next));
-        let _ = self.events.send(StoreEvent::NavigationSaved {
-            handle: nav_arc.handle.clone(),
-            site: nav_arc.site.clone(),
-            generation: new_generation,
-        });
+        self.publish_graph_and_emit(
+            next,
+            StoreEvent::NavigationSaved {
+                handle: nav_arc.handle.clone(),
+                site: nav_arc.site.clone(),
+                generation: new_generation,
+            },
+        );
 
         Ok(nav_arc)
     }
@@ -1455,12 +1512,14 @@ impl ContentStore {
         next.generation = current.generation + 1;
         let new_generation = next.generation;
 
-        self.graph.store(Arc::new(next));
-        let _ = self.events.send(StoreEvent::TreeSaved {
-            collection: tree_arc.collection.clone(),
-            site: tree_arc.site.clone(),
-            generation: new_generation,
-        });
+        self.publish_graph_and_emit(
+            next,
+            StoreEvent::TreeSaved {
+                collection: tree_arc.collection.clone(),
+                site: tree_arc.site.clone(),
+                generation: new_generation,
+            },
+        );
 
         Ok(tree_arc)
     }
@@ -1550,14 +1609,13 @@ impl ContentStore {
             next.generation = current.generation + 1;
             let generation = next.generation;
 
-            self.graph.store(Arc::new(next));
             let event = StoreEvent::EntryUpserted {
                 entry_id,
                 collection,
                 site,
                 generation,
             };
-            let _ = self.events.send(event.clone());
+            self.publish_graph_and_emit(next, event.clone());
             Ok(Some(event))
         } else {
             let matching = current
@@ -1588,14 +1646,13 @@ impl ContentStore {
             next.generation = current.generation + 1;
             let generation = next.generation;
 
-            self.graph.store(Arc::new(next));
             let event = StoreEvent::EntryDeleted {
                 entry_id: removed.id.clone(),
                 collection: removed.collection.clone(),
                 site: removed.site.clone(),
                 generation,
             };
-            let _ = self.events.send(event.clone());
+            self.publish_graph_and_emit(next, event.clone());
             Ok(Some(event))
         }
     }
@@ -1628,8 +1685,7 @@ impl ContentStore {
         self.has_disk_config
             .store(next_has_disk_config, Ordering::Release);
         self.config.store(Arc::new(next_config));
-        self.graph.store(Arc::new(next));
-        let _ = self.events.send(StoreEvent::GraphReloaded { generation });
+        self.publish_graph_and_emit(next, StoreEvent::GraphReloaded { generation });
         Ok(generation)
     }
 

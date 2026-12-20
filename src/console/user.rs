@@ -10,7 +10,7 @@ use laravel::db;
 use laravel::model::create;
 use serde_json::json;
 
-use crate::models::{Role, User};
+use crate::models::{AuditLog, Role, User};
 
 /// Minimum allowed password length for Stoke Control Panel accounts.
 pub const MIN_PASSWORD_LEN: usize = 12;
@@ -143,24 +143,59 @@ impl UserCreateCommand {
             }
         }
 
-        let created = create!(User {
-            name: name,
-            email: &email,
-            password: password.as_str(),
-            is_super_admin: self.super_admin,
+        let name_owned = name.to_owned();
+        let email_for_tx = email.clone();
+        let password_for_tx = password.clone();
+        let is_super = self.super_admin;
+        let role_ids_for_tx: Vec<i64> = resolved_roles.iter().map(|r| r.id).collect();
+
+        let created = db::transaction(async move |_tx| {
+            let user = create!(User {
+                name: name_owned,
+                email: &email_for_tx,
+                password: password_for_tx.as_str(),
+                is_super_admin: is_super,
+            })
+            .await?;
+
+            for rid in role_ids_for_tx {
+                let uid = user.id;
+                db::query!("INSERT INTO user_roles (user_id, role_id) VALUES ({uid}, {rid})")
+                    .insert()
+                    .await?;
+            }
+
+            Ok::<_, laravel::Error>(user)
         })
         .await?;
 
-        for role in &resolved_roles {
-            let uid = created.id;
-            let rid = role.id;
-            db::query!("INSERT INTO user_roles (user_id, role_id) VALUES ({uid}, {rid})")
-                .insert()
-                .await?;
-        }
-
         let attached_handles: Vec<String> =
             resolved_roles.iter().map(|r| r.handle.clone()).collect();
+
+        let _ = create!(AuditLog {
+            actor_type: "cli",
+            actor_id: None,
+            transport: Some("cli".to_owned()),
+            action: "cli.user.create",
+            target_path: Some(format!("users/{}", created.id)),
+            diff_summary: Some(format!(
+                "Created {} user '{}' <{}> (id={}, roles=[{}])",
+                if created.is_super_admin {
+                    "super-admin"
+                } else {
+                    "standard"
+                },
+                created.name,
+                created.email,
+                created.id,
+                attached_handles.join(", ")
+            )),
+            before_hash: None,
+            after_hash: None,
+            outcome: "ok",
+            duration_ms: None,
+        })
+        .await;
 
         if self.json {
             let payload = serde_json::to_string_pretty(&json!({

@@ -20,7 +20,9 @@ pub use mcp::{
     McpCommand, build_mcp_server_for_workspace, build_mcp_server_from_state, init_stderr_tracing,
     is_mcp_stdio_invocation,
 };
-pub use prune::{MaintenancePruneCommand, MaintenancePruneReport, PruneTableSummary};
+pub use prune::{
+    MaintenancePruneCommand, MaintenancePruneReport, PruneRetentionConfig, PruneTableSummary,
+};
 pub use reindex::{SearchReindexCommand, SearchReindexReport};
 pub use skills::SkillsSyncCommand;
 pub use token::TokenCreateCommand;
@@ -30,16 +32,42 @@ pub use user_role::UserRoleCommand;
 pub use validate::{ValidateCommand, ValidateCommandReport, run_workspace_validation};
 
 /// Computes a deterministic 16-hex-character isolation lock identifier for a filesystem target
-/// path, normalizing `.` (`CurDir`), trailing slashes, and canonicalizing the longest existing
-/// ancestor so aliases like `./dist/`, `dist`, and `/private/tmp/...` vs `/tmp/...` always share
-/// the exact same isolation lock key.
+/// path, resolving relative paths against the current working directory, lexically collapsing `.`
+/// and `..` components, stripping trailing slashes, and canonicalizing the longest existing
+/// ancestor so aliases like `dist`, `./dist/`, `foo/../dist`, and `/private/tmp/...` vs `/tmp/...`
+/// always share the exact same isolation lock key.
 #[must_use]
 pub(crate) fn normalized_lock_id(path: &std::path::Path) -> String {
     use std::path::{Component, PathBuf};
 
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+
+    // Lexically normalize `.` and `..` before walking existing ancestors so non-existent
+    // intermediate segments like `a/b/../dist` resolve cleanly without stopping `file_name()`.
+    let mut cleaned = PathBuf::new();
+    for comp in absolute.components() {
+        match comp {
+            Component::Prefix(prefix) => cleaned.push(prefix.as_os_str()),
+            Component::RootDir => cleaned.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(cleaned.components().next_back(), Some(Component::Normal(_))) {
+                    cleaned.pop();
+                }
+            }
+            Component::Normal(seg) => cleaned.push(seg),
+        }
+    }
+
     // Walk up until we find an existing ancestor that can be canonicalized, keeping trailing
     // non-existent components normalized cleanly.
-    let mut existing = path.to_path_buf();
+    let mut existing = cleaned;
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     while !existing.exists() {
         let Some(name) = existing.file_name().map(std::ffi::OsStr::to_os_string) else {
@@ -48,6 +76,11 @@ pub(crate) fn normalized_lock_id(path: &std::path::Path) -> String {
         let Some(parent) = existing.parent().map(std::path::Path::to_path_buf) else {
             break;
         };
+        if parent.as_os_str().is_empty() {
+            tail.push(name);
+            existing = PathBuf::from(".");
+            break;
+        }
         tail.push(name);
         existing = parent;
     }
@@ -203,15 +236,31 @@ mod tests {
     }
 
     #[test]
-    fn normalized_lock_id_collapses_curdir_and_trailing_slashes() {
+    fn normalized_lock_id_collapses_curdir_parent_relative_and_trailing_slashes() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let plain = dir.path().join("dist");
         let with_curdir = dir.path().join("./dist/");
+        let with_parent = dir.path().join("missing-sub/../dist");
         let canonical_parent = std::fs::canonicalize(dir.path()).unwrap().join("dist");
 
         let id_plain = super::normalized_lock_id(&plain);
         assert_eq!(id_plain.len(), 16);
         assert_eq!(id_plain, super::normalized_lock_id(&with_curdir));
+        assert_eq!(id_plain, super::normalized_lock_id(&with_parent));
         assert_eq!(id_plain, super::normalized_lock_id(&canonical_parent));
+
+        // Relative non-existent paths with or without leading `./` must match `cwd.join(...)`.
+        let unique = format!("nonexistent-stoke-lock-target-{}", std::process::id());
+        let rel_bare = std::path::PathBuf::from(&unique);
+        let rel_dot = std::path::PathBuf::from(format!("./{unique}/"));
+        let abs_cwd = std::env::current_dir().expect("cwd").join(&unique);
+        assert_eq!(
+            super::normalized_lock_id(&rel_bare),
+            super::normalized_lock_id(&rel_dot)
+        );
+        assert_eq!(
+            super::normalized_lock_id(&rel_bare),
+            super::normalized_lock_id(&abs_cwd)
+        );
     }
 }
