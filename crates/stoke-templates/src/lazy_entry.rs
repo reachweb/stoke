@@ -35,7 +35,7 @@ use stoke_core::schema::{
 use stoke_core::store::ContentGraph;
 
 use crate::cascade::DataCascade;
-use crate::engine::with_optional_render_scope;
+use crate::engine::{visual_edit_markers_enabled, with_optional_render_scope};
 use crate::router::{is_entry_visible, normalize_safe_template_path};
 
 /// Average reading speed in words per minute used for `reading_time_minutes`.
@@ -416,19 +416,19 @@ impl LazyEntry {
             .find(|rf| rf.field.handle == key)
         {
             let raw_val = self.graph.resolve_entry_field(&self.entry, key);
-            return Some(self.hydrate_field_value(&raw_val, Some(&rf.field), Some(key)));
+            return Some(self.hydrate_field_value(&raw_val, Some(&rf.field), Some(key), true));
         }
 
         if self.entry.data.contains_key(key) {
             let raw_val = self.graph.resolve_entry_field(&self.entry, key);
-            return Some(self.hydrate_field_value(&raw_val, None, None));
+            return Some(self.hydrate_field_value(&raw_val, None, Some(key), true));
         }
 
         // Support undeclared fields inherited via `origin_id` (e.g. zero-config localized entries).
         if self.entry.origin_id.is_some() {
             let raw_val = self.graph.resolve_entry_field(&self.entry, key);
             if !matches!(raw_val, FieldValue::Null) {
-                return Some(self.hydrate_field_value(&raw_val, None, None));
+                return Some(self.hydrate_field_value(&raw_val, None, Some(key), true));
             }
         }
 
@@ -439,7 +439,8 @@ impl LazyEntry {
         &self,
         value: &FieldValue,
         field: Option<&FieldDefinition>,
-        top_level_handle: Option<&str>,
+        field_path: Option<&str>,
+        is_top_level: bool,
     ) -> Value {
         if matches!(value, FieldValue::Null) {
             return Value::from(());
@@ -449,7 +450,9 @@ impl LazyEntry {
             match def.field_type {
                 FieldType::Markdown => {
                     if let FieldValue::String(md) = value {
-                        let rendered = if let Some(handle) = top_level_handle {
+                        let rendered = if is_top_level
+                            && let Some(handle) = field_path
+                        {
                             self.render_markdown_field(handle, md)
                         } else {
                             render_markdown(md)
@@ -459,12 +462,13 @@ impl LazyEntry {
                 }
                 FieldType::Aesop => {
                     if let FieldValue::Aesop(nodes) = value {
-                        return self.hydrate_aesop(nodes);
+                        return self.hydrate_aesop(nodes, field_path.or(Some(def.handle.as_str())));
                     }
                 }
                 FieldType::Replicator => {
                     if let FieldValue::Replicator(blocks) = value {
-                        return self.hydrate_replicator(blocks);
+                        return self
+                            .hydrate_replicator(blocks, field_path.or(Some(def.handle.as_str())));
                     }
                 }
                 FieldType::Entries => {
@@ -497,11 +501,11 @@ impl LazyEntry {
                                         let asset_ref = augmenter.resolve_asset(disk, path);
                                         Value::from_serialize(&asset_ref)
                                     }
-                                    other => self.hydrate_untyped_value(other),
+                                    other => self.hydrate_untyped_value(other, None),
                                 })
                                 .collect::<Vec<Value>>(),
                         ),
-                        other => self.hydrate_untyped_value(other),
+                        other => self.hydrate_untyped_value(other, field_path),
                     };
                 }
                 FieldType::Link => {
@@ -516,17 +520,21 @@ impl LazyEntry {
                 FieldType::Group => {
                     if let FieldValue::Map(map) = value {
                         let child_defs = extract_group_field_defs(def);
-                        return self.hydrate_map_with_defs(map, &child_defs);
+                        return self.hydrate_map_with_defs(
+                            map,
+                            &child_defs,
+                            field_path.or(Some(def.handle.as_str())),
+                        );
                     }
                 }
                 _ => {}
             }
         }
 
-        self.hydrate_untyped_value(value)
+        self.hydrate_untyped_value(value, field_path)
     }
 
-    fn hydrate_untyped_value(&self, value: &FieldValue) -> Value {
+    fn hydrate_untyped_value(&self, value: &FieldValue, field_path: Option<&str>) -> Value {
         match value {
             FieldValue::Null => Value::from(()),
             FieldValue::Bool(b) => Value::from(*b),
@@ -537,22 +545,22 @@ impl LazyEntry {
                 Value::from(dt.to_rfc3339_opts(SecondsFormat::AutoSi, true))
             }
             FieldValue::String(s) => Value::from(s.as_str()),
-            FieldValue::Aesop(nodes) => self.hydrate_aesop(nodes),
-            FieldValue::Replicator(blocks) => self.hydrate_replicator(blocks),
+            FieldValue::Aesop(nodes) => self.hydrate_aesop(nodes, field_path),
+            FieldValue::Replicator(blocks) => self.hydrate_replicator(blocks, field_path),
             FieldValue::List(items) => Value::from(
                 items
                     .iter()
-                    .map(|item| self.hydrate_untyped_value(item))
+                    .map(|item| self.hydrate_untyped_value(item, None))
                     .collect::<Vec<Value>>(),
             ),
-            FieldValue::Map(map) => Value::from_iter(
-                map.iter()
-                    .map(|(k, v)| (k.clone(), self.hydrate_untyped_value(v))),
-            ),
+            FieldValue::Map(map) => Value::from_iter(map.iter().map(|(k, v)| {
+                let child_path = field_path.map(|p| format!("{p}.{k}"));
+                (k.clone(), self.hydrate_untyped_value(v, child_path.as_deref()))
+            })),
         }
     }
 
-    fn hydrate_aesop(&self, nodes: &[AesopNode]) -> Value {
+    fn hydrate_aesop(&self, nodes: &[AesopNode], field_path: Option<&str>) -> Value {
         let mut html = String::new();
         let mut blocks: Vec<Value> = Vec::new();
 
@@ -571,7 +579,13 @@ impl LazyEntry {
                         continue;
                     }
                     let block_defs = self.block_field_defs(block_type);
-                    blocks.push(self.build_block_value(id, block_type, values, &block_defs));
+                    blocks.push(self.build_block_value(
+                        id,
+                        block_type,
+                        values,
+                        &block_defs,
+                        field_path,
+                    ));
                 }
             }
         }
@@ -584,7 +598,7 @@ impl LazyEntry {
         ])
     }
 
-    fn hydrate_replicator(&self, blocks: &[ReplicatorBlock]) -> Value {
+    fn hydrate_replicator(&self, blocks: &[ReplicatorBlock], field_path: Option<&str>) -> Value {
         let mut out: Vec<Value> = Vec::new();
         for block in blocks {
             if !block.enabled {
@@ -596,6 +610,7 @@ impl LazyEntry {
                 &block.block_type,
                 &block.values,
                 &block_defs,
+                field_path,
             ));
         }
         Value::from(out)
@@ -607,8 +622,9 @@ impl LazyEntry {
         block_type: &str,
         raw_values: &IndexMap<String, FieldValue>,
         defs: &[FieldDefinition],
+        field_path: Option<&str>,
     ) -> Value {
-        let hydrated_pairs = self.hydrate_map_pairs_with_defs(raw_values, defs);
+        let hydrated_pairs = self.hydrate_map_pairs_with_defs(raw_values, defs, None);
         let values_map = Value::from_iter(hydrated_pairs.clone());
 
         let mut pairs: Vec<(String, Value)> = hydrated_pairs;
@@ -616,6 +632,12 @@ impl LazyEntry {
         pairs.push(("type".to_owned(), Value::from(block_type)));
         pairs.push(("block_type".to_owned(), Value::from(block_type)));
         pairs.push(("enabled".to_owned(), Value::from(true)));
+        if visual_edit_markers_enabled()
+            && let Some(path) = field_path
+            && !path.is_empty()
+        {
+            pairs.push(("_stoke_field".to_owned(), Value::from(path)));
+        }
         pairs.push(("values".to_owned(), values_map));
         Value::from_iter(pairs)
     }
@@ -624,14 +646,16 @@ impl LazyEntry {
         &self,
         map: &IndexMap<String, FieldValue>,
         defs: &[FieldDefinition],
+        parent_path: Option<&str>,
     ) -> Value {
-        Value::from_iter(self.hydrate_map_pairs_with_defs(map, defs))
+        Value::from_iter(self.hydrate_map_pairs_with_defs(map, defs, parent_path))
     }
 
     fn hydrate_map_pairs_with_defs(
         &self,
         map: &IndexMap<String, FieldValue>,
         defs: &[FieldDefinition],
+        parent_path: Option<&str>,
     ) -> Vec<(String, Value)> {
         let mut pairs = Vec::with_capacity(map.len());
         let mut handled: HashSet<&str> = HashSet::new();
@@ -639,14 +663,21 @@ impl LazyEntry {
         for def in defs {
             if let Some(raw_val) = map.get(&def.handle) {
                 handled.insert(def.handle.as_str());
-                let val = self.hydrate_field_value(raw_val, Some(def), None);
+                let child_path = parent_path.map(|p| format!("{p}.{}", def.handle));
+                let val = self.hydrate_field_value(
+                    raw_val,
+                    Some(def),
+                    child_path.as_deref().or(Some(def.handle.as_str())),
+                    false,
+                );
                 pairs.push((def.handle.clone(), val));
             }
         }
 
         for (k, v) in map {
             if !handled.contains(k.as_str()) {
-                pairs.push((k.clone(), self.hydrate_untyped_value(v)));
+                let child_path = parent_path.map(|p| format!("{p}.{k}"));
+                pairs.push((k.clone(), self.hydrate_untyped_value(v, child_path.as_deref())));
             }
         }
 
@@ -681,11 +712,11 @@ impl LazyEntry {
                             self.hydrate_single_entry_ref(reference, allowed_collections)
                         }
                         FieldValue::Null => None,
-                        other => Some(self.hydrate_untyped_value(other)),
+                        other => Some(self.hydrate_untyped_value(other, None)),
                     })
                     .collect::<Vec<Value>>(),
             ),
-            other => self.hydrate_untyped_value(other),
+            other => self.hydrate_untyped_value(other, None),
         }
     }
 

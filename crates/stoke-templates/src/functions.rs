@@ -8,6 +8,8 @@
 //! - `global(handle)`
 //! - `picture(asset, preset=..., w=..., h=..., fit=..., q=..., sizes=..., class=..., loading=..., decoding=..., alt=..., widths=...)`
 //! - `render_blocks(blocks)` — 4-layer hardened block partial dispatcher (`R2.1 §5.2–5.4`)
+//! - `stoke_field(path, label=none)` — preview-only visual click-to-edit field marker helper
+//! - `stoke_block(block, field=none)` — preview-only visual click-to-edit block marker helper
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -27,7 +29,9 @@ use stoke_core::schema::{FieldType, FieldValue};
 use stoke_core::store::ContentGraph;
 
 use crate::cascade::{ResolvedNavNode, resolve_nav_node};
-use crate::engine::{RenderScope, with_optional_render_scope, with_render_scope};
+use crate::engine::{
+    RenderScope, visual_edit_markers_enabled, with_optional_render_scope, with_render_scope,
+};
 use crate::filters::{
     ImageTransformRequest, MediaUrlResolver, extract_asset_input, parse_focal_point_value,
 };
@@ -80,6 +84,37 @@ pub fn is_valid_block_handle(handle: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
+/// Maximum byte length allowed for `stoke_field(path)` field paths and `stoke_block` IDs.
+const MAX_VISUAL_MARKER_TOKEN_LEN: usize = 128;
+
+/// Maximum character length allowed for optional `stoke_field(path, label=...)` labels.
+const MAX_VISUAL_MARKER_LABEL_CHARS: usize = 160;
+
+/// Validates a `stoke_field(path)` field path strictly: non-empty, `<= 128` bytes, ASCII
+/// alphanumeric + `_` + `.` + `-`, no leading/trailing `.`, and no empty (`..`) segments.
+#[must_use]
+pub fn is_valid_stoke_field_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= MAX_VISUAL_MARKER_TOKEN_LEN
+        && !path.starts_with('.')
+        && !path.ends_with('.')
+        && !path.contains("..")
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+/// Validates a `data-stoke-block` ID strictly: non-empty, `<= 128` bytes, ASCII alphanumeric +
+/// `_` + `-` (zero quotes, brackets, whitespace, or control chars).
+#[must_use]
+pub fn is_valid_stoke_block_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_VISUAL_MARKER_TOKEN_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
 /// Registers all Stoke global functions on `env`.
 pub(crate) fn register_functions(
     env: &mut Environment<'static>,
@@ -92,6 +127,8 @@ pub(crate) fn register_functions(
     env.add_function("nav", fn_nav);
     env.add_function("taxonomy", fn_taxonomy);
     env.add_function("global", fn_global);
+    env.add_function("stoke_field", fn_stoke_field);
+    env.add_function("stoke_block", fn_stoke_block);
 
     let pic_resolver = Arc::clone(&media_resolver);
     env.add_function("picture", move |state: &State<'_, '_>, asset: Value, kwargs: Kwargs| {
@@ -862,6 +899,17 @@ pub(crate) fn render_blocks_impl(
             Err(err) => return Err(err),
         };
 
+        let block_id_attr = block
+            .get_attr("id")
+            .ok()
+            .filter(|v| !v.is_undefined() && !v.is_none())
+            .and_then(|v| v.as_str().map(str::to_owned));
+        let block_field_attr = block
+            .get_attr("_stoke_field")
+            .ok()
+            .filter(|v| !v.is_undefined() && !v.is_none())
+            .and_then(|v| v.as_str().map(str::to_owned));
+
         let values = block
             .get_attr("values")
             .ok()
@@ -895,10 +943,553 @@ pub(crate) fn render_blocks_impl(
         ctx_pairs.push(("values".to_owned(), values));
 
         let rendered = tmpl.render(Value::from_iter(ctx_pairs))?;
-        html.push_str(&rendered);
+
+        if visual_edit_markers_enabled()
+            && let Some(block_id) = block_id_attr.as_deref()
+            && !block_id.is_empty()
+        {
+            let marker_attrs = build_block_marker_attrs(
+                block_id,
+                block_type,
+                block_field_attr.as_deref(),
+            )?;
+            let instrumented = inject_block_markers_into_html(&rendered, block_id, &marker_attrs);
+            html.push_str(&instrumented);
+        } else {
+            html.push_str(&rendered);
+        }
     }
 
     Ok(Value::from_safe_string(html))
+}
+
+// =============================================================================
+// Visual Click-to-Edit Helpers (`stoke_field`, `stoke_block`, Auto-Injection)
+// =============================================================================
+
+/// Emits preview-only `data-stoke-field="<path>"` (and optional HTML-escaped
+/// `data-stoke-label="<label>"`) attributes strictly when `RenderScope.visual_edit_markers` is
+/// `true`. Returns an empty safe string on all public SSR, static export, and default renders.
+fn fn_stoke_field(
+    _state: &State<'_, '_>,
+    path: String,
+    positional_label: Option<Value>,
+    kwargs: Kwargs,
+) -> Result<Value, Error> {
+    let kw_label: Option<Value> = kwargs.get("label")?;
+    kwargs.assert_all_used()?;
+
+    if !visual_edit_markers_enabled() {
+        return Ok(Value::from_safe_string(String::new()));
+    }
+
+    if !is_valid_stoke_field_path(&path) {
+        return Err(Error::new(
+            ErrorKind::InvalidOperation,
+            format!(
+                "unsafe stoke_field() path {path:?}: expected 1..={MAX_VISUAL_MARKER_TOKEN_LEN} ASCII alphanumeric, '_', '.', or '-' characters without leading/trailing/consecutive dots"
+            ),
+        ));
+    }
+
+    let label_val = match (positional_label, kw_label) {
+        (Some(pos), Some(kw)) if !pos.is_undefined() && !pos.is_none() && !kw.is_undefined() && !kw.is_none() => {
+            return Err(Error::new(
+                ErrorKind::InvalidOperation,
+                "stoke_field() received 'label' both positionally and as a keyword argument",
+            ));
+        }
+        (Some(v), _) if !v.is_undefined() && !v.is_none() => Some(v),
+        (_, Some(v)) if !v.is_undefined() && !v.is_none() => Some(v),
+        _ => None,
+    };
+
+    let mut out = String::with_capacity(path.len() + 32);
+    out.push_str("data-stoke-field=\"");
+    out.push_str(&path);
+    out.push('"');
+
+    if let Some(lv) = label_val {
+        let Some(raw_label) = lv.as_str() else {
+            return Err(Error::new(
+                ErrorKind::InvalidOperation,
+                "stoke_field() 'label' must be a string",
+            ));
+        };
+        if raw_label.chars().any(char::is_control) {
+            return Err(Error::new(
+                ErrorKind::InvalidOperation,
+                "stoke_field() 'label' must not contain control characters",
+            ));
+        }
+        let cleaned = raw_label.trim();
+        if !cleaned.is_empty() {
+            let bounded: String = cleaned
+                .chars()
+                .take(MAX_VISUAL_MARKER_LABEL_CHARS)
+                .collect();
+            out.push_str(" data-stoke-label=\"");
+            push_escaped_attr(&mut out, &bounded);
+            out.push('"');
+        }
+    }
+
+    Ok(Value::from_safe_string(out))
+}
+
+/// Emits preview-only `data-stoke-block="<id>" data-stoke-block-type="<type>"` (plus optional
+/// `data-stoke-block-field="<field>"`) attributes strictly when `RenderScope.visual_edit_markers`
+/// is `true`. Returns an empty safe string on all public SSR, static export, and default renders.
+fn fn_stoke_block(
+    _state: &State<'_, '_>,
+    block: Value,
+    positional_field: Option<Value>,
+    kwargs: Kwargs,
+) -> Result<Value, Error> {
+    let kw_field: Option<Value> = kwargs.get("field")?;
+    kwargs.assert_all_used()?;
+
+    if !visual_edit_markers_enabled() {
+        return Ok(Value::from_safe_string(String::new()));
+    }
+
+    if block.is_undefined() || block.is_none() {
+        return Err(Error::new(
+            ErrorKind::InvalidOperation,
+            "stoke_block() expects a block mapping with 'id' and 'type'/'block_type'",
+        ));
+    }
+
+    let id_val = block
+        .get_attr("id")
+        .ok()
+        .filter(|v| !v.is_undefined() && !v.is_none())
+        .unwrap_or(Value::UNDEFINED);
+    let Some(block_id) = id_val.as_str() else {
+        return Err(Error::new(
+            ErrorKind::InvalidOperation,
+            "stoke_block() block is missing string 'id'",
+        ));
+    };
+
+    let type_val = block
+        .get_attr("block_type")
+        .ok()
+        .filter(|v| !v.is_undefined() && !v.is_none())
+        .or_else(|| block.get_attr("type").ok())
+        .unwrap_or(Value::UNDEFINED);
+    let Some(block_type) = type_val.as_str() else {
+        return Err(Error::new(
+            ErrorKind::InvalidOperation,
+            "stoke_block() block is missing string 'type'/'block_type'",
+        ));
+    };
+
+    let explicit_field_val = match (positional_field, kw_field) {
+        (Some(pos), Some(kw)) if !pos.is_undefined() && !pos.is_none() && !kw.is_undefined() && !kw.is_none() => {
+            return Err(Error::new(
+                ErrorKind::InvalidOperation,
+                "stoke_block() received 'field' both positionally and as a keyword argument",
+            ));
+        }
+        (Some(v), _) if !v.is_undefined() && !v.is_none() => Some(v),
+        (_, Some(v)) if !v.is_undefined() && !v.is_none() => Some(v),
+        _ => None,
+    };
+
+    let hydrated_field = block
+        .get_attr("_stoke_field")
+        .ok()
+        .filter(|v| !v.is_undefined() && !v.is_none())
+        .and_then(|v| v.as_str().map(str::to_owned));
+
+    let effective_field = match explicit_field_val {
+        Some(fv) => {
+            let Some(s) = fv.as_str() else {
+                return Err(Error::new(
+                    ErrorKind::InvalidOperation,
+                    "stoke_block() 'field' must be a string",
+                ));
+            };
+            (!s.is_empty()).then(|| s.to_owned())
+        }
+        None => hydrated_field,
+    };
+
+    let attrs = build_block_marker_attrs(block_id, block_type, effective_field.as_deref())?;
+    Ok(Value::from_safe_string(attrs))
+}
+
+fn build_block_marker_attrs(
+    block_id: &str,
+    block_type: &str,
+    field: Option<&str>,
+) -> Result<String, Error> {
+    if !is_valid_stoke_block_id(block_id) {
+        return Err(Error::new(
+            ErrorKind::InvalidOperation,
+            format!(
+                "unsafe block id {block_id:?}: expected 1..={MAX_VISUAL_MARKER_TOKEN_LEN} ASCII alphanumeric, '_', or '-' characters"
+            ),
+        ));
+    }
+
+    if !is_valid_block_handle(block_type) {
+        return Err(Error::new(
+            ErrorKind::InvalidOperation,
+            format!("unsafe block handle {block_type:?}: must match ^[a-z0-9_]+$"),
+        ));
+    }
+
+    let mut out = String::with_capacity(block_id.len() + block_type.len() + 48);
+    out.push_str("data-stoke-block=\"");
+    out.push_str(block_id);
+    out.push_str("\" data-stoke-block-type=\"");
+    out.push_str(block_type);
+    out.push('"');
+
+    if let Some(raw_field) = field
+        && !raw_field.is_empty()
+    {
+        if !is_valid_stoke_field_path(raw_field) {
+            return Err(Error::new(
+                ErrorKind::InvalidOperation,
+                format!(
+                    "unsafe stoke_block() field path {raw_field:?}: expected valid field path"
+                ),
+            ));
+        }
+        out.push_str(" data-stoke-block-field=\"");
+        out.push_str(raw_field);
+        out.push('"');
+    }
+
+    Ok(out)
+}
+
+/// Injects `marker_attrs` directly onto a rendered block partial's single root opening HTML tag
+/// (preserving CSS Grid/Flex layouts with zero extra wrapper `<div>`s), skipping injection if
+/// that root tag already carries `data-stoke-block`. Falls back cleanly to a `<div>` wrapper
+/// only when the partial has bare text or multiple sibling top-level elements.
+fn inject_block_markers_into_html(rendered: &str, block_id: &str, marker_attrs: &str) -> String {
+    if rendered.trim().is_empty() {
+        return rendered.to_owned();
+    }
+
+    if let Some(root) = find_single_root_opening_tag(rendered) {
+        if root.has_block_marker {
+            return rendered.to_owned();
+        }
+        let mut out = String::with_capacity(rendered.len() + marker_attrs.len() + 2);
+        out.push_str(&rendered[..root.insert_pos]);
+        if root.insert_pos > 0
+            && !rendered.as_bytes()[root.insert_pos - 1].is_ascii_whitespace()
+        {
+            out.push(' ');
+        }
+        out.push_str(marker_attrs);
+        if root.is_self_closing
+            && root.insert_pos > 0
+            && rendered.as_bytes()[root.insert_pos - 1].is_ascii_whitespace()
+        {
+            out.push(' ');
+        }
+        out.push_str(&rendered[root.insert_pos..]);
+        return out;
+    }
+
+    // If a multi-root partial already explicitly placed `{{ stoke_block(block) }}` for this exact
+    // block ID, avoid double-wrapping it in a fallback `<div>`.
+    let own_marker = format!("data-stoke-block=\"{block_id}\"");
+    if rendered.contains(&own_marker) {
+        return rendered.to_owned();
+    }
+
+    let mut wrapped = String::with_capacity(rendered.len() + marker_attrs.len() + 16);
+    wrapped.push_str("<div ");
+    wrapped.push_str(marker_attrs);
+    wrapped.push('>');
+    wrapped.push_str(rendered);
+    wrapped.push_str("</div>");
+    wrapped
+}
+
+struct SingleRootTag {
+    insert_pos: usize,
+    is_self_closing: bool,
+    has_block_marker: bool,
+}
+
+fn find_single_root_opening_tag(html: &str) -> Option<SingleRootTag> {
+    let bytes = html.as_bytes();
+    let start = skip_ws_and_comments(bytes, 0);
+    if start >= bytes.len() || bytes[start] != b'<' {
+        return None;
+    }
+
+    let (tag_name, name_end) = parse_opening_tag_name(html, start)?;
+    if tag_name.eq_ignore_ascii_case("script") || tag_name.eq_ignore_ascii_case("style") {
+        return None;
+    }
+    let (gt_pos, slash_pos) = find_tag_end(bytes, name_end)?;
+    let is_self_closing = slash_pos.is_some();
+    let insert_pos = slash_pos.unwrap_or(gt_pos);
+    let has_block_marker = tag_has_attribute(&html[name_end..insert_pos], "data-stoke-block");
+
+    if is_self_closing || is_void_html_tag(tag_name) {
+        let after = skip_ws_and_comments(bytes, gt_pos + 1);
+        return (after == bytes.len()).then_some(SingleRootTag {
+            insert_pos,
+            is_self_closing,
+            has_block_marker,
+        });
+    }
+
+    // Scan forward counting nested occurrences of `tag_name` to verify there is only ONE root element.
+    let mut depth = 1usize;
+    let mut cursor = gt_pos + 1;
+    while cursor < bytes.len() {
+        let rel_lt = bytes[cursor..].iter().position(|&b| b == b'<')?;
+        let lt = cursor + rel_lt;
+
+        if bytes[lt..].starts_with(b"<!--") {
+            cursor = skip_html_comment(bytes, lt);
+            continue;
+        }
+        if bytes[lt..].starts_with(b"</") {
+            let close_start = lt + 2;
+            let mut close_end = close_start;
+            while close_end < bytes.len()
+                && (bytes[close_end].is_ascii_alphanumeric()
+                    || matches!(bytes[close_end], b'-' | b':' | b'_'))
+            {
+                close_end += 1;
+            }
+            let (close_gt, _) = find_tag_end(bytes, close_end)?;
+            let close_name = &html[close_start..close_end];
+            if close_name.eq_ignore_ascii_case(tag_name) {
+                depth -= 1;
+                if depth == 0 {
+                    let after = skip_ws_and_comments(bytes, close_gt + 1);
+                    return (after == bytes.len()).then_some(SingleRootTag {
+                        insert_pos,
+                        is_self_closing,
+                        has_block_marker,
+                    });
+                }
+            }
+            cursor = close_gt + 1;
+            continue;
+        }
+        if bytes[lt..].starts_with(b"<!") || bytes[lt..].starts_with(b"<?") {
+            let (end_gt, _) = find_tag_end(bytes, lt + 2)?;
+            cursor = end_gt + 1;
+            continue;
+        }
+
+        if let Some((inner_name, inner_name_end)) = parse_opening_tag_name(html, lt) {
+            let (inner_gt, inner_slash) = find_tag_end(bytes, inner_name_end)?;
+            let inner_self_closing = inner_slash.is_some();
+            if !inner_self_closing
+                && (inner_name.eq_ignore_ascii_case("script")
+                    || inner_name.eq_ignore_ascii_case("style"))
+            {
+                cursor = skip_raw_text_element(html, inner_gt + 1, inner_name);
+                continue;
+            }
+            if !inner_self_closing
+                && !is_void_html_tag(inner_name)
+                && inner_name.eq_ignore_ascii_case(tag_name)
+            {
+                depth += 1;
+            }
+            cursor = inner_gt + 1;
+        } else {
+            cursor = lt + 1;
+        }
+    }
+
+    None
+}
+
+fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes[i..].starts_with(b"<!--") {
+            i = skip_html_comment(bytes, i);
+        } else {
+            return i;
+        }
+    }
+}
+
+fn skip_html_comment(bytes: &[u8], start: usize) -> usize {
+    let search_from = start + 4;
+    if search_from >= bytes.len() {
+        return bytes.len();
+    }
+    if let Some(pos) = bytes[search_from..].windows(3).position(|w| w == b"-->") {
+        search_from + pos + 3
+    } else {
+        bytes.len()
+    }
+}
+
+fn skip_raw_text_element(html: &str, start: usize, tag_name: &str) -> usize {
+    let bytes = html.as_bytes();
+    let needle_len = tag_name.len();
+    let mut cursor = start;
+    while cursor < bytes.len() {
+        let Some(rel_lt) = bytes[cursor..].iter().position(|&b| b == b'<') else {
+            return bytes.len();
+        };
+        let lt = cursor + rel_lt;
+        if bytes[lt..].starts_with(b"</") {
+            let name_start = lt + 2;
+            let name_end = name_start + needle_len;
+            if name_end <= bytes.len()
+                && bytes[name_start..name_end].eq_ignore_ascii_case(tag_name.as_bytes())
+                && (name_end == bytes.len()
+                    || bytes[name_end].is_ascii_whitespace()
+                    || bytes[name_end] == b'>')
+                && let Some((gt, _)) = find_tag_end(bytes, name_end)
+            {
+                return gt + 1;
+            }
+        }
+        cursor = lt + 1;
+    }
+    bytes.len()
+}
+
+fn parse_opening_tag_name(html: &str, lt_pos: usize) -> Option<(&str, usize)> {
+    let bytes = html.as_bytes();
+    let name_start = lt_pos + 1;
+    if name_start >= bytes.len() || !bytes[name_start].is_ascii_alphabetic() {
+        return None;
+    }
+    let mut name_end = name_start + 1;
+    while name_end < bytes.len()
+        && (bytes[name_end].is_ascii_alphanumeric()
+            || matches!(bytes[name_end], b'-' | b':' | b'_'))
+    {
+        name_end += 1;
+    }
+    if name_end >= bytes.len()
+        || !(bytes[name_end].is_ascii_whitespace()
+            || bytes[name_end] == b'>'
+            || bytes[name_end] == b'/')
+    {
+        return None;
+    }
+    Some((&html[name_start..name_end], name_end))
+}
+
+/// Finds the closing `>` of an HTML tag respecting single- and double-quoted attribute values.
+/// Returns `(gt_pos, self_closing_slash_pos)`.
+fn find_tag_end(bytes: &[u8], start: usize) -> Option<(usize, Option<usize>)> {
+    let mut i = start;
+    let mut in_quote: Option<u8> = None;
+    let mut last_non_ws: Option<(usize, u8)> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == q {
+                in_quote = None;
+                last_non_ws = Some((i, b));
+            }
+        } else {
+            match b {
+                b'"' | b'\'' => {
+                    in_quote = Some(b);
+                    last_non_ws = Some((i, b));
+                }
+                b'>' => {
+                    let slash_pos = match last_non_ws {
+                        Some((pos, b'/')) => Some(pos),
+                        _ => None,
+                    };
+                    return Some((i, slash_pos));
+                }
+                _ if !b.is_ascii_whitespace() => {
+                    last_non_ws = Some((i, b));
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn tag_has_attribute(attr_slice: &str, target_attr: &str) -> bool {
+    let bytes = attr_slice.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'/' || bytes[i] == b'>' {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'=' | b'/' | b'>')
+        {
+            i += 1;
+        }
+        if bytes[name_start..i].eq_ignore_ascii_case(target_attr.as_bytes()) {
+            return true;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else {
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_void_html_tag(tag_name: &str) -> bool {
+    matches!(
+        tag_name.to_ascii_lowercase().as_str(),
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
 }
 
 // =============================================================================
@@ -1731,6 +2322,285 @@ GLOB:{{ g.tagline }}/{{ g.copyright }}
         assert!(
             out.contains(r#"BLK=<div data-site="Stoke Journal">Launch</div>"#),
             "expected forwarded site namespace in block: {out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn visual_edit_markers_emit_strictly_when_enabled_and_zero_bytes_on_public_renders() {
+        use stoke_core::schema::{AesopNode, ReplicatorBlock};
+        use crate::lazy_entry::LazyEntry;
+
+        let dir = TempDir::new().unwrap();
+        let tpl_dir = dir.path().join("templates");
+        let blocks_dir = tpl_dir.join("blocks");
+        fs::create_dir_all(&blocks_dir).unwrap();
+
+        fs::write(
+            blocks_dir.join("callout.html"),
+            "<!-- callout partial -->\n<aside class=\"note\" data-cond=\"a > b\"><h2>{{ values.heading }}</h2></aside>",
+        )
+        .unwrap();
+        fs::write(
+            blocks_dir.join("manual.html"),
+            "<section class=\"manual\" {{ stoke_block(block) }}><h3>{{ values.heading }}</h3></section>",
+        )
+        .unwrap();
+        fs::write(
+            blocks_dir.join("multi.html"),
+            "<h2>{{ values.heading }}</h2><p>Sibling</p>",
+        )
+        .unwrap();
+        fs::write(
+            blocks_dir.join("container.html"),
+            "<div class=\"grid\">{{ render_blocks(values.children) }}</div>",
+        )
+        .unwrap();
+        fs::write(
+            tpl_dir.join("article.html"),
+            r#"<h1 {{ stoke_field('title') }}>{{ entry.title }}</h1>
+<span {{ stoke_field('author', label='By "Hugo" <script>') }}>Hugo</span>
+<p {{ stoke_field('seo.meta_title', 'SEO Title') }}>Meta</p>
+<div class="rep">{{ render_blocks(entry.blocks) }}</div>
+<div class="aesop">{{ render_blocks(entry.story.blocks) }}</div>
+<div class="nested">{{ render_blocks(nested_blocks) }}</div>
+<pre class="json">{{ entry.blocks | tojson }}</pre>"#,
+        )
+        .unwrap();
+
+        let graph = build_fixture_graph(dir.path()).await;
+        let mut graph_mut = (*graph).clone();
+        let mut entry = (*graph_mut.entries_by_id["e1"]).clone();
+        entry.data.insert(
+            "blocks".to_owned(),
+            FieldValue::Replicator(vec![
+                ReplicatorBlock {
+                    id: "blk_callout_1".to_owned(),
+                    block_type: "callout".to_owned(),
+                    enabled: true,
+                    values: IndexMap::from([(
+                        "heading".to_owned(),
+                        FieldValue::String("Start small".to_owned()),
+                    )]),
+                },
+                ReplicatorBlock {
+                    id: "blk_manual_2".to_owned(),
+                    block_type: "manual".to_owned(),
+                    enabled: true,
+                    values: IndexMap::from([(
+                        "heading".to_owned(),
+                        FieldValue::String("Explicit".to_owned()),
+                    )]),
+                },
+                ReplicatorBlock {
+                    id: "blk_multi_3".to_owned(),
+                    block_type: "multi".to_owned(),
+                    enabled: true,
+                    values: IndexMap::from([(
+                        "heading".to_owned(),
+                        FieldValue::String("Two roots".to_owned()),
+                    )]),
+                },
+            ]),
+        );
+        entry.data.insert(
+            "story".to_owned(),
+            FieldValue::Aesop(vec![AesopNode::Set {
+                id: "set_inline_9".to_owned(),
+                block_type: "callout".to_owned(),
+                enabled: true,
+                values: IndexMap::from([(
+                    "heading".to_owned(),
+                    FieldValue::String("Inline set".to_owned()),
+                )]),
+            }]),
+        );
+        let entry_arc = Arc::new(entry);
+        graph_mut.entries_by_id.insert("e1".to_owned(), Arc::clone(&entry_arc));
+        let graph = Arc::new(graph_mut);
+
+        let engine = TemplateEngine::new(&tpl_dir).unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
+
+        let make_ctx = || {
+            let lazy = Value::from_object(LazyEntry::new(Arc::clone(&graph), Arc::clone(&entry_arc)));
+            let nested = Value::from(vec![context! {
+                id => "blk_outer",
+                block_type => "container",
+                values => context! {
+                    children => vec![context! {
+                        id => "blk_inner",
+                        block_type => "callout",
+                        values => context! { heading => "Nested child" }
+                    }]
+                }
+            }]);
+            context! { entry => lazy, nested_blocks => nested }
+        };
+
+        // 1. Default RenderScope (public SSR) & draft scope without markers -> ZERO data-stoke-* bytes!
+        for include_drafts in [false, true] {
+            let public_scope = RenderScope::new(Arc::clone(&graph), "en", "/articles/alpha")
+                .with_include_drafts(include_drafts)
+                .with_now(now);
+            let html = engine
+                .render_with_graph("article.html", make_ctx(), public_scope)
+                .unwrap();
+            assert!(!html.contains("data-stoke-"), "public/non-visual render leaked marker: {html}");
+            assert!(!html.contains("_stoke_field"), "public JSON leaked internal _stoke_field: {html}");
+        }
+
+        // 2. Render without any RenderScope -> ZERO data-stoke-* bytes!
+        let bare_html = engine.render_template("article.html", make_ctx()).unwrap();
+        assert!(!bare_html.contains("data-stoke-"), "bare render leaked marker: {bare_html}");
+
+        // 3. CP Live Preview RenderScope with `visual_edit_markers = true` -> emits exact safe markers!
+        let preview_scope = RenderScope::new(Arc::clone(&graph), "en", "/articles/alpha")
+            .with_include_drafts(true)
+            .with_visual_edit_markers(true)
+            .with_now(now);
+        let preview_html = engine
+            .render_with_graph("article.html", make_ctx(), preview_scope)
+            .unwrap();
+
+        assert!(preview_html.contains(r#"<h1 data-stoke-field="title">Alpha Post</h1>"#), "{preview_html}");
+        assert!(
+            preview_html.contains(r#"<span data-stoke-field="author" data-stoke-label="By &quot;Hugo&quot; &lt;script&gt;">Hugo</span>"#),
+            "{preview_html}"
+        );
+        assert!(
+            preview_html.contains(r#"<p data-stoke-field="seo.meta_title" data-stoke-label="SEO Title">Meta</p>"#),
+            "{preview_html}"
+        );
+        // Single-root callout partial: injected onto <aside> directly with zero wrapper <div>!
+        assert!(
+            preview_html.contains(
+                r#"<aside class="note" data-cond="a > b" data-stoke-block="blk_callout_1" data-stoke-block-type="callout" data-stoke-block-field="blocks"><h2>Start small</h2></aside>"#
+            ),
+            "expected direct root-tag injection without wrapper div: {preview_html}"
+        );
+        // Manual `stoke_block(block)` partial: no duplicate `data-stoke-block` attribute!
+        let manual_tag = preview_html
+            .split("<section class=\"manual\" ")
+            .nth(1)
+            .and_then(|rest| rest.split('>').next())
+            .expect("manual section opening tag");
+        assert_eq!(
+            manual_tag.matches("data-stoke-block=").count(),
+            1,
+            "manual partial must not receive duplicate data-stoke-block: {manual_tag}"
+        );
+        assert!(manual_tag.contains(r#"data-stoke-block="blk_manual_2""#));
+        assert!(manual_tag.contains(r#"data-stoke-block-field="blocks""#));
+        // Multi-root partial falls back cleanly to wrapping <div>.
+        assert!(
+            preview_html.contains(
+                r#"<div data-stoke-block="blk_multi_3" data-stoke-block-type="multi" data-stoke-block-field="blocks"><h2>Two roots</h2><p>Sibling</p></div>"#
+            ),
+            "expected multi-root fallback wrapper: {preview_html}"
+        );
+        // Aesop inline set carries owning field `story`.
+        assert!(
+            preview_html.contains(
+                r#"data-stoke-block="set_inline_9" data-stoke-block-type="callout" data-stoke-block-field="story""#
+            ),
+            "expected Aesop block field attribution: {preview_html}"
+        );
+        // Nested render_blocks instruments BOTH outer container and inner child!
+        assert!(
+            preview_html.contains(r#"<div class="grid" data-stoke-block="blk_outer" data-stoke-block-type="container">"#),
+            "expected outer nested block marker: {preview_html}"
+        );
+        assert!(
+            preview_html.contains(r#"data-stoke-block="blk_inner" data-stoke-block-type="callout""#),
+            "expected inner nested block marker: {preview_html}"
+        );
+    }
+
+    #[tokio::test]
+    async fn visual_edit_helpers_reject_malformed_paths_control_chars_and_malicious_block_ids() {
+        let dir = TempDir::new().unwrap();
+        let tpl_dir = dir.path().join("templates");
+        let blocks_dir = tpl_dir.join("blocks");
+        fs::create_dir_all(&blocks_dir).unwrap();
+        fs::write(blocks_dir.join("hero.html"), "<section>Hi</section>").unwrap();
+        fs::write(tpl_dir.join("field.html"), "<h1 {{ stoke_field(p, label=l) }}>X</h1>").unwrap();
+        fs::write(tpl_dir.join("block.html"), "<div {{ stoke_block(b, field=f) }}>X</div>").unwrap();
+        fs::write(tpl_dir.join("render.html"), "{{ render_blocks(blocks) }}").unwrap();
+
+        let graph = build_fixture_graph(dir.path()).await;
+        let engine = TemplateEngine::new(&tpl_dir).unwrap();
+        let scope = RenderScope::new(Arc::clone(&graph), "en", "/")
+            .with_visual_edit_markers(true);
+
+        let long_path = "a".repeat(129);
+        let bad_paths = [
+            "",
+            "title\" onclick=\"alert(1)",
+            "title' onmouseover='x",
+            "<script>",
+            "seo..title",
+            ".title",
+            "title.",
+            "foo/bar",
+            "title\n",
+            "title\0",
+            "with space",
+            long_path.as_str(),
+        ];
+        for bad in bad_paths {
+            let err = engine.render_with_graph(
+                "field.html",
+                context! { p => bad, l => Value::from(()) },
+                scope.clone(),
+            );
+            assert!(err.is_err(), "expected stoke_field path {bad:?} to be rejected");
+        }
+
+        // Control chars in label rejected.
+        let ctrl_err = engine.render_with_graph(
+            "field.html",
+            context! { p => "title", l => "Line1\nLine2" },
+            scope.clone(),
+        );
+        assert!(ctrl_err.is_err(), "expected control character in label to be rejected");
+
+        // Malicious block IDs rejected in both `stoke_block` and `render_blocks`.
+        for bad_id in ["", "blk\" onclick=\"x", "<svg>", "blk id", "blk\0", "../x"] {
+            let err_direct = engine.render_with_graph(
+                "block.html",
+                context! { b => context! { id => bad_id, type => "hero" }, f => Value::from(()) },
+                scope.clone(),
+            );
+            assert!(err_direct.is_err(), "expected stoke_block id {bad_id:?} to be rejected");
+
+            if !bad_id.is_empty() {
+                let err_auto = engine.render_with_graph(
+                    "render.html",
+                    context! { blocks => vec![context! { id => bad_id, type => "hero" }] },
+                    scope.clone(),
+                );
+                assert!(err_auto.is_err(), "expected render_blocks id {bad_id:?} to be rejected");
+            }
+        }
+
+        // Invalid block type and invalid field path rejected in `stoke_block`.
+        assert!(
+            engine
+                .render_with_graph(
+                    "block.html",
+                    context! { b => context! { id => "blk_1", type => "../evil" }, f => Value::from(()) },
+                    scope.clone(),
+                )
+                .is_err()
+        );
+        assert!(
+            engine
+                .render_with_graph(
+                    "block.html",
+                    context! { b => context! { id => "blk_1", type => "hero" }, f => "bad\"field" },
+                    scope.clone(),
+                )
+                .is_err()
         );
     }
 }

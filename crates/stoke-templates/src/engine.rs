@@ -64,12 +64,17 @@ pub struct RenderScope {
     pub current_path: String,
     /// Whether draft and future-dated entries are visible during this render.
     pub include_drafts: bool,
+    /// Whether visual Click-to-Edit `data-stoke-*` overlay attributes are emitted during this
+    /// render. Strictly `false` by default (public SSR, static export, and MCP previews); enabled
+    /// only in authenticated Control Panel Live Preview renders.
+    pub visual_edit_markers: bool,
     /// Optional explicit clock override for deterministic tests / previews (`Utc::now()` if `None`).
     pub now: Option<DateTime<Utc>>,
 }
 
 impl RenderScope {
-    /// Creates a public [`RenderScope`] (`include_drafts = false`, live clock).
+    /// Creates a public [`RenderScope`] (`include_drafts = false`, `visual_edit_markers = false`,
+    /// live clock).
     #[must_use]
     pub fn new(
         graph: Arc<ContentGraph>,
@@ -81,6 +86,7 @@ impl RenderScope {
             site: site.into(),
             current_path: current_path.into(),
             include_drafts: false,
+            visual_edit_markers: false,
             now: None,
         }
     }
@@ -89,6 +95,13 @@ impl RenderScope {
     #[must_use]
     pub const fn with_include_drafts(mut self, include_drafts: bool) -> Self {
         self.include_drafts = include_drafts;
+        self
+    }
+
+    /// Sets whether preview-only visual Click-to-Edit `data-stoke-*` markers are emitted.
+    #[must_use]
+    pub const fn with_visual_edit_markers(mut self, visual_edit_markers: bool) -> Self {
+        self.visual_edit_markers = visual_edit_markers;
         self
     }
 
@@ -150,6 +163,13 @@ pub(crate) fn with_render_scope<R>(
 /// Runs `f` against the active thread-local [`RenderScope`] if one is bound.
 pub(crate) fn with_optional_render_scope<R>(f: impl FnOnce(&RenderScope) -> R) -> Option<R> {
     ACTIVE_RENDER_SCOPE.with(|slot| slot.borrow().as_ref().map(f))
+}
+
+/// Returns `true` strictly when an active [`RenderScope`] explicitly enables preview-only
+/// Click-to-Edit `data-stoke-*` markers.
+#[must_use]
+pub(crate) fn visual_edit_markers_enabled() -> bool {
+    with_optional_render_scope(|scope| scope.visual_edit_markers).unwrap_or(false)
 }
 
 /// Returns the active [`RenderScope`] site's configured canonical base URL, if available.

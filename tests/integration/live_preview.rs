@@ -174,10 +174,10 @@ Original markdown paragraph on disk.
         r#"{% extends "layouts/base.html" %}
 {% block content %}
 <article data-preview-flag="{{ is_preview }}">
-  <h1>{{ entry.title }}</h1>
-  <p class="summary">{{ entry.summary }}</p>
+  <h1 {{ stoke_field('title') }}>{{ entry.title }}</h1>
+  <p class="summary" {{ stoke_field('summary', label='Summary') }}>{{ entry.summary }}</p>
   <div class="blocks">{{ render_blocks(entry.blocks) }}</div>
-  <div class="body">{{ entry.body_html | safe }}</div>
+  <div class="body" {{ stoke_field('body') }}>{{ entry.body_html | safe }}</div>
 </article>
 {% endblock %}
 "#,
@@ -359,6 +359,21 @@ async fn live_preview_renders_unsaved_title_and_blocks_without_touching_disk_and
         assert!(html.contains("Start with fewer fields (Unsaved)"));
         assert!(html.contains("Live Replicator block edit rendered over Idiomorph."));
         assert!(html.contains("Transient markdown paragraph."));
+        // Visual Click-to-Edit markers appear strictly in CP Live Preview renders (zero wrapper div).
+        assert!(
+            html.contains(r#"<h1 data-stoke-field="title">Unsaved Draft Headline In Memory</h1>"#),
+            "expected data-stoke-field on title in CP Live Preview: {html}"
+        );
+        assert!(
+            html.contains(r#"data-stoke-field="summary" data-stoke-label="Summary""#),
+            "expected data-stoke-field + label on summary in CP Live Preview: {html}"
+        );
+        assert!(
+            html.contains(
+                r#"<aside class="callout" data-stoke-block="blk_orig_1" data-stoke-block-type="callout" data-stoke-block-field="blocks">"#
+            ),
+            "expected auto-instrumented root tag on callout block in CP Live Preview: {html}"
+        );
         assert!(
             !html.contains("data-page="),
             "preview HTML must never embed Inertia SPA data-page markup"
@@ -417,6 +432,12 @@ async fn live_preview_renders_unsaved_title_and_blocks_without_touching_disk_and
         assert!(public_html.contains("Original Saved Title"));
         assert!(public_html.contains("Saved Callout Heading"));
         assert!(!public_html.contains("Unsaved Draft Headline In Memory"));
+        assert!(
+            !public_html.contains("data-stoke-field")
+                && !public_html.contains("data-stoke-block")
+                && !public_html.contains("data-stoke-label"),
+            "public production SSR MUST NEVER leak visual click-to-edit markers: {public_html}"
+        );
 
         Ok(())
     })

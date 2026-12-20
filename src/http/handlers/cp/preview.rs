@@ -1132,6 +1132,7 @@ async fn render_and_store_snapshot(
         local_uri,
     )
     .with_include_drafts(true)
+    .with_visual_edit_markers(true)
     .with_now(args.now);
 
     match state

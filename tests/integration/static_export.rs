@@ -188,7 +188,7 @@ Do not leak before 2099.
         r#"{% extends "layouts/base.html" %}
 {% block content %}
 <article>
-  <h1>{{ entry.title }}</h1>
+  <h1 {{ stoke_field('title') }}>{{ entry.title }}</h1>
   <img src="{{ 'heroes/studio.png' | image(preset='thumb') }}" alt="Studio thumbnail" loading="lazy">
   {{ picture('heroes/studio.png', preset='card', widths=[160, 240], sizes='(min-width: 768px) 240px, 160px') }}
   <div class="prose">{{ entry.body_html | safe }}</div>
@@ -259,6 +259,12 @@ Do not leak before 2099.
             .unwrap_or_else(|e| panic!("missing exported HTML {rel}: {e}"));
         assert!(html.contains("<!doctype html>") || html.contains("<!DOCTYPE html>"));
         assert_zero_spa_scripts(&html, rel);
+        assert!(
+            !html.contains("data-stoke-field")
+                && !html.contains("data-stoke-block")
+                && !html.contains("data-stoke-label"),
+            "exported static HTML {rel} must NEVER emit preview-only data-stoke-* markers"
+        );
     }
 
     let sitemap = fs::read_to_string(dist_dir.join("sitemap.xml")).expect("sitemap.xml");

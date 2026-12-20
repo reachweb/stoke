@@ -23,7 +23,10 @@ pub use engine::{
 pub use filters::{
     DefaultMediaUrlResolver, ImageTransformRequest, MediaUrlResolver, ResolvedImageMeta,
 };
-pub use functions::{MAX_BLOCK_RENDER_DEPTH, is_valid_block_handle};
+pub use functions::{
+    MAX_BLOCK_RENDER_DEPTH, is_valid_block_handle, is_valid_stoke_block_id,
+    is_valid_stoke_field_path,
+};
 pub use lazy_entry::{LazyCascadeContext, LazyEntry, LazyEntrySummary, LazyRawEntry};
 pub use links::{
     BrokenImage, BrokenLink, LinkCheckOptions, LinkCheckReport, LinkChecker, MissingAltImage,
