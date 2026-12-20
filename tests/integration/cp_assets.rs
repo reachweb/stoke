@@ -626,3 +626,77 @@ async fn asset_security_enforces_rbac_traversal_mime_spoof_pixel_cap_and_svg_san
     })
     .await
 }
+
+#[laravel::test]
+async fn cp_shared_assets_count_uses_cache_and_invalidates_on_upload_and_delete()
+-> laravel::Result<()> {
+    let dir = build_assets_workspace(false);
+    let app = app_for_workspace(&dir);
+
+    app.scope(async || {
+        let admin = create_user_with_perms(
+            "Admin",
+            "admin-cache@fieldnotes.dev",
+            "super-admin-cache",
+            json!(["*"]),
+        )
+        .await?;
+
+        // 1. Initial CP request populates the cached asset count with 0.
+        let initial_settings = app
+            .get("/cp/settings")
+            .header("Accept", "application/json")
+            .acting_as(&admin)
+            .await;
+        initial_settings.assert_ok();
+        assert_eq!(initial_settings.json()["maintenance"]["assetsCount"], 0);
+
+        // Confirm cached counter returns 0 cleanly.
+        let state = laravel::resolve::<app::state::AppState>().await?;
+        assert_eq!(state.assets_count_cached().await, 0);
+
+        // 2. Upload an asset -> cache invalidates immediately and CP reflects count = 1.
+        let png = build_solid_png(32, 32, [20, 40, 80]);
+        let upload_resp = app
+            .post("/cp/assets/upload")
+            .header("Accept", "application/json")
+            .attach(
+                "file",
+                Attachment::from_data(png, "cached-check.png").mime("image/png"),
+            )
+            .acting_as(&admin)
+            .await;
+        upload_resp.assert_status(201);
+        let uploaded_path = upload_resp.json()["path"].as_str().unwrap().to_owned();
+
+        assert_eq!(state.assets_count_cached().await, 1);
+        let after_upload = app
+            .get("/cp/settings")
+            .header("Accept", "application/json")
+            .acting_as(&admin)
+            .await;
+        after_upload.assert_ok();
+        assert_eq!(after_upload.json()["maintenance"]["assetsCount"], 1);
+
+        // 3. Delete the asset -> cache invalidates immediately and CP reflects count = 0.
+        let del_resp = app
+            .delete("/cp/assets")
+            .header("Accept", "application/json")
+            .json(json!({ "path": uploaded_path }))
+            .acting_as(&admin)
+            .await;
+        del_resp.assert_ok();
+
+        assert_eq!(state.assets_count_cached().await, 0);
+        let after_delete = app
+            .get("/cp/settings")
+            .header("Accept", "application/json")
+            .acting_as(&admin)
+            .await;
+        after_delete.assert_ok();
+        assert_eq!(after_delete.json()["maintenance"]["assetsCount"], 0);
+
+        Ok(())
+    })
+    .await
+}

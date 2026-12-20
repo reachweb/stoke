@@ -8,6 +8,7 @@
 
 use laravel::auth::Auth;
 use laravel::container::Inject;
+use laravel::db;
 use laravel::hash::Password;
 use laravel::http::{IntoResponse, Redirect, Response};
 use laravel::inertia::{Inertia, props};
@@ -19,6 +20,7 @@ use laravel::validation::{Valid, ValidRequest, invalid};
 
 use crate::compat::inertia::render_cp;
 use crate::http::handlers::cp::shared::{ACTIVE_SITE_SESSION_KEY, resolve_stoke_config};
+use crate::http::handlers::cp::workflows::execute_observed_transaction;
 use crate::http::middleware::require_permission::{
     CP_INTENDED_SESSION_KEY, sanitize_cp_intended_url,
 };
@@ -157,6 +159,10 @@ pub async fn show_setup() -> laravel::Result<Response> {
 }
 
 /// `POST /cp/setup` — creates the initial super-admin user strictly when the `users` table is empty.
+///
+/// Executes the emptiness check and insert inside an explicit database transaction (`BEGIN IMMEDIATE`
+/// on SQLite; `LOCK TABLE users IN EXCLUSIVE MODE` on PostgreSQL) and observes commit via
+/// [`db::observe_transaction`] before logging the user in or flashing session state.
 pub async fn store_setup(
     auth: Auth<User>,
     inertia: Inertia,
@@ -164,30 +170,35 @@ pub async fn store_setup(
 ) -> laravel::Result<Redirect> {
     let config = resolve_stoke_config().await;
 
-    // Fail closed if any user already exists.
-    if User::query().exists().await? {
-        return Ok(Redirect::to(cp_url(&config.brand.cp_prefix, "login")));
-    }
+    let (created_user, tx_outcome) = execute_observed_transaction(async move |tx| {
+        if tx.driver() == db::Driver::Postgres {
+            tx.query("LOCK TABLE users IN EXCLUSIVE MODE")
+                .statement()
+                .await?;
+        }
 
-    let user = create!(User {
-        name: input.name.trim(),
-        email: &input.email,
-        password: &input.password,
-        is_super_admin: true,
+        // Fail closed atomically inside the write transaction if any user already exists.
+        if User::query().exists().await? {
+            return Ok(None);
+        }
+
+        let user = create!(User {
+            name: input.name.trim(),
+            email: &input.email,
+            password: &input.password,
+            is_super_admin: true,
+        })
+        .await?;
+
+        Ok(Some(user))
     })
     .await?;
 
-    // Defense-in-depth against concurrent first-run setup race: if another super-admin was
-    // inserted concurrently before us (lower id), remove our duplicate and fail closed.
-    let first_id: Option<i64> = User::query()
-        .order_by(User::id.asc())
-        .first()
-        .await?
-        .map(|u| u.id);
-    if first_id != Some(user.id) {
-        let _ = user.delete().await;
+    let committed = tx_outcome == Some(db::TransactionOutcome::Committed);
+
+    let (Some(user), true) = (created_user, committed) else {
         return Ok(Redirect::to(cp_url(&config.brand.cp_prefix, "login")));
-    }
+    };
 
     auth.login(&user).await?;
     inertia.flash("success", format!("Welcome to {}, {}!", config.brand.name, user.name));

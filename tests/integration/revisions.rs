@@ -602,3 +602,140 @@ async fn revisions_enforce_rbac_publish_gate_and_cross_entry_idor_protection() -
     })
     .await
 }
+
+#[laravel::test]
+async fn revisions_index_and_restore_stay_bounded_with_over_500_snapshots() -> laravel::Result<()> {
+    use std::sync::{Arc, Mutex};
+
+    let dir = build_revisions_workspace();
+    let app = revisions_app(dir.path());
+
+    app.scope(async || {
+        let admin = create!(User {
+            name: "Theo Brennan",
+            email: "theo@fieldnotes.dev",
+            password: "password-secret-123",
+            is_super_admin: true,
+        })
+        .await?;
+        let coauthor = create!(User {
+            name: "Elena Vance",
+            email: "elena@fieldnotes.dev",
+            password: "password-secret-123",
+        })
+        .await?;
+
+        let state = laravel::resolve::<app::state::AppState>().await?;
+        let base_entry = state
+            .content_store
+            .load()
+            .entries_by_id
+            .get(ARTICLE_A_ID)
+            .cloned()
+            .expect("seed entry");
+        let base_yaml = state
+            .content_store
+            .serialize_entry_snapshot(&base_entry)
+            .expect("serialize snapshot");
+
+        // Seed 520 revisions alternating across 2 authors inside a single transaction.
+        let first_rev_id = db::transaction(async move |_tx| {
+            let mut first_id = 0_i64;
+            for i in 0..520 {
+                let author_id = if i % 2 == 0 { admin.id } else { coauthor.id };
+                let rev = create!(Revision {
+                    entry_id: ARTICLE_A_ID,
+                    collection: "articles",
+                    site: "default",
+                    content_hash: format!("hash-{i:04}"),
+                    yaml_snapshot: base_yaml.clone(),
+                    author_id: Some(author_id),
+                    message: Some(format!("Snapshot #{i}")),
+                })
+                .await?;
+                if i == 0 {
+                    first_id = rev.id;
+                }
+            }
+            Ok::<i64, laravel::Error>(first_id)
+        })
+        .await?;
+
+        let executed_sql: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sql_log = Arc::clone(&executed_sql);
+        db::listen(move |info| {
+            sql_log.lock().unwrap().push(info.sql.clone());
+        });
+
+        let list_resp = app
+            .get(format!("/cp/entries/{ARTICLE_A_ID}/revisions"))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .await;
+        list_resp.assert_ok();
+        let list_json: Value = list_resp.json();
+
+        let revisions = list_json["revisions"].as_array().unwrap();
+        assert_eq!(revisions.len(), 200, "revisions index must cap at 200 rows");
+        assert_eq!(list_json["totalSnapshots"], 520);
+        assert_eq!(list_json["nextRevisionNumber"], 521);
+        assert_eq!(revisions[0]["number"], 520);
+        assert_eq!(revisions[0]["authorName"], "Elena Vance");
+        assert_eq!(revisions[1]["number"], 519);
+        assert_eq!(revisions[1]["authorName"], "Theo Brennan");
+        assert_eq!(revisions[199]["number"], 321);
+
+        let index_queries = executed_sql.lock().unwrap().clone();
+        let rev_row_selects: Vec<&String> = index_queries
+            .iter()
+            .filter(|q| q.contains("revisions") && !q.to_ascii_uppercase().contains("COUNT("))
+            .collect();
+        assert!(
+            rev_row_selects.len() == 1
+                && rev_row_selects[0].to_ascii_uppercase().contains("LIMIT"),
+            "revisions index must execute 1 LIMIT-bounded query: {rev_row_selects:#?}"
+        );
+        let user_selects: Vec<&String> = index_queries
+            .iter()
+            .filter(|q| q.contains("users"))
+            .collect();
+        assert!(
+            user_selects.len() <= 2,
+            "revision authors must be eager-loaded (no N+1 users queries): {user_selects:#?}"
+        );
+
+        // Restoring Rev #1 computes ordinals via COUNT(*) without loading all 520 YAML snapshots.
+        executed_sql.lock().unwrap().clear();
+        let restore_resp = app
+            .post(format!(
+                "/cp/entries/{ARTICLE_A_ID}/revisions/{first_rev_id}/restore"
+            ))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        restore_resp.assert_ok();
+        let restore_json: Value = restore_resp.json();
+        assert_eq!(restore_json["restoredFromNumber"], 1);
+        assert_eq!(restore_json["newRevisionNumber"], 521);
+
+        let restore_queries = executed_sql.lock().unwrap().clone();
+        let unbounded_rev_scans: Vec<&String> = restore_queries
+            .iter()
+            .filter(|q| {
+                let upper = q.to_ascii_uppercase();
+                q.contains("revisions")
+                    && upper.starts_with("SELECT")
+                    && !upper.contains("COUNT(")
+                    && !upper.contains("LIMIT 1")
+            })
+            .collect();
+        assert!(
+            unbounded_rev_scans.is_empty(),
+            "restore must not scan all revisions: {unbounded_rev_scans:#?}"
+        );
+
+        Ok(())
+    })
+    .await
+}

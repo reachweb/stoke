@@ -1,10 +1,12 @@
 //! Control Panel Home Dashboard & guarded system placeholder routes (`T4.2`, `T4.3`).
 
+use std::sync::Arc;
+
 use chrono::{DateTime, Timelike, Utc};
 use laravel::auth::Authenticated;
 use laravel::container::Inject;
+use laravel::inertia::{self, Page, props};
 use laravel::session::Session;
-use laravel::inertia::{Page, props};
 use serde::Serialize;
 use stoke_core::schema::EntryStatus;
 use stoke_core::validation::DiagnosticCategory;
@@ -307,22 +309,47 @@ pub async fn index(
         });
     }
 
-    // Project health summary via lightweight `ProjectValidator`.
-    let report = ProjectValidator::validate_all(&state.content_store, &state.templates, None);
-
-    let broken_links = report
-        .diagnostics
-        .iter()
-        .filter(|d| d.category == DiagnosticCategory::Link)
-        .count();
-
-    let health = DashboardHealthSummary {
-        errors: report.error_count,
-        warnings: report.warning_count,
-        broken_links,
-        branch: state.config.git.branch.clone(),
-        checked_label: "just now".to_owned(),
-    };
+    // Defer project validation off the initial render and onto Tokio's blocking pool so
+    // `GET /cp` responds immediately without starving async worker threads.
+    let store_for_health = Arc::clone(&state.content_store);
+    let templates_for_health = Arc::clone(&state.templates);
+    let branch_for_health = state.content_store.config().git.branch.clone();
+    let health = inertia::defer(async move || -> DashboardHealthSummary {
+        match tokio::task::spawn_blocking(move || {
+            ProjectValidator::validate_all(&store_for_health, &templates_for_health, None)
+        })
+        .await
+        {
+            Ok(report) => {
+                let broken_links = report
+                    .diagnostics
+                    .iter()
+                    .filter(|d| d.category == DiagnosticCategory::Link)
+                    .count();
+                DashboardHealthSummary {
+                    errors: report.error_count,
+                    warnings: report.warning_count,
+                    broken_links,
+                    branch: branch_for_health,
+                    checked_label: "just now".to_owned(),
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target: "stoke::dashboard",
+                    error = %err,
+                    "deferred dashboard validation task failed"
+                );
+                DashboardHealthSummary {
+                    errors: 0,
+                    warnings: 0,
+                    broken_links: 0,
+                    branch: branch_for_health,
+                    checked_label: "unavailable".to_owned(),
+                }
+            }
+        }
+    });
 
     let first_name = user
         .name
@@ -343,7 +370,7 @@ pub async fn index(
             greeting,
             dateLabel => date_label,
             quickCreate => quick_create,
-            health,
+            health => health,
             continueWriting => continue_writing,
             recentlyPublished => recently_published,
             waitingForReview => waiting_for_review,

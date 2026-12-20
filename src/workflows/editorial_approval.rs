@@ -8,6 +8,8 @@
 //!    HTML cache invalidation, origin lineage sync, and immediate `EntrySaved` +
 //!    `EditorialReviewUpdated` broadcasts.
 
+use std::sync::Arc;
+
 use chrono::Utc;
 use laravel::container::Inject;
 use laravel::event;
@@ -18,14 +20,15 @@ use laravel::workflow::{Run, workflow};
 use stoke_core::schema::{CoercionOptions, EntryStatus};
 use stoke_core::store::UpsertEntryInput;
 
-use crate::compat::workflow::{chrono_to_jiff, review_token};
+use crate::compat::workflow::{WorkflowController, chrono_to_jiff, review_token};
 use crate::events::EditorialReviewUpdated;
 use crate::http::handlers::cp::entries::{broadcast_entry_saved, entry_display_title};
 use crate::http::handlers::cp::revisions::record_entry_revision_best_effort;
 use crate::http::handlers::cp::sites::sync_origin_entry_lineage;
+use crate::http::handlers::cp::workflows::run_observed_transaction;
 use crate::models::{AuditLog, EditorialReview, User};
 use crate::state::AppState;
-use crate::workflows::scheduled_publish::cancel_active_schedule_for_entry;
+use crate::workflows::scheduled_publish::delete_active_schedule_in_tx;
 
 /// Typed reviewer decision signal delivered through `src/compat/workflow.rs`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -88,7 +91,7 @@ impl EditorialApprovalWorkflow {
             .await?;
 
         run.step("apply_review_decision", async {
-            apply_review_decision_idempotent(&state, self.review_id, decision).await
+            Box::pin(apply_review_decision_idempotent(&state, self.review_id, decision)).await
         })
         .tries(3)
         .await
@@ -209,17 +212,9 @@ pub async fn apply_review_decision_idempotent(
         ),
     };
 
-    // Ensure SQL review row reflects the final decision (idempotent if HTTP endpoint updated it first).
-    if review.status == "in_review" {
-        update!(review {
-            status: target_review_status,
-            reviewer_id: Some(reviewer_id),
-            feedback: feedback_opt.clone(),
-            decided_at: Some(now_ts),
-        })
-        .await?;
-    }
-
+    // Ensure SQL review row reflects the final decision and clear any leftover schedule inside an
+    // observed transaction, firing cache invalidations, workflow cancellations, auto-commit, and
+    // Reverb broadcasts strictly after `TransactionOutcome::Committed`.
     let graph = state.content_store.load();
     let Some(existing) = graph
         .entries_by_id
@@ -227,22 +222,53 @@ pub async fn apply_review_decision_idempotent(
         .filter(|entry| entry.collection == review.collection && entry.site == review.site)
         .cloned()
     else {
-        broadcast_review_updated(
-            review.id,
-            &review.entry_id,
-            &review.collection,
-            &review.site,
-            target_review_status,
-            Some(reviewer_id),
+        let rev_id = review.id;
+        let entry_id = review.entry_id.clone();
+        let collection = review.collection.clone();
+        let site = review.site.clone();
+        let need_update = review.status == "in_review";
+        run_observed_transaction(
+            async move |_tx| {
+                if need_update {
+                    update!(review {
+                        status: target_review_status,
+                        reviewer_id: Some(reviewer_id),
+                        feedback: feedback_opt.clone(),
+                        decided_at: Some(now_ts),
+                    })
+                    .await?;
+                }
+                Ok(((), (rev_id, entry_id, collection, site)))
+            },
+            move |(rev_id, entry_id, collection, site)| async move {
+                broadcast_review_updated(
+                    rev_id,
+                    &entry_id,
+                    &collection,
+                    &site,
+                    target_review_status,
+                    Some(reviewer_id),
+                )
+                .await;
+            },
         )
-        .await;
+        .await?;
         return Ok(EditorialApprovalOutcome::SkippedMissingEntry);
     };
 
     // Idempotency guard: if the target entry status has already been persisted on disk (e.g.
-    // applied synchronously by the HTTP decision endpoint before a background worker ran), return
-    // immediately without writing duplicate revisions, audit entries, or broadcasts.
+    // applied synchronously by the HTTP decision endpoint before a background worker ran), ensure
+    // SQL review status is synced and return without writing duplicate revisions/audit/broadcasts.
     if existing.status == target_entry_status {
+        if review.status == "in_review" {
+            update!(review {
+                status: target_review_status,
+                reviewer_id: Some(reviewer_id),
+                feedback: feedback_opt.clone(),
+                decided_at: Some(now_ts),
+            })
+            .await?;
+        }
         return Ok(match decision {
             ReviewDecision::Approved { .. } => EditorialApprovalOutcome::Published,
             ReviewDecision::ChangesRequested { .. } => EditorialApprovalOutcome::ReturnedToDraft,
@@ -255,17 +281,6 @@ pub async fn apply_review_decision_idempotent(
         .flatten()
         .map(|u| (u.name, u.email))
         .unwrap_or_else(|| ("Reviewer".to_owned(), "cms@stoke.local".to_owned()));
-
-    // Cancel any leftover scheduled publish row before transitioning status.
-    let _ = cancel_active_schedule_for_entry(
-        &existing.id,
-        &existing.site,
-        match decision {
-            ReviewDecision::Approved { .. } => "approved_and_published",
-            ReviewDecision::ChangesRequested { .. } => "changes_requested",
-        },
-    )
-    .await;
 
     let before_hash = existing.content_hash.clone();
     let published_at = if target_entry_status == EntryStatus::Published {
@@ -306,65 +321,159 @@ pub async fn apply_review_decision_idempotent(
             format!("Returned to draft — changes requested by {reviewer_name}")
         }
     };
-    record_entry_revision_best_effort(state, &saved, Some(reviewer_id), Some(rev_msg.clone()))
-        .await;
-
     let audit_action = match &decision {
         ReviewDecision::Approved { .. } => "workflow.review_approved",
         ReviewDecision::ChangesRequested { .. } => "workflow.review_changes_requested",
     };
-    let _ = create!(AuditLog {
-        actor_type: "human",
-        actor_id: Some(reviewer_id.to_string()),
-        transport: Some("workflow".to_owned()),
-        action: audit_action,
-        target_path: Some(saved.source_path.to_string_lossy().replace('\\', "/")),
-        diff_summary: Some(format!("{rev_msg} ('{title}')")),
-        before_hash: Some(before_hash),
-        after_hash: Some(saved.content_hash.clone()),
-        outcome: "ok",
-        duration_ms: None,
-    })
-    .await;
-
-    // Invalidate static HTML & sitemap caches on publish.
-    if saved.status == EntryStatus::Published {
-        state.html_cache.invalidate_tag(&format!("entry:{}", saved.id));
-        state
-            .html_cache
-            .invalidate_tag(&format!("collection:{}", saved.collection));
-        if let Ok(mut guard) = state.sitemap_cache.write() {
-            guard.clear();
-        }
-    }
-
-    sync_origin_entry_lineage(state, &existing, &saved, Some(&reviewer_name)).await;
-    let saved_rel = saved.source_path.to_string_lossy().replace('\\', "/");
-    state
-        .auto_commit_if_enabled(
-            &[saved_rel],
-            &saved.collection,
-            match &decision {
-                ReviewDecision::Approved { .. } => "approve-publish",
-                ReviewDecision::ChangesRequested { .. } => "request-changes",
-            },
-            &saved.slug,
-            &stoke_git::GitAuthor::new(&reviewer_name, &reviewer_email),
-        )
-        .await;
-    broadcast_entry_saved(&saved, &title).await;
-    broadcast_review_updated(
-        review.id,
-        &saved.id,
-        &saved.collection,
-        &saved.site,
-        target_review_status,
-        Some(reviewer_id),
-    )
-    .await;
-
-    Ok(match decision {
+    let cancel_reason = match &decision {
+        ReviewDecision::Approved { .. } => "approved_and_published",
+        ReviewDecision::ChangesRequested { .. } => "changes_requested",
+    };
+    let git_action = match &decision {
+        ReviewDecision::Approved { .. } => "approve-publish",
+        ReviewDecision::ChangesRequested { .. } => "request-changes",
+    };
+    let outcome = match &decision {
         ReviewDecision::Approved { .. } => EditorialApprovalOutcome::Published,
         ReviewDecision::ChangesRequested { .. } => EditorialApprovalOutcome::ReturnedToDraft,
-    })
+    };
+
+    struct DecisionPostCommit {
+        state: AppState,
+        existing: Arc<stoke_core::models::Entry>,
+        saved: Arc<stoke_core::models::Entry>,
+        title: String,
+        review_id: i64,
+        reviewer_id: i64,
+        reviewer_name: String,
+        reviewer_email: String,
+        rev_msg: String,
+        audit_action: &'static str,
+        before_hash: String,
+        target_review_status: &'static str,
+        cancel_reason: &'static str,
+        git_action: &'static str,
+        superseded_schedule_run_id: Option<String>,
+    }
+
+    let tx_state = state.clone();
+    let tx_existing = existing.clone();
+    let tx_saved = saved.clone();
+    let tx_title = title.clone();
+    let tx_reviewer_name = reviewer_name.clone();
+    let tx_reviewer_email = reviewer_email.clone();
+    let review_id_val = review.id;
+
+    run_observed_transaction(
+        async move |_tx| {
+            if review.status == "in_review" {
+                update!(review {
+                    status: target_review_status,
+                    reviewer_id: Some(reviewer_id),
+                    feedback: feedback_opt.clone(),
+                    decided_at: Some(now_ts),
+                })
+                .await?;
+            }
+
+            let superseded_schedule_run_id =
+                delete_active_schedule_in_tx(&tx_existing.id, &tx_existing.site)
+                    .await?
+                    .flatten();
+
+            let post = DecisionPostCommit {
+                state: tx_state,
+                existing: tx_existing,
+                saved: tx_saved,
+                title: tx_title,
+                review_id: review_id_val,
+                reviewer_id,
+                reviewer_name: tx_reviewer_name,
+                reviewer_email: tx_reviewer_email,
+                rev_msg,
+                audit_action,
+                before_hash,
+                target_review_status,
+                cancel_reason,
+                git_action,
+                superseded_schedule_run_id,
+            };
+            Ok(((), post))
+        },
+        |post| async move {
+            // Best-effort revision & audit writes run post-commit so a secondary-table error
+            // can never abort the primary PostgreSQL transaction (`SQLSTATE 25P02`).
+            record_entry_revision_best_effort(
+                &post.state,
+                &post.saved,
+                Some(post.reviewer_id),
+                Some(post.rev_msg.clone()),
+            )
+            .await;
+
+            let _ = create!(AuditLog {
+                actor_type: "human",
+                actor_id: Some(post.reviewer_id.to_string()),
+                transport: Some("workflow".to_owned()),
+                action: post.audit_action,
+                target_path: Some(post.saved.source_path.to_string_lossy().replace('\\', "/")),
+                diff_summary: Some(format!("{} ('{}')", post.rev_msg, post.title)),
+                before_hash: Some(post.before_hash),
+                after_hash: Some(post.saved.content_hash.clone()),
+                outcome: "ok",
+                duration_ms: None,
+            })
+            .await;
+
+            let _ = WorkflowController::cancel_by_id_str(
+                post.superseded_schedule_run_id.as_deref(),
+                post.cancel_reason,
+            )
+            .await;
+
+            // Invalidate static HTML & sitemap caches on publish.
+            if post.saved.status == EntryStatus::Published {
+                post.state
+                    .html_cache
+                    .invalidate_tag(&format!("entry:{}", post.saved.id));
+                post.state
+                    .html_cache
+                    .invalidate_tag(&format!("collection:{}", post.saved.collection));
+                if let Ok(mut guard) = post.state.sitemap_cache.write() {
+                    guard.clear();
+                }
+            }
+
+            Box::pin(sync_origin_entry_lineage(
+                &post.state,
+                &post.existing,
+                &post.saved,
+                Some(&post.reviewer_name),
+            ))
+            .await;
+            let saved_rel = post.saved.source_path.to_string_lossy().replace('\\', "/");
+            post.state
+                .auto_commit_if_enabled(
+                    &[saved_rel],
+                    &post.saved.collection,
+                    post.git_action,
+                    &post.saved.slug,
+                    &stoke_git::GitAuthor::new(&post.reviewer_name, &post.reviewer_email),
+                )
+                .await;
+            broadcast_entry_saved(&post.saved, &post.title).await;
+            broadcast_review_updated(
+                post.review_id,
+                &post.saved.id,
+                &post.saved.collection,
+                &post.saved.site,
+                post.target_review_status,
+                Some(post.reviewer_id),
+            )
+            .await;
+        },
+    )
+    .await?;
+
+    Ok(outcome)
 }

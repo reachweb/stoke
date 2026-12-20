@@ -1055,5 +1055,23 @@ async fn workflow_step_sleep_wait_resume_and_cancel_via_compat_controller(
     .await?;
     assert!(!after_cancel);
 
+    // 3. Verify `WorkflowController::list_runs` and non-failed `WorkflowController::retry`.
+    let completed_runs = WorkflowController::list_runs(
+        app::compat::workflow::WorkflowRunFilter::new()
+            .workflow("smoke.editorial_approval")
+            .status(WorkflowRunStatus::Completed)
+            .limit(10),
+    )
+    .await?;
+    assert!(
+        completed_runs.iter().any(|item| item.id == run.id().to_string()),
+        "expected completed run in WorkflowController::list_runs: {completed_runs:#?}"
+    );
+    assert!(
+        !WorkflowController::retry(run.id()).await?,
+        "completed run must not be retried"
+    );
+    assert_eq!(WorkflowController::retry_by_id_str("malformed-id").await?, None);
+
     Ok(())
 }

@@ -81,11 +81,16 @@ Stoke depends on `laravel-rust = "0.4.0"` with the following Cargo features enab
 
 | Symbol | Contract |
 | :--- | :--- |
-| `WorkflowRunStatus` | Stoke-owned `#[serde(rename_all = "snake_case")]` enum (`Pending`, `Running`, `Waiting`, `Completed`, `Failed`, `Cancelled`, `Unknown`) with `is_terminal()` and `From<laravel::workflow::Status>` mapped via `status.as_str()`. |
+| `WorkflowRunStatus` | Stoke-owned `#[serde(rename_all = "snake_case")]` enum (`Pending`, `Running`, `Waiting`, `Completed`, `Failed`, `Cancelled`, `Unknown`) with `is_terminal()`, `to_laravel_status()`, `as_str()`, and `From<laravel::workflow::Status>` mapped via `status.as_str()`. |
+| `WorkflowRunFilter` | Stoke-owned builder filter (`workflow`, `status`, `attributes`, `limit`) passed to `WorkflowController::list_runs`. |
+| `WorkflowRunSummary` | Stoke-owned serializable summary DTO (`id`, `workflow`, `status`, `attributes`, `wake_at`, `created_at`, `finished_at` in `chrono::DateTime<Utc>`) converted from `laravel::workflow::RunSummary`. |
 | `chrono_to_jiff(DateTime<Utc>) -> laravel::Result<Timestamp>` | Lossless `i128` epoch-nanosecond conversion from `chrono::DateTime<Utc>` to `laravel::time::Timestamp` (handles pre-1970 timestamps and full subsecond precision). |
 | `jiff_to_chrono(Timestamp) -> laravel::Result<DateTime<Utc>>` | Lossless Euclidean-division conversion from `laravel::time::Timestamp` back to `chrono::DateTime<Utc>`. |
 | `review_token<T: Serialize + DeserializeOwned>(i64) -> Token<T>` | Constructs canonical typed approval resume tokens (`stoke.editorial_review.{review_id}`). |
+| `WorkflowController::find(RunId)` | Returns `laravel::Result<Option<RunInfo>>` via `workflow::find`. |
 | `WorkflowController::status(RunId)` | Returns `laravel::Result<Option<WorkflowRunStatus>>` via `workflow::find`. |
+| `WorkflowController::list_runs(WorkflowRunFilter)` | Lists durable workflow run summaries newest-first via `workflow::runs()`. |
+| `WorkflowController::retry(RunId)` / `retry_by_id_str(&str)` | Requeues a failed, unpurged workflow run via `workflow::retry(run_id)` while preserving completed steps. |
 | `WorkflowController::waiting_for(impl AsRef<str>)` | Returns `laravel::Result<Option<RunInfo>>` for the run currently suspended on `token`. |
 | `WorkflowController::resume_typed<T>(Token<T>, T)` | Delivers typed signal payload via `workflow::resume`; returns `Ok(true)` if delivered/queued, `Ok(false)` on `Resumed::NotFound`. |
 | `WorkflowController::cancel(RunId, impl Into<String>)` | Cancels an active run with an audit reason via `workflow::cancel(run_id).reason(reason)`. |

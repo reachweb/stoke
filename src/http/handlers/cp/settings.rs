@@ -235,7 +235,10 @@ pub async fn index(
         "commitTemplate": config.git.commit_template,
     });
 
+    let now_ts = laravel::now().timestamp();
     let active_token_count: u64 = McpToken::query()
+        .filter(McpToken::revoked_at.is_null())
+        .filter(McpToken::expires_at.is_null() | McpToken::expires_at.gt(now_ts))
         .count()
         .await
         .unwrap_or(0);
@@ -248,12 +251,21 @@ pub async fn index(
         "activeTokenCount": active_token_count,
     });
 
-    // Operational Users & Roles summary (gracefully empty if DB unavailable in minimal tests).
-    let raw_users = User::query().get().await.unwrap_or_default();
+    // Operational Users & Roles summary with eager-loaded roles (zero N+1 queries; gracefully
+    // empty if DB unavailable in minimal tests).
+    let raw_users = User::query()
+        .with(User::roles)
+        .order_by(User::id.asc())
+        .get()
+        .await
+        .unwrap_or_default();
     let mut users = Vec::with_capacity(raw_users.len());
     for u in raw_users {
-        let user_roles = u.roles().get().await.unwrap_or_default();
-        let role_titles: Vec<String> = user_roles.into_iter().map(|r| r.title).collect();
+        let role_titles: Vec<String> = u
+            .roles
+            .try_loaded()
+            .map(|loaded| loaded.iter().map(|r| r.title.clone()).collect())
+            .unwrap_or_default();
         users.push(SettingsUserRowDto {
             id: u.id,
             initials: initials_for_name(&u.name),
@@ -275,12 +287,7 @@ pub async fn index(
         })
         .collect();
 
-    let assets_count = state
-        .media_service
-        .list_folder("", true)
-        .await
-        .map(|items| items.len())
-        .unwrap_or(0);
+    let assets_count = state.assets_count_cached().await;
 
     let maintenance = json!({
         "entriesCount": graph.entries_by_id.len(),

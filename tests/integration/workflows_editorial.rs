@@ -861,3 +861,354 @@ async fn workflow_rbac_and_validation_enforced_fail_closed() -> laravel::Result<
     })
     .await
 }
+
+#[laravel::test]
+async fn observed_transaction_runs_post_commit_hooks_strictly_on_commit_and_skips_on_rollback()
+-> laravel::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = build_workflows_workspace();
+    let app = workflows_app(dir.path());
+
+    app.scope(async || {
+        let committed_hits = Arc::new(AtomicUsize::new(0));
+        let rolled_back_hits = Arc::new(AtomicUsize::new(0));
+        let nested_rolled_back_hits = Arc::new(AtomicUsize::new(0));
+
+        // 1. Committed transaction runs `on_commit` strictly after commit and persists SQL.
+        let hits_ok = Arc::clone(&committed_hits);
+        app::http::handlers::cp::workflows::run_observed_transaction(
+            async |_tx| {
+                create!(AuditLog {
+                    actor_type: "system",
+                    actor_id: None,
+                    transport: Some("test".to_owned()),
+                    action: "test.tx.committed",
+                    target_path: None,
+                    diff_summary: None,
+                    before_hash: None,
+                    after_hash: None,
+                    outcome: "ok",
+                    duration_ms: None,
+                })
+                .await?;
+                Ok(((), ()))
+            },
+            move |()| async move {
+                hits_ok.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await?;
+        assert_eq!(committed_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            AuditLog::query()
+                .filter(AuditLog::action.eq("test.tx.committed"))
+                .count()
+                .await?,
+            1
+        );
+
+        // 2. Rolled-back transaction discards SQL writes AND never invokes `on_commit`.
+        let hits_err = Arc::clone(&rolled_back_hits);
+        let err_res: laravel::Result<()> =
+            app::http::handlers::cp::workflows::run_observed_transaction(
+                async |_tx| {
+                    create!(AuditLog {
+                        actor_type: "system",
+                        actor_id: None,
+                        transport: Some("test".to_owned()),
+                        action: "test.tx.rolled_back",
+                        target_path: None,
+                        diff_summary: None,
+                        before_hash: None,
+                        after_hash: None,
+                        outcome: "ok",
+                        duration_ms: None,
+                    })
+                    .await?;
+                    Err::<((), ()), _>(laravel::Error::msg("intentional rollback"))
+                },
+                move |()| async move {
+                    hits_err.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await;
+        assert!(err_res.is_err());
+        assert_eq!(rolled_back_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            AuditLog::query()
+                .filter(AuditLog::action.eq("test.tx.rolled_back"))
+                .count()
+                .await?,
+            0
+        );
+
+        // 3. Savepoint nested inside an outer transaction that rolls back MUST NOT deadlock and
+        //    MUST NOT fire `on_commit`.
+        let hits_nested = Arc::clone(&nested_rolled_back_hits);
+        let nested_res: laravel::Result<()> = db::transaction(async move |_outer_tx| {
+            app::http::handlers::cp::workflows::run_observed_transaction(
+                async |_inner_tx| {
+                    create!(AuditLog {
+                        actor_type: "system",
+                        actor_id: None,
+                        transport: Some("test".to_owned()),
+                        action: "test.tx.nested_rolled_back",
+                        target_path: None,
+                        diff_summary: None,
+                        before_hash: None,
+                        after_hash: None,
+                        outcome: "ok",
+                        duration_ms: None,
+                    })
+                    .await?;
+                    Ok(((), ()))
+                },
+                move |()| async move {
+                    hits_nested.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await?;
+
+            Err(laravel::Error::msg("outer rollback"))
+        })
+        .await;
+        assert!(nested_res.is_err());
+        assert_eq!(nested_rolled_back_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            AuditLog::query()
+                .filter(AuditLog::action.eq("test.tx.nested_rolled_back"))
+                .count()
+                .await?,
+            0
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+static FAIL_RECOVERABLE_WORKFLOW: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+#[derive(Debug, Clone, laravel::queue::Queueable)]
+struct RecoverableTestWorkflow {
+    entry_id: String,
+}
+
+#[laravel::workflow::workflow(name = "stoke.test.recoverable", queue = "workflows")]
+impl RecoverableTestWorkflow {
+    async fn handle(self, run: &laravel::workflow::Run) -> laravel::Result<String> {
+        run.step("recoverable_step", async {
+            if FAIL_RECOVERABLE_WORKFLOW.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(laravel::workflow::fatal(laravel::Error::msg(
+                    "simulated transient failure",
+                )));
+            }
+            Ok(format!("recovered:{}", self.entry_id))
+        })
+        .await
+    }
+}
+
+#[laravel::test]
+async fn workflow_runs_introspection_and_retry_endpoint_recover_failed_runs_with_rbac_and_audit()
+-> laravel::Result<()> {
+    use std::sync::atomic::Ordering;
+    use app::compat::workflow::WorkflowRunFilter;
+
+    let dir = build_workflows_workspace();
+    let app = workflows_app(dir.path());
+
+    app.scope(async || {
+        let admin = create!(User {
+            name: "Admin Operator",
+            email: "admin-retry@fieldnotes.dev",
+            password: "password-secret-123",
+            is_super_admin: true,
+        })
+        .await?;
+        let author_role = create!(Role {
+            handle: "author_only",
+            title: "Author",
+            permissions: json!(["entries.view:articles", "entries.edit:articles"]),
+        })
+        .await?;
+        let pages_pub_role = create!(Role {
+            handle: "pages_publisher",
+            title: "Pages Publisher",
+            permissions: json!(["entries.publish:pages"]),
+        })
+        .await?;
+        let articles_pub_role = create!(Role {
+            handle: "articles_publisher",
+            title: "Articles Publisher",
+            permissions: json!(["entries.publish:articles"]),
+        })
+        .await?;
+
+        let author = create!(User {
+            name: "Author Only",
+            email: "author-retry@fieldnotes.dev",
+            password: "password-secret-123",
+        })
+        .await?;
+        let pages_pub = create!(User {
+            name: "Pages Publisher",
+            email: "pages-pub@fieldnotes.dev",
+            password: "password-secret-123",
+        })
+        .await?;
+        let articles_pub = create!(User {
+            name: "Articles Publisher",
+            email: "articles-pub@fieldnotes.dev",
+            password: "password-secret-123",
+        })
+        .await?;
+        assign_role(&author, &author_role).await?;
+        assign_role(&pages_pub, &pages_pub_role).await?;
+        assign_role(&articles_pub, &articles_pub_role).await?;
+
+        // 1. Start a recoverable workflow that fails on its first advance.
+        FAIL_RECOVERABLE_WORKFLOW.store(true, Ordering::SeqCst);
+        let failed_run_id = RecoverableTestWorkflow {
+            entry_id: ARTICLE_ID.to_owned(),
+        }
+        .start()
+        .attribute("entry_id", ARTICLE_ID)
+        .await?;
+        assert_eq!(
+            WorkflowController::status(failed_run_id).await?,
+            Some(WorkflowRunStatus::Failed)
+        );
+
+        // Also start a purged failed run to verify 409 rejection for purged payloads.
+        let purged_run_id = RecoverableTestWorkflow {
+            entry_id: ARTICLE_ID.to_owned(),
+        }
+        .start()
+        .attribute("entry_id", ARTICLE_ID)
+        .purge_when_finished()
+        .await?;
+        assert_eq!(
+            WorkflowController::status(purged_run_id).await?,
+            Some(WorkflowRunStatus::Failed)
+        );
+
+        // 2. Verify `WorkflowController::list_runs` filters by workflow, status, attribute, limit.
+        let failed_runs = WorkflowController::list_runs(
+            WorkflowRunFilter::new()
+                .workflow("stoke.test.recoverable")
+                .status(WorkflowRunStatus::Failed)
+                .attribute("entry_id", ARTICLE_ID)
+                .limit(10),
+        )
+        .await?;
+        assert!(
+            failed_runs.iter().any(|r| r.id == failed_run_id.to_string()),
+            "expected failed run {failed_run_id} in list_runs: {failed_runs:#?}"
+        );
+        assert!(
+            failed_runs
+                .iter()
+                .all(|r| r.status == WorkflowRunStatus::Failed && r.workflow == "stoke.test.recoverable")
+        );
+
+        // 3. Fail-closed RBAC: unprivileged author gets 403 even on a bogus run ID (no enumeration).
+        app.post("/cp/workflows/not-a-real-run-id/retry")
+            .acting_as(&author)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await
+            .assert_forbidden();
+
+        // Publisher scoped only to `pages` cannot retry an `articles` entry workflow run -> 403,
+        // and MUST NOT receive the target collection handle (`articles`) or a 404 existence oracle
+        // when probing missing or malformed run IDs.
+        let cross_scope_resp = app
+            .post(format!("/cp/workflows/{failed_run_id}/retry"))
+            .acting_as(&pages_pub)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        cross_scope_resp.assert_forbidden();
+        let cross_scope_body = cross_scope_resp.text();
+        assert!(
+            !cross_scope_body.contains("articles"),
+            "cross-collection 403 must not disclose target collection scope: {cross_scope_body}"
+        );
+
+        app.post("/cp/workflows/00000000-0000-0000-0000-000000000000/retry")
+            .acting_as(&pages_pub)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await
+            .assert_forbidden();
+        app.post("/cp/workflows/not-a-real-run-id/retry")
+            .acting_as(&pages_pub)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await
+            .assert_forbidden();
+
+        // 4. Malformed & missing run IDs return 404 for authorized operators.
+        app.post("/cp/workflows/not-a-valid-run-id/retry")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await
+            .assert_not_found();
+
+        // 5. Purged failed run cannot be retried -> 409 Conflict.
+        let purged_resp = app
+            .post(format!("/cp/workflows/{purged_run_id}/retry"))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        purged_resp.assert_status(409);
+        assert_eq!(purged_resp.json()["error"], "workflow_not_retryable");
+        assert_eq!(purged_resp.json()["purged"], true);
+
+        // 6. Flip failure condition to false and retry via collection-scoped publisher -> 200 OK,
+        //    run completes cleanly, and an `AuditLog` entry is recorded!
+        FAIL_RECOVERABLE_WORKFLOW.store(false, Ordering::SeqCst);
+        let retry_resp = app
+            .post(format!("/cp/workflows/{failed_run_id}/retry"))
+            .acting_as(&articles_pub)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        retry_resp.assert_ok();
+        let retry_json: Value = retry_resp.json();
+        assert_eq!(retry_json["ok"], true);
+        assert_eq!(retry_json["runId"], failed_run_id.to_string());
+        assert_eq!(retry_json["previousStatus"], "failed");
+        assert_eq!(
+            WorkflowController::status(failed_run_id).await?,
+            Some(WorkflowRunStatus::Completed)
+        );
+
+        let audit = AuditLog::query()
+            .filter(AuditLog::action.eq("cp.workflows.retry"))
+            .filter(AuditLog::target_path.eq(format!("workflow:{failed_run_id}")))
+            .first()
+            .await?
+            .expect("cp.workflows.retry audit log recorded");
+        assert_eq!(audit.actor_id.as_deref(), Some(articles_pub.id.to_string().as_str()));
+
+        // 7. Retrying the now-Completed run returns 409 Conflict (`workflow_not_retryable`).
+        let completed_retry = app
+            .post(format!("/cp/workflows/{failed_run_id}/retry"))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        completed_retry.assert_status(409);
+        assert_eq!(completed_retry.json()["error"], "workflow_not_retryable");
+        assert_eq!(completed_retry.json()["status"], "completed");
+
+        Ok(())
+    })
+    .await
+}

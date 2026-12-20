@@ -576,3 +576,131 @@ async fn env_cp_prefix_override_aligns_routes_redirects_csp_and_503() -> laravel
 
     Ok(())
 }
+
+#[laravel::test]
+async fn concurrent_store_setup_creates_strictly_one_super_admin_atomically() -> laravel::Result<()>
+{
+    let workspace = tempfile::TempDir::new().expect("temp workspace");
+    let opts = stoke_core::scaffold::ScaffoldOptions {
+        name: "Concurrent Setup Site".to_owned(),
+        preset: stoke_core::scaffold::ScaffoldPreset::Minimal,
+        frontend: stoke_core::scaffold::ScaffoldFrontend::default(),
+        force: false,
+    };
+    stoke_core::scaffold::init_workspace(workspace.path(), &opts).expect("init workspace");
+
+    let db_path = workspace.path().join("storage/concurrent_setup.sqlite");
+    std::fs::create_dir_all(db_path.parent().unwrap())?;
+    let db_url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+    let app = app::app::configure_with_root(workspace.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", db_url.as_str()),
+            ("SESSION_DRIVER", "cookie"),
+        ])
+        .create();
+
+    app.scope(async || db::migrate().await).await?;
+
+    // Fire 5 concurrent first-run setup requests with distinct emails to contend directly on
+    // SQLite's `BEGIN IMMEDIATE` write transaction.
+    let submit = |idx: usize| {
+        let email = format!("founder{idx}@fieldnotes.dev");
+        let name = format!("Founder {idx}");
+        app.post("/cp/setup").form([
+            ("name", name),
+            ("email", email),
+            ("password", "CalmStudioPass2026!".to_owned()),
+            ("password_confirmation", "CalmStudioPass2026!".to_owned()),
+        ])
+    };
+
+    let (r0, r1, r2, r3, r4) = tokio::join!(submit(0), submit(1), submit(2), submit(3), submit(4));
+    let responses = [r0, r1, r2, r3, r4];
+
+    let mut succeeded_to_cp = 0usize;
+    let mut rejected_to_login = 0usize;
+    for resp in &responses {
+        resp.assert_redirect();
+        let loc = resp.header("location").unwrap_or_default();
+        if loc.ends_with("/cp") {
+            resp.assert_authenticated();
+            succeeded_to_cp += 1;
+        } else if loc.ends_with("/cp/login") {
+            resp.assert_guest();
+            rejected_to_login += 1;
+        } else {
+            panic!("unexpected redirect location from concurrent /cp/setup: {loc}");
+        }
+    }
+
+    assert_eq!(
+        succeeded_to_cp, 1,
+        "strictly one concurrent /cp/setup request must succeed"
+    );
+    assert_eq!(
+        rejected_to_login, 4,
+        "all losing concurrent /cp/setup requests must redirect to /cp/login"
+    );
+
+    app.scope(async || {
+        let users = User::query().get().await?;
+        assert_eq!(
+            users.len(),
+            1,
+            "BEGIN IMMEDIATE transaction must create strictly 1 user, found {}",
+            users.len()
+        );
+        assert!(users[0].is_super_admin);
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    Ok(())
+}
+
+#[laravel::test(app = cp_auth_app)]
+async fn dashboard_defers_project_validation_and_resolves_health_on_partial_reload(
+    app: Application,
+) -> laravel::Result<()> {
+    let admin = create!(User {
+        name: "Theo Brennan",
+        email: "theo-dash@fieldnotes.dev",
+        password: "CorrectHorseBattery2026!",
+        is_super_admin: true,
+    })
+    .await?;
+
+    // 1. Initial GET /cp defers `health` so ProjectValidator does not block initial SSR/JSON.
+    let initial = app.get("/cp").acting_as(&admin).await;
+    initial.assert_ok();
+    let page = initial.assert_inertia();
+    page.component("Dashboard")
+        .missing("health")
+        .deferred("default", &["health"]);
+    let version = page.page().version.clone();
+
+    // 2. Partial reload requesting `health` resolves the deferred prop cleanly via spawn_blocking.
+    let partial = app
+        .get("/cp")
+        .acting_as(&admin)
+        .header("X-Inertia", "true")
+        .header("X-Inertia-Version", &version)
+        .header("X-Inertia-Partial-Component", "Dashboard")
+        .header("X-Inertia-Partial-Data", "health")
+        .await;
+    partial.assert_ok();
+
+    let partial_body: Value = partial.json();
+    assert!(
+        partial_body["props"]["health"]["errors"].is_u64(),
+        "expected deferred health.errors, got: {partial_body}"
+    );
+    assert!(partial_body["props"]["health"]["warnings"].is_u64());
+    assert!(partial_body["props"]["health"]["brokenLinks"].is_u64());
+    assert_eq!(partial_body["props"]["health"]["checkedLabel"], "just now");
+
+    Ok(())
+}

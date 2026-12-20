@@ -208,13 +208,13 @@ async fn execute_scheduled_publish_step(
     Ok(ScheduledPublishOutcome::Published)
 }
 
-/// Removes any active `entry_schedules` row for `(entry_id, site)` BEFORE status changes and
-/// best-effort cancels its linked workflow run via [`WorkflowController`].
-pub async fn cancel_active_schedule_for_entry(
+/// Deletes any active `entry_schedules` row for `(entry_id, site)` inside the caller's active
+/// database transaction and returns its prior `workflow_run_id` (if any) so the caller can
+/// best-effort cancel the workflow strictly after [`laravel::db::TransactionOutcome::Committed`].
+pub async fn delete_active_schedule_in_tx(
     entry_id: &str,
     site: &str,
-    reason: &str,
-) -> laravel::Result<bool> {
+) -> laravel::Result<Option<Option<String>>> {
     let existing = EntrySchedule::query()
         .filter(EntrySchedule::entry_id.eq(entry_id))
         .filter(EntrySchedule::site.eq(site))
@@ -222,11 +222,24 @@ pub async fn cancel_active_schedule_for_entry(
         .await?;
 
     let Some(row) = existing else {
-        return Ok(false);
+        return Ok(None);
     };
 
     let run_id = row.workflow_run_id.clone();
-    let _ = row.delete().await;
+    row.delete().await?;
+    Ok(Some(run_id))
+}
+
+/// Removes any active `entry_schedules` row for `(entry_id, site)` BEFORE status changes and
+/// best-effort cancels its linked workflow run via [`WorkflowController`].
+pub async fn cancel_active_schedule_for_entry(
+    entry_id: &str,
+    site: &str,
+    reason: &str,
+) -> laravel::Result<bool> {
+    let Some(run_id) = delete_active_schedule_in_tx(entry_id, site).await? else {
+        return Ok(false);
+    };
 
     if let Err(err) = WorkflowController::cancel_by_id_str(run_id.as_deref(), reason).await {
         tracing::warn!(

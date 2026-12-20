@@ -293,74 +293,153 @@ pub(crate) async fn sync_origin_entry_lineage(
         .map(str::to_owned)
         .or_else(|| after.updated_by.clone());
 
-    for loc in &localizations {
-        for (handle, prev_val, next_val) in &changed_localizable {
-            let prev_json = serde_json::to_string(prev_val).unwrap_or_else(|_| "null".to_owned());
-            let next_json = serde_json::to_string(next_val).unwrap_or_else(|_| "null".to_owned());
+    let origin_entry_id = after.id.clone();
+    let loc_targets: Vec<(String, String, String)> = localizations
+        .iter()
+        .map(|loc| (loc.id.clone(), loc.collection.clone(), loc.site.clone()))
+        .collect();
+    let changed_serialized: Vec<(String, String, String)> = changed_localizable
+        .iter()
+        .map(|(handle, prev_val, next_val)| {
+            (
+                handle.clone(),
+                serde_json::to_string(prev_val).unwrap_or_else(|_| "null".to_owned()),
+                serde_json::to_string(next_val).unwrap_or_else(|_| "null".to_owned()),
+            )
+        })
+        .collect();
 
-            let existing_row = EntryLocalizationFieldState::query()
-                .filter(EntryLocalizationFieldState::entry_id.eq(&loc.id))
-                .filter(EntryLocalizationFieldState::field_handle.eq(handle))
-                .first()
-                .await
-                .ok()
-                .flatten();
+    if let Err(err) = Box::pin(db::transaction(async move |tx| {
+        let loc_ids: Vec<&str> = loc_targets.iter().map(|(id, _, _)| id.as_str()).collect();
+        let handles: Vec<&str> = changed_serialized
+            .iter()
+            .map(|(handle, _, _)| handle.as_str())
+            .collect();
 
-            if let Some(mut row) = existing_row {
-                // Preserve the earliest unacknowledged `origin_previous_json` so repeated origin
-                // edits before review never lose the initial diff baseline. If the origin value
-                // reverts back to that baseline, clear `is_outdated` cleanly.
-                let kept_prev = if row.is_outdated {
-                    row.origin_previous_json.clone().or(Some(prev_json))
+        // Batch-load all existing localization drift rows in one query (zero N*M SELECTs),
+        // locking existing rows on PostgreSQL (`lock_for_update` is a no-op on SQLite).
+        let mut existing_by_key: HashMap<(String, String), EntryLocalizationFieldState> =
+            EntryLocalizationFieldState::query()
+                .filter(EntryLocalizationFieldState::entry_id.is_in(loc_ids))
+                .filter(EntryLocalizationFieldState::field_handle.is_in(handles))
+                .lock_for_update()
+                .get()
+                .await?
+                .into_iter()
+                .map(|row| ((row.entry_id.clone(), row.field_handle.clone()), row))
+                .collect();
+
+        for (loc_id, loc_collection, loc_site) in &loc_targets {
+            for (handle, prev_json, next_json) in &changed_serialized {
+                let maybe_row = existing_by_key.remove(&(loc_id.clone(), handle.clone()));
+                if let Some(mut row) = maybe_row {
+                    // Preserve the earliest unacknowledged `origin_previous_json` so repeated
+                    // origin edits before review never lose the initial diff baseline. If the
+                    // origin value reverts back to that baseline, clear `is_outdated` cleanly.
+                    let kept_prev = if row.is_outdated {
+                        row.origin_previous_json
+                            .clone()
+                            .or_else(|| Some(prev_json.clone()))
+                    } else {
+                        Some(prev_json.clone())
+                    };
+                    let still_outdated = kept_prev.as_deref() != Some(next_json.as_str());
+                    update!(row {
+                        origin_entry_id: origin_entry_id.clone(),
+                        collection: loc_collection.clone(),
+                        site: loc_site.clone(),
+                        is_outdated: still_outdated,
+                        origin_previous_json: kept_prev,
+                        origin_current_json: Some(next_json.clone()),
+                        origin_updated_at: now_ts,
+                        origin_updated_by: actor.clone(),
+                        acknowledged_at: if still_outdated { None } else { Some(now_ts) },
+                        acknowledged_by: None,
+                    })
+                    .await?;
                 } else {
-                    Some(prev_json)
-                };
-                let still_outdated = kept_prev.as_deref() != Some(next_json.as_str());
-                if let Err(err) = update!(row {
-                    origin_entry_id: after.id.clone(),
-                    collection: loc.collection.clone(),
-                    site: loc.site.clone(),
-                    is_outdated: still_outdated,
-                    origin_previous_json: kept_prev,
-                    origin_current_json: Some(next_json),
-                    origin_updated_at: now_ts,
-                    origin_updated_by: actor.clone(),
-                    acknowledged_at: if still_outdated { None } else { Some(now_ts) },
-                    acknowledged_by: None,
-                })
-                .await
-                {
-                    tracing::warn!(
-                        target: "stoke::multisite",
-                        entry_id = %loc.id,
-                        field = %handle,
-                        error = %err,
-                        "failed to update localization outdated state"
-                    );
+                    // Run insert inside a savepoint so a PostgreSQL concurrent-insert unique
+                    // violation on `(entry_id, field_handle)` rolls back only the savepoint
+                    // (preventing SQLSTATE 25P02) and converges via locked update.
+                    let insert_result = {
+                        let mut savepoint = tx.begin().await?;
+                        let res = savepoint
+                            .scope(async |_sp| {
+                                create!(EntryLocalizationFieldState {
+                                    entry_id: loc_id.clone(),
+                                    origin_entry_id: origin_entry_id.clone(),
+                                    collection: loc_collection.clone(),
+                                    site: loc_site.clone(),
+                                    field_handle: handle.clone(),
+                                    is_outdated: true,
+                                    origin_previous_json: Some(prev_json.clone()),
+                                    origin_current_json: Some(next_json.clone()),
+                                    origin_updated_at: now_ts,
+                                    origin_updated_by: actor.clone(),
+                                })
+                                .await
+                            })
+                            .await;
+                        match res {
+                            Ok(_) => {
+                                savepoint.commit().await?;
+                                Ok(())
+                            }
+                            Err(err) => {
+                                savepoint.rollback().await?;
+                                Err(err)
+                            }
+                        }
+                    };
+
+                    if let Err(err) = insert_result {
+                        if !db::is_unique_violation(&err) {
+                            return Err(err);
+                        }
+                        if let Some(mut row) = EntryLocalizationFieldState::query()
+                            .filter(EntryLocalizationFieldState::entry_id.eq(loc_id.as_str()))
+                            .filter(EntryLocalizationFieldState::field_handle.eq(handle.as_str()))
+                            .lock_for_update()
+                            .first()
+                            .await?
+                        {
+                            let kept_prev = if row.is_outdated {
+                                row.origin_previous_json
+                                    .clone()
+                                    .or_else(|| Some(prev_json.clone()))
+                            } else {
+                                Some(prev_json.clone())
+                            };
+                            let still_outdated = kept_prev.as_deref() != Some(next_json.as_str());
+                            update!(row {
+                                origin_entry_id: origin_entry_id.clone(),
+                                collection: loc_collection.clone(),
+                                site: loc_site.clone(),
+                                is_outdated: still_outdated,
+                                origin_previous_json: kept_prev,
+                                origin_current_json: Some(next_json.clone()),
+                                origin_updated_at: now_ts,
+                                origin_updated_by: actor.clone(),
+                                acknowledged_at: if still_outdated { None } else { Some(now_ts) },
+                                acknowledged_by: None,
+                            })
+                            .await?;
+                        }
+                    }
                 }
-            } else if let Err(err) = create!(EntryLocalizationFieldState {
-                entry_id: loc.id.clone(),
-                origin_entry_id: after.id.clone(),
-                collection: loc.collection.clone(),
-                site: loc.site.clone(),
-                field_handle: handle.clone(),
-                is_outdated: true,
-                origin_previous_json: Some(prev_json),
-                origin_current_json: Some(next_json),
-                origin_updated_at: now_ts,
-                origin_updated_by: actor.clone(),
-            })
-            .await
-            {
-                tracing::warn!(
-                    target: "stoke::multisite",
-                    entry_id = %loc.id,
-                    field = %handle,
-                    error = %err,
-                    "failed to insert localization outdated state"
-                );
             }
         }
+
+        Ok::<_, laravel::Error>(())
+    }))
+    .await
+    {
+        tracing::warn!(
+            target: "stoke::multisite",
+            origin_entry_id = %after.id,
+            error = %err,
+            "failed to sync localization outdated state transactionally"
+        );
     }
 }
 
@@ -373,22 +452,48 @@ pub(crate) async fn delete_localization_states_for_entry(entry_id: &str) {
     .await;
 }
 
-/// Counts currently outdated fields per localized entry ID for a translation cluster.
+#[derive(db::FromRow)]
+struct EntryOutdatedCountRow {
+    entry_id: String,
+    outdated_count: i64,
+}
+
+/// Counts currently outdated fields per localized entry ID for a translation cluster in a single
+/// grouped SQL query (PostgreSQL- and SQLite-compatible boolean binding; zero N+1 queries).
 pub(crate) async fn load_outdated_counts_for_entries(
     entry_ids: &[String],
 ) -> HashMap<String, usize> {
+    if entry_ids.is_empty() {
+        return HashMap::new();
+    }
+
     let mut counts: HashMap<String, usize> = HashMap::new();
-    for eid in entry_ids {
-        let count: i64 = db::query!(
-            "SELECT COUNT(*) FROM entry_localization_field_states WHERE entry_id = {eid} AND is_outdated = 1"
-        )
-        .scalar()
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(0);
-        if count > 0 {
-            counts.insert(eid.clone(), usize::try_from(count).unwrap_or(0));
+    for chunk in entry_ids.chunks(500) {
+        let Ok(rows) = db::table("entry_localization_field_states")
+            .select((
+                EntryLocalizationFieldState::entry_id,
+                EntryLocalizationFieldState::id
+                    .count()
+                    .alias("outdated_count"),
+            ))
+            .filter(
+                EntryLocalizationFieldState::entry_id.is_in(chunk.iter().map(String::as_str)),
+            )
+            .filter(EntryLocalizationFieldState::is_outdated.eq(true))
+            .group_by([EntryLocalizationFieldState::entry_id])
+            .get::<EntryOutdatedCountRow>()
+            .await
+        else {
+            continue;
+        };
+
+        for row in rows {
+            if row.outdated_count > 0 {
+                counts.insert(
+                    row.entry_id,
+                    usize::try_from(row.outdated_count).unwrap_or(0),
+                );
+            }
         }
     }
     counts

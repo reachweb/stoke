@@ -658,12 +658,7 @@ async fn build_shared_nav(config: &StokeConfig, active_site: &str) -> SharedNav 
         .filter(|(site, _)| site == active_site)
         .count();
 
-    let assets_count = state
-        .media_service
-        .list_folder("", true)
-        .await
-        .map(|list| list.len())
-        .unwrap_or(0);
+    let assets_count = state.assets_count_cached().await;
 
     SharedNav {
         collections,

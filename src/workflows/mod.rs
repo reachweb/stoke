@@ -14,4 +14,5 @@ pub use editorial_approval::{
 };
 pub use scheduled_publish::{
     ScheduledPublishOutcome, ScheduledPublishWorkflow, cancel_active_schedule_for_entry,
+    delete_active_schedule_in_tx,
 };

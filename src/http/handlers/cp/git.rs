@@ -7,7 +7,7 @@
 //! - `POST /cp/git/commit` — Hardened non-interactive commit of selected allowlisted flat files
 //!   attributed to the authenticated editor (`Name <email>`)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -191,26 +191,49 @@ fn project_commits(records: Vec<CommitRecord>) -> Vec<GitCommitRowDto> {
         .collect()
 }
 
+/// Maximum recent MCP audit rows inspected when attributing changed Git files.
+const MAX_MCP_ACTOR_AUDIT_ROWS: u64 = 250;
+
 /// Builds a map of relative file path -> MCP actor label for recently MCP-modified files
 /// so `Git/Index.tsx` can display the signature AI Violet `MCP` badge (`frame:up1fxjped7`).
 async fn load_recent_mcp_file_actors() -> HashMap<String, String> {
     let Ok(logs) = AuditLog::query()
         .filter(AuditLog::actor_type.eq("mcp_agent"))
         .filter(AuditLog::outcome.eq("ok"))
+        .filter(AuditLog::target_path.is_not_null())
+        .order_by(AuditLog::id.desc())
+        .limit(MAX_MCP_ACTOR_AUDIT_ROWS)
         .get()
         .await
     else {
         return HashMap::new();
     };
 
-    // Build token_id -> token name map for friendly labels (e.g. `editorial-bot`).
-    let token_names: HashMap<String, String> = McpToken::query()
-        .get()
-        .await
-        .unwrap_or_default()
+    // Resolve ONLY the `mcp_tokens` rows actually referenced by these bounded audit rows.
+    let referenced_token_ids: Vec<i64> = logs
+        .iter()
+        .filter_map(|log| {
+            log.actor_id
+                .as_deref()
+                .and_then(|raw| raw.trim().strip_prefix("mcp_token:"))
+                .and_then(|id| id.trim().parse::<i64>().ok())
+        })
+        .collect::<HashSet<i64>>()
         .into_iter()
-        .map(|t| (format!("mcp_token:{}", t.id), t.name))
         .collect();
+
+    let token_names: HashMap<String, String> = if referenced_token_ids.is_empty() {
+        HashMap::new()
+    } else {
+        McpToken::query()
+            .filter(McpToken::id.is_in(referenced_token_ids))
+            .get()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| (format!("mcp_token:{}", t.id), t.name))
+            .collect()
+    };
 
     let mut latest_by_path: HashMap<String, (chrono::DateTime<Utc>, String)> = HashMap::new();
     for log in logs {
@@ -231,7 +254,7 @@ async fn load_recent_mcp_file_actors() -> HashMap<String, String> {
             None => "MCP".to_owned(),
         };
         match latest_by_path.get(&norm) {
-            Some((prev_ts, _)) if *prev_ts > ts => {}
+            Some((prev_ts, _)) if *prev_ts >= ts => {}
             _ => {
                 latest_by_path.insert(norm, (ts, actor_label));
             }

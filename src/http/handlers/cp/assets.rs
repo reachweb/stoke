@@ -1256,11 +1256,13 @@ pub async fn index(
     };
 
     let graph = state.content_store.load();
+    let count_epoch = state.assets_count_epoch();
     let raw_items = state
         .media_service
         .list_folder("", true)
         .await
         .map_err(|err| io::Error::other(format!("failed to list assets: {err}")))?;
+    state.set_assets_count_cache_if_epoch(raw_items.len(), count_epoch);
 
     let all_assets: Vec<AssetItemDto> = raw_items
         .iter()
@@ -1599,7 +1601,10 @@ pub async fn upload(
         .upload(&target_rel_path, bytes, declared_mime)
         .await
     {
-        Ok(item) => item,
+        Ok(item) => {
+            state.invalidate_assets_count_cache();
+            item
+        }
         Err(err) => {
             let (status, message, code) = map_media_error_to_http(err);
             return Ok(json_no_store(
@@ -1970,6 +1975,7 @@ pub async fn destroy(
             }),
         ));
     }
+    state.invalidate_assets_count_cache();
 
     record_cp_audit(
         &user,

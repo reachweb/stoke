@@ -115,6 +115,7 @@ pub fn cp_routes(route: &mut Router, cp_prefix: &str) {
                     cp_workflows::submit_for_review,
                 );
                 route.post("/reviews/{id}/decide", cp_workflows::decide_review);
+                route.post("/workflows/{run_id}/retry", cp_workflows::retry_run);
 
                 // Collections, Entry Editor & Structured Trees (`T4.5`, `T4.6`, `T4.7`, `T4.9`).
                 route.get("/collections/{handle}", cp_entries::index);

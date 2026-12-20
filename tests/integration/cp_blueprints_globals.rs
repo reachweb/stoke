@@ -733,3 +733,123 @@ async fn globals_editor_and_settings_validate_save_reload_and_enforce_rbac() -> 
     })
     .await
 }
+
+#[laravel::test]
+async fn settings_counts_only_active_mcp_tokens_and_eager_loads_user_roles() -> laravel::Result<()>
+{
+    use std::sync::{Arc, Mutex};
+
+    let dir = build_workspace();
+    let app = app_for_workspace(&dir);
+
+    app.scope(async || {
+        let admin = create_admin().await?;
+        let editor_role = create!(Role {
+            handle: "editor",
+            title: "Managing Editor",
+            permissions: json!(["entries.*"]),
+        })
+        .await?;
+
+        // Seed 6 additional users with roles to confirm eager loading (zero N+1 queries).
+        for i in 0..6 {
+            let user = create!(User {
+                name: format!("Editor {i}"),
+                email: format!("editor{i}@fieldnotes.dev"),
+                password: "password-secret-123",
+            })
+            .await?;
+            let uid = user.id;
+            let rid = editor_role.id;
+            db::query!("INSERT INTO user_roles (user_id, role_id) VALUES ({uid}, {rid})")
+                .insert()
+                .await?;
+        }
+
+        // Seed 4 MCP tokens: 1 non-expiring active, 1 future-expiring active, 1 revoked, 1 expired.
+        let now_utc = chrono::Utc::now();
+        let future_ts = app::compat::workflow::chrono_to_jiff(now_utc + chrono::Duration::days(30))?;
+        let past_ts = app::compat::workflow::chrono_to_jiff(now_utc - chrono::Duration::days(1))?;
+
+        create!(app::models::McpToken {
+            user_id: Some(admin.id),
+            name: "Active Forever",
+            token_hash: "hash-active-forever",
+            token_prefix: "stk_act1",
+            scopes: json!(["mcp:read"]),
+        })
+        .await?;
+        create!(app::models::McpToken {
+            user_id: Some(admin.id),
+            name: "Active Future",
+            token_hash: "hash-active-future",
+            token_prefix: "stk_act2",
+            scopes: json!(["mcp:read"]),
+            expires_at: Some(future_ts),
+        })
+        .await?;
+        create!(app::models::McpToken {
+            user_id: Some(admin.id),
+            name: "Revoked Token",
+            token_hash: "hash-revoked",
+            token_prefix: "stk_rev1",
+            scopes: json!(["mcp:read"]),
+            revoked_at: Some(past_ts),
+        })
+        .await?;
+        create!(app::models::McpToken {
+            user_id: Some(admin.id),
+            name: "Expired Token",
+            token_hash: "hash-expired",
+            token_prefix: "stk_exp1",
+            scopes: json!(["mcp:read"]),
+            expires_at: Some(past_ts),
+        })
+        .await?;
+
+        let executed_sql: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sql_log = Arc::clone(&executed_sql);
+        db::listen(move |info| {
+            sql_log.lock().unwrap().push(info.sql.clone());
+        });
+
+        let resp = app
+            .get("/cp/settings")
+            .header("Accept", "application/json")
+            .acting_as(&admin)
+            .await;
+        resp.assert_ok();
+        let body: Value = resp.json();
+
+        assert_eq!(
+            body["mcp"]["activeTokenCount"], 2,
+            "activeTokenCount must exclude revoked and expired tokens"
+        );
+        let users = body["users"].as_array().expect("users array");
+        assert_eq!(users.len(), 7);
+        let editors_with_role = users
+            .iter()
+            .filter(|u| {
+                u["roles"]
+                    .as_array()
+                    .is_some_and(|r| r.iter().any(|t| t == "Managing Editor"))
+            })
+            .count();
+        assert_eq!(editors_with_role, 6);
+
+        let role_queries: Vec<String> = executed_sql
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|q| q.contains("user_roles"))
+            .cloned()
+            .collect();
+        assert!(
+            role_queries.len() <= 2,
+            "User roles on /cp/settings must be eager-loaded (no N+1 per user): {role_queries:#?}"
+        );
+
+        Ok(())
+    })
+    .await
+}

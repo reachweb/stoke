@@ -3,6 +3,7 @@ use std::fs::File;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -692,6 +693,10 @@ pub struct AppState {
     pub git_service: Arc<GitService>,
     /// Short-TTL cached Git sidebar summary so every CP navigation stays sub-millisecond.
     git_summary_cache: Arc<RwLock<Option<(Instant, GitSummary)>>>,
+    /// Cached recursive asset count for CP sidebar & settings (invalidated on asset mutations).
+    assets_count_cache: Arc<RwLock<Option<(Instant, usize)>>>,
+    /// Monotonic invalidation epoch preventing in-flight directory scans from writing stale counts.
+    assets_count_epoch: Arc<AtomicU64>,
     /// Lazily initialized, auto-synced SQLite FTS5 search index backing `/cp/api/search`.
     search_index: Arc<OnceCell<Arc<SqliteFts5Search>>>,
 }
@@ -801,6 +806,8 @@ impl AppState {
         let html_cache = Arc::new(StaticHtmlCache::from_config(&config.cache));
         let git_service = Arc::new(GitService::new(root_dir.clone()));
         let git_summary_cache = Arc::new(RwLock::new(None));
+        let assets_count_cache = Arc::new(RwLock::new(None));
+        let assets_count_epoch = Arc::new(AtomicU64::new(0));
         let search_index = Arc::new(OnceCell::new());
 
         Ok(Self {
@@ -819,6 +826,8 @@ impl AppState {
             html_cache,
             git_service,
             git_summary_cache,
+            assets_count_cache,
+            assets_count_epoch,
             search_index,
         })
     }
@@ -905,6 +914,59 @@ impl AppState {
     /// Invalidates the cached [`GitSummary`] after commits or flat-file mutations.
     pub fn invalidate_git_summary_cache(&self) {
         if let Ok(mut guard) = self.git_summary_cache.write() {
+            *guard = None;
+        }
+    }
+
+    /// Returns the current asset-count invalidation epoch so callers performing an explicit full
+    /// listing can safely populate the cache via [`Self::set_assets_count_cache_if_epoch`].
+    #[must_use]
+    pub fn assets_count_epoch(&self) -> u64 {
+        self.assets_count_epoch.load(Ordering::Acquire)
+    }
+
+    /// Returns a cached recursive asset count for fast CP sidebar and settings rendering,
+    /// avoiding a recursive filesystem traversal on every `/cp/*` request.
+    ///
+    /// Cache entries expire after 30 seconds (catching external disk changes) and are invalidated
+    /// immediately on asset upload, deletion, move, or rename via
+    /// [`Self::invalidate_assets_count_cache`]. Uses [`Self::assets_count_epoch`] so an in-flight
+    /// directory scan cannot overwrite a concurrent invalidation with a stale count.
+    pub async fn assets_count_cached(&self) -> usize {
+        const ASSETS_COUNT_CACHE_TTL: Duration = Duration::from_secs(30);
+        let now = Instant::now();
+        if let Ok(guard) = self.assets_count_cache.read()
+            && let Some((cached_at, count)) = *guard
+            && now.saturating_duration_since(cached_at) < ASSETS_COUNT_CACHE_TTL
+        {
+            return count;
+        }
+
+        let epoch_before = self.assets_count_epoch();
+        let count = self
+            .media_service
+            .list_folder("", true)
+            .await
+            .map(|items| items.len())
+            .unwrap_or(0);
+        self.set_assets_count_cache_if_epoch(count, epoch_before);
+        count
+    }
+
+    /// Updates the cached recursive asset count only if no invalidation occurred since
+    /// `expected_epoch` was observed (preventing stale cache poisoning from concurrent writes).
+    pub fn set_assets_count_cache_if_epoch(&self, count: usize, expected_epoch: u64) {
+        if let Ok(mut guard) = self.assets_count_cache.write()
+            && self.assets_count_epoch.load(Ordering::Acquire) == expected_epoch
+        {
+            *guard = Some((Instant::now(), count));
+        }
+    }
+
+    /// Invalidates the cached recursive asset count after upload, delete, move, or rename.
+    pub fn invalidate_assets_count_cache(&self) {
+        if let Ok(mut guard) = self.assets_count_cache.write() {
+            self.assets_count_epoch.fetch_add(1, Ordering::AcqRel);
             *guard = None;
         }
     }
@@ -1044,5 +1106,35 @@ mod tests {
         local_cfg.app.key = None;
         let ephemeral = resolve_media_signing_key_from_config(&local_cfg, &empty_env).unwrap();
         assert_eq!(ephemeral.len(), 32);
+    }
+
+    #[tokio::test]
+    async fn assets_count_cache_epoch_rejects_stale_write_after_invalidation() {
+        let dir = TempDir::new().unwrap();
+        let asset_root = dir.path().join("storage/app/public/assets");
+        fs::create_dir_all(&asset_root).unwrap();
+
+        let state = AppState::with_root(dir.path(), "Stoke");
+        // Capture epoch before a simulated slow listing, then simulate a concurrent upload/delete
+        // invalidating the cache while the slow listing was in flight.
+        let stale_epoch = state.assets_count_epoch();
+        state.invalidate_assets_count_cache();
+        assert_ne!(state.assets_count_epoch(), stale_epoch);
+
+        // Stale writer attempting to store `99` under the pre-invalidation epoch MUST be rejected.
+        state.set_assets_count_cache_if_epoch(99, stale_epoch);
+        assert_eq!(
+            state.assets_count_cached().await,
+            0,
+            "stale epoch write must not poison assets_count_cache"
+        );
+
+        // A fresh write matching the current epoch succeeds until invalidated again.
+        let current_epoch = state.assets_count_epoch();
+        state.set_assets_count_cache_if_epoch(7, current_epoch);
+        assert_eq!(state.assets_count_cached().await, 7);
+
+        state.invalidate_assets_count_cache();
+        assert_eq!(state.assets_count_cached().await, 0);
     }
 }
