@@ -577,6 +577,8 @@ async fn static_exporter_copies_public_vite_bundle_ignores_hot_and_excludes_cp_v
         "console.log('cp');",
     );
     write_file(root, "public/fonts/custom.woff2", "fake-woff2-bytes");
+    // Colliding regular file at `/about` must NOT abort export over CMS `dist/about/index.html`.
+    write_file(root, "public/about", "conflicting regular file");
 
     let config =
         stoke_core::config::StokeConfig::load_from_file_or_default(root.join("config/stoke.yaml"))
@@ -615,6 +617,15 @@ async fn static_exporter_copies_public_vite_bundle_ignores_hot_and_excludes_cp_v
     assert!(dist.join("build/assets/site-starter.js").is_file());
     assert!(dist.join("favicon.svg").is_file());
     assert!(dist.join("fonts/custom.woff2").is_file());
+    assert!(dist.join("about/index.html").is_file());
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("public/about")),
+        "expected collision warning for public/about, got: {:#?}",
+        report.warnings
+    );
 
     // Dev hot file, manifest metadata, and CP vendor assets MUST NOT leak into `dist/`.
     assert!(!dist.join("hot").exists());

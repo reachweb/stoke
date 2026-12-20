@@ -960,11 +960,11 @@ const STARTER_PACKAGE_JSON: &str = r#"{
     "@tailwindcss/vite": "^4.3.5",
     "laravel-vite-plugin": "^3.2.1",
     "tailwindcss": "^4.3.5",
-    "vite": "npm:@voidzero-dev/vite-plus-core@latest",
+    "vite": "npm:@voidzero-dev/vite-plus-core@^8.4.4001",
     "vite-plus": "^1.11.1"
   },
   "overrides": {
-    "vite": "npm:@voidzero-dev/vite-plus-core@latest"
+    "vite": "npm:@voidzero-dev/vite-plus-core@^8.4.4001"
   }
 }
 "#;

@@ -237,6 +237,9 @@ impl DevCommand {
 
         let mut log_tasks: Vec<JoinHandle<()>> = Vec::new();
         let mut aux_children: Vec<(&'static str, Child)> = Vec::new();
+        let hot_file_path = workspace_root.join("public/hot");
+        let pre_existing_hot = hot_file_path.exists();
+        let mut spawned_frontend = false;
 
         // 1. Spawn `stoke serve --host <host> --port <port>`.
         console.info(format!(
@@ -252,6 +255,7 @@ impl DevCommand {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        configure_child_process_group(&mut serve_cmd);
         let mut serve_child = match serve_cmd.spawn() {
             Ok(child) => child,
             Err(err) => {
@@ -271,6 +275,7 @@ impl DevCommand {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
+            configure_child_process_group(&mut reverb_cmd);
             match reverb_cmd.spawn() {
                 Ok(mut child) => {
                     attach_prefixed_logs(&mut child, "reverb", &mut log_tasks);
@@ -301,8 +306,10 @@ impl DevCommand {
                         .stdout(Stdio::piped())
                         .stderr(Stdio::piped())
                         .kill_on_drop(true);
+                    configure_child_process_group(&mut fe_cmd);
                     match fe_cmd.spawn() {
                         Ok(mut child) => {
+                            spawned_frontend = true;
                             attach_prefixed_logs(&mut child, runner.label, &mut log_tasks);
                             aux_children.push((runner.label, child));
                         }
@@ -321,10 +328,10 @@ impl DevCommand {
             }
         }
 
-        // 4. Wait for Ctrl-C or `stoke serve` termination, then shut down sibling processes cleanly.
+        // 4. Wait for SIGINT/SIGTERM or `stoke serve` termination, then shut down sibling processes cleanly.
         let exit_code = tokio::select! {
-            ctrl = tokio::signal::ctrl_c() => {
-                if let Err(err) = ctrl {
+            signal_result = wait_for_shutdown_signal() => {
+                if let Err(err) = signal_result {
                     console.warn(format!("Signal handler error: {err}"));
                 } else {
                     console.info("Shutting down Stoke dev processes...");
@@ -349,6 +356,9 @@ impl DevCommand {
         shutdown_child(&mut serve_child).await;
         for (_, child) in &mut aux_children {
             shutdown_child(child).await;
+        }
+        if spawned_frontend && !pre_existing_hot {
+            remove_stale_hot_file(&hot_file_path);
         }
         for handle in log_tasks {
             handle.abort();
@@ -387,20 +397,85 @@ where
     })
 }
 
+fn configure_child_process_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        // Put each supervised child (and any wrapper grandchildren such as `npm run dev` -> `vp dev`)
+        // in its own process group so graceful SIGTERM and fallback SIGKILL reach the entire tree.
+        cmd.process_group(0);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = cmd;
+    }
+}
+
+async fn wait_for_shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate())?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => res,
+            _ = sigterm.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await
+    }
+}
+
+#[cfg(unix)]
+fn signal_child_process_group(child: &Child, sig: i32) {
+    let Some(pid) = child.id() else {
+        return;
+    };
+    let Ok(pgid) = i32::try_from(pid) else {
+        return;
+    };
+    // Strictly require positive PGID so `-pgid` can never target 0 (self group) or -1 (all procs).
+    if pgid <= 0 {
+        return;
+    }
+    // SAFETY: `kill(-pgid, sig)` signals the dedicated process group created via `process_group(0)`.
+    unsafe {
+        let _ = libc::kill(-pgid, sig);
+    }
+}
+
 async fn shutdown_child(child: &mut Child) {
     if child.try_wait().ok().flatten().is_some() {
         return;
     }
-    // Give processes that already received foreground SIGINT a brief grace window to clean up
-    // `public/hot` before force-terminating.
+
+    // Deliver graceful termination to the child process group first so `laravel-vite-plugin`
+    // can clean up `public/hot` and sibling servers can close cleanly before force-killing.
+    #[cfg(unix)]
+    signal_child_process_group(child, libc::SIGTERM);
+
     if tokio::time::timeout(Duration::from_secs(2), child.wait())
         .await
         .is_ok()
     {
         return;
     }
+
+    #[cfg(unix)]
+    signal_child_process_group(child, libc::SIGKILL);
+
     let _ = child.kill().await;
     let _ = child.wait().await;
+}
+
+/// Removes a stale `public/hot` file left behind after a force-killed frontend dev server.
+/// Strictly refuses to touch symlinks or directories.
+fn remove_stale_hot_file(hot_path: &Path) {
+    if let Ok(meta) = std::fs::symlink_metadata(hot_path)
+        && meta.file_type().is_file()
+    {
+        let _ = std::fs::remove_file(hot_path);
+    }
 }
 
 #[cfg(test)]
@@ -453,5 +528,51 @@ mod tests {
         let vp = resolve_frontend_runner(dir.path(), FrontendPm::Auto).unwrap();
         assert_eq!(vp.program, local_vp);
         assert_eq!(vp.args, vec!["dev"]);
+    }
+
+    #[test]
+    fn remove_stale_hot_file_deletes_regular_file_and_ignores_symlinks() {
+        let dir = TempDir::new().unwrap();
+        let hot = dir.path().join("hot");
+        fs::write(&hot, "http://127.0.0.1:5173\n").unwrap();
+        remove_stale_hot_file(&hot);
+        assert!(!hot.exists(), "regular stale hot file should be removed");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let target = dir.path().join("important.txt");
+            fs::write(&target, "keep").unwrap();
+            let sym_hot = dir.path().join("sym-hot");
+            symlink(&target, &sym_hot).unwrap();
+            remove_stale_hot_file(&sym_hot);
+            assert!(
+                fs::symlink_metadata(&sym_hot).is_ok(),
+                "symlinked hot file must not be removed"
+            );
+            assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_child_sends_sigterm_to_process_group_promptly() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "trap 'exit 0' TERM; sleep 30 & wait $!"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        configure_child_process_group(&mut cmd);
+        let mut child = cmd.spawn().expect("spawn test shell");
+
+        // Give the shell a brief moment to install its TERM trap.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let started = std::time::Instant::now();
+        shutdown_child(&mut child).await;
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "shutdown_child should terminate via SIGTERM before the 2s SIGKILL fallback"
+        );
     }
 }

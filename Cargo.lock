@@ -6691,6 +6691,7 @@ dependencies = [
  "image",
  "indexmap",
  "laravel-rust",
+ "libc",
  "minijinja",
  "regex",
  "reqwest",

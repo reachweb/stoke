@@ -1165,6 +1165,12 @@ fn copy_public_dir_recursive(
             continue;
         }
         if meta.file_type().is_dir() {
+            if written_files.contains(&rel_posix) {
+                warnings.push(format!(
+                    "Skipped public/{rel_posix}/ directory because static export already wrote a file at that path."
+                ));
+                continue;
+            }
             if let Ok(canon_child) = fs::canonicalize(&path)
                 && (canon_child == canonical_out_dir || canon_child.starts_with(canonical_out_dir))
             {
@@ -1181,11 +1187,20 @@ fn copy_public_dir_recursive(
                 warnings,
             )?;
         } else if meta.file_type().is_file() {
-            // Never overwrite a CMS route, SEO feed, or pre-rendered derivative already written.
+            // Never overwrite a CMS route, SEO feed, pre-rendered derivative, or clean-URL directory.
             if written_files.contains(&rel_posix) {
                 continue;
             }
             let safe_dest = resolve_export_safe_path(canonical_out_dir, &rel_posix)?;
+            let dir_prefix = format!("{rel_posix}/");
+            if safe_dest.as_path().is_dir()
+                || written_files.iter().any(|p| p.starts_with(&dir_prefix))
+            {
+                warnings.push(format!(
+                    "Skipped public/{rel_posix} because static export already wrote a directory at that path."
+                ));
+                continue;
+            }
             let bytes = fs::read(&path).map_err(|source| StaticExportError::Io {
                 path: path.clone(),
                 source,

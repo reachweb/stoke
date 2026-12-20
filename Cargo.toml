@@ -220,6 +220,9 @@ stoke-media.workspace = true
 stoke-mcp.workspace = true
 stoke-git.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 criterion = { version = "0.8", features = ["async_tokio", "html_reports"] }
 image.workspace = true

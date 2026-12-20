@@ -13,7 +13,8 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::SystemTime;
 
 use laravel::http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderValue, X_CONTENT_TYPE_OPTIONS};
 use laravel::http::{IntoResponse, Response, StatusCode};
@@ -47,8 +48,18 @@ struct ViteManifestEntry {
     imports: Vec<String>,
 }
 
+#[derive(Debug, Clone)]
+struct CachedOnDiskCpManifest {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    len: u64,
+    version_hash: String,
+    entries: Arc<BTreeMap<String, ViteManifestEntry>>,
+}
+
 static PARSED_MANIFEST: OnceLock<Option<BTreeMap<String, ViteManifestEntry>>> = OnceLock::new();
 static MANIFEST_HASH: OnceLock<Option<String>> = OnceLock::new();
+static ON_DISK_MANIFEST_CACHE: RwLock<Option<CachedOnDiskCpManifest>> = RwLock::new(None);
 
 fn parsed_embedded_manifest() -> Option<&'static BTreeMap<String, ViteManifestEntry>> {
     PARSED_MANIFEST
@@ -94,20 +105,44 @@ fn resolve_on_disk_cp_manifest_path(base_path: &Path) -> Option<PathBuf> {
     None
 }
 
-fn read_on_disk_cp_manifest_str(base_path: &Path) -> Option<String> {
+fn load_on_disk_cp_manifest(base_path: &Path) -> Option<CachedOnDiskCpManifest> {
     let path = resolve_on_disk_cp_manifest_path(base_path)?;
     let meta = fs::symlink_metadata(&path).ok()?;
     if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > MAX_CP_MANIFEST_BYTES {
         return None;
     }
-    fs::read_to_string(&path).ok()
+    let modified = meta.modified().ok();
+    let len = meta.len();
+
+    if let Ok(guard) = ON_DISK_MANIFEST_CACHE.read()
+        && let Some(cached) = guard.as_ref()
+        && cached.path == path
+        && cached.modified == modified
+        && cached.len == len
+    {
+        return Some(cached.clone());
+    }
+
+    let raw = fs::read_to_string(&path).ok()?;
+    let parsed: BTreeMap<String, ViteManifestEntry> = serde_json::from_str(&raw).ok()?;
+    let entry = CachedOnDiskCpManifest {
+        path,
+        modified,
+        len,
+        version_hash: hash_manifest_str(&raw),
+        entries: Arc::new(parsed),
+    };
+    if let Ok(mut guard) = ON_DISK_MANIFEST_CACHE.write() {
+        *guard = Some(entry.clone());
+    }
+    Some(entry)
 }
 
 /// Resolves the Inertia asset version hash for the isolated Control Panel build.
 ///
-/// Checks local CP HMR first (in `local` env), then on-disk `public/vendor/stoke-cp/*manifest.json`,
-/// and finally falls back to the embedded CP manifest hash. Completely ignores the user's site
-/// `public/hot` and `public/build/manifest.json`.
+/// Checks local CP HMR first (in `local` env), then on-disk `public/vendor/stoke-cp/*manifest.json`
+/// (mtime/size cached), and finally falls back to the embedded CP manifest hash. Completely ignores
+/// the user's site `public/hot` and `public/build/manifest.json`.
 #[must_use]
 pub fn cp_manifest_version(base_path: &Path, is_local_env: bool) -> Option<String> {
     if is_local_env {
@@ -117,8 +152,8 @@ pub fn cp_manifest_version(base_path: &Path, is_local_env: bool) -> Option<Strin
         }
     }
 
-    if let Some(raw) = read_on_disk_cp_manifest_str(base_path) {
-        return Some(hash_manifest_str(&raw));
+    if let Some(cached) = load_on_disk_cp_manifest(base_path) {
+        return Some(cached.version_hash);
     }
 
     manifest_hash().map(str::to_owned)
@@ -126,7 +161,7 @@ pub fn cp_manifest_version(base_path: &Path, is_local_env: bool) -> Option<Strin
 
 /// Renders CSP-nonce-aligned Vite tags for the Control Panel from:
 /// 1. Local CP Vite HMR (`public/vendor/stoke-cp/hot` when `is_local_env == true`)
-/// 2. On-disk CP manifest (`public/vendor/stoke-cp/.vite/manifest.json` or `manifest.json`)
+/// 2. On-disk CP manifest (`public/vendor/stoke-cp/.vite/manifest.json` or `manifest.json`, cached)
 /// 3. Embedded CP manifest compiled into the `stoke` binary
 ///
 /// Completely isolated from the public site's `public/hot` and `public/build/`.
@@ -144,9 +179,8 @@ pub fn render_cp_vite_tags(
         }
     }
 
-    if let Some(raw) = read_on_disk_cp_manifest_str(base_path)
-        && let Ok(manifest) = serde_json::from_str::<BTreeMap<String, ViteManifestEntry>>(&raw)
-        && let Some(html) = render_vite_tags_from_manifest(&manifest, entries, nonce)
+    if let Some(cached) = load_on_disk_cp_manifest(base_path)
+        && let Some(html) = render_vite_tags_from_manifest(&cached.entries, entries, nonce)
     {
         return Some(html);
     }
@@ -577,5 +611,52 @@ mod tests {
         assert!(
             html.contains(r#"<script type="module" src="/vendor/stoke-cp/assets/app-456.js"></script>"#)
         );
+    }
+
+    #[test]
+    fn on_disk_cp_manifest_cache_refreshes_on_rebuild() {
+        let dir = TempDir::new().unwrap();
+        let cp_dir = dir.path().join("public/vendor/stoke-cp");
+        fs::create_dir_all(&cp_dir).unwrap();
+        let manifest_path = cp_dir.join("manifest.json");
+        fs::write(
+            &manifest_path,
+            r#"{
+                "resources/css/app.css": { "file": "assets/cp-v1.css", "isEntry": true },
+                "resources/js/app.tsx": { "file": "assets/cp-v1.js", "isEntry": true }
+            }"#,
+        )
+        .unwrap();
+
+        let v1 = cp_manifest_version(dir.path(), false).expect("v1 version");
+        let html1 = render_cp_vite_tags(
+            dir.path(),
+            false,
+            &["resources/css/app.css", "resources/js/app.tsx"],
+            None,
+        )
+        .expect("v1 tags");
+        assert!(html1.contains("/vendor/stoke-cp/assets/cp-v1.css"));
+
+        // Overwrite with a different-length manifest to confirm cache refresh.
+        fs::write(
+            &manifest_path,
+            r#"{
+                "resources/css/app.css": { "file": "assets/cp-v2-rebuilt.css", "isEntry": true },
+                "resources/js/app.tsx": { "file": "assets/cp-v2-rebuilt.js", "isEntry": true }
+            }"#,
+        )
+        .unwrap();
+
+        let v2 = cp_manifest_version(dir.path(), false).expect("v2 version");
+        assert_ne!(v1, v2);
+        let html2 = render_cp_vite_tags(
+            dir.path(),
+            false,
+            &["resources/css/app.css", "resources/js/app.tsx"],
+            None,
+        )
+        .expect("v2 tags");
+        assert!(html2.contains("/vendor/stoke-cp/assets/cp-v2-rebuilt.css"));
     }
 }

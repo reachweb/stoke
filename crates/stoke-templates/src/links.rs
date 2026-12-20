@@ -889,64 +889,7 @@ impl TokenSink for HtmlLinkSink {
                             "alt" => {
                                 has_alt = true;
                             }
-                            "link" => {
-                    let mut is_static_asset = false;
-                    let mut href: Option<String> = None;
-                    for attr in &tag.attrs {
-                        match &*attr.name.local {
-                            "rel" => {
-                                let lower = attr.value.to_ascii_lowercase();
-                                if lower.split_whitespace().any(|tok| {
-                                    matches!(
-                                        tok,
-                                        "stylesheet" | "icon" | "apple-touch-icon" | "modulepreload"
-                                    )
-                                }) {
-                                    is_static_asset = true;
-                                }
-                            }
-                            "href" if href.is_none() => {
-                                let val = attr.value.trim();
-                                if !val.is_empty() {
-                                    href = Some(val.to_owned());
-                                }
-                            }
                             _ => {}
-                        }
-                    }
-                    if is_static_asset && let Some(url) = href {
-                        self.extracted
-                            .borrow_mut()
-                            .public_assets
-                            .push(HtmlPublicAssetTag { tag: "link", url });
-                    }
-                }
-                "style" | "xmp" | "iframe" | "noembed" | "noframes" => {
-                    return TokenSinkResult::RawData(html5ever::tokenizer::states::RawKind::Rawtext);
-                }
-                "textarea" | "title" => {
-                    return TokenSinkResult::RawData(html5ever::tokenizer::states::RawKind::Rcdata);
-                }
-                "script" => {
-                    for attr in &tag.attrs {
-                        if &*attr.name.local == "src" {
-                            let val = attr.value.trim();
-                            if !val.is_empty() {
-                                self.extracted.borrow_mut().public_assets.push(
-                                    HtmlPublicAssetTag {
-                                        tag: "script",
-                                        url: val.to_owned(),
-                                    },
-                                );
-                            }
-                            break;
-                        }
-                    }
-                    return TokenSinkResult::RawData(
-                        html5ever::tokenizer::states::RawKind::ScriptData,
-                    );
-                }
-                _ => {}
                         }
                     }
                     self.extracted
@@ -1768,5 +1711,33 @@ sites:
             resolve_internal_img_src("https://cdn.other.com/external.jpg", Some(&origin)),
             None
         );
+    }
+
+    #[test]
+    fn img_with_style_or_title_attributes_does_not_swallow_following_links_or_images() {
+        let html = r#"<!doctype html>
+<html>
+<head>
+  <link rel="stylesheet" href="/build/assets/site.css">
+  <script type="module" src="/build/assets/site.js"></script>
+</head>
+<body>
+  <img src="/img/hero/cover.jpg" alt="Cover" style="aspect-ratio: 16/9" title="Hero Cover">
+  <a href="/broken-after-styled-img">Broken Link</a>
+  <img src="/favicon.svg" title="No Alt Icon">
+</body>
+</html>"#;
+
+        let extracted = extract_html_links_and_images(html);
+        assert_eq!(extracted.links, vec!["/broken-after-styled-img".to_owned()]);
+        assert_eq!(extracted.images.len(), 2);
+        assert_eq!(
+            extracted.images[0].src.as_deref(),
+            Some("/img/hero/cover.jpg")
+        );
+        assert!(extracted.images[0].has_alt);
+        assert_eq!(extracted.images[1].src.as_deref(), Some("/favicon.svg"));
+        assert!(!extracted.images[1].has_alt);
+        assert_eq!(extracted.public_assets.len(), 2);
     }
 }

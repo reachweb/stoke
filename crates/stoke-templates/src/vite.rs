@@ -315,19 +315,37 @@ pub fn resolve_public_asset_url(raw: &str) -> Result<String, String> {
 
 /// Checks whether a root-relative URI path (e.g., `"/build/assets/site.css"` or `"/favicon.svg"`)
 /// resolves safely to a regular file inside `public_dir`, rejecting traversal, symlink escapes,
-/// `public/hot`, and isolated Control Panel paths (`public/vendor/stoke-cp/*`).
+/// `public/hot`, `public/build/manifest.json`, dotfiles, and isolated Control Panel paths
+/// (`public/vendor/stoke-cp/*`). Percent-encoded segments (such as spaces from `asset()`) are
+/// decoded before containment checks.
 #[must_use]
 pub fn public_static_file_exists(public_dir: &Path, uri_path: &str) -> bool {
     if !public_dir.is_dir() {
         return false;
     }
-    let rel = uri_path.trim().trim_start_matches('/');
-    if rel.is_empty() || rel == "hot" || rel == "vendor/stoke-cp" || rel.starts_with("vendor/stoke-cp/")
+    let trimmed = uri_path.trim();
+    let without_frag = trimmed.split_once('#').map_or(trimmed, |(p, _)| p);
+    let path_only = without_frag.split_once('?').map_or(without_frag, |(p, _)| p);
+    let Some(decoded) = percent_decode_utf8(path_only) else {
+        return false;
+    };
+    if decoded.contains('\0') || decoded.contains('\\') || decoded.chars().any(char::is_control) {
+        return false;
+    }
+    let rel = decoded.trim_start_matches('/');
+    if rel.is_empty()
+        || rel == "hot"
+        || rel == "build/manifest.json"
+        || rel == "vendor/stoke-cp"
+        || rel.starts_with("vendor/stoke-cp/")
     {
         return false;
     }
-    // Reject hidden dotfiles/directories (such as `.vite/manifest.json` or `.htaccess`).
-    if rel.split('/').any(|seg| seg.is_empty() || seg.starts_with('.')) {
+    // Reject traversal segments and hidden dotfiles/directories (e.g., `.vite/manifest.json`, `.htaccess`).
+    if rel
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == ".." || seg.starts_with('.'))
+    {
         return false;
     }
     let Ok(safe) = SafePath::resolve(public_dir, rel) else {
@@ -599,6 +617,36 @@ fn percent_encode_segment(seg: &str) -> String {
     out
 }
 
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_nibble(bytes[i + 1])?;
+            let lo = hex_nibble(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -799,14 +847,33 @@ mod tests {
         fs::write(dir.path().join("favicon.svg"), "<svg/>").unwrap();
         fs::write(dir.path().join("hot"), "http://127.0.0.1:5173").unwrap();
         fs::write(dir.path().join("build/assets/site.css"), "body{}").unwrap();
+        fs::write(dir.path().join("build/manifest.json"), "{}").unwrap();
         fs::write(dir.path().join("build/.vite/manifest.json"), "{}").unwrap();
         fs::write(dir.path().join("vendor/stoke-cp/assets/cp.js"), "").unwrap();
+        fs::create_dir_all(dir.path().join("images")).unwrap();
+        fs::write(dir.path().join("images/hero banner.png"), "png").unwrap();
+        fs::write(dir.path().join("images/café.png"), "png").unwrap();
 
         assert!(public_static_file_exists(dir.path(), "/favicon.svg"));
         assert!(public_static_file_exists(dir.path(), "/build/assets/site.css"));
+        assert!(public_static_file_exists(
+            dir.path(),
+            &resolve_public_asset_url("images/hero banner.png").unwrap()
+        ));
+        assert!(public_static_file_exists(
+            dir.path(),
+            &resolve_public_asset_url("images/café.png").unwrap()
+        ));
         assert!(!public_static_file_exists(dir.path(), "/hot"));
+        assert!(!public_static_file_exists(dir.path(), "/build/manifest.json"));
+        assert!(!public_static_file_exists(dir.path(), "/build/%6danifest.json"));
         assert!(!public_static_file_exists(dir.path(), "/build/.vite/manifest.json"));
         assert!(!public_static_file_exists(dir.path(), "/vendor/stoke-cp/assets/cp.js"));
+        assert!(!public_static_file_exists(
+            dir.path(),
+            "/vendor%2fstoke-cp/assets/cp.js"
+        ));
         assert!(!public_static_file_exists(dir.path(), "/../.env"));
+        assert!(!public_static_file_exists(dir.path(), "/%2e%2e/.env"));
     }
 }
