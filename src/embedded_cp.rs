@@ -1,19 +1,38 @@
-//! Embedded Control Panel Vite asset fallback for single-binary deployments.
+//! Isolated Control Panel Vite asset loader, tag renderer, and single-binary fallback.
 //!
-//! When Stoke is built after `npm run build`, `build.rs` embeds `public/build/manifest.json`
-//! and `public/build/assets/*` directly into the `stoke` binary. This allows `stoke init`
-//! workspaces outside the Stoke repository to serve the complete Control Panel with zero
-//! manual asset copying while still letting on-disk `public/hot` or `public/build/` take
-//! precedence in local development and Docker images.
+//! Stoke isolates Control Panel assets under `public/vendor/stoke-cp/` (URL prefix
+//! `/vendor/stoke-cp/`, HMR hot file `public/vendor/stoke-cp/hot`) so site developers
+//! completely own standard `public/build/`, `public/hot`, and `vite.config.*` for their
+//! public site frontend without ever colliding with `/cp`.
+//!
+//! Resolution order for Control Panel assets:
+//! 1. Local CP Vite HMR dev server (`APP_ENV=local` and valid `public/vendor/stoke-cp/hot`)
+//! 2. On-disk CP build manifest (`public/vendor/stoke-cp/.vite/manifest.json` or `manifest.json`)
+//! 3. Embedded CP Vite assets baked into the `stoke` binary at build time by `build.rs`
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use laravel::http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderValue, X_CONTENT_TYPE_OPTIONS};
 use laravel::http::{IntoResponse, Response, StatusCode};
 use laravel::routing::Params;
 use serde::Deserialize;
+
+use crate::http::middleware::security_headers::read_vite_hmr_origins;
+
+/// Public subdirectory housing isolated Control Panel Vite assets (`public/vendor/stoke-cp`).
+pub const CP_BUILD_SUBDIR: &str = "vendor/stoke-cp";
+
+/// Public-relative path to the Control Panel Vite HMR hot file (`public/vendor/stoke-cp/hot`).
+pub const CP_HOT_REL_PATH: &str = "vendor/stoke-cp/hot";
+
+/// URL prefix under which Control Panel Vite assets are served.
+pub const CP_ASSET_URL_PREFIX: &str = "/vendor/stoke-cp";
+
+/// Maximum bytes read from an on-disk CP Vite manifest (4 MiB).
+const MAX_CP_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 
 mod generated {
     include!(concat!(env!("OUT_DIR"), "/embedded_cp_assets.rs"));
@@ -31,7 +50,7 @@ struct ViteManifestEntry {
 static PARSED_MANIFEST: OnceLock<Option<BTreeMap<String, ViteManifestEntry>>> = OnceLock::new();
 static MANIFEST_HASH: OnceLock<Option<String>> = OnceLock::new();
 
-fn parsed_manifest() -> Option<&'static BTreeMap<String, ViteManifestEntry>> {
+fn parsed_embedded_manifest() -> Option<&'static BTreeMap<String, ViteManifestEntry>> {
     PARSED_MANIFEST
         .get_or_init(|| {
             let raw = generated::EMBEDDED_MANIFEST_JSON?;
@@ -43,27 +62,153 @@ fn parsed_manifest() -> Option<&'static BTreeMap<String, ViteManifestEntry>> {
 /// Returns `true` when compiled Control Panel Vite assets were embedded at build time.
 #[must_use]
 pub fn has_embedded_manifest() -> bool {
-    parsed_manifest().is_some()
+    parsed_embedded_manifest().is_some()
 }
 
-/// Returns a stable content hash of the embedded Vite manifest for Inertia asset versioning.
+/// Returns a stable content hash of the embedded CP Vite manifest for Inertia asset versioning.
 #[must_use]
 pub fn manifest_hash() -> Option<&'static str> {
     MANIFEST_HASH
         .get_or_init(|| {
             let raw = generated::EMBEDDED_MANIFEST_JSON?;
-            let digest = blake3::hash(raw.as_bytes()).to_hex();
-            Some(digest[..16].to_owned())
+            Some(hash_manifest_str(raw))
         })
         .as_deref()
 }
 
+fn hash_manifest_str(raw: &str) -> String {
+    let digest = blake3::hash(raw.as_bytes()).to_hex();
+    digest[..16].to_owned()
+}
+
+fn resolve_on_disk_cp_manifest_path(base_path: &Path) -> Option<PathBuf> {
+    let build_dir = base_path.join("public").join(CP_BUILD_SUBDIR);
+    let vite_manifest = build_dir.join(".vite/manifest.json");
+    if vite_manifest.is_file() {
+        return Some(vite_manifest);
+    }
+    let root_manifest = build_dir.join("manifest.json");
+    if root_manifest.is_file() {
+        return Some(root_manifest);
+    }
+    None
+}
+
+fn read_on_disk_cp_manifest_str(base_path: &Path) -> Option<String> {
+    let path = resolve_on_disk_cp_manifest_path(base_path)?;
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > MAX_CP_MANIFEST_BYTES {
+        return None;
+    }
+    fs::read_to_string(&path).ok()
+}
+
+/// Resolves the Inertia asset version hash for the isolated Control Panel build.
+///
+/// Checks local CP HMR first (in `local` env), then on-disk `public/vendor/stoke-cp/*manifest.json`,
+/// and finally falls back to the embedded CP manifest hash. Completely ignores the user's site
+/// `public/hot` and `public/build/manifest.json`.
+#[must_use]
+pub fn cp_manifest_version(base_path: &Path, is_local_env: bool) -> Option<String> {
+    if is_local_env {
+        let hot_path = base_path.join("public").join(CP_HOT_REL_PATH);
+        if read_vite_hmr_origins(&hot_path).is_some() {
+            return Some("dev".to_owned());
+        }
+    }
+
+    if let Some(raw) = read_on_disk_cp_manifest_str(base_path) {
+        return Some(hash_manifest_str(&raw));
+    }
+
+    manifest_hash().map(str::to_owned)
+}
+
+/// Renders CSP-nonce-aligned Vite tags for the Control Panel from:
+/// 1. Local CP Vite HMR (`public/vendor/stoke-cp/hot` when `is_local_env == true`)
+/// 2. On-disk CP manifest (`public/vendor/stoke-cp/.vite/manifest.json` or `manifest.json`)
+/// 3. Embedded CP manifest compiled into the `stoke` binary
+///
+/// Completely isolated from the public site's `public/hot` and `public/build/`.
+#[must_use]
+pub fn render_cp_vite_tags(
+    base_path: &Path,
+    is_local_env: bool,
+    entries: &[&str],
+    nonce: Option<&str>,
+) -> Option<String> {
+    if is_local_env {
+        let hot_path = base_path.join("public").join(CP_HOT_REL_PATH);
+        if let Some((http_origin, _)) = read_vite_hmr_origins(&hot_path) {
+            return render_hmr_dev_tags(&http_origin, entries, nonce);
+        }
+    }
+
+    if let Some(raw) = read_on_disk_cp_manifest_str(base_path)
+        && let Ok(manifest) = serde_json::from_str::<BTreeMap<String, ViteManifestEntry>>(&raw)
+        && let Some(html) = render_vite_tags_from_manifest(&manifest, entries, nonce)
+    {
+        return Some(html);
+    }
+
+    render_vite_tags(entries, nonce)
+}
+
 /// Renders CSP-nonce-aligned `<link>` and `<script type="module">` tags from the embedded
-/// Vite build manifest for `entries` (e.g. `["resources/css/app.css", "resources/js/app.tsx"]`).
+/// CP Vite build manifest for `entries` (e.g. `["resources/css/app.css", "resources/js/app.tsx"]`).
 #[must_use]
 pub fn render_vite_tags(entries: &[&str], nonce: Option<&str>) -> Option<String> {
-    let manifest = parsed_manifest()?;
+    let manifest = parsed_embedded_manifest()?;
     render_vite_tags_from_manifest(manifest, entries, nonce)
+}
+
+fn render_hmr_dev_tags(
+    http_origin: &str,
+    entries: &[&str],
+    nonce: Option<&str>,
+) -> Option<String> {
+    let safe_nonce = nonce.filter(|n| is_safe_nonce(n));
+    let nonce_attr = safe_nonce
+        .map(|n| format!(r#" nonce="{n}""#))
+        .unwrap_or_default();
+
+    let mut html = String::new();
+    // React Fast Refresh preamble required before Vite entry scripts in local CP dev mode.
+    html.push_str(&format!(
+        r#"<script type="module"{nonce_attr}>
+import RefreshRuntime from '{http_origin}/@react-refresh'
+RefreshRuntime.injectIntoGlobalHook(window)
+window.$RefreshReg$ = () => {{}}
+window.$RefreshSig$ = () => (type) => type
+window.__vite_plugin_react_preamble_installed__ = true
+</script>
+<script type="module" src="{http_origin}/@vite/client"{nonce_attr}></script>
+"#
+    ));
+
+    for &entry in entries {
+        let clean = entry.trim_start_matches('/');
+        if clean.is_empty()
+            || clean.contains("..")
+            || !clean
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
+        {
+            return None;
+        }
+        if clean.ends_with(".css") {
+            html.push_str(&format!(
+                r#"<link rel="stylesheet" href="{http_origin}/{clean}"{nonce_attr} />"#
+            ));
+        } else {
+            html.push_str(&format!(
+                r#"<script type="module" src="{http_origin}/{clean}"{nonce_attr}></script>"#
+            ));
+        }
+        html.push('\n');
+    }
+
+    Some(html)
 }
 
 fn render_vite_tags_from_manifest(
@@ -72,6 +217,9 @@ fn render_vite_tags_from_manifest(
     nonce: Option<&str>,
 ) -> Option<String> {
     let safe_nonce = nonce.filter(|n| is_safe_nonce(n));
+    let nonce_attr = safe_nonce
+        .map(|n| format!(r#" nonce="{n}""#))
+        .unwrap_or_default();
     let mut seen_css: HashSet<String> = HashSet::new();
     let mut seen_preload: HashSet<String> = HashSet::new();
     let mut seen_scripts: HashSet<String> = HashSet::new();
@@ -153,43 +301,41 @@ fn render_vite_tags_from_manifest(
     let mut html = String::new();
     for css in css_files {
         html.push_str(&format!(
-            r#"<link rel="stylesheet" href="/build/{css}" />"#
+            r#"<link rel="stylesheet" href="{CP_ASSET_URL_PREFIX}/{css}"{nonce_attr} />"#
         ));
         html.push('\n');
     }
     for preload in preload_files {
         html.push_str(&format!(
-            r#"<link rel="modulepreload" href="/build/{preload}" />"#
+            r#"<link rel="modulepreload" href="{CP_ASSET_URL_PREFIX}/{preload}"{nonce_attr} />"#
         ));
         html.push('\n');
     }
     for script in script_files {
-        match safe_nonce {
-            Some(n) => html.push_str(&format!(
-                r#"<script type="module" src="/build/{script}" nonce="{n}"></script>"#
-            )),
-            None => html.push_str(&format!(
-                r#"<script type="module" src="/build/{script}"></script>"#
-            )),
-        }
+        html.push_str(&format!(
+            r#"<script type="module" src="{CP_ASSET_URL_PREFIX}/{script}"{nonce_attr}></script>"#
+        ));
         html.push('\n');
     }
 
     (!html.is_empty()).then_some(html)
 }
 
-/// Stateless handler for `GET /build/assets/{*path}` serving on-disk `public/build/assets/*`
-/// first and transparently falling back to the build assets embedded in the `stoke` binary.
+/// Stateless handler for `GET /vendor/stoke-cp/assets/{*path}` serving on-disk
+/// `public/vendor/stoke-cp/assets/*` first and transparently falling back to the CP build assets
+/// embedded in the `stoke` binary.
 pub async fn serve_build_asset(Params(path): Params<String>) -> Response {
     let Some(clean_rel) = sanitize_asset_subpath(&path) else {
         return StatusCode::NOT_FOUND.into_response();
     };
 
-    // 1. Prefer on-disk `public/build/assets/<rel>` when present (dev rebuilds / Docker).
-    let disk_root = laravel::config().app.public_path("build/assets");
-    if let Ok(canon_root) = std::fs::canonicalize(&disk_root) {
+    // 1. Prefer on-disk `public/vendor/stoke-cp/assets/<rel>` when present (dev rebuilds / Docker).
+    let disk_root = laravel::config()
+        .app
+        .public_path(format!("{CP_BUILD_SUBDIR}/assets"));
+    if let Ok(canon_root) = fs::canonicalize(&disk_root) {
         let candidate = canon_root.join(&clean_rel);
-        if let Ok(canon_file) = std::fs::canonicalize(&candidate)
+        if let Ok(canon_file) = fs::canonicalize(&candidate)
             && canon_file.starts_with(&canon_root)
             && canon_file.is_file()
             && let Ok(bytes) = tokio::fs::read(&canon_file).await
@@ -198,7 +344,7 @@ pub async fn serve_build_asset(Params(path): Params<String>) -> Response {
         }
     }
 
-    // 2. Fallback to Vite assets embedded inside the compiled binary.
+    // 2. Fallback to CP Vite assets embedded inside the compiled binary.
     if let Ok(idx) =
         generated::EMBEDDED_ASSET_FILES.binary_search_by_key(&clean_rel.as_str(), |(k, _)| *k)
     {
@@ -226,7 +372,9 @@ fn sanitize_asset_subpath(raw: &str) -> Option<String> {
     if trimmed.is_empty()
         || trimmed.contains('\\')
         || trimmed.contains('\0')
-        || trimmed.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        || trimmed
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
     {
         return None;
     }
@@ -278,9 +426,10 @@ fn mime_for_asset(path: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::TempDir;
 
     #[test]
-    fn renders_nonce_aligned_vite_tags_from_manifest() {
+    fn renders_nonce_aligned_cp_vite_tags_from_manifest() {
         let raw = r#"{
             "resources/css/app.css": {
                 "file": "assets/app-123.css",
@@ -304,12 +453,104 @@ mod tests {
         )
         .expect("render tags");
 
-        assert!(html.contains(r#"<link rel="stylesheet" href="/build/assets/app-123.css" />"#));
-        assert!(html.contains(r#"<link rel="stylesheet" href="/build/assets/shared-789.css" />"#));
-        assert!(html.contains(r#"<link rel="modulepreload" href="/build/assets/shared-789.js" />"#));
         assert!(html.contains(
-            r#"<script type="module" src="/build/assets/app-456.js" nonce="nonceABC_-123"></script>"#
+            r#"<link rel="stylesheet" href="/vendor/stoke-cp/assets/app-123.css" nonce="nonceABC_-123" />"#
         ));
+        assert!(html.contains(
+            r#"<link rel="stylesheet" href="/vendor/stoke-cp/assets/shared-789.css" nonce="nonceABC_-123" />"#
+        ));
+        assert!(html.contains(
+            r#"<link rel="modulepreload" href="/vendor/stoke-cp/assets/shared-789.js" nonce="nonceABC_-123" />"#
+        ));
+        assert!(html.contains(
+            r#"<script type="module" src="/vendor/stoke-cp/assets/app-456.js" nonce="nonceABC_-123"></script>"#
+        ));
+    }
+
+    #[test]
+    fn cp_tags_ignore_public_site_hot_and_build_manifest() {
+        let dir = TempDir::new().unwrap();
+        // Public site has its own Vite dev server and build manifest under public/.
+        fs::create_dir_all(dir.path().join("public/build")).unwrap();
+        fs::write(dir.path().join("public/hot"), "http://127.0.0.1:5173").unwrap();
+        fs::write(
+            dir.path().join("public/build/manifest.json"),
+            r#"{"resources/css/site.css":{"file":"assets/site-999.css","isEntry":true}}"#,
+        )
+        .unwrap();
+
+        // Isolated CP manifest lives strictly under public/vendor/stoke-cp/.
+        fs::create_dir_all(dir.path().join("public/vendor/stoke-cp")).unwrap();
+        fs::write(
+            dir.path().join("public/vendor/stoke-cp/manifest.json"),
+            r#"{
+                "resources/css/app.css": { "file": "assets/cp-111.css", "isEntry": true },
+                "resources/js/app.tsx": { "file": "assets/cp-222.js", "isEntry": true }
+            }"#,
+        )
+        .unwrap();
+
+        let html = render_cp_vite_tags(
+            dir.path(),
+            true,
+            &["resources/css/app.css", "resources/js/app.tsx"],
+            Some("cp-nonce"),
+        )
+        .expect("CP renders from isolated vendor/stoke-cp manifest");
+
+        assert!(html.contains("/vendor/stoke-cp/assets/cp-111.css"));
+        assert!(html.contains("/vendor/stoke-cp/assets/cp-222.js"));
+        assert!(
+            !html.contains("5173"),
+            "public site hot file must never hijack Control Panel tags"
+        );
+        assert!(
+            !html.contains("site-999"),
+            "public site manifest must never hijack Control Panel tags"
+        );
+    }
+
+    #[test]
+    fn cp_hmr_tags_only_activate_in_local_env_with_vendor_hot_file() {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir_all(dir.path().join("public/vendor/stoke-cp")).unwrap();
+        fs::write(
+            dir.path().join("public/vendor/stoke-cp/hot"),
+            "http://127.0.0.1:5174\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("public/vendor/stoke-cp/manifest.json"),
+            r#"{
+                "resources/css/app.css": { "file": "assets/cp-111.css", "isEntry": true },
+                "resources/js/app.tsx": { "file": "assets/cp-222.js", "isEntry": true }
+            }"#,
+        )
+        .unwrap();
+
+        let dev_html = render_cp_vite_tags(
+            dir.path(),
+            true,
+            &["resources/css/app.css", "resources/js/app.tsx"],
+            Some("devNonce"),
+        )
+        .expect("dev tags");
+        assert!(dev_html.contains("http://127.0.0.1:5174/@react-refresh"));
+        assert!(dev_html.contains("http://127.0.0.1:5174/@vite/client"));
+        assert!(dev_html.contains(r#"nonce="devNonce""#));
+        assert_eq!(cp_manifest_version(dir.path(), true).as_deref(), Some("dev"));
+
+        // Non-local env MUST ignore public/vendor/stoke-cp/hot and serve manifest tags.
+        let prod_html = render_cp_vite_tags(
+            dir.path(),
+            false,
+            &["resources/css/app.css", "resources/js/app.tsx"],
+            None,
+        )
+        .expect("prod tags");
+        assert!(!prod_html.contains("5174"));
+        assert!(prod_html.contains("/vendor/stoke-cp/assets/cp-111.css"));
+        assert_ne!(cp_manifest_version(dir.path(), false).as_deref(), Some("dev"));
     }
 
     #[test]
@@ -333,6 +574,8 @@ mod tests {
         )
         .expect("render without unsafe nonce");
         assert!(!html.contains("onclick"));
-        assert!(html.contains(r#"<script type="module" src="/build/assets/app-456.js"></script>"#));
+        assert!(
+            html.contains(r#"<script type="module" src="/vendor/stoke-cp/assets/app-456.js"></script>"#)
+        );
     }
 }

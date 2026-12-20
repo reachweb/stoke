@@ -8,6 +8,8 @@ export default defineConfig({
     plugins: [
         laravel({
             input: ['resources/css/app.css', 'resources/js/app.tsx'],
+            buildDirectory: 'vendor/stoke-cp',
+            hotFile: 'public/vendor/stoke-cp/hot',
             refresh: ['resources/views/**', 'templates/**'],
         }),
         react(),

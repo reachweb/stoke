@@ -40,13 +40,13 @@ jobs:
         run: npm run build
 
       - name: Verify Vite build manifest
-        run: test -f public/build/manifest.json && test -d public/build/assets
+        run: test -f public/vendor/stoke-cp/manifest.json && test -d public/vendor/stoke-cp/assets
 
       - name: Upload built Control Panel assets
         uses: actions/upload-artifact@v7
         with:
           name: cp-frontend-build
-          path: public/build
+          path: public/vendor/stoke-cp
           retention-days: 1
           if-no-files-found: error
 
@@ -86,10 +86,10 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: cp-frontend-build
-          path: public/build
+          path: public/vendor/stoke-cp
 
       - name: Verify embedded Control Panel assets
-        run: test -f public/build/manifest.json && test -d public/build/assets
+        run: test -f public/vendor/stoke-cp/manifest.json && test -d public/vendor/stoke-cp/assets
 
       - name: Install nasm for x86_64 ravif SIMD assembly
         if: matrix.target == 'x86_64-unknown-linux-gnu'
@@ -522,7 +522,7 @@ jobs:
               -v "${workdir}/content:/app/content" \
               -v "${workdir}/templates:/app/templates" \
               -v "${workdir}/storage:/app/storage" \
-              -v "${empty_build}:/app/public/build:ro" \
+              -v "${empty_build}:/app/public/vendor/stoke-cp:ro" \
               "$tag"
 
             local ready=0
@@ -547,7 +547,7 @@ jobs:
               || ! sitemap_xml="$(curl -fsS "http://127.0.0.1:${port}/sitemap.xml")" \
               || ! grep -q "<urlset" <<< "$sitemap_xml" \
               || ! cp_html="$(curl -fsS "http://127.0.0.1:${port}/cp/setup")" \
-              || ! grep -q "/build/assets/" <<< "$cp_html"; then
+              || ! grep -q "/vendor/stoke-cp/assets/" <<< "$cp_html"; then
               echo "ERROR: HTTP verification failed for ${tag}"
               docker logs "$cname" || true
               docker rm -f "$cname" >/dev/null 2>&1 || true
@@ -556,7 +556,7 @@ jobs:
             fi
 
             local asset_matches
-            asset_matches="$(grep -oE '/build/assets/[A-Za-z0-9._-]+\.(js|css)' <<< "$cp_html" || true)"
+            asset_matches="$(grep -oE '/vendor/stoke-cp/assets/[A-Za-z0-9._-]+\.(js|css)' <<< "$cp_html" || true)"
             IFS= read -r asset_path <<< "$asset_matches"
             echo "Verified embedded CP asset path: ${asset_path}"
             if [ -z "$asset_path" ] || ! curl -fsS "http://127.0.0.1:${port}${asset_path}" >/dev/null; then

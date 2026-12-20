@@ -3,7 +3,7 @@
 //! Verifies end-to-end integration of:
 //! - `HandleInertiaRequests` (`src/http/middleware/inertia.rs`)
 //! - `resources/views/app.html` (Vite tags, CSP nonce, FOUC-free theme init, `{{ inertia_head }}`, `{{ inertia }}`)
-//! - Built Vite 8 manifest assets (`public/build/.vite/manifest.json` or `public/build/manifest.json`)
+//! - Built Vite 8 manifest assets (`public/vendor/stoke-cp/.vite/manifest.json` or `public/vendor/stoke-cp/manifest.json`)
 //! - On-disk Inertia React page resolution (`resources/js/pages/Dashboard.tsx`)
 //! - Strict isolation of Inertia middleware to `/cp/*` (zero Inertia/JS on public `/`).
 
@@ -33,11 +33,11 @@ impl Middleware for TestCspNonceMiddleware {
 
 fn manifest_path() -> PathBuf {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let vite_path = manifest_dir.join("public/build/.vite/manifest.json");
+    let vite_path = manifest_dir.join("public/vendor/stoke-cp/.vite/manifest.json");
     if vite_path.is_file() {
         vite_path
     } else {
-        manifest_dir.join("public/build/manifest.json")
+        manifest_dir.join("public/vendor/stoke-cp/manifest.json")
     }
 }
 
@@ -219,12 +219,12 @@ async fn cp_initial_html_visit_renders_inertia_v3_root_view_and_built_vite_asset
         "root view must include FOUC-free theme initialization script"
     );
     assert!(
-        html.contains(&format!("/build/{css_asset}")),
-        "root view must link built CSS asset `/build/{css_asset}` from Vite manifest"
+        html.contains(&format!("/vendor/stoke-cp/{css_asset}")),
+        "root view must link built CSS asset `/vendor/stoke-cp/{css_asset}` from isolated CP Vite manifest"
     );
     assert!(
-        html.contains(&format!("/build/{js_asset}")),
-        "root view must load built JS entry `/build/{js_asset}` from Vite manifest"
+        html.contains(&format!("/vendor/stoke-cp/{js_asset}")),
+        "root view must load built JS entry `/vendor/stoke-cp/{js_asset}` from isolated CP Vite manifest"
     );
 
     // `assert_inertia().component("Dashboard")` verifies `resources/js/pages/Dashboard.tsx` exists on disk.
@@ -316,13 +316,13 @@ async fn cp_root_view_propagates_csp_nonce_to_theme_and_vite_tags(app: Applicati
         "inline theme init script must receive active CSP nonce"
     );
 
-    let css_tag = find_html_tag_containing(&html, &format!("/build/{css_asset}"));
+    let css_tag = find_html_tag_containing(&html, &format!("/vendor/stoke-cp/{css_asset}"));
     assert!(
         css_tag.starts_with("<link ") && css_tag.contains(r#"nonce="test-csp-nonce-123""#),
         "emitted Vite CSS <link> tag must carry active CSP nonce, got: {css_tag}"
     );
 
-    let js_tag = find_html_tag_containing(&html, &format!("/build/{js_asset}"));
+    let js_tag = find_html_tag_containing(&html, &format!("/vendor/stoke-cp/{js_asset}"));
     assert!(
         js_tag.starts_with("<script ") && js_tag.contains(r#"nonce="test-csp-nonce-123""#),
         "emitted Vite JS <script> tag must carry active CSP nonce, got: {js_tag}"
@@ -345,7 +345,7 @@ async fn public_root_route_outside_cp_does_not_run_inertia(app: Application) {
         "public route must not render Inertia mount script"
     );
     assert!(
-        !body.contains("/build/"),
+        !body.contains("/vendor/stoke-cp/"),
         "public route must not load Control Panel Vite assets"
     );
 

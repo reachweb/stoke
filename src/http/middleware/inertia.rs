@@ -3,8 +3,7 @@
 //! Scoped exclusively to Control Panel routes inside the `web` middleware group so
 //! public site delivery and `/mcp` remain zero-Inertia and zero-session.
 
-use std::path::Path;
-
+use laravel::config::app::Environment;
 use laravel::http::Request;
 use laravel::inertia::{self, Props, RootPage};
 use laravel::view::Html;
@@ -111,18 +110,13 @@ pub fn build_brand_accent_css(accent_hex: &str) -> Option<String> {
 ///
 /// - Renders `resources/views/app.html` as the root document on initial visits, injecting a
 ///   CSP-nonce-protected `<style id="stoke-brand-accent">` when a custom `brand.accent_hex` is set.
-/// - Delegates asset versioning (`None`) to `laravel-rust`'s built-in Vite manifest hash
-///   (`public/build/.vite/manifest.json` or `public/build/manifest.json`).
+/// - Resolves isolated Control Panel Vite tags and asset versioning strictly from
+///   `public/vendor/stoke-cp/` (local HMR `hot`, on-disk manifest, or binary-embedded fallback)
+///   so site developers completely own `public/build/` and `public/hot`.
 /// - Shares Control Panel `brand` (`name`, `accentHex`, `cpPrefix`) resolved from
 ///   [`StokeConfig`] / [`AppState`] without using the reserved `head` prop name.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HandleInertiaRequests;
-
-fn has_local_vite_assets(base_path: &Path) -> bool {
-    base_path.join("public/hot").is_file()
-        || base_path.join("public/build/manifest.json").is_file()
-        || base_path.join("public/build/.vite/manifest.json").is_file()
-}
 
 impl inertia::Middleware for HandleInertiaRequests {
     fn root_view(&self, page: &RootPage<'_>) -> laravel::Result<Html> {
@@ -133,36 +127,36 @@ impl inertia::Middleware for HandleInertiaRequests {
             .and_then(|brand| brand.get("accentHex"))
             .and_then(serde_json::Value::as_str);
 
-        let base_path = &laravel::config().app.base_path;
+        let app_cfg = &laravel::config().app;
+        let base_path = &app_cfg.base_path;
+        let is_local = app_cfg.env == Environment::Local;
         let has_local_view = base_path.join("resources/views/app.html").is_file();
-        let has_local_vite = has_local_vite_assets(base_path);
 
         let view_name = if has_local_view { "app" } else { "stoke::app" };
         let mut view = page.view(view_name);
         if let Some(css) = accent_hex.and_then(build_brand_accent_css) {
             view = view.with_html("brand_accent_css", Html::raw(css));
         }
-        if !has_local_vite
-            && let Some(tags) = crate::embedded_cp::render_vite_tags(
-                &["resources/css/app.css", "resources/js/app.tsx"],
-                laravel::view::csp_nonce().as_deref(),
-            )
-        {
-            view = view.with_html("embedded_vite_tags", Html::raw(tags));
+        if let Some(tags) = crate::embedded_cp::render_cp_vite_tags(
+            base_path,
+            is_local,
+            &["resources/css/app.css", "resources/js/app.tsx"],
+            laravel::view::csp_nonce().as_deref(),
+        ) {
+            view = view.with_html("cp_vite_tags", Html::raw(tags));
         }
         view.render()
     }
 
-    /// Returning `None` delegates asset versioning to `laravel::inertia`'s Vite manifest hash
-    /// (`laravel_vite_rust::Vite::manifest_hash()`). When running as a standalone single binary
-    /// without on-disk `public/build/`, falls back to the embedded Vite manifest content hash.
+    /// Computes Control Panel Inertia asset version strictly from Stoke's isolated CP Vite build
+    /// (`public/vendor/stoke-cp/` or binary-embedded manifest), never reading the user's site
+    /// `public/build/manifest.json`.
     fn version(&self) -> Option<String> {
-        let base_path = &laravel::config().app.base_path;
-        if has_local_vite_assets(base_path) {
-            None
-        } else {
-            crate::embedded_cp::manifest_hash().map(str::to_owned)
-        }
+        let app_cfg = &laravel::config().app;
+        crate::embedded_cp::cp_manifest_version(
+            &app_cfg.base_path,
+            app_cfg.env == Environment::Local,
+        )
     }
 
     fn configure(&self, config: inertia::Config) -> inertia::Config {

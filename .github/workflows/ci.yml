@@ -41,13 +41,13 @@ jobs:
         run: npm run build
 
       - name: Verify Vite build manifest
-        run: test -f public/build/manifest.json && test -d public/build/assets
+        run: test -f public/vendor/stoke-cp/manifest.json && test -d public/vendor/stoke-cp/assets
 
       - name: Upload built Control Panel assets
         uses: actions/upload-artifact@v7
         with:
           name: cp-frontend-build
-          path: public/build
+          path: public/vendor/stoke-cp
           retention-days: 1
           if-no-files-found: error
 
@@ -67,10 +67,10 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: cp-frontend-build
-          path: public/build
+          path: public/vendor/stoke-cp
 
       - name: Verify embedded Control Panel assets
-        run: test -f public/build/manifest.json && test -d public/build/assets
+        run: test -f public/vendor/stoke-cp/manifest.json && test -d public/vendor/stoke-cp/assets
 
       - name: Install nasm for ravif SIMD assembly
         run: |

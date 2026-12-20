@@ -4,6 +4,7 @@ node_modules/
 dist/
 public/build/
 public/hot
+public/vendor/stoke-cp/
 
 # Git metadata & local secrets (never bake secrets or local DBs into images)
 .git/

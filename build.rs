@@ -6,16 +6,24 @@ use std::path::{Path, PathBuf};
 fn main() {
     println!("cargo::rerun-if-changed=database/migrations");
     println!("cargo::rerun-if-changed=resources/views/app.html");
-    println!("cargo::rerun-if-changed=public/build");
-    println!("cargo::rerun-if-changed=public/build/manifest.json");
-    println!("cargo::rerun-if-changed=public/build/assets");
+    println!("cargo::rerun-if-changed=public/vendor/stoke-cp");
+    println!("cargo::rerun-if-changed=public/vendor/stoke-cp/.vite/manifest.json");
+    println!("cargo::rerun-if-changed=public/vendor/stoke-cp/manifest.json");
+    println!("cargo::rerun-if-changed=public/vendor/stoke-cp/assets");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let generated_path = out_dir.join("embedded_cp_assets.rs");
 
-    let build_dir = manifest_dir.join("public/build");
-    let manifest_path = build_dir.join("manifest.json");
+    let build_dir = manifest_dir.join("public/vendor/stoke-cp");
+    let manifest_path = {
+        let vite_manifest = build_dir.join(".vite/manifest.json");
+        if vite_manifest.is_file() {
+            vite_manifest
+        } else {
+            build_dir.join("manifest.json")
+        }
+    };
 
     let mut out = fs::File::create(&generated_path).expect("create embedded_cp_assets.rs");
     if manifest_path.is_file() {
@@ -36,7 +44,7 @@ fn main() {
 
         writeln!(out, "pub const EMBEDDED_ASSET_FILES: &[(&str, &[u8])] = &[").expect("write start");
         for (rel, abs) in &files {
-            println!("cargo::rerun-if-changed=public/build/assets/{rel}");
+            println!("cargo::rerun-if-changed=public/vendor/stoke-cp/assets/{rel}");
             writeln!(
                 out,
                 "    ({rel:?}, include_bytes!({:?})),",

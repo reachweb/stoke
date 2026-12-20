@@ -85,7 +85,7 @@ impl StokeSecurityHeaders {
         Self {
             cp_prefix: normalize_cp_prefix(cp_prefix),
             is_local_env: config.app.env == Environment::Local,
-            hot_file_path: config.app.public_path("hot"),
+            hot_file_path: config.app.public_path(crate::embedded_cp::CP_HOT_REL_PATH),
             reverb_ws_origin: Self::extract_reverb_ws_origin(
                 &config.broadcasting,
                 reverb_public_url,
@@ -311,9 +311,9 @@ fn is_safe_csp_nonce(nonce: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+' | b'/' | b'='))
 }
 
-/// Reads `public/hot` in `Environment::Local` and returns `(http_origin, ws_origin)` for Vite HMR.
+/// Reads a Vite HMR `hot` file in `Environment::Local` and returns `(http_origin, ws_origin)`.
 /// Fails closed (returns `None`) if the file is missing, a symlink, oversized, or contains an invalid origin.
-fn read_vite_hmr_origins(hot_file: &Path) -> Option<(String, String)> {
+pub fn read_vite_hmr_origins(hot_file: &Path) -> Option<(String, String)> {
     let meta = fs::symlink_metadata(hot_file).ok()?;
     if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > MAX_HOT_FILE_BYTES as u64 {
         return None;

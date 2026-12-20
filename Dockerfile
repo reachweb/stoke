@@ -55,7 +55,7 @@ COPY resources/views ./resources/views
 COPY .agents/skills ./.agents/skills
 COPY tests ./tests
 COPY benches ./benches
-COPY --from=frontend-builder /app/public/build ./public/build
+COPY --from=frontend-builder /app/public/vendor/stoke-cp ./public/vendor/stoke-cp
 
 # Size-optimized stripped release build for minimal container footprint (zero effect on local dev builds).
 ENV CARGO_PROFILE_RELEASE_LTO=thin \
@@ -94,7 +94,7 @@ ENV APP_ENV=production \
 
 COPY --from=rust-builder --chown=65532:65532 /rootfs/app /app
 COPY --from=rust-builder /app/target/release/stoke /usr/local/bin/stoke
-COPY --from=frontend-builder --chown=65532:65532 /app/public/build /app/public/build
+COPY --from=frontend-builder --chown=65532:65532 /app/public/vendor/stoke-cp /app/public/vendor/stoke-cp
 COPY --chown=65532:65532 resources/views/app.html /app/resources/views/app.html
 COPY --chown=65532:65532 config/stoke.yaml /app/config/stoke.yaml
 
@@ -132,7 +132,7 @@ ENV APP_ENV=production \
 
 COPY --from=rust-builder --chown=10001:10001 /rootfs/app /app
 COPY --from=rust-builder /app/target/release/stoke /usr/local/bin/stoke
-COPY --from=frontend-builder --chown=10001:10001 /app/public/build /app/public/build
+COPY --from=frontend-builder --chown=10001:10001 /app/public/vendor/stoke-cp /app/public/vendor/stoke-cp
 COPY --chown=10001:10001 resources/views/app.html /app/resources/views/app.html
 COPY --chown=10001:10001 config/stoke.yaml /app/config/stoke.yaml
 

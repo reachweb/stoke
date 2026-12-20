@@ -11,6 +11,7 @@
 /node_modules/
 /public/build/
 /public/hot
+/public/vendor/stoke-cp/
 /bootstrap/ssr/
 /dist/
 

@@ -85,6 +85,7 @@ const BLOCKED_PREFIXES: &[&str] = &[
     "node_modules/",
     "target/",
     "public/build/",
+    "public/vendor/stoke-cp/",
 ];
 
 // =============================================================================
