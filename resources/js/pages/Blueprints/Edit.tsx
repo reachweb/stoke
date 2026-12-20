@@ -57,7 +57,8 @@ import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
 import { useSaveScope } from '@/hooks/useHotkeys';
 import { StudioLayout } from '@/layouts/StudioLayout';
-import { buildJsonHeaders } from '@/lib/csrf';
+import { buildJsonHeaders, cpFetch } from '@/lib/csrf';
+import { normalizeValidationErrors } from '@/lib/precognition';
 import { cn } from '@/lib/utils';
 import type { FieldType } from '@/types/blueprint';
 import type { SharedPageProps } from '@/types/inertia';
@@ -481,7 +482,7 @@ export default function BlueprintEditPage() {
         const timer = setTimeout(async () => {
             setPreview((prev) => ({ ...prev, loading: true }));
             try {
-                const resp = await fetch(props.previewUrl, {
+                const resp = await cpFetch(props.previewUrl, {
                     method: 'POST',
                     credentials: 'same-origin',
                     headers: buildJsonHeaders(),
@@ -530,7 +531,7 @@ export default function BlueprintEditPage() {
         if (saving) return false;
         setSaving(true);
         try {
-            const resp = await fetch(props.saveUrl, {
+            const resp = await cpFetch(props.saveUrl, {
                 method: 'PUT',
                 credentials: 'same-origin',
                 headers: buildJsonHeaders(),
@@ -552,12 +553,20 @@ export default function BlueprintEditPage() {
                 yaml?: string;
                 jsonSchema?: Record<string, unknown>;
                 message?: string;
-                errors?: Record<string, string>;
+                errors?: Record<string, unknown>;
             };
             if (!resp.ok) {
-                const errs = body.errors
-                    ? Object.entries(body.errors).map(([path, message]) => ({ path, message }))
-                    : [{ path: 'schema', message: body.message || `Save failed (${resp.status}).` }];
+                const normalized = normalizeValidationErrors(body.errors);
+                const entries = Object.entries(normalized);
+                const errs =
+                    entries.length > 0
+                        ? entries.map(([path, message]) => ({ path, message }))
+                        : [
+                              {
+                                  path: 'schema',
+                                  message: body.message || `Save failed (${resp.status}).`,
+                              },
+                          ];
                 setPreview((prev) => ({ ...prev, valid: false, errors: errs }));
                 toast.error(body.message || 'Blueprint validation failed.');
                 return false;

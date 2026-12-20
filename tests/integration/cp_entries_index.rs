@@ -3,8 +3,10 @@
 
 use std::fs;
 
+use app::events::EntrySaved;
 use app::models::{EditorialReview, Role, User};
 use laravel::Application;
+use laravel::broadcast;
 use laravel::db;
 use laravel::inertia::AssertablePage;
 use laravel::model::create;
@@ -818,6 +820,280 @@ async fn cp_security_review_rbac_reserved_slugs_origin_isolation_and_hydration()
                 .unwrap()
                 .is_empty(),
             "private authors relation must not be hydrated for articles-only viewer"
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn entries_index_wires_live_entry_saved_props_and_broadcasts_on_mutations()
+-> laravel::Result<()> {
+    let workspace = build_cp_workspace();
+    let app = app_for_workspace(workspace.path());
+
+    app.scope(async || {
+        let admin = create!(User {
+            name: "Theo Brennan",
+            email: "theo@fieldnotes.dev",
+            password: "LiveIndexAdminPass2026!",
+            is_super_admin: true,
+        })
+        .await?;
+
+        // 1. `Entries/Index` exposes Reverb `.live()` props (`entries` & `totalInCollection`)
+        //    subscribed to `EntrySaved` on `private-cp.collection.articles`.
+        let resp = app
+            .get("/cp/collections/articles")
+            .acting_as(&admin)
+            .await;
+        resp.assert_ok();
+        let page = AssertablePage::from_body(&resp.text());
+        let live_props = &page.page().metadata.live_props;
+
+        for prop_name in ["entries", "totalInCollection"] {
+            let live_cfg = live_props.get(prop_name).unwrap_or_else(|| {
+                panic!("expected `{prop_name}` in liveProps metadata: {live_props:?}")
+            });
+            assert_eq!(live_cfg.throttle, Some(500));
+            assert!(
+                live_cfg.listeners.iter().any(|listener| {
+                    listener.channel == laravel::inertia::LiveChannel::private("cp.collection.articles")
+                        && listener
+                            .events
+                            .iter()
+                            .any(|evt| evt == "entry.saved" || evt == ".entry.saved")
+                }),
+                "expected `{prop_name}` subscribed to private cp.collection.articles / entry.saved, got: {live_cfg:?}"
+            );
+        }
+
+        // 2. Entry store, update, bulk status change, and delete all broadcast `EntrySaved` immediately.
+        let broadcasts = broadcast::fake();
+
+        let created = app
+            .post("/cp/collections/articles")
+            .header("Accept", "application/json")
+            .json(json!({
+                "slug": "live-broadcast-note",
+                "status": "draft",
+                "data": { "title": "Live Broadcast Note" }
+            }))
+            .acting_as(&admin)
+            .await;
+        created.assert_status(201);
+        let created_id = created.json()["id"].as_str().unwrap().to_owned();
+
+        app.post("/cp/collections/articles/bulk")
+            .header("Accept", "application/json")
+            .json(json!({
+                "action": "publish",
+                "ids": [created_id.clone()]
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_ok();
+
+        app.delete(format!("/cp/collections/articles/entries/{created_id}"))
+            .header("Accept", "application/json")
+            .acting_as(&admin)
+            .await
+            .assert_ok();
+
+        let saved_events = broadcasts.broadcasted::<EntrySaved>();
+        assert!(
+            saved_events.len() >= 3,
+            "expected EntrySaved broadcasts across create/bulk/delete, got: {saved_events:?}"
+        );
+        assert!(
+            saved_events
+                .iter()
+                .all(|rec| !rec.queued && rec.channels.iter().any(|c| c == "private-cp.collection.articles")),
+            "all EntrySaved broadcasts must target private-cp.collection.articles immediately: {saved_events:?}"
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn precognition_validates_entries_slug_uri_collisions_relations_and_terms_without_side_effects()
+-> laravel::Result<()> {
+    let workspace = build_cp_workspace();
+    let root = workspace.path().to_path_buf();
+    let app = app_for_workspace(&root);
+
+    app.scope(async || {
+        let admin = create!(User {
+            name: "Theo Brennan",
+            email: "theo@fieldnotes.dev",
+            password: "PrecogEntryAdminPass2026!",
+            is_super_admin: true,
+        })
+        .await?;
+
+        let author = create!(User {
+            name: "Draft Author",
+            email: "author@fieldnotes.dev",
+            password: "PrecogAuthorPass2026!",
+            is_super_admin: false,
+        })
+        .await?;
+        let author_role = create!(Role {
+            handle: "author_precog",
+            title: "Author",
+            permissions: json!(["entries.view:articles", "entries.create:articles", "entries.edit:articles"]),
+        })
+        .await?;
+        let aid = author.id;
+        let rid = author_role.id;
+        db::query!("INSERT INTO user_roles (user_id, role_id) VALUES ({aid}, {rid})")
+            .insert()
+            .await?;
+
+        let initial_files: usize = fs::read_dir(root.join("content/collections/articles"))
+            .unwrap()
+            .count();
+
+        // 1. POST /cp/collections/articles with Precognition-Validate-Only: slug detects duplicate_uri
+        //    even while required `data.title` is still blank (and omits unrelated `data.title` error).
+        let dup_slug = app
+            .post("/cp/collections/articles")
+            .precognitive()
+            .header("Precognition-Validate-Only", "slug")
+            .json(json!({
+                "slug": "field-types-every-day",
+                "status": "draft",
+                "publishedAt": "2026-12-10T10:00:00Z",
+                "data": { "title": "" }
+            }))
+            .acting_as(&admin)
+            .await;
+        dup_slug.assert_unprocessable();
+        assert_eq!(dup_slug.header("precognition"), Some("true"));
+        let dup_json: Value = dup_slug.json();
+        assert!(
+            dup_json["errors"]["slug"].is_array(),
+            "expected slug collision error: {dup_json}"
+        );
+        assert!(
+            dup_json["errors"]["data.title"].is_null(),
+            "Precognition-Validate-Only: slug must filter out data.title error: {dup_json}"
+        );
+
+        // 2. Fresh unique slug passes Precognition-Validate-Only: slug even while `data.title` is empty.
+        app.post("/cp/collections/articles")
+            .precognitive()
+            .header("Precognition-Validate-Only", "slug")
+            .json(json!({
+                "slug": "precognition-unique-slug",
+                "status": "draft",
+                "data": { "title": "" }
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_successful_precognition();
+
+        // 3. Relation field check (`data.author`) catches nonexistent entry IDs and passes valid IDs.
+        let bad_rel = app
+            .post("/cp/collections/articles")
+            .precognitive()
+            .header("Precognition-Validate-Only", "data.author")
+            .json(json!({
+                "slug": "",
+                "status": "draft",
+                "data": { "author": "01JDOESNOTEXIST00000000000" }
+            }))
+            .acting_as(&admin)
+            .await;
+        bad_rel.assert_unprocessable();
+        let bad_rel_json: Value = bad_rel.json();
+        assert!(
+            bad_rel_json["errors"]["data.author"].is_array(),
+            "expected broken author relation error: {bad_rel_json}"
+        );
+        assert!(bad_rel_json["errors"]["slug"].is_null());
+
+        app.post("/cp/collections/articles")
+            .precognitive()
+            .header("Precognition-Validate-Only", "data.author")
+            .json(json!({
+                "slug": "",
+                "status": "draft",
+                "data": { "author": "01JAUTH0000000000000000001" }
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_successful_precognition();
+
+        // 4. PUT /cp/collections/articles/entries/{id} allows keeping own slug and rejects another entry's slug.
+        app.put("/cp/collections/articles/entries/01JART00000000000000000002")
+            .precognitive()
+            .header("Precognition-Validate-Only", "slug")
+            .json(json!({
+                "slug": "blueprints-in-git",
+                "status": "draft",
+                "data": { "title": "Why we moved our blueprints into Git" }
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_successful_precognition();
+
+        let update_collision = app
+            .put("/cp/collections/articles/entries/01JART00000000000000000002")
+            .precognitive()
+            .header("Precognition-Validate-Only", "slug")
+            .json(json!({
+                "slug": "field-types-every-day",
+                "status": "draft",
+                "publishedAt": "2026-12-10T10:00:00Z",
+                "data": { "title": "Why we moved our blueprints into Git" }
+            }))
+            .acting_as(&admin)
+            .await;
+        update_collision.assert_unprocessable();
+        assert!(update_collision.json()["errors"]["slug"].is_array());
+
+        // 5. Fail-closed RBAC still enforced during Precognition (author without entries.publish -> 403).
+        app.post("/cp/collections/articles")
+            .precognitive()
+            .json(json!({
+                "slug": "unauthorized-publish-probe",
+                "status": "published",
+                "data": { "title": "Should be forbidden" }
+            }))
+            .acting_as(&author)
+            .await
+            .assert_forbidden();
+
+        // 6. Zero files created on disk after all Precognition requests.
+        let after_files: usize = fs::read_dir(root.join("content/collections/articles"))
+            .unwrap()
+            .count();
+        assert_eq!(initial_files, after_files);
+
+        // 7. POST /cp/api/taxonomies/tags/terms Precognition checks duplicate/reserved slugs without writing YAML.
+        let dup_term = app
+            .post("/cp/api/taxonomies/tags/terms")
+            .precognitive()
+            .header("Precognition-Validate-Only", "slug")
+            .json(json!({ "title": "Rust" }))
+            .acting_as(&admin)
+            .await;
+        dup_term.assert_unprocessable();
+        assert!(dup_term.json()["errors"]["slug"].is_array());
+
+        app.post("/cp/api/taxonomies/tags/terms")
+            .precognitive()
+            .json(json!({ "title": "Precognition Live" }))
+            .acting_as(&admin)
+            .await
+            .assert_successful_precognition();
+        assert!(
+            !root.join("content/taxonomies/tags/precognition-live.yaml").exists(),
+            "Precognition term validation must never write term YAML to disk"
         );
 
         Ok(())

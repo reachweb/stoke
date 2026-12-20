@@ -1,3 +1,13 @@
+import { toast } from 'sonner';
+
+export const CSRF_ERROR_HEADER = 'x-csrf-error';
+export const CSRF_MISMATCH_VALUE = 'token-mismatch';
+export const CSRF_TOAST_ID = 'stoke-csrf-mismatch';
+
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+let inFlightRefreshPromise: Promise<boolean> | null = null;
+
 /**
  * Reads the Laravel `XSRF-TOKEN` cookie (URL-decoded) or `<meta name="csrf-token">` tag
  * so non-Inertia JSON `fetch` mutations (e.g., SlideoutDrawer PUT/POST saves and inline
@@ -62,4 +72,371 @@ export function buildJsonHeaders(extra: Record<string, string> = {}): Record<str
         ...buildCsrfHeaders(),
         ...extra,
     };
+}
+
+/**
+ * Returns `true` when a `fetch` `Response` is a Laravel `PreventRequestForgery` rejection
+ * (`403 Forbidden` with `X-CSRF-Error: token-mismatch`), distinct from RBAC or preview-token 403s.
+ */
+export function isCsrfMismatchResponse(
+    response: Pick<Response, 'status' | 'headers'> | null | undefined,
+): boolean {
+    if (!response || response.status !== 403) {
+        return false;
+    }
+    const headerVal = response.headers?.get(CSRF_ERROR_HEADER);
+    return headerVal?.trim().toLowerCase() === CSRF_MISMATCH_VALUE;
+}
+
+/**
+ * Returns `true` when an Inertia `httpException` payload carries `403` + `X-CSRF-Error: token-mismatch`.
+ */
+export function isCsrfMismatchHttpException(
+    response:
+        | {
+              status?: number;
+              headers?: Record<string, string | undefined> | Headers;
+          }
+        | null
+        | undefined,
+): boolean {
+    if (!response || response.status !== 403 || !response.headers) {
+        return false;
+    }
+    if (typeof (response.headers as Headers).get === 'function') {
+        const val = (response.headers as Headers).get(CSRF_ERROR_HEADER);
+        return val?.trim().toLowerCase() === CSRF_MISMATCH_VALUE;
+    }
+    for (const [key, value] of Object.entries(response.headers)) {
+        if (key.toLowerCase() === CSRF_ERROR_HEADER && typeof value === 'string') {
+            return value.trim().toLowerCase() === CSRF_MISMATCH_VALUE;
+        }
+    }
+    return false;
+}
+
+function sanitizeRelativeCpPrefix(raw?: string | null): string {
+    const trimmed = (raw ?? '').trim().replace(/\/+$/, '');
+    if (trimmed.startsWith('/') && !trimmed.startsWith('//') && !trimmed.includes('://')) {
+        return trimmed;
+    }
+    return '/cp';
+}
+
+/**
+ * Reads the mounted Control Panel prefix from Inertia's initial DOM page JSON (defaulting to `/cp`).
+ */
+export function resolveCpPrefixFromDom(): string {
+    if (typeof document === 'undefined') {
+        return '/cp';
+    }
+    try {
+        const scriptEl = document.querySelector<HTMLScriptElement>('script[data-page="app"]');
+        const rawJson =
+            scriptEl?.textContent?.trim() ||
+            document.getElementById('app')?.getAttribute('data-page')?.trim();
+        if (!rawJson) {
+            return '/cp';
+        }
+        const parsed = JSON.parse(rawJson) as {
+            props?: { brand?: { cpPrefix?: string } };
+        };
+        return sanitizeRelativeCpPrefix(parsed?.props?.brand?.cpPrefix);
+    } catch {
+        return '/cp';
+    }
+}
+
+/**
+ * Resolves the lightweight, non-cacheable `GET {cpPrefix}/csrf` ping URL that refreshes
+ * Laravel's `XSRF-TOKEN` cookie without triggering auth redirects or database queries.
+ */
+export function resolveCsrfPingUrl(cpPrefix?: string): string {
+    const prefix = cpPrefix ? sanitizeRelativeCpPrefix(cpPrefix) : resolveCpPrefixFromDom();
+    return `${prefix}/csrf`;
+}
+
+export interface CsrfToastOptions {
+    refreshed?: boolean;
+    onReload?: () => void;
+}
+
+/**
+ * Surfaces a non-destructive, deduplicated Sonner warning toast when a CSRF token mismatch
+ * cannot be recovered transparently — preserving all unsaved editor form state.
+ */
+export function notifyCsrfMismatchToast(options: CsrfToastOptions = {}): void {
+    const onReload =
+        options.onReload ??
+        (() => {
+            if (typeof window !== 'undefined' && typeof window.location?.reload === 'function') {
+                window.location.reload();
+            }
+        });
+
+    if (options.refreshed) {
+        toast.warning('Security token refreshed.', {
+            id: CSRF_TOAST_ID,
+            description:
+                'Your unsaved changes are intact — try your action again, or reload if your session signed out.',
+            action: {
+                label: 'Reload',
+                onClick: onReload,
+            },
+        });
+        return;
+    }
+
+    toast.warning('Your session security token expired.', {
+        id: CSRF_TOAST_ID,
+        description:
+            'Your unsaved changes are still on this page. Reload to refresh your session and continue.',
+        action: {
+            label: 'Reload',
+            onClick: onReload,
+        },
+    });
+}
+
+export interface RefreshCsrfOptions {
+    pingUrl?: string;
+    cpPrefix?: string;
+    fetchImpl?: typeof fetch;
+    signal?: AbortSignal;
+}
+
+/**
+ * Issues a lightweight `GET {cpPrefix}/csrf` request so Laravel's `PreventRequestForgery`
+ * middleware emits a fresh `XSRF-TOKEN` cookie. Deduplicates concurrent default refreshes.
+ */
+export async function refreshCsrfToken(options: RefreshCsrfOptions = {}): Promise<boolean> {
+    const useSharedDedupe = !options.fetchImpl && !options.pingUrl && !options.signal;
+    if (useSharedDedupe && inFlightRefreshPromise) {
+        return inFlightRefreshPromise;
+    }
+
+    const doFetch = options.fetchImpl ?? globalThis.fetch;
+    if (typeof doFetch !== 'function') {
+        return false;
+    }
+
+    const pingUrl = options.pingUrl ?? resolveCsrfPingUrl(options.cpPrefix);
+    const run = (async () => {
+        try {
+            const res = await doFetch(pingUrl, {
+                method: 'GET',
+                credentials: 'same-origin',
+                cache: 'no-store',
+                headers: {
+                    'X-Requested-With': 'XMLHttpRequest',
+                },
+                signal: options.signal,
+            });
+            return res.ok;
+        } catch {
+            return false;
+        }
+    })();
+
+    if (!useSharedDedupe) {
+        return run;
+    }
+
+    inFlightRefreshPromise = run.finally(() => {
+        inFlightRefreshPromise = null;
+    });
+    return inFlightRefreshPromise;
+}
+
+function isSameOriginRequest(input: RequestInfo | URL): boolean {
+    const rawUrl =
+        typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.href
+              : typeof Request !== 'undefined' && input instanceof Request
+                ? input.url
+                : '';
+
+    const trimmed = rawUrl.trim();
+    if (!trimmed) {
+        return false;
+    }
+    if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+        return true;
+    }
+    if (typeof window === 'undefined' || !window.location?.origin) {
+        return false;
+    }
+    try {
+        const resolved = new URL(trimmed, window.location.origin);
+        return resolved.origin === window.location.origin;
+    } catch {
+        return false;
+    }
+}
+
+function isReplayableRequest(input: RequestInfo | URL, body: BodyInit | null | undefined): boolean {
+    if (typeof Request !== 'undefined' && input instanceof Request && input.body !== null) {
+        return false;
+    }
+    if (body === undefined || body === null) {
+        return true;
+    }
+    if (typeof ReadableStream !== 'undefined' && body instanceof ReadableStream) {
+        return false;
+    }
+    return true;
+}
+
+function withFreshCsrfHeaders(
+    inputHeaders: HeadersInit | undefined,
+    forceRefresh: boolean,
+): Record<string, string> {
+    const out: Record<string, string> = {};
+    if (inputHeaders) {
+        if (inputHeaders instanceof Headers) {
+            inputHeaders.forEach((value, key) => {
+                out[key] = value;
+            });
+        } else if (Array.isArray(inputHeaders)) {
+            for (const [key, value] of inputHeaders) {
+                out[key] = value;
+            }
+        } else {
+            Object.assign(out, inputHeaders);
+        }
+    }
+
+    const hasCsrf = Object.keys(out).some((k) => {
+        const lower = k.toLowerCase();
+        return lower === 'x-xsrf-token' || lower === 'x-csrf-token';
+    });
+
+    if (forceRefresh) {
+        for (const key of Object.keys(out)) {
+            const lower = key.toLowerCase();
+            if (lower === 'x-xsrf-token' || lower === 'x-csrf-token') {
+                delete out[key];
+            }
+        }
+    }
+
+    if (forceRefresh || !hasCsrf) {
+        Object.assign(out, buildCsrfHeaders());
+    }
+
+    return out;
+}
+
+export interface CpFetchOptions {
+    fetchImpl?: typeof fetch;
+    cpPrefix?: string;
+    pingUrl?: string;
+    notifyOnFailure?: boolean;
+    retryOnCsrfMismatch?: boolean;
+}
+
+/**
+ * Shared Control Panel `fetch` helper with centralized `X-CSRF-Error: token-mismatch` recovery:
+ * 1. Attaches `credentials: 'same-origin'` and live CSRF headers on same-origin mutating requests.
+ * 2. When Laravel responds with `403` + `X-CSRF-Error: token-mismatch`, refreshes the `XSRF-TOKEN`
+ *    cookie via `GET {cpPrefix}/csrf` and transparently retries the mutation once with fresh headers.
+ * 3. If the retry still fails CSRF or authentication (e.g., expired session), fires a deduplicated
+ *    non-destructive Sonner warning toast with a Reload action while preserving unsaved editor state.
+ */
+export async function cpFetch(
+    input: RequestInfo | URL,
+    init: RequestInit = {},
+    options: CpFetchOptions = {},
+): Promise<Response> {
+    const doFetch = options.fetchImpl ?? globalThis.fetch;
+    const isRequestObj = typeof Request !== 'undefined' && input instanceof Request;
+    const method = (init.method ?? (isRequestObj ? input.method : 'GET')).toUpperCase();
+    const sameOrigin = isSameOriginRequest(input);
+    const isMutating = MUTATING_METHODS.has(method);
+    const baseHeaders = init.headers ?? (isRequestObj ? input.headers : undefined);
+
+    const requestInit: RequestInit = {
+        ...init,
+        credentials: init.credentials ?? 'same-origin',
+        ...(sameOrigin && isMutating
+            ? { headers: withFreshCsrfHeaders(baseHeaders, false) }
+            : {}),
+    };
+
+    const response = await doFetch(input, requestInit);
+    if (!sameOrigin || !isCsrfMismatchResponse(response)) {
+        return response;
+    }
+
+    const shouldRetry =
+        options.retryOnCsrfMismatch !== false &&
+        isReplayableRequest(input, init.body) &&
+        !init.signal?.aborted;
+
+    if (shouldRetry) {
+        const refreshed = await refreshCsrfToken({
+            pingUrl: options.pingUrl,
+            cpPrefix: options.cpPrefix,
+            fetchImpl: doFetch,
+            signal: init.signal ?? undefined,
+        });
+
+        if (refreshed && !init.signal?.aborted) {
+            const retryInit: RequestInit = {
+                ...requestInit,
+                headers: withFreshCsrfHeaders(requestInit.headers, true),
+            };
+            const retryResponse = await doFetch(input, retryInit);
+            if (
+                (isCsrfMismatchResponse(retryResponse) || retryResponse.status === 401) &&
+                options.notifyOnFailure !== false
+            ) {
+                notifyCsrfMismatchToast({ refreshed: false });
+            }
+            return retryResponse;
+        }
+    }
+
+    if (options.notifyOnFailure !== false) {
+        notifyCsrfMismatchToast({ refreshed: false });
+    }
+    return response;
+}
+
+export interface InertiaHttpExceptionLikeEvent {
+    detail: {
+        response?: {
+            status?: number;
+            headers?: Record<string, string | undefined> | Headers;
+        };
+    };
+    preventDefault: () => void;
+}
+
+/**
+ * Centralized handler for Inertia `router.on('httpException', ...)` events.
+ *
+ * Detects `403` + `X-CSRF-Error: token-mismatch`, suppresses Inertia's raw iframe error modal
+ * via `event.preventDefault()`, refreshes the `XSRF-TOKEN` cookie in the background, and displays
+ * a non-destructive Sonner toast without clearing unsaved editor state.
+ */
+export function handleInertiaCsrfHttpException(
+    event: InertiaHttpExceptionLikeEvent,
+    options: RefreshCsrfOptions & { onReload?: () => void } = {},
+): boolean {
+    if (!isCsrfMismatchHttpException(event.detail?.response)) {
+        return false;
+    }
+    event.preventDefault();
+    void refreshCsrfToken(options).then((refreshed) => {
+        notifyCsrfMismatchToast({ refreshed, onReload: options.onReload });
+    });
+    return true;
+}
+
+/** Resets in-flight CSRF refresh deduplication state between Vitest runs. */
+export function resetCsrfRefreshForTests(): void {
+    inFlightRefreshPromise = null;
 }

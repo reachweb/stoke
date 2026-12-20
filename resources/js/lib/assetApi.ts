@@ -1,4 +1,12 @@
-import { buildCsrfHeaders, buildJsonHeaders } from '@/lib/csrf';
+import {
+    CSRF_ERROR_HEADER,
+    CSRF_MISMATCH_VALUE,
+    buildCsrfHeaders,
+    buildJsonHeaders,
+    cpFetch,
+    notifyCsrfMismatchToast,
+    refreshCsrfToken,
+} from '@/lib/csrf';
 import type {
     AssetBacklink,
     AssetItemDto,
@@ -143,7 +151,7 @@ export async function uploadAssetFile({
             ...csrfHeaders,
         };
 
-        const resp = await fetch(uploadUrl, {
+        const resp = await cpFetch(uploadUrl, {
             method: 'POST',
             credentials: 'same-origin',
             headers,
@@ -159,46 +167,71 @@ export async function uploadAssetFile({
         return body as UploadAssetResponse;
     }
 
-    return new Promise<UploadAssetResponse>((resolve, reject) => {
-        const xhr = new XMLHttpRequest();
-        xhr.open('POST', uploadUrl, true);
-        xhr.withCredentials = true;
-        xhr.setRequestHeader('Accept', 'application/json');
-        xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
-        for (const [headerName, headerValue] of Object.entries(csrfHeaders)) {
-            xhr.setRequestHeader(headerName, headerValue);
-        }
-
-        xhr.upload.onprogress = (ev) => {
-            if (ev.lengthComputable && ev.total > 0) {
-                const pct = Math.min(99, Math.round((ev.loaded / ev.total) * 100));
-                onProgress?.(pct, ev.loaded);
+    const sendViaXhr = (allowCsrfRetry: boolean): Promise<UploadAssetResponse> =>
+        new Promise<UploadAssetResponse>((resolve, reject) => {
+            const xhr = new XMLHttpRequest();
+            xhr.open('POST', uploadUrl, true);
+            xhr.withCredentials = true;
+            xhr.setRequestHeader('Accept', 'application/json');
+            xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+            for (const [headerName, headerValue] of Object.entries(buildCsrfHeaders())) {
+                xhr.setRequestHeader(headerName, headerValue);
             }
-        };
 
-        xhr.onerror = () => {
-            reject(new Error(`Network error while uploading ${file.name}.`));
-        };
+            xhr.upload.onprogress = (ev) => {
+                if (ev.lengthComputable && ev.total > 0) {
+                    const pct = Math.min(99, Math.round((ev.loaded / ev.total) * 100));
+                    onProgress?.(pct, ev.loaded);
+                }
+            };
 
-        xhr.onload = () => {
-            let parsed: (Partial<UploadAssetResponse> & { message?: string }) | null = null;
-            try {
-                parsed = JSON.parse(xhr.responseText || '{}') as Partial<UploadAssetResponse> & {
-                    message?: string;
-                };
-            } catch {
-                parsed = null;
-            }
-            if (xhr.status >= 200 && xhr.status < 300 && parsed?.asset) {
-                onProgress?.(100, file.size);
-                resolve(parsed as UploadAssetResponse);
-            } else {
+            xhr.onerror = () => {
+                reject(new Error(`Network error while uploading ${file.name}.`));
+            };
+
+            xhr.onload = () => {
+                let parsed: (Partial<UploadAssetResponse> & { message?: string }) | null = null;
+                try {
+                    parsed = JSON.parse(xhr.responseText || '{}') as Partial<UploadAssetResponse> & {
+                        message?: string;
+                    };
+                } catch {
+                    parsed = null;
+                }
+                if (xhr.status >= 200 && xhr.status < 300 && parsed?.asset) {
+                    onProgress?.(100, file.size);
+                    resolve(parsed as UploadAssetResponse);
+                    return;
+                }
+
+                const csrfErr = xhr.getResponseHeader(CSRF_ERROR_HEADER)?.trim().toLowerCase();
+                if (xhr.status === 403 && csrfErr === CSRF_MISMATCH_VALUE) {
+                    if (allowCsrfRetry) {
+                        void refreshCsrfToken().then((refreshed) => {
+                            if (refreshed) {
+                                sendViaXhr(false).then(resolve, reject);
+                            } else {
+                                notifyCsrfMismatchToast({ refreshed: false });
+                                reject(
+                                    new Error(
+                                        parsed?.message ||
+                                            'Session security token expired. Reload and try again.',
+                                    ),
+                                );
+                            }
+                        });
+                        return;
+                    }
+                    notifyCsrfMismatchToast({ refreshed: false });
+                }
+
                 reject(new Error(parsed?.message || `Upload failed (${xhr.status}).`));
-            }
-        };
+            };
 
-        xhr.send(formData);
-    });
+            xhr.send(formData);
+        });
+
+    return sendViaXhr(true);
 }
 
 export interface UpdateAssetMetaInput {
@@ -218,7 +251,7 @@ export async function updateAssetMeta({
     focalPoint,
     metaUrl = '/cp/assets/meta',
 }: UpdateAssetMetaInput): Promise<{ asset: AssetItemDto; message: string }> {
-    const resp = await fetch(metaUrl, {
+    const resp = await cpFetch(metaUrl, {
         method: 'PUT',
         credentials: 'same-origin',
         headers: buildJsonHeaders(),
@@ -256,7 +289,7 @@ export async function deleteAssetByPath({
     | { ok: true; path: string; backlinkCount: number; message: string }
     | { ok: false; conflict: true; backlinks: AssetBacklink[]; backlinkCount: number; message: string }
 > {
-    const resp = await fetch(deleteUrl, {
+    const resp = await cpFetch(deleteUrl, {
         method: 'DELETE',
         credentials: 'same-origin',
         headers: buildJsonHeaders(),
@@ -302,7 +335,7 @@ export async function createAssetFolder({
     parent?: string;
     foldersUrl?: string;
 }): Promise<{ path: string; name: string; message: string }> {
-    const resp = await fetch(foldersUrl, {
+    const resp = await cpFetch(foldersUrl, {
         method: 'POST',
         credentials: 'same-origin',
         headers: buildJsonHeaders(),

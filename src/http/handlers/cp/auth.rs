@@ -12,7 +12,8 @@ use laravel::container::Inject;
 use laravel::db;
 use laravel::event;
 use laravel::hash::Password;
-use laravel::http::{IntoResponse, Redirect, Request, Response};
+use laravel::http::header::{CACHE_CONTROL, PRAGMA};
+use laravel::http::{IntoResponse, Middleware, Next, Redirect, Request, Response, StatusCode};
 use laravel::inertia::{Inertia, props};
 use laravel::model::create;
 use laravel::rate_limit::{self, Limit};
@@ -21,7 +22,9 @@ use laravel::str::Str as _;
 use laravel::time::ToSpan;
 use laravel::validation::{Valid, ValidRequest, invalid};
 
+use crate::app::is_inertia_request;
 use crate::compat::inertia::render_cp;
+use crate::http::errors::cp_json_error;
 use crate::http::handlers::cp::shared::{ACTIVE_SITE_SESSION_KEY, resolve_stoke_config};
 use crate::http::handlers::cp::workflows::execute_observed_transaction;
 use crate::http::middleware::require_permission::{
@@ -81,6 +84,46 @@ fn cp_url(cp_prefix: &str, suffix: &str) -> String {
     } else {
         format!("{base}/{}", suffix.trim_start_matches('/'))
     }
+}
+
+/// Fail-closed guard for first-run `/cp/setup` routes (`R7.1` Wave 5).
+///
+/// Runs BEFORE `Valid<SetupInput>` so once any user exists in the database:
+/// - Precognition and JSON API probes immediately receive `403 Forbidden` (preventing email
+///   enumeration via `SetupInput`'s `unique(User::email)` rule).
+/// - Browser / Inertia requests redirect cleanly to `{cp_prefix}/login`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CpSetupGuard;
+
+impl Middleware for CpSetupGuard {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        if !User::query().exists().await? {
+            return Ok(next.run(request).await);
+        }
+
+        let is_inertia = is_inertia_request(&request);
+        if request.is_precognitive()
+            || ((request.wants_json() || request.expects_json()) && !is_inertia)
+        {
+            return Ok(cp_json_error(
+                StatusCode::FORBIDDEN,
+                "setup_closed",
+                "Initial administrator setup is already complete.",
+            ));
+        }
+
+        let config = resolve_stoke_config().await;
+        Ok(Redirect::to(cp_url(&config.brand.cp_prefix, "login")).into_response())
+    }
+}
+
+/// `GET /cp/csrf` — Lightweight non-cacheable `204 No Content` endpoint inside `routing.web`
+/// whose `PreventRequestForgery` middleware refreshes the `XSRF-TOKEN` cookie for frontend
+/// CSRF-expiry recovery without triggering auth redirects or database queries.
+pub async fn csrf_cookie() -> Response {
+    Response::new(StatusCode::NO_CONTENT)
+        .with_header(CACHE_CONTROL, "private, no-store, max-age=0")
+        .with_header(PRAGMA, "no-cache")
 }
 
 /// `GET /cp/login` — renders `Auth/Login`, or redirects to `/cp/setup` when zero users exist.

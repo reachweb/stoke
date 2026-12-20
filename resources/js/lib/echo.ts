@@ -27,7 +27,7 @@ import {
 } from '@laravel/echo-react';
 import type Echo from 'laravel-echo';
 import Pusher from 'pusher-js';
-import { buildJsonHeaders } from '@/lib/csrf';
+import { buildJsonHeaders, cpFetch } from '@/lib/csrf';
 import type { SharedReverbConfig } from '@/types/inertia';
 
 /** Canonical Stoke real-time connection status (`'disabled'` when Reverb is off). */
@@ -165,15 +165,22 @@ export function createBroadcastAuthHandler(
             return;
         }
 
-        void doFetch(endpoint, {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers: buildJsonHeaders(),
-            body: JSON.stringify({
-                socket_id: socketId,
-                channel_name: channelName,
-            }),
-        })
+        void cpFetch(
+            endpoint,
+            {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: buildJsonHeaders(),
+                body: JSON.stringify({
+                    socket_id: socketId,
+                    channel_name: channelName,
+                }),
+            },
+            {
+                fetchImpl: doFetch,
+                notifyOnFailure: false,
+            },
+        )
             .then(async (response) => {
                 if (!response.ok) {
                     throw new Error(

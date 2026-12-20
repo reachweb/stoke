@@ -11,6 +11,7 @@ import {
     subscribeTheme,
     useTheme,
 } from '@/hooks/useTheme';
+import { handleInertiaCsrfHttpException } from '@/lib/csrf';
 import {
     configureRealtime,
     createStokeLiveOptions,
@@ -126,11 +127,17 @@ if (typeof document !== 'undefined') {
     const stopNavigateSync = router.on('navigate', (event) => {
         syncPageRuntime(event.detail.page.props as Record<string, unknown>);
     });
+    // Intercept Laravel `PreventRequestForgery` 403 (`X-CSRF-Error: token-mismatch`) responses
+    // without wiping unsaved form state or showing Inertia's raw iframe error modal.
+    const stopHttpExceptionSync = router.on('httpException', (event) => {
+        handleInertiaCsrfHttpException(event);
+    });
 
     import.meta.hot?.dispose(() => {
         stopThemeSync();
         stopBeforeUpdateSync();
         stopNavigateSync();
+        stopHttpExceptionSync();
         disconnectRealtime();
     });
 

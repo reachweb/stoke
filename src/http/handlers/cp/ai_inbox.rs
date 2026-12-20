@@ -21,6 +21,9 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use laravel::auth::Authenticated;
+use laravel::axum::body::Body;
+use laravel::axum::extract::FromRequest;
+use laravel::axum::response::Response as AxumResponse;
 use laravel::container::Inject;
 use laravel::db;
 use laravel::http::header::{CACHE_CONTROL, PRAGMA, HeaderValue};
@@ -40,6 +43,9 @@ use tokio::sync::OnceCell;
 use crate::compat::inertia::{FieldError, live_on_private_pair, render_cp, to_invalid_input};
 use crate::compat::workflow::{WorkflowController, chrono_to_jiff, jiff_to_chrono, review_token};
 use crate::events::{EditorialReviewUpdated, McpActionLogged};
+use crate::http::precognition::{
+    error_to_axum_response, precognitive_rejection_for_errors, response_to_axum,
+};
 use crate::http::handlers::cp::entries::{
     broadcast_entry_saved, collect_backlinks_for_targets, entry_display_title, forbidden_response,
     format_relative_time, format_table_timestamp, json_no_store, load_user_roles,
@@ -218,20 +224,194 @@ struct ReviewActionPayload {
     force: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct CreateTokenPayload {
+    #[serde(default)]
     name: String,
     #[serde(default)]
     scopes: Vec<String>,
-    #[serde(default)]
+    #[serde(default, alias = "draft_only")]
     draft_only: bool,
-    #[serde(default)]
+    #[serde(default, alias = "expires_in_days")]
     expires_in_days: Option<i64>,
-    #[serde(default)]
+    #[serde(default, alias = "expires_at")]
     expires_at: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "rate_limit_rpm")]
     rate_limit_rpm: Option<i32>,
+}
+
+/// Precognition-aware validated payload for `POST /cp/settings/tokens`.
+pub struct ValidatedTokenCreate {
+    clean_name: String,
+    canonical_scopes: Vec<String>,
+    draft_only: bool,
+    rate_limit_rpm: i32,
+    expires_dt: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    request: Request,
+}
+
+impl<S: Send + Sync> FromRequest<S> for ValidatedTokenCreate {
+    type Rejection = AxumResponse;
+
+    async fn from_request(
+        http_req: laravel::axum::http::Request<Body>,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let mut request = Request::from_request(http_req, state)
+            .await
+            .map_err(error_to_axum_response)?;
+        let app_state = laravel::resolve::<AppState>()
+            .await
+            .map_err(error_to_axum_response)?;
+        let config = app_state.content_store.config();
+
+        let payload: CreateTokenPayload = read_json_payload(&mut request)
+            .await
+            .map_err(error_to_axum_response)?;
+
+        let mut errors = Vec::new();
+
+        let clean_name = payload.name.trim().to_owned();
+        if clean_name.is_empty()
+            || clean_name.chars().count() > MAX_TOKEN_NAME_CHARS
+            || clean_name.chars().any(char::is_control)
+        {
+            errors.push(FieldError::new(
+                "name",
+                format!("Token name must be 1–{MAX_TOKEN_NAME_CHARS} printable characters."),
+            ));
+        }
+
+        // Validate scopes strictly against canonical Stoke MCP scopes.
+        let mut canonical_scopes: Vec<String> = Vec::new();
+        if payload.scopes.len() > 16 {
+            errors.push(FieldError::new("scopes", "Too many scopes specified."));
+        } else {
+            for raw_scope in &payload.scopes {
+                match raw_scope.trim().parse::<McpScope>() {
+                    Ok(parsed) => {
+                        let s = parsed.as_str().to_owned();
+                        if !canonical_scopes.contains(&s) {
+                            canonical_scopes.push(s);
+                        }
+                    }
+                    Err(_) => {
+                        errors.push(FieldError::new(
+                            "scopes",
+                            format!(
+                                "Invalid scope '{}'. Allowed scopes: mcp:read, mcp:schema, mcp:write, mcp:publish.",
+                                raw_scope.trim()
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        if canonical_scopes.is_empty() {
+            errors.push(FieldError::new(
+                "scopes",
+                "Select at least one MCP scope (for example mcp:read).",
+            ));
+        }
+        // Sort scopes into deterministic canonical display order.
+        let order = ["mcp:read", "mcp:schema", "mcp:write", "mcp:publish"];
+        canonical_scopes.sort_by_key(|s| order.iter().position(|o| o == s).unwrap_or(99));
+
+        let rate_limit_rpm = payload
+            .rate_limit_rpm
+            .unwrap_or_else(|| i32::try_from(config.mcp.rate_limit_rpm.max(1)).unwrap_or(60));
+        if !(1..=MAX_RATE_LIMIT_RPM).contains(&rate_limit_rpm) {
+            errors.push(FieldError::new(
+                "rateLimitRpm",
+                format!("Rate limit must be between 1 and {MAX_RATE_LIMIT_RPM} requests per minute."),
+            ));
+        }
+
+        let now = Utc::now();
+        let expires_dt: Option<DateTime<Utc>> = if let Some(raw_exp) = payload
+            .expires_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let parsed = DateTime::parse_from_rfc3339(raw_exp)
+                .map(|dt| dt.with_timezone(&Utc))
+                .or_else(|_| {
+                    NaiveDate::parse_from_str(raw_exp, "%Y-%m-%d").map(|d| {
+                        d.and_hms_opt(23, 59, 59)
+                            .expect("23:59:59 is valid")
+                            .and_utc()
+                    })
+                });
+            match parsed {
+                Ok(dt) if dt > now => Some(dt),
+                Ok(_) => {
+                    errors.push(FieldError::new(
+                        "expiresAt",
+                        "Expiration date must be in the future.",
+                    ));
+                    None
+                }
+                Err(_) => {
+                    errors.push(FieldError::new(
+                        "expiresAt",
+                        "Expiration date must be YYYY-MM-DD or RFC 3339.",
+                    ));
+                    None
+                }
+            }
+        } else if let Some(days) = payload.expires_in_days {
+            if !(1..=MAX_EXPIRY_DAYS).contains(&days) {
+                errors.push(FieldError::new(
+                    "expiresInDays",
+                    format!("Expiration must be between 1 and {MAX_EXPIRY_DAYS} days."),
+                ));
+                None
+            } else {
+                Some(now + Duration::days(days))
+            }
+        } else {
+            None
+        };
+
+        if request.is_precognitive() {
+            if let Some(rejection) = precognitive_rejection_for_errors(&request, errors) {
+                return Err(rejection);
+            }
+            return Ok(Self {
+                clean_name,
+                canonical_scopes,
+                draft_only: payload.draft_only,
+                rate_limit_rpm,
+                expires_dt,
+                now,
+                request,
+            });
+        }
+
+        if !errors.is_empty() {
+            let resp = handle_validation_error(
+                &request,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation_failed",
+                errors,
+            )
+            .map_err(error_to_axum_response)?;
+            return Err(response_to_axum(resp));
+        }
+
+        Ok(Self {
+            clean_name,
+            canonical_scopes,
+            draft_only: payload.draft_only,
+            rate_limit_rpm,
+            expires_dt,
+            now,
+            request,
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1826,128 +2006,22 @@ pub async fn tokens_index(
 pub async fn tokens_store(
     Authenticated(user): Authenticated<User>,
     state: Inject<AppState>,
-    mut request: Request,
+    validated: ValidatedTokenCreate,
 ) -> laravel::Result<Response> {
     let config = state.content_store.config();
     let cp_prefix = config.brand.cp_prefix.trim_end_matches('/').to_owned();
-
-    let payload: CreateTokenPayload = read_json_payload(&mut request).await?;
-    let mut errors = Vec::new();
-
-    let clean_name = payload.name.trim();
-    if clean_name.is_empty()
-        || clean_name.chars().count() > MAX_TOKEN_NAME_CHARS
-        || clean_name.chars().any(char::is_control)
-    {
-        errors.push(FieldError::new(
-            "name",
-            format!("Token name must be 1–{MAX_TOKEN_NAME_CHARS} printable characters."),
-        ));
-    }
-
-    // Validate scopes strictly against canonical Stoke MCP scopes.
-    let mut canonical_scopes: Vec<String> = Vec::new();
-    if payload.scopes.len() > 16 {
-        errors.push(FieldError::new("scopes", "Too many scopes specified."));
-    } else {
-        for raw_scope in &payload.scopes {
-            match raw_scope.trim().parse::<McpScope>() {
-                Ok(parsed) => {
-                    let s = parsed.as_str().to_owned();
-                    if !canonical_scopes.contains(&s) {
-                        canonical_scopes.push(s);
-                    }
-                }
-                Err(_) => {
-                    errors.push(FieldError::new(
-                        "scopes",
-                        format!(
-                            "Invalid scope '{}'. Allowed scopes: mcp:read, mcp:schema, mcp:write, mcp:publish.",
-                            raw_scope.trim()
-                        ),
-                    ));
-                }
-            }
-        }
-    }
-    if canonical_scopes.is_empty() {
-        errors.push(FieldError::new(
-            "scopes",
-            "Select at least one MCP scope (for example mcp:read).",
-        ));
-    }
-    // Sort scopes into deterministic canonical display order.
-    let order = ["mcp:read", "mcp:schema", "mcp:write", "mcp:publish"];
-    canonical_scopes.sort_by_key(|s| order.iter().position(|o| o == s).unwrap_or(99));
-
-    let rate_limit_rpm = payload
-        .rate_limit_rpm
-        .unwrap_or_else(|| i32::try_from(config.mcp.rate_limit_rpm.max(1)).unwrap_or(60));
-    if !(1..=MAX_RATE_LIMIT_RPM).contains(&rate_limit_rpm) {
-        errors.push(FieldError::new(
-            "rateLimitRpm",
-            format!("Rate limit must be between 1 and {MAX_RATE_LIMIT_RPM} requests per minute."),
-        ));
-    }
-
-    let now = Utc::now();
-    let expires_dt: Option<DateTime<Utc>> = if let Some(raw_exp) = payload
-        .expires_at
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let parsed = DateTime::parse_from_rfc3339(raw_exp)
-            .map(|dt| dt.with_timezone(&Utc))
-            .or_else(|_| {
-                NaiveDate::parse_from_str(raw_exp, "%Y-%m-%d").map(|d| {
-                    d.and_hms_opt(23, 59, 59)
-                        .expect("23:59:59 is valid")
-                        .and_utc()
-                })
-            });
-        match parsed {
-            Ok(dt) if dt > now => Some(dt),
-            Ok(_) => {
-                errors.push(FieldError::new(
-                    "expiresAt",
-                    "Expiration date must be in the future.",
-                ));
-                None
-            }
-            Err(_) => {
-                errors.push(FieldError::new(
-                    "expiresAt",
-                    "Expiration date must be YYYY-MM-DD or RFC 3339.",
-                ));
-                None
-            }
-        }
-    } else if let Some(days) = payload.expires_in_days {
-        if !(1..=MAX_EXPIRY_DAYS).contains(&days) {
-            errors.push(FieldError::new(
-                "expiresInDays",
-                format!("Expiration must be between 1 and {MAX_EXPIRY_DAYS} days."),
-            ));
-            None
-        } else {
-            Some(now + Duration::days(days))
-        }
-    } else {
-        None
-    };
-
-    if !errors.is_empty() {
-        return handle_validation_error(
-            &request,
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "validation_failed",
-            errors,
-        );
-    }
+    let ValidatedTokenCreate {
+        clean_name,
+        canonical_scopes,
+        draft_only,
+        rate_limit_rpm,
+        expires_dt,
+        now,
+        request,
+    } = validated;
 
     let site_draft_only = resolve_live_draft_only_policy(&state).await;
-    let effective_draft_only = payload.draft_only || site_draft_only;
+    let effective_draft_only = draft_only || site_draft_only;
 
     let generated = generate_pat().map_err(io::Error::other)?;
     let expires_ts = match expires_dt {
@@ -1957,7 +2031,7 @@ pub async fn tokens_store(
 
     let created = create!(McpToken {
         user_id: Some(user.id),
-        name: clean_name.to_owned(),
+        name: clean_name,
         token_hash: generated.token_hash,
         token_prefix: generated.token_prefix,
         scopes: json!(canonical_scopes),

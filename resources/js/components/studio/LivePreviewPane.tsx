@@ -17,7 +17,13 @@ import { toast } from 'sonner';
 import { PreviewClickToEditOverlay } from '@/components/studio/PreviewClickToEditOverlay';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import { buildCsrfHeaders, buildJsonHeaders } from '@/lib/csrf';
+import {
+    buildCsrfHeaders,
+    buildJsonHeaders,
+    cpFetch,
+    isCsrfMismatchResponse,
+    notifyCsrfMismatchToast,
+} from '@/lib/csrf';
 import {
     getRealtimeEcho,
     getRealtimeSocketId,
@@ -504,31 +510,48 @@ export function LivePreviewPane({
 
             setIsPushing(true);
             try {
-                const res = await doFetch(`${normalizedPrefix}/preview/${encodeURIComponent(token)}`, {
-                    method: 'POST',
-                    credentials: 'same-origin',
-                    headers: buildPreviewHeaders(),
-                    body: JSON.stringify({
-                        collection: draft.collection,
-                        entryId: draft.entryId,
-                        site: draft.site,
-                        blueprint: draft.blueprint,
-                        slug: draft.slug,
-                        status: draft.status,
-                        publishedAt: draft.publishedAt,
-                        originId: draft.originId,
-                        data: draft.data,
-                        bodyMarkdown: draft.bodyMarkdown,
-                        isDirty: draft.isDirty,
-                        retry: Boolean(options?.retry),
-                    }),
-                    signal: controller.signal,
-                });
+                const res = await cpFetch(
+                    `${normalizedPrefix}/preview/${encodeURIComponent(token)}`,
+                    {
+                        method: 'POST',
+                        credentials: 'same-origin',
+                        headers: buildPreviewHeaders(),
+                        body: JSON.stringify({
+                            collection: draft.collection,
+                            entryId: draft.entryId,
+                            site: draft.site,
+                            blueprint: draft.blueprint,
+                            slug: draft.slug,
+                            status: draft.status,
+                            publishedAt: draft.publishedAt,
+                            originId: draft.originId,
+                            data: draft.data,
+                            bodyMarkdown: draft.bodyMarkdown,
+                            isDirty: draft.isDirty,
+                            retry: Boolean(options?.retry),
+                        }),
+                        signal: controller.signal,
+                    },
+                    {
+                        fetchImpl: doFetch,
+                        cpPrefix: normalizedPrefix,
+                        notifyOnFailure: false,
+                    },
+                );
 
                 if (!res.ok) {
-                    if (res.status === 403 && mountedRef.current && seq === pushSeqRef.current) {
-                        sessionTokenRef.current = null;
-                        setBootError('Preview session expired. Try again to start a new preview.');
+                    if (mountedRef.current && seq === pushSeqRef.current) {
+                        if (isCsrfMismatchResponse(res)) {
+                            notifyCsrfMismatchToast({ refreshed: false });
+                            setBootError(
+                                'Session security token expired. Reload to refresh your session and resume live preview.',
+                            );
+                        } else if (res.status === 403) {
+                            sessionTokenRef.current = null;
+                            setBootError(
+                                'Preview session expired. Try again to start a new preview.',
+                            );
+                        }
                     }
                     return;
                 }
@@ -593,16 +616,31 @@ export function LivePreviewPane({
 
         void (async () => {
             try {
-                const res = await doFetch(`${normalizedPrefix}/preview/session`, {
-                    method: 'POST',
-                    credentials: 'same-origin',
-                    headers: buildPreviewHeaders(),
-                    body: JSON.stringify(initialDraft),
-                    signal: controller.signal,
-                });
+                const res = await cpFetch(
+                    `${normalizedPrefix}/preview/session`,
+                    {
+                        method: 'POST',
+                        credentials: 'same-origin',
+                        headers: buildPreviewHeaders(),
+                        body: JSON.stringify(initialDraft),
+                        signal: controller.signal,
+                    },
+                    {
+                        fetchImpl: doFetch,
+                        cpPrefix: normalizedPrefix,
+                        notifyOnFailure: false,
+                    },
+                );
                 if (!res.ok) {
                     if (mountedRef.current && !controller.signal.aborted) {
-                        setBootError(`Could not start live preview (HTTP ${res.status}).`);
+                        if (isCsrfMismatchResponse(res)) {
+                            notifyCsrfMismatchToast({ refreshed: false });
+                            setBootError(
+                                'Session security token expired. Reload to refresh your session and start live preview.',
+                            );
+                        } else {
+                            setBootError(`Could not start live preview (HTTP ${res.status}).`);
+                        }
                     }
                     return;
                 }

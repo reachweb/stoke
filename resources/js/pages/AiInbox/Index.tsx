@@ -33,7 +33,7 @@ import {
 } from '@/components/ui/alert-dialog';
 import { Button } from '@/components/ui/button';
 import { StudioLayout } from '@/layouts/StudioLayout';
-import { buildJsonHeaders } from '@/lib/csrf';
+import { buildJsonHeaders, cpFetch } from '@/lib/csrf';
 import { usePollingFallback } from '@/lib/echo';
 import { cn } from '@/lib/utils';
 import type { FieldType, ResolvedFieldDef } from '@/types/blueprint';
@@ -234,7 +234,7 @@ export default function AiInboxPage() {
         setApprovingId(review.id);
         setActionError(null);
         try {
-            const resp = await fetch(review.approveUrl, {
+            const resp = await cpFetch(review.approveUrl, {
                 method: 'POST',
                 credentials: 'same-origin',
                 headers: buildJsonHeaders(),
@@ -266,7 +266,7 @@ export default function AiInboxPage() {
         setRejecting(true);
         setActionError(null);
         try {
-            const resp = await fetch(selectedReview.rejectUrl, {
+            const resp = await cpFetch(selectedReview.rejectUrl, {
                 method: 'POST',
                 credentials: 'same-origin',
                 headers: buildJsonHeaders(),

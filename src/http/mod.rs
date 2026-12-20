@@ -4,3 +4,4 @@ pub mod errors;
 pub mod handlers;
 pub mod middleware;
 pub mod origin;
+pub mod precognition;

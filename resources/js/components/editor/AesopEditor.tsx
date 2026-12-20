@@ -39,7 +39,7 @@ import {
     tiptapDocToAesopNodes,
     type AesopNode,
 } from '@/lib/aesopCodec';
-import { buildCsrfHeaders } from '@/lib/csrf';
+import { buildCsrfHeaders, cpFetch } from '@/lib/csrf';
 import { cn } from '@/lib/utils';
 import type { ResolvedBlockDef } from '@/types/blueprint';
 
@@ -303,7 +303,7 @@ export function AesopEditor({
                         ...buildCsrfHeaders(),
                     };
 
-                    const resp = await fetch(uploadUrl, {
+                    const resp = await cpFetch(uploadUrl, {
                         method: 'POST',
                         credentials: 'same-origin',
                         headers,

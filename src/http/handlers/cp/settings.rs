@@ -16,13 +16,16 @@ use std::time::Instant;
 
 use chrono::Utc;
 use laravel::auth::Authenticated;
+use laravel::axum::body::Body;
+use laravel::axum::extract::FromRequest;
+use laravel::axum::response::Response as AxumResponse;
 use laravel::container::Inject;
 use laravel::http::{IntoResponse, Redirect, Request, Response, StatusCode};
 use laravel::inertia::{Inertia, props};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use stoke_core::codec::frontmatter_serializer_options;
-use stoke_core::config::{ConfigError, SiteConfig};
+use stoke_core::config::{ConfigError, SiteConfig, StokeConfig};
 use stoke_core::fs::{SafePath, atomic_write_string};
 use stoke_core::search::SearchIndex;
 use stoke_templates::{FilesystemAssetChecker, ProjectValidator};
@@ -32,6 +35,9 @@ use crate::http::handlers::cp::entries::{
     color_presets_from_config, json_no_store, read_json_payload, record_cp_audit, wants_json_api,
 };
 use crate::http::handlers::cp::shared::{extract_site_domain, initials_for_name};
+use crate::http::precognition::{
+    error_to_axum_response, precognitive_rejection_for_errors, response_to_axum,
+};
 use crate::models::{McpToken, Role, User};
 use crate::state::AppState;
 
@@ -119,15 +125,134 @@ struct UpdateSiteInput {
     fallback_site: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct UpdateSettingsPayload {
-    #[serde(default)]
+    #[serde(default, alias = "brand_name")]
     brand_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "accent_hex")]
     accent_hex: Option<String>,
     #[serde(default)]
     sites: Option<Vec<UpdateSiteInput>>,
+}
+
+/// Precognition-aware validated payload for `PUT /cp/settings`.
+pub struct ValidatedSettingsUpdate {
+    updated: StokeConfig,
+    original_cp_prefix: String,
+    request: Request,
+}
+
+impl<S: Send + Sync> FromRequest<S> for ValidatedSettingsUpdate {
+    type Rejection = AxumResponse;
+
+    async fn from_request(
+        http_req: laravel::axum::http::Request<Body>,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let mut request = Request::from_request(http_req, state)
+            .await
+            .map_err(error_to_axum_response)?;
+        let app_state = laravel::resolve::<AppState>()
+            .await
+            .map_err(error_to_axum_response)?;
+
+        let payload: UpdateSettingsPayload = read_json_payload(&mut request)
+            .await
+            .map_err(error_to_axum_response)?;
+        let mut updated = (*app_state.content_store.config()).clone();
+        let original_cp_prefix = updated.brand.cp_prefix.clone();
+        let mut errors = Vec::new();
+
+        if let Some(name) = payload.brand_name {
+            let trimmed = name.trim();
+            if trimmed.is_empty()
+                || trimmed.chars().count() > 120
+                || trimmed.chars().any(char::is_control)
+            {
+                errors.push(FieldError::new(
+                    "brandName",
+                    "Brand name must be 1–120 printable characters.",
+                ));
+            } else {
+                updated.brand.name = trimmed.to_owned();
+            }
+        }
+
+        if let Some(hex) = payload.accent_hex {
+            updated.brand.accent_hex = hex.trim().to_owned();
+        }
+
+        if let Some(incoming_sites) = payload.sites {
+            if incoming_sites.is_empty() || incoming_sites.len() > 50 {
+                errors.push(FieldError::new(
+                    "sites",
+                    "Between 1 and 50 sites must be configured.",
+                ));
+            } else {
+                let mut next_sites = Vec::with_capacity(incoming_sites.len());
+                for s in incoming_sites {
+                    let handle = s.handle.trim().to_ascii_lowercase();
+                    let name = s.name.trim().to_owned();
+                    let locale = s.locale.trim().to_owned();
+                    let url_prefix = s.url_prefix.trim().to_owned();
+                    next_sites.push(SiteConfig {
+                        handle,
+                        name,
+                        locale,
+                        url_prefix,
+                        url: s
+                            .url
+                            .as_deref()
+                            .map(str::trim)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        default: s.is_default,
+                        fallback_site: s
+                            .fallback_site
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|v| !v.is_empty())
+                            .map(str::to_owned),
+                    });
+                }
+                updated.sites = next_sites;
+            }
+        }
+
+        // Security & routing invariant: `brand.cp_prefix` is boot-time only and cannot be altered via CP UI.
+        updated.brand.cp_prefix = original_cp_prefix.clone();
+
+        if let Err(err) = updated.validate() {
+            let mapped = map_config_error(&err);
+            if !errors.iter().any(|e| e.field_path == mapped.field_path) {
+                errors.push(mapped);
+            }
+        }
+
+        if request.is_precognitive() {
+            if let Some(rejection) = precognitive_rejection_for_errors(&request, errors) {
+                return Err(rejection);
+            }
+            return Ok(Self {
+                updated,
+                original_cp_prefix,
+                request,
+            });
+        }
+
+        if !errors.is_empty() {
+            let resp = handle_settings_validation_error(&request, errors)
+                .map_err(error_to_axum_response)?;
+            return Err(response_to_axum(resp));
+        }
+
+        Ok(Self {
+            updated,
+            original_cp_prefix,
+            request,
+        })
+    }
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -345,78 +470,13 @@ pub async fn update(
     Authenticated(user): Authenticated<User>,
     state: Inject<AppState>,
     inertia: Inertia,
-    mut request: Request,
+    validated: ValidatedSettingsUpdate,
 ) -> laravel::Result<Response> {
-    let payload: UpdateSettingsPayload = read_json_payload(&mut request).await?;
-    let mut updated = (*state.content_store.config()).clone();
-    let original_cp_prefix = updated.brand.cp_prefix.clone();
-
-    if let Some(name) = payload.brand_name {
-        let trimmed = name.trim();
-        if trimmed.is_empty()
-            || trimmed.chars().count() > 120
-            || trimmed.chars().any(char::is_control)
-        {
-            return handle_settings_validation_error(
-                &request,
-                vec![FieldError::new(
-                    "brandName",
-                    "Brand name must be 1–120 printable characters.",
-                )],
-            );
-        }
-        updated.brand.name = trimmed.to_owned();
-    }
-
-    if let Some(hex) = payload.accent_hex {
-        updated.brand.accent_hex = hex.trim().to_owned();
-    }
-
-    if let Some(incoming_sites) = payload.sites {
-        if incoming_sites.is_empty() || incoming_sites.len() > 50 {
-            return handle_settings_validation_error(
-                &request,
-                vec![FieldError::new(
-                    "sites",
-                    "Between 1 and 50 sites must be configured.",
-                )],
-            );
-        }
-        let mut next_sites = Vec::with_capacity(incoming_sites.len());
-        for s in incoming_sites {
-            let handle = s.handle.trim().to_ascii_lowercase();
-            let name = s.name.trim().to_owned();
-            let locale = s.locale.trim().to_owned();
-            let url_prefix = s.url_prefix.trim().to_owned();
-            next_sites.push(SiteConfig {
-                handle,
-                name,
-                locale,
-                url_prefix,
-                url: s
-                    .url
-                    .as_deref()
-                    .map(str::trim)
-                    .unwrap_or_default()
-                    .to_owned(),
-                default: s.is_default,
-                fallback_site: s
-                    .fallback_site
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-                    .map(str::to_owned),
-            });
-        }
-        updated.sites = next_sites;
-    }
-
-    // Security & routing invariant: `brand.cp_prefix` is boot-time only and cannot be altered via CP UI.
-    updated.brand.cp_prefix = original_cp_prefix.clone();
-
-    if let Err(err) = updated.validate() {
-        return handle_settings_validation_error(&request, vec![map_config_error(&err)]);
-    }
+    let ValidatedSettingsUpdate {
+        updated,
+        original_cp_prefix,
+        request,
+    } = validated;
 
     let mut yaml =
         serde_saphyr::to_string_with_options(&updated, frontmatter_serializer_options())

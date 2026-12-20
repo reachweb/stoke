@@ -1307,3 +1307,156 @@ async fn cli_user_create_secret_password_prompt_and_user_role_console_search(
 
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// 9. Wave 5: Laravel Precognition on `/cp/setup`, `/cp/csrf` Cookie Refresh & Inertia DevTools
+// ---------------------------------------------------------------------------
+
+#[laravel::test(app = cp_auth_app)]
+async fn precognition_validates_setup_refreshes_csrf_and_fails_closed_after_first_admin(
+    app: Application,
+) -> laravel::Result<()> {
+    // 1. Lightweight GET /cp/csrf refreshes the XSRF-TOKEN cookie with strict private no-store headers.
+    let csrf_resp = app.get("/cp/csrf").await;
+    csrf_resp.assert_status(204);
+    assert!(
+        csrf_resp
+            .header("cache-control")
+            .is_some_and(|v| v.contains("no-store")),
+        "GET /cp/csrf must be non-cacheable, got: {:?}",
+        csrf_resp.header("cache-control")
+    );
+    assert!(
+        csrf_resp.cookie("XSRF-TOKEN").is_some(),
+        "GET /cp/csrf must issue a fresh XSRF-TOKEN cookie"
+    );
+
+    // 2. While 0 users exist, Precognition validates only the requested field without creating a user.
+    let bad_email = app
+        .post("/cp/setup")
+        .precognitive()
+        .header("Precognition-Validate-Only", "email")
+        .json(json!({
+            "name": "",
+            "email": "not-an-email",
+            "password": "short",
+            "password_confirmation": "mismatch"
+        }))
+        .await;
+    bad_email.assert_unprocessable();
+    assert_eq!(bad_email.header("precognition"), Some("true"));
+    let bad_email_json: Value = bad_email.json();
+    assert!(
+        bad_email_json["errors"]["email"].is_array(),
+        "expected email error: {bad_email_json}"
+    );
+    assert!(
+        bad_email_json["errors"]["name"].is_null() && bad_email_json["errors"]["password"].is_null(),
+        "Precognition-Validate-Only: email must suppress sibling field errors: {bad_email_json}"
+    );
+    assert_eq!(User::query().count().await?, 0);
+
+    // 3. Valid email passes partial Precognition (`204` + `Precognition-Success: true`) even while
+    //    other fields are still blank, and creates ZERO users.
+    let valid_email = app
+        .post("/cp/setup")
+        .precognitive()
+        .header("Precognition-Validate-Only", "email")
+        .json(json!({
+            "name": "",
+            "email": "theo@fieldnotes.dev",
+            "password": "",
+            "password_confirmation": ""
+        }))
+        .await;
+    valid_email.assert_successful_precognition();
+    assert_eq!(User::query().count().await?, 0);
+
+    // 4. Full valid Precognition check returns 204 without writing to DB.
+    let valid_full = app
+        .post("/cp/setup")
+        .precognitive()
+        .json(json!({
+            "name": "Theo Brennan",
+            "email": "theo@fieldnotes.dev",
+            "password": "CalmStudioPass2026!",
+            "password_confirmation": "CalmStudioPass2026!"
+        }))
+        .await;
+    valid_full.assert_successful_precognition();
+    assert_eq!(User::query().count().await?, 0);
+
+    // 5. Complete actual first-run setup.
+    app.post("/cp/setup")
+        .form([
+            ("name", "Theo Brennan"),
+            ("email", "theo@fieldnotes.dev"),
+            ("password", "CalmStudioPass2026!"),
+            ("password_confirmation", "CalmStudioPass2026!"),
+        ])
+        .await
+        .assert_redirect();
+    assert_eq!(User::query().count().await?, 1);
+
+    // 6. Fail-closed after setup completes: Precognition probes MUST return 403 (zero email enumeration).
+    let probe_after_setup = app
+        .post("/cp/setup")
+        .precognitive()
+        .header("Precognition-Validate-Only", "email")
+        .json(json!({
+            "email": "theo@fieldnotes.dev"
+        }))
+        .await;
+    probe_after_setup.assert_forbidden();
+    let probe_json: Value = probe_after_setup.json();
+    assert_eq!(probe_json["error"], "setup_closed");
+
+    Ok(())
+}
+
+fn devtools_local_app() -> Application {
+    app::app::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("APP_ENV", "local"),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("INERTIA_DEVTOOLS_ENABLED", "true"),
+            ("INERTIA_DEVTOOLS_HOSTS", "localhost"),
+        ])
+        .create()
+}
+
+#[laravel::test(app = devtools_local_app)]
+async fn inertia_devtools_enabled_in_local_env_records_cp_entries(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    create!(User {
+        name: "DevTools Admin",
+        email: "devtools@fieldnotes.dev",
+        password: "DevToolsPassword2026!",
+        is_super_admin: true,
+    })
+    .await?;
+
+    let login_resp = app
+        .get("/cp/login")
+        .header("Host", "localhost")
+        .await;
+    login_resp.assert_ok();
+    let devtools_id = login_resp
+        .header("x-inertia-devtools-id")
+        .expect("INERTIA_DEVTOOLS_ENABLED=true in local env must emit x-inertia-devtools-id")
+        .to_owned();
+
+    let entry_resp = app
+        .get(format!("/_inertia/devtools/entries/{devtools_id}"))
+        .header("Host", "localhost")
+        .await;
+    entry_resp.assert_ok();
+    let entry_json: Value = entry_resp.json();
+    assert_eq!(entry_json["__meta"]["component"], "Auth/Login");
+
+    Ok(())
+}

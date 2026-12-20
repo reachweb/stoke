@@ -26,6 +26,7 @@ use laravel::http::{IntoResponse, Redirect, Request, Response, StatusCode, Uploa
 use laravel::inertia::props;
 use laravel::routing::Params;
 use laravel::session::Session;
+use laravel::validation::{Field, Rule, RuleError, Rules, ValidRequest, ValidationRule};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use stoke_core::config::MediaFit;
@@ -217,12 +218,44 @@ struct UpdateAssetMetaPayload {
     focal_point: Option<IncomingFocalPoint>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CreateFolderPayload {
+/// Validated folder creation payload (`POST /cp/assets/folders`, Precognition-enabled).
+#[laravel::input]
+#[validate(authenticated, rules = Self::rules)]
+pub struct CreateFolderInput {
     #[serde(default)]
-    parent: Option<String>,
-    name: String,
+    pub parent: Option<String>,
+    #[validate(required)]
+    pub name: String,
+}
+
+struct ValidFolderNameRule;
+
+impl ValidationRule for ValidFolderNameRule {
+    async fn validate(&self, field: &Field<'_>) -> Result<(), RuleError> {
+        let raw = field.value.and_then(|v| v.as_str()).unwrap_or("");
+        sanitize_folder_name(raw)
+            .map(|_| ())
+            .map_err(|msg| field.reject(msg))
+    }
+}
+
+struct ValidFolderParentRule;
+
+impl ValidationRule for ValidFolderParentRule {
+    async fn validate(&self, field: &Field<'_>) -> Result<(), RuleError> {
+        let raw = field.value.and_then(|v| v.as_str()).unwrap_or("");
+        sanitize_folder_rel_path(raw)
+            .map(|_| ())
+            .map_err(|msg| field.reject(msg))
+    }
+}
+
+impl CreateFolderInput {
+    async fn rules(&self, _request: &Request, rules: Rules) -> laravel::Result<Rules> {
+        Ok(rules
+            .field("name", [Rule::custom(ValidFolderNameRule)])
+            .field("parent", [Rule::custom(ValidFolderParentRule)]))
+    }
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1674,11 +1707,11 @@ pub async fn create_folder(
     Authenticated(user): Authenticated<User>,
     state: Inject<AppState>,
     session: Session,
-    mut request: Request,
+    input: ValidRequest<CreateFolderInput>,
 ) -> laravel::Result<Response> {
     let config = state.content_store.config();
     let cp_prefix = config.brand.cp_prefix.trim_end_matches('/');
-    let payload: CreateFolderPayload = read_json_payload(&mut request).await?;
+    let (payload, request) = input.into_parts();
 
     let parent = match sanitize_folder_rel_path(payload.parent.as_deref().unwrap_or("")) {
         Ok(p) => p,

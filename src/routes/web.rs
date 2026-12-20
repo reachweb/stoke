@@ -78,6 +78,7 @@ pub fn cp_routes_with_upload_limit(
     let upload_limit = LimitUploads::bytes(effective_upload_limit_bytes(max_upload_bytes));
     route.prefix(cp_prefix).group(|route| {
         route.get("/favicon.svg", cp_shared::serve_favicon);
+        route.get("/csrf", cp_auth::csrf_cookie);
 
         route
             .middleware(JsonErrorEnvelope::cp())
@@ -88,7 +89,10 @@ pub fn cp_routes_with_upload_limit(
                 route.get("/login", cp_auth::show_login);
                 route.post("/login", cp_auth::login);
                 route.get("/setup", cp_auth::show_setup);
-                route.post("/setup", cp_auth::store_setup);
+                route
+                    .post("/setup", cp_auth::store_setup)
+                    .middleware(cp_auth::CpSetupGuard)
+                    .precognitive();
             });
 
             // Authenticated Control Panel routes.
@@ -100,7 +104,9 @@ pub fn cp_routes_with_upload_limit(
                 route.get("/api/search", cp_search::search);
                 route.get("/api/relations/entries", cp_entries::search_relations);
                 route.get("/api/relations/terms", cp_taxonomies::search_relations);
-                route.post("/api/taxonomies/{handle}/terms", cp_taxonomies::store_term);
+                route
+                    .post("/api/taxonomies/{handle}/terms", cp_taxonomies::store_term)
+                    .precognitive();
 
                 // Split-Screen Live Preview (`T5.2`).
                 route.post("/preview/session", cp_preview::create_session);
@@ -153,9 +159,11 @@ pub fn cp_routes_with_upload_limit(
                 route.get("/collections/{handle}/tree", cp_entries::tree);
                 route.put("/collections/{handle}/tree", cp_entries::update_tree);
                 route.get("/collections/{handle}/create", cp_entries::create);
-                route.post("/collections/{handle}", cp_entries::store);
+                route.post("/collections/{handle}", cp_entries::store).precognitive();
                 route.get("/collections/{handle}/entries/{id}", cp_entries::edit);
-                route.put("/collections/{handle}/entries/{id}", cp_entries::update);
+                route
+                    .put("/collections/{handle}/entries/{id}", cp_entries::update)
+                    .precognitive();
                 route.delete("/collections/{handle}/entries/{id}", cp_entries::destroy);
 
                 // Taxonomies (`T4.5`).
@@ -197,6 +205,7 @@ pub fn cp_routes_with_upload_limit(
                     );
                 route
                     .post("/assets/folders", cp_assets::create_folder)
+                    .precognitive()
                     .middleware(
                         RequirePermission::new("assets.upload")
                             .or_permissions(&["assets.manage"])
@@ -238,10 +247,10 @@ pub fn cp_routes_with_upload_limit(
                     )
                     .group(|route| {
                         route.get("/blueprints", cp_blueprints::index);
-                        route.post("/blueprints", cp_blueprints::store);
+                        route.post("/blueprints", cp_blueprints::store).precognitive();
                         route.post("/blueprints/preview", cp_blueprints::preview);
                         route.get("/blueprints/{*key}", cp_blueprints::edit);
-                        route.put("/blueprints/{*key}", cp_blueprints::update);
+                        route.put("/blueprints/{*key}", cp_blueprints::update).precognitive();
                     });
 
                 // Git Status, Diff & Safe Commit Viewer (`T5.6`).
@@ -299,7 +308,7 @@ pub fn cp_routes_with_upload_limit(
                     )
                     .group(|route| {
                         route.get("/settings/tokens", cp_ai_inbox::tokens_index);
-                        route.post("/settings/tokens", cp_ai_inbox::tokens_store);
+                        route.post("/settings/tokens", cp_ai_inbox::tokens_store).precognitive();
                         route.delete("/settings/tokens/{id}", cp_ai_inbox::tokens_destroy);
                         route.put("/settings/tokens/policy", cp_ai_inbox::tokens_update_policy);
                     });
@@ -314,7 +323,7 @@ pub fn cp_routes_with_upload_limit(
                     )
                     .group(|route| {
                         route.get("/settings", cp_settings::index);
-                        route.put("/settings", cp_settings::update);
+                        route.put("/settings", cp_settings::update).precognitive();
                         route.post("/settings/validate", cp_settings::validate_project);
                         route.post("/settings/reindex", cp_settings::reindex_search);
                     });

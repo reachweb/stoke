@@ -57,6 +57,19 @@ stoke dev
 - On `Ctrl-C`, `SIGTERM`, or early exit of `stoke serve`, `stoke dev` signals each supervised child process group with `SIGTERM` first (giving `laravel-vite-plugin` time to remove `public/hot`), waits up to 2 seconds, falls back to `SIGKILL` on the process group, and removes any stale regular `public/hot` file left behind.
 - If `node_modules/` is not installed yet under `--pm auto`, `stoke dev` warns and serves the prebuilt starter bundle cleanly instead of failing.
 
+### Control Panel Inertia DevTools (`INERTIA_DEVTOOLS_ENABLED=true`)
+
+When working on the Control Panel locally with `stoke dev`, you can enable `laravel-rust`'s built-in Inertia DevTools recorder by adding the following to `.env` (or prefixing `stoke dev`):
+
+```bash
+APP_ENV=local
+INERTIA_DEVTOOLS_ENABLED=true
+# Optional: allow custom local dev domains beyond localhost / 127.0.0.1
+# INERTIA_DEVTOOLS_HOSTS=localhost,*.test
+```
+
+`stoke dev` passes your environment straight through to `stoke serve`. While `APP_ENV=local` and `INERTIA_DEVTOOLS_ENABLED=true` are set, Stoke records Control Panel Inertia visits, partial reloads, live-prop refreshes, and Precognition checks in memory (redacting passwords, secrets, tokens, cookies, and authorization headers automatically) and exposes `GET /_inertia/devtools/entries/{id}` strictly to loopback / allowlisted local hosts for the Inertia DevTools browser extension. DevTools is automatically disabled outside `APP_ENV=local` and never affects Zero-JS public routes.
+
 ---
 
 ## 3. Template Helpers: `vite()` & `asset()`

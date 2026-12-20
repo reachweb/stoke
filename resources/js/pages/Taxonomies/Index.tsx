@@ -37,7 +37,7 @@ import { Input } from '@/components/ui/input';
 import { Kbd } from '@/components/ui/kbd';
 import { Label } from '@/components/ui/label';
 import { StudioLayout } from '@/layouts/StudioLayout';
-import { buildJsonHeaders } from '@/lib/csrf';
+import { buildJsonHeaders, cpFetch } from '@/lib/csrf';
 import { cn } from '@/lib/utils';
 import type {
     PaginatedTerms,
@@ -153,7 +153,7 @@ export default function TaxonomiesIndex({
         setCreating(true);
         setCreateError(null);
         try {
-            const resp = await fetch(taxonomy.createTermUrl, {
+            const resp = await cpFetch(taxonomy.createTermUrl, {
                 method: 'POST',
                 credentials: 'same-origin',
                 headers: buildJsonHeaders(),

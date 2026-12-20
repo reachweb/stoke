@@ -24,11 +24,14 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
 use laravel::auth::Authenticated;
+use laravel::axum::body::Body;
+use laravel::axum::extract::FromRequest;
+use laravel::axum::response::Response as AxumResponse;
 use laravel::broadcast;
 use laravel::container::Inject;
 use laravel::http::header::{CACHE_CONTROL, HeaderValue, X_CONTENT_TYPE_OPTIONS};
 use laravel::http::{IntoResponse, Json, Redirect, Request, Response, StatusCode};
-use laravel::inertia::{Inertia, props};
+use laravel::inertia::{self, Inertia, props};
 use laravel::model::create;
 use laravel::routing::Params;
 use laravel::session::Session;
@@ -46,9 +49,13 @@ use stoke_core::schema::{
 use stoke_core::search::{MAX_SEARCH_QUERY_CHARS, SearchIndex};
 use stoke_core::store::{ContentGraph, StoreError, UpsertEntryInput};
 use stoke_media::preset_url;
+use tokio::sync::OnceCell;
 
-use crate::compat::inertia::{FieldError, render_cp, to_invalid_input};
+use crate::compat::inertia::{FieldError, live_on_private, render_cp, to_invalid_input};
 use crate::events::EntrySaved;
+use crate::http::precognition::{
+    error_to_axum_response, precognitive_rejection_for_errors, response_to_axum,
+};
 use crate::http::handlers::cp::revisions::{
     ProvisionalAutosaveDto, delete_all_autosaves_for_entry, delete_user_autosave,
     load_entry_revision_summary, record_entry_revision_best_effort,
@@ -2224,107 +2231,72 @@ pub(crate) async fn broadcast_entry_saved(saved: &Entry, title: &str) {
     }
 }
 
-// ============================================================================
-// HTTP Handlers
-// ============================================================================
-
-/// `GET /cp/collections/{handle}` — Paginated Collection Index with search, filter, sort & partial reloads (`T4.5`).
-pub async fn index(
-    Params(handle): Params<String>,
-    Authenticated(user): Authenticated<User>,
-    state: Inject<AppState>,
-    session: Session,
-    request: Request,
-) -> laravel::Result<Response> {
-    let cp_prefix = state.config.brand.cp_prefix.trim_end_matches('/');
-    let graph = state.content_store.load();
-
-    let Some(collection_cfg) = graph.collections.get(&handle) else {
-        return Ok(not_found_response(
-            &request,
-            &format!("Collection '{handle}' not found."),
-        ));
+/// Dispatches an immediate `EntrySaved` notification when an entry is deleted so open
+/// `Entries/Index` live tables refresh cleanly across co-editors.
+pub(crate) async fn broadcast_entry_deleted(deleted: &Entry, title: &str, actor: Option<String>) {
+    let event = EntrySaved {
+        handle: deleted.collection.clone(),
+        entry_id: deleted.id.clone(),
+        site: deleted.site.clone(),
+        slug: deleted.slug.clone(),
+        title: title.to_owned(),
+        status: "deleted".to_owned(),
+        etag: String::new(),
+        updated_by: actor,
+        updated_at: Utc::now().to_rfc3339(),
     };
 
-    let roles = load_user_roles(&user).await;
-    if !roles_allow_any(
-        &user,
-        &roles,
-        &["entries.view", "entries.edit", "entries.publish", "entries.create"],
-        Some(&handle),
-    ) {
-        return Ok(forbidden_response(
-            &user,
-            &request,
-            cp_prefix,
-            "entries.view",
-            Some(&handle),
-            &collection_cfg.title,
-            &format!("view {}", collection_cfg.title),
-            Some("collections"),
-        )
-        .await);
+    if let Err(err) = broadcast::event(event).to_others().await {
+        tracing::warn!(
+            target: "stoke::broadcast",
+            collection = %deleted.collection,
+            entry_id = %deleted.id,
+            error = %err,
+            "failed to broadcast EntrySaved delete event"
+        );
     }
+}
 
-    let query_params = parse_query_map(&request);
-    let q_raw = query_params.get("q").map(String::as_str).unwrap_or("");
-    let q: String = q_raw.trim().chars().take(MAX_SEARCH_QUERY_CHARS).collect();
-    let status_param = query_params
-        .get("status")
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "all".to_owned());
-    let blueprint_param = query_params
-        .get("blueprint")
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "all".to_owned());
-    let site = resolve_site(&state, &session, query_params.get("site").map(String::as_str));
+/// Snapshot computed lazily (at most once per request via `OnceCell`) for `Entries/Index`
+/// so Reverb live reloads (`EntrySaved` on `private-cp.collection.{handle}`) and partial filter
+/// reloads never run the collection query or FTS5 lookup twice.
+struct EntriesIndexSnapshot {
+    entries: PaginatedEntriesDto,
+    filters: CollectionFiltersDto,
+    total_in_collection: usize,
+}
 
-    let default_sort = collection_cfg
-        .sort_field
-        .as_deref()
-        .unwrap_or("updated_at")
-        .to_owned();
-    let sort_param = query_params
-        .get("sort")
-        .map(|s| s.trim().to_owned())
-        .filter(|s| matches!(s.as_str(), "updated_at" | "title" | "status" | "published_at" | "slug"))
-        .unwrap_or(default_sort);
-    let dir_param = query_params
-        .get("dir")
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| s == "asc" || s == "desc")
-        .unwrap_or_else(|| match sort_param.as_str() {
-            "title" | "slug" => "asc".to_owned(),
-            _ => "desc".to_owned(),
-        });
+#[allow(clippy::too_many_arguments)]
+async fn load_entries_index_snapshot(
+    state: &AppState,
+    user: &User,
+    cp_prefix: &str,
+    handle: &str,
+    q: String,
+    status_param: String,
+    blueprint_param: String,
+    site: String,
+    sort_param: String,
+    dir_param: String,
+    page: usize,
+    per_page: usize,
+) -> EntriesIndexSnapshot {
+    let graph = state.content_store.load();
     let sort_dir = if dir_param == "asc" {
         SortDirection::Asc
     } else {
         SortDirection::Desc
     };
 
-    let page = query_params
-        .get("page")
-        .and_then(|p| p.parse::<usize>().ok())
-        .unwrap_or(1)
-        .max(1);
-    let per_page = query_params
-        .get("per_page")
-        .and_then(|p| p.parse::<usize>().ok())
-        .unwrap_or(DEFAULT_PER_PAGE)
-        .clamp(1, MAX_PER_PAGE);
-
     let total_in_collection = EntryQuery::new(&graph)
-        .collection(&handle)
+        .collection(handle)
         .site(&site)
         .include_drafts()
         .include_future()
         .count();
 
     let mut eq = EntryQuery::new(&graph)
-        .collection(&handle)
+        .collection(handle)
         .site(&site)
         .include_drafts()
         .include_future()
@@ -2356,7 +2328,7 @@ pub async fn index(
     if !q.is_empty() {
         let mut fts_ids: HashSet<String> = HashSet::new();
         if let Ok(fts) = state.search_index().await
-            && let Ok(hits) = fts.search(&q, Some(&handle), Some(&site), 500).await
+            && let Ok(hits) = fts.search(&q, Some(handle), Some(&site), 500).await
         {
             for hit in hits {
                 fts_ids.insert(hit.entry_id);
@@ -2472,15 +2444,672 @@ pub async fn index(
         per_page,
     };
 
+    EntriesIndexSnapshot {
+        entries,
+        filters,
+        total_in_collection,
+    }
+}
+
+/// Converts a JSON map into `IndexMap<String, FieldValue>`, keeping all valid entries even when
+/// individual keys fail conversion so Precognition can still validate sibling fields.
+fn json_map_to_field_values_lenient(
+    raw: &Map<String, Value>,
+) -> (IndexMap<String, FieldValue>, Vec<FieldError>) {
+    let mut out = IndexMap::with_capacity(raw.len());
+    let mut errors = Vec::new();
+    for (k, v) in raw {
+        match FieldValue::from_json_value(v) {
+            Ok(fv) => {
+                out.insert(k.clone(), fv);
+            }
+            Err(err) => {
+                errors.push(FieldError::new(format!("data.{k}"), err.to_string()));
+            }
+        }
+    }
+    (out, errors)
+}
+
+/// Precognition-aware validated payload for `POST /cp/collections/{handle}`.
+pub struct ValidatedEntryStore {
+    handle: String,
+    collection_title: String,
+    input: UpsertEntryInput,
+    request: Request,
+}
+
+impl<S: Send + Sync> FromRequest<S> for ValidatedEntryStore {
+    type Rejection = AxumResponse;
+
+    async fn from_request(
+        http_req: laravel::axum::http::Request<Body>,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let mut request = Request::from_request(http_req, state)
+            .await
+            .map_err(error_to_axum_response)?;
+        let app_state = laravel::resolve::<AppState>()
+            .await
+            .map_err(error_to_axum_response)?;
+        let Some(user): Option<User> = request.user().await.map_err(error_to_axum_response)? else {
+            return Err(response_to_axum(json_no_store(
+                StatusCode::UNAUTHORIZED,
+                json!({ "error": "unauthenticated", "message": "Authentication is required." }),
+            )));
+        };
+        let session = request.session().map_err(error_to_axum_response)?.clone();
+        let handle = request.route("handle").unwrap_or_default().to_owned();
+
+        let cp_prefix = app_state.config.brand.cp_prefix.trim_end_matches('/');
+        let graph = app_state.content_store.load();
+
+        let Some(collection_cfg) = graph.collections.get(&handle) else {
+            return Err(response_to_axum(not_found_response(
+                &request,
+                &format!("Collection '{handle}' not found."),
+            )));
+        };
+
+        let roles = load_user_roles(&user).await;
+        if !roles_allow_any(&user, &roles, &["entries.create", "entries.edit"], Some(&handle)) {
+            return Err(response_to_axum(
+                forbidden_response(
+                    &user,
+                    &request,
+                    cp_prefix,
+                    "entries.create",
+                    Some(&handle),
+                    &collection_cfg.title,
+                    &format!("create entries in {}", collection_cfg.title),
+                    Some("collections"),
+                )
+                .await,
+            ));
+        }
+
+        let payload: SaveEntryPayload = read_json_payload(&mut request)
+            .await
+            .map_err(error_to_axum_response)?;
+
+        let mut errors = Vec::new();
+        let status = match payload.status.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => match parse_status(raw) {
+                Some(parsed) => parsed,
+                None => {
+                    errors.push(FieldError::new("status", format!("Invalid status '{raw}'.")));
+                    EntryStatus::Draft
+                }
+            },
+            _ => EntryStatus::Draft,
+        };
+
+        if matches!(status, EntryStatus::Published | EntryStatus::Scheduled)
+            && !roles_allow_permission(&user, &roles, "entries.publish", Some(&handle))
+        {
+            return Err(response_to_axum(
+                forbidden_response(
+                    &user,
+                    &request,
+                    cp_prefix,
+                    "entries.publish",
+                    Some(&handle),
+                    &collection_cfg.title,
+                    &format!("publish or schedule entries in {}", collection_cfg.title),
+                    Some("collections"),
+                )
+                .await,
+            ));
+        }
+
+        let slug = payload.slug.trim().to_owned();
+        let published_at = match parse_optional_datetime(payload.published_at.as_deref()) {
+            Ok(dt) => dt.or_else(|| (status == EntryStatus::Published).then(Utc::now)),
+            Err(fe) => {
+                errors.push(fe);
+                None
+            }
+        };
+
+        let (data, conversion_errors) = json_map_to_field_values_lenient(&payload.data);
+        errors.extend(conversion_errors);
+
+        let origin_id = payload
+            .origin_id
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        if let Some(ref oid) = origin_id {
+            let valid_origin = graph
+                .entries_by_id
+                .get(oid)
+                .is_some_and(|origin| origin.collection == handle);
+            if !valid_origin {
+                errors.push(FieldError::new(
+                    "originId",
+                    format!("Origin entry '{oid}' does not exist in collection '{handle}'."),
+                ));
+            }
+        }
+
+        let site = resolve_site(&app_state, &session, payload.site.as_deref());
+        let bp = resolve_blueprint_for_collection(&graph, collection_cfg, payload.blueprint.as_deref());
+
+        let input = UpsertEntryInput {
+            id: None,
+            collection: handle.clone(),
+            blueprint: Some(bp.key()),
+            site: Some(site),
+            origin_id,
+            slug: slug.clone(),
+            status,
+            published_at,
+            updated_at: None,
+            updated_by: Some(user.name.clone()),
+            data,
+            body_markdown: payload.body_markdown,
+            expected_etag: None,
+            coercion_options: CoercionOptions::default(),
+        };
+
+        match app_state.content_store.validate_entry_input(&input) {
+            Ok(diagnostics) if !diagnostics.is_empty() => {
+                if let Some(mapped) = map_store_error_to_field_errors(
+                    &StoreError::ValidationFailed { diagnostics },
+                    &collection_cfg.title,
+                    &slug,
+                ) {
+                    errors.extend(mapped);
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                if let Some(mapped) =
+                    map_store_error_to_field_errors(&err, &collection_cfg.title, &slug)
+                {
+                    errors.extend(mapped);
+                } else {
+                    return Err(error_to_axum_response(
+                        std::io::Error::other(err.to_string()).into(),
+                    ));
+                }
+            }
+        }
+
+        if request.is_precognitive() {
+            if let Some(rejection) = precognitive_rejection_for_errors(&request, errors) {
+                return Err(rejection);
+            }
+            return Ok(Self {
+                handle,
+                collection_title: collection_cfg.title.clone(),
+                input,
+                request,
+            });
+        }
+
+        if !errors.is_empty() {
+            return Err(error_to_axum_response(
+                to_invalid_input(&errors, None).into(),
+            ));
+        }
+
+        Ok(Self {
+            handle,
+            collection_title: collection_cfg.title.clone(),
+            input,
+            request,
+        })
+    }
+}
+
+/// Precognition-aware validated payload for `PUT /cp/collections/{handle}/entries/{id}`.
+pub struct ValidatedEntryUpdate {
+    handle: String,
+    collection_cfg: Arc<CollectionConfig>,
+    existing: Arc<Entry>,
+    roles: Vec<Role>,
+    input: UpsertEntryInput,
+    request: Request,
+}
+
+impl<S: Send + Sync> FromRequest<S> for ValidatedEntryUpdate {
+    type Rejection = AxumResponse;
+
+    async fn from_request(
+        http_req: laravel::axum::http::Request<Body>,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let mut request = Request::from_request(http_req, state)
+            .await
+            .map_err(error_to_axum_response)?;
+        let app_state = laravel::resolve::<AppState>()
+            .await
+            .map_err(error_to_axum_response)?;
+        let Some(user): Option<User> = request.user().await.map_err(error_to_axum_response)? else {
+            return Err(response_to_axum(json_no_store(
+                StatusCode::UNAUTHORIZED,
+                json!({ "error": "unauthenticated", "message": "Authentication is required." }),
+            )));
+        };
+        let handle = request.route("handle").unwrap_or_default().to_owned();
+        let id = request.route("id").unwrap_or_default().to_owned();
+
+        let cp_prefix = app_state.config.brand.cp_prefix.trim_end_matches('/');
+        let graph = app_state.content_store.load();
+
+        let Some(collection_cfg) = graph.collections.get(&handle).cloned() else {
+            return Err(response_to_axum(not_found_response(
+                &request,
+                &format!("Collection '{handle}' not found."),
+            )));
+        };
+
+        let Some(existing) = graph.entries_by_id.get(&id).cloned() else {
+            return Err(response_to_axum(not_found_response(
+                &request,
+                &format!("Entry '{id}' not found."),
+            )));
+        };
+
+        if existing.collection != handle {
+            return Err(response_to_axum(not_found_response(
+                &request,
+                &format!("Entry '{id}' does not belong to collection '{handle}'."),
+            )));
+        }
+
+        let roles = load_user_roles(&user).await;
+        if !roles_allow_permission(&user, &roles, "entries.edit", Some(&handle)) {
+            return Err(response_to_axum(
+                forbidden_response(
+                    &user,
+                    &request,
+                    cp_prefix,
+                    "entries.edit",
+                    Some(&handle),
+                    &collection_cfg.title,
+                    &format!("edit entries in {}", collection_cfg.title),
+                    Some("collections"),
+                )
+                .await,
+            ));
+        }
+
+        let payload: SaveEntryPayload = read_json_payload(&mut request)
+            .await
+            .map_err(error_to_axum_response)?;
+
+        let mut errors = Vec::new();
+        let status = match payload.status.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => match parse_status(raw) {
+                Some(parsed) => parsed,
+                None => {
+                    errors.push(FieldError::new("status", format!("Invalid status '{raw}'.")));
+                    existing.status
+                }
+            },
+            _ => existing.status,
+        };
+
+        let requires_publish_perm =
+            matches!(status, EntryStatus::Published | EntryStatus::Scheduled)
+                || (matches!(existing.status, EntryStatus::Published | EntryStatus::Scheduled)
+                    && status != existing.status);
+        if requires_publish_perm
+            && !roles_allow_permission(&user, &roles, "entries.publish", Some(&handle))
+        {
+            return Err(response_to_axum(
+                forbidden_response(
+                    &user,
+                    &request,
+                    cp_prefix,
+                    "entries.publish",
+                    Some(&handle),
+                    &collection_cfg.title,
+                    &format!(
+                        "publish, schedule, or unpublish entries in {}",
+                        collection_cfg.title
+                    ),
+                    Some("collections"),
+                )
+                .await,
+            ));
+        }
+
+        let slug = payload.slug.trim().to_owned();
+        let published_at = match parse_optional_datetime(payload.published_at.as_deref()) {
+            Ok(Some(dt)) => Some(dt),
+            Ok(None) => {
+                if status == EntryStatus::Published {
+                    existing.published_at.or_else(|| Some(Utc::now()))
+                } else {
+                    None
+                }
+            }
+            Err(fe) => {
+                errors.push(fe);
+                None
+            }
+        };
+
+        let (data, conversion_errors) = json_map_to_field_values_lenient(&payload.data);
+        errors.extend(conversion_errors);
+
+        let expected_etag = if request.is_precognitive() {
+            None
+        } else {
+            match resolve_expected_etag(&request, payload.expected_etag.as_deref()) {
+                Ok(tag) => tag,
+                Err(conflicting_header) => {
+                    return Err(response_to_axum(
+                        build_etag_conflict_response(
+                            &app_state,
+                            &collection_cfg,
+                            &existing.id,
+                            conflicting_header,
+                            Some(existing.content_hash.clone()),
+                            &user,
+                            &roles,
+                            cp_prefix,
+                        )
+                        .await,
+                    ));
+                }
+            }
+        };
+
+        let input = UpsertEntryInput {
+            id: Some(existing.id.clone()),
+            collection: handle.clone(),
+            blueprint: payload.blueprint.or_else(|| Some(existing.blueprint.clone())),
+            site: Some(existing.site.clone()),
+            origin_id: existing.origin_id.clone(),
+            slug: slug.clone(),
+            status,
+            published_at,
+            updated_at: None,
+            updated_by: Some(user.name.clone()),
+            data,
+            body_markdown: payload.body_markdown.or_else(|| existing.body_markdown.clone()),
+            expected_etag,
+            coercion_options: CoercionOptions::default(),
+        };
+
+        match app_state.content_store.validate_entry_input(&input) {
+            Ok(diagnostics) if !diagnostics.is_empty() => {
+                if let Some(mapped) = map_store_error_to_field_errors(
+                    &StoreError::ValidationFailed { diagnostics },
+                    &collection_cfg.title,
+                    &slug,
+                ) {
+                    errors.extend(mapped);
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                if let Some(mapped) =
+                    map_store_error_to_field_errors(&err, &collection_cfg.title, &slug)
+                {
+                    errors.extend(mapped);
+                } else {
+                    return Err(error_to_axum_response(
+                        std::io::Error::other(err.to_string()).into(),
+                    ));
+                }
+            }
+        }
+
+        if request.is_precognitive() {
+            if let Some(rejection) = precognitive_rejection_for_errors(&request, errors) {
+                return Err(rejection);
+            }
+            return Ok(Self {
+                handle,
+                collection_cfg,
+                existing,
+                roles,
+                input,
+                request,
+            });
+        }
+
+        if !errors.is_empty() {
+            return Err(error_to_axum_response(
+                to_invalid_input(&errors, None).into(),
+            ));
+        }
+
+        Ok(Self {
+            handle,
+            collection_cfg,
+            existing,
+            roles,
+            input,
+            request,
+        })
+    }
+}
+
+// ============================================================================
+// HTTP Handlers
+// ============================================================================
+
+/// `GET /cp/collections/{handle}` — Paginated Collection Index with search, filter, sort, partial
+/// reloads, and Reverb `.live()` props subscribed to `EntrySaved` on `private-cp.collection.{handle}` (`T4.5`, Wave 5).
+pub async fn index(
+    Params(handle): Params<String>,
+    Authenticated(user): Authenticated<User>,
+    state: Inject<AppState>,
+    session: Session,
+    request: Request,
+) -> laravel::Result<Response> {
+    let cp_prefix = state.config.brand.cp_prefix.trim_end_matches('/').to_owned();
+    let graph = state.content_store.load();
+
+    let Some(collection_cfg) = graph.collections.get(&handle) else {
+        return Ok(not_found_response(
+            &request,
+            &format!("Collection '{handle}' not found."),
+        ));
+    };
+
+    let roles = load_user_roles(&user).await;
+    if !roles_allow_any(
+        &user,
+        &roles,
+        &["entries.view", "entries.edit", "entries.publish", "entries.create"],
+        Some(&handle),
+    ) {
+        return Ok(forbidden_response(
+            &user,
+            &request,
+            &cp_prefix,
+            "entries.view",
+            Some(&handle),
+            &collection_cfg.title,
+            &format!("view {}", collection_cfg.title),
+            Some("collections"),
+        )
+        .await);
+    }
+
+    let query_params = parse_query_map(&request);
+    let q_raw = query_params.get("q").map(String::as_str).unwrap_or("");
+    let q: String = q_raw.trim().chars().take(MAX_SEARCH_QUERY_CHARS).collect();
+    let status_param = query_params
+        .get("status")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "all".to_owned());
+    let blueprint_param = query_params
+        .get("blueprint")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "all".to_owned());
+    let site = resolve_site(&state, &session, query_params.get("site").map(String::as_str));
+
+    let default_sort = collection_cfg
+        .sort_field
+        .as_deref()
+        .unwrap_or("updated_at")
+        .to_owned();
+    let sort_param = query_params
+        .get("sort")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| matches!(s.as_str(), "updated_at" | "title" | "status" | "published_at" | "slug"))
+        .unwrap_or(default_sort);
+    let dir_param = query_params
+        .get("dir")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s == "asc" || s == "desc")
+        .unwrap_or_else(|| match sort_param.as_str() {
+            "title" | "slug" => "asc".to_owned(),
+            _ => "desc".to_owned(),
+        });
+
+    let page = query_params
+        .get("page")
+        .and_then(|p| p.parse::<usize>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let per_page = query_params
+        .get("per_page")
+        .and_then(|p| p.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_PER_PAGE)
+        .clamp(1, MAX_PER_PAGE);
+
     let collection = build_collection_meta(&state, &graph, collection_cfg, &user, &roles);
+    let live_channel = format!("cp.collection.{handle}");
+
+    let snapshot_cell: Arc<OnceCell<EntriesIndexSnapshot>> = Arc::new(OnceCell::new());
+    let state_arc = Arc::new((*state).clone());
+    let user_arc = Arc::new(user);
+    let cp_prefix_arc = Arc::new(cp_prefix);
+    let handle_arc = Arc::new(handle);
+    let q_arc = Arc::new(q);
+    let status_arc = Arc::new(status_param);
+    let blueprint_arc = Arc::new(blueprint_param);
+    let site_arc = Arc::new(site);
+    let sort_arc = Arc::new(sort_param);
+    let dir_arc = Arc::new(dir_param);
+
+    let cell_e = Arc::clone(&snapshot_cell);
+    let s_e = Arc::clone(&state_arc);
+    let u_e = Arc::clone(&user_arc);
+    let p_e = Arc::clone(&cp_prefix_arc);
+    let h_e = Arc::clone(&handle_arc);
+    let q_e = Arc::clone(&q_arc);
+    let st_e = Arc::clone(&status_arc);
+    let bp_e = Arc::clone(&blueprint_arc);
+    let si_e = Arc::clone(&site_arc);
+    let so_e = Arc::clone(&sort_arc);
+    let di_e = Arc::clone(&dir_arc);
+    let entries_prop = live_on_private::<EntrySaved>(
+        inertia::lazy(async move || -> PaginatedEntriesDto {
+            let snap = cell_e
+                .get_or_init(|| async move {
+                    load_entries_index_snapshot(
+                        &s_e,
+                        &u_e,
+                        &p_e,
+                        &h_e,
+                        (*q_e).clone(),
+                        (*st_e).clone(),
+                        (*bp_e).clone(),
+                        (*si_e).clone(),
+                        (*so_e).clone(),
+                        (*di_e).clone(),
+                        page,
+                        per_page,
+                    )
+                    .await
+                })
+                .await;
+            snap.entries.clone()
+        }),
+        &live_channel,
+    )?
+    .throttle(std::time::Duration::from_millis(500));
+
+    let cell_f = Arc::clone(&snapshot_cell);
+    let s_f = Arc::clone(&state_arc);
+    let u_f = Arc::clone(&user_arc);
+    let p_f = Arc::clone(&cp_prefix_arc);
+    let h_f = Arc::clone(&handle_arc);
+    let q_f = Arc::clone(&q_arc);
+    let st_f = Arc::clone(&status_arc);
+    let bp_f = Arc::clone(&blueprint_arc);
+    let si_f = Arc::clone(&site_arc);
+    let so_f = Arc::clone(&sort_arc);
+    let di_f = Arc::clone(&dir_arc);
+    let filters_prop = inertia::lazy(async move || -> CollectionFiltersDto {
+        let snap = cell_f
+            .get_or_init(|| async move {
+                load_entries_index_snapshot(
+                    &s_f,
+                    &u_f,
+                    &p_f,
+                    &h_f,
+                    (*q_f).clone(),
+                    (*st_f).clone(),
+                    (*bp_f).clone(),
+                    (*si_f).clone(),
+                    (*so_f).clone(),
+                    (*di_f).clone(),
+                    page,
+                    per_page,
+                )
+                .await
+            })
+            .await;
+        snap.filters.clone()
+    });
+
+    let cell_t = Arc::clone(&snapshot_cell);
+    let s_t = Arc::clone(&state_arc);
+    let u_t = Arc::clone(&user_arc);
+    let p_t = Arc::clone(&cp_prefix_arc);
+    let h_t = Arc::clone(&handle_arc);
+    let q_t = Arc::clone(&q_arc);
+    let st_t = Arc::clone(&status_arc);
+    let bp_t = Arc::clone(&blueprint_arc);
+    let si_t = Arc::clone(&site_arc);
+    let so_t = Arc::clone(&sort_arc);
+    let di_t = Arc::clone(&dir_arc);
+    let total_prop = live_on_private::<EntrySaved>(
+        inertia::lazy(async move || -> usize {
+            let snap = cell_t
+                .get_or_init(|| async move {
+                    load_entries_index_snapshot(
+                        &s_t,
+                        &u_t,
+                        &p_t,
+                        &h_t,
+                        (*q_t).clone(),
+                        (*st_t).clone(),
+                        (*bp_t).clone(),
+                        (*si_t).clone(),
+                        (*so_t).clone(),
+                        (*di_t).clone(),
+                        page,
+                        per_page,
+                    )
+                    .await
+                })
+                .await;
+            snap.total_in_collection
+        }),
+        &live_channel,
+    )?
+    .throttle(std::time::Duration::from_millis(500));
 
     Ok(render_cp(
         "Entries/Index",
         props! {
             collection,
-            entries,
-            filters,
-            totalInCollection => total_in_collection,
+            entries => entries_prop,
+            filters => filters_prop,
+            totalInCollection => total_prop,
         },
     )
     .into_response())
@@ -2659,6 +3288,8 @@ pub async fn bulk(
                             .await;
                         }
                         sync_origin_entry_lineage(&state, entry, &saved, Some(&user.name)).await;
+                        let saved_title = entry_display_title(&saved);
+                        broadcast_entry_saved(&saved, &saved_title).await;
                         affected_ids.push(saved.id.clone());
                     }
                     Err(err) => {
@@ -2810,6 +3441,8 @@ pub async fn bulk(
                 delete_all_autosaves_for_entry(&entry.id).await;
                 cleanup_entry_workflows_on_delete(&entry.id, &entry.site).await;
                 delete_localization_states_for_entry(&entry.id).await;
+                let deleted_title = entry_display_title(entry);
+                broadcast_entry_deleted(entry, &deleted_title, Some(user.name.clone())).await;
                 affected_ids.push(entry.id.clone());
             }
 
@@ -2931,128 +3564,25 @@ pub async fn create(
 
 /// `POST /cp/collections/{handle}` — Create a new entry with Blueprint validation (`T4.6`, `T4.7`).
 pub async fn store(
-    Params(handle): Params<String>,
     Authenticated(user): Authenticated<User>,
     state: Inject<AppState>,
-    session: Session,
     inertia: Inertia,
-    mut request: Request,
+    validated: ValidatedEntryStore,
 ) -> laravel::Result<Response> {
     let cp_prefix = state.config.brand.cp_prefix.trim_end_matches('/');
-    let graph = state.content_store.load();
-
-    let Some(collection_cfg) = graph.collections.get(&handle) else {
-        return Ok(not_found_response(
-            &request,
-            &format!("Collection '{handle}' not found."),
-        ));
-    };
-
-    let roles = load_user_roles(&user).await;
-    if !roles_allow_any(&user, &roles, &["entries.create", "entries.edit"], Some(&handle)) {
-        return Ok(forbidden_response(
-            &user,
-            &request,
-            cp_prefix,
-            "entries.create",
-            Some(&handle),
-            &collection_cfg.title,
-            &format!("create entries in {}", collection_cfg.title),
-            Some("collections"),
-        )
-        .await);
-    }
-
-    let payload: SaveEntryPayload = read_json_payload(&mut request).await?;
-    let status = match payload.status.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => parse_status(raw).ok_or_else(|| {
-            laravel::Error::from(to_invalid_input(
-                &[FieldError::new("status", format!("Invalid status '{raw}'."))],
-                None,
-            ))
-        })?,
-        _ => EntryStatus::Draft,
-    };
-
-    if matches!(status, EntryStatus::Published | EntryStatus::Scheduled)
-        && !roles_allow_permission(&user, &roles, "entries.publish", Some(&handle))
-    {
-        return Ok(forbidden_response(
-            &user,
-            &request,
-            cp_prefix,
-            "entries.publish",
-            Some(&handle),
-            &collection_cfg.title,
-            &format!("publish or schedule entries in {}", collection_cfg.title),
-            Some("collections"),
-        )
-        .await);
-    }
-
-    let slug = payload.slug.trim().to_owned();
-    if slug.is_empty() {
-        return Err(
-            to_invalid_input(&[FieldError::new("slug", "Slug is required.")], None).into(),
-        );
-    }
-
-    let published_at = match parse_optional_datetime(payload.published_at.as_deref()) {
-        Ok(dt) => dt.or_else(|| (status == EntryStatus::Published).then(Utc::now)),
-        Err(fe) => return Err(to_invalid_input(&[fe], None).into()),
-    };
-
-    let data = match json_map_to_field_values(&payload.data) {
-        Ok(map) => map,
-        Err(errs) => return Err(to_invalid_input(&errs, None).into()),
-    };
-
-    let origin_id = payload
-        .origin_id
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-    if let Some(ref oid) = origin_id {
-        let valid_origin = graph
-            .entries_by_id
-            .get(oid)
-            .is_some_and(|origin| origin.collection == handle);
-        if !valid_origin {
-            return Err(to_invalid_input(
-                &[FieldError::new(
-                    "originId",
-                    format!("Origin entry '{oid}' does not exist in collection '{handle}'."),
-                )],
-                None,
-            )
-            .into());
-        }
-    }
-
-    let site = resolve_site(&state, &session, payload.site.as_deref());
-    let bp = resolve_blueprint_for_collection(&graph, collection_cfg, payload.blueprint.as_deref());
-
-    let input = UpsertEntryInput {
-        id: None,
-        collection: handle.clone(),
-        blueprint: Some(bp.key()),
-        site: Some(site),
-        origin_id,
-        slug: slug.clone(),
-        status,
-        published_at,
-        updated_at: None,
-        updated_by: Some(user.name.clone()),
-        data,
-        body_markdown: payload.body_markdown,
-        expected_etag: None,
-        coercion_options: CoercionOptions::default(),
-    };
+    let ValidatedEntryStore {
+        handle,
+        collection_title,
+        input,
+        request,
+    } = validated;
+    let slug = input.slug.clone();
 
     let saved = match state.content_store.upsert_entry(input).await {
         Ok(entry) => entry,
         Err(err) => {
             if let Some(errs) =
-                map_store_error_to_field_errors(&err, &collection_cfg.title, &slug)
+                map_store_error_to_field_errors(&err, &collection_title, &slug)
             {
                 return Err(to_invalid_input(&errs, None).into());
             }
@@ -3212,150 +3742,29 @@ pub async fn edit(
 
 /// `PUT /cp/collections/{handle}/entries/{id}` — Update entry via Inertia or Slideout JSON (`T4.6`, `T4.7`).
 pub async fn update(
-    Params((handle, id)): Params<(String, String)>,
     Authenticated(user): Authenticated<User>,
     state: Inject<AppState>,
     inertia: Inertia,
-    mut request: Request,
+    validated: ValidatedEntryUpdate,
 ) -> laravel::Result<Response> {
     let cp_prefix = state.config.brand.cp_prefix.trim_end_matches('/');
-    let graph = state.content_store.load();
-
-    let Some(collection_cfg) = graph.collections.get(&handle) else {
-        return Ok(not_found_response(
-            &request,
-            &format!("Collection '{handle}' not found."),
-        ));
-    };
-
-    let Some(existing) = graph.entries_by_id.get(&id) else {
-        return Ok(not_found_response(
-            &request,
-            &format!("Entry '{id}' not found."),
-        ));
-    };
-
-    if existing.collection != handle {
-        return Ok(not_found_response(
-            &request,
-            &format!("Entry '{id}' does not belong to collection '{handle}'."),
-        ));
-    }
-
-    let roles = load_user_roles(&user).await;
-    if !roles_allow_permission(&user, &roles, "entries.edit", Some(&handle)) {
-        return Ok(forbidden_response(
-            &user,
-            &request,
-            cp_prefix,
-            "entries.edit",
-            Some(&handle),
-            &collection_cfg.title,
-            &format!("edit entries in {}", collection_cfg.title),
-            Some("collections"),
-        )
-        .await);
-    }
-
-    let payload: SaveEntryPayload = read_json_payload(&mut request).await?;
-    let status = match payload.status.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => parse_status(raw).ok_or_else(|| {
-            laravel::Error::from(to_invalid_input(
-                &[FieldError::new("status", format!("Invalid status '{raw}'."))],
-                None,
-            ))
-        })?,
-        _ => existing.status,
-    };
-
-    let requires_publish_perm =
-        matches!(status, EntryStatus::Published | EntryStatus::Scheduled)
-            || (matches!(existing.status, EntryStatus::Published | EntryStatus::Scheduled)
-                && status != existing.status);
-    if requires_publish_perm
-        && !roles_allow_permission(&user, &roles, "entries.publish", Some(&handle))
-    {
-        return Ok(forbidden_response(
-            &user,
-            &request,
-            cp_prefix,
-            "entries.publish",
-            Some(&handle),
-            &collection_cfg.title,
-            &format!(
-                "publish, schedule, or unpublish entries in {}",
-                collection_cfg.title
-            ),
-            Some("collections"),
-        )
-        .await);
-    }
-
-    let slug = payload.slug.trim().to_owned();
-    if slug.is_empty() {
-        return Err(
-            to_invalid_input(&[FieldError::new("slug", "Slug is required.")], None).into(),
-        );
-    }
-
-    let published_at = match parse_optional_datetime(payload.published_at.as_deref()) {
-        Ok(Some(dt)) => Some(dt),
-        Ok(None) => {
-            if status == EntryStatus::Published {
-                existing.published_at.or_else(|| Some(Utc::now()))
-            } else {
-                None
-            }
-        }
-        Err(fe) => return Err(to_invalid_input(&[fe], None).into()),
-    };
-
-    let data = match json_map_to_field_values(&payload.data) {
-        Ok(map) => map,
-        Err(errs) => return Err(to_invalid_input(&errs, None).into()),
-    };
-
-    let expected_etag = match resolve_expected_etag(&request, payload.expected_etag.as_deref()) {
-        Ok(tag) => tag,
-        Err(conflicting_header) => {
-            return Ok(build_etag_conflict_response(
-                &state,
-                collection_cfg,
-                &existing.id,
-                conflicting_header,
-                Some(existing.content_hash.clone()),
-                &user,
-                &roles,
-                cp_prefix,
-            )
-            .await);
-        }
-    };
-
+    let ValidatedEntryUpdate {
+        handle,
+        collection_cfg,
+        existing,
+        roles,
+        input,
+        request,
+    } = validated;
+    let slug = input.slug.clone();
     let before_hash = existing.content_hash.clone();
-    let input = UpsertEntryInput {
-        id: Some(existing.id.clone()),
-        collection: handle.clone(),
-        blueprint: payload.blueprint.or_else(|| Some(existing.blueprint.clone())),
-        site: Some(existing.site.clone()),
-        origin_id: existing.origin_id.clone(),
-        slug: slug.clone(),
-        status,
-        published_at,
-        updated_at: None,
-        updated_by: Some(user.name.clone()),
-        data,
-        body_markdown: payload.body_markdown.or_else(|| existing.body_markdown.clone()),
-        expected_etag,
-        coercion_options: CoercionOptions::default(),
-    };
 
     let saved = match state.content_store.upsert_entry(input).await {
         Ok(entry) => entry,
         Err(StoreError::EtagMismatch { expected, actual }) => {
             return Ok(build_etag_conflict_response(
                 &state,
-                collection_cfg,
+                &collection_cfg,
                 &existing.id,
                 expected,
                 actual,
@@ -3394,7 +3803,7 @@ pub async fn update(
     )
     .await;
     let _ = delete_user_autosave(&saved.id, user.id).await;
-    sync_origin_entry_lineage(&state, existing, &saved, Some(&user.name)).await;
+    sync_origin_entry_lineage(&state, &existing, &saved, Some(&user.name)).await;
     let saved_rel = saved.source_path.to_string_lossy().replace('\\', "/");
     record_cp_audit(
         &user,
@@ -3640,6 +4049,7 @@ pub async fn destroy(
             &stoke_git::GitAuthor::new(&user.name, &user.email),
         )
         .await;
+    broadcast_entry_deleted(existing, &title, Some(user.name.clone())).await;
 
     if wants_json_api(&request) {
         return Ok(json_no_store(

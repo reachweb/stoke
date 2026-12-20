@@ -12,7 +12,7 @@ import {
     CommandList,
 } from '@/components/ui/command';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
-import { buildJsonHeaders } from '@/lib/csrf';
+import { buildJsonHeaders, cpFetch } from '@/lib/csrf';
 import { cn } from '@/lib/utils';
 import type { TermSummary } from '@/types/blueprint';
 
@@ -135,15 +135,18 @@ export function TermsRelationField({
         if (!trimmed || !targetTax || creating) return;
         setCreating(true);
         try {
-            const resp = await fetch(`/cp/api/taxonomies/${encodeURIComponent(targetTax)}/terms`, {
-                method: 'POST',
-                credentials: 'same-origin',
-                headers: buildJsonHeaders(),
-                body: JSON.stringify({
-                    title: trimmed,
-                    site: context?.site,
-                }),
-            });
+            const resp = await cpFetch(
+                `/cp/api/taxonomies/${encodeURIComponent(targetTax)}/terms`,
+                {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: buildJsonHeaders(),
+                    body: JSON.stringify({
+                        title: trimmed,
+                        site: context?.site,
+                    }),
+                },
+            );
             const body = (await resp.json().catch(() => ({}))) as {
                 term?: TermSummary;
                 message?: string;

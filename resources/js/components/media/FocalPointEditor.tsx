@@ -28,7 +28,7 @@ import { Input } from '@/components/ui/input';
 import { Kbd } from '@/components/ui/kbd';
 import { Label } from '@/components/ui/label';
 import { useSaveScope } from '@/hooks/useHotkeys';
-import { buildJsonHeaders } from '@/lib/csrf';
+import { buildJsonHeaders, cpFetch } from '@/lib/csrf';
 import {
     clampFocalPoint,
     DEFAULT_FOCAL_POINT_PERCENT,
@@ -231,7 +231,7 @@ export function FocalPointEditor({
         setSaving(true);
         try {
             const safeFocal = clampFocalPoint(focal);
-            const resp = await fetch(metaEndpoint, {
+            const resp = await cpFetch(metaEndpoint, {
                 method: 'PUT',
                 credentials: 'same-origin',
                 headers: buildJsonHeaders(),
@@ -295,7 +295,7 @@ export function FocalPointEditor({
         if (!canDelete || deleting) return;
         setDeleting(true);
         try {
-            const resp = await fetch(deleteEndpoint, {
+            const resp = await cpFetch(deleteEndpoint, {
                 method: 'DELETE',
                 credentials: 'same-origin',
                 headers: buildJsonHeaders(),

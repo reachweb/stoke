@@ -1,0 +1,236 @@
+//! Laravel Precognition helpers for dynamic Control Panel validators (`R7.1` Wave 5).
+//!
+//! `laravel-rust v0.4.0` automatically short-circuits `.precognitive()` routes with
+//! `204 No Content` + `Precognition-Success: true` as soon as every handler extractor returns
+//! `Ok(...)`. Typed endpoints using `Valid<T>` / `ValidRequest<T>` get this natively; dynamic
+//! Blueprint, Entry, Settings, and Taxonomy endpoints implement `FromRequest` extractors backed
+//! by the helpers in this module so:
+//!
+//! 1. Validation runs strictly inside extraction before the handler body (guaranteeing zero disk,
+//!    SQL, revision, audit, or broadcast side effects on `Precognition: true` requests).
+//! 2. `Precognition-Validate-Only` filters normalized dot-notation field paths using a
+//!    zero-allocation, ReDoS-safe wildcard matcher mirroring `laravel-rust`'s `ValidateOnly`.
+//! 3. Non-precognitive requests retain exact backward-compatible error shapes and execute the
+//!    handler body normally without reparsing or revalidating the request payload.
+
+use laravel::axum::response::{IntoResponse as AxumIntoResponse, Response as AxumResponse};
+use laravel::http::{Request, Response};
+
+use crate::compat::inertia::{FieldError, normalize_field_path, to_invalid_input};
+
+/// Zero-allocation, ReDoS-safe matcher for the `Precognition-Validate-Only` header.
+///
+/// Supports comma-separated dotted field patterns where `*` matches one or more non-`.`
+/// characters within a single path segment (e.g. `slug`, `data.author`, `data.blocks.*.cta_url`).
+/// For concrete patterns without wildcards (e.g. `sections`, `sites`, `data.related`), descendant
+/// paths (`sections.0.key`, `data.related.0`) also match so validating a composite field reports
+/// nested item diagnostics cleanly while keeping sibling fields isolated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidateOnlyMatcher(String);
+
+impl ValidateOnlyMatcher {
+    /// Constructs a matcher from a raw header string.
+    #[must_use]
+    pub fn new(raw: impl Into<String>) -> Self {
+        Self(raw.into())
+    }
+
+    /// Parses the optional `Precognition-Validate-Only` header from `request`.
+    ///
+    /// Returns `400 Bad Request` when the header contains invalid UTF-8, matching `laravel-rust`.
+    pub fn from_request(request: &Request) -> laravel::Result<Option<Self>> {
+        request
+            .headers()
+            .get("precognition-validate-only")
+            .map(|header| {
+                header
+                    .to_str()
+                    .map(Self::new)
+                    .map_err(|_| laravel::abort_with(400, "Invalid Precognition-Validate-Only header."))
+            })
+            .transpose()
+    }
+
+    /// Returns `true` when normalized dotted `path` matches any pattern in this header.
+    #[must_use]
+    pub fn matches(&self, path: &str) -> bool {
+        let normalized_path = normalize_precognition_path(path);
+        if normalized_path.is_empty() {
+            return false;
+        }
+        self.0
+            .split(',')
+            .map(str::trim)
+            .filter(|pat| !pat.is_empty())
+            .any(|pattern| matches_pattern(pattern, &normalized_path))
+    }
+
+    /// Filters a list of [`FieldError`] diagnostics down to those matching this header.
+    #[must_use]
+    pub fn filter_field_errors(&self, errors: Vec<FieldError>) -> Vec<FieldError> {
+        errors
+            .into_iter()
+            .filter(|err| self.matches(&err.field_path))
+            .collect()
+    }
+}
+
+/// Normalizes a CMS diagnostic path into canonical Precognition dot notation (`meta.slug` -> `slug`).
+#[must_use]
+pub fn normalize_precognition_path(path: &str) -> String {
+    let normalized = normalize_field_path(path);
+    if normalized == "meta.slug" {
+        "slug".to_owned()
+    } else {
+        normalized
+    }
+}
+
+fn matches_pattern(raw_pattern: &str, path: &str) -> bool {
+    let pattern = normalize_precognition_path(raw_pattern);
+    if pattern.is_empty() {
+        return false;
+    }
+    if matches_dotted_pattern(&pattern, path) {
+        return true;
+    }
+    // Concrete non-wildcard pattern matches direct/nested descendants separated by `.`
+    // (e.g., `sections` matches `sections.0.key`, `data.related` matches `data.related.0`,
+    // while `slug` never matches `slug_extra`).
+    !pattern.contains('*')
+        && path.len() > pattern.len()
+        && path.starts_with(&pattern)
+        && path.as_bytes()[pattern.len()] == b'.'
+}
+
+fn matches_dotted_pattern(pattern: &str, path: &str) -> bool {
+    let mut pat_segments = pattern.split('.');
+    let mut path_segments = path.split('.');
+    loop {
+        match (pat_segments.next(), path_segments.next()) {
+            (Some(pat), Some(seg)) => {
+                if !matches_segment(pat, seg) {
+                    return false;
+                }
+            }
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+fn matches_segment(pattern: &str, segment: &str) -> bool {
+    if pattern == "*" {
+        return !segment.is_empty();
+    }
+    if !pattern.contains('*') {
+        return pattern == segment;
+    }
+    let (p, s) = (pattern.as_bytes(), segment.as_bytes());
+    let (mut pi, mut si) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while si < s.len() || pi < p.len() {
+        if pi < p.len() && p[pi] == b'*' {
+            if si >= s.len() {
+                return false;
+            }
+            let ch_len = segment[si..].chars().next().map_or(1, char::len_utf8);
+            si += ch_len;
+            pi += 1;
+            star = Some((pi, si));
+        } else if pi < p.len() && si < s.len() && p[pi] == s[si] {
+            pi += 1;
+            si += 1;
+        } else if let Some((star_pi, star_si)) = star
+            && star_si < s.len()
+        {
+            let ch_len = segment[star_si..].chars().next().map_or(1, char::len_utf8);
+            let next_si = star_si + ch_len;
+            pi = star_pi;
+            si = next_si;
+            star = Some((star_pi, next_si));
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Converts a [`laravel::Error`] into an Axum HTTP response suitable as a `FromRequest::Rejection`.
+#[must_use]
+pub fn error_to_axum_response(err: laravel::Error) -> AxumResponse {
+    AxumIntoResponse::into_response(err)
+}
+
+/// Converts a [`Response`] into an Axum HTTP response suitable as a `FromRequest::Rejection`.
+#[must_use]
+pub fn response_to_axum(resp: Response) -> AxumResponse {
+    resp.into_http()
+}
+
+/// Evaluates `errors` for a Precognition request (`request.is_precognitive() == true`):
+/// - Returns `Some(400)` if `Precognition-Validate-Only` header is invalid UTF-8.
+/// - Filters `errors` through `Precognition-Validate-Only` (when present).
+/// - Returns `Some(422 InvalidInput)` when any matching error remains.
+/// - Returns `None` when validation passes so the caller can return `Ok(...)` and let
+///   `laravel-rust`'s router emit `204 No Content` + `Precognition-Success: true`.
+#[must_use]
+pub fn precognitive_rejection_for_errors(
+    request: &Request,
+    errors: Vec<FieldError>,
+) -> Option<AxumResponse> {
+    let only = match ValidateOnlyMatcher::from_request(request) {
+        Ok(matcher) => matcher,
+        Err(err) => return Some(error_to_axum_response(err)),
+    };
+
+    let normalized: Vec<FieldError> = errors
+        .into_iter()
+        .map(|err| FieldError::new(normalize_precognition_path(&err.field_path), err.message))
+        .collect();
+
+    let filtered = match only {
+        Some(matcher) => matcher.filter_field_errors(normalized),
+        None => normalized,
+    };
+
+    if filtered.is_empty() {
+        None
+    } else {
+        Some(error_to_axum_response(to_invalid_input(&filtered, None).into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_only_matcher_supports_exact_wildcards_descendants_and_normalization() {
+        let matcher = ValidateOnlyMatcher::new("slug, data.blocks.*.cta_url, sections");
+
+        assert!(matcher.matches("slug"));
+        assert!(matcher.matches("meta.slug"));
+        assert!(!matcher.matches("slug_extra"));
+        assert!(!matcher.matches("data.title"));
+
+        assert!(matcher.matches("data.blocks[1].cta_url"));
+        assert!(matcher.matches("data.blocks.0.cta_url"));
+        assert!(!matcher.matches("data.blocks.0.title"));
+
+        assert!(matcher.matches("sections"));
+        assert!(matcher.matches("sections.0.key"));
+        assert!(!matcher.matches("sections_extra"));
+    }
+
+    #[test]
+    fn validate_only_matcher_resists_adversarial_wildcard_patterns() {
+        let huge = (0..2_000)
+            .map(|i| format!("*.f{i}.*"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let matcher = ValidateOnlyMatcher::new(huge);
+        assert!(matcher.matches("a.f1999.b"));
+        assert!(!matcher.matches("a.f2000.b"));
+    }
+}

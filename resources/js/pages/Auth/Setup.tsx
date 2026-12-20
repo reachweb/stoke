@@ -6,6 +6,7 @@ import { Input } from '@/components/ui/input';
 import { Kbd } from '@/components/ui/kbd';
 import { Label } from '@/components/ui/label';
 import { AuthLayout } from '@/layouts/AuthLayout';
+import { precognitiveValidate } from '@/lib/precognition';
 import { cn } from '@/lib/utils';
 import type { SharedPageProps } from '@/types/inertia';
 
@@ -51,13 +52,63 @@ export default function Setup() {
     const cpPrefix = page.props.brand?.cpPrefix || '/cp';
 
     const [showPassword, setShowPassword] = React.useState(false);
+    const precognitionAbortRef = React.useRef<AbortController | null>(null);
 
-    const { data, setData, post, processing, errors } = useForm({
+    React.useEffect(() => {
+        return () => {
+            precognitionAbortRef.current?.abort();
+        };
+    }, []);
+
+    const { data, setData, post, processing, errors, setError, clearErrors } = useForm({
         name: '',
         email: '',
         password: '',
         password_confirmation: '',
     });
+
+    const validateFieldPrecognitively = React.useCallback(
+        (field: 'name' | 'email' | 'password') => {
+            const value = data[field];
+            if (typeof value !== 'string' || !value.trim()) {
+                return;
+            }
+            precognitionAbortRef.current?.abort();
+            const controller = new AbortController();
+            precognitionAbortRef.current = controller;
+
+            void precognitiveValidate({
+                url: `${cpPrefix}/setup`,
+                method: 'POST',
+                payload: {
+                    name: data.name,
+                    email: data.email,
+                    password: data.password,
+                    password_confirmation: data.password_confirmation,
+                },
+                validateOnly: [field],
+                signal: controller.signal,
+                cpPrefix,
+            })
+                .then((result) => {
+                    if (controller.signal.aborted) return;
+                    if (result.ok) {
+                        clearErrors(field);
+                    } else if (result.status === 422) {
+                        const msg = result.errors[field];
+                        if (msg) {
+                            setError(field, msg);
+                        } else {
+                            clearErrors(field);
+                        }
+                    }
+                })
+                .catch(() => {
+                    // Network/abort errors never block form submission.
+                });
+        },
+        [clearErrors, cpPrefix, data, setError],
+    );
 
     const strength = evaluatePasswordStrength(data.password);
     const passwordsMatch =
@@ -150,6 +201,7 @@ export default function Setup() {
                         required
                         value={data.email}
                         onChange={(e) => setData('email', e.target.value)}
+                        onBlur={() => validateFieldPrecognitively('email')}
                         placeholder="theo@fieldnotes.dev"
                         aria-invalid={Boolean(errors.email)}
                     />

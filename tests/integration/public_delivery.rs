@@ -287,10 +287,9 @@ async fn renders_homepage_entry_collection_archive_and_taxonomy_term_with_etag_3
 
     // 1a. Homepage `/` (even when client sends `X-Inertia: true`)
     let home = fixture.app.get("/").header("X-Inertia", "true").await;
-    home.assert_ok();
+    home.assert_ok()
+        .assert_see_text_in_order(&["Welcome to Stoke", "Fast flat-file publishing."]);
     assert_stateless_zero_js_headers_and_body(&home);
-    assert!(home.text().contains("<h1>Welcome to Stoke</h1>"));
-    assert!(home.text().contains("Fast flat-file publishing."));
     assert!(
         home.text().contains(r#"data-preview="false""#),
         "got home html:\n{}",
@@ -299,9 +298,10 @@ async fn renders_homepage_entry_collection_archive_and_taxonomy_term_with_etag_3
 
     // 1b. Published entry `/articles/hello-stoke`
     let entry = fixture.app.get("/articles/hello-stoke").await;
-    entry.assert_ok();
+    entry
+        .assert_ok()
+        .assert_see_text_in_order(&["Hello Stoke", "Published Rust CMS article."]);
     assert_stateless_zero_js_headers_and_body(&entry);
-    assert!(entry.text().contains("<h1>Hello Stoke</h1>"));
     assert!(entry.text().contains("<strong>Rust</strong>"));
     assert!(
         entry.header("x-robots-tag").is_none(),
@@ -390,29 +390,21 @@ async fn renders_homepage_entry_collection_archive_and_taxonomy_term_with_etag_3
 
     // 1c. Collection archive `/articles` (draft & future entries MUST be excluded)
     let archive = fixture.app.get("/articles").await;
-    archive.assert_ok();
+    archive
+        .assert_ok()
+        .assert_see_text_in_order(&["Articles", "Hello Stoke"])
+        .assert_dont_see_text("Secret Draft Post")
+        .assert_dont_see_text("Future Launch Announcement");
     assert_stateless_zero_js_headers_and_body(&archive);
-    let archive_html = archive.text();
-    assert!(archive_html.contains("<h1>Articles</h1>"));
-    assert!(archive_html.contains("Hello Stoke"));
-    assert!(
-        !archive_html.contains("Secret Draft Post"),
-        "public archive must not leak draft entries"
-    );
-    assert!(
-        !archive_html.contains("Future Launch Announcement"),
-        "public archive must not leak future-dated entries"
-    );
 
     // 1d. Taxonomy term archive `/tags/rust`
     let tag_page = fixture.app.get("/tags/rust").await;
-    tag_page.assert_ok();
+    tag_page
+        .assert_ok()
+        .assert_see_text("Tag: Rust | Tags")
+        .assert_see_text_in_order(&["Tag: Rust", "1", "Hello Stoke"]);
     assert_stateless_zero_js_headers_and_body(&tag_page);
-    let tag_html = tag_page.text();
-    assert!(tag_html.contains("<h1>Tag: Rust</h1>"));
-    assert!(tag_html.contains("Tag: Rust | Tags"));
-    assert!(tag_html.contains(r#"<p class="tax-count">1</p>"#));
-    assert!(tag_html.contains("Hello Stoke"));
+    assert!(tag_page.text().contains(r#"<p class="tax-count">1</p>"#));
 }
 
 // =============================================================================
@@ -429,19 +421,17 @@ async fn returns_404_with_custom_template_for_unknown_draft_and_future_entries()
         "/articles/future-launch",
     ] {
         let resp = fixture.app.get(path).await;
-        resp.assert_not_found();
+        resp.assert_not_found()
+            .assert_see_text_in_order(&["Custom Missing Page", &format!("Requested path: {path}")])
+            .assert_dont_see_text("Secret Draft Post")
+            .assert_dont_see_text("Future Launch");
         assert_stateless_zero_js_headers_and_body(&resp);
         assert_eq!(resp.header("x-robots-tag"), Some("noindex, nofollow"));
         assert_eq!(resp.header("cache-control"), Some("no-store"));
 
         let html = resp.text();
         assert!(html.contains("Custom 404 (404)"), "path {path}: {html}");
-        assert!(html.contains("<h1>Custom Missing Page</h1>"));
         assert!(html.contains(r#"data-noindex="true""#));
-        assert!(
-            !html.contains("Secret Draft Post") && !html.contains("Future Launch"),
-            "404 must never leak unpublished entry titles"
-        );
     }
 }
 
@@ -450,14 +440,15 @@ async fn returns_404_with_builtin_semantic_html_when_error_template_is_absent() 
     let fixture = PublicFixture::build(false);
 
     let resp = fixture.app.get("/articles/secret-draft").await;
-    resp.assert_not_found();
+    resp.assert_not_found()
+        .assert_see_text("404 Not Found")
+        .assert_dont_see_text("Secret Draft Post");
     assert_stateless_zero_js_headers_and_body(&resp);
     assert_eq!(resp.header("x-robots-tag"), Some("noindex, nofollow"));
     assert_eq!(resp.header("cache-control"), Some("no-store"));
 
     let html = resp.text();
     assert!(html.contains("<!doctype html>"));
-    assert!(html.contains("<h1>404 Not Found</h1>"));
     assert!(html.contains(r#"name="robots" content="noindex, nofollow""#));
 
     // `HEAD` on 404 returns 404 with headers and empty body.

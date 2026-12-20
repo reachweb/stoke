@@ -853,3 +853,204 @@ async fn settings_counts_only_active_mcp_tokens_and_eager_loads_user_roles() -> 
     })
     .await
 }
+
+#[tokio::test]
+async fn precognition_validates_blueprints_settings_tokens_and_folders_without_side_effects()
+-> laravel::Result<()> {
+    let dir = build_workspace();
+    let root = dir.path().to_path_buf();
+    let app = app_for_workspace(&dir);
+
+    app.scope(async || {
+        let admin = create_admin().await?;
+
+        // 1. POST /cp/blueprints Precognition validates handle & namespace without writing files.
+        let bad_bp_create = app
+            .post("/cp/blueprints")
+            .precognitive()
+            .header("Precognition-Validate-Only", "handle")
+            .json(json!({
+                "kind": "blueprint",
+                "namespace": "collections/articles",
+                "handle": "Bad-Handle",
+                "title": ""
+            }))
+            .acting_as(&admin)
+            .await;
+        bad_bp_create.assert_unprocessable();
+        let bad_bp_json: Value = bad_bp_create.json();
+        assert!(bad_bp_json["errors"]["handle"].is_array());
+        assert!(bad_bp_json["errors"]["title"].is_null());
+
+        app.post("/cp/blueprints")
+            .precognitive()
+            .json(json!({
+                "kind": "blueprint",
+                "namespace": "collections/articles",
+                "handle": "case_study",
+                "title": "Case Study"
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_successful_precognition();
+        assert!(
+            !root.join("blueprints/collections/articles/case_study.yaml").exists(),
+            "Precognition blueprint create must not write YAML to disk"
+        );
+
+        // 2. PUT /cp/blueprints/blocks/callout Precognition enforces reserved block handles (`type`)
+        //    and leaves blocks/callout.yaml untouched on disk.
+        let before_callout = fs::read_to_string(root.join("blocks/callout.yaml")).unwrap();
+        let bad_block = app
+            .put("/cp/blueprints/blocks/callout")
+            .precognitive()
+            .json(json!({
+                "kind": "block",
+                "handle": "callout",
+                "namespace": "blocks",
+                "title": "Callout",
+                "sections": [
+                    {
+                        "key": "main",
+                        "display": "Content",
+                        "placement": "main",
+                        "fields": [
+                            {
+                                "handle": "type",
+                                "display": "Type",
+                                "type": "text",
+                                "width": 100
+                            }
+                        ]
+                    }
+                ]
+            }))
+            .acting_as(&admin)
+            .await;
+        bad_block.assert_unprocessable();
+        assert!(bad_block.json()["errors"]["fields.type"].is_array());
+
+        app.put("/cp/blueprints/blocks/callout")
+            .precognitive()
+            .json(json!({
+                "kind": "block",
+                "handle": "callout",
+                "namespace": "blocks",
+                "title": "Updated Callout",
+                "sections": [
+                    {
+                        "key": "main",
+                        "display": "Content",
+                        "placement": "main",
+                        "fields": [
+                            {
+                                "handle": "heading",
+                                "display": "Heading",
+                                "type": "text",
+                                "required": true,
+                                "width": 100
+                            }
+                        ]
+                    }
+                ]
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_successful_precognition();
+        assert_eq!(
+            before_callout,
+            fs::read_to_string(root.join("blocks/callout.yaml")).unwrap(),
+            "Precognition blueprint update must not mutate disk"
+        );
+
+        // 3. PUT /cp/settings Precognition validates accentHex independently without mutating config/stoke.yaml.
+        let before_config = fs::read_to_string(root.join("config/stoke.yaml")).unwrap();
+        let bad_accent = app
+            .put("/cp/settings")
+            .precognitive()
+            .header("Precognition-Validate-Only", "accentHex")
+            .json(json!({
+                "brandName": "",
+                "accentHex": "not-a-hex"
+            }))
+            .acting_as(&admin)
+            .await;
+        bad_accent.assert_unprocessable();
+        let bad_accent_json: Value = bad_accent.json();
+        assert!(bad_accent_json["errors"]["accentHex"].is_array());
+        assert!(bad_accent_json["errors"]["brandName"].is_null());
+
+        app.put("/cp/settings")
+            .precognitive()
+            .header("Precognition-Validate-Only", "accentHex")
+            .json(json!({
+                "brandName": "",
+                "accentHex": "#1D4ED8"
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_successful_precognition();
+        assert_eq!(
+            before_config,
+            fs::read_to_string(root.join("config/stoke.yaml")).unwrap(),
+            "Precognition settings update must not mutate config/stoke.yaml"
+        );
+
+        // 4. POST /cp/settings/tokens Precognition validates scopes & name without minting any token row.
+        let bad_scope = app
+            .post("/cp/settings/tokens")
+            .precognitive()
+            .header("Precognition-Validate-Only", "scopes")
+            .json(json!({
+                "name": "",
+                "scopes": ["mcp:root"]
+            }))
+            .acting_as(&admin)
+            .await;
+        bad_scope.assert_unprocessable();
+        let bad_scope_json: Value = bad_scope.json();
+        assert!(bad_scope_json["errors"]["scopes"].is_array());
+        assert!(bad_scope_json["errors"]["name"].is_null());
+
+        app.post("/cp/settings/tokens")
+            .precognitive()
+            .json(json!({
+                "name": "precog-bot",
+                "scopes": ["mcp:read"],
+                "rateLimitRpm": 30
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_successful_precognition();
+        assert_eq!(
+            app::models::McpToken::query().count().await?,
+            0,
+            "Precognition token check must never persist an MCP token"
+        );
+
+        // 5. POST /cp/assets/folders Precognition validates folder & parent names without creating directories.
+        let bad_folder = app
+            .post("/cp/assets/folders")
+            .precognitive()
+            .header("Precognition-Validate-Only", "name")
+            .json(json!({ "name": ".hidden" }))
+            .acting_as(&admin)
+            .await;
+        bad_folder.assert_unprocessable();
+        assert!(bad_folder.json()["errors"]["name"].is_array());
+
+        app.post("/cp/assets/folders")
+            .precognitive()
+            .json(json!({ "name": "editorial-2026" }))
+            .acting_as(&admin)
+            .await
+            .assert_successful_precognition();
+        assert!(
+            !root.join("storage/app/public/assets/editorial-2026").exists(),
+            "Precognition folder validation must not create directories on disk"
+        );
+
+        Ok(())
+    })
+    .await
+}
