@@ -671,12 +671,10 @@ pub async fn commit(
                 return Err(err.into());
             }
             let safe_message = report_and_public_message(err);
-            handle_git_error(
-                &request,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "git_commit_failed",
-                vec![FieldError::new("commit", safe_message)],
-            )
+            inertia.flash("error", safe_message);
+            Ok(Redirect::to(format!("{cp_prefix_clean}/git"))
+                .status(StatusCode::SEE_OTHER)
+                .into_response())
         }
     }
 }

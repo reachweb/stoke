@@ -10,6 +10,8 @@ use laravel::auth::events::{
 };
 use laravel::event::{Dispatcher, Event};
 use laravel::model::create;
+use laravel::rate_limit::{self, Limit};
+use laravel::str::Str as _;
 
 use crate::models::{AuditLog, User};
 
@@ -95,11 +97,42 @@ async fn on_login_failed(event: Event<LoginFailed<User>>) {
 
 async fn on_login_throttled(event: Event<LoginThrottled>) {
     let login = sanitize_login_label(&event.login);
-    let retry_secs = event.retry_after.as_secs().max(1);
+    let normalized = event.login.trim().ascii().to_lowercase();
+    let coalesce_key = format!("audit:auth:login_throttled:{normalized}|{}", event.ip);
+    let retry_secs = u64::try_from(event.retry_after.as_nanos().div_ceil(1_000_000_000))
+        .unwrap_or(60)
+        .max(1);
+
+    // Coalesce repeated lockout-burst audit inserts to at most one DB row per minute per
+    // `(login, ip)` so unauthenticated flooding against a locked account cannot amplify SQLite
+    // or database write load.
+    match rate_limit::attempt(&coalesce_key, Limit::per_minute(1)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(_)) => {
+            tracing::warn!(
+                target: "stoke::auth::audit",
+                ip = %event.ip,
+                retry_secs,
+                "coalesced repeated auth.login_throttled audit insert during active lockout burst"
+            );
+            return;
+        }
+        Err(err) => {
+            tracing::warn!(
+                target: "stoke::auth::audit",
+                error = %err,
+                "failed to check auth.login_throttled audit coalesce bucket; recording best-effort"
+            );
+        }
+    }
+
     write_auth_audit(
         None,
         "auth.login_throttled",
-        format!("Throttled sign-in for '{login}' from {} (retry_after={retry_secs}s)", event.ip),
+        format!(
+            "Throttled sign-in for '{login}' from {} (retry_after={retry_secs}s)",
+            event.ip
+        ),
         "throttled",
     )
     .await;

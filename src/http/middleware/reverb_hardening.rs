@@ -10,22 +10,29 @@
 //!    Cross-Site WebSocket Hijacking (CSWSH); `/apps/*` and `/up` permit omitted `Origin` for
 //!    server-to-server API calls and health checks while rejecting disallowed `Origin` headers.
 //! 2. **Shared-store per-IP rate limiting via [`Throttle::by`]** (`reverb:upgrade:{ip}` on
-//!    `/app/{key}`, `reverb:api:{ip}` on `/apps/*`) backed by Laravel's configured cache store.
+//!    WebSocket upgrade requests, `reverb:api:{ip}` on `/apps/*`, and `reverb:other:{ip}` on any
+//!    non-health fallback route) backed by Laravel's configured cache store. Route classification
+//!    inspects both WebSocket upgrade headers (`Upgrade: websocket`, `Sec-WebSocket-Key`,
+//!    `Sec-WebSocket-Version`) and path segments so runtime `reverb:start --path` overrides never
+//!    fail open.
 //! 3. **Baseline security headers** (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
 //!    `Referrer-Policy: no-referrer`, and `Cache-Control: no-store` on non-`101` HTTP responses).
 
 use laravel::config::Config;
 use laravel::config::app::Environment;
 use laravel::http::header::{
-    CACHE_CONTROL, HeaderMap, HeaderValue, ORIGIN, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
-    X_FRAME_OPTIONS,
+    CACHE_CONTROL, HeaderMap, HeaderValue, ORIGIN, REFERRER_POLICY, UPGRADE,
+    X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use laravel::http::middleware::Throttle;
 use laravel::http::{Middleware, Next, Request, Response, StatusCode};
 use stoke_core::config::StokeConfig;
-use url::Url;
 
 use crate::http::errors::api_error_response;
+use crate::http::origin::{
+    OriginRule, ParsedOrigin, normalize_host, parse_allowed_origin_rule, parse_origin_from_url,
+    parse_origin_header,
+};
 
 /// Default maximum WebSocket upgrade attempts per minute per client IP (`STOKE_REVERB_UPGRADE_RPM`).
 pub const DEFAULT_REVERB_UPGRADE_RPM: u32 = 60;
@@ -46,20 +53,10 @@ pub struct ReverbHardeningEnv {
     pub api_rpm: Option<u32>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AllowedPort {
-    Any,
-    Exact(u16),
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ReverbOriginRule {
     /// Strict RFC 6454 `<scheme>://<host>[:<port>]` match (with optional `:*` port wildcard).
-    Exact {
-        scheme: String,
-        host: String,
-        port: AllowedPort,
-    },
+    Origin(OriginRule),
     /// Hostname rule from explicit non-`*` `REVERB_APP_ALLOWED_ORIGINS` (`admin.example.com` or
     /// `*.example.com`). Requires `https` outside `local`/`testing`.
     HostPattern {
@@ -67,13 +64,6 @@ enum ReverbOriginRule {
         wildcard_subdomain: bool,
         allow_http: bool,
     },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ParsedOrigin {
-    scheme: String,
-    host: String,
-    effective_port: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,7 +106,7 @@ impl ReverbHardeningMiddleware {
         // 1. Origins from configured `sites[].url`.
         for site in &stoke_config.sites {
             if let Some(rule) = parse_origin_from_url(site.url.trim()) {
-                push_unique(&mut rules, rule);
+                push_unique(&mut rules, ReverbOriginRule::Origin(rule));
             }
         }
 
@@ -128,19 +118,19 @@ impl ReverbHardeningMiddleware {
             .filter(|s| !s.is_empty())
         {
             if let Some(rule) = parse_origin_from_url(raw_app_url) {
-                push_unique(&mut rules, rule);
+                push_unique(&mut rules, ReverbOriginRule::Origin(rule));
             }
         } else if rules.is_empty()
             && let Some(rule) = parse_origin_from_url(config.app.url.trim())
         {
-            push_unique(&mut rules, rule);
+            push_unique(&mut rules, ReverbOriginRule::Origin(rule));
         }
 
         // 3. Explicit `STOKE_REVERB_ALLOWED_ORIGINS` (comma-separated RFC 6454 origins / `:*`).
         if let Some(raw_extra) = env_overrides.extra_allowed_origins.as_deref() {
             for candidate in raw_extra.split(',') {
-                if let Some(rule) = parse_allowed_origin_rule(candidate) {
-                    push_unique(&mut rules, rule);
+                if let Some(rule) = parse_allowed_origin_rule(candidate, false) {
+                    push_unique(&mut rules, ReverbOriginRule::Origin(rule));
                 }
             }
         }
@@ -154,8 +144,8 @@ impl ReverbHardeningMiddleware {
                 if trimmed.is_empty() || trimmed == "*" {
                     continue;
                 }
-                if let Some(rule) = parse_allowed_origin_rule(trimmed) {
-                    push_unique(&mut rules, rule);
+                if let Some(rule) = parse_allowed_origin_rule(trimmed, false) {
+                    push_unique(&mut rules, ReverbOriginRule::Origin(rule));
                 } else if let Some(rule) =
                     parse_reverb_host_pattern(trimmed, allow_http_host_patterns)
                 {
@@ -171,8 +161,8 @@ impl ReverbHardeningMiddleware {
                 "http://127.0.0.1:*",
                 "http://[::1]:*",
             ] {
-                if let Some(rule) = parse_allowed_origin_rule(loopback) {
-                    push_unique(&mut rules, rule);
+                if let Some(rule) = parse_allowed_origin_rule(loopback, false) {
+                    push_unique(&mut rules, ReverbOriginRule::Origin(rule));
                 }
             }
         }
@@ -197,64 +187,80 @@ impl ReverbHardeningMiddleware {
     /// Validates an incoming `Origin` header value against the fail-closed allowlist.
     #[must_use]
     pub fn is_origin_allowed(&self, raw_origin: &str) -> bool {
-        let Some(parsed) = parse_origin_header(raw_origin) else {
+        let Some(parsed) = parse_origin_header(raw_origin, false) else {
             return false;
         };
 
         self.allowed_origins.iter().any(|rule| match rule {
-            ReverbOriginRule::Exact { scheme, host, port } => {
-                scheme == &parsed.scheme
-                    && host == &parsed.host
-                    && match port {
-                        AllowedPort::Any => true,
-                        AllowedPort::Exact(expected) => *expected == parsed.effective_port,
-                    }
-            }
+            ReverbOriginRule::Origin(origin_rule) => origin_rule.matches(&parsed),
             ReverbOriginRule::HostPattern {
                 suffix,
                 wildcard_subdomain,
                 allow_http,
             } => {
-                let scheme_ok =
-                    parsed.scheme == "https" || (*allow_http && parsed.scheme == "http");
+                let ParsedOrigin::Tuple { scheme, host, .. } = &parsed else {
+                    return false;
+                };
+                let scheme_ok = scheme == "https" || (*allow_http && scheme == "http");
                 if !scheme_ok {
                     return false;
                 }
                 if *wildcard_subdomain {
-                    parsed.host.strip_suffix(suffix.as_str()).is_some_and(|prefix| {
+                    host.strip_suffix(suffix.as_str()).is_some_and(|prefix| {
                         prefix.ends_with('.') && prefix.len() > 1 && !prefix.starts_with('.')
                     })
                 } else {
-                    parsed.host == *suffix
+                    host == suffix
                 }
             }
         })
     }
 
-    fn classify_route(&self, path: &str) -> ReverbRouteKind {
+    fn classify_route(&self, request: &Request) -> ReverbRouteKind {
+        // Always treat requests carrying WebSocket upgrade headers as upgrade attempts, even if
+        // `reverb:start --path <override>` changed the runtime mount prefix after config load.
+        if is_websocket_upgrade_request(request) {
+            return ReverbRouteKind::WebSocketUpgrade;
+        }
+
+        let path = request.path();
         let subpath = if self.path_prefix.is_empty() {
-            path
+            Some(path)
         } else if let Some(rest) = path.strip_prefix(&self.path_prefix) {
             if rest.is_empty() {
-                "/"
+                Some("/")
             } else if rest.starts_with('/') {
-                rest
+                Some(rest)
             } else {
-                return ReverbRouteKind::Other;
+                None
             }
         } else {
-            return ReverbRouteKind::Other;
+            None
         };
 
-        if subpath.starts_with("/app/") {
-            ReverbRouteKind::WebSocketUpgrade
-        } else if subpath == "/apps" || subpath.starts_with("/apps/") {
-            ReverbRouteKind::HttpApi
-        } else if subpath == "/up" {
-            ReverbRouteKind::Health
-        } else {
-            ReverbRouteKind::Other
+        if let Some(sub) = subpath {
+            if sub.starts_with("/app/") {
+                return ReverbRouteKind::WebSocketUpgrade;
+            }
+            if sub == "/apps" || sub.starts_with("/apps/") {
+                return ReverbRouteKind::HttpApi;
+            }
+            if sub == "/up" {
+                return ReverbRouteKind::Health;
+            }
         }
+
+        // Segment-aligned fallback when `reverb:start --path <override>` mounts Reverb under a
+        // runtime prefix that differs from `config.reverb.path`: never fail open on `/app/*` or
+        // `/apps/*`.
+        if path.contains("/apps/") || path.ends_with("/apps") {
+            return ReverbRouteKind::HttpApi;
+        }
+        if path.contains("/app/") {
+            return ReverbRouteKind::WebSocketUpgrade;
+        }
+
+        ReverbRouteKind::Other
     }
 
     /// Applies non-clobbering security headers to any Reverb HTTP response.
@@ -278,7 +284,7 @@ impl ReverbHardeningMiddleware {
 
 impl Middleware for ReverbHardeningMiddleware {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
-        let route_kind = self.classify_route(request.path());
+        let route_kind = self.classify_route(&request);
 
         // 1. Fail-closed Origin validation (reject duplicates, non-UTF-8, and disallowed origins).
         let mut origins = request.headers().get_all(ORIGIN).iter();
@@ -327,7 +333,14 @@ impl Middleware for ReverbHardeningMiddleware {
                     .by(key);
                 throttle.handle(request, next).await
             }
-            ReverbRouteKind::Health | ReverbRouteKind::Other => Ok(next.run(request).await),
+            ReverbRouteKind::Other => {
+                let key = format!("reverb:other:{}", request.ip());
+                let throttle = Throttle::per_minute(self.upgrade_limit_rpm)
+                    .bucket("reverb-other")
+                    .by(key);
+                throttle.handle(request, next).await
+            }
+            ReverbRouteKind::Health => Ok(next.run(request).await),
         };
 
         // 3. Attach baseline security headers to both normal responses and propagated throttle errors.
@@ -356,6 +369,20 @@ fn attach_reverb_error_headers(error: laravel::Error) -> laravel::Error {
         .with_header(CACHE_CONTROL, "no-store")
 }
 
+fn is_websocket_upgrade_request(request: &Request) -> bool {
+    if request.headers().contains_key("sec-websocket-key")
+        || request.headers().contains_key("sec-websocket-version")
+    {
+        return true;
+    }
+    request.headers().get_all(UPGRADE).iter().any(|value| {
+        value.to_str().ok().is_some_and(|raw| {
+            raw.split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("websocket"))
+        })
+    })
+}
+
 fn normalize_reverb_path_prefix(raw: &str) -> String {
     let trimmed = raw.trim().trim_matches('/');
     if trimmed.is_empty() {
@@ -363,102 +390,6 @@ fn normalize_reverb_path_prefix(raw: &str) -> String {
     } else {
         format!("/{trimmed}")
     }
-}
-
-fn default_port_for_scheme(scheme: &str) -> Option<u16> {
-    match scheme {
-        "http" => Some(80),
-        "https" => Some(443),
-        _ => None,
-    }
-}
-
-fn normalize_host(raw: &str) -> String {
-    raw.trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_ascii_lowercase()
-}
-
-fn parse_origin_header(raw: &str) -> Option<ParsedOrigin> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("null")
-        || trimmed.chars().any(char::is_control)
-    {
-        return None;
-    }
-    let (scheme_raw, rest) = trimmed.split_once("://")?;
-    let scheme = scheme_raw.to_ascii_lowercase();
-    let default_port = default_port_for_scheme(&scheme)?;
-
-    if rest.is_empty()
-        || rest.contains('/')
-        || rest.contains('?')
-        || rest.contains('#')
-        || rest.contains('@')
-        || rest.contains('\\')
-    {
-        return None;
-    }
-
-    let authority = laravel::axum::http::uri::Authority::try_from(rest).ok()?;
-    let host = normalize_host(authority.host());
-    if host.is_empty() {
-        return None;
-    }
-    let effective_port = authority.port_u16().unwrap_or(default_port);
-
-    Some(ParsedOrigin {
-        scheme,
-        host,
-        effective_port,
-    })
-}
-
-fn parse_origin_from_url(raw: &str) -> Option<ReverbOriginRule> {
-    let parsed = Url::parse(raw.trim()).ok()?;
-    let scheme = parsed.scheme().to_ascii_lowercase();
-    let default_port = default_port_for_scheme(&scheme)?;
-    let host = normalize_host(parsed.host_str()?);
-    if host.is_empty() {
-        return None;
-    }
-    let effective_port = parsed.port().unwrap_or(default_port);
-    Some(ReverbOriginRule::Exact {
-        scheme,
-        host,
-        port: AllowedPort::Exact(effective_port),
-    })
-}
-
-fn parse_allowed_origin_rule(raw: &str) -> Option<ReverbOriginRule> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
-        return None;
-    }
-    if let Some(base) = trimmed.strip_suffix(":*") {
-        let parsed = parse_origin_header(base)?;
-        // Reject double port such as `http://localhost:8000:*`.
-        let after_scheme = base.split_once("://")?.1;
-        if let Ok(auth) = laravel::axum::http::uri::Authority::try_from(after_scheme)
-            && auth.port_u16().is_some()
-        {
-            return None;
-        }
-        return Some(ReverbOriginRule::Exact {
-            scheme: parsed.scheme,
-            host: parsed.host,
-            port: AllowedPort::Any,
-        });
-    }
-
-    let parsed = parse_origin_header(trimmed)?;
-    Some(ReverbOriginRule::Exact {
-        scheme: parsed.scheme,
-        host: parsed.host,
-        port: AllowedPort::Exact(parsed.effective_port),
-    })
 }
 
 fn parse_reverb_host_pattern(raw: &str, allow_http: bool) -> Option<ReverbOriginRule> {

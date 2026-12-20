@@ -798,3 +798,33 @@ sites:
     r4.assert_ok();
     assert_eq!(r4.header("x-ratelimit-remaining"), Some("1"));
 }
+
+#[tokio::test]
+async fn mcp_disallowed_http_method_returns_mcp_json_envelope_with_allow_header() {
+    let fixture = build_mcp_http_fixture();
+    let app = &fixture.app;
+
+    // `PUT /mcp` and `PATCH /mcp` hit router 405 before `mcp_routes` middleware runs;
+    // `errors.respond` must still return the MCP JSON envelope and preserve `Allow`.
+    for resp in [
+        app.put("/mcp")
+            .header("Host", "localhost:8000")
+            .header("Accept", "text/html")
+            .await,
+        app.patch("/mcp")
+            .header("Host", "localhost:8000")
+            .header("Accept", "application/json")
+            .await,
+    ] {
+        resp.assert_status(405);
+        assert!(
+            resp.header("allow").is_some(),
+            "405 on /mcp must preserve the Allow header"
+        );
+        assert_eq!(resp.header("cache-control"), Some("no-store"));
+        assert_eq!(resp.header("x-content-type-options"), Some("nosniff"));
+        let body: Value = resp.json();
+        assert_eq!(body["error"]["code"], "METHOD_NOT_ALLOWED");
+        assert_eq!(body["error"]["message"], "Method Not Allowed");
+    }
+}

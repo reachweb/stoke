@@ -334,6 +334,8 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
     let fallback_cp_for_routing = fallback_cp_prefix.clone();
     let fallback_cp_for_errors = fallback_cp_prefix.clone();
     let fallback_cp_for_headers = fallback_cp_prefix;
+    let fallback_mcp_for_routing = fallback_mcp_path.clone();
+    let fallback_mcp_for_errors = fallback_mcp_path;
     let resolved_reverb_public_url: Arc<OnceLock<Option<String>>> = Arc::new(OnceLock::new());
     let reverb_public_url_for_headers = Arc::clone(&resolved_reverb_public_url);
     let resolved_reverb_hardening_env: Arc<OnceLock<ReverbHardeningEnv>> =
@@ -377,7 +379,9 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
                 .to_owned();
             let mcp_path = resolved_for_routing
                 .get()
-                .map_or(fallback_mcp_path.as_str(), |c| c.mcp.http_path.as_str())
+                .map_or(fallback_mcp_for_routing.as_str(), |c| {
+                    c.mcp.http_path.as_str()
+                })
                 .to_owned();
             routing
                 .routes(move |route| routes::api::mcp_routes(route, &mcp_path))
@@ -410,6 +414,7 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
 
             let resolved_for_errors = Arc::clone(&resolved_for_errors);
             let fallback_cp = fallback_cp_for_errors.clone();
+            let fallback_mcp = fallback_mcp_for_errors.clone();
             errors.respond(move |response, error, request| {
                 let cp_prefix = resolved_for_errors
                     .get()
@@ -419,9 +424,17 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
                 {
                     return render_migrations_required_response(request);
                 }
+                let path = request.path();
+                let mcp_path = resolved_for_errors
+                    .get()
+                    .map_or(fallback_mcp.as_str(), |c| c.mcp.http_path.as_str());
+                // Ensure router-level MCP errors (such as 405 Method Not Allowed on PUT/PATCH
+                // before `mcp_routes` middleware runs) use the MCP JSON envelope and keep `Allow`.
+                if is_mcp_request_path(path, mcp_path) {
+                    return format_handled_error(response, error, ApiErrorFormat::Mcp, false);
+                }
                 // Ensure router-level `/api/*` errors (such as 405 Method Not Allowed dispatched
                 // before `middleware.api` runs) share Stoke's unified `{ error, message }` JSON contract.
-                let path = request.path();
                 if (path == "/api" || path.starts_with("/api/"))
                     && !error.is::<laravel::validation::InvalidInput>()
                 {
@@ -583,6 +596,18 @@ fn is_cp_request_path(path: &str, cp_prefix: &str) -> bool {
         || path
             .strip_prefix(normalized.as_str())
             .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn is_mcp_request_path(path: &str, mcp_path: &str) -> bool {
+    let trimmed = mcp_path.trim().trim_end_matches('/');
+    let normalized = if trimmed.is_empty() {
+        "/mcp".to_owned()
+    } else if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else {
+        format!("/{trimmed}")
+    };
+    path == normalized
 }
 
 /// Returns `true` strictly for Control Panel Inertia page routes under `cp_prefix`,

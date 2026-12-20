@@ -21,6 +21,9 @@ use subtle::ConstantTimeEq as _;
 use url::Url;
 
 use crate::http::errors::mcp_json_error;
+use crate::http::origin::{
+    OriginRule, normalize_host, parse_allowed_origin_rule, parse_origin_header,
+};
 use crate::models::McpToken;
 use crate::services::mcp_sinks::McpHttpRuntime;
 
@@ -106,132 +109,13 @@ pub fn constant_time_hash_eq(stored: &str, presented: &str) -> bool {
 }
 
 // =============================================================================
-// RFC 6454 Origin & Host Allowlist Validation
+// Host Authority Allowlist Validation (RFC 6454 Origin parsing lives in `crate::http::origin`)
 // =============================================================================
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AllowedPort {
-    Any,
-    Exact(u16),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum AllowedOriginRule {
-    Null,
-    Tuple {
-        scheme: String,
-        host: String,
-        port: AllowedPort,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ParsedOrigin {
-    Null,
-    Tuple {
-        scheme: String,
-        host: String,
-        effective_port: u16,
-    },
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedHost {
     host: String,
     port: Option<u16>,
-}
-
-fn default_port_for_scheme(scheme: &str) -> Option<u16> {
-    match scheme {
-        "http" => Some(80),
-        "https" => Some(443),
-        _ => None,
-    }
-}
-
-fn normalize_host_str(host: &str) -> String {
-    host.trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_ascii_lowercase()
-}
-
-fn parse_origin_header(raw: &str) -> Option<ParsedOrigin> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
-        return None;
-    }
-    if trimmed.eq_ignore_ascii_case("null") {
-        return Some(ParsedOrigin::Null);
-    }
-
-    // Strict RFC 6454 origin must be `<scheme>://<host>[:<port>]` with NO path, query, fragment, or userinfo.
-    let (scheme_raw, rest) = trimmed.split_once("://")?;
-    let scheme = scheme_raw.to_ascii_lowercase();
-    let default_port = default_port_for_scheme(&scheme)?;
-
-    if rest.is_empty()
-        || rest.contains('/')
-        || rest.contains('?')
-        || rest.contains('#')
-        || rest.contains('@')
-        || rest.contains('\\')
-    {
-        return None;
-    }
-
-    let authority = laravel::axum::http::uri::Authority::try_from(rest).ok()?;
-    let host = normalize_host_str(authority.host());
-    if host.is_empty() {
-        return None;
-    }
-    let effective_port = authority.port_u16().unwrap_or(default_port);
-
-    Some(ParsedOrigin::Tuple {
-        scheme,
-        host,
-        effective_port,
-    })
-}
-
-fn parse_allowed_origin_rule(raw: &str) -> Option<AllowedOriginRule> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if trimmed.eq_ignore_ascii_case("null") {
-        return Some(AllowedOriginRule::Null);
-    }
-    if let Some(base) = trimmed.strip_suffix(":*") {
-        let ParsedOrigin::Tuple { scheme, host, .. } = parse_origin_header(base)? else {
-            return None;
-        };
-        // Reject `http://example.com:8080:*` (double port)
-        let after_scheme = base.split_once("://")?.1;
-        if let Ok(auth) = laravel::axum::http::uri::Authority::try_from(after_scheme)
-            && auth.port_u16().is_some()
-        {
-            return None;
-        }
-        return Some(AllowedOriginRule::Tuple {
-            scheme,
-            host,
-            port: AllowedPort::Any,
-        });
-    }
-
-    match parse_origin_header(trimmed)? {
-        ParsedOrigin::Null => Some(AllowedOriginRule::Null),
-        ParsedOrigin::Tuple {
-            scheme,
-            host,
-            effective_port,
-        } => Some(AllowedOriginRule::Tuple {
-            scheme,
-            host,
-            port: AllowedPort::Exact(effective_port),
-        }),
-    }
 }
 
 fn parse_host_authority(raw: &str) -> Option<ParsedHost> {
@@ -245,7 +129,7 @@ fn parse_host_authority(raw: &str) -> Option<ParsedHost> {
         return None;
     }
     let authority = laravel::axum::http::uri::Authority::try_from(trimmed).ok()?;
-    let host = normalize_host_str(authority.host());
+    let host = normalize_host(authority.host());
     if host.is_empty() {
         return None;
     }
@@ -280,7 +164,7 @@ pub fn compute_allowed_hosts(
         if let Ok(parsed) = Url::parse(site.url.trim())
             && let Some(host) = parsed.host_str()
         {
-            let norm = normalize_host_str(host);
+            let norm = normalize_host(host);
             if let Some(port) = parsed.port() {
                 if norm.contains(':') {
                     push_unique(format!("[{norm}]:{port}"));
@@ -297,7 +181,7 @@ pub fn compute_allowed_hosts(
         && let Ok(parsed) = Url::parse(raw_app_url.trim())
         && let Some(host) = parsed.host_str()
     {
-        let norm = normalize_host_str(host);
+        let norm = normalize_host(host);
         if let Some(port) = parsed.port() {
             if norm.contains(':') {
                 push_unique(format!("[{norm}]:{port}"));
@@ -337,7 +221,7 @@ pub struct McpAuthState {
     draft_only_policy: Arc<AtomicBool>,
     default_rate_limit_rpm: u32,
     raw_allowed_origins: Vec<String>,
-    allowed_origin_rules: Vec<AllowedOriginRule>,
+    allowed_origin_rules: Vec<OriginRule>,
     raw_allowed_hosts: Vec<String>,
     allowed_host_rules: Vec<ParsedHost>,
     session_bindings: Mutex<HashMap<String, SessionBinding>>,
@@ -353,14 +237,14 @@ impl McpAuthState {
         include_loopback_defaults: bool,
     ) -> Self {
         let mut raw_allowed_origins: Vec<String> = Vec::new();
-        let mut allowed_origin_rules: Vec<AllowedOriginRule> = Vec::new();
+        let mut allowed_origin_rules: Vec<OriginRule> = Vec::new();
         for origin in &config.mcp.allowed_origins {
             let trimmed = origin.trim();
             let normalized = trimmed.strip_suffix('/').unwrap_or(trimmed);
             if normalized.is_empty() {
                 continue;
             }
-            let Some(rule) = parse_allowed_origin_rule(normalized) else {
+            let Some(rule) = parse_allowed_origin_rule(normalized, true) else {
                 continue;
             };
             if !raw_allowed_origins.iter().any(|existing| existing == normalized) {
@@ -427,32 +311,12 @@ impl McpAuthState {
     /// Validates an `Origin` header string against the fail-closed RFC 6454 allowlist.
     #[must_use]
     pub fn is_origin_allowed(&self, raw_origin: &str) -> bool {
-        let Some(parsed) = parse_origin_header(raw_origin) else {
+        let Some(parsed) = parse_origin_header(raw_origin, true) else {
             return false;
         };
-        self.allowed_origin_rules.iter().any(|rule| match (rule, &parsed) {
-            (AllowedOriginRule::Null, ParsedOrigin::Null) => true,
-            (
-                AllowedOriginRule::Tuple {
-                    scheme: a_scheme,
-                    host: a_host,
-                    port: a_port,
-                },
-                ParsedOrigin::Tuple {
-                    scheme: o_scheme,
-                    host: o_host,
-                    effective_port,
-                },
-            ) => {
-                a_scheme == o_scheme
-                    && a_host == o_host
-                    && match a_port {
-                        AllowedPort::Any => true,
-                        AllowedPort::Exact(p) => p == effective_port,
-                    }
-            }
-            _ => false,
-        })
+        self.allowed_origin_rules
+            .iter()
+            .any(|rule| rule.matches(&parsed))
     }
 
     /// Validates a `Host` header or URI authority string against the fail-closed `allowed_hosts` list.

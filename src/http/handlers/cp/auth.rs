@@ -97,10 +97,10 @@ pub async fn show_login() -> laravel::Result<Response> {
 /// `POST /cp/login` — rate-limited session login with remaining-attempt lockout feedback
 /// and `laravel::auth::events` audit dispatching.
 ///
-/// Uses `rate_limit` + `auth.validate` rather than `auth.attempt().throttle()` so Stoke preserves
-/// the Paraframe `frame:z4z0csskqi` remaining-attempts countdown on the `password` field while
-/// still normalizing the `(email, ip)` throttle key identically and emitting `LoginThrottled`,
-/// `LoginFailed`, and `LoggedIn` events.
+/// Atomically consumes a rate-limit slot via `rate_limit::attempt` BEFORE password verification
+/// (preventing concurrent brute-force TOCTOU bursts past the 5-attempt cap) while preserving the
+/// Paraframe `frame:z4z0csskqi` remaining-attempts countdown on the `password` field and emitting
+/// `LoginThrottled`, `LoginFailed`, and `LoggedIn` events.
 pub async fn login(
     auth: Auth<User>,
     session: Session,
@@ -111,32 +111,34 @@ pub async fn login(
     let normalized_login = login.email.trim().ascii().to_lowercase();
     let key = format!("cp:login:{normalized_login}|{client_ip}");
 
-    if let Err(too_many) = rate_limit::check(&key, limit).await? {
-        if let Err(err) = event::dispatch(LoginThrottled {
-            login: login.email.clone(),
-            ip: client_ip,
-            retry_after: too_many.retry_after(),
-        })
-        .await
-        {
-            tracing::warn!(
-                target: "stoke::auth",
-                error = %err,
-                "failed to dispatch LoginThrottled event"
+    let quota = match rate_limit::attempt(&key, limit).await? {
+        Ok(quota) => quota,
+        Err(too_many) => {
+            if let Err(err) = event::dispatch(LoginThrottled {
+                login: login.email.clone(),
+                ip: client_ip,
+                retry_after: too_many.retry_after(),
+            })
+            .await
+            {
+                tracing::warn!(
+                    target: "stoke::auth",
+                    error = %err,
+                    "failed to dispatch LoginThrottled event"
+                );
+            }
+
+            let retry_mins = too_many.retry_after().as_secs().div_ceil(60).max(1);
+            let unit = if retry_mins == 1 { "minute" } else { "minutes" };
+            invalid!(
+                password => format!(
+                    "Too many failed sign-in attempts. Try again in {retry_mins} {unit}."
+                )
             );
         }
-
-        let retry_mins = too_many.retry_after().as_secs().div_ceil(60).max(1);
-        let unit = if retry_mins == 1 { "minute" } else { "minutes" };
-        invalid!(
-            password => format!(
-                "Too many failed sign-in attempts. Try again in {retry_mins} {unit}."
-            )
-        );
-    }
+    };
 
     let Some(user) = auth.validate(&login.email, &login.password).await? else {
-        rate_limit::hit(&key, limit).await?;
         // Pass `user: None` to preserve constant-time non-enumeration on failed logins.
         if let Err(err) = event::dispatch(LoginFailed::<User> {
             user: None,
@@ -151,17 +153,16 @@ pub async fn login(
             );
         }
 
-        let message = match rate_limit::check(&key, limit).await? {
-            Ok(quota) if quota.remaining() > 0 => {
-                let remaining = quota.remaining();
-                let unit = if remaining == 1 { "attempt" } else { "attempts" };
-                format!(
-                    "That email and password don't match. {remaining} {unit} left before a {LOGIN_LOCKOUT_MINUTES}-minute lockout."
-                )
-            }
-            _ => format!(
+        let remaining = quota.remaining();
+        let message = if remaining > 0 {
+            let unit = if remaining == 1 { "attempt" } else { "attempts" };
+            format!(
+                "That email and password don't match. {remaining} {unit} left before a {LOGIN_LOCKOUT_MINUTES}-minute lockout."
+            )
+        } else {
+            format!(
                 "That email and password don't match. Sign-in is locked for {LOGIN_LOCKOUT_MINUTES} minutes."
-            ),
+            )
         };
         invalid!(password => message);
     };
@@ -178,21 +179,61 @@ pub async fn login(
     Ok(Redirect::to(target))
 }
 
+fn is_truthy_flag(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes"
+    )
+}
+
+async fn requested_all_devices_logout(request: &mut Request) -> bool {
+    if request.uri().query().is_some_and(|raw| {
+        url::form_urlencoded::parse(raw.as_bytes()).any(|(k, v)| {
+            matches!(k.as_ref(), "all_devices" | "allDevices") && is_truthy_flag(&v)
+        })
+    }) {
+        return true;
+    }
+
+    if request.load_input().await.is_err() {
+        return false;
+    }
+    let Some(bytes) = request.content() else {
+        return false;
+    };
+    if bytes.is_empty() {
+        return false;
+    }
+
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes)
+        && let Some(obj) = value.as_object()
+    {
+        for key in ["all_devices", "allDevices"] {
+            if let Some(flag) = obj.get(key) {
+                match flag {
+                    serde_json::Value::Bool(true) => return true,
+                    serde_json::Value::Number(n) if n.as_i64() == Some(1) => return true,
+                    serde_json::Value::String(s) if is_truthy_flag(s) => return true,
+                    _ => {}
+                }
+            }
+        }
+        return false;
+    }
+
+    url::form_urlencoded::parse(bytes)
+        .any(|(k, v)| matches!(k.as_ref(), "all_devices" | "allDevices") && is_truthy_flag(&v))
+}
+
 /// `POST /cp/logout` — logs out the user from the current device (or all devices when
-/// `?all_devices=1` is passed), regenerates session/CSRF tokens, and clears Inertia history.
+/// `all_devices=1`/`true` is passed in the query string or POST JSON/form body), regenerates
+/// session/CSRF tokens, and clears Inertia history.
 pub async fn logout(
     auth: Auth<User>,
     inertia: Inertia,
-    request: Request,
+    mut request: Request,
 ) -> laravel::Result<Redirect> {
-    let all_devices = request.uri().query().is_some_and(|raw| {
-        url::form_urlencoded::parse(raw.as_bytes()).any(|(k, v)| {
-            k == "all_devices"
-                && matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
-        })
-    });
-
-    if all_devices {
+    if requested_all_devices_logout(&mut request).await {
         auth.logout().await?;
     } else {
         auth.logout_current_device().await?;

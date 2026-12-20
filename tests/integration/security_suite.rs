@@ -2887,6 +2887,60 @@ async fn tm28_json_errors_hide_internal_details_when_debug_off_and_capture_backt
             "POST /cp/git/commit leaked raw git stderr: {commit_raw}"
         );
 
+        // 3b. Non-JSON Inertia `POST /cp/git/commit` on broken repo redirects 303 to `/cp/git`
+        //     with a sanitized flashed `error` message (never misreporting a 5xx as 422 validation
+        //     and never leaking paths or git stderr).
+        let git_page = app.get("/cp/git").acting_as(&admin).await;
+        git_page.assert_ok();
+        let inertia_version = git_page.assert_inertia().page().version.clone();
+
+        let inertia_commit = app
+            .post("/cp/git/commit")
+            .acting_as(&admin)
+            .with_cookies_from(&git_page)
+            .header("X-Inertia", "true")
+            .header("X-Inertia-Version", &inertia_version)
+            .json(json!({
+                "message": "inertia commit on broken repo",
+                "paths": ["content/collections/articles/welcome.md"]
+            }))
+            .await;
+        inertia_commit.assert_status(303);
+        assert!(
+            inertia_commit
+                .header("location")
+                .unwrap_or_default()
+                .ends_with("/cp/git"),
+            "expected 303 redirect to /cp/git, got: {:?}",
+            inertia_commit.header("location")
+        );
+
+        let after_redirect = app
+            .get("/cp/git")
+            .acting_as(&admin)
+            .with_cookies_from(&inertia_commit)
+            .header("X-Inertia", "true")
+            .header("X-Inertia-Version", &inertia_version)
+            .await;
+        after_redirect.assert_ok();
+        let redirect_raw = after_redirect.text();
+        let redirect_json: Value = after_redirect.json();
+        let flashed_error = redirect_json["flash"]["error"]
+            .as_str()
+            .or_else(|| redirect_json["props"]["flash"]["error"].as_str());
+        assert_eq!(
+            flashed_error,
+            Some("Server Error"),
+            "expected sanitized flashed error on /cp/git, got: {redirect_json}"
+        );
+        assert!(
+            !redirect_raw.contains(&abs_root)
+                && !redirect_raw.contains(&canonical_root)
+                && !redirect_raw.contains("fatal:")
+                && !redirect_raw.contains("deadbeef"),
+            "Inertia git error flash leaked internal details: {redirect_raw}"
+        );
+
         // 4. Symlink rejection in `/cp/git/diff` never leaks canonical server path.
         #[cfg(unix)]
         {

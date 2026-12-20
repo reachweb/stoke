@@ -1013,3 +1013,191 @@ async fn remember_for_config_enforces_remember_cookie_lifetime() -> laravel::Res
     })
     .await
 }
+
+#[laravel::test(app = cp_auth_app)]
+async fn concurrent_login_attempts_enforce_atomic_limit_and_coalesce_throttled_audit_rows(
+    app: Application,
+) -> laravel::Result<()> {
+    create!(User {
+        name: "Concurrent Guard User",
+        email: "burst@fieldnotes.dev",
+        password: "AtomicThrottlePassword2026!",
+        is_super_admin: true,
+    })
+    .await?;
+
+    // Fire 10 concurrent wrong-password sign-in attempts for the same account.
+    // Atomic `rate_limit::attempt` must cap credential checks at strictly 5 (zero TOCTOU bypass),
+    // and `auth_audit::on_login_throttled` must coalesce throttled DB rows to 1 per minute.
+    let attempt = |idx: usize| {
+        let pw = format!("WrongBurstPass-{idx}!");
+        app.post("/cp/login")
+            .from("/cp/login")
+            .form([("email", "burst@fieldnotes.dev"), ("password", pw.as_str())])
+    };
+    let (r0, r1, r2, r3, r4, r5, r6, r7, r8, r9) = tokio::join!(
+        attempt(0),
+        attempt(1),
+        attempt(2),
+        attempt(3),
+        attempt(4),
+        attempt(5),
+        attempt(6),
+        attempt(7),
+        attempt(8),
+        attempt(9),
+    );
+    for resp in [r0, r1, r2, r3, r4, r5, r6, r7, r8, r9] {
+        resp.assert_redirect().assert_guest();
+    }
+
+    let failed_rows = AuditLog::query()
+        .filter(AuditLog::action.eq("auth.login_failed"))
+        .get()
+        .await?;
+    assert_eq!(
+        failed_rows.len(),
+        5,
+        "atomic rate_limit::attempt must prevent more than 5 concurrent failed attempts, got {}",
+        failed_rows.len()
+    );
+
+    // Additional throttled attempts within the same minute must NOT amplify audit_logs rows.
+    for _ in 0..3 {
+        app.post("/cp/login")
+            .from("/cp/login")
+            .form([
+                ("email", "burst@fieldnotes.dev"),
+                ("password", "AtomicThrottlePassword2026!"),
+            ])
+            .await
+            .assert_redirect()
+            .assert_guest();
+    }
+
+    let throttled_rows = AuditLog::query()
+        .filter(AuditLog::action.eq("auth.login_throttled"))
+        .get()
+        .await?;
+    assert_eq!(
+        throttled_rows.len(),
+        1,
+        "throttled login audit rows must be coalesced to at most 1 per minute per (login, ip)"
+    );
+
+    // After 61 seconds (still inside the 15-minute lockout), the next throttled attempt persists
+    // one fresh audit row while subsequent attempts in that minute remain coalesced.
+    app.travel(61.seconds());
+    for _ in 0..2 {
+        app.post("/cp/login")
+            .from("/cp/login")
+            .form([
+                ("email", "burst@fieldnotes.dev"),
+                ("password", "AtomicThrottlePassword2026!"),
+            ])
+            .await
+            .assert_redirect()
+            .assert_guest();
+    }
+
+    let throttled_after_minute = AuditLog::query()
+        .filter(AuditLog::action.eq("auth.login_throttled"))
+        .get()
+        .await?;
+    assert_eq!(throttled_after_minute.len(), 2);
+
+    Ok(())
+}
+
+#[laravel::test(app = cp_auth_app)]
+async fn logout_accepts_all_devices_flag_in_json_and_form_bodies(
+    app: Application,
+) -> laravel::Result<()> {
+    let user = create!(User {
+        name: "Body Logout User",
+        email: "body-logout@fieldnotes.dev",
+        password: "BodyLogoutPassword2026!",
+        is_super_admin: true,
+    })
+    .await?;
+
+    // 1. JSON body `{"all_devices": true}` (Inertia router.post('/cp/logout', { all_devices: true })).
+    let dev_a = app
+        .post("/cp/login")
+        .form([
+            ("email", "body-logout@fieldnotes.dev"),
+            ("password", "BodyLogoutPassword2026!"),
+            ("remember", "true"),
+        ])
+        .await;
+    dev_a.assert_redirect().assert_authenticated_as(&user);
+
+    let dev_b = app
+        .post("/cp/login")
+        .form([
+            ("email", "body-logout@fieldnotes.dev"),
+            ("password", "BodyLogoutPassword2026!"),
+            ("remember", "true"),
+        ])
+        .await;
+    dev_b.assert_redirect().assert_authenticated_as(&user);
+    let remember_b = dev_b.cookie("remember_web").expect("dev B remember cookie");
+
+    let json_logout = app
+        .post("/cp/logout")
+        .with_cookies_from(&dev_a)
+        .json(json!({ "all_devices": true }))
+        .await;
+    json_logout.assert_redirect();
+
+    let dev_b_replay = app.get("/cp").cookie("remember_web", &remember_b).await;
+    dev_b_replay.assert_redirect();
+    assert!(
+        dev_b_replay
+            .header("location")
+            .unwrap_or_default()
+            .ends_with("/cp/login"),
+        "JSON body all_devices=true must revoke other devices' remember cookies"
+    );
+
+    // 2. Form body `all_devices=1` (HTML form POST).
+    let dev_c = app
+        .post("/cp/login")
+        .form([
+            ("email", "body-logout@fieldnotes.dev"),
+            ("password", "BodyLogoutPassword2026!"),
+            ("remember", "true"),
+        ])
+        .await;
+    dev_c.assert_redirect().assert_authenticated_as(&user);
+
+    let dev_d = app
+        .post("/cp/login")
+        .form([
+            ("email", "body-logout@fieldnotes.dev"),
+            ("password", "BodyLogoutPassword2026!"),
+            ("remember", "true"),
+        ])
+        .await;
+    dev_d.assert_redirect().assert_authenticated_as(&user);
+    let remember_d = dev_d.cookie("remember_web").expect("dev D remember cookie");
+
+    let form_logout = app
+        .post("/cp/logout")
+        .with_cookies_from(&dev_c)
+        .form([("all_devices", "1")])
+        .await;
+    form_logout.assert_redirect();
+
+    let dev_d_replay = app.get("/cp").cookie("remember_web", &remember_d).await;
+    dev_d_replay.assert_redirect();
+    assert!(
+        dev_d_replay
+            .header("location")
+            .unwrap_or_default()
+            .ends_with("/cp/login"),
+        "form body all_devices=1 must revoke other devices' remember cookies"
+    );
+
+    Ok(())
+}

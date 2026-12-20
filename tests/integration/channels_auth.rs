@@ -1282,3 +1282,81 @@ async fn reverb_hardening_middleware_blocks_disallowed_origins_throttles_upgrade
 
     Ok(())
 }
+
+#[laravel::test]
+async fn reverb_hardening_enforces_origin_and_throttling_across_cli_path_overrides_and_unknown_routes()
+-> laravel::Result<()> {
+    let workspace = build_realtime_workspace();
+    let stoke_cfg = stoke_core::config::StokeConfig::load_from_file(
+        workspace.path().join("config/stoke.yaml"),
+    )
+    .expect("load workspace config");
+
+    // `config.reverb.path` is empty, simulating an operator overriding `--path /custom-ws` at CLI runtime.
+    let mut framework_cfg = laravel::config::Config::default();
+    framework_cfg.app.env = laravel::config::app::Environment::Production;
+    framework_cfg.reverb.path = String::new();
+
+    let hardening = ReverbHardeningMiddleware::from_config(
+        &stoke_cfg,
+        &framework_cfg,
+        &ReverbHardeningEnv {
+            explicit_app_url: Some("https://fieldnotes.dev".to_owned()),
+            extra_allowed_origins: None,
+            upgrade_rpm: Some(2),
+            api_rpm: Some(10),
+        },
+    );
+
+    let app = laravel::Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_routing(move |routing, _| {
+            routing.routes(move |route| {
+                route.middleware(hardening).group(|route| {
+                    route.get("/custom-ws/app/{key}", async || "override-ws-ok");
+                    route.get("/arbitrary-upgrade", async || "header-ws-ok");
+                    route.get("/unknown-probe", async || "probe-ok");
+                });
+            });
+        })
+        .create();
+
+    // 1. CLI `--path` override `/custom-ws/app/{key}` still requires an allowed Origin!
+    app.get(format!("/custom-ws/app/{TEST_REVERB_APP_KEY}"))
+        .await
+        .assert_forbidden();
+
+    // 2. Any route carrying WebSocket upgrade headers (`Upgrade: websocket` / `Sec-WebSocket-Key`)
+    //    is treated as WebSocketUpgrade regardless of path prefix -> requires Origin + throttled.
+    app.get("/arbitrary-upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .await
+        .assert_forbidden();
+
+    for _ in 0..2 {
+        app.get("/arbitrary-upgrade")
+            .header("Upgrade", "websocket")
+            .header("Origin", "https://fieldnotes.dev")
+            .await
+            .assert_ok();
+    }
+    app.get("/arbitrary-upgrade")
+        .header("Upgrade", "websocket")
+        .header("Origin", "https://fieldnotes.dev")
+        .await
+        .assert_status(429);
+
+    // 3. Unknown non-health fallback paths (`ReverbRouteKind::Other`) are still rate-limited per IP.
+    for _ in 0..2 {
+        app.get("/unknown-probe").await.assert_ok();
+    }
+    let throttled_probe = app.get("/unknown-probe").await;
+    throttled_probe.assert_status(429);
+    assert_eq!(
+        throttled_probe.header("x-content-type-options"),
+        Some("nosniff")
+    );
+
+    Ok(())
+}

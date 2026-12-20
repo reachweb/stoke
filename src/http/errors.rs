@@ -31,6 +31,12 @@ pub enum ApiErrorFormat {
     Mcp,
 }
 
+/// Marker extension attached to responses already formatted by [`format_handled_error`] so
+/// layered error handlers (`errors.respond` + [`JsonErrorEnvelope`]) never serialize an error
+/// envelope twice.
+#[derive(Debug, Clone, Copy)]
+struct EnvelopeFormatted;
+
 /// Scope controlling when [`JsonErrorEnvelope`] rewrites rendered [`Response::error`] responses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EnvelopeScope {
@@ -83,6 +89,9 @@ impl Middleware for JsonErrorEnvelope {
         let expects_json = request.wants_json() || request.expects_json();
 
         let response = next.run(request).await;
+        if response.extensions().get::<EnvelopeFormatted>().is_some() {
+            return Ok(response);
+        }
         let Some(error) = response.error().cloned() else {
             return Ok(response);
         };
@@ -133,6 +142,10 @@ pub fn format_handled_error(
     format: ApiErrorFormat,
     private_cache: bool,
 ) -> Response {
+    if response.extensions().get::<EnvelopeFormatted>().is_some() {
+        return response;
+    }
+
     let status = response.status();
     let message = errors::public_message(error);
     let payload = match format {
@@ -149,15 +162,13 @@ pub fn format_handled_error(
     };
 
     let mut rewritten = response.with_body(Json(payload));
+    rewritten.extensions_mut().insert(EnvelopeFormatted);
     let cache_value = if private_cache {
         HeaderValue::from_static("private, no-store")
     } else {
         HeaderValue::from_static("no-store")
     };
-    rewritten
-        .headers_mut()
-        .entry(CACHE_CONTROL)
-        .or_insert(cache_value);
+    rewritten.headers_mut().insert(CACHE_CONTROL, cache_value);
     rewritten
         .headers_mut()
         .entry(X_CONTENT_TYPE_OPTIONS)
@@ -448,5 +459,49 @@ mod tests {
         assert_eq!(api_json["error"], "internal_error");
         assert_eq!(api_json["message"], "Server Error");
         assert!(!api_resp.text().contains("postgres"));
+    }
+
+    #[tokio::test]
+    async fn format_handled_error_overwrites_cache_control_and_is_idempotent() {
+        let app = Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_env("APP_DEBUG", "false")
+            .create();
+
+        app.scope(async || {
+            let err = laravel::abort_with(404, "Missing item");
+            let cached_base = Response::new("stale")
+                .with_status(StatusCode::NOT_FOUND)
+                .with_header(CACHE_CONTROL, "public, max-age=3600");
+
+            let once = format_handled_error(cached_base, &err, ApiErrorFormat::Api, false);
+            assert_eq!(
+                once.headers()
+                    .get(CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store"),
+                "error responses must overwrite any inherited cacheable Cache-Control header"
+            );
+
+            // Second pass with a different format/cache mode MUST short-circuit via EnvelopeFormatted.
+            let twice = format_handled_error(once, &err, ApiErrorFormat::Mcp, true);
+            assert_eq!(
+                twice
+                    .headers()
+                    .get(CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store")
+            );
+            let bytes = laravel::axum::body::to_bytes(twice.into_http().into_body(), 64 * 1024)
+                .await
+                .expect("read body");
+            let body: Value = serde_json::from_slice(&bytes).expect("valid json");
+            assert_eq!(
+                body["error"], "not_found",
+                "already-formatted response must not be serialized a second time"
+            );
+            assert_eq!(body["message"], "Missing item");
+        })
+        .await;
     }
 }
