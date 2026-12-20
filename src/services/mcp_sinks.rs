@@ -21,8 +21,9 @@ use crate::models::{AuditLog, EditorialReview, McpToken, Revision};
 use crate::state::AppState;
 
 fn is_mutating_mcp_tool(action: &str) -> bool {
+    let tool = action.strip_prefix("mcp.tool.").unwrap_or(action);
     matches!(
-        action,
+        tool,
         "create_collection"
             | "create_blueprint"
             | "upsert_entry"
@@ -77,6 +78,7 @@ impl McpAuditSink for SqlAuditSink {
         let connection = self.connection.clone();
         Box::pin(async move {
             ctx.scope(async move {
+                let allow_default_git_autocommit = connection.is_none();
                 let run = async move {
                     let created_at = chrono_to_jiff(event.created_at).map_err(|err| {
                         format!("failed to convert audit created_at timestamp: {err}")
@@ -103,7 +105,10 @@ impl McpAuditSink for SqlAuditSink {
                     .map_err(|err| format!("failed to persist audit_logs row: {err}"))?;
 
                     // Best-effort `git.auto_commit` for successful allowlisted MCP flat-file writes (`T5.6`).
-                    if outcome_for_git == "ok"
+                    // Skipped when scoped to an external `--path` connection so we never commit against
+                    // the current working directory's `AppState` / Git repository.
+                    if allow_default_git_autocommit
+                        && outcome_for_git == "ok"
                         && is_mutating_mcp_tool(&action_for_git)
                         && let Some(raw_target) = target_for_git
                     {

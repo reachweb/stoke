@@ -3,14 +3,16 @@ use std::sync::{Arc, OnceLock};
 
 use laravel::Application;
 use laravel::config::app::Environment;
-use laravel::config::database::ConnectionConfig as DbConnectionConfig;
+use laravel::config::database::{ConnectionConfig as DbConnectionConfig, Source as DbSource};
 use laravel::config::{Config, Env};
 use laravel::container::{Container, Registrar};
 use laravel::foundation::{ApplicationBuilder, ServiceProvider};
-use laravel::http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderValue, X_CONTENT_TYPE_OPTIONS};
+use laravel::http::header::{
+    CACHE_CONTROL, CONTENT_TYPE, HeaderName, HeaderValue, X_CONTENT_TYPE_OPTIONS,
+};
 use laravel::http::{IntoResponse, Response, StatusCode};
 use laravel::model::Users;
-use stoke_core::config::StokeConfig;
+use stoke_core::config::{ConfigError, StokeConfig};
 use stoke_core::store::ContentWatcher;
 use stoke_templates::TemplateWatcher;
 
@@ -282,14 +284,23 @@ pub fn configure() -> ApplicationBuilder {
 pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
     let root_dir = root_dir.into();
     let config_path = root_dir.join("config/stoke.yaml");
-    let stoke_config = StokeConfig::load_from_file_or_default(&config_path).unwrap_or_else(|err| {
-        panic!("invalid Stoke configuration: {err}");
-    });
-    let cp_prefix = stoke_config.brand.cp_prefix.clone();
-    let cp_prefix_for_headers = cp_prefix.clone();
-    let cp_prefix_for_errors = cp_prefix.clone();
-    let mcp_path = stoke_config.mcp.http_path.clone();
+    // Allow missing `${ENV_VAR}` placeholders before `laravel-rust` loads `.env`;
+    // `StokeCoreProvider::config` reloads `config/stoke.yaml` against the full `Env`
+    // and surfaces any still-missing variables cleanly via `boot()`.
+    let stoke_config = match StokeConfig::load_from_file_or_default(&config_path) {
+        Ok(cfg) => cfg,
+        Err(ConfigError::MissingEnvVar { .. }) => StokeConfig::default(),
+        Err(err) => panic!("invalid Stoke configuration: {err}"),
+    };
+    let fallback_cp_prefix = stoke_config.brand.cp_prefix.clone();
+    let fallback_mcp_path = stoke_config.mcp.http_path.clone();
     let resolved_stoke_config: Arc<OnceLock<StokeConfig>> = Arc::new(OnceLock::new());
+    let resolved_for_routing = Arc::clone(&resolved_stoke_config);
+    let resolved_for_errors = Arc::clone(&resolved_stoke_config);
+    let resolved_for_headers = Arc::clone(&resolved_stoke_config);
+    let fallback_cp_for_routing = fallback_cp_prefix.clone();
+    let fallback_cp_for_errors = fallback_cp_prefix.clone();
+    let fallback_cp_for_headers = fallback_cp_prefix;
     let resolved_reverb_public_url: Arc<OnceLock<Option<String>>> = Arc::new(OnceLock::new());
     let reverb_public_url_for_headers = Arc::clone(&resolved_reverb_public_url);
 
@@ -313,6 +324,16 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
             routes::console::register(commands);
         })
         .with_routing(move |routing, _| {
+            let cp_prefix = resolved_for_routing
+                .get()
+                .map_or(fallback_cp_for_routing.as_str(), |c| {
+                    c.brand.cp_prefix.as_str()
+                })
+                .to_owned();
+            let mcp_path = resolved_for_routing
+                .get()
+                .map_or(fallback_mcp_path.as_str(), |c| c.mcp.http_path.as_str())
+                .to_owned();
             routing
                 .routes(move |route| routes::api::mcp_routes(route, &mcp_path))
                 .routes(routes::web::public_routes)
@@ -322,9 +343,13 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
                 .health("/up");
         })
         .with_errors(move |errors, _| {
-            let cp_prefix = cp_prefix_for_errors.clone();
+            let resolved_for_errors = Arc::clone(&resolved_for_errors);
+            let fallback_cp = fallback_cp_for_errors.clone();
             errors.respond(move |response, error, request| {
-                if is_cp_request_path(request.path(), &cp_prefix)
+                let cp_prefix = resolved_for_errors
+                    .get()
+                    .map_or(fallback_cp.as_str(), |c| c.brand.cp_prefix.as_str());
+                if is_cp_request_path(request.path(), cp_prefix)
                     && is_missing_operational_table_error(error)
                 {
                     return render_migrations_required_response(request);
@@ -333,13 +358,18 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
             });
         })
         .with_middleware(move |middleware, config| {
+            let cp_prefix = resolved_for_headers
+                .get()
+                .map_or(fallback_cp_for_headers.as_str(), |c| {
+                    c.brand.cp_prefix.as_str()
+                });
             let reverb_public_url = reverb_public_url_for_headers
                 .get()
                 .and_then(|v| v.as_deref());
             middleware
                 .remove::<laravel::http::middleware::SecurityHeaders>()
                 .prepend(StokeSecurityHeaders::from_config_with_reverb_public_url(
-                    &cp_prefix_for_headers,
+                    cp_prefix,
                     config,
                     reverb_public_url,
                 ));
@@ -348,8 +378,66 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
 
 const CORE_OPERATIONAL_TABLES: &[&str] = &["sessions", "users", "cache"];
 
+const HEADER_X_ROBOTS_TAG: HeaderName = HeaderName::from_static("x-robots-tag");
+
+/// Returns `true` when `source` can be probed without creating a new empty SQLite file on disk.
+pub(crate) fn connection_source_ready(source: &DbSource, base_path: &Path) -> bool {
+    match source {
+        DbSource::Url(url) => sqlite_url_is_ready(url, base_path),
+        DbSource::Sqlite(opts) => {
+            let filename = opts.get_filename();
+            let raw = filename.to_string_lossy();
+            if raw == ":memory:" || raw.is_empty() {
+                return true;
+            }
+            let resolved = if filename.is_absolute() {
+                filename.to_path_buf()
+            } else {
+                base_path.join(filename)
+            };
+            resolved.is_file()
+        }
+        _ => true,
+    }
+}
+
+/// Returns `true` for non-SQLite URLs, in-memory SQLite URLs, or file-backed SQLite URLs whose
+/// backing database file already exists on disk.
+pub(crate) fn sqlite_url_is_ready(url: &str, base_path: &Path) -> bool {
+    let Some(rest) = url.strip_prefix("sqlite:") else {
+        return true;
+    };
+    if rest.contains(":memory:") || rest.contains("mode=memory") {
+        return true;
+    }
+    let path_part = rest.split('?').next().unwrap_or("");
+    let path_str = path_part.strip_prefix("//").unwrap_or(path_part);
+    if path_str.is_empty() || path_str == ":memory:" {
+        return true;
+    }
+    let candidate = Path::new(path_str);
+    let resolved = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        base_path.join(candidate)
+    };
+    resolved.is_file()
+}
+
 async fn warn_if_operational_tables_missing() {
-    let Ok(conn) = laravel::db::default_connection() else {
+    let manager = laravel::db::manager();
+    let default_name = manager.default_connection_name();
+    let Ok(cfg) = manager.configuration(&default_name) else {
+        return;
+    };
+    let base_path = laravel::config().app.base_path.clone();
+    if !connection_source_ready(&cfg.source, &base_path) {
+        tracing::warn!(
+            "Operational database file does not exist yet. Run `stoke migrate --force` to enable the Control Panel."
+        );
+        return;
+    }
+    let Ok(conn) = manager.connection(&default_name) else {
         return;
     };
     let mut missing = Vec::new();
@@ -386,14 +474,63 @@ fn is_cp_request_path(path: &str, cp_prefix: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-fn is_missing_operational_table_error(error: &laravel::Error) -> bool {
-    let combined = format!("{error:#} {error:?}").to_ascii_lowercase();
-    let looks_missing_table = combined.contains("no such table:")
-        || (combined.contains("relation \"") && combined.contains("does not exist"))
-        || (combined.contains("table '") && combined.contains("doesn't exist"));
-    if !looks_missing_table {
-        return false;
+fn normalize_extracted_table_name(raw: &str) -> &str {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '[' | ']' | ';'));
+    let unqualified = trimmed.rsplit('.').next().unwrap_or(trimmed);
+    unqualified.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '[' | ']'))
+}
+
+fn extract_missing_table_name(message: &str) -> Option<&str> {
+    // SQLite: "no such table: main.sessions" / "no such table: sessions"
+    if let Some(idx) = message.find("no such table:") {
+        let after = message[idx + "no such table:".len()..].trim_start();
+        let token = after
+            .split(|c: char| c.is_whitespace() || matches!(c, ')' | ',' | ';'))
+            .next()?;
+        let table = normalize_extracted_table_name(token);
+        if !table.is_empty() {
+            return Some(table);
+        }
     }
+
+    // PostgreSQL: `relation "public.sessions" does not exist` / `relation "sessions" does not exist`
+    if let Some(idx) = message.find("relation \"") {
+        let after = &message[idx + "relation \"".len()..];
+        if let Some(end_quote) = after.find('"') {
+            let tail = &after[end_quote + 1..];
+            if tail.trim_start().starts_with("does not exist") {
+                let table = normalize_extracted_table_name(&after[..end_quote]);
+                if !table.is_empty() {
+                    return Some(table);
+                }
+            }
+        }
+    }
+
+    // MySQL / MariaDB: `table 'stoke.sessions' doesn't exist`
+    if let Some(idx) = message.find("table '") {
+        let after = &message[idx + "table '".len()..];
+        if let Some(end_quote) = after.find('\'') {
+            let tail = &after[end_quote + 1..];
+            if tail.trim_start().starts_with("doesn't exist") {
+                let table = normalize_extracted_table_name(&after[..end_quote]);
+                if !table.is_empty() {
+                    return Some(table);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn is_missing_operational_table_message(raw_message: &str) -> bool {
+    let lowered = raw_message.to_ascii_lowercase();
+    let Some(table) = extract_missing_table_name(&lowered) else {
+        return false;
+    };
     const OPERATIONAL_TABLES: &[&str] = &[
         "sessions",
         "users",
@@ -402,16 +539,29 @@ fn is_missing_operational_table_error(error: &laravel::Error) -> bool {
         "cache",
         "cache_locks",
         "jobs",
+        "failed_jobs",
+        "job_batches",
+        "job_batch_jobs",
         "mcp_tokens",
         "audit_logs",
         "editorial_reviews",
         "revisions",
         "draft_autosaves",
         "entry_schedules",
+        "entry_localization_field_states",
         "workflow_runs",
+        "workflow_steps",
+        "workflow_waits",
+        "workflow_resumes",
+        "workflow_attributes",
         "content_fts",
     ];
-    OPERATIONAL_TABLES.iter().any(|t| combined.contains(t))
+    OPERATIONAL_TABLES.contains(&table)
+}
+
+fn is_missing_operational_table_error(error: &laravel::Error) -> bool {
+    let combined = format!("{error:#} {error:?}");
+    is_missing_operational_table_message(&combined)
 }
 
 const MIGRATIONS_REQUIRED_HTML: &str = r#"<!doctype html>
@@ -471,6 +621,10 @@ fn render_migrations_required_response(request: &laravel::http::Request) -> Resp
         HeaderValue::from_static("private, no-store"),
     );
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(
+        HEADER_X_ROBOTS_TAG,
+        HeaderValue::from_static("noindex, nofollow"),
+    );
     response
 }
 
@@ -518,5 +672,54 @@ mod tests {
         config_pg.database.default = "pgsql".to_owned();
         assert!(ensure_sqlite_connection_from_db_database(&mut config_pg, &env, root).is_none());
         assert!(!config_pg.database.connections.contains_key("sqlite"));
+    }
+
+    #[test]
+    fn missing_operational_table_matcher_extracts_exact_table_and_avoids_false_positives() {
+        assert!(is_missing_operational_table_message(
+            "database error: no such table: sessions"
+        ));
+        assert!(is_missing_operational_table_message(
+            "error returned from database: (code: 1) no such table: main.cache"
+        ));
+        assert!(is_missing_operational_table_message(
+            r#"ERROR: relation "public.sessions" does not exist"#
+        ));
+        assert!(is_missing_operational_table_message(
+            r#"ERROR: relation "users" does not exist"#
+        ));
+        assert!(is_missing_operational_table_message(
+            "Table 'stoke.sessions' doesn't exist"
+        ));
+
+        // Unrelated missing tables must NOT false-positive even if "cache" or "users" appears elsewhere.
+        assert!(!is_missing_operational_table_message(
+            "no such table: custom_analytics (raised inside cache middleware)"
+        ));
+        assert!(!is_missing_operational_table_message(
+            r#"relation "public.widget_cache" does not exist (users query)"#
+        ));
+        assert!(!is_missing_operational_table_message(
+            "connection refused while opening sessions store"
+        ));
+    }
+
+    #[test]
+    fn connection_source_ready_checks_sqlite_file_without_creating_it() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let missing = DbSource::Url("sqlite://storage/stoke.sqlite?mode=rwc".to_owned());
+        assert!(!connection_source_ready(&missing, dir.path()));
+        assert!(!dir.path().join("storage/stoke.sqlite").exists());
+
+        let db_file = dir.path().join("storage/stoke.sqlite");
+        std::fs::create_dir_all(db_file.parent().unwrap()).unwrap();
+        std::fs::write(&db_file, b"").unwrap();
+        assert!(connection_source_ready(&missing, dir.path()));
+
+        let mem = DbSource::Url("sqlite::memory:".to_owned());
+        assert!(connection_source_ready(&mem, dir.path()));
+
+        let pg = DbSource::Url("postgres://user:pass@localhost/stoke".to_owned());
+        assert!(connection_source_ready(&pg, dir.path()));
     }
 }

@@ -348,17 +348,21 @@ impl McpAuthState {
         include_loopback_defaults: bool,
     ) -> Self {
         let mut raw_allowed_origins: Vec<String> = Vec::new();
+        let mut allowed_origin_rules: Vec<AllowedOriginRule> = Vec::new();
         for origin in &config.mcp.allowed_origins {
-            let trimmed = origin.trim().trim_end_matches('/').to_owned();
-            if !trimmed.is_empty() && !raw_allowed_origins.iter().any(|existing| existing == &trimmed)
-            {
-                raw_allowed_origins.push(trimmed);
+            let trimmed = origin.trim();
+            let normalized = trimmed.strip_suffix('/').unwrap_or(trimmed);
+            if normalized.is_empty() {
+                continue;
+            }
+            let Some(rule) = parse_allowed_origin_rule(normalized) else {
+                continue;
+            };
+            if !raw_allowed_origins.iter().any(|existing| existing == normalized) {
+                raw_allowed_origins.push(normalized.to_owned());
+                allowed_origin_rules.push(rule);
             }
         }
-        let allowed_origin_rules = raw_allowed_origins
-            .iter()
-            .filter_map(|raw| parse_allowed_origin_rule(raw))
-            .collect();
 
         let raw_allowed_hosts =
             compute_allowed_hosts(config, app_url, include_loopback_defaults);
@@ -968,10 +972,23 @@ mod tests {
         let mut cfg = StokeConfig::default();
         cfg.mcp.allowed_origins = vec![
             "http://127.0.0.1:8000".to_owned(),
+            "http://127.0.0.1:8000/".to_owned(),
             "http://localhost:*".to_owned(),
             "https://cms.example.com:443".to_owned(),
+            "https://malformed.example.com/subpath".to_owned(),
+            "https://slashes.example.com///".to_owned(),
         ];
         let state = McpAuthState::from_config(&cfg, Some("https://cms.example.com"), true);
+
+        // Deduplicated and validated origins only (malformed entries are never forwarded to rmcp).
+        assert_eq!(
+            state.allowed_origins(),
+            &[
+                "http://127.0.0.1:8000".to_owned(),
+                "http://localhost:*".to_owned(),
+                "https://cms.example.com:443".to_owned(),
+            ]
+        );
 
         // Allowed origins
         assert!(state.is_origin_allowed("http://127.0.0.1:8000"));

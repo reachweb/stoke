@@ -12,7 +12,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use laravel::config::database::{ConnectionConfig as DbConnectionConfig, Source as DbSource};
+use laravel::config::database::ConnectionConfig as DbConnectionConfig;
 use laravel::console::{Console, clap};
 use laravel::db::sqlx::sqlite::SqliteConnectOptions;
 use stoke_core::search::{SearchIndex, SqliteFts5Search};
@@ -22,8 +22,9 @@ use stoke_mcp::{
 };
 use tracing_subscriber::EnvFilter;
 
+use crate::app::connection_source_ready;
 use crate::services::mcp_sinks::{ReverbMcpEventHook, SqlAuditSink, SqlEditorialReviewSink};
-use crate::state::AppState;
+use crate::state::{AppState, generate_ephemeral_signing_key};
 
 /// Returns `true` when process CLI arguments invoke the `mcp` (or `stoke:mcp`) command.
 ///
@@ -236,14 +237,18 @@ pub async fn build_mcp_server_from_state(
     Ok(server)
 }
 
-const STDIO_WORKSPACE_DB_CONNECTION: &str = "stoke_mcp_stdio_workspace";
+fn external_workspace_connection_name(root: &Path) -> String {
+    let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let hex = blake3::hash(canonical.to_string_lossy().as_bytes()).to_hex();
+    format!("stoke_mcp_stdio_{}", &hex[..16])
+}
 
 /// Probes whether `root` has a reachable, migrated operational database (`audit_logs` and
 /// `editorial_reviews` tables) without creating stray empty SQLite files.
 ///
 /// Returns:
 /// - `Some(None)` to use the application's default database connection.
-/// - `Some(Some(name))` to use a named connection registered for an explicit `--path` workspace.
+/// - `Some(Some(name))` to use a per-workspace named connection for an explicit `--path`.
 /// - `None` when no migrated operational database is available.
 async fn resolve_stdio_sql_connection(root: &Path) -> Option<Option<String>> {
     let base_path = laravel::config().app.base_path.clone();
@@ -267,13 +272,15 @@ async fn resolve_stdio_sql_connection(root: &Path) -> Option<Option<String>> {
     }
 
     // Explicit `--path <DIR>` targeting a different workspace: inspect `<root>/.env` and
-    // `<root>/storage/stoke.sqlite` without creating missing database files.
+    // `<root>/storage/stoke.sqlite` without creating missing database files, using a
+    // per-workspace connection name so concurrent external workspaces never collide.
     let conn_cfg = build_external_workspace_db_config(root)?;
+    let conn_name = external_workspace_connection_name(root);
     let manager = laravel::db::manager();
-    manager.add_connection(STDIO_WORKSPACE_DB_CONNECTION, conn_cfg);
-    let conn = manager.connection(STDIO_WORKSPACE_DB_CONNECTION).ok()?;
+    manager.add_connection(conn_name.clone(), conn_cfg);
+    let conn = manager.connection(&conn_name).ok()?;
     if has_mcp_tables(&conn).await {
-        return Some(Some(STDIO_WORKSPACE_DB_CONNECTION.to_owned()));
+        return Some(Some(conn_name));
     }
     None
 }
@@ -295,45 +302,42 @@ fn paths_match(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn connection_source_ready(source: &DbSource, base_path: &Path) -> bool {
-    match source {
-        DbSource::Url(url) => sqlite_url_is_ready(url, base_path),
-        DbSource::Sqlite(opts) => {
-            let filename = opts.get_filename();
-            let raw = filename.to_string_lossy();
-            if raw == ":memory:" || raw.is_empty() {
-                return true;
-            }
-            let resolved = if filename.is_absolute() {
-                filename.to_path_buf()
-            } else {
-                base_path.join(filename)
-            };
-            resolved.is_file()
-        }
-        _ => true,
+/// Resolves a SQLite path or `sqlite:` URL strictly relative to `root` (never `cwd`),
+/// returning a read/write `ConnectionConfig` only when the database file already exists on disk.
+fn resolve_existing_sqlite_db_config(raw: &str, root: &Path) -> Option<DbConnectionConfig> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == ":memory:" {
+        return None;
     }
-}
 
-fn sqlite_url_is_ready(url: &str, base_path: &Path) -> bool {
-    let Some(rest) = url.strip_prefix("sqlite:") else {
-        return true;
+    let path_str = if let Some(rest) = trimmed.strip_prefix("sqlite:") {
+        if rest.contains(":memory:") || rest.contains("mode=memory") {
+            return None;
+        }
+        let path_part = rest.split('?').next().unwrap_or("");
+        path_part.strip_prefix("//").unwrap_or(path_part)
+    } else {
+        trimmed
     };
-    if rest.contains(":memory:") || rest.contains("mode=memory") {
-        return true;
-    }
-    let path_part = rest.split('?').next().unwrap_or("");
-    let path_str = path_part.strip_prefix("//").unwrap_or(path_part);
+
     if path_str.is_empty() || path_str == ":memory:" {
-        return true;
+        return None;
     }
+
     let candidate = Path::new(path_str);
     let resolved = if candidate.is_absolute() {
         candidate.to_path_buf()
     } else {
-        base_path.join(candidate)
+        root.join(candidate)
     };
-    resolved.is_file()
+    if !resolved.is_file() {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+    let opts = SqliteConnectOptions::new()
+        .filename(canonical)
+        .create_if_missing(false);
+    Some(DbConnectionConfig::sqlite(opts))
 }
 
 fn build_external_workspace_db_config(root: &Path) -> Option<DbConnectionConfig> {
@@ -344,8 +348,8 @@ fn build_external_workspace_db_config(root: &Path) -> Option<DbConnectionConfig>
         .unwrap_or("sqlite");
 
     if let Some(url) = dotenv.get("DATABASE_URL").filter(|v| !v.is_empty()) {
-        if url.starts_with("sqlite:") && !sqlite_url_is_ready(url, root) {
-            return None;
+        if url.starts_with("sqlite:") {
+            return resolve_existing_sqlite_db_config(url, root);
         }
         return Some(DbConnectionConfig::new(url.clone()));
     }
@@ -360,28 +364,42 @@ fn build_external_workspace_db_config(root: &Path) -> Option<DbConnectionConfig>
         .filter(|v| !v.is_empty())
         .unwrap_or("storage/stoke.sqlite");
 
-    if db_database == ":memory:" {
-        return None;
-    }
-    if db_database.starts_with("sqlite:") {
-        if !sqlite_url_is_ready(db_database, root) {
-            return None;
+    resolve_existing_sqlite_db_config(db_database, root)
+}
+
+fn parse_dotenv_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(first) = trimmed.chars().next()
+        && (first == '"' || first == '\'')
+    {
+        let rest = &trimmed[first.len_utf8()..];
+        let mut out = String::with_capacity(rest.len());
+        let mut chars = rest.chars();
+        while let Some(ch) = chars.next() {
+            if first == '"' && ch == '\\' {
+                if let Some(escaped) = chars.next() {
+                    out.push(escaped);
+                }
+                continue;
+            }
+            if ch == first {
+                return out;
+            }
+            out.push(ch);
         }
-        return Some(DbConnectionConfig::new(db_database.to_owned()));
+        return out;
     }
 
-    let path = if Path::new(db_database).is_absolute() {
-        PathBuf::from(db_database)
-    } else {
-        root.join(db_database)
-    };
-    if !path.is_file() {
-        return None;
+    // Strip inline `# ...` comments preceded by whitespace on unquoted values while preserving
+    // `#` inside tokens like hex colors (`#1B1B1F`) or URL fragments.
+    let mut prev_ws = false;
+    for (idx, ch) in trimmed.char_indices() {
+        if ch == '#' && prev_ws {
+            return trimmed[..idx].trim_end().to_owned();
+        }
+        prev_ws = ch.is_whitespace();
     }
-    let opts = SqliteConnectOptions::new()
-        .filename(path)
-        .create_if_missing(false);
-    Some(DbConnectionConfig::sqlite(opts))
+    trimmed.to_owned()
 }
 
 fn parse_dotenv_file(path: &Path) -> HashMap<String, String> {
@@ -402,16 +420,23 @@ fn parse_dotenv_file(path: &Path) -> HashMap<String, String> {
         if key.is_empty() {
             continue;
         }
-        let mut val = v.trim();
-        if ((val.starts_with('"') && val.ends_with('"'))
-            || (val.starts_with('\'') && val.ends_with('\'')))
-            && val.len() >= 2
-        {
-            val = &val[1..val.len() - 1];
-        }
-        map.insert(key.to_owned(), val.to_owned());
+        map.insert(key.to_owned(), parse_dotenv_value(v));
     }
     map
+}
+
+fn resolve_workspace_signing_key(dotenv: &HashMap<String, String>) -> Arc<[u8]> {
+    for key in ["STOKE_MEDIA_SIGNING_KEY", "APP_KEY"] {
+        if let Some(val) = std::env::var(key)
+            .ok()
+            .or_else(|| dotenv.get(key).cloned())
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+        {
+            return Arc::from(val.as_bytes());
+        }
+    }
+    generate_ephemeral_signing_key()
 }
 
 /// Loads a Stoke workspace from `root` and constructs a ready-to-serve [`StokeMcpServer`].
@@ -427,7 +452,14 @@ pub async fn build_mcp_server_for_workspace(
         |key| std::env::var(key).ok().or_else(|| dotenv.get(key).cloned()),
     )
     .map_err(|err| format!("failed to load Stoke workspace at '{}': {err}", root.display()))?;
-    let state = AppState::from_config(root.to_path_buf(), config);
+    let signing_key = resolve_workspace_signing_key(&dotenv);
+    let state = AppState::try_from_config_with_signing_key(root.to_path_buf(), config, signing_key)
+        .map_err(|err| {
+            format!(
+                "failed to initialize Stoke workspace at '{}': {err}",
+                root.display()
+            )
+        })?;
     build_mcp_server_from_state(&state, read_only, draft_only).await
 }
 
@@ -637,5 +669,71 @@ mod tests {
         ])
         .expect("--root alias must parse into McpCommand::path");
         assert_eq!(parsed_root.path, Some(PathBuf::from("/tmp/stoke-site")));
+    }
+
+    #[test]
+    fn parse_dotenv_strips_inline_comments_and_preserves_hex_and_quotes() {
+        let dir = TempDir::new().expect("temp dir");
+        write_file(
+            dir.path(),
+            ".env",
+            concat!(
+                "# Full-line comment\n",
+                "APP_URL=https://fieldnotes.test # local herd\n",
+                "STOKE_BRAND_ACCENT_HEX=#1B1B1F\n",
+                "DB_DATABASE=\"storage/stoke.sqlite\" # quoted comment\n",
+                "export GREETING='hello # world' # single quoted\n",
+            ),
+        );
+
+        let parsed = parse_dotenv_file(&dir.path().join(".env"));
+        assert_eq!(
+            parsed.get("APP_URL").map(String::as_str),
+            Some("https://fieldnotes.test")
+        );
+        assert_eq!(
+            parsed.get("STOKE_BRAND_ACCENT_HEX").map(String::as_str),
+            Some("#1B1B1F")
+        );
+        assert_eq!(
+            parsed.get("DB_DATABASE").map(String::as_str),
+            Some("storage/stoke.sqlite")
+        );
+        assert_eq!(
+            parsed.get("GREETING").map(String::as_str),
+            Some("hello # world")
+        );
+    }
+
+    #[test]
+    fn external_workspace_db_config_resolves_relative_sqlite_url_against_target_root() {
+        let dir_a = TempDir::new().expect("temp dir a");
+        let dir_b = TempDir::new().expect("temp dir b");
+
+        // Missing DB file returns None and never creates it.
+        write_file(
+            dir_a.path(),
+            ".env",
+            "DATABASE_URL=sqlite:storage/stoke.sqlite?mode=rwc # relative url\n",
+        );
+        assert!(build_external_workspace_db_config(dir_a.path()).is_none());
+        assert!(!dir_a.path().join("storage/stoke.sqlite").exists());
+
+        // Existing DB file resolves to canonical absolute path inside target root (not cwd).
+        write_file(dir_a.path(), "storage/stoke.sqlite", "");
+        let cfg = build_external_workspace_db_config(dir_a.path()).expect("resolved sqlite config");
+        match cfg.source {
+            laravel::config::database::Source::Sqlite(opts) => {
+                let expected = fs::canonicalize(dir_a.path().join("storage/stoke.sqlite")).unwrap();
+                assert_eq!(opts.get_filename(), expected);
+            }
+            other => panic!("expected typed SqliteConnectOptions, got: {other:?}"),
+        }
+
+        // Distinct roots receive distinct connection names so concurrent workspaces never collide.
+        assert_ne!(
+            external_workspace_connection_name(dir_a.path()),
+            external_workspace_connection_name(dir_b.path())
+        );
     }
 }

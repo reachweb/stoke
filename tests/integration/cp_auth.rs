@@ -494,6 +494,7 @@ async fn unmigrated_database_shows_clear_503_on_cp_while_public_stays_stateless(
     let cp_html = app.get("/cp").await;
     cp_html.assert_status(503);
     cp_html.assert_see("stoke migrate --force");
+    assert_eq!(cp_html.header("x-robots-tag"), Some("noindex, nofollow"));
 
     let login_html = app.get("/cp/login").await;
     login_html.assert_status(503);
@@ -509,6 +510,67 @@ async fn unmigrated_database_shows_clear_503_on_cp_while_public_stays_stateless(
             .unwrap_or_default()
             .contains("stoke migrate --force")
     );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn env_cp_prefix_override_aligns_routes_redirects_csp_and_503() -> laravel::Result<()> {
+    let workspace = tempfile::TempDir::new().expect("temp workspace");
+    let opts = stoke_core::scaffold::ScaffoldOptions {
+        name: "Custom Prefix Site".to_owned(),
+        preset: stoke_core::scaffold::ScaffoldPreset::Minimal,
+        force: false,
+    };
+    stoke_core::scaffold::init_workspace(workspace.path(), &opts).expect("init workspace");
+
+    // 1. Migrated app with `STOKE_CP_PREFIX=/admin` mounts `/admin/*`, redirects to `/admin/setup`,
+    //    and attaches CP CSP headers to `/admin/setup`.
+    let migrated_app = app::app::configure_with_root(workspace.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("STOKE_CP_PREFIX", "/admin"),
+        ])
+        .refresh_database()
+        .create();
+
+    let login_redirect = migrated_app.get("/admin/login").await;
+    login_redirect.assert_redirect();
+    assert!(
+        login_redirect
+            .header("location")
+            .unwrap_or_default()
+            .ends_with("/admin/setup"),
+        "expected redirect to /admin/setup, got {:?}",
+        login_redirect.header("location")
+    );
+
+    let setup_resp = migrated_app.get("/admin/setup").await;
+    setup_resp.assert_ok();
+    assert!(
+        setup_resp
+            .header("content-security-policy")
+            .unwrap_or_default()
+            .contains("script-src 'self' 'nonce-"),
+        "expected CP nonce CSP on overridden /admin prefix"
+    );
+
+    // 2. Unmigrated app with `STOKE_CP_PREFIX=/admin` returns 503 guidance on `/admin`.
+    let unmigrated_app = app::app::configure_with_root(workspace.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("SESSION_DRIVER", "database"),
+            ("STOKE_CP_PREFIX", "/admin"),
+        ])
+        .create();
+
+    let unmigrated_resp = unmigrated_app.get("/admin").await;
+    unmigrated_resp.assert_status(503);
+    unmigrated_resp.assert_see("stoke migrate --force");
 
     Ok(())
 }

@@ -309,8 +309,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                         f.handle === 'body' ||
                         f.handle === 'content' ||
                         f.type === 'markdown' ||
-                        f.type === 'aesop' ||
-                        f.type === 'replicator',
+                        f.type === 'aesop',
                 ),
             ),
         [mainSections],
