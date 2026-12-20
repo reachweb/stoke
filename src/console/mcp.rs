@@ -7,15 +7,22 @@
 //! installed before `Application::run()` in `src/main.rs` so `.env` `LOG_CHANNEL=stdout` can
 //! never attach a `stdout` writer).
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use laravel::config::database::{ConnectionConfig as DbConnectionConfig, Source as DbSource};
 use laravel::console::{Console, clap};
+use laravel::db::sqlx::sqlite::SqliteConnectOptions;
 use stoke_core::search::{SearchIndex, SqliteFts5Search};
-use stoke_mcp::{McpPolicy, StokeMcpServer};
+use stoke_core::store::ContentWatcher;
+use stoke_mcp::{
+    CompositeAuditSink, EditorialReviewSink, McpAuditSink, McpPolicy, StokeMcpServer,
+};
 use tracing_subscriber::EnvFilter;
 
+use crate::services::mcp_sinks::{ReverbMcpEventHook, SqlAuditSink, SqlEditorialReviewSink};
 use crate::state::AppState;
 
 /// Returns `true` when process CLI arguments invoke the `mcp` (or `stoke:mcp`) command.
@@ -107,6 +114,29 @@ impl McpCommand {
             }
         };
 
+        let _content_watcher = match ContentWatcher::start(Arc::clone(server.content_store())) {
+            Ok(watcher) => Some(watcher),
+            Err(err) => {
+                tracing::warn!(
+                    target: "stoke::mcp",
+                    error = %err,
+                    "failed to start flat-file ContentWatcher for stdio MCP session (disk ETag checks remain active)"
+                );
+                None
+            }
+        };
+        let _template_watcher = match server.templates().watch() {
+            Ok(watcher) => Some(watcher),
+            Err(err) => {
+                tracing::warn!(
+                    target: "stoke::mcp",
+                    error = %err,
+                    "failed to start MiniJinja TemplateWatcher for stdio MCP session"
+                );
+                None
+            }
+        };
+
         let policy = server.policy();
         tracing::info!(
             target: "stoke::mcp",
@@ -161,13 +191,227 @@ pub async fn build_mcp_server_from_state(
     let search_index: Arc<dyn SearchIndex> = fts;
     let policy = McpPolicy::from_config(&state.config.mcp, read_only, draft_only);
 
-    Ok(StokeMcpServer::new(
+    let mut server = StokeMcpServer::new(
         Arc::clone(&state.content_store),
         Arc::clone(&state.templates),
         Arc::clone(&state.media_service),
         search_index,
         policy,
-    ))
+    );
+
+    // Connect operational SQL audit & editorial review sinks when running inside a booted
+    // application context with a migrated database (skipped under `--read-only` so read-only
+    // sessions perform zero disk writes).
+    if !policy.read_only
+        && let Some(ctx) = laravel::context::Context::current()
+    {
+        match resolve_stdio_sql_connection(state.root()).await {
+            Some(connection_opt) => {
+                let mut sql_audit = SqlAuditSink::new(ctx.clone());
+                let mut sql_review = SqlEditorialReviewSink::new(ctx.clone());
+                if let Some(ref conn_name) = connection_opt {
+                    sql_audit = sql_audit.with_connection(conn_name.clone());
+                    sql_review = sql_review.with_connection(conn_name.clone());
+                }
+                let audit_sink: Arc<dyn McpAuditSink> = Arc::new(CompositeAuditSink::new(
+                    Arc::new(sql_audit),
+                    Arc::new(ReverbMcpEventHook::new(ctx)),
+                ));
+                let review_sink: Arc<dyn EditorialReviewSink> = Arc::new(sql_review);
+                server = server
+                    .with_audit_sink(audit_sink)
+                    .with_review_sink(review_sink);
+            }
+            None if policy.draft_only_policy => {
+                tracing::warn!(
+                    target: "stoke::mcp",
+                    root = %state.root().display(),
+                    "draft-only stdio session has no migrated operational database; downgraded drafts will not appear in /cp/ai-inbox until `stoke migrate --force` is run"
+                );
+            }
+            None => {}
+        }
+    }
+
+    Ok(server)
+}
+
+const STDIO_WORKSPACE_DB_CONNECTION: &str = "stoke_mcp_stdio_workspace";
+
+/// Probes whether `root` has a reachable, migrated operational database (`audit_logs` and
+/// `editorial_reviews` tables) without creating stray empty SQLite files.
+///
+/// Returns:
+/// - `Some(None)` to use the application's default database connection.
+/// - `Some(Some(name))` to use a named connection registered for an explicit `--path` workspace.
+/// - `None` when no migrated operational database is available.
+async fn resolve_stdio_sql_connection(root: &Path) -> Option<Option<String>> {
+    let base_path = laravel::config().app.base_path.clone();
+    let matches_app_state = laravel::resolve::<AppState>()
+        .await
+        .is_ok_and(|app_state| paths_match(root, app_state.root()));
+    let same_workspace = paths_match(root, &base_path) || matches_app_state;
+
+    if same_workspace {
+        let manager = laravel::db::manager();
+        let default_name = manager.default_connection_name();
+        let cfg = manager.configuration(&default_name).ok()?;
+        if !connection_source_ready(&cfg.source, &base_path) {
+            return None;
+        }
+        let conn = manager.connection(&default_name).ok()?;
+        if has_mcp_tables(&conn).await {
+            return Some(None);
+        }
+        return None;
+    }
+
+    // Explicit `--path <DIR>` targeting a different workspace: inspect `<root>/.env` and
+    // `<root>/storage/stoke.sqlite` without creating missing database files.
+    let conn_cfg = build_external_workspace_db_config(root)?;
+    let manager = laravel::db::manager();
+    manager.add_connection(STDIO_WORKSPACE_DB_CONNECTION, conn_cfg);
+    let conn = manager.connection(STDIO_WORKSPACE_DB_CONNECTION).ok()?;
+    if has_mcp_tables(&conn).await {
+        return Some(Some(STDIO_WORKSPACE_DB_CONNECTION.to_owned()));
+    }
+    None
+}
+
+async fn has_mcp_tables(conn: &laravel::db::AnyConnection) -> bool {
+    let has_reviews = conn
+        .schema()
+        .has_table("editorial_reviews")
+        .await
+        .unwrap_or(false);
+    let has_audit = conn.schema().has_table("audit_logs").await.unwrap_or(false);
+    has_reviews && has_audit
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
+fn connection_source_ready(source: &DbSource, base_path: &Path) -> bool {
+    match source {
+        DbSource::Url(url) => sqlite_url_is_ready(url, base_path),
+        DbSource::Sqlite(opts) => {
+            let filename = opts.get_filename();
+            let raw = filename.to_string_lossy();
+            if raw == ":memory:" || raw.is_empty() {
+                return true;
+            }
+            let resolved = if filename.is_absolute() {
+                filename.to_path_buf()
+            } else {
+                base_path.join(filename)
+            };
+            resolved.is_file()
+        }
+        _ => true,
+    }
+}
+
+fn sqlite_url_is_ready(url: &str, base_path: &Path) -> bool {
+    let Some(rest) = url.strip_prefix("sqlite:") else {
+        return true;
+    };
+    if rest.contains(":memory:") || rest.contains("mode=memory") {
+        return true;
+    }
+    let path_part = rest.split('?').next().unwrap_or("");
+    let path_str = path_part.strip_prefix("//").unwrap_or(path_part);
+    if path_str.is_empty() || path_str == ":memory:" {
+        return true;
+    }
+    let candidate = Path::new(path_str);
+    let resolved = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        base_path.join(candidate)
+    };
+    resolved.is_file()
+}
+
+fn build_external_workspace_db_config(root: &Path) -> Option<DbConnectionConfig> {
+    let dotenv = parse_dotenv_file(&root.join(".env"));
+    let db_conn = dotenv
+        .get("DB_CONNECTION")
+        .map(String::as_str)
+        .unwrap_or("sqlite");
+
+    if let Some(url) = dotenv.get("DATABASE_URL").filter(|v| !v.is_empty()) {
+        if url.starts_with("sqlite:") && !sqlite_url_is_ready(url, root) {
+            return None;
+        }
+        return Some(DbConnectionConfig::new(url.clone()));
+    }
+
+    if db_conn != "sqlite" {
+        return None;
+    }
+
+    let db_database = dotenv
+        .get("DB_DATABASE")
+        .map(String::as_str)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("storage/stoke.sqlite");
+
+    if db_database == ":memory:" {
+        return None;
+    }
+    if db_database.starts_with("sqlite:") {
+        if !sqlite_url_is_ready(db_database, root) {
+            return None;
+        }
+        return Some(DbConnectionConfig::new(db_database.to_owned()));
+    }
+
+    let path = if Path::new(db_database).is_absolute() {
+        PathBuf::from(db_database)
+    } else {
+        root.join(db_database)
+    };
+    if !path.is_file() {
+        return None;
+    }
+    let opts = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(false);
+    Some(DbConnectionConfig::sqlite(opts))
+}
+
+fn parse_dotenv_file(path: &Path) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return map;
+    };
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").map(str::trim).unwrap_or(line);
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let mut val = v.trim();
+        if ((val.starts_with('"') && val.ends_with('"'))
+            || (val.starts_with('\'') && val.ends_with('\'')))
+            && val.len() >= 2
+        {
+            val = &val[1..val.len() - 1];
+        }
+        map.insert(key.to_owned(), val.to_owned());
+    }
+    map
 }
 
 /// Loads a Stoke workspace from `root` and constructs a ready-to-serve [`StokeMcpServer`].
@@ -176,8 +420,14 @@ pub async fn build_mcp_server_for_workspace(
     read_only: bool,
     draft_only: bool,
 ) -> Result<StokeMcpServer, String> {
-    let state = AppState::load_from_root(root)
-        .map_err(|err| format!("failed to load Stoke workspace at '{}': {err}", root.display()))?;
+    let dotenv = parse_dotenv_file(&root.join(".env"));
+    let config_path = root.join("config/stoke.yaml");
+    let config = stoke_core::config::StokeConfig::load_from_file_or_default_with_env(
+        &config_path,
+        |key| std::env::var(key).ok().or_else(|| dotenv.get(key).cloned()),
+    )
+    .map_err(|err| format!("failed to load Stoke workspace at '{}': {err}", root.display()))?;
+    let state = AppState::from_config(root.to_path_buf(), config);
     build_mcp_server_from_state(&state, read_only, draft_only).await
 }
 

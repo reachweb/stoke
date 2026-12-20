@@ -601,14 +601,21 @@ impl ContentStore {
             .as_deref()
             .and_then(|id| current.entries_by_id.get(id));
 
-        // 1. Optimistic concurrency check.
+        // 1. Optimistic concurrency check against live on-disk bytes (closes both stale-memory
+        //    stdio sessions and pre-watcher-debounce races over HTTP).
         if let Some(expected) = input.expected_etag.as_deref() {
-            let actual = existing.map(|e| e.content_hash.as_str());
-            if actual != Some(expected) {
-                return Err(StoreError::EtagMismatch {
-                    expected: expected.to_owned(),
-                    actual: actual.map(str::to_owned),
-                });
+            match existing {
+                Some(prev) => {
+                    let prev_rel = posix_path(&prev.source_path);
+                    let prev_safe = SafePath::resolve(&self.root, &prev_rel)?;
+                    verify_file_etag(prev_safe.as_path(), Some(expected)).await?;
+                }
+                None => {
+                    return Err(StoreError::EtagMismatch {
+                        expected: expected.to_owned(),
+                        actual: None,
+                    });
+                }
             }
         }
 
@@ -985,17 +992,9 @@ impl ContentStore {
                 id: entry_id.to_owned(),
             })?;
 
-        if let Some(expected) = expected_etag
-            && existing.content_hash != expected
-        {
-            return Err(StoreError::EtagMismatch {
-                expected: expected.to_owned(),
-                actual: Some(existing.content_hash.clone()),
-            });
-        }
-
         let rel_path = posix_path(&existing.source_path);
         let safe_path = SafePath::resolve(&self.root, &rel_path)?;
+        verify_file_etag(safe_path.as_path(), expected_etag).await?;
         self.record_self_delete(safe_path.relative());
         let abs_path = safe_path.as_path().to_path_buf();
         if let Err(err) = run_blocking_io(move || remove_file_if_exists(&abs_path)).await {
@@ -1228,15 +1227,6 @@ impl ContentStore {
 
         let key = (global.site.clone(), global.handle.clone());
         let existing = current.globals.get(&key);
-        if let Some(expected) = expected_etag {
-            let actual = existing.map(|g| g.content_hash.as_str());
-            if actual != Some(expected) {
-                return Err(StoreError::EtagMismatch {
-                    expected: expected.to_owned(),
-                    actual: actual.map(str::to_owned),
-                });
-            }
-        }
 
         if global.blueprint.trim().is_empty() {
             global.blueprint = format!("globals/{}", global.handle);
@@ -1251,6 +1241,7 @@ impl ContentStore {
             format!("content/globals/{}.yaml", global.handle)
         };
         let safe_path = SafePath::resolve(&self.root, &rel_path)?;
+        verify_file_etag(safe_path.as_path(), expected_etag).await?;
         let canonical_rel = posix_path(safe_path.relative());
 
         // Coerce & validate against matching global blueprint if registered.
@@ -1336,15 +1327,6 @@ impl ContentStore {
 
         let key = (nav.site.clone(), nav.handle.clone());
         let existing = current.navigations.get(&key);
-        if let Some(expected) = expected_etag {
-            let actual = existing.map(|n| n.content_hash.as_str());
-            if actual != Some(expected) {
-                return Err(StoreError::EtagMismatch {
-                    expected: expected.to_owned(),
-                    actual: actual.map(str::to_owned),
-                });
-            }
-        }
 
         let default_site = default_site_handle(&current.config);
         let rel_path = if let Some(prev) = existing {
@@ -1358,6 +1340,7 @@ impl ContentStore {
             format!("content/trees/navigations/{}.yaml", nav.handle)
         };
         let safe_path = SafePath::resolve(&self.root, &rel_path)?;
+        verify_file_etag(safe_path.as_path(), expected_etag).await?;
 
         #[derive(Serialize)]
         struct SerializableNavFile<'a> {
@@ -1420,15 +1403,20 @@ impl ContentStore {
 
         let key = (tree.site.clone(), tree.collection.clone());
         let existing = current.trees.get(&key);
-        if let Some(expected) = expected_etag {
-            let actual = existing.map(|t| t.content_hash.as_str());
-            if actual != Some(expected) {
-                return Err(StoreError::EtagMismatch {
-                    expected: expected.to_owned(),
-                    actual: actual.map(str::to_owned),
-                });
-            }
-        }
+
+        let default_site = default_site_handle(&current.config);
+        let rel_path = if let Some(prev) = existing {
+            posix_path(&prev.source_path)
+        } else if current.config.sites.len() > 1 || tree.site != default_site {
+            format!(
+                "content/trees/collections/{}/{}.yaml",
+                tree.site, tree.collection
+            )
+        } else {
+            format!("content/trees/collections/{}.yaml", tree.collection)
+        };
+        let safe_path = SafePath::resolve(&self.root, &rel_path)?;
+        verify_file_etag(safe_path.as_path(), expected_etag).await?;
 
         // Validate tree acyclicity, uniqueness, max depth, and entry existence before writing.
         let route_pattern = current
@@ -1443,19 +1431,6 @@ impl ContentStore {
             .map(|e| (e.id.clone(), e.slug.clone()))
             .collect();
         tree.resolve_uris(route_pattern, &slugs_by_id)?;
-
-        let default_site = default_site_handle(&current.config);
-        let rel_path = if let Some(prev) = existing {
-            posix_path(&prev.source_path)
-        } else if current.config.sites.len() > 1 || tree.site != default_site {
-            format!(
-                "content/trees/collections/{}/{}.yaml",
-                tree.site, tree.collection
-            )
-        } else {
-            format!("content/trees/collections/{}.yaml", tree.collection)
-        };
-        let safe_path = SafePath::resolve(&self.root, &rel_path)?;
 
         #[derive(Serialize)]
         struct SerializableTreeFile<'a> {
@@ -3951,5 +3926,174 @@ sites:
             !store.is_self_echo(&alice_rel, None),
             "failed delete_entry must clear its self-echo record"
         );
+    }
+
+    #[tokio::test]
+    async fn disk_etag_mismatch_rejects_external_edits_without_watcher() {
+        let dir = TempDir::new().unwrap();
+        seed_store_workspace(dir.path());
+        let store = ContentStore::open_from_disk(dir.path()).await.unwrap();
+
+        let existing = store
+            .load()
+            .entry("author_alice")
+            .expect("seeded author")
+            .clone();
+        let old_etag = existing.content_hash.clone();
+        let entry_path = dir.path().join(&existing.source_path);
+
+        // Simulate an external editor modifying the file on disk while ContentStore's in-memory
+        // snapshot is stale (no ContentWatcher running, as in a standalone session).
+        let mutated = format!(
+            "{}\nExternal human edit on disk.\n",
+            fs::read_to_string(&entry_path).unwrap()
+        );
+        fs::write(&entry_path, &mutated).unwrap();
+        let disk_etag = blake3::hash(mutated.as_bytes()).to_hex().to_string();
+        assert_ne!(old_etag, disk_etag);
+
+        // 1. upsert_entry with stale expected_etag must fail with EtagMismatch and keep disk edit.
+        let mut input = UpsertEntryInput::new("authors", "alice");
+        input.id = Some(existing.id.clone());
+        input.expected_etag = Some(old_etag.clone());
+        input
+            .data
+            .insert("title".to_owned(), FieldValue::String("Overwritten".to_owned()));
+        let err = store
+            .upsert_entry(input)
+            .await
+            .expect_err("stale ETag must fail against modified disk bytes");
+        assert!(
+            matches!(
+                err,
+                StoreError::EtagMismatch {
+                    ref expected,
+                    actual: Some(ref actual)
+                } if expected == &old_etag && actual == &disk_etag
+            ),
+            "expected disk EtagMismatch, got: {err:?}"
+        );
+        assert_eq!(fs::read_to_string(&entry_path).unwrap(), mutated);
+
+        // 2. delete_entry with stale expected_etag must fail and leave file on disk.
+        let del_err = store
+            .delete_entry(&existing.id, Some(&old_etag))
+            .await
+            .expect_err("stale delete ETag must fail against modified disk bytes");
+        assert!(
+            matches!(
+                del_err,
+                StoreError::EtagMismatch {
+                    ref expected,
+                    actual: Some(ref actual)
+                } if expected == &old_etag && actual == &disk_etag
+            ),
+            "expected disk EtagMismatch on delete, got: {del_err:?}"
+        );
+        assert!(entry_path.is_file());
+
+        // 3. save_navigation with stale expected_etag must also check live disk bytes.
+        let nav = NavTree {
+            handle: "main".to_owned(),
+            site: "default".to_owned(),
+            title: Some("Main".to_owned()),
+            max_depth: Some(2),
+            tree: vec![NavNode {
+                id: None,
+                title: "Home".to_owned(),
+                entry_id: None,
+                url: Some("/".to_owned()),
+                target: None,
+                data: IndexMap::new(),
+                children: vec![],
+            }],
+            source_path: PathBuf::new(),
+            content_hash: String::new(),
+        };
+        let saved_nav = store.save_navigation(nav.clone(), None).await.unwrap();
+        let nav_path = dir.path().join(&saved_nav.source_path);
+        fs::write(&nav_path, "title: Edited Externally\ntree: []\n").unwrap();
+        let nav_err = store
+            .save_navigation(nav, Some(&saved_nav.content_hash))
+            .await
+            .expect_err("stale nav ETag must fail against modified disk bytes");
+        assert!(matches!(nav_err, StoreError::EtagMismatch { .. }));
+    }
+
+    #[tokio::test]
+    async fn save_navigation_omits_null_and_empty_node_fields() {
+        let dir = TempDir::new().unwrap();
+        seed_store_workspace(dir.path());
+        let store = ContentStore::open_from_disk(dir.path()).await.unwrap();
+
+        let nav = NavTree {
+            handle: "main".to_owned(),
+            site: "default".to_owned(),
+            title: Some("Main Navigation".to_owned()),
+            max_depth: Some(2),
+            tree: vec![
+                NavNode {
+                    id: None,
+                    title: "Home".to_owned(),
+                    entry_id: Some("author_alice".to_owned()),
+                    url: None,
+                    target: None,
+                    data: IndexMap::new(),
+                    children: vec![],
+                },
+                NavNode {
+                    id: None,
+                    title: "Articles".to_owned(),
+                    entry_id: None,
+                    url: Some("/articles".to_owned()),
+                    target: None,
+                    data: IndexMap::new(),
+                    children: vec![],
+                },
+            ],
+            source_path: PathBuf::new(),
+            content_hash: String::new(),
+        };
+
+        let saved = store.save_navigation(nav, None).await.unwrap();
+        let raw = fs::read_to_string(dir.path().join(&saved.source_path)).unwrap();
+        assert!(
+            !raw.contains("id: null"),
+            "saved nav YAML must omit null id:\n{raw}"
+        );
+        assert!(
+            !raw.contains("url: null"),
+            "saved nav YAML must omit null url:\n{raw}"
+        );
+        assert!(
+            !raw.contains("entry_id: null"),
+            "saved nav YAML must omit null entry_id:\n{raw}"
+        );
+        assert!(
+            !raw.contains("target: null"),
+            "saved nav YAML must omit null target:\n{raw}"
+        );
+        assert!(
+            !raw.contains("data: {}"),
+            "saved nav YAML must omit empty data:\n{raw}"
+        );
+        assert!(
+            !raw.contains("children: []"),
+            "saved nav YAML must omit empty children:\n{raw}"
+        );
+
+        // Reload and re-save produces a zero-byte diff.
+        let reloaded = NavTree::load_from_file(
+            dir.path(),
+            &posix_path(&saved.source_path),
+            "main",
+            "default",
+        )
+        .unwrap();
+        let resaved = store
+            .save_navigation(reloaded, Some(&saved.content_hash))
+            .await
+            .unwrap();
+        assert_eq!(resaved.content_hash, saved.content_hash);
     }
 }

@@ -17,24 +17,24 @@ use crate::schema::FieldValue;
 #[serde(deny_unknown_fields)]
 pub struct NavNode {
     /// Optional unique identifier for this navigation item.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     /// Display label shown in menus.
     pub title: String,
     /// Optional referenced collection entry ID.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_id: Option<String>,
     /// Optional explicit URL (for external or custom links).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     /// Optional link target attribute (e.g., `"_blank"`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     /// Optional custom metadata fields attached to this navigation item.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub data: IndexMap<String, FieldValue>,
     /// Nested child navigation items.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<NavNode>,
 }
 

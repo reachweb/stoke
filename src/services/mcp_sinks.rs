@@ -41,87 +41,117 @@ fn is_mutating_mcp_tool(action: &str) -> bool {
 #[derive(Clone)]
 pub struct SqlAuditSink {
     ctx: laravel::context::Context,
+    connection: Option<String>,
 }
 
 impl std::fmt::Debug for SqlAuditSink {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SqlAuditSink").finish_non_exhaustive()
+        f.debug_struct("SqlAuditSink")
+            .field("connection", &self.connection)
+            .finish_non_exhaustive()
     }
 }
 
 impl SqlAuditSink {
-    /// Creates a new [`SqlAuditSink`] bound to `ctx`.
+    /// Creates a new [`SqlAuditSink`] bound to `ctx` using the default database connection.
     #[must_use]
     pub const fn new(ctx: laravel::context::Context) -> Self {
-        Self { ctx }
+        Self {
+            ctx,
+            connection: None,
+        }
+    }
+
+    /// Scopes all database writes for this sink to a specific named connection registered on
+    /// `laravel::db::manager()` (used when `stoke mcp --path <DIR>` targets another workspace).
+    #[must_use]
+    pub fn with_connection(mut self, connection: impl Into<String>) -> Self {
+        self.connection = Some(connection.into());
+        self
     }
 }
 
 impl McpAuditSink for SqlAuditSink {
     fn record<'a>(&'a self, event: McpAuditRecord) -> BoxFuture<'a, Result<(), String>> {
         let ctx = self.ctx.clone();
+        let connection = self.connection.clone();
         Box::pin(async move {
             ctx.scope(async move {
-                let created_at = chrono_to_jiff(event.created_at)
-                    .map_err(|err| format!("failed to convert audit created_at timestamp: {err}"))?;
-                let action_for_git = event.action.clone();
-                let target_for_git = event.target_path.clone();
-                let outcome_for_git = event.outcome.clone();
-                let actor_for_git = event.actor_id.clone();
+                let run = async move {
+                    let created_at = chrono_to_jiff(event.created_at).map_err(|err| {
+                        format!("failed to convert audit created_at timestamp: {err}")
+                    })?;
+                    let action_for_git = event.action.clone();
+                    let target_for_git = event.target_path.clone();
+                    let outcome_for_git = event.outcome.clone();
+                    let actor_for_git = event.actor_id.clone();
 
-                create!(AuditLog {
-                    actor_type: event.actor_type,
-                    actor_id: event.actor_id,
-                    transport: event.transport,
-                    action: event.action,
-                    target_path: event.target_path,
-                    diff_summary: event.diff_summary,
-                    before_hash: event.before_hash,
-                    after_hash: event.after_hash,
-                    outcome: event.outcome,
-                    duration_ms: event.duration_ms,
-                    created_at: created_at,
-                })
-                .await
-                .map_err(|err| format!("failed to persist audit_logs row: {err}"))?;
+                    create!(AuditLog {
+                        actor_type: event.actor_type,
+                        actor_id: event.actor_id,
+                        transport: event.transport,
+                        action: event.action,
+                        target_path: event.target_path,
+                        diff_summary: event.diff_summary,
+                        before_hash: event.before_hash,
+                        after_hash: event.after_hash,
+                        outcome: event.outcome,
+                        duration_ms: event.duration_ms,
+                        created_at: created_at,
+                    })
+                    .await
+                    .map_err(|err| format!("failed to persist audit_logs row: {err}"))?;
 
-                // Best-effort `git.auto_commit` for successful allowlisted MCP flat-file writes (`T5.6`).
-                if outcome_for_git == "ok"
-                    && is_mutating_mcp_tool(&action_for_git)
-                    && let Some(raw_target) = target_for_git
-                {
-                    let norm = raw_target.trim().trim_start_matches('/').replace('\\', "/");
-                    if stoke_git::is_allowlisted_display_path(&norm)
-                        && let Ok(state) = laravel::resolve::<AppState>().await
+                    // Best-effort `git.auto_commit` for successful allowlisted MCP flat-file writes (`T5.6`).
+                    if outcome_for_git == "ok"
+                        && is_mutating_mcp_tool(&action_for_git)
+                        && let Some(raw_target) = target_for_git
                     {
-                        let actor_label = match actor_for_git.as_deref() {
-                            Some("local_stdio") => Some("local-stdio".to_owned()),
-                            Some(raw) => {
-                                if let Some(id_str) = raw.strip_prefix("mcp_token:")
-                                    && let Ok(tid) = id_str.parse::<i64>()
-                                    && let Ok(Some(tok)) = McpToken::find(tid).await
-                                {
-                                    Some(tok.name)
-                                } else {
-                                    Some(raw.to_owned())
+                        let norm = raw_target.trim().trim_start_matches('/').replace('\\', "/");
+                        if stoke_git::is_allowlisted_display_path(&norm)
+                            && let Ok(state) = laravel::resolve::<AppState>().await
+                        {
+                            let actor_label = match actor_for_git.as_deref() {
+                                Some("local_stdio") => Some("local-stdio".to_owned()),
+                                Some(raw) => {
+                                    if let Some(id_str) = raw.strip_prefix("mcp_token:")
+                                        && let Ok(tid) = id_str.parse::<i64>()
+                                        && let Ok(Some(tok)) = McpToken::find(tid).await
+                                    {
+                                        Some(tok.name)
+                                    } else {
+                                        Some(raw.to_owned())
+                                    }
                                 }
-                            }
-                            None => None,
-                        };
-                        let stem = norm
-                            .rsplit('/')
-                            .next()
-                            .unwrap_or(&norm)
-                            .rsplit_once('.')
-                            .map_or(norm.as_str(), |(s, _)| s)
-                            .to_owned();
-                        let author = stoke_git::GitAuthor::mcp_agent(actor_label.as_deref());
-                        state
-                            .auto_commit_if_enabled(&[norm], "mcp", &action_for_git, &stem, &author)
-                            .await;
+                                None => None,
+                            };
+                            let stem = norm
+                                .rsplit('/')
+                                .next()
+                                .unwrap_or(&norm)
+                                .rsplit_once('.')
+                                .map_or(norm.as_str(), |(s, _)| s)
+                                .to_owned();
+                            let author = stoke_git::GitAuthor::mcp_agent(actor_label.as_deref());
+                            state
+                                .auto_commit_if_enabled(
+                                    &[norm],
+                                    "mcp",
+                                    &action_for_git,
+                                    &stem,
+                                    &author,
+                                )
+                                .await;
+                        }
                     }
+                    Ok(())
+                };
+
+                if let Some(conn_name) = connection {
+                    laravel::db::manager().using_connection(&conn_name, run).await
+                } else {
+                    run.await
                 }
-                Ok(())
             })
             .await
         })
@@ -168,20 +198,33 @@ impl McpEventHook for ReverbMcpEventHook {
 #[derive(Clone)]
 pub struct SqlEditorialReviewSink {
     ctx: laravel::context::Context,
+    connection: Option<String>,
 }
 
 impl std::fmt::Debug for SqlEditorialReviewSink {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SqlEditorialReviewSink")
+            .field("connection", &self.connection)
             .finish_non_exhaustive()
     }
 }
 
 impl SqlEditorialReviewSink {
-    /// Creates a new [`SqlEditorialReviewSink`] bound to `ctx`.
+    /// Creates a new [`SqlEditorialReviewSink`] bound to `ctx` using the default database connection.
     #[must_use]
     pub const fn new(ctx: laravel::context::Context) -> Self {
-        Self { ctx }
+        Self {
+            ctx,
+            connection: None,
+        }
+    }
+
+    /// Scopes all database writes for this sink to a specific named connection registered on
+    /// `laravel::db::manager()`.
+    #[must_use]
+    pub fn with_connection(mut self, connection: impl Into<String>) -> Self {
+        self.connection = Some(connection.into());
+        self
     }
 }
 
@@ -191,78 +234,87 @@ impl EditorialReviewSink for SqlEditorialReviewSink {
         request: EditorialReviewRequest,
     ) -> BoxFuture<'a, Result<EditorialReviewReceipt, String>> {
         let ctx = self.ctx.clone();
+        let connection = self.connection.clone();
         Box::pin(async move {
             ctx.scope(async move {
-                let mut base_revision_id: Option<i64> = None;
-                let base_etag = request.before_etag.clone();
+                let run = async move {
+                    let mut base_revision_id: Option<i64> = None;
+                    let base_etag = request.before_etag.clone();
 
-                if let Some(ref yaml_snapshot) = request.before_snapshot {
-                    let snap_hash = blake3::hash(yaml_snapshot.as_bytes()).to_hex().to_string();
-                    let existing_rev = Revision::query()
-                        .filter(Revision::entry_id.eq(&request.entry_id))
-                        .filter(Revision::collection.eq(&request.collection))
-                        .filter(Revision::site.eq(&request.site))
-                        .filter(Revision::content_hash.eq(&snap_hash))
-                        .first()
+                    if let Some(ref yaml_snapshot) = request.before_snapshot {
+                        let snap_hash = blake3::hash(yaml_snapshot.as_bytes()).to_hex().to_string();
+                        let existing_rev = Revision::query()
+                            .filter(Revision::entry_id.eq(&request.entry_id))
+                            .filter(Revision::collection.eq(&request.collection))
+                            .filter(Revision::site.eq(&request.site))
+                            .filter(Revision::content_hash.eq(&snap_hash))
+                            .first()
+                            .await
+                            .ok()
+                            .flatten();
+
+                        if let Some(rev) = existing_rev {
+                            base_revision_id = Some(rev.id);
+                        } else if let Ok(rev) = create!(Revision {
+                            entry_id: request.entry_id.clone(),
+                            collection: request.collection.clone(),
+                            site: request.site.clone(),
+                            content_hash: snap_hash,
+                            yaml_snapshot: yaml_snapshot.clone(),
+                            author_id: None,
+                            message: Some("Baseline snapshot before MCP draft".to_owned()),
+                        })
                         .await
-                        .ok()
-                        .flatten();
+                        {
+                            base_revision_id = Some(rev.id);
+                        }
+                    }
 
-                    if let Some(rev) = existing_rev {
-                        base_revision_id = Some(rev.id);
-                    } else if let Ok(rev) = create!(Revision {
-                        entry_id: request.entry_id.clone(),
-                        collection: request.collection.clone(),
-                        site: request.site.clone(),
-                        content_hash: snap_hash,
-                        yaml_snapshot: yaml_snapshot.clone(),
-                        author_id: None,
-                        message: Some("Baseline snapshot before MCP draft".to_owned()),
+                    let row = create!(EditorialReview {
+                        entry_id: request.entry_id,
+                        collection: request.collection,
+                        site: request.site,
+                        status: "in_review",
+                        author_id: request.author_id,
+                        notes: request.notes,
+                        base_etag: base_etag,
+                        base_revision_id: base_revision_id,
                     })
                     .await
-                    {
-                        base_revision_id = Some(rev.id);
+                    .map_err(|err| format!("failed to persist editorial_reviews row: {err}"))?;
+
+                    let updated_at = crate::compat::workflow::jiff_to_chrono(row.updated_at)
+                        .unwrap_or_else(|_| chrono::Utc::now())
+                        .to_rfc3339();
+                    let review_event = EditorialReviewUpdated {
+                        review_id: row.id,
+                        entry_id: row.entry_id.clone(),
+                        collection: row.collection.clone(),
+                        site: row.site.clone(),
+                        status: row.status.clone(),
+                        reviewer_id: row.reviewer_id,
+                        updated_at,
+                    };
+                    if let Err(err) = laravel::event::dispatch(review_event).await {
+                        tracing::warn!(
+                            target: "stoke::broadcast",
+                            review_id = row.id,
+                            error = %err,
+                            "failed to broadcast EditorialReviewUpdated event (continuing)"
+                        );
                     }
-                }
 
-                let row = create!(EditorialReview {
-                    entry_id: request.entry_id,
-                    collection: request.collection,
-                    site: request.site,
-                    status: "in_review",
-                    author_id: request.author_id,
-                    notes: request.notes,
-                    base_etag: base_etag,
-                    base_revision_id: base_revision_id,
-                })
-                .await
-                .map_err(|err| format!("failed to persist editorial_reviews row: {err}"))?;
-
-                let updated_at = crate::compat::workflow::jiff_to_chrono(row.updated_at)
-                    .unwrap_or_else(|_| chrono::Utc::now())
-                    .to_rfc3339();
-                let review_event = EditorialReviewUpdated {
-                    review_id: row.id,
-                    entry_id: row.entry_id.clone(),
-                    collection: row.collection.clone(),
-                    site: row.site.clone(),
-                    status: row.status.clone(),
-                    reviewer_id: row.reviewer_id,
-                    updated_at,
+                    Ok(EditorialReviewReceipt {
+                        review_id: Some(row.id),
+                        status: row.status,
+                    })
                 };
-                if let Err(err) = laravel::event::dispatch(review_event).await {
-                    tracing::warn!(
-                        target: "stoke::broadcast",
-                        review_id = row.id,
-                        error = %err,
-                        "failed to broadcast EditorialReviewUpdated event (continuing)"
-                    );
-                }
 
-                Ok(EditorialReviewReceipt {
-                    review_id: Some(row.id),
-                    status: row.status,
-                })
+                if let Some(conn_name) = connection {
+                    laravel::db::manager().using_connection(&conn_name, run).await
+                } else {
+                    run.await
+                }
             })
             .await
         })

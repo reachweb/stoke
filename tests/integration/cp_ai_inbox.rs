@@ -999,3 +999,137 @@ async fn unauthorized_users_receive_403_across_git_ai_inbox_reviews_and_tokens()
     })
     .await
 }
+
+#[laravel::test]
+async fn stdio_draft_only_upsert_records_editorial_review_and_audit_log_for_ai_inbox()
+-> laravel::Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let dir = build_workspace(false);
+    let app = build_app(dir.path());
+
+    app.scope(async || {
+        let admin = create_super_admin().await?;
+        let state = laravel::resolve::<app::state::AppState>().await?;
+        let server = app::console::build_mcp_server_from_state(&state, false, true)
+            .await
+            .expect("build draft-only stdio MCP server");
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let serve_handle = tokio::spawn(async move {
+            server
+                .serve_transport(server_io)
+                .await
+                .expect("serve stdio transport");
+        });
+
+        let (client_read, mut client_write) = tokio::io::split(client_io);
+        let mut reader = BufReader::new(client_read);
+
+        let send_and_read = async |writer: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
+                                   rdr: &mut BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+                                   msg: Value| -> Value {
+            writer
+                .write_all(format!("{msg}\n").as_bytes())
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+            let mut line = String::new();
+            rdr.read_line(&mut line).await.unwrap();
+            serde_json::from_str(line.trim()).expect("valid JSON-RPC response")
+        };
+
+        let init_resp = send_and_read(
+            &mut client_write,
+            &mut reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": { "name": "local-stdio-agent", "version": "1.0.0" }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(init_resp["result"]["serverInfo"]["name"], "stoke");
+
+        client_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+            .await
+            .unwrap();
+        client_write.flush().await.unwrap();
+
+        let upsert_resp = send_and_read(
+            &mut client_write,
+            &mut reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "upsert_entry",
+                    "arguments": {
+                        "collection": "articles",
+                        "slug": "local-stdio-draft",
+                        "status": "published",
+                        "data": {
+                            "title": "Local Stdio Draft Article",
+                            "summary": "Authored over local stdio with --draft-only."
+                        },
+                        "body_markdown": "Body authored over stdio."
+                    }
+                }
+            }),
+        )
+        .await;
+
+        drop(client_write);
+        drop(reader);
+        serve_handle.await.unwrap();
+
+        let text = upsert_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("tool text result");
+        let tool_payload: Value = serde_json::from_str(text).expect("tool JSON payload");
+        assert_eq!(tool_payload["status"], "in_review");
+        assert_eq!(tool_payload["policy_downgraded_to_draft"], true);
+        let review_id = tool_payload["editorial_review_id"]
+            .as_i64()
+            .expect("stdio draft-only upsert must persist an editorial_reviews row");
+
+        // Verify /cp/ai-inbox shows both the pending review and the local stdio activity row.
+        let inbox_resp = app
+            .get("/cp/ai-inbox")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .await;
+        inbox_resp.assert_ok();
+        let inbox: Value = inbox_resp.json();
+        let reviews = inbox["reviews"].as_array().expect("reviews array");
+        assert!(
+            reviews.iter().any(|r| {
+                r["id"].as_i64() == Some(review_id)
+                    && r["status"].as_str() == Some("in_review")
+                    && r["entrySlug"].as_str() == Some("local-stdio-draft")
+            }),
+            "expected stdio review in /cp/ai-inbox, got: {reviews:#?}"
+        );
+        let activity = inbox["activity"].as_array().expect("activity array");
+        assert!(
+            activity.iter().any(|a| {
+                a["transport"].as_str() == Some("stdio")
+                    && a["actorLabel"].as_str() == Some("stdio")
+                    && a["toolName"].as_str() == Some("upsert_entry")
+                    && a["statusKind"].as_str() == Some("held")
+                    && a["linkedReviewId"].as_i64() == Some(review_id)
+            }),
+            "expected stdio audit activity in /cp/ai-inbox, got: {activity:#?}"
+        );
+
+        Ok(())
+    })
+    .await
+}
