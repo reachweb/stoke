@@ -103,9 +103,10 @@ Stoke depends on `laravel-rust = "0.4.0"` with the following Cargo features enab
 | :--- | :--- |
 | `BoxFuture<'a, T>` | `Pin<Box<dyn Future<Output = T> + Send + 'a>>` for object-safe async trait dispatch (`Arc<dyn StokeDisk>`). |
 | `StoredObjectMeta` | `{ size: u64, content_type: Option<String> }` — backend-independent object metadata. |
-| `StokeDisk` (`Send + Sync`) | Object-safe async trait: `put`, `get_bytes(path, max_bytes)`, `exists`, `delete`, `list_files(dir, recursive)`, `metadata`, `public_url`. |
-| `LaravelStorageDisk` | Wraps `laravel::storage::disk(name)` inside booted application contexts. Uses `get_with_limit` (no 8 MiB cap), maps `NotFound` to `Ok(None)`, collects `EntryStream` via `TryStreamExt::try_collect`. |
+| `StokeDisk` (`Send + Sync`) | Object-safe async trait: `put`, `get_bytes(path, max_bytes)`, `exists`, `delete`, `list_files(dir, recursive)`, `list_directories(dir, recursive)`, `create_directory(path)`, `local_path(path)`, `metadata`, `public_url`. |
+| `LaravelStorageDisk` | Wraps `laravel::storage::disk(name)` inside booted application contexts (wired into `AppState` via `StokeDiskMediaAdapter` whenever `config.storage` selects an `s3` disk). Uses `get_with_limit` (no 8 MiB cap), maps `NotFound` to `Ok(None)`, collects `EntryStream` via `TryStreamExt::try_collect`, and uses `Disk::path` strictly as an optional local fast path when `Some(path)`. |
 | `LocalFsDisk` | Standalone local filesystem disk rooted at a `PathBuf` (configurable `with_url_prefix`, default `"/storage"`). Requires **no** `laravel::context::Context`. Performs atomic temp-file writes, enforces `max_bytes`, guesses common MIME types, and strictly rejects absolute paths, `..` traversal, backslashes, control characters, reserved temp prefixes, and symlink escapes. |
+| `StokeDiskMediaAdapter` / `into_media_disk` | Bridges any `Arc<dyn StokeDisk>` (including `LaravelStorageDisk` / S3 and `LocalFsDisk`) into `Arc<dyn stoke_media::MediaDisk>` while preserving typed `MediaError::InvalidPath` and `MediaError::FileTooLarge` semantics. |
 
 ---
 

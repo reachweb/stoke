@@ -4,6 +4,7 @@ use std::sync::{Arc, OnceLock};
 use laravel::Application;
 use laravel::config::app::Environment;
 use laravel::config::database::{ConnectionConfig as DbConnectionConfig, Source as DbSource};
+use laravel::config::filesystems::{S3Credentials, S3Disk};
 use laravel::config::{Config, Env};
 use laravel::container::{Container, Registrar};
 use laravel::foundation::{ApplicationBuilder, ServiceProvider};
@@ -31,7 +32,9 @@ use crate::models::User;
 use crate::routes;
 use crate::services::auth_audit::register_auth_audit_listeners;
 use crate::services::mcp_sinks::McpHttpRuntime;
-use crate::services::webhooks::{WebhookDispatcher, WebhookDispatcherConfig, WebhooksConfig};
+use crate::services::webhooks::{
+    WebhookDispatcher, WebhookDispatcherConfig, WebhooksConfig, register_webhook_job_listeners,
+};
 use crate::state::{AppState, resolve_media_signing_key_from_config};
 
 /// Service provider that resolves the media HMAC signing key AFTER `laravel-rust` loads `.env`
@@ -125,12 +128,156 @@ fn ensure_sqlite_connection_from_db_database(
     parent_dir
 }
 
+/// Registers any S3 disks declared in `config/stoke.yaml` into `laravel-rust`'s
+/// `Config::filesystems` with `S3Disk::{prefix, connect_timeout, timeout, endpoint, path_style,
+/// public_url, credentials}` so [`crate::compat::storage::LaravelStorageDisk`] resolves them
+/// cleanly through `laravel::storage::disk(...)`.
+pub(crate) fn sync_stoke_disks_to_laravel_filesystems(
+    config: &mut Config,
+    env: &Env,
+    stoke_config: &StokeConfig,
+) {
+    let env_prefix = env
+        .get::<String>("AWS_PREFIX")
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    let env_region = env
+        .get::<String>("AWS_DEFAULT_REGION")
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "us-east-1".to_owned());
+    let env_endpoint = env
+        .get::<String>("AWS_ENDPOINT")
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    let env_public_url = env
+        .get::<String>("AWS_URL")
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    let env_path_style = env.get::<bool>("AWS_USE_PATH_STYLE_ENDPOINT").unwrap_or(false);
+    let env_connect_timeout_ms = env
+        .get::<u64>("AWS_CONNECT_TIMEOUT_MS")
+        .or_else(|| env.get::<u64>("STOKE_S3_CONNECT_TIMEOUT_MS"))
+        .filter(|&ms| ms > 0);
+    let env_timeout_ms = env
+        .get::<u64>("AWS_TIMEOUT_MS")
+        .or_else(|| env.get::<u64>("STOKE_S3_TIMEOUT_MS"))
+        .filter(|&ms| ms > 0);
+    let env_credentials = match (
+        env.get::<String>("AWS_ACCESS_KEY_ID"),
+        env.get::<String>("AWS_SECRET_ACCESS_KEY"),
+    ) {
+        (Some(access_key), Some(secret_key))
+            if !access_key.trim().is_empty() && !secret_key.trim().is_empty() =>
+        {
+            Some(S3Credentials {
+                access_key,
+                secret_key,
+                session_token: env
+                    .get::<String>("AWS_SESSION_TOKEN")
+                    .filter(|v| !v.trim().is_empty()),
+            })
+        }
+        _ => None,
+    };
+
+    for (disk_name, settings) in &stoke_config.storage.disks {
+        if settings.driver != "s3" {
+            continue;
+        }
+        let Some(bucket) = settings
+            .bucket
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+        else {
+            continue;
+        };
+        let region = settings
+            .region
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| env_region.clone());
+
+        let mut s3 = S3Disk::new(bucket, region);
+
+        if let Some(prefix) = settings
+            .prefix
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .or_else(|| env_prefix.clone())
+        {
+            s3 = s3.prefix(prefix);
+        }
+
+        if let Some(endpoint) = settings
+            .endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|ep| !ep.is_empty())
+            .map(str::to_owned)
+            .or_else(|| env_endpoint.clone())
+        {
+            s3 = s3.endpoint(endpoint);
+        }
+
+        if settings.path_style || env_path_style {
+            s3 = s3.path_style();
+        }
+
+        if let Some(public_url) = settings
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(str::to_owned)
+            .or_else(|| env_public_url.clone())
+        {
+            s3 = s3.public_url(public_url);
+        }
+
+        if let Some(ms) = settings.connect_timeout_ms.or(env_connect_timeout_ms)
+            && let Ok(ms_i64) = i64::try_from(ms)
+        {
+            s3 = s3.connect_timeout(ms_i64.milliseconds());
+        }
+
+        if let Some(ms) = settings.timeout_ms.or(env_timeout_ms)
+            && let Ok(ms_i64) = i64::try_from(ms)
+        {
+            s3 = s3.timeout(ms_i64.milliseconds());
+        }
+
+        s3.credentials = env_credentials.clone();
+
+        config.filesystems.add_disk(disk_name.clone(), s3);
+        if disk_name == &stoke_config.storage.default_disk {
+            config.filesystems.default = disk_name.clone();
+        }
+    }
+}
+
 impl ServiceProvider for StokeCoreProvider {
     fn config(&self, config: &mut Config, env: &Env) {
         if let Some(parent_dir) =
             ensure_sqlite_connection_from_db_database(config, env, &self.root_dir)
         {
             let _ = self.sqlite_parent_dir.set(parent_dir);
+        }
+        // Offline keyless commands (e.g. `stoke build --static`, `stoke skills:sync`) use
+        // `#[command(isolated)]` cache locks. When `.env` sets `CACHE_STORE=database` on a fresh
+        // static-only workspace whose SQLite file has not been migrated yet, fall back to the
+        // in-process memory cache store so offline static builds never fail on a missing DB.
+        if crate::console::is_keyless_cli_invocation(std::env::args_os())
+            && config.cache.default == "database"
+            && let Some(db_cfg) = config.database.connections.get(&config.database.default)
+            && !connection_source_ready(&db_cfg.source, &self.root_dir)
+        {
+            config.cache.default = "memory".to_owned();
         }
         // Reload `config/stoke.yaml` AFTER `laravel-rust` has loaded `.env` and test
         // `.with_env(...)` overrides so `${APP_URL:-...}` and `STOKE_*` overrides resolve
@@ -140,6 +287,7 @@ impl ServiceProvider for StokeCoreProvider {
             env.get::<String>(key)
         }) {
             Ok(resolved_cfg) => {
+                sync_stoke_disks_to_laravel_filesystems(config, env, &resolved_cfg);
                 let _ = self.resolved_stoke_config.set(resolved_cfg);
             }
             Err(err) => {
@@ -201,6 +349,25 @@ impl ServiceProvider for StokeCoreProvider {
         app.instance(McpHttpRuntime::new(mcp_auth_state));
         app.instance(active_stoke_config.clone());
         let allow_vite_hmr = self.resolved_is_local_env.get().copied().unwrap_or(false);
+        let webhooks_path = self.root_dir.join("config/webhooks.yaml");
+        match WebhooksConfig::load_from_file_or_default(&webhooks_path) {
+            Ok(webhooks_cfg) => {
+                app.instance(WebhookDispatcher::from_config(
+                    webhooks_cfg,
+                    WebhookDispatcherConfig::default(),
+                ));
+            }
+            Err(err) => {
+                app.instance(WebhookDispatcher::new(
+                    Vec::new(),
+                    WebhookDispatcherConfig::default(),
+                ));
+                let _ = self.init_error.set(format!(
+                    "failed to load {}: {err}",
+                    webhooks_path.display()
+                ));
+            }
+        }
         match AppState::try_from_config_with_signing_key_and_hmr(
             self.root_dir.clone(),
             active_stoke_config,
@@ -270,26 +437,13 @@ impl ServiceProvider for StokeCoreProvider {
                 }
             }
 
-            let webhooks_path = state.root().join("config/webhooks.yaml");
-            match WebhooksConfig::load_from_file_or_default(&webhooks_path) {
-                Ok(webhooks_cfg) if webhooks_cfg.endpoints.iter().any(|ep| ep.enabled) => {
-                    let dispatcher = Arc::new(WebhookDispatcher::from_config(
-                        webhooks_cfg,
-                        WebhookDispatcherConfig::default(),
-                    ));
-                    let _webhook_task = WebhookDispatcher::spawn_listener(
-                        dispatcher,
-                        Arc::clone(&state.content_store),
-                    );
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    return Err(std::io::Error::other(format!(
-                        "failed to load {}: {err}",
-                        webhooks_path.display()
-                    ))
-                    .into());
-                }
+            if let Ok(dispatcher) = app.resolve::<WebhookDispatcher>().await
+                && dispatcher.has_active_endpoints()
+            {
+                let _webhook_task = WebhookDispatcher::spawn_queued_listener(
+                    Arc::new((*dispatcher).clone()),
+                    Arc::clone(&state.content_store),
+                );
             }
         }
         Ok(())
@@ -323,6 +477,7 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
     };
     let fallback_cp_prefix = stoke_config.brand.cp_prefix.clone();
     let fallback_mcp_path = stoke_config.mcp.http_path.clone();
+    let fallback_max_upload_bytes = stoke_config.media.max_upload_bytes;
     let fallback_remember_days = stoke_config.auth.remember_days;
     let fallback_stoke_for_reverb = stoke_config.clone();
     let resolved_stoke_config: Arc<OnceLock<StokeConfig>> = Arc::new(OnceLock::new());
@@ -354,6 +509,7 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
         })
         .with_events(|events, _| {
             register_auth_audit_listeners(events);
+            register_webhook_job_listeners(events);
         })
         .with_providers(move |providers| {
             providers.add(StokeCoreProvider::new(
@@ -370,6 +526,12 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
         .with_commands(|commands, _| {
             routes::console::register(commands);
         })
+        .with_schedule(|schedule, _| {
+            schedule
+                .command("maintenance:prune")
+                .daily()
+                .without_overlapping();
+        })
         .with_routing(move |routing, _| {
             let cp_prefix = resolved_for_routing
                 .get()
@@ -383,10 +545,15 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
                     c.mcp.http_path.as_str()
                 })
                 .to_owned();
+            let max_upload_bytes = resolved_for_routing
+                .get()
+                .map_or(fallback_max_upload_bytes, |c| c.media.max_upload_bytes);
             routing
                 .routes(move |route| routes::api::mcp_routes(route, &mcp_path))
                 .routes(routes::web::public_routes)
-                .web(move |route| routes::web::cp_routes(route, &cp_prefix))
+                .web(move |route| {
+                    routes::web::cp_routes_with_upload_limit(route, &cp_prefix, max_upload_bytes)
+                })
                 .channels(routes::channels::routes)
                 .api(routes::api::routes)
                 .health("/up");
@@ -721,6 +888,7 @@ fn is_missing_operational_table_message(raw_message: &str) -> bool {
         "workflow_resumes",
         "workflow_attributes",
         "content_fts",
+        "webhook_deliveries",
     ];
     OPERATIONAL_TABLES.contains(&table)
 }
@@ -980,5 +1148,58 @@ mod tests {
         assert!(!is_inertia_cp_page_path("/cp/favicon.svg", "/cp"));
         assert!(!is_inertia_cp_page_path("/api/search", "/"));
         assert!(!is_inertia_cp_page_path("/preview/session", "/"));
+    }
+
+    #[test]
+    fn sync_stoke_disks_maps_s3_prefix_and_timeouts_into_laravel_filesystems() {
+        use laravel::config::filesystems::DiskConfig;
+        use stoke_core::config::DiskSettings;
+
+        let mut stoke_cfg = StokeConfig::default();
+        stoke_cfg.storage.default_disk = "s3".to_owned();
+        stoke_cfg.storage.disks.insert(
+            "s3".to_owned(),
+            DiskSettings {
+                driver: "s3".to_owned(),
+                root: None,
+                url: Some("https://cdn.fieldnotes.dev".to_owned()),
+                bucket: Some("fieldnotes-media".to_owned()),
+                region: Some("eu-west-1".to_owned()),
+                prefix: Some("site-media".to_owned()),
+                endpoint: Some("https://r2.fieldnotes.dev".to_owned()),
+                path_style: true,
+                connect_timeout_ms: Some(2_500),
+                timeout_ms: Some(15_000),
+                visibility: "public".to_owned(),
+            },
+        );
+        stoke_cfg.validate().expect("valid s3 stoke config");
+
+        let mut config = Config::default();
+        let env = Env::from_iter([
+            ("AWS_ACCESS_KEY_ID", "test-access-key"),
+            ("AWS_SECRET_ACCESS_KEY", "test-secret-key"),
+        ]);
+        sync_stoke_disks_to_laravel_filesystems(&mut config, &env, &stoke_cfg);
+
+        assert_eq!(config.filesystems.default, "s3");
+        let Some(DiskConfig::S3(s3)) = config.filesystems.disks.get("s3") else {
+            panic!("expected S3 disk registered in config.filesystems");
+        };
+        assert_eq!(s3.bucket, "fieldnotes-media");
+        assert_eq!(s3.region, "eu-west-1");
+        assert_eq!(s3.prefix, "site-media");
+        assert_eq!(s3.endpoint.as_deref(), Some("https://r2.fieldnotes.dev"));
+        assert_eq!(s3.public_url.as_deref(), Some("https://cdn.fieldnotes.dev"));
+        assert!(s3.path_style);
+        assert!(s3.credentials.is_some());
+        assert_eq!(
+            s3.connect_timeout.map(std::time::Duration::from),
+            Some(std::time::Duration::from_millis(2_500))
+        );
+        assert_eq!(
+            s3.timeout.map(std::time::Duration::from),
+            Some(std::time::Duration::from_millis(15_000))
+        );
     }
 }

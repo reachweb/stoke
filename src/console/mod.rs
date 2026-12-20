@@ -1,12 +1,16 @@
-//! Stoke CLI console commands (`stoke init`, `stoke dev`, `stoke validate`, `stoke build`, `stoke mcp`, `stoke skills:sync`, `stoke token:create`, `stoke user:create`).
+//! Stoke CLI console commands (`stoke init`, `stoke dev`, `stoke validate`, `stoke build`, `stoke mcp`, `stoke skills:sync`, `stoke search:reindex`, `stoke maintenance:prune`, `stoke token:create`, `stoke token:revoke`, `stoke user:create`, `stoke user:role`).
 
 pub mod build;
 pub mod dev;
 pub mod init;
 pub mod mcp;
+pub mod prune;
+pub mod reindex;
 pub mod skills;
 pub mod token;
+pub mod token_revoke;
 pub mod user;
+pub mod user_role;
 pub mod validate;
 
 pub use build::{BuildCommand, BuildCommandReport, MediaImageRenderer, run_static_build};
@@ -16,9 +20,13 @@ pub use mcp::{
     McpCommand, build_mcp_server_for_workspace, build_mcp_server_from_state, init_stderr_tracing,
     is_mcp_stdio_invocation,
 };
+pub use prune::{MaintenancePruneCommand, MaintenancePruneReport, PruneTableSummary};
+pub use reindex::{SearchReindexCommand, SearchReindexReport};
 pub use skills::SkillsSyncCommand;
 pub use token::TokenCreateCommand;
+pub use token_revoke::TokenRevokeCommand;
 pub use user::UserCreateCommand;
+pub use user_role::UserRoleCommand;
 pub use validate::{ValidateCommand, ValidateCommandReport, run_workspace_validation};
 
 /// Returns `true` when CLI arguments explicitly invoke help/version output or an offline Stoke

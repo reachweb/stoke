@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use laravel::console::{Console, clap};
+use laravel::time::{Span, ToSpan};
 use serde::{Deserialize, Serialize};
 use stoke_core::config::StokeConfig;
 use stoke_core::validation::{DiagnosticSeverity, ValidationDiagnostic};
@@ -69,8 +70,26 @@ pub struct BuildCommand {
     pub json: bool,
 }
 
-#[laravel::console::command]
+#[laravel::console::command(isolated, isolated_exit_code = 1)]
 impl BuildCommand {
+    fn isolatable_id(&self) -> String {
+        let workspace = self
+            .path
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let target = if self.out.is_absolute() {
+            self.out.clone()
+        } else {
+            workspace.join(&self.out)
+        };
+        let digest = blake3::hash(target.to_string_lossy().as_bytes()).to_hex();
+        digest[..16].to_owned()
+    }
+
+    fn isolation_lock_expires_at(&self) -> Span {
+        15.minutes()
+    }
+
     async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
         if !self.static_export {
             let msg = "Missing required flag '--static'. Run `stoke build --static --out dist` to export a static site.";

@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
-use laravel::storage::{self, Bytes, Disk, NotFound, TooLarge};
+use laravel::storage::{self, Bytes, Disk, InvalidPath, NotFound, TooLarge};
 use laravel::stream::TryStreamExt;
 use stoke_media::{
     BoxFuture as MediaBoxFuture, LocalMediaDisk, MediaDisk, MediaError,
@@ -60,6 +60,20 @@ pub trait StokeDisk: Send + Sync {
         dir: &'a str,
         recursive: bool,
     ) -> BoxFuture<'a, laravel::Result<Vec<String>>>;
+
+    /// List relative subdirectory paths under `dir` (pass `""` for the disk root).
+    fn list_directories<'a>(
+        &'a self,
+        dir: &'a str,
+        recursive: bool,
+    ) -> BoxFuture<'a, laravel::Result<Vec<String>>>;
+
+    /// Create a directory (or S3 prefix marker) at relative `path`.
+    fn create_directory<'a>(&'a self, path: &'a str) -> BoxFuture<'a, laravel::Result<()>>;
+
+    /// Optional local host filesystem path for `path` (`""` for disk root), returning `Ok(None)`
+    /// for remote object stores (e.g. S3) or outside an active application context.
+    fn local_path(&self, path: &str) -> laravel::Result<Option<PathBuf>>;
 
     /// Inspect object metadata at `path`, returning `Ok(None)` if the object does not exist.
     fn metadata<'a>(
@@ -144,6 +158,35 @@ impl StokeDisk for LaravelStorageDisk {
             files.sort();
             Ok(files)
         })
+    }
+
+    fn list_directories<'a>(
+        &'a self,
+        dir: &'a str,
+        recursive: bool,
+    ) -> BoxFuture<'a, laravel::Result<Vec<String>>> {
+        Box::pin(async move {
+            let disk = self.resolve()?;
+            let stream = if recursive {
+                disk.all_directories(dir)
+            } else {
+                disk.directories(dir)
+            };
+            let mut dirs: Vec<String> = stream.try_collect().await?;
+            dirs.sort();
+            Ok(dirs)
+        })
+    }
+
+    fn create_directory<'a>(&'a self, path: &'a str) -> BoxFuture<'a, laravel::Result<()>> {
+        Box::pin(async move { self.resolve()?.make_directory(path).await })
+    }
+
+    fn local_path(&self, path: &str) -> laravel::Result<Option<PathBuf>> {
+        if laravel::context::Context::current().is_none() {
+            return Ok(None);
+        }
+        self.resolve()?.path(path)
     }
 
     fn metadata<'a>(
@@ -244,6 +287,32 @@ impl StokeDisk for LocalFsDisk {
         })
     }
 
+    fn list_directories<'a>(
+        &'a self,
+        dir: &'a str,
+        recursive: bool,
+    ) -> BoxFuture<'a, laravel::Result<Vec<String>>> {
+        Box::pin(async move {
+            self.inner
+                .list_directories(dir, recursive)
+                .await
+                .map_err(map_media_err)
+        })
+    }
+
+    fn create_directory<'a>(&'a self, path: &'a str) -> BoxFuture<'a, laravel::Result<()>> {
+        Box::pin(async move {
+            self.inner
+                .create_directory(path)
+                .await
+                .map_err(map_media_err)
+        })
+    }
+
+    fn local_path(&self, path: &str) -> laravel::Result<Option<PathBuf>> {
+        Ok(self.inner.local_path(path))
+    }
+
     fn metadata<'a>(
         &'a self,
         path: &'a str,
@@ -302,6 +371,9 @@ pub fn into_media_disk(disk: Arc<dyn StokeDisk>) -> Arc<dyn MediaDisk> {
 }
 
 fn map_storage_err(err: laravel::Error) -> MediaError {
+    if err.is::<InvalidPath>() {
+        return MediaError::InvalidPath(err.to_string());
+    }
     if let Some(media_err) = err.downcast_ref::<MediaError>() {
         match media_err {
             MediaError::InvalidPath(msg) => return MediaError::InvalidPath(msg.clone()),
@@ -365,6 +437,32 @@ impl MediaDisk for StokeDiskMediaAdapter {
                 .await
                 .map_err(map_storage_err)
         })
+    }
+
+    fn list_directories<'a>(
+        &'a self,
+        dir: &'a str,
+        recursive: bool,
+    ) -> MediaBoxFuture<'a, Result<Vec<String>, MediaError>> {
+        Box::pin(async move {
+            self.inner
+                .list_directories(dir, recursive)
+                .await
+                .map_err(map_storage_err)
+        })
+    }
+
+    fn create_directory<'a>(&'a self, path: &'a str) -> MediaBoxFuture<'a, Result<(), MediaError>> {
+        Box::pin(async move {
+            self.inner
+                .create_directory(path)
+                .await
+                .map_err(map_storage_err)
+        })
+    }
+
+    fn local_path(&self, path: &str) -> Option<PathBuf> {
+        self.inner.local_path(path).ok().flatten()
     }
 
     fn metadata<'a>(

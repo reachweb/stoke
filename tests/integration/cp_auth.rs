@@ -1201,3 +1201,86 @@ async fn logout_accepts_all_devices_flag_in_json_and_form_bodies(
 
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// 10. Interactive CLI Password Prompts (`user:create`) & `console.search` (`user:role`)
+// ---------------------------------------------------------------------------
+
+#[laravel::test(app = cp_auth_app)]
+async fn cli_user_create_secret_password_prompt_and_user_role_console_search(
+    app: Application,
+) -> laravel::Result<()> {
+    // Seed two RBAC roles.
+    let _editor = create!(Role {
+        handle: "editor",
+        title: "Editor",
+        permissions: json!(["entries.view", "entries.edit"]),
+    })
+    .await?;
+    let _author = create!(Role {
+        handle: "author",
+        title: "Author",
+        permissions: json!(["entries.view"]),
+    })
+    .await?;
+
+    // 1. `user:create` without `--password` prompts via masked `console.password` and attaches
+    //    roles chosen via `console.multiselect`.
+    let created_cmd = app
+        .command(
+            "user:create --name \"Prompted Editor\" --email \"prompted@fieldnotes.dev\" --select-roles --json",
+        )
+        .expects_password("Password", "MaskedSecretPass2026!")
+        .expects_multiselect("Assign RBAC roles", ["editor"])
+        .await;
+    created_cmd.assert_successful();
+
+    let created_json: Value = serde_json::from_str(created_cmd.output()).expect("parse user json");
+    let user_id = created_json["id"].as_i64().expect("created user id");
+    assert_eq!(created_json["email"], "prompted@fieldnotes.dev");
+    assert_eq!(created_json["is_super_admin"], false);
+    assert_eq!(created_json["roles"], json!(["editor"]));
+
+    // Verify masked password was hashed and works for CP login immediately.
+    app.post("/cp/login")
+        .form([
+            ("email", "prompted@fieldnotes.dev"),
+            ("password", "MaskedSecretPass2026!"),
+        ])
+        .await
+        .assert_redirect()
+        .assert_authenticated();
+
+    // 2. `user:role` without `--user` or `--role` uses `console.search` + `console.multiselect`
+    //    to locate the user and replace their RBAC roles atomically.
+    let role_cmd = app
+        .command("user:role --json")
+        .expects_search("Select a user", "prompted", user_id)
+        .expects_multiselect("Select RBAC roles", ["author"])
+        .await;
+    role_cmd.assert_successful();
+
+    let role_json: Value = serde_json::from_str(role_cmd.output()).expect("parse user:role json");
+    assert_eq!(role_json["id"], user_id);
+    assert_eq!(role_json["roles"], json!(["author"]));
+
+    let reloaded = User::query()
+        .filter(User::id.eq(user_id))
+        .with(User::roles)
+        .first()
+        .await?
+        .expect("reloaded user");
+    let handles: Vec<&str> = reloaded.roles.iter().map(|r| r.handle.as_str()).collect();
+    assert_eq!(handles, vec!["author"]);
+
+    // Verify `cli.user.role.update` audit log entry was persisted.
+    let audit = AuditLog::query()
+        .filter(AuditLog::action.eq("cli.user.role.update"))
+        .first()
+        .await?
+        .expect("cli.user.role.update audit log");
+    assert_eq!(audit.actor_type, "cli");
+    assert_eq!(audit.outcome, "ok");
+
+    Ok(())
+}

@@ -1,4 +1,5 @@
-//! SSRF-safe, HMAC-SHA256-signed outgoing webhook dispatcher and queue job (`T2.9`).
+//! SSRF-safe, HMAC-SHA256-signed outgoing webhook dispatcher, durable queue jobs, deploy-hook
+//! deduplication (`#[job(unique_for)]`), and `JobProcessed` delivery tracking (`T2.9`, `R7.1` Wave 4).
 //!
 //! ## Security Controls
 //! - **Strict SSRF Protection**: validates URL scheme (`http`/`https` only), rejects embedded
@@ -9,6 +10,9 @@
 //! - **Constant-Time HMAC-SHA256 Signing**: signs `"{timestamp}.{body}"` with the endpoint's
 //!   shared secret (`X-Stoke-Signature-256: sha256=<hex>`), alongside `X-Stoke-Event`,
 //!   `X-Stoke-Delivery` (ULID), and `X-Stoke-Timestamp`.
+//! - **Zero Secret Persistence in Queue Payloads**: queued [`DeliverWebhookJob`] and
+//!   [`DeliverDeployWebhookJob`] store only `endpoint_id` (never the signing secret) and resolve
+//!   the live [`WebhookEndpoint`] from [`WebhookDispatcher`] at execution time.
 //! - **Zero Sensitive Leakage**: webhook payloads contain only safe metadata (`entry_id`,
 //!   `collection`, `site`, `slug`, `status`, public `uri`, `generation`) — never `source_path`
 //!   or draft body content.
@@ -22,6 +26,13 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, KeyInit, Mac};
+use laravel::container::Inject;
+use laravel::context::{self, Context};
+use laravel::event::{self, Dispatcher as EventDispatcher, Event};
+use laravel::model::{create, update};
+use laravel::queue::events::{JobOutcome, JobProcessed};
+use laravel::queue::{Attempt, Job as _, JobId};
+use laravel::time::ToSpan;
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -31,6 +42,8 @@ use stoke_core::schema::EntryStatus;
 use stoke_core::store::{ContentGraph, ContentStore, StoreEvent};
 use tokio::sync::broadcast::error::RecvError;
 use url::{Host, Url};
+
+use crate::models::WebhookDelivery;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -55,8 +68,20 @@ pub const DEFAULT_WEBHOOK_MAX_RETRIES: u32 = 3;
 /// Default base delay for exponential backoff (`base_backoff * 2^attempt`).
 pub const DEFAULT_WEBHOOK_BASE_BACKOFF: Duration = Duration::from_millis(500);
 
-/// Maximum number of concurrent background webhook delivery tasks spawned by [`WebhookDispatcher::spawn_listener`].
+/// Maximum number of concurrent background webhook delivery tasks spawned in standalone mode.
 pub const DEFAULT_MAX_CONCURRENT_WEBHOOK_DELIVERIES: usize = 32;
+
+/// Upper ceiling (in seconds) for deploy-hook coalescing delay, bounded within
+/// [`DeliverDeployWebhookJob`]'s `unique_for = 10.minutes()` lock window.
+pub const MAX_WEBHOOK_COALESCE_SECONDS: u64 = 600;
+
+/// Maximum sanitized error message length persisted to `webhook_deliveries.error_message`.
+const MAX_DELIVERY_ERROR_CHARS: usize = 512;
+
+const CTX_DELIVERY_ID: &str = "stoke_webhook_delivery_id";
+const CTX_ENDPOINT_ID: &str = "stoke_webhook_endpoint_id";
+const CTX_EVENT: &str = "stoke_webhook_event";
+const CTX_HTTP_STATUS: &str = "stoke_webhook_http_status";
 
 // =============================================================================
 // Error Types
@@ -151,6 +176,13 @@ pub struct WebhookEndpoint {
     /// Optional per-endpoint maximum retry count override.
     #[serde(default)]
     pub max_retries: Option<u32>,
+    /// Optional deploy-hook coalescing window in seconds (`1..=600`).
+    ///
+    /// When set to a positive value, matching events dispatch a deduplicated
+    /// [`DeliverDeployWebhookJob`] (`#[job(unique_for = 10.minutes())]`) keyed by endpoint ID and
+    /// delayed by `coalesce_seconds`, collapsing bursts of edits into a single rebuild trigger.
+    #[serde(default)]
+    pub coalesce_seconds: Option<u64>,
 }
 
 impl std::fmt::Debug for WebhookEndpoint {
@@ -163,6 +195,7 @@ impl std::fmt::Debug for WebhookEndpoint {
             .field("enabled", &self.enabled)
             .field("timeout_ms", &self.timeout_ms)
             .field("max_retries", &self.max_retries)
+            .field("coalesce_seconds", &self.coalesce_seconds)
             .finish()
     }
 }
@@ -185,6 +218,14 @@ impl WebhookEndpoint {
             }
             false
         })
+    }
+
+    /// Returns the effective clamped deploy-hook coalesce delay in seconds, if enabled (`> 0`).
+    #[must_use]
+    pub fn effective_coalesce_seconds(&self) -> Option<u64> {
+        self.coalesce_seconds
+            .filter(|&secs| secs > 0)
+            .map(|secs| secs.min(MAX_WEBHOOK_COALESCE_SECONDS))
     }
 }
 
@@ -772,8 +813,54 @@ pub fn map_store_event_to_webhook(
     }
 }
 
+/// Domain event emitted after [`WebhookDispatcher::enqueue_event`] schedules one or more
+/// outgoing webhook deliveries (only constructed and dispatched when
+/// `laravel::event::has_listeners::<WebhookDispatched>()` is `true`).
+#[derive(Debug, Clone, laravel::event::Event)]
+pub struct WebhookDispatched {
+    /// Logical CMS webhook event name (e.g. `"entry.published"`).
+    pub event: String,
+    /// Number of enabled endpoints that matched `event`.
+    pub matched_endpoints: usize,
+    /// Unique ULID delivery IDs allocated for each matched endpoint.
+    pub delivery_ids: Vec<String>,
+}
+
+/// Domain event emitted after `on_webhook_job_processed` persists a `webhook_deliveries` row
+/// (only emitted when `laravel::event::has_listeners::<WebhookDeliveryRecorded>()` is `true`).
+#[derive(Debug, Clone, laravel::event::Event)]
+pub struct WebhookDeliveryRecorded {
+    /// Unique ULID delivery identifier (matches `X-Stoke-Delivery`).
+    pub delivery_id: String,
+    /// Target endpoint ID.
+    pub endpoint_id: String,
+    /// Logical CMS webhook event name.
+    pub event: String,
+    /// Recorded delivery status (`"delivered"`, `"retrying"`, `"failed"`, `"skipped"`).
+    pub status: String,
+    /// HTTP status code received from the webhook target, if any.
+    pub http_status: Option<i32>,
+    /// Attempt number recorded by the queue worker.
+    pub attempts: u32,
+}
+
+/// Summary of a single queued outgoing webhook dispatch returned by [`WebhookDispatcher::enqueue_event`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedWebhookDispatch {
+    /// Target endpoint ID.
+    pub endpoint_id: String,
+    /// Stable ULID delivery ID included in `X-Stoke-Delivery`.
+    pub delivery_id: String,
+    /// Laravel queue [`JobId`], or `None` when coalesced onto `context::on_finish_for` until request end.
+    pub job_id: Option<JobId>,
+    /// `true` when dispatched through the unique deploy-hook job ([`DeliverDeployWebhookJob`]).
+    pub coalesced: bool,
+    /// `true` when deferred to `laravel::context::on_finish_for` at HTTP request completion.
+    pub deferred_to_finish: bool,
+}
+
 /// Outgoing webhook dispatcher enforcing SSRF validation, DNS pinning, HMAC-SHA256 signing,
-/// and exponential backoff retries.
+/// durable queue dispatch, deploy-hook deduplication, and delivery telemetry.
 #[derive(Debug, Clone)]
 pub struct WebhookDispatcher {
     endpoints: Vec<WebhookEndpoint>,
@@ -799,27 +886,45 @@ impl WebhookDispatcher {
         &self.endpoints
     }
 
+    /// Looks up a configured webhook endpoint by its unique ID.
+    #[must_use]
+    pub fn endpoint(&self, id: &str) -> Option<&WebhookEndpoint> {
+        self.endpoints.iter().find(|ep| ep.id == id)
+    }
+
+    /// Returns `true` when at least one configured endpoint is enabled.
+    #[must_use]
+    pub fn has_active_endpoints(&self) -> bool {
+        self.endpoints.iter().any(|ep| ep.enabled)
+    }
+
+    /// Returns `true` when at least one enabled endpoint matches `event`.
+    #[must_use]
+    pub fn has_matching_endpoints(&self, event: &str) -> bool {
+        self.endpoints.iter().any(|ep| ep.matches_event(event))
+    }
+
     /// Returns the dispatcher runtime configuration.
     #[must_use]
     pub const fn config(&self) -> &WebhookDispatcherConfig {
         &self.config
     }
 
-    /// Delivers a single event to `endpoint` with SSRF validation, DNS pinning, HMAC signing,
-    /// and exponential backoff retry on transient network/429/5xx failures.
-    ///
-    /// Never retries SSRF rejections, URL errors, redirects (3xx), or non-429 4xx responses.
-    pub async fn deliver_to_endpoint(
+    /// Performs a single SSRF-validated, DNS-pinned, HMAC-SHA256-signed HTTP POST attempt with a
+    /// caller-supplied `delivery_id` (used by queued jobs so retries keep an identical
+    /// `X-Stoke-Delivery` header).
+    pub async fn deliver_single_attempt(
         &self,
         endpoint: &WebhookEndpoint,
+        delivery_id: &str,
         event: &str,
         data: &Value,
+        attempt_number: u32,
     ) -> Result<DeliveryOutcome, WebhookError> {
-        let delivery_id = ulid::Ulid::generate().to_string();
         let timestamp = Utc::now().timestamp();
         let payload = WebhookPayload {
             event: event.to_owned(),
-            delivery_id: delivery_id.clone(),
+            delivery_id: delivery_id.to_owned(),
             timestamp,
             data: data.clone(),
         };
@@ -831,73 +936,83 @@ impl WebhookDispatcher {
             .timeout_ms
             .map(Duration::from_millis)
             .unwrap_or(self.config.default_timeout);
+
+        // Re-validate and re-resolve before EVERY attempt so DNS rebinding cannot sneak
+        // past validation between queue retries.
+        let target = validate_webhook_url_and_resolve(
+            &endpoint.url,
+            self.config.allow_loopback_for_tests,
+        )
+        .await?;
+
+        let client = build_pinned_client(&target, timeout)?;
+
+        let send_result = client
+            .post(target.url.clone())
+            .header("Content-Type", "application/json")
+            .header(HEADER_WEBHOOK_EVENT, event)
+            .header(HEADER_WEBHOOK_DELIVERY, delivery_id)
+            .header(HEADER_WEBHOOK_TIMESTAMP, timestamp.to_string())
+            .header(HEADER_WEBHOOK_SIGNATURE, &signature)
+            .body(body_bytes)
+            .send()
+            .await;
+
+        match send_result {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                if (200..300).contains(&status) {
+                    return Ok(DeliveryOutcome {
+                        endpoint_id: endpoint.id.clone(),
+                        delivery_id: delivery_id.to_owned(),
+                        event: event.to_owned(),
+                        attempts: attempt_number,
+                        status_code: status,
+                    });
+                }
+
+                Err(WebhookError::DeliveryFailed {
+                    endpoint_id: endpoint.id.clone(),
+                    delivery_id: delivery_id.to_owned(),
+                    attempts: attempt_number,
+                    status_code: Some(status),
+                    message: format!("HTTP {status}"),
+                })
+            }
+            Err(err) => Err(WebhookError::DeliveryFailed {
+                endpoint_id: endpoint.id.clone(),
+                delivery_id: delivery_id.to_owned(),
+                attempts: attempt_number,
+                status_code: None,
+                message: err.to_string(),
+            }),
+        }
+    }
+
+    /// Delivers a single event directly to `endpoint` with SSRF validation, DNS pinning, HMAC
+    /// signing, and exponential backoff retry on transient network/429/5xx failures.
+    ///
+    /// Never retries SSRF rejections, URL errors, redirects (3xx), or non-429 4xx responses.
+    pub async fn deliver_to_endpoint(
+        &self,
+        endpoint: &WebhookEndpoint,
+        event: &str,
+        data: &Value,
+    ) -> Result<DeliveryOutcome, WebhookError> {
+        let delivery_id = ulid::Ulid::generate().to_string();
         let max_retries = endpoint
             .max_retries
             .unwrap_or(self.config.default_max_retries);
 
-        let mut last_status: Option<u16> = None;
-        let mut last_error = String::new();
-
         for attempt in 0..=max_retries {
-            // Re-validate and re-resolve before EVERY attempt so DNS rebinding cannot sneak
-            // past validation between retries.
-            let target = validate_webhook_url_and_resolve(
-                &endpoint.url,
-                self.config.allow_loopback_for_tests,
-            )
-            .await?;
-
-            let client = build_pinned_client(&target, timeout)?;
-
-            let send_result = client
-                .post(target.url.clone())
-                .header("Content-Type", "application/json")
-                .header(HEADER_WEBHOOK_EVENT, event)
-                .header(HEADER_WEBHOOK_DELIVERY, &delivery_id)
-                .header(HEADER_WEBHOOK_TIMESTAMP, timestamp.to_string())
-                .header(HEADER_WEBHOOK_SIGNATURE, &signature)
-                .body(body_bytes.clone())
-                .send()
-                .await;
-
-            match send_result {
-                Ok(resp) => {
-                    let status = resp.status().as_u16();
-                    if (200..300).contains(&status) {
-                        return Ok(DeliveryOutcome {
-                            endpoint_id: endpoint.id.clone(),
-                            delivery_id,
-                            event: event.to_owned(),
-                            attempts: attempt + 1,
-                            status_code: status,
-                        });
-                    }
-
-                    last_status = Some(status);
-                    last_error = format!("HTTP {status}");
-
-                    let retryable = status == 429 || status >= 500;
-                    if !retryable || attempt >= max_retries {
-                        return Err(WebhookError::DeliveryFailed {
-                            endpoint_id: endpoint.id.clone(),
-                            delivery_id,
-                            attempts: attempt + 1,
-                            status_code: last_status,
-                            message: last_error,
-                        });
-                    }
-                }
+            match self
+                .deliver_single_attempt(endpoint, &delivery_id, event, data, attempt + 1)
+                .await
+            {
+                Ok(outcome) => return Ok(outcome),
                 Err(err) => {
-                    last_status = None;
-                    last_error = err.to_string();
-                    if attempt >= max_retries {
-                        return Err(WebhookError::DeliveryFailed {
-                            endpoint_id: endpoint.id.clone(),
-                            delivery_id,
-                            attempts: attempt + 1,
-                            status_code: None,
-                            message: last_error,
-                        });
+                    if !is_retryable_webhook_error(&err) || attempt >= max_retries {
+                        return Err(err);
                     }
                 }
             }
@@ -913,12 +1028,126 @@ impl WebhookDispatcher {
             endpoint_id: endpoint.id.clone(),
             delivery_id,
             attempts: max_retries + 1,
-            status_code: last_status,
-            message: last_error,
+            status_code: None,
+            message: "webhook retry budget exhausted".to_owned(),
         })
     }
 
-    /// Dispatches `event` with `data` concurrently to every enabled matching endpoint.
+    /// Enqueues durable Laravel Rust jobs for every enabled endpoint subscribed to `event`.
+    ///
+    /// - Skips all work immediately when zero endpoints match and no [`WebhookDispatched`]
+    ///   listeners are registered (`laravel::event::has_listeners`).
+    /// - Endpoints with `coalesce_seconds > 0` dispatch [`DeliverDeployWebhookJob`]
+    ///   (`#[job(unique_for = 10.minutes())]`, keyed by endpoint ID) delayed by
+    ///   `coalesce_seconds`. Inside an HTTP request context, repeated triggers for the same deploy
+    ///   endpoint within one request coalesce cleanly via `laravel::context::on_finish_for` so the
+    ///   final payload flushes once at request completion.
+    /// - Standard endpoints dispatch [`DeliverWebhookJob`] directly to the `webhooks` queue.
+    pub async fn enqueue_event(
+        &self,
+        event: &str,
+        data: Value,
+    ) -> laravel::Result<Vec<QueuedWebhookDispatch>> {
+        let has_dispatched_listeners = event::has_listeners::<WebhookDispatched>();
+        let matching: Vec<&WebhookEndpoint> = self
+            .endpoints
+            .iter()
+            .filter(|ep| ep.matches_event(event))
+            .collect();
+
+        if matching.is_empty() && !has_dispatched_listeners {
+            return Ok(Vec::new());
+        }
+
+        let in_http_request = Context::current().is_some_and(|ctx| ctx.is_request());
+        let mut dispatched = Vec::with_capacity(matching.len());
+        let mut delivery_ids = Vec::with_capacity(matching.len());
+
+        for endpoint in matching {
+            let delivery_id = ulid::Ulid::generate().to_string();
+            delivery_ids.push(delivery_id.clone());
+
+            if let Some(coalesce_secs) = endpoint.effective_coalesce_seconds() {
+                let delay_secs = i64::try_from(coalesce_secs).unwrap_or(600);
+                let job = DeliverDeployWebhookJob {
+                    delivery_id: delivery_id.clone(),
+                    endpoint_id: endpoint.id.clone(),
+                    event: event.to_owned(),
+                    data: data.clone(),
+                };
+
+                if in_http_request {
+                    let finish_key = format!("stoke:webhook:deploy:{}", endpoint.id);
+                    context::on_finish_for(&finish_key, move || async move {
+                        job.dispatch().delay(delay_secs.seconds()).await?;
+                        Ok(())
+                    });
+                    dispatched.push(QueuedWebhookDispatch {
+                        endpoint_id: endpoint.id.clone(),
+                        delivery_id,
+                        job_id: None,
+                        coalesced: true,
+                        deferred_to_finish: true,
+                    });
+                } else {
+                    let job_id = job.dispatch().delay(delay_secs.seconds()).await?;
+                    dispatched.push(QueuedWebhookDispatch {
+                        endpoint_id: endpoint.id.clone(),
+                        delivery_id,
+                        job_id: Some(job_id),
+                        coalesced: true,
+                        deferred_to_finish: false,
+                    });
+                }
+            } else {
+                let job = DeliverWebhookJob {
+                    delivery_id: delivery_id.clone(),
+                    endpoint_id: endpoint.id.clone(),
+                    event: event.to_owned(),
+                    data: data.clone(),
+                };
+                let job_id = job.dispatch().await?;
+                dispatched.push(QueuedWebhookDispatch {
+                    endpoint_id: endpoint.id.clone(),
+                    delivery_id,
+                    job_id: Some(job_id),
+                    coalesced: false,
+                    deferred_to_finish: false,
+                });
+            }
+        }
+
+        if has_dispatched_listeners {
+            event::dispatch(WebhookDispatched {
+                event: event.to_owned(),
+                matched_endpoints: dispatched.len(),
+                delivery_ids,
+            })
+            .await?;
+        }
+
+        Ok(dispatched)
+    }
+
+    /// Maps a [`StoreEvent`] using `store.load()` and enqueues durable webhook jobs.
+    ///
+    /// Returns immediately without loading the graph or building JSON payloads when no endpoints
+    /// are enabled and no [`WebhookDispatched`] listeners are registered.
+    pub async fn enqueue_store_event(
+        &self,
+        event: &StoreEvent,
+        store: &ContentStore,
+    ) -> laravel::Result<Vec<QueuedWebhookDispatch>> {
+        if !self.has_active_endpoints() && !event::has_listeners::<WebhookDispatched>() {
+            return Ok(Vec::new());
+        }
+        let graph = store.load();
+        let (event_name, data) = map_store_event_to_webhook(event, &graph, Utc::now());
+        self.enqueue_event(&event_name, data).await
+    }
+
+    /// Dispatches `event` with `data` directly (in-process, outside Laravel's queue) to every
+    /// enabled matching endpoint. Retained for standalone/non-Laravel test utilities.
     pub async fn dispatch_event(
         &self,
         event: &str,
@@ -955,23 +1184,80 @@ impl WebhookDispatcher {
         results
     }
 
-    /// Maps a [`StoreEvent`] using `store.load()` and dispatches to all subscribed endpoints.
+    /// Maps a [`StoreEvent`] using `store.load()` and dispatches directly in-process.
     pub async fn dispatch_store_event(
         &self,
         event: &StoreEvent,
         store: &ContentStore,
     ) -> Vec<Result<DeliveryOutcome, WebhookError>> {
+        if !self.has_active_endpoints() {
+            return Vec::new();
+        }
         let graph = store.load();
         let (event_name, data) = map_store_event_to_webhook(event, &graph, Utc::now());
         self.dispatch_event(&event_name, data).await
     }
 
-    /// Spawns a background Tokio task subscribing to [`ContentStore::subscribe`] and dispatching
-    /// outgoing webhooks asynchronously for every matching [`StoreEvent`] with bounded concurrency.
+    /// Spawns a context-bound background listener subscribing to [`ContentStore::subscribe`] and
+    /// enqueuing durable [`DeliverWebhookJob`] / [`DeliverDeployWebhookJob`] jobs onto Laravel's
+    /// queue for every matching [`StoreEvent`].
+    ///
+    /// Must be called inside a booted Laravel Rust context (e.g. `ServiceProvider::boot`).
+    pub fn spawn_queued_listener(
+        dispatcher: Arc<Self>,
+        store: Arc<ContentStore>,
+    ) -> tokio::task::JoinHandle<()> {
+        let mut rx = store.subscribe();
+        let store_weak = Arc::downgrade(&store);
+        drop(store);
+        laravel::task::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(event) => {
+                        let Some(st) = store_weak.upgrade() else {
+                            break;
+                        };
+                        match dispatcher.enqueue_store_event(&event, &st).await {
+                            Ok(dispatches) if !dispatches.is_empty() => {
+                                tracing::debug!(
+                                    count = dispatches.len(),
+                                    "queued outgoing webhook job(s)"
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "failed to enqueue outgoing webhook job"
+                                );
+                            }
+                        }
+                    }
+                    Err(RecvError::Lagged(skipped)) => {
+                        tracing::warn!(
+                            skipped,
+                            "webhook queue listener lagged behind StoreEvent broadcast channel"
+                        );
+                    }
+                    Err(RecvError::Closed) => break,
+                }
+            }
+        })
+    }
+
+    /// Spawns a background listener subscribing to [`ContentStore::subscribe`].
+    ///
+    /// Inside a booted Laravel Rust context, delegates to [`Self::spawn_queued_listener`] so
+    /// deliveries run through durable queue jobs. Outside an application context (standalone
+    /// unit/integration fixtures), falls back to bounded direct delivery.
     pub fn spawn_listener(
         dispatcher: Arc<Self>,
         store: Arc<ContentStore>,
     ) -> tokio::task::JoinHandle<()> {
+        if Context::current().is_some() {
+            return Self::spawn_queued_listener(dispatcher, store);
+        }
+
         let mut rx = store.subscribe();
         let store_weak = Arc::downgrade(&store);
         drop(store);
@@ -1023,6 +1309,41 @@ impl WebhookDispatcher {
     }
 }
 
+fn is_retryable_webhook_error(err: &WebhookError) -> bool {
+    match err {
+        WebhookError::DnsResolution(_) => true,
+        WebhookError::DeliveryFailed {
+            status_code: Some(status),
+            ..
+        } => *status == 429 || *status >= 500,
+        WebhookError::DeliveryFailed {
+            status_code: None, ..
+        } => true,
+        WebhookError::Config(_)
+        | WebhookError::InvalidUrl(_)
+        | WebhookError::SsrfBlocked { .. }
+        | WebhookError::Client(_) => false,
+    }
+}
+
+fn sanitize_delivery_error(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| match c {
+            '\r' | '\n' | '\t' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    cleaned
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(MAX_DELIVERY_ERROR_CHARS)
+        .collect()
+}
+
 fn build_pinned_client(
     target: &ValidatedWebhookTarget,
     timeout: Duration,
@@ -1046,38 +1367,287 @@ fn build_pinned_client(
 }
 
 // =============================================================================
-// Laravel Rust Queue Job (`DeliverWebhookJob`)
+// Laravel Rust Queue Jobs (`DeliverWebhookJob`, `DeliverDeployWebhookJob`) &
+// `JobProcessed` Delivery Telemetry Listener
 // =============================================================================
 
-/// Queueable Laravel Rust job for asynchronous webhook delivery through configured queue workers.
+/// Queueable Laravel Rust job for asynchronous outgoing webhook delivery through configured queue
+/// workers. Stores only `endpoint_id` (never the HMAC secret) and resolves the live endpoint from
+/// [`WebhookDispatcher`] at execution time.
 #[derive(Debug, Clone, laravel::queue::Queueable)]
 pub struct DeliverWebhookJob {
-    /// Target endpoint definition.
-    pub endpoint: WebhookEndpoint,
+    /// Stable ULID delivery ID (`X-Stoke-Delivery`) preserved across retries.
+    pub delivery_id: String,
+    /// Target endpoint ID resolved from [`WebhookDispatcher`].
+    pub endpoint_id: String,
     /// Event name (e.g. `"entry.published"`).
     pub event: String,
     /// Non-sensitive JSON metadata payload.
     pub data: Value,
 }
 
-#[laravel::queue::job(queue = "webhooks", tries = 3)]
 impl DeliverWebhookJob {
-    async fn handle(self) -> laravel::Result<()> {
-        let mut cfg = laravel::resolve::<WebhookDispatcher>()
-            .await
-            .map(|d| d.config().clone())
-            .unwrap_or_default();
-        // Queue worker owns job retries (`tries = 3`); avoid multiplicative in-job retry loops.
-        cfg.default_max_retries = 0;
-        let dispatcher = WebhookDispatcher::new(Vec::new(), cfg);
-        let mut single_attempt_endpoint = self.endpoint;
-        single_attempt_endpoint.max_retries = Some(0);
+    /// Constructs a new [`DeliverWebhookJob`] with a freshly generated ULID `delivery_id`.
+    #[must_use]
+    pub fn new(endpoint_id: impl Into<String>, event: impl Into<String>, data: Value) -> Self {
+        Self {
+            delivery_id: ulid::Ulid::generate().to_string(),
+            endpoint_id: endpoint_id.into(),
+            event: event.into(),
+            data,
+        }
+    }
+}
 
-        dispatcher
-            .deliver_to_endpoint(&single_attempt_endpoint, &self.event, &self.data)
-            .await
-            .map(|_| ())
-            .map_err(|err| std::io::Error::other(err.to_string()).into())
+#[laravel::queue::job(queue = "webhooks", tries = 3, backoff = [5.seconds(), 30.seconds(), 120.seconds()])]
+impl DeliverWebhookJob {
+    async fn handle(
+        self,
+        dispatcher: Inject<WebhookDispatcher>,
+        attempt: &Attempt,
+    ) -> laravel::Result<()> {
+        execute_queued_webhook_delivery(
+            self.delivery_id,
+            self.endpoint_id,
+            self.event,
+            self.data,
+            &dispatcher,
+            attempt,
+        )
+        .await
+    }
+}
+
+/// Deduplicated queueable job for deploy / static-rebuild webhooks (`coalesce_seconds > 0`).
+///
+/// Keyed by [`Self::unique_id`] (`endpoint_id`) with `unique_for = 10.minutes()`, collapsing
+/// bursts of content saves or MCP batch writes into a single queued rebuild trigger per endpoint.
+#[derive(Debug, Clone, laravel::queue::Queueable)]
+pub struct DeliverDeployWebhookJob {
+    /// Stable ULID delivery ID (`X-Stoke-Delivery`) preserved across retries.
+    pub delivery_id: String,
+    /// Target deploy-hook endpoint ID (also used as the job's `unique_id`).
+    pub endpoint_id: String,
+    /// Event name that initiated the coalesced deploy trigger.
+    pub event: String,
+    /// Non-sensitive JSON metadata payload.
+    pub data: Value,
+}
+
+impl DeliverDeployWebhookJob {
+    /// Constructs a new [`DeliverDeployWebhookJob`] with a freshly generated ULID `delivery_id`.
+    #[must_use]
+    pub fn new(endpoint_id: impl Into<String>, event: impl Into<String>, data: Value) -> Self {
+        Self {
+            delivery_id: ulid::Ulid::generate().to_string(),
+            endpoint_id: endpoint_id.into(),
+            event: event.into(),
+            data,
+        }
+    }
+}
+
+#[laravel::queue::job(
+    queue = "webhooks",
+    tries = 3,
+    backoff = [5.seconds(), 30.seconds(), 120.seconds()],
+    unique_for = 10.minutes()
+)]
+impl DeliverDeployWebhookJob {
+    fn unique_id(&self) -> &str {
+        &self.endpoint_id
+    }
+
+    async fn handle(
+        self,
+        dispatcher: Inject<WebhookDispatcher>,
+        attempt: &Attempt,
+    ) -> laravel::Result<()> {
+        execute_queued_webhook_delivery(
+            self.delivery_id,
+            self.endpoint_id,
+            self.event,
+            self.data,
+            &dispatcher,
+            attempt,
+        )
+        .await
+    }
+}
+
+async fn execute_queued_webhook_delivery(
+    delivery_id: String,
+    endpoint_id: String,
+    event: String,
+    data: Value,
+    dispatcher: &WebhookDispatcher,
+    attempt: &Attempt,
+) -> laravel::Result<()> {
+    // Populate job context so the `JobProcessed` listener receives delivery correlation metadata
+    // regardless of whether this attempt succeeds, retries, skips, or fails permanently.
+    context::add(CTX_DELIVERY_ID, delivery_id.clone());
+    context::add(CTX_ENDPOINT_ID, endpoint_id.clone());
+    context::add(CTX_EVENT, event.clone());
+
+    let Some(endpoint) = dispatcher.endpoint(&endpoint_id) else {
+        tracing::info!(
+            endpoint_id = %endpoint_id,
+            delivery_id = %delivery_id,
+            "skipping queued webhook job because endpoint no longer exists in configuration"
+        );
+        attempt.delete();
+        return Ok(());
+    };
+
+    if !endpoint.enabled {
+        tracing::info!(
+            endpoint_id = %endpoint_id,
+            delivery_id = %delivery_id,
+            "skipping queued webhook job because endpoint is disabled"
+        );
+        attempt.delete();
+        return Ok(());
+    }
+
+    match dispatcher
+        .deliver_single_attempt(endpoint, &delivery_id, &event, &data, attempt.number())
+        .await
+    {
+        Ok(outcome) => {
+            context::add(CTX_HTTP_STATUS, i32::from(outcome.status_code));
+            tracing::debug!(
+                endpoint_id = %outcome.endpoint_id,
+                delivery_id = %outcome.delivery_id,
+                event = %outcome.event,
+                attempt = outcome.attempts,
+                status = outcome.status_code,
+                "queued webhook delivered"
+            );
+            Ok(())
+        }
+        Err(err) => {
+            if let WebhookError::DeliveryFailed {
+                status_code: Some(code),
+                ..
+            } = &err
+            {
+                context::add(CTX_HTTP_STATUS, i32::from(*code));
+            }
+            let sanitized = sanitize_delivery_error(&err.to_string());
+            let retry_budget_exhausted = endpoint
+                .max_retries
+                .is_some_and(|max| attempt.number() > max);
+
+            if !is_retryable_webhook_error(&err) || retry_budget_exhausted {
+                attempt.fail(std::io::Error::other(sanitized));
+                return Ok(());
+            }
+
+            Err(std::io::Error::other(sanitized).into())
+        }
+    }
+}
+
+/// Registers the [`JobProcessed`] listener that persists delivery telemetry for
+/// [`DeliverWebhookJob`] and [`DeliverDeployWebhookJob`] into `webhook_deliveries`.
+pub fn register_webhook_job_listeners(events: &mut EventDispatcher) {
+    events.listen(on_webhook_job_processed);
+}
+
+fn is_webhook_job_name(name: &str) -> bool {
+    name == DeliverWebhookJob::NAME || name == DeliverDeployWebhookJob::NAME
+}
+
+async fn on_webhook_job_processed(event: Event<JobProcessed>) {
+    if !is_webhook_job_name(&event.job.name) {
+        return;
+    }
+
+    let job_id_str = event.job.id.to_string();
+    let delivery_id = context::get::<String>(CTX_DELIVERY_ID)
+        .unwrap_or_else(|| format!("job:{job_id_str}"));
+    let endpoint_id = context::get::<String>(CTX_ENDPOINT_ID)
+        .unwrap_or_else(|| "unknown".to_owned());
+    let event_name = context::get::<String>(CTX_EVENT)
+        .unwrap_or_else(|| "unknown".to_owned());
+    let http_status = context::get::<i32>(CTX_HTTP_STATUS);
+
+    let (status, is_terminal) = match event.outcome {
+        JobOutcome::Succeeded => ("delivered", true),
+        JobOutcome::Retrying | JobOutcome::Released => ("retrying", false),
+        JobOutcome::Deleted | JobOutcome::Debounced | JobOutcome::MissingModels => ("skipped", true),
+        JobOutcome::Failed => ("failed", true),
+        _ => ("failed", true),
+    };
+
+    let attempts = i32::try_from(event.job.attempt).unwrap_or(i32::MAX);
+    let duration_ms = i64::try_from(Duration::from(event.duration).as_millis()).ok();
+    let error_message = event
+        .error
+        .as_ref()
+        .map(|err| sanitize_delivery_error(&err.to_string()));
+    let now = laravel::now().timestamp();
+    let completed_at = is_terminal.then_some(now);
+
+    let persisted = async {
+        if let Some(mut existing) = WebhookDelivery::query()
+            .filter(WebhookDelivery::delivery_id.eq(&delivery_id))
+            .first()
+            .await?
+        {
+            update!(existing {
+                job_id: Some(job_id_str.clone()),
+                endpoint_id: endpoint_id.clone(),
+                event: event_name.clone(),
+                status: status,
+                http_status: http_status,
+                attempts: attempts,
+                duration_ms: duration_ms,
+                error_message: error_message.clone(),
+                completed_at: completed_at,
+            })
+            .await?;
+        } else {
+            create!(WebhookDelivery {
+                delivery_id: delivery_id.clone(),
+                job_id: Some(job_id_str.clone()),
+                endpoint_id: endpoint_id.clone(),
+                event: event_name.clone(),
+                status: status,
+                http_status: http_status,
+                attempts: attempts,
+                duration_ms: duration_ms,
+                error_message: error_message.clone(),
+                dispatched_at: now,
+                completed_at: completed_at,
+            })
+            .await?;
+        }
+        Ok::<_, laravel::Error>(())
+    }
+    .await;
+
+    if let Err(err) = persisted {
+        tracing::warn!(
+            target: "stoke::webhooks",
+            delivery_id = %delivery_id,
+            endpoint_id = %endpoint_id,
+            error = %err,
+            "failed to persist webhook delivery telemetry row"
+        );
+        return;
+    }
+
+    if event::has_listeners::<WebhookDeliveryRecorded>() {
+        let _ = event::dispatch(WebhookDeliveryRecorded {
+            delivery_id,
+            endpoint_id,
+            event: event_name,
+            status: status.to_owned(),
+            http_status,
+            attempts: event.job.attempt,
+        })
+        .await;
     }
 }
 
@@ -1246,7 +1816,7 @@ endpoints:
     }
 
     #[test]
-    fn webhook_endpoint_debug_redacts_secret() {
+    fn webhook_endpoint_debug_redacts_secret_and_clamps_coalesce_seconds() {
         let ep = WebhookEndpoint {
             id: "prod".to_owned(),
             url: "https://hooks.example.com/deploy".to_owned(),
@@ -1255,6 +1825,7 @@ endpoints:
             enabled: true,
             timeout_ms: None,
             max_retries: None,
+            coalesce_seconds: Some(900),
         };
         let rendered = format!("{ep:?}");
         assert!(
@@ -1262,5 +1833,19 @@ endpoints:
             "Debug output leaked webhook secret: {rendered}"
         );
         assert!(rendered.contains("[REDACTED]"));
+        assert_eq!(ep.effective_coalesce_seconds(), Some(MAX_WEBHOOK_COALESCE_SECONDS));
+
+        let mut zero_ep = ep.clone();
+        zero_ep.coalesce_seconds = Some(0);
+        assert_eq!(zero_ep.effective_coalesce_seconds(), None);
+    }
+
+    #[test]
+    fn sanitize_delivery_error_strips_controls_and_bounds_length() {
+        let dirty = "HTTP 503\r\nInjected:\tLine\0End";
+        assert_eq!(sanitize_delivery_error(dirty), "HTTP 503 Injected: Line End");
+
+        let huge = "x".repeat(1024);
+        assert_eq!(sanitize_delivery_error(&huge).chars().count(), MAX_DELIVERY_ERROR_CHARS);
     }
 }

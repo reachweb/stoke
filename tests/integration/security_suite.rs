@@ -1359,6 +1359,7 @@ async fn tm14_webhook_ssrf_blocks_private_cidrs_ipv6_schemes_creds_and_redirects
         enabled: true,
         timeout_ms: Some(2000),
         max_retries: Some(2),
+        coalesce_seconds: None,
     };
 
     let err = dispatcher

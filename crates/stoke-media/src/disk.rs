@@ -21,7 +21,6 @@ use stoke_core::fs::{SafePath, SafePathError, atomic_write_bytes};
 use stoke_core::store::ContentGraph;
 use thiserror::Error;
 use tokio::sync::Mutex;
-use tokio::task::JoinSet;
 use tracing::warn;
 
 use crate::metadata::{
@@ -182,6 +181,26 @@ pub trait MediaDisk: Send + Sync {
         dir: &'a str,
         recursive: bool,
     ) -> BoxFuture<'a, Result<Vec<String>, MediaError>>;
+
+    /// List relative subdirectory paths under `dir` (pass `""` for the disk root).
+    fn list_directories<'a>(
+        &'a self,
+        _dir: &'a str,
+        _recursive: bool,
+    ) -> BoxFuture<'a, Result<Vec<String>, MediaError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Create a directory (or S3 folder prefix marker) at relative `path`.
+    fn create_directory<'a>(&'a self, _path: &'a str) -> BoxFuture<'a, Result<(), MediaError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Optional local host filesystem path for `path` (`""` for disk root), returning `None` for
+    /// remote object stores such as S3. Use strictly as an optional local optimization.
+    fn local_path(&self, _path: &str) -> Option<PathBuf> {
+        None
+    }
 
     /// Inspect object metadata at `path`, returning `Ok(None)` if missing.
     fn metadata<'a>(
@@ -389,6 +408,73 @@ impl MediaDisk for LocalMediaDisk {
         })
     }
 
+    fn list_directories<'a>(
+        &'a self,
+        dir: &'a str,
+        recursive: bool,
+    ) -> BoxFuture<'a, Result<Vec<String>, MediaError>> {
+        let root = self.root.clone();
+        let dir = dir.to_owned();
+        Box::pin(async move {
+            run_blocking(move || {
+                let (prefix, start_dir) = if dir.is_empty() {
+                    let canonical_root = match fs::canonicalize(&root) {
+                        Ok(canon) => canon,
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                            return Ok(Vec::new());
+                        }
+                        Err(err) => return Err(err.into()),
+                    };
+                    if !canonical_root.is_dir() {
+                        return Err(MediaError::Storage(format!(
+                            "storage root `{}` is not a directory",
+                            canonical_root.display()
+                        )));
+                    }
+                    (String::new(), canonical_root)
+                } else {
+                    let Some(safe) = resolve_if_root_exists(&root, &dir)? else {
+                        return Ok(Vec::new());
+                    };
+                    let prefix = relative_slash_path(safe.relative())?;
+                    (prefix, safe.into_path_buf())
+                };
+
+                let mut results = Vec::new();
+                collect_directories(&start_dir, &prefix, recursive, 0, &mut results)?;
+                results.sort();
+                Ok(results)
+            })
+            .await
+        })
+    }
+
+    fn create_directory<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), MediaError>> {
+        let root = self.root.clone();
+        let path = path.to_owned();
+        Box::pin(async move {
+            run_blocking(move || {
+                validate_storage_segments(&path)?;
+                fs::create_dir_all(&root)?;
+                let safe = SafePath::resolve(&root, &path).map_err(map_safe_path_error)?;
+                ensure_no_reserved_temp_segments(safe.relative(), &path)?;
+                fs::create_dir_all(safe.as_path())?;
+                Ok(())
+            })
+            .await
+        })
+    }
+
+    fn local_path(&self, path: &str) -> Option<PathBuf> {
+        if path.is_empty() {
+            return Some(self.root.clone());
+        }
+        resolve_if_root_exists(&self.root, path)
+            .ok()
+            .flatten()
+            .map(SafePath::into_path_buf)
+    }
+
     fn metadata<'a>(
         &'a self,
         path: &'a str,
@@ -586,6 +672,61 @@ fn collect_files(
             }
         } else if file_type.is_file() {
             out.push(relative);
+        }
+    }
+
+    Ok(())
+}
+
+fn collect_directories(
+    dir: &Path,
+    prefix: &str,
+    recursive: bool,
+    depth: usize,
+    out: &mut Vec<String>,
+) -> Result<(), MediaError> {
+    if depth > MAX_DIR_DEPTH {
+        return Err(MediaError::Storage(format!(
+            "storage directory depth exceeds maximum of {MAX_DIR_DEPTH}"
+        )));
+    }
+
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        if !file_type.is_dir() || file_type.is_symlink() {
+            continue;
+        }
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name.starts_with('.') || is_reserved_temp_name(&name) {
+            continue;
+        }
+
+        let relative = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        out.push(relative.clone());
+
+        if recursive {
+            collect_directories(&entry.path(), &relative, true, depth + 1, out)?;
         }
     }
 
@@ -866,17 +1007,21 @@ impl MediaService {
             return Ok(Vec::new());
         }
 
-        let mut join_set: JoinSet<Result<(usize, AssetItem), MediaError>> = JoinSet::new();
+        // Poll up to `MAX_LIST_CONCURRENCY` futures concurrently within the calling task
+        // (never `tokio::spawn` / `JoinSet::spawn`) so caller task-locals such as
+        // `laravel::context::Context` and tracing spans remain active for `LaravelStorageDisk` / S3.
+        let mut in_flight: Vec<BoxFuture<'_, Result<(usize, AssetItem), MediaError>>> =
+            Vec::with_capacity(MAX_LIST_CONCURRENCY);
         let mut results: Vec<Option<AssetItem>> = vec![None; files.len()];
         let mut next_idx = 0usize;
 
-        while next_idx < files.len() || !join_set.is_empty() {
-            while next_idx < files.len() && join_set.len() < MAX_LIST_CONCURRENCY {
+        while next_idx < files.len() || !in_flight.is_empty() {
+            while next_idx < files.len() && in_flight.len() < MAX_LIST_CONCURRENCY {
                 let idx = next_idx;
                 let path = files[idx].clone();
                 let disk = Arc::clone(&self.disk);
                 let disk_name = self.disk_name.clone();
-                join_set.spawn(async move {
+                in_flight.push(Box::pin(async move {
                     let meta = match load_meta_from_disk(disk.as_ref(), &path).await {
                         Ok(meta) => meta,
                         Err(err) => {
@@ -898,15 +1043,21 @@ impl MediaService {
                             meta,
                         },
                     ))
-                });
+                }));
                 next_idx += 1;
             }
 
-            if let Some(joined) = join_set.join_next().await {
-                let (idx, item) = joined
-                    .map_err(|err| MediaError::Storage(format!("list_folder task failed: {err}")))??;
-                results[idx] = Some(item);
-            }
+            let (idx, item) = std::future::poll_fn(|cx| {
+                for i in 0..in_flight.len() {
+                    if let std::task::Poll::Ready(res) = in_flight[i].as_mut().poll(cx) {
+                        drop(in_flight.swap_remove(i));
+                        return std::task::Poll::Ready(res);
+                    }
+                }
+                std::task::Poll::Pending
+            })
+            .await?;
+            results[idx] = Some(item);
         }
 
         Ok(results.into_iter().flatten().collect())

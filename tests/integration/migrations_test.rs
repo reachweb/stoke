@@ -44,6 +44,7 @@ async fn all_migrations_execute_cleanly_on_sqlite(_app: Application) -> laravel:
         "entry_schedules",
         "entry_localization_field_states",
         "content_fts",
+        "webhook_deliveries",
     ];
 
     for table in expected_tables {
@@ -124,6 +125,10 @@ async fn all_migrations_execute_cleanly_on_sqlite(_app: Application) -> laravel:
         "entry_localization_field_states_origin_entry_id_is_outdated_index",
         "entry_localization_field_states_entry_id_is_outdated_index",
         "entry_localization_field_states_collection_site_index",
+        "webhook_deliveries_job_id_index",
+        "webhook_deliveries_endpoint_id_index",
+        "webhook_deliveries_status_index",
+        "webhook_deliveries_created_at_index",
     ] {
         assert!(
             index_names.iter().any(|name| name == expected_index),
@@ -736,6 +741,151 @@ async fn sqlite_fts5_insert_match_and_bm25_query(_app: Application) -> laravel::
     .await?;
     assert_eq!(stemmed.len(), 1);
     assert_eq!(stemmed[0].title, "Building Flat-File CMS Engines in Rust");
+
+    Ok(())
+}
+
+#[laravel::test(app = db_test_app)]
+async fn maintenance_prune_uses_chunk_by_id_is_scheduled_daily_and_search_reindex_syncs_fts(
+    app: Application,
+) -> laravel::Result<()> {
+    use app::console::{MaintenancePruneReport, SearchReindexReport};
+    use app::models::{DraftAutosave, WebhookDelivery};
+    use laravel::time::Dates as _;
+
+    // 1. Verify `with_schedule` registers daily `maintenance:prune` in `schedule:list`.
+    app.command("schedule:list")
+        .await
+        .assert_successful()
+        .assert_output_contains("maintenance:prune");
+
+    // 2. Seed aged and fresh rows across `draft_autosaves`, `webhook_deliveries`, and `audit_logs`.
+    let user = create!(User {
+        name: "Prune Tester",
+        email: "prune@fieldnotes.dev",
+        password: "StrongPrunePassword2026!",
+        is_super_admin: true,
+    })
+    .await?;
+
+    let old_45d = laravel::now().minus(45.days()).timestamp();
+    let old_120d = laravel::now().minus(120.days()).timestamp();
+    let recent_1d = laravel::now().minus(1.days()).timestamp();
+
+    // 5 expired autosaves (45d old) + 2 recent autosaves (1d old).
+    for i in 0..5 {
+        let entry_id = format!("01JPRUNEAUTOOLD0000000000{i}");
+        let ts = old_45d.to_string();
+        let uid = user.id;
+        db::query!(
+            "INSERT INTO draft_autosaves (entry_id, collection, site, user_id, payload_json, content_hash, created_at, updated_at) \
+             VALUES ({entry_id}, 'articles', 'default', {uid}, '{{}}', 'hash', {ts}, {ts})"
+        )
+        .insert()
+        .await?;
+    }
+    for i in 0..2 {
+        let entry_id = format!("01JPRUNEAUTONEW0000000000{i}");
+        let ts = recent_1d.to_string();
+        let uid = user.id;
+        db::query!(
+            "INSERT INTO draft_autosaves (entry_id, collection, site, user_id, payload_json, content_hash, created_at, updated_at) \
+             VALUES ({entry_id}, 'articles', 'default', {uid}, '{{}}', 'hash', {ts}, {ts})"
+        )
+        .insert()
+        .await?;
+    }
+
+    // 4 expired webhook deliveries (45d old) + 1 recent delivery (1d old).
+    for i in 0..4 {
+        let delivery_id = format!("01JPRUNEWHOLD000000000000{i}");
+        let ts = old_45d.to_string();
+        db::query!(
+            "INSERT INTO webhook_deliveries (delivery_id, endpoint_id, event, status, attempts, dispatched_at, created_at, updated_at) \
+             VALUES ({delivery_id}, 'deploy', 'entry.published', 'delivered', 1, {ts}, {ts}, {ts})"
+        )
+        .insert()
+        .await?;
+    }
+    {
+        let ts = recent_1d.to_string();
+        db::query!(
+            "INSERT INTO webhook_deliveries (delivery_id, endpoint_id, event, status, attempts, dispatched_at, created_at, updated_at) \
+             VALUES ('01JPRUNEWHNEW0000000000001', 'deploy', 'entry.published', 'delivered', 1, {ts}, {ts}, {ts})"
+        )
+        .insert()
+        .await?;
+    }
+
+    // 5 aged audit logs (120d old) + 2 recent audit logs (1d old).
+    for i in 0..5 {
+        let ts = old_120d.to_string();
+        let summary = format!("old-audit-{i}");
+        db::query!(
+            "INSERT INTO audit_logs (actor_type, action, diff_summary, outcome, created_at) \
+             VALUES ('system', 'test.old', {summary}, 'ok', {ts})"
+        )
+        .insert()
+        .await?;
+    }
+    for i in 0..2 {
+        let ts = recent_1d.to_string();
+        let summary = format!("new-audit-{i}");
+        db::query!(
+            "INSERT INTO audit_logs (actor_type, action, diff_summary, outcome, created_at) \
+             VALUES ('system', 'test.new', {summary}, 'ok', {ts})"
+        )
+        .insert()
+        .await?;
+    }
+
+    // 3. Dry-run with `--chunk-size 2` scans multiple chunks without deleting anything.
+    let dry_res = app
+        .command(
+            "maintenance:prune --autosaves-days 30 --webhooks-days 30 --audit-days 90 --chunk-size 2 --dry-run --json",
+        )
+        .await;
+    dry_res.assert_successful();
+    let dry_report: MaintenancePruneReport =
+        serde_json::from_str(dry_res.output()).expect("parse dry-run prune json");
+    assert!(dry_report.ok);
+    assert!(dry_report.dry_run);
+    assert_eq!(dry_report.draft_autosaves.rows, 5);
+    assert_eq!(dry_report.draft_autosaves.chunks, 3);
+    assert_eq!(dry_report.webhook_deliveries.rows, 4);
+    assert_eq!(dry_report.webhook_deliveries.chunks, 2);
+    assert_eq!(dry_report.audit_logs.rows, 5);
+    assert_eq!(dry_report.audit_logs.chunks, 3);
+    assert_eq!(DraftAutosave::query().count().await?, 7);
+    assert_eq!(WebhookDelivery::query().count().await?, 5);
+    assert_eq!(AuditLog::query().count().await?, 7);
+
+    // 4. Live prune deletes strictly expired rows across multiple `chunk_by_id` pages and preserves recent rows.
+    let live_res = app
+        .command(
+            "maintenance:prune --autosaves-days 30 --webhooks-days 30 --audit-days 90 --chunk-size 2 --json",
+        )
+        .await;
+    live_res.assert_successful();
+    let live_report: MaintenancePruneReport =
+        serde_json::from_str(live_res.output()).expect("parse live prune json");
+    assert!(live_report.ok);
+    assert!(!live_report.dry_run);
+    assert_eq!(live_report.draft_autosaves.rows, 5);
+    assert_eq!(live_report.webhook_deliveries.rows, 4);
+    assert_eq!(live_report.audit_logs.rows, 5);
+
+    assert_eq!(DraftAutosave::query().count().await?, 2);
+    assert_eq!(WebhookDelivery::query().count().await?, 1);
+    assert_eq!(AuditLog::query().count().await?, 2);
+
+    // 5. Verify isolated `search:reindex` runs cleanly and synchronizes `content_fts`.
+    let reindex_res = app.command("search:reindex --json").await;
+    reindex_res.assert_successful();
+    let reindex_report: SearchReindexReport =
+        serde_json::from_str(reindex_res.output()).expect("parse reindex json");
+    assert!(reindex_report.ok);
+    assert!(reindex_report.sql_fts_synced);
 
     Ok(())
 }

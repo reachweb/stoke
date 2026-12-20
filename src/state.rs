@@ -11,8 +11,7 @@ use chrono::{DateTime, Utc};
 use laravel::config::app::Environment;
 use laravel::config::{Config, Env};
 use sha2::{Digest as _, Sha256};
-use stoke_core::config::{ConfigError, MediaConfig, MediaFit, StokeConfig};
-use stoke_core::fs::SafePath;
+use stoke_core::config::{ConfigError, MediaConfig, MediaFit, StokeConfig, StorageConfig};
 use stoke_core::models::Entry;
 use stoke_core::search::{SearchError, SearchIndex, SqliteFts5Search};
 use stoke_core::store::{ContentStore, StoreError};
@@ -20,8 +19,8 @@ use stoke_git::{GitAuthor, GitService, GitSummary};
 use subtle::ConstantTimeEq;
 use tokio::sync::OnceCell;
 use stoke_media::{
-    DEFAULT_TRANSFORM_QUALITY, ImageTransformer, LocalMediaDisk, MAX_SIDECAR_BYTES, MediaService,
-    OutputFormat, SvgUploadPolicy, TransformParams, parse_sidecar_yaml, preset_url,
+    DEFAULT_TRANSFORM_QUALITY, ImageTransformer, LocalMediaDisk, MAX_SIDECAR_BYTES, MediaDisk,
+    MediaService, OutputFormat, SvgUploadPolicy, TransformParams, parse_sidecar_yaml, preset_url,
     sidecar_path_for, signed_custom_url,
 };
 use stoke_templates::{
@@ -29,6 +28,7 @@ use stoke_templates::{
     TemplateEngineConfig,
 };
 
+use crate::compat::storage::{LaravelStorageDisk, LocalFsDisk, StokeDisk, into_media_disk};
 use crate::http::handlers::media::MediaTransformState;
 use crate::http::middleware::html_cache::StaticHtmlCache;
 use crate::services::preview_store::PreviewStore;
@@ -443,23 +443,51 @@ pub fn resolve_media_signing_key() -> Arc<[u8]> {
 
 /// Decoupled [`MediaUrlResolver`] implementation bridging `stoke-media` HMAC signing and sidecar
 /// metadata lookups into `stoke-templates` without coupling the two crates directly.
-#[derive(Debug, Clone)]
+///
+/// Uses `MediaDisk::local_path` (backed by `laravel::storage::Disk::path` on local/fake disks) as
+/// a zero-overhead local fast path when `Some(path)`, falling back seamlessly to `MediaDisk::get_bytes`
+/// for remote object stores such as S3.
+#[derive(Clone)]
 pub struct SignedMediaUrlResolver {
-    asset_root: PathBuf,
+    disk: Arc<dyn MediaDisk>,
     media_config: Arc<MediaConfig>,
     signing_key: Arc<[u8]>,
 }
 
+impl std::fmt::Debug for SignedMediaUrlResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignedMediaUrlResolver")
+            .field("media_config", &self.media_config)
+            .field("signing_key", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
+}
+
 impl SignedMediaUrlResolver {
-    /// Creates a new [`SignedMediaUrlResolver`].
+    /// Creates a new [`SignedMediaUrlResolver`] backed by a local filesystem `asset_root`.
     #[must_use]
     pub fn new(
         asset_root: impl Into<PathBuf>,
         media_config: Arc<MediaConfig>,
         signing_key: Arc<[u8]>,
     ) -> Self {
+        Self::with_disk(
+            Arc::new(LocalMediaDisk::new(asset_root)),
+            media_config,
+            signing_key,
+        )
+    }
+
+    /// Creates a new [`SignedMediaUrlResolver`] backed by any [`MediaDisk`] (local or S3 via
+    /// [`crate::compat::storage::StokeDiskMediaAdapter`]).
+    #[must_use]
+    pub fn with_disk(
+        disk: Arc<dyn MediaDisk>,
+        media_config: Arc<MediaConfig>,
+        signing_key: Arc<[u8]>,
+    ) -> Self {
         Self {
-            asset_root: asset_root.into(),
+            disk,
             media_config,
             signing_key,
         }
@@ -568,21 +596,14 @@ impl MediaUrlResolver for SignedMediaUrlResolver {
     fn resolve_metadata(&self, asset_path: &str) -> Option<ResolvedImageMeta> {
         let clean = sanitize_asset_rel_path(asset_path)?;
         let sidecar_rel = sidecar_path_for(&clean).ok()?;
-        let resolved = SafePath::resolve(&self.asset_root, &sidecar_rel).ok()?;
 
-        // Read bounded bytes directly from the open file handle (closes metadata-to-read TOCTOU).
-        let file = File::open(resolved.as_path()).ok()?;
-        let meta_fs = file.metadata().ok()?;
-        if !meta_fs.is_file() || meta_fs.len() > MAX_SIDECAR_BYTES as u64 {
-            return None;
-        }
-        let mut buf = Vec::with_capacity(usize::try_from(meta_fs.len()).unwrap_or(0).min(MAX_SIDECAR_BYTES));
-        file.take((MAX_SIDECAR_BYTES + 1) as u64)
-            .read_to_end(&mut buf)
-            .ok()?;
-        if buf.len() > MAX_SIDECAR_BYTES {
-            return None;
-        }
+        // Prefer `Disk::path()` as an optional local fast path when `Some(path)`, falling back
+        // to async `MediaDisk::get_bytes` for remote object stores (S3 / Laravel Cloud).
+        let buf = if let Some(local_path) = self.disk.local_path(&sidecar_rel) {
+            read_bounded_local_file(&local_path, MAX_SIDECAR_BYTES)?
+        } else {
+            read_disk_bytes_sync(&self.disk, &sidecar_rel, MAX_SIDECAR_BYTES as u64)?
+        };
         let raw_yaml = String::from_utf8(buf).ok()?;
         let asset_meta = parse_sidecar_yaml(&raw_yaml).ok()?;
         Some(ResolvedImageMeta {
@@ -598,6 +619,58 @@ impl MediaUrlResolver for SignedMediaUrlResolver {
             .presets
             .get(preset)
             .map(|p| (p.width, p.height))
+    }
+}
+
+fn read_bounded_local_file(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    // Read bounded bytes directly from the open file handle (closes metadata-to-read TOCTOU).
+    let file = File::open(path).ok()?;
+    let meta_fs = file.metadata().ok()?;
+    if !meta_fs.is_file() || meta_fs.len() > max_bytes as u64 {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(usize::try_from(meta_fs.len()).unwrap_or(0).min(max_bytes));
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    (buf.len() <= max_bytes).then_some(buf)
+}
+
+fn read_disk_bytes_sync(
+    disk: &Arc<dyn MediaDisk>,
+    rel_path: &str,
+    max_bytes: u64,
+) -> Option<Vec<u8>> {
+    let disk = Arc::clone(disk);
+    let path = rel_path.to_owned();
+    let ctx = laravel::context::Context::current();
+
+    let run_in_ctx = move || async move {
+        match ctx {
+            Some(c) => c.scope(disk.get_bytes(&path, max_bytes)).await,
+            None => disk.get_bytes(&path, max_bytes).await,
+        }
+    };
+
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| handle.block_on(run_in_ctx()))
+                .ok()
+                .flatten()
+        }
+        _ => std::thread::Builder::new()
+            .name("stoke-media-sidecar-read".to_owned())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .ok()?;
+                rt.block_on(run_in_ctx()).ok().flatten()
+            })
+            .ok()?
+            .join()
+            .ok()
+            .flatten(),
     }
 }
 
@@ -757,20 +830,40 @@ impl AppState {
         let root_dir = root_dir.into();
         let brand_name: Arc<str> = Arc::from(config.brand.name.as_str());
 
-        let asset_root = root_dir.join(&config.storage.asset_root);
         let cache_dir = root_dir.join(&config.storage.image_cache_dir);
-        let url_prefix = config
-            .storage
-            .disks
-            .get(&config.storage.default_disk)
-            .and_then(|d| d.url.clone())
-            .unwrap_or_else(|| "/assets".to_owned());
+        let active_disk_settings = config.storage.disks.get(&config.storage.default_disk);
+        let stoke_disk: Arc<dyn StokeDisk> = if active_disk_settings
+            .is_some_and(|disk| disk.driver != "local")
+        {
+            // Non-local disks (e.g. `driver: s3`) resolve lazily through Laravel's configured
+            // storage manager (`LaravelStorageDisk` -> `StokeDiskMediaAdapter`).
+            Arc::new(LaravelStorageDisk::new(&config.storage.default_disk))
+        } else {
+            let default_asset_root = StorageConfig::default().asset_root;
+            let local_root_rel = active_disk_settings
+                .and_then(|d| d.root.as_deref())
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .filter(|&r| {
+                    config.storage.asset_root == default_asset_root || r != default_asset_root
+                })
+                .unwrap_or(&config.storage.asset_root);
+            let asset_root = if Path::new(local_root_rel).is_absolute() {
+                PathBuf::from(local_root_rel)
+            } else {
+                root_dir.join(local_root_rel)
+            };
+            let url_prefix = active_disk_settings
+                .and_then(|d| d.url.clone())
+                .unwrap_or_else(|| "/assets".to_owned());
+            Arc::new(LocalFsDisk::new(&asset_root).with_url_prefix(url_prefix))
+        };
 
-        let disk = Arc::new(LocalMediaDisk::new(&asset_root).with_url_prefix(url_prefix));
+        let disk = into_media_disk(stoke_disk);
         let media_service = Arc::new(
             MediaService::new(
                 config.storage.default_disk.clone(),
-                disk,
+                Arc::clone(&disk),
                 config.media.clone(),
             )
             .with_svg_policy(SvgUploadPolicy::Sanitize),
@@ -783,8 +876,8 @@ impl AppState {
         let media_transform_state =
             MediaTransformState::new(Arc::clone(&image_transformer), signing_key.as_ref());
 
-        let media_resolver = Arc::new(SignedMediaUrlResolver::new(
-            asset_root,
+        let media_resolver = Arc::new(SignedMediaUrlResolver::with_disk(
+            disk,
             Arc::new(config.media.clone()),
             signing_key,
         ));

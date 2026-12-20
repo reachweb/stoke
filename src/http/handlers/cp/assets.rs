@@ -12,7 +12,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
-use std::fs;
 use std::io;
 use std::path::{Component, Path};
 
@@ -30,14 +29,13 @@ use laravel::session::Session;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use stoke_core::config::MediaFit;
-use stoke_core::fs::SafePath;
 use stoke_core::models::{Entry, NavNode};
 use stoke_core::schema::{AesopNode, EntryStatus, FieldValue};
 use stoke_core::store::ContentGraph;
 use stoke_media::{
     AssetItem, AssetMetaUpdate, DEFAULT_FOCAL_POINT, HARD_MAX_DECODE_PIXELS, MediaError,
     OutputFormat, SIDECAR_DIR_NAME, TransformParams, find_asset_backlinks, mime_matches_allowlist,
-    preset_url, signed_custom_url,
+    normalize_asset_rel_path, preset_url, signed_custom_url,
 };
 
 use crate::compat::inertia::{FieldError, render_cp, to_invalid_input};
@@ -862,28 +860,46 @@ pub(crate) fn build_asset_dto(
     }
 }
 
-/// Scans physical directories under `asset_root` (ignoring `.meta`, hidden dotfiles, and symlinks)
-/// and combines them with asset file paths to produce a deterministic hierarchical folder tree.
-fn build_folder_tree(asset_root: &Path, all_assets: &[AssetItemDto]) -> Vec<AssetFolderDto> {
+/// Combines directories reported by the active [`stoke_media::MediaDisk`] (ignoring `.meta` and
+/// hidden dot-segments) with asset file paths to produce a deterministic hierarchical folder tree
+/// across both local filesystem and S3-compatible storage backends.
+fn build_folder_tree(disk_dirs: &[String], all_assets: &[AssetItemDto]) -> Vec<AssetFolderDto> {
     let mut direct_counts: HashMap<String, usize> = HashMap::new();
     let mut folder_paths: BTreeMap<String, ()> = BTreeMap::new();
 
     for asset in all_assets {
         *direct_counts.entry(asset.folder.clone()).or_insert(0) += 1;
-        if !asset.folder.is_empty() {
-            let mut acc = String::new();
-            for seg in asset.folder.split('/') {
-                if !acc.is_empty() {
-                    acc.push('/');
-                }
-                acc.push_str(seg);
-                folder_paths.insert(acc.clone(), ());
-            }
-        }
+        insert_folder_ancestors(&asset.folder, &mut folder_paths);
     }
 
-    if asset_root.is_dir() {
-        scan_disk_folders(asset_root, "", 0, &mut folder_paths);
+    for dir in disk_dirs {
+        let trimmed = dir.trim().trim_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let segments: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+        if segments.len() > MAX_FOLDER_SCAN_DEPTH
+            || segments
+                .iter()
+                .any(|seg| seg.starts_with('.') || *seg == SIDECAR_DIR_NAME)
+        {
+            continue;
+        }
+        insert_folder_ancestors(&segments.join("/"), &mut folder_paths);
+    }
+
+    fn insert_folder_ancestors(folder: &str, out: &mut BTreeMap<String, ()>) {
+        if folder.is_empty() {
+            return;
+        }
+        let mut acc = String::new();
+        for seg in folder.split('/') {
+            if !acc.is_empty() {
+                acc.push('/');
+            }
+            acc.push_str(seg);
+            out.insert(acc.clone(), ());
+        }
     }
 
     fn build_children(
@@ -916,41 +932,6 @@ fn build_folder_tree(asset_root: &Path, all_assets: &[AssetItemDto]) -> Vec<Asse
     }
 
     build_children("", 0, &folder_paths, &direct_counts)
-}
-
-fn scan_disk_folders(
-    dir: &Path,
-    prefix: &str,
-    depth: usize,
-    out: &mut BTreeMap<String, ()>,
-) {
-    if depth >= MAX_FOLDER_SCAN_DEPTH {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if !ft.is_dir() || ft.is_symlink() {
-            continue;
-        }
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        if name.starts_with('.') || name == SIDECAR_DIR_NAME {
-            continue;
-        }
-        let rel = if prefix.is_empty() {
-            name
-        } else {
-            format!("{prefix}/{name}")
-        };
-        out.insert(rel.clone(), ());
-        scan_disk_folders(&entry.path(), &rel, depth + 1, out);
-    }
 }
 
 fn asset_matches_mime_filter(asset: &AssetItemDto, filter: &str) -> bool {
@@ -1275,8 +1256,13 @@ pub async fn index(
         .map(|item| build_asset_dto(&state, &graph, item, cp_prefix))
         .collect();
 
-    let asset_root = state.root().join(&config.storage.asset_root);
-    let folders = build_folder_tree(&asset_root, &all_assets);
+    let disk_dirs = state
+        .media_service
+        .disk()
+        .list_directories("", true)
+        .await
+        .unwrap_or_default();
+    let folders = build_folder_tree(&disk_dirs, &all_assets);
 
     let total_files = all_assets.len();
     let total_bytes: u64 = all_assets.iter().map(|a| a.size).sum();
@@ -1545,20 +1531,23 @@ pub async fn upload(
         }
 
         let clean = raw_replace.trim_start_matches('/');
-        let asset_root = state.root().join(&config.storage.asset_root);
-        if stoke_media::is_sidecar_path(clean)
-            || stoke_media::sidecar_path_for(clean).is_err()
-            || SafePath::resolve(&asset_root, clean).is_err()
-        {
-            return Ok(json_no_store(
-                StatusCode::BAD_REQUEST,
-                json!({
-                    "error": "invalid_path",
-                    "message": "Invalid target replacement path.",
-                }),
-            ));
+        match normalize_asset_rel_path(clean) {
+            Ok(path)
+                if !stoke_media::is_sidecar_path(&path)
+                    && stoke_media::sidecar_path_for(&path).is_ok() =>
+            {
+                path
+            }
+            _ => {
+                return Ok(json_no_store(
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "error": "invalid_path",
+                        "message": "Invalid target replacement path.",
+                    }),
+                ));
+            }
         }
-        clean.to_owned()
     } else {
         let folder = match sanitize_folder_rel_path(input.folder.as_deref().unwrap_or("")) {
             Ok(f) => f,
@@ -1706,34 +1695,21 @@ pub async fn create_folder(
         format!("{parent}/{name}")
     };
 
-    enum FolderCreateFailure {
-        InvalidPath,
-        Io(io::Error),
-    }
-
-    let asset_root = state.root().join(&config.storage.asset_root);
-    let abs_root = asset_root.clone();
-    let rel_clone = rel_folder.clone();
-    let create_res = tokio::task::spawn_blocking(move || -> Result<(), FolderCreateFailure> {
-        fs::create_dir_all(&abs_root).map_err(FolderCreateFailure::Io)?;
-        let safe = SafePath::resolve(&abs_root, &rel_clone)
-            .map_err(|_| FolderCreateFailure::InvalidPath)?;
-        fs::create_dir_all(safe.as_path()).map_err(FolderCreateFailure::Io)?;
-        Ok(())
-    })
-    .await
-    .map_err(|err| io::Error::other(format!("folder task failed: {err}")))?;
-
-    match create_res {
+    match state
+        .media_service
+        .disk()
+        .create_directory(&rel_folder)
+        .await
+    {
         Ok(()) => {}
-        Err(FolderCreateFailure::InvalidPath) => {
+        Err(MediaError::InvalidPath(_)) => {
             return Err(to_invalid_input(
                 &[FieldError::new("name", "Invalid folder path.")],
                 None,
             )
             .into());
         }
-        Err(FolderCreateFailure::Io(err)) => return Err(err.into()),
+        Err(err) => return Err(err.into()),
     }
 
     record_cp_audit(

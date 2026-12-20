@@ -642,3 +642,79 @@ async fn static_exporter_copies_public_vite_bundle_ignores_hot_and_excludes_cp_v
         "static export must never leak local Vite HMR URLs into exported HTML"
     );
 }
+
+#[tokio::test]
+async fn build_command_enforces_isolation_lock_when_output_dir_lock_is_held() {
+    use laravel::time::ToSpan;
+
+    let host_dir = TempDir::new().expect("host dir");
+    let app = build_cli_app(host_dir.path());
+    let workspace = TempDir::new().expect("workspace dir");
+    let out_dir = TempDir::new().expect("out dir");
+    let dist = out_dir.path().join("dist");
+
+    app.command(&format!(
+        "init --name \"Isolated Export\" --preset minimal --path {}",
+        workspace.path().display()
+    ))
+    .await
+    .assert_successful();
+
+    // Compute the exact cache isolation lock key used by `BuildCommand` (`isolated_exit_code = 1`).
+    let digest = blake3::hash(dist.to_string_lossy().as_bytes()).to_hex();
+    let lock_key = format!("framework/command:5:build:{}", &digest[..16]);
+
+    // Hold the isolation lock to simulate a concurrent `stoke build --static --out <dist>` run.
+    let (owner_tx, owner_rx) = tokio::sync::oneshot::channel::<()>();
+    let (acquired_tx, acquired_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let app_for_lock = app.clone();
+    let lock_key_clone = lock_key.clone();
+    let holder = tokio::spawn(async move {
+        app_for_lock
+            .scope(async move || {
+                let lock = laravel::cache::lock(&lock_key_clone, 5.minutes())
+                    .expect("create cache lock");
+                let acquired = lock.acquire().await.expect("acquire cache lock");
+                assert!(acquired, "test must acquire build isolation lock");
+                let _ = acquired_tx.send(());
+                let _ = owner_rx.await;
+                let _ = lock.release().await;
+            })
+            .await;
+    });
+
+    acquired_rx.await.expect("lock acquired");
+
+    // 1. While lock is held, `stoke build` MUST fail closed with exit code 1 and not touch `dist/`.
+    let blocked = app
+        .command(&format!(
+            "build --static --path {} --out {} --clean",
+            workspace.path().display(),
+            dist.display()
+        ))
+        .await;
+    blocked
+        .assert_exit_code(1)
+        .assert_output_contains("The [build] command is already running.");
+    assert!(
+        !dist.join("index.html").exists(),
+        "blocked isolated build must not write into dist/"
+    );
+
+    // 2. Release lock -> build now runs and succeeds cleanly.
+    let _ = owner_tx.send(());
+    holder.await.expect("lock holder finished");
+
+    let ok = app
+        .command(&format!(
+            "build --static --path {} --out {} --clean --json",
+            workspace.path().display(),
+            dist.display()
+        ))
+        .await;
+    ok.assert_successful();
+    let parsed: BuildCommandReport = serde_json::from_str(ok.output()).expect("valid json report");
+    assert!(parsed.ok);
+    assert!(dist.join("index.html").is_file());
+}

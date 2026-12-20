@@ -6,6 +6,7 @@
 use std::path::PathBuf;
 
 use laravel::console::{Console, clap};
+use laravel::time::{Span, ToSpan};
 use stoke_core::scaffold::skills::sync_skills;
 
 /// CLI command synchronizing Stoke's 6 embedded Agent Skills into `.agents/skills/`.
@@ -33,8 +34,21 @@ pub struct SkillsSyncCommand {
     pub path: Option<PathBuf>,
 }
 
-#[laravel::console::command]
+#[laravel::console::command(isolated, isolated_exit_code = 1)]
 impl SkillsSyncCommand {
+    fn isolatable_id(&self) -> String {
+        let target = self
+            .path
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let digest = blake3::hash(target.to_string_lossy().as_bytes()).to_hex();
+        digest[..16].to_owned()
+    }
+
+    fn isolation_lock_expires_at(&self) -> Span {
+        5.minutes()
+    }
+
     async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
         let target_root = match self.path {
             Some(dir) => dir,

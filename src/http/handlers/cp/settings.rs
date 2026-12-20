@@ -482,12 +482,15 @@ pub async fn validate_project(
     let started = Instant::now();
     let store = Arc::clone(&state.content_store);
     let templates = Arc::clone(&state.templates);
-    let config = store.config();
-    let asset_root = state.root().join(&config.storage.asset_root);
+    let local_asset_root = state.media_service.disk().local_path("");
 
     let report = tokio::task::spawn_blocking(move || {
-        let checker = FilesystemAssetChecker::new(asset_root);
-        ProjectValidator::validate_all(&store, &templates, Some(&checker))
+        let checker = local_asset_root.map(FilesystemAssetChecker::new);
+        ProjectValidator::validate_all(
+            &store,
+            &templates,
+            checker.as_ref().map(|c| c as &dyn stoke_templates::AssetChecker),
+        )
     })
     .await
     .map_err(|err| io::Error::other(format!("Project validation task failed: {err}")))?;

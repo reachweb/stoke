@@ -4,6 +4,7 @@ use laravel::http::middleware::LimitUploads;
 use laravel::inertia;
 use laravel::prelude::*;
 use laravel::routing::Params;
+use stoke_core::config::DEFAULT_MAX_UPLOAD_BYTES;
 
 use crate::http::errors::JsonErrorEnvelope;
 use crate::http::handlers::cp::{
@@ -45,9 +46,36 @@ pub fn public_routes(route: &mut Router) {
         .middleware(StaticHtmlCacheMiddleware::new());
 }
 
+/// Headroom reserved above `config.media.max_upload_bytes` for multipart boundary headers and
+/// accompanying text form fields (`folder`, `alt`, `caption`, `credit`, `replace_path`).
+///
+/// Ensures a file whose raw payload equals `max_upload_bytes` is never falsely rejected by HTTP
+/// framing overhead, while payloads exceeding `max_upload_bytes + 64 KiB` are rejected early by
+/// `LimitUploads` before streaming to disk.
+pub const MULTIPART_UPLOAD_FRAMING_OVERHEAD_BYTES: usize = 64 * 1024;
+
+/// Computes the `LimitUploads` byte ceiling derived from `config.media.max_upload_bytes`.
+#[must_use]
+pub fn effective_upload_limit_bytes(max_upload_bytes: u64) -> usize {
+    usize::try_from(max_upload_bytes)
+        .unwrap_or(usize::MAX)
+        .saturating_add(MULTIPART_UPLOAD_FRAMING_OVERHEAD_BYTES)
+}
+
 /// Register Control Panel routes under `cp_prefix` inside `routing.web(...)` with
 /// CP-scoped Inertia v3 middleware, session auth, and RBAC guards (`T4.2`, `T4.3`, `T4.4`).
 pub fn cp_routes(route: &mut Router, cp_prefix: &str) {
+    cp_routes_with_upload_limit(route, cp_prefix, DEFAULT_MAX_UPLOAD_BYTES);
+}
+
+/// Register Control Panel routes under `cp_prefix` with an explicit `config.media.max_upload_bytes`
+/// ceiling wired into `LimitUploads`.
+pub fn cp_routes_with_upload_limit(
+    route: &mut Router,
+    cp_prefix: &str,
+    max_upload_bytes: u64,
+) {
+    let upload_limit = LimitUploads::bytes(effective_upload_limit_bytes(max_upload_bytes));
     route.prefix(cp_prefix).group(|route| {
         route.get("/favicon.svg", cp_shared::serve_favicon);
 
@@ -159,7 +187,7 @@ pub fn cp_routes(route: &mut Router, cp_prefix: &str) {
                     );
                 route
                     .post("/assets/upload", cp_assets::upload)
-                    .middleware(LimitUploads::megabytes(32))
+                    .middleware(upload_limit)
                     .middleware(
                         RequirePermission::new("assets.upload")
                             .or_permissions(&["assets.manage"])

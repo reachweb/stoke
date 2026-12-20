@@ -1,10 +1,11 @@
-//! `stoke user:create [--super]` CLI command (`T4.3`).
+//! `stoke user:create [--super] [--role <HANDLE>]` CLI command (`T4.3`, `R7.1` Wave 4).
 //!
 //! Creates a Control Panel user account in the operational SQL database (with Bcrypt password
-//! hashing via `laravel::model::create!`), optionally granting super-admin privileges (`--super`)
-//! and attaching existing RBAC roles (`--role <handle>`).
+//! hashing via `laravel::model::create!`), prompting securely via masked `console.password(...)`
+//! when `--password` is omitted (avoiding shell-history exposure) and supporting interactive RBAC
+//! role selection via `console.multiselect(...)`.
 
-use laravel::console::{Console, clap};
+use laravel::console::{Choice, Console, clap};
 use laravel::db;
 use laravel::model::create;
 use serde_json::json;
@@ -30,9 +31,9 @@ pub struct UserCreateCommand {
     #[arg(long)]
     pub email: String,
 
-    /// Account password (minimum 12 characters).
+    /// Account password (minimum 12 characters). Omit to enter securely via a masked prompt.
     #[arg(long)]
-    pub password: String,
+    pub password: Option<String>,
 
     /// Grant full super-admin privileges across all collections, blueprints, and settings.
     #[arg(long = "super", alias = "super-admin")]
@@ -41,6 +42,10 @@ pub struct UserCreateCommand {
     /// Optional RBAC role handles to attach (may be repeated).
     #[arg(long = "role")]
     pub roles: Vec<String>,
+
+    /// Prompt interactively to choose RBAC roles even when running in scripted test harnesses.
+    #[arg(long)]
+    pub select_roles: bool,
 
     /// Emit structured JSON output to stdout.
     #[arg(long)]
@@ -62,21 +67,65 @@ impl UserCreateCommand {
             return Ok(1);
         }
 
-        if self.password.chars().count() < MIN_PASSWORD_LEN {
-            console.error(format!(
-                "Password must be at least {MIN_PASSWORD_LEN} characters long."
-            ));
-            return Ok(1);
-        }
-
         if User::query().filter(User::email.eq(&email)).exists().await? {
             console.error(format!("A user with email '{email}' already exists."));
             return Ok(1);
         }
 
+        let password = match self.password {
+            Some(pw) => {
+                if pw.chars().count() < MIN_PASSWORD_LEN {
+                    console.error(format!(
+                        "Password must be at least {MIN_PASSWORD_LEN} characters long."
+                    ));
+                    return Ok(1);
+                }
+                pw
+            }
+            None => {
+                console
+                    .password("Password")
+                    .required(true)
+                    .validate(|value: &String| {
+                        if value.chars().count() < MIN_PASSWORD_LEN {
+                            Err(format!(
+                                "Password must be at least {MIN_PASSWORD_LEN} characters long."
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    })
+                    .await?
+            }
+        };
+
+        let mut requested_roles = self.roles;
+        if !self.super_admin
+            && requested_roles.is_empty()
+            && (self.select_roles || console.is_interactive())
+        {
+            let available_roles = Role::query().order_by(Role::handle.asc()).get().await?;
+            if !available_roles.is_empty() {
+                let choices: Vec<Choice<String>> = available_roles
+                    .iter()
+                    .map(|role| {
+                        Choice::new(
+                            role.handle.clone(),
+                            format!("{} ({})", role.title, role.handle),
+                        )
+                    })
+                    .collect();
+                requested_roles = console
+                    .multiselect("Assign RBAC roles", choices)
+                    .searchable()
+                    .default(Vec::<String>::new())
+                    .await?;
+            }
+        }
+
         // Validate all requested role handles up front before inserting the user.
-        let mut resolved_roles: Vec<Role> = Vec::with_capacity(self.roles.len());
-        for handle in &self.roles {
+        let mut resolved_roles: Vec<Role> = Vec::with_capacity(requested_roles.len());
+        for handle in &requested_roles {
             let trimmed = handle.trim();
             if trimmed.is_empty() {
                 continue;
@@ -97,7 +146,7 @@ impl UserCreateCommand {
         let created = create!(User {
             name: name,
             email: &email,
-            password: self.password.as_str(),
+            password: password.as_str(),
             is_super_admin: self.super_admin,
         })
         .await?;

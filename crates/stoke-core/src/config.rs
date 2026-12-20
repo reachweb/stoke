@@ -292,8 +292,16 @@ pub struct DiskSettings {
     pub bucket: Option<String>,
     /// S3 region (for `s3` driver).
     pub region: Option<String>,
+    /// Optional path prefix within the S3 bucket (`S3Disk::prefix` / `AWS_PREFIX`).
+    pub prefix: Option<String>,
     /// Custom S3-compatible endpoint URL (e.g., R2, MinIO).
     pub endpoint: Option<String>,
+    /// Whether S3 requests put the bucket in the path (`AWS_USE_PATH_STYLE_ENDPOINT`).
+    pub path_style: bool,
+    /// Optional S3 connection timeout in milliseconds (`S3Disk::connect_timeout`).
+    pub connect_timeout_ms: Option<u64>,
+    /// Optional S3 per-attempt request timeout in milliseconds (`S3Disk::timeout`).
+    pub timeout_ms: Option<u64>,
     /// Default object visibility (`"public"` or `"private"`).
     pub visibility: String,
 }
@@ -306,7 +314,11 @@ impl Default for DiskSettings {
             url: None,
             bucket: None,
             region: None,
+            prefix: None,
             endpoint: None,
+            path_style: false,
+            connect_timeout_ms: None,
+            timeout_ms: None,
             visibility: "public".to_string(),
         }
     }
@@ -810,6 +822,34 @@ impl StokeConfig {
                             ),
                         });
                     }
+                    if let Some(prefix) = disk.prefix.as_deref()
+                        && (prefix.contains("..")
+                            || prefix.contains('\\')
+                            || prefix.chars().any(char::is_control))
+                    {
+                        return Err(ConfigError::InvalidField {
+                            field: "storage.disks[].prefix",
+                            message: format!(
+                                "s3 disk '{disk_name}' prefix must not contain '..', backslashes, or control characters"
+                            ),
+                        });
+                    }
+                    if disk.connect_timeout_ms == Some(0) {
+                        return Err(ConfigError::InvalidField {
+                            field: "storage.disks[].connect_timeout_ms",
+                            message: format!(
+                                "s3 disk '{disk_name}' connect_timeout_ms must be greater than 0"
+                            ),
+                        });
+                    }
+                    if disk.timeout_ms == Some(0) {
+                        return Err(ConfigError::InvalidField {
+                            field: "storage.disks[].timeout_ms",
+                            message: format!(
+                                "s3 disk '{disk_name}' timeout_ms must be greater than 0"
+                            ),
+                        });
+                    }
                 }
                 other => {
                     return Err(ConfigError::InvalidField {
@@ -1002,10 +1042,7 @@ fn default_disks() -> IndexMap<String, DiskSettings> {
             driver: "local".to_string(),
             root: Some("storage/app/public/assets".to_string()),
             url: Some("/assets".to_string()),
-            bucket: None,
-            region: None,
-            endpoint: None,
-            visibility: "public".to_string(),
+            ..DiskSettings::default()
         },
     );
     disks

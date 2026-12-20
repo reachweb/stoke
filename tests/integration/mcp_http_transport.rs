@@ -828,3 +828,77 @@ async fn mcp_disallowed_http_method_returns_mcp_json_envelope_with_allow_header(
         assert_eq!(body["error"]["message"], "Method Not Allowed");
     }
 }
+
+#[tokio::test]
+async fn cli_token_create_and_token_revoke_support_console_search_and_revoke_http_access() {
+    use app::models::User;
+
+    let fx = build_mcp_http_fixture();
+
+    let user = fx
+        .app
+        .scope(async || {
+            create!(User {
+                name: "Theo Brennan",
+                email: "theo@fieldnotes.dev",
+                password: "StrongTheoPassword2026!",
+                is_super_admin: true,
+            })
+            .await
+            .expect("create user")
+        })
+        .await;
+
+    // 1. `token:create` without `--user-id` resolves owner via `console.search`.
+    let create_cmd = fx
+        .app
+        .command("token:create --name interactive-agent --scopes mcp:read,mcp:write --json")
+        .expects_search("Assign token to a user", "theo", Some(user.id))
+        .await;
+    create_cmd.assert_successful();
+
+    let created: Value = serde_json::from_str(create_cmd.output()).expect("parse token json");
+    let token_id = created["id"].as_i64().expect("token id");
+    let plaintext = created["token"].as_str().expect("plaintext pat").to_owned();
+    assert_eq!(created["user_id"], user.id);
+
+    // Token works against `/mcp` before revocation.
+    let (session_id, _) = initialize_http_session(&fx.app, &plaintext).await;
+    assert!(!session_id.is_empty());
+
+    // 2. `token:revoke` without `--id`/`--prefix` uses `console.search` to select active token.
+    let revoke_cmd = fx
+        .app
+        .command("token:revoke --json")
+        .expects_search("Select an MCP token to revoke", "interactive", token_id)
+        .await;
+    revoke_cmd.assert_successful();
+
+    let revoked_json: Value = serde_json::from_str(revoke_cmd.output()).expect("parse revoke json");
+    assert_eq!(revoked_json["id"], token_id);
+    assert!(revoked_json["revoked_at"].is_string());
+
+    // 3. Revoked token is immediately rejected with 401 on Streamable HTTP `/mcp` and audited.
+    let denied = mcp_post(&fx.app, &initialize_payload())
+        .header("Authorization", format!("Bearer {plaintext}"))
+        .await;
+    assert_eq!(denied.status().as_u16(), 401);
+
+    fx.app
+        .scope(async || {
+            let token = McpToken::find(token_id)
+                .await
+                .expect("find token")
+                .expect("token row");
+            assert!(token.revoked_at.is_some());
+
+            let audit = AuditLog::query()
+                .filter(AuditLog::action.eq("cli.mcp.token.revoke"))
+                .first()
+                .await
+                .expect("query audit")
+                .expect("cli.mcp.token.revoke audit log");
+            assert_eq!(audit.outcome, "ok");
+        })
+        .await;
+}
