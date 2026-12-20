@@ -660,8 +660,12 @@ async fn build_command_enforces_isolation_lock_when_output_dir_lock_is_held() {
     .await
     .assert_successful();
 
-    // Compute the exact cache isolation lock key used by `BuildCommand` (`isolated_exit_code = 1`).
-    let digest = blake3::hash(dist.to_string_lossy().as_bytes()).to_hex();
+    // Compute the normalized cache isolation lock key used by `BuildCommand` (`isolated_exit_code = 1`).
+    // Using a canonical parent path proves aliases like `./dist/` share the exact same lock key.
+    let canonical_dist = fs::canonicalize(out_dir.path())
+        .expect("canonical out_dir")
+        .join("dist");
+    let digest = blake3::hash(canonical_dist.to_string_lossy().as_bytes()).to_hex();
     let lock_key = format!("framework/command:5:build:{}", &digest[..16]);
 
     // Hold the isolation lock to simulate a concurrent `stoke build --static --out <dist>` run.
@@ -686,12 +690,14 @@ async fn build_command_enforces_isolation_lock_when_output_dir_lock_is_held() {
 
     acquired_rx.await.expect("lock acquired");
 
-    // 1. While lock is held, `stoke build` MUST fail closed with exit code 1 and not touch `dist/`.
+    // 1. While lock is held, `stoke build` (even via an alias like `./dist/`) MUST fail closed
+    //    with exit code 1 and not touch `dist/`.
+    let alias_dist = format!("{}/./dist/", out_dir.path().display());
     let blocked = app
         .command(&format!(
             "build --static --path {} --out {} --clean",
             workspace.path().display(),
-            dist.display()
+            alias_dist
         ))
         .await;
     blocked

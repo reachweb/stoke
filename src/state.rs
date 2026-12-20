@@ -1230,4 +1230,118 @@ mod tests {
         state.invalidate_assets_count_cache();
         assert_eq!(state.assets_count_cached().await, 0);
     }
+
+    /// Mock remote [`MediaDisk`] whose `local_path()` always returns `None` (matching real S3)
+    /// to verify [`SignedMediaUrlResolver::resolve_metadata`] bridges async sidecar reads cleanly
+    /// on both current-thread and multi-threaded Tokio runtimes.
+    struct RemoteOnlySidecarDisk {
+        sidecar_rel: String,
+        sidecar_bytes: Vec<u8>,
+    }
+
+    impl MediaDisk for RemoteOnlySidecarDisk {
+        fn put<'a>(
+            &'a self,
+            _path: &'a str,
+            _bytes: Vec<u8>,
+        ) -> stoke_media::BoxFuture<'a, Result<(), stoke_media::MediaError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn get_bytes<'a>(
+            &'a self,
+            path: &'a str,
+            _max_bytes: u64,
+        ) -> stoke_media::BoxFuture<'a, Result<Option<Vec<u8>>, stoke_media::MediaError>> {
+            let result = (path == self.sidecar_rel).then(|| self.sidecar_bytes.clone());
+            Box::pin(async move { Ok(result) })
+        }
+
+        fn exists<'a>(
+            &'a self,
+            path: &'a str,
+        ) -> stoke_media::BoxFuture<'a, Result<bool, stoke_media::MediaError>> {
+            let found = path == self.sidecar_rel;
+            Box::pin(async move { Ok(found) })
+        }
+
+        fn delete<'a>(
+            &'a self,
+            _path: &'a str,
+        ) -> stoke_media::BoxFuture<'a, Result<(), stoke_media::MediaError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn list_files<'a>(
+            &'a self,
+            _dir: &'a str,
+            _recursive: bool,
+        ) -> stoke_media::BoxFuture<'a, Result<Vec<String>, stoke_media::MediaError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn metadata<'a>(
+            &'a self,
+            _path: &'a str,
+        ) -> stoke_media::BoxFuture<'a, Result<Option<stoke_media::StoredObjectMeta>, stoke_media::MediaError>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn public_url<'a>(
+            &'a self,
+            path: &'a str,
+        ) -> stoke_media::BoxFuture<'a, Result<String, stoke_media::MediaError>> {
+            let url = format!("https://cdn.example.com/{path}");
+            Box::pin(async move { Ok(url) })
+        }
+    }
+
+    fn remote_sidecar_resolver() -> SignedMediaUrlResolver {
+        let meta = AssetMeta {
+            alt: Some("Remote S3 sunrise".to_owned()),
+            caption: None,
+            credit: None,
+            focal_point: [0.3, 0.7],
+            width: Some(1200),
+            height: Some(800),
+            mime: "image/jpeg".to_owned(),
+            bytes: 4096,
+            content_hash: None,
+            updated_at: None,
+            custom: Default::default(),
+        };
+        let disk = Arc::new(RemoteOnlySidecarDisk {
+            sidecar_rel: sidecar_path_for("heroes/remote.jpg").unwrap(),
+            sidecar_bytes: serialize_sidecar_yaml(&meta).unwrap().into_bytes(),
+        });
+        assert!(disk.local_path("heroes/remote.jpg").is_none());
+        SignedMediaUrlResolver::with_disk(
+            disk,
+            Arc::new(MediaConfig::default()),
+            Arc::from(&b"remote-s3-test-signing-key-32byte"[..]),
+        )
+    }
+
+    #[tokio::test]
+    async fn signed_media_url_resolver_reads_remote_s3_sidecar_on_current_thread_runtime() {
+        let resolver = remote_sidecar_resolver();
+        let meta = resolver
+            .resolve_metadata("heroes/remote.jpg")
+            .expect("remote sidecar metadata");
+        assert_eq!(meta.alt.as_deref(), Some("Remote S3 sunrise"));
+        assert_eq!(meta.width, Some(1200));
+        assert_eq!(meta.height, Some(800));
+        assert_eq!(meta.focal_point, Some([0.3, 0.7]));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn signed_media_url_resolver_reads_remote_s3_sidecar_on_multi_thread_runtime() {
+        let resolver = remote_sidecar_resolver();
+        let meta = resolver
+            .resolve_metadata("heroes/remote.jpg")
+            .expect("remote sidecar metadata on multi-thread runtime");
+        assert_eq!(meta.alt.as_deref(), Some("Remote S3 sunrise"));
+        assert_eq!(meta.width, Some(1200));
+        assert_eq!(meta.height, Some(800));
+    }
 }

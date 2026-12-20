@@ -53,8 +53,7 @@ impl SearchReindexCommand {
             .path
             .clone()
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-        let digest = blake3::hash(target.to_string_lossy().as_bytes()).to_hex();
-        digest[..16].to_owned()
+        crate::console::normalized_lock_id(&target)
     }
 
     fn isolation_lock_expires_at(&self) -> Span {

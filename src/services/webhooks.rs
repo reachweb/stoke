@@ -257,7 +257,28 @@ impl WebhooksConfig {
 
         let parsed: Option<Self> = serde_saphyr::from_str_with_options(cleaned, config_yaml_options())
             .map_err(|err| WebhookError::Config(err.to_string()))?;
-        Ok(parsed.unwrap_or_default())
+        let config = parsed.unwrap_or_default();
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Validates that every configured endpoint has a non-empty, unique `id`.
+    pub fn validate(&self) -> Result<(), WebhookError> {
+        let mut seen = std::collections::HashSet::with_capacity(self.endpoints.len());
+        for ep in &self.endpoints {
+            let trimmed = ep.id.trim();
+            if trimmed.is_empty() {
+                return Err(WebhookError::Config(
+                    "webhook endpoint 'id' must not be empty".to_owned(),
+                ));
+            }
+            if !seen.insert(trimmed) {
+                return Err(WebhookError::Config(format!(
+                    "duplicate webhook endpoint id '{trimmed}'"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Loads `config/webhooks.yaml` from `path`, returning an empty config if the file does not exist.
@@ -984,7 +1005,9 @@ impl WebhookDispatcher {
                 delivery_id: delivery_id.to_owned(),
                 attempts: attempt_number,
                 status_code: None,
-                message: err.to_string(),
+                // Strip the request URL so embedded deploy-hook secret path/query tokens
+                // (e.g. Slack/Vercel/Netlify URLs) never leak into logs or `webhook_deliveries`.
+                message: err.without_url().to_string(),
             }),
         }
     }
@@ -1326,6 +1349,31 @@ fn is_retryable_webhook_error(err: &WebhookError) -> bool {
     }
 }
 
+/// Formats a [`WebhookError`] for persistence into `webhook_deliveries.error_message` and
+/// `failed_jobs`, omitting raw target URLs (which may contain secret deploy-hook tokens in path
+/// segments or query parameters).
+fn format_safe_delivery_error(err: &WebhookError) -> String {
+    let raw = match err {
+        WebhookError::SsrfBlocked { reason, .. } => {
+            format!("webhook target blocked by SSRF policy: {reason}")
+        }
+        WebhookError::InvalidUrl(msg) => format!("invalid webhook URL: {msg}"),
+        WebhookError::DnsResolution(msg) => format!("webhook DNS resolution failed: {msg}"),
+        WebhookError::Config(msg) => format!("webhook configuration error: {msg}"),
+        WebhookError::Client(msg) => format!("webhook HTTP client error: {msg}"),
+        WebhookError::DeliveryFailed {
+            endpoint_id,
+            delivery_id,
+            attempts,
+            status_code,
+            message,
+        } => format!(
+            "webhook delivery '{delivery_id}' to endpoint '{endpoint_id}' failed after {attempts} attempt(s) (status={status_code:?}): {message}"
+        ),
+    };
+    sanitize_delivery_error(&raw)
+}
+
 fn sanitize_delivery_error(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
@@ -1533,7 +1581,7 @@ async fn execute_queued_webhook_delivery(
             {
                 context::add(CTX_HTTP_STATUS, i32::from(*code));
             }
-            let sanitized = sanitize_delivery_error(&err.to_string());
+            let sanitized = format_safe_delivery_error(&err);
             let retry_budget_exhausted = endpoint
                 .max_retries
                 .is_some_and(|max| attempt.number() > max);
@@ -1847,5 +1895,45 @@ endpoints:
 
         let huge = "x".repeat(1024);
         assert_eq!(sanitize_delivery_error(&huge).chars().count(), MAX_DELIVERY_ERROR_CHARS);
+    }
+
+    #[test]
+    fn webhooks_config_rejects_empty_and_duplicate_endpoint_ids() {
+        let duplicate_yaml = r#"
+endpoints:
+  - id: deploy
+    url: https://hooks.example.com/a
+    secret: s1
+    events: ["entry.published"]
+  - id: deploy
+    url: https://hooks.example.com/b
+    secret: s2
+    events: ["entry.deleted"]
+"#;
+        let dup_err = WebhooksConfig::from_yaml_str(duplicate_yaml).unwrap_err();
+        assert!(dup_err.to_string().contains("duplicate webhook endpoint id"));
+
+        let empty_yaml = r#"
+endpoints:
+  - id: "   "
+    url: https://hooks.example.com/a
+    secret: s1
+    events: ["*"]
+"#;
+        let empty_err = WebhooksConfig::from_yaml_str(empty_yaml).unwrap_err();
+        assert!(empty_err.to_string().contains("must not be empty"));
+    }
+
+    #[test]
+    fn format_safe_delivery_error_omits_secret_webhook_target_urls() {
+        let err = WebhookError::SsrfBlocked {
+            target: "https://hooks.example.com/deploy/SECRET_TOKEN_XYZ?api_key=TOPSECRET"
+                .to_owned(),
+            reason: "host resolved to blocked IP 169.254.169.254".to_owned(),
+        };
+        let safe = format_safe_delivery_error(&err);
+        assert!(safe.contains("SSRF"));
+        assert!(!safe.contains("SECRET_TOKEN_XYZ"));
+        assert!(!safe.contains("TOPSECRET"));
     }
 }

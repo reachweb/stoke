@@ -1000,7 +1000,7 @@ impl MediaService {
     ) -> Result<Vec<AssetItem>, MediaError> {
         let normalized_dir = normalize_dir_rel_path(dir)?;
         let mut files = self.disk.list_files(&normalized_dir, recursive).await?;
-        files.retain(|path| !is_sidecar_path(path));
+        files.retain(|path| !path.is_empty() && !path.ends_with('/') && !is_sidecar_path(path));
         files.sort();
 
         if files.is_empty() {

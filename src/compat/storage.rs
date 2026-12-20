@@ -155,6 +155,9 @@ impl StokeDisk for LaravelStorageDisk {
                 disk.files(dir)
             };
             let mut files: Vec<String> = stream.try_collect().await?;
+            // Exclude S3 directory-marker objects (trailing `/`) so folder creation markers
+            // never surface as zero-byte assets.
+            files.retain(|path| !path.is_empty() && !path.ends_with('/'));
             files.sort();
             Ok(files)
         })

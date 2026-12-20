@@ -274,8 +274,11 @@ impl ServiceProvider for StokeCoreProvider {
         // in-process memory cache store so offline static builds never fail on a missing DB.
         if crate::console::is_keyless_cli_invocation(std::env::args_os())
             && config.cache.default == "database"
-            && let Some(db_cfg) = config.database.connections.get(&config.database.default)
-            && !connection_source_ready(&db_cfg.source, &self.root_dir)
+            && config
+                .database
+                .connections
+                .get(&config.database.default)
+                .is_none_or(|db_cfg| !connection_source_ready(&db_cfg.source, &self.root_dir))
         {
             config.cache.default = "memory".to_owned();
         }
