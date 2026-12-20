@@ -2,7 +2,7 @@
 
 This guide walks from a fresh install to a validated site, a signed-in Control Panel, a static export bundle, and a live local MCP connection for an AI coding agent.
 
-> **Beta note:** Stoke builds on `laravel-rust v0.1.5` (public beta). Keep `APP_ENV=local` for local development and review [`docs/DEPLOYMENT.md`](DEPLOYMENT.md) before deploying to production.
+> **Beta note:** Stoke builds on `laravel-rust v0.4.0` (public beta). Keep `APP_ENV=local` for local development and review [`docs/DEPLOYMENT.md`](DEPLOYMENT.md) before deploying to production.
 
 ---
 

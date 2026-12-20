@@ -1053,7 +1053,7 @@ fn coerce_replicator(
                 let item_path = format!("{field_path}[{idx}]");
                 let id = if block.id.trim().is_empty() {
                     if options.generate_missing_block_ids {
-                        ulid::Ulid::new().to_string()
+                        ulid::Ulid::generate().to_string()
                     } else {
                         errors.push(missing_block_id_error(&item_path));
                         block.id
@@ -1155,7 +1155,7 @@ fn coerce_replicator(
                     Some(FieldValue::String(s)) if !s.trim().is_empty() => Some(s),
                     Some(FieldValue::String(_)) | Some(FieldValue::Null) | None => {
                         if options.generate_missing_block_ids {
-                            Some(ulid::Ulid::new().to_string())
+                            Some(ulid::Ulid::generate().to_string())
                         } else {
                             errors.push(missing_block_id_error(&item_path));
                             None
@@ -1255,7 +1255,7 @@ fn coerce_aesop(
                     } => {
                         let id = if id.trim().is_empty() {
                             if options.generate_missing_block_ids {
-                                ulid::Ulid::new().to_string()
+                                ulid::Ulid::generate().to_string()
                             } else {
                                 errors.push(missing_block_id_error(&item_path));
                                 id
@@ -1436,7 +1436,7 @@ fn coerce_aesop(
                             Some(FieldValue::String(s)) if !s.trim().is_empty() => Some(s),
                             Some(FieldValue::String(_)) | Some(FieldValue::Null) | None => {
                                 if options.generate_missing_block_ids {
-                                    Some(ulid::Ulid::new().to_string())
+                                    Some(ulid::Ulid::generate().to_string())
                                 } else {
                                     errors.push(missing_block_id_error(&item_path));
                                     None

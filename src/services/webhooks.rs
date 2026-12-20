@@ -815,7 +815,7 @@ impl WebhookDispatcher {
         event: &str,
         data: &Value,
     ) -> Result<DeliveryOutcome, WebhookError> {
-        let delivery_id = ulid::Ulid::new().to_string();
+        let delivery_id = ulid::Ulid::generate().to_string();
         let timestamp = Utc::now().timestamp();
         let payload = WebhookPayload {
             event: event.to_owned(),
@@ -1028,7 +1028,7 @@ fn build_pinned_client(
     timeout: Duration,
 ) -> Result<reqwest::Client, WebhookError> {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     }
 
     let mut builder = reqwest::Client::builder()

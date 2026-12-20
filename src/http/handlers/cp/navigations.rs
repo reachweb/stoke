@@ -412,7 +412,7 @@ fn validate_and_convert_nav_nodes(
                 Some(explicit.to_owned())
             }
             None => {
-                let generated = Ulid::new().to_string();
+                let generated = Ulid::generate().to_string();
                 seen_ids.insert(generated.clone());
                 Some(generated)
             }

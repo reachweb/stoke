@@ -1,6 +1,6 @@
 # Stoke CMS — Deployment Guide
 
-> **Framework status:** Stoke runs on `laravel-rust` `v0.1.5` (public beta). Test upgrades against `cargo test --workspace` and your staging environment before rolling out changes.
+> **Framework status:** Stoke runs on `laravel-rust` `v0.4.0` (public beta). Test upgrades against `cargo test --workspace` and your staging environment before rolling out changes.
 
 Stoke ships as a single compiled Rust binary (`stoke`) with the compiled Control Panel (`public/vendor/stoke-cp/`) and root Inertia shell embedded at build time (while still allowing on-disk `public/vendor/stoke-cp/` or `resources/views/app.html` overrides when desired, leaving `public/build/` and `public/hot` 100% owned by your public site). Because content lives in plain Markdown/YAML files and operational state lives in SQLite or PostgreSQL, you can deploy Stoke in four shapes:
 
@@ -33,6 +33,12 @@ Never commit `.env` or bake secrets into container images. Stoke fails closed ou
 | `STOKE_MCP_ALLOWED_ORIGINS` | When remote `/mcp` is used | Comma-separated explicit `Origin` allowlist (`https://cms.example.com,https://studio.example.com`). Never use `*`. |
 | `STOKE_MCP_DRAFT_ONLY` | Recommended for public sites | Set `true` so remote MCP agents can only create/update drafts routed through the CP AI Approval Inbox (`/cp/ai-inbox`). |
 | `STOKE_MCP_RATE_LIMIT_RPM` | Optional | Default per-token requests-per-minute ceiling (default `120`). |
+| `SERVER_IDLE_TIMEOUT` | Optional | HTTP keep-alive idle timeout in seconds (`laravel-rust v0.3+` defaults to `75`). Keep upstream reverse-proxy keep-alive timeouts shorter (e.g., `60s`) so proxies close idle pooled connections cleanly before Stoke closes them; active requests, `/mcp` SSE streams, and WebSockets are unaffected. |
+
+> **Upgrade rollout notes (`laravel-rust v0.1.5` -> `v0.4.0`):**
+> - Run `stoke migrate --force` on deploy to apply the idempotent `jobs(queue, id)` composite index upgrade migration (`2026_12_20_000011_add_jobs_queue_id_index`).
+> - `laravel-rust v0.4.0` validates an `expires` timestamp on remember-me cookies; pre-`v0.4.0` remember-me cookies will prompt a one-time re-login once the current session expires.
+> - Unattended production invocations of `stoke queue:clear` now prompt for confirmation unless `--force` is passed.
 
 ---
 

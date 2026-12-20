@@ -120,7 +120,7 @@ impl PreviewOverlayStore {
         entry: Option<Arc<Entry>>,
         ttl: chrono::Duration,
     ) -> String {
-        let token_id = ulid::Ulid::new().to_string();
+        let token_id = ulid::Ulid::generate().to_string();
         let effective_collection = collection
             .or_else(|| entry.as_ref().map(|item| item.collection.clone()));
         let effective_site = site.or_else(|| entry.as_ref().map(|item| item.site.clone()));
@@ -356,7 +356,7 @@ pub fn generate_ephemeral_signing_key() -> Arc<[u8]> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"stoke-ephemeral-media-signing-key-v1");
     for _ in 0..4 {
-        hasher.update(&ulid::Ulid::new().to_bytes());
+        hasher.update(&ulid::Ulid::generate().to_bytes());
     }
     Arc::from(hasher.finalize().as_bytes().as_slice())
 }
@@ -1033,11 +1033,8 @@ mod tests {
         let from_app_key = resolve_media_signing_key_from_config(&prod_cfg, &empty_env).unwrap();
         assert_eq!(from_app_key.as_ref(), b"base64:prod-app-key-secret");
 
-        let mut env_with_dedicated = Env::default();
-        env_with_dedicated.set(vec![(
-            "STOKE_MEDIA_SIGNING_KEY".to_owned(),
-            "dedicated-media-secret".to_owned(),
-        )]);
+        let env_with_dedicated =
+            Env::from_iter([("STOKE_MEDIA_SIGNING_KEY", "dedicated-media-secret")]);
         let from_dedicated =
             resolve_media_signing_key_from_config(&prod_cfg, &env_with_dedicated).unwrap();
         assert_eq!(from_dedicated.as_ref(), b"dedicated-media-secret");

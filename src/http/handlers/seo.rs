@@ -7,7 +7,7 @@
 //!   BLAKE3 `ETag` & `304 Not Modified`.
 //! - `GET /robots.txt` — dynamic `robots.txt` reflecting `config.brand.cp_prefix` & request host.
 //! - `GET /rss/{collection_xml}` and `GET /{site_prefix}/rss/{collection_xml}` — RSS 2.0 feeds
-//!   for dated collections enforcing the `.xml` suffix in-handler per `laravel-rust v0.1.5`
+//!   for dated collections enforcing the `.xml` suffix in-handler per `laravel-rust`
 //!   segment-tail parameter rules (`R0.1`).
 
 use std::sync::Arc;
@@ -138,7 +138,7 @@ pub async fn robots(state: Inject<AppState>, request: Request) -> Response {
 
 /// Stateless HTTP handler for `GET /rss/{collection_xml}`.
 ///
-/// Per `laravel-rust v0.1.5` path parameter rules, captures `{collection_xml}` and strips the
+/// Per `laravel-rust` path parameter rules, captures `{collection_xml}` and strips the
 /// mandatory `.xml` suffix in-handler, returning `404 Not Found` if `.xml` is missing, the handle
 /// is invalid, or the collection does not exist / is not dated.
 pub async fn rss(

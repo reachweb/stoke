@@ -6,7 +6,7 @@
 
 **Content as code. Editing as craft.**
 
-The flat-file CMS that agents and editors both understand — shipped as a single compiled Rust binary built on [`laravel-rust`](https://github.com/laravel/rust-framework) (`v0.1.5`, public beta).
+The flat-file CMS that agents and editors both understand — shipped as a single compiled Rust binary built on [`laravel-rust`](https://github.com/laravel/rust-framework) (`v0.4.0`, public beta).
 
 ---
 
@@ -128,7 +128,7 @@ Recorded on an Apple M4 Pro (12 cores, 24 GiB RAM, `rustc 1.100.1`, release prof
 | [`docs/DESIGN_SYSTEM.md`](docs/DESIGN_SYSTEM.md) | Control Panel Ink & Coral three-layer CSS token architecture, white-label accent overrides, status semantics, `shadcn/ui` primitives, keyboard shortcuts, and custom fieldtype extensions |
 | [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) | Single-binary VPS (`systemd` + Caddy/Nginx + Reverb + SQLite WAL backups), Docker & Compose, Laravel Cloud notes, and static export workflows |
 | [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) | Reproducible Criterion benchmarks (`benches/content_engine.rs`) and live HTTP load script (`scripts/bench_http.sh`) |
-| [`docs/LARAVEL_RUST_COMPAT.md`](docs/LARAVEL_RUST_COMPAT.md) | Verified `laravel-rust v0.1.5` contracts and `src/compat/` adapters |
+| [`docs/LARAVEL_RUST_COMPAT.md`](docs/LARAVEL_RUST_COMPAT.md) | Verified `laravel-rust v0.4.0` contracts and `src/compat/` adapters |
 | [`CHANGELOG.md`](CHANGELOG.md) | Release notes and unreleased changes |
 
 ---

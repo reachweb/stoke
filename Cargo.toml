@@ -33,7 +33,7 @@ image-webp = "0.2"
 imagesize = { version = "0.15", default-features = false, features = ["jpeg", "png", "gif", "webp", "heif", "ico", "bmp"] }
 indexmap = { version = "2", features = ["serde"] }
 jsonschema = { version = "0.64", default-features = false, features = ["idna"] }
-laravel-rust = { version = "0.1.5", default-features = false, features = [
+laravel-rust = { version = "0.4.0", default-features = false, features = [
     "inertia",
     "minijinja",
     "database-sqlite",
@@ -49,7 +49,7 @@ ravif = { version = "0.13", default-features = false, features = ["asm", "thread
 regex = "1.13"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 rmcp = { version = "3.12", default-features = false, features = ["server", "macros", "transport-io", "transport-streamable-http-server", "base64", "chrono"] }
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }
 schemars = { version = "1.2", features = ["derive", "chrono04", "indexmap2", "preserve_order"] }
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize", "serialize"] }
@@ -62,7 +62,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-ulid = { version = "1", features = ["serde"] }
+ulid = { version = "3", features = ["serde"] }
 url = "2"
 
 stoke-core = { path = "crates/stoke-core" }

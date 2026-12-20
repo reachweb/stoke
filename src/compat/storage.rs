@@ -34,7 +34,7 @@ pub struct StoredObjectMeta {
     pub content_type: Option<String>,
 }
 
-/// Object-safe async storage trait insulating Stoke media services from `laravel::storage` 0.1.x
+/// Object-safe async storage trait insulating Stoke media services from `laravel::storage` 0.x
 /// churn and `Context`-scoped panics.
 pub trait StokeDisk: Send + Sync {
     /// Store `bytes` at relative `path`, creating parent directories as needed.

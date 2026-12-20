@@ -362,7 +362,7 @@ async fn robots_txt_reflects_custom_cp_prefix_and_is_stateless() {
 async fn rss_endpoint_enforces_xml_suffix_dated_collections_host_routing_and_etag_304() {
     let (_dir, _state, app) = build_seo_test_app();
 
-    // Missing `.xml` suffix -> 404 Not Found (`laravel-rust v0.1.5` rule)
+    // Missing `.xml` suffix -> 404 Not Found (`laravel-rust` segment-tail parameter rule)
     let missing_ext = app.get("/rss/articles").await;
     missing_ext.assert_not_found();
 

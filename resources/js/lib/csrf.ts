@@ -37,8 +37,8 @@ export function readCsrfToken(): { xsrfCookie: string | null; metaToken: string 
  * over the initial HTML `<meta name="csrf-token">` tag (`X-CSRF-TOKEN`).
  *
  * `PreventRequestForgery` evaluates `X-CSRF-TOKEN` before `X-XSRF-TOKEN`, so sending both headers
- * simultaneously would fail with `419` after a session token rotation (e.g., login or setup)
- * without a full document reload.
+ * simultaneously would fail with `403` (`X-CSRF-Error: token-mismatch`) after a session token
+ * rotation (e.g., login or setup) without a full document reload.
  */
 export function buildCsrfHeaders(): Record<string, string> {
     const { xsrfCookie, metaToken } = readCsrfToken();

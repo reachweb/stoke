@@ -12,7 +12,7 @@
  *   `"connected"`).
  * - Uses `pusher-js` v8 `channelAuthorization.customHandler` with live CSRF headers
  *   (`X-XSRF-TOKEN` preferred over `<meta name="csrf-token">`) and `credentials: 'same-origin'`
- *   so `/broadcasting/auth` succeeds across SPA login/session rotations without 419s.
+ *   so `/broadcasting/auth` succeeds across SPA login/session rotations without CSRF `403` mismatches.
  * - Uses `namespace: false`; dotted event names must be prefixed with `.` (see `STOKE_EVENTS`).
  */
 

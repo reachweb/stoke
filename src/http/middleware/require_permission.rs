@@ -10,6 +10,7 @@ use laravel::http::{
 use laravel::inertia::props;
 use serde_json::json;
 
+use crate::app::is_inertia_request;
 use crate::http::handlers::cp::shared::{project_shared_user, resolve_stoke_config};
 use crate::models::User;
 
@@ -78,7 +79,7 @@ impl Middleware for CpAuthenticate {
             return Ok(next.run(request).await);
         }
 
-        let is_inertia = request.header("x-inertia").is_some();
+        let is_inertia = is_inertia_request(&request);
         if (request.wants_json() || request.expects_json()) && !is_inertia {
             return Ok((
                 StatusCode::UNAUTHORIZED,
@@ -91,13 +92,16 @@ impl Middleware for CpAuthenticate {
         }
 
         let config = resolve_stoke_config().await;
-        if *request.method() == Method::GET
-            && let Ok(session) = request.session()
-            && let Some(path_and_query) = request.uri().path_and_query()
-            && let Some(safe) =
-                sanitize_cp_intended_url(path_and_query.as_str(), &config.brand.cp_prefix)
-        {
-            session.put(CP_INTENDED_SESSION_KEY, safe);
+        if let Ok(session) = request.session() {
+            // Preserve flashed messages (e.g. session-expired CSRF notices) across the redirect to `/login`.
+            session.reflash();
+            if *request.method() == Method::GET
+                && let Some(path_and_query) = request.uri().path_and_query()
+                && let Some(safe) =
+                    sanitize_cp_intended_url(path_and_query.as_str(), &config.brand.cp_prefix)
+            {
+                session.put(CP_INTENDED_SESSION_KEY, safe);
+            }
         }
 
         Ok(Redirect::to(cp_url(&config.brand.cp_prefix, "login")).into_response())
@@ -115,6 +119,9 @@ impl Middleware for CpRedirectIfAuthenticated {
             return Ok(next.run(request).await);
         }
 
+        if let Ok(session) = request.session() {
+            session.reflash();
+        }
         let config = resolve_stoke_config().await;
         Ok(Redirect::to(cp_url(&config.brand.cp_prefix, "")).into_response())
     }

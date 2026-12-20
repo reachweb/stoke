@@ -1,6 +1,6 @@
 //! Durable workflow compatibility adapter for Stoke editorial approvals and scheduled tasks.
 //!
-//! Isolates Stoke from `laravel::workflow` 0.1.x churn:
+//! Isolates Stoke from `laravel::workflow` 0.x churn:
 //! - Maps `#[non_exhaustive] laravel::workflow::Status` into Stoke's own [`WorkflowRunStatus`].
 //! - Provides lossless nanosecond-precision conversion between `chrono::DateTime<Utc>` (used in
 //!   pure `stoke-core` domain structs) and `laravel::time::Timestamp` (`jiff`, used by `Run` and
@@ -96,7 +96,7 @@ pub fn review_token<T: Serialize + DeserializeOwned>(review_id: i64) -> Token<T>
 
 /// Thin async controller over `laravel::workflow::{find, waiting_for, resume, cancel}`.
 ///
-/// Keeps HTTP handlers, MCP tools, and editorial services decoupled from raw 0.1.x workflow store
+/// Keeps HTTP handlers, MCP tools, and editorial services decoupled from raw 0.x workflow store
 /// APIs.
 pub struct WorkflowController;
 

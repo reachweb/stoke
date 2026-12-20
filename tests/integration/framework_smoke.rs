@@ -1,4 +1,4 @@
-//! Compile-verified integration smoke tests for `laravel-rust` v0.1.5 APIs and Stoke's
+//! Compile-verified integration smoke tests for `laravel-rust` v0.4.0 APIs and Stoke's
 //! `src/compat/` adapters (`inertia`, `workflow`, `storage`).
 
 use std::fs;
@@ -138,7 +138,7 @@ struct SmokeBearerGuard;
 impl RequestGuard for SmokeBearerGuard {
     type User = SmokeUser;
 
-    async fn user(&self, request: &Request) -> laravel::Result<Option<SmokeUser>> {
+    async fn user(&self, request: &mut Request) -> laravel::Result<Option<SmokeUser>> {
         if request.bearer_token() == Some("smoke-pat-secret") {
             Ok(Some(SmokeUser {
                 id: 99,

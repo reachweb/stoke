@@ -1,6 +1,6 @@
 //! Inertia.js v3 compatibility adapter for Stoke's Control Panel.
 //!
-//! Isolates CP handlers from `laravel::inertia` / `inertia-laravel-rust` 0.1.x API churn:
+//! Isolates CP handlers from `laravel::inertia` / `inertia-laravel-rust` 0.x API churn:
 //! - Converts CMS validation diagnostics into Inertia [`ValidationErrors`] or
 //!   [`laravel::validation::InvalidInput`] with normalized dot-notation field paths
 //!   (e.g., `data.blocks[1].cta_url` -> `data.blocks.1.cta_url`).
@@ -140,7 +140,7 @@ pub fn back_with_field_errors(inertia: &Inertia, diagnostics: &[FieldError]) -> 
 /// Attach a Reverb private-channel live-reload listener to an existing [`Prop`].
 ///
 /// Isolates `Channel::private` + `inertia::on_channel::<E>` so CP handlers never bind directly
-/// to 0.1.x live-prop listener signatures.
+/// to 0.x live-prop listener signatures.
 pub fn live_on_private<E: Broadcast>(prop: Prop, channel_name: &str) -> laravel::Result<Prop> {
     let channel = Channel::private(channel_name)?;
     Ok(prop.live(inertia::on_channel::<E>(channel)))

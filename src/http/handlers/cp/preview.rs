@@ -855,7 +855,7 @@ fn build_transient_entry(
         .existing
         .map(|e| e.id.clone())
         .or_else(|| input.fallback_entry_id.map(str::to_owned))
-        .unwrap_or_else(|| format!("preview_{}", ulid::Ulid::new()));
+        .unwrap_or_else(|| format!("preview_{}", ulid::Ulid::generate()));
 
     let slug = input
         .slug

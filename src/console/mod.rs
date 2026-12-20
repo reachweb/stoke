@@ -23,22 +23,32 @@ pub use validate::{ValidateCommand, ValidateCommandReport, run_workspace_validat
 
 /// Returns `true` when CLI arguments explicitly invoke help/version output or an offline Stoke
 /// command that does not serve HTTP requests (`init`, `validate`, `build`, `mcp`, `skills:sync`,
-/// `key:generate`, `help`, `list`).
+/// `key:generate`, `route:list`, `help`, `list`).
 ///
 /// Used by `StokeCoreProvider::boot` so release binaries (`APP_ENV=production` by default when no
-/// `.env` exists yet) can run `stoke --help`, `stoke init`, `stoke key:generate`, `stoke validate`,
-/// `stoke build --static`, `stoke mcp`, and `stoke skills:sync` cleanly before an `APP_KEY` is
-/// configured, while `stoke serve`, `stoke reverb:start`, `stoke queue:work`, and test/HTTP
-/// runtimes remain strictly fail-closed.
+/// `.env` exists yet) can run `stoke --help`, `stoke init`, `stoke key:generate`, `stoke route:list`,
+/// `stoke validate`, `stoke build --static`, `stoke mcp`, and `stoke skills:sync` cleanly before an
+/// `APP_KEY` is configured, while `stoke serve`, `stoke reverb:start`, `stoke queue:work`, and
+/// test/HTTP runtimes remain strictly fail-closed.
 #[must_use]
 pub fn is_keyless_cli_invocation<I, T>(args: I) -> bool
 where
     I: IntoIterator<Item = T>,
     T: AsRef<std::ffi::OsStr>,
 {
-    let mut first_subcommand: Option<String> = None;
+    let mut iter = args.into_iter().skip(1);
+    let Some(first_raw) = iter.next() else {
+        return false;
+    };
+    let Some(first) = first_raw.as_ref().to_str() else {
+        return false;
+    };
 
-    for raw in args.into_iter().skip(1) {
+    // Help / version flags anywhere before `--` exit before serving HTTP traffic.
+    if matches!(first, "-h" | "--help" | "-V" | "--version") {
+        return true;
+    }
+    for raw in iter {
         let Some(arg) = raw.as_ref().to_str() else {
             continue;
         };
@@ -48,30 +58,28 @@ where
         if matches!(arg, "-h" | "--help" | "-V" | "--version") {
             return true;
         }
-        if first_subcommand.is_none() && !arg.starts_with('-') {
-            first_subcommand = Some(arg.to_owned());
-        }
     }
 
+    // Only check the immediate first argument so a value passed to a leading flag
+    // (e.g. `--config route:list serve`) can never misclassify a server invocation as keyless.
     matches!(
-        first_subcommand.as_deref(),
-        Some(
-            "help"
-                | "list"
-                | "init"
-                | "stoke:init"
-                | "dev"
-                | "stoke:dev"
-                | "validate"
-                | "stoke:validate"
-                | "build"
-                | "stoke:build"
-                | "mcp"
-                | "stoke:mcp"
-                | "skills:sync"
-                | "stoke:skills:sync"
-                | "key:generate"
-        )
+        first,
+        "help"
+            | "list"
+            | "init"
+            | "stoke:init"
+            | "dev"
+            | "stoke:dev"
+            | "validate"
+            | "stoke:validate"
+            | "build"
+            | "stoke:build"
+            | "mcp"
+            | "stoke:mcp"
+            | "skills:sync"
+            | "stoke:skills:sync"
+            | "key:generate"
+            | "route:list"
     )
 }
 
@@ -121,6 +129,7 @@ mod tests {
         assert!(is_keyless_cli_invocation(["stoke", "mcp", "--draft-only"]));
         assert!(is_keyless_cli_invocation(["stoke", "skills:sync", "--check"]));
         assert!(is_keyless_cli_invocation(["stoke", "key:generate"]));
+        assert!(is_keyless_cli_invocation(["stoke", "route:list"]));
 
         // Runtime servers and bare invocations (including integration test binaries) must stay fail-closed.
         assert!(!is_keyless_cli_invocation(["stoke"]));
@@ -130,6 +139,9 @@ mod tests {
         assert!(!is_keyless_cli_invocation(["stoke", "queue:work"]));
         assert!(!is_keyless_cli_invocation(["stoke", "token:create", "--name", "ci"]));
         assert!(!is_keyless_cli_invocation(["stoke", "user:create", "--name", "Admin"]));
+        // Leading flags with values matching keyless command names must fail closed.
+        assert!(!is_keyless_cli_invocation(["stoke", "--config", "route:list", "serve"]));
+        assert!(!is_keyless_cli_invocation(["stoke", "--env", "init", "serve"]));
     }
 
     #[test]

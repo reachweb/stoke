@@ -639,7 +639,7 @@ impl ContentStore {
                 }
                 id
             }
-            None => ulid::Ulid::new().to_string(),
+            None => ulid::Ulid::generate().to_string(),
         };
 
         let default_site = default_site_handle(&current.config);
@@ -2373,7 +2373,7 @@ fn ensure_case_rename_on_disk(old_abs: &Path, desired_abs: &Path) -> Result<(), 
             ),
         });
     };
-    let tmp = parent.join(format!(".tmp.case.{}", ulid::Ulid::new()));
+    let tmp = parent.join(format!(".tmp.case.{}", ulid::Ulid::generate()));
     std::fs::rename(old_abs, &tmp).map_err(|source| StoreError::Io {
         path: old_abs.to_path_buf(),
         source,

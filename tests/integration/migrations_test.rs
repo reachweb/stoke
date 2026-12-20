@@ -99,6 +99,7 @@ async fn all_migrations_execute_cleanly_on_sqlite(_app: Application) -> laravel:
     .collect();
 
     for expected_index in [
+        "jobs_queue_id_index",
         "user_roles_role_id_index",
         "mcp_tokens_user_id_index",
         "audit_logs_actor_type_actor_id_index",
@@ -134,6 +135,54 @@ async fn all_migrations_execute_cleanly_on_sqlite(_app: Application) -> laravel:
         !index_names.iter().any(|name| name == "revisions_entry_id_index"),
         "redundant standalone `revisions_entry_id_index` should be removed"
     );
+    assert!(
+        !index_names.iter().any(|name| name == "jobs_queue_index"),
+        "legacy single-column `jobs_queue_index` should not exist after upgrade migration"
+    );
+
+    Ok(())
+}
+
+#[laravel::test(app = db_test_app)]
+async fn jobs_queue_id_index_migration_upgrades_legacy_0_1_5_schema_idempotently(
+    app: Application,
+) -> laravel::Result<()> {
+    let conn = db::default_connection()?;
+
+    // Simulate a `laravel-rust v0.1.5` `jobs` table that only had `jobs_queue_index (queue)`
+    // and has not yet applied migration `2026_12_20_000011_add_jobs_queue_id_index`.
+    conn.schema()
+        .alter("jobs", |table| {
+            table.drop_index("jobs_queue_id_index");
+            table.index("queue");
+        })
+        .await?;
+    db::query!(
+        "DELETE FROM migrations WHERE migration = '2026_12_20_000011_add_jobs_queue_id_index'"
+    )
+    .delete()
+    .await?;
+
+    assert!(conn.schema().has_index("jobs", "jobs_queue_index").await?);
+    assert!(!conn.schema().has_index("jobs", ["queue", "id"]).await?);
+
+    // Running the real `migrate --force` command executes `2026_12_20_000011_add_jobs_queue_id_index`,
+    // adding `(queue, id)` and dropping the legacy single-column index.
+    app.command("migrate --force").await.assert_successful();
+
+    assert!(conn.schema().has_index("jobs", ["queue", "id"]).await?);
+    assert!(!conn.schema().has_index("jobs", "jobs_queue_index").await?);
+
+    // Re-running migration `000011` a second time on an already-upgraded DB stays idempotent.
+    db::query!(
+        "DELETE FROM migrations WHERE migration = '2026_12_20_000011_add_jobs_queue_id_index'"
+    )
+    .delete()
+    .await?;
+    app.command("migrate --force").await.assert_successful();
+
+    assert!(conn.schema().has_index("jobs", ["queue", "id"]).await?);
+    assert!(!conn.schema().has_index("jobs", "jobs_queue_index").await?);
 
     Ok(())
 }

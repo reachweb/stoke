@@ -10,7 +10,8 @@ use laravel::foundation::{ApplicationBuilder, ServiceProvider};
 use laravel::http::header::{
     CACHE_CONTROL, CONTENT_TYPE, HeaderName, HeaderValue, X_CONTENT_TYPE_OPTIONS,
 };
-use laravel::http::{IntoResponse, Response, StatusCode};
+use laravel::http::middleware::TokenMismatch;
+use laravel::http::{IntoResponse, Redirect, Response, StatusCode};
 use laravel::model::Users;
 use stoke_core::config::{ConfigError, StokeConfig};
 use stoke_core::store::ContentWatcher;
@@ -275,6 +276,8 @@ impl ServiceProvider for StokeCoreProvider {
     }
 }
 
+laravel::db::migrations!(fn migrations = "database/migrations");
+
 /// Configure the Stoke Laravel Rust application anchored to the current working directory.
 pub fn configure() -> ApplicationBuilder {
     let root_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -311,7 +314,7 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
     let reverb_public_url_for_headers = Arc::clone(&resolved_reverb_public_url);
 
     Application::configure()
-        .with_migrations(laravel::db::migrations!("database/migrations"))
+        .with_migrations(migrations())
         .with_auth(|auth, _| {
             auth.session::<Users<User>>();
         })
@@ -349,6 +352,21 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
                 .health("/up");
         })
         .with_errors(move |errors, _| {
+            let resolved_for_csrf = Arc::clone(&resolved_for_errors);
+            let fallback_cp_for_csrf = fallback_cp_for_errors.clone();
+            errors.render(move |_: &TokenMismatch, request, _| {
+                let cp_prefix = resolved_for_csrf
+                    .get()
+                    .map_or(fallback_cp_for_csrf.as_str(), |c| {
+                        c.brand.cp_prefix.as_str()
+                    });
+                if is_inertia_request(request) && is_inertia_cp_page_path(request.path(), cp_prefix)
+                {
+                    return Some(render_inertia_csrf_redirect(cp_prefix));
+                }
+                None
+            });
+
             let resolved_for_errors = Arc::clone(&resolved_for_errors);
             let fallback_cp = fallback_cp_for_errors.clone();
             errors.respond(move |response, error, request| {
@@ -391,13 +409,16 @@ pub(crate) fn connection_source_ready(source: &DbSource, base_path: &Path) -> bo
     match source {
         DbSource::Url(url) => sqlite_url_is_ready(url, base_path),
         DbSource::Sqlite(opts) => {
-            let filename = opts.get_filename();
+            if opts.in_memory {
+                return true;
+            }
+            let filename = &opts.filename;
             let raw = filename.to_string_lossy();
             if raw == ":memory:" || raw.is_empty() {
                 return true;
             }
             let resolved = if filename.is_absolute() {
-                filename.to_path_buf()
+                filename.clone()
             } else {
                 base_path.join(filename)
             };
@@ -469,15 +490,63 @@ async fn warn_if_operational_tables_missing() {
     }
 }
 
+/// Returns `true` when the request carries the `X-Inertia` protocol header, matching
+/// `inertia-laravel-rust`'s own header-presence detection.
+pub(crate) fn is_inertia_request(request: &laravel::http::Request) -> bool {
+    request.header("x-inertia").is_some()
+}
+
+fn normalize_cp_prefix(cp_prefix: &str) -> String {
+    let trimmed = cp_prefix.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "/".to_owned();
+    }
+    if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
 fn is_cp_request_path(path: &str, cp_prefix: &str) -> bool {
-    let prefix = cp_prefix.trim_end_matches('/');
-    if prefix.is_empty() {
+    let normalized = normalize_cp_prefix(cp_prefix);
+    if normalized == "/" {
         return true;
     }
-    path == prefix
+    path == normalized
         || path
-            .strip_prefix(prefix)
+            .strip_prefix(normalized.as_str())
             .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Returns `true` strictly for Control Panel Inertia page routes under `cp_prefix`,
+/// excluding `/broadcasting/auth` and non-Inertia CP sub-endpoints (`/api/*`, `/preview/*`,
+/// `/assets/file/*`, `/favicon.svg`) even when `cp_prefix` is `"/"`.
+fn is_inertia_cp_page_path(path: &str, cp_prefix: &str) -> bool {
+    if path == "/broadcasting/auth" || path.starts_with("/broadcasting/") {
+        return false;
+    }
+
+    let normalized = normalize_cp_prefix(cp_prefix);
+    let subpath = if normalized == "/" {
+        path
+    } else if path == normalized {
+        ""
+    } else if let Some(rest) = path.strip_prefix(normalized.as_str())
+        && rest.starts_with('/')
+    {
+        rest
+    } else {
+        return false;
+    };
+
+    !(subpath == "/favicon.svg"
+        || subpath == "/api"
+        || subpath.starts_with("/api/")
+        || subpath == "/preview"
+        || subpath.starts_with("/preview/")
+        || subpath == "/assets/file"
+        || subpath.starts_with("/assets/file/"))
 }
 
 fn normalize_extracted_table_name(raw: &str) -> &str {
@@ -606,6 +675,46 @@ const MIGRATIONS_REQUIRED_HTML: &str = r#"<!doctype html>
 </html>
 "#;
 
+fn render_inertia_csrf_redirect(cp_prefix: &str) -> Response {
+    const EXPIRED_MSG: &str = "Your session expired. Please try again.";
+    let normalized = normalize_cp_prefix(cp_prefix);
+    let back = Redirect::back()
+        .status(StatusCode::SEE_OTHER)
+        .with("error", EXPIRED_MSG)
+        .with_header("vary", "X-Inertia")
+        .with_header("cache-control", "private, no-store")
+        .into_response();
+
+    let stays_in_cp = back
+        .headers()
+        .get(laravel::http::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(location_path)
+        .is_some_and(|path| is_inertia_cp_page_path(&path, &normalized));
+
+    if stays_in_cp {
+        return back;
+    }
+
+    Redirect::to(normalized)
+        .status(StatusCode::SEE_OTHER)
+        .with("error", EXPIRED_MSG)
+        .with_header("vary", "X-Inertia")
+        .with_header("cache-control", "private, no-store")
+        .into_response()
+}
+
+fn location_path(location: &str) -> Option<String> {
+    if location.starts_with('/') && !location.starts_with("//") {
+        let path = location.split(['?', '#']).next().unwrap_or("/");
+        return Some(path.to_owned());
+    }
+    url::Url::parse(location)
+        .ok()
+        .filter(|parsed| matches!(parsed.scheme(), "http" | "https"))
+        .map(|parsed| parsed.path().to_owned())
+}
+
 fn render_migrations_required_response(request: &laravel::http::Request) -> Response {
     let mut response = if request.expects_json() {
         let body = serde_json::json!({
@@ -636,6 +745,8 @@ fn render_migrations_required_response(request: &laravel::http::Request) -> Resp
 
 #[cfg(test)]
 mod tests {
+    use laravel::config::database::SqliteOptions;
+
     use super::*;
 
     #[test]
@@ -643,11 +754,7 @@ mod tests {
         let root = Path::new("/tmp/stoke-sqlite-test");
         let mut config = Config::default();
         config.database.default = "sqlite".to_owned();
-        let mut env = Env::default();
-        env.set(vec![(
-            "DB_DATABASE".to_owned(),
-            "storage/stoke.sqlite".to_owned(),
-        )]);
+        let env = Env::from_iter([("DB_DATABASE", "storage/stoke.sqlite")]);
 
         let parent = ensure_sqlite_connection_from_db_database(&mut config, &env, root);
         assert_eq!(parent.as_deref(), Some(Path::new("/tmp/stoke-sqlite-test/storage")));
@@ -666,8 +773,7 @@ mod tests {
         // In-memory DB_DATABASE sets max_connections = 1 and needs no parent directory.
         let mut config_mem = Config::default();
         config_mem.database.default = "sqlite".to_owned();
-        let mut mem_env = Env::default();
-        mem_env.set(vec![("DB_DATABASE".to_owned(), ":memory:".to_owned())]);
+        let mem_env = Env::from_iter([("DB_DATABASE", ":memory:")]);
         let mem_parent =
             ensure_sqlite_connection_from_db_database(&mut config_mem, &mem_env, root);
         assert!(mem_parent.is_none());
@@ -725,7 +831,63 @@ mod tests {
         let mem = DbSource::Url("sqlite::memory:".to_owned());
         assert!(connection_source_ready(&mem, dir.path()));
 
+        let mem_opts = DbSource::Sqlite(SqliteOptions::new().in_memory(true));
+        assert!(connection_source_ready(&mem_opts, dir.path()));
+
+        let missing_opts = DbSource::Sqlite(SqliteOptions::new().filename("storage/missing.sqlite"));
+        assert!(!connection_source_ready(&missing_opts, dir.path()));
+
+        let existing_opts = DbSource::Sqlite(SqliteOptions::new().filename(&db_file));
+        assert!(connection_source_ready(&existing_opts, dir.path()));
+
         let pg = DbSource::Url("postgres://user:pass@localhost/stoke".to_owned());
         assert!(connection_source_ready(&pg, dir.path()));
+    }
+
+    #[test]
+    fn location_path_parses_paths_safely_without_query_or_scheme_confusion() {
+        assert_eq!(
+            location_path("http://localhost:8000/cp/collections/articles?tab=main#top").as_deref(),
+            Some("/cp/collections/articles")
+        );
+        assert_eq!(
+            location_path("/cp/settings?saved=1").as_deref(),
+            Some("/cp/settings")
+        );
+        // Slashes inside query strings must never be mistaken for a `/cp` path.
+        assert_eq!(
+            location_path("http://localhost:8000?next=/cp/articles").as_deref(),
+            Some("/")
+        );
+        // Protocol-relative URLs and non-HTTP schemes must fail closed (`None`).
+        assert_eq!(location_path("//evil.example/cp/login"), None);
+        assert_eq!(location_path("javascript:alert(1)//cp"), None);
+    }
+
+    #[test]
+    fn inertia_cp_page_path_normalizes_prefix_and_excludes_non_inertia_endpoints() {
+        assert_eq!(normalize_cp_prefix("/cp"), "/cp");
+        assert_eq!(normalize_cp_prefix("/cp/"), "/cp");
+        assert_eq!(normalize_cp_prefix("cp/"), "/cp");
+        assert_eq!(normalize_cp_prefix("/"), "/");
+        assert_eq!(normalize_cp_prefix("   "), "/");
+
+        assert!(is_inertia_cp_page_path("/cp", "/cp/"));
+        assert!(is_inertia_cp_page_path("/cp/collections/articles", "/cp/"));
+        assert!(is_inertia_cp_page_path("/cp/login", "cp"));
+        assert!(!is_inertia_cp_page_path("/", "/cp"));
+        assert!(!is_inertia_cp_page_path("/cp-other", "/cp"));
+
+        // Non-Inertia CP sub-endpoints and `/broadcasting/auth` are excluded even when `cp_prefix == "/"`.
+        assert!(!is_inertia_cp_page_path("/broadcasting/auth", "/cp"));
+        assert!(!is_inertia_cp_page_path("/broadcasting/auth", "/"));
+        assert!(!is_inertia_cp_page_path("/cp/api/search", "/cp"));
+        assert!(!is_inertia_cp_page_path("/cp/api/taxonomies/tags/terms", "/cp"));
+        assert!(!is_inertia_cp_page_path("/cp/preview/session", "/cp"));
+        assert!(!is_inertia_cp_page_path("/cp/preview/tok_123", "/cp"));
+        assert!(!is_inertia_cp_page_path("/cp/assets/file/hero.png", "/cp"));
+        assert!(!is_inertia_cp_page_path("/cp/favicon.svg", "/cp"));
+        assert!(!is_inertia_cp_page_path("/api/search", "/"));
+        assert!(!is_inertia_cp_page_path("/preview/session", "/"));
     }
 }

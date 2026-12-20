@@ -1,7 +1,6 @@
 use std::fmt;
 use std::future::Future;
 
-use laravel::db::sqlx;
 use laravel::model::{BelongsTo, ComparableTo, FillValue, model};
 use laravel::time::Timestamp;
 use serde_json::Value;
@@ -51,40 +50,6 @@ impl From<String> for TokenHash {
 impl From<&str> for TokenHash {
     fn from(hash: &str) -> Self {
         Self(hash.to_owned())
-    }
-}
-
-impl<DB: sqlx::Database> sqlx::Type<DB> for TokenHash
-where
-    String: sqlx::Type<DB>,
-{
-    fn type_info() -> DB::TypeInfo {
-        <String as sqlx::Type<DB>>::type_info()
-    }
-
-    fn compatible(ty: &DB::TypeInfo) -> bool {
-        <String as sqlx::Type<DB>>::compatible(ty)
-    }
-}
-
-impl<'q, DB: sqlx::Database> sqlx::Encode<'q, DB> for TokenHash
-where
-    String: sqlx::Encode<'q, DB>,
-{
-    fn encode_by_ref(
-        &self,
-        buffer: &mut DB::ArgumentBuffer,
-    ) -> Result<sqlx::encode::IsNull, sqlx::error::BoxDynError> {
-        <String as sqlx::Encode<'q, DB>>::encode_by_ref(&self.0, buffer)
-    }
-}
-
-impl<'r, DB: sqlx::Database> sqlx::Decode<'r, DB> for TokenHash
-where
-    String: sqlx::Decode<'r, DB>,
-{
-    fn decode(value: DB::ValueRef<'r>) -> Result<Self, sqlx::error::BoxDynError> {
-        <String as sqlx::Decode<'r, DB>>::decode(value).map(Self)
     }
 }
 

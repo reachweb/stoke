@@ -558,7 +558,7 @@ fn resolve_unique_localized_slug(
         }
     }
 
-    format!("{base}-{}", ulid::Ulid::new().to_string().to_ascii_lowercase())
+    format!("{base}-{}", ulid::Ulid::generate().to_string().to_ascii_lowercase())
 }
 
 // ============================================================================

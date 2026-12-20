@@ -1141,7 +1141,7 @@ async fn resolve_unique_upload_path(
         }
     }
 
-    let suffix = ulid::Ulid::new().to_string().to_ascii_lowercase();
+    let suffix = ulid::Ulid::generate().to_string().to_ascii_lowercase();
     let fallback_name = match ext {
         Some(e) => format!("{stem}-{suffix}.{e}"),
         None => format!("{stem}-{suffix}"),

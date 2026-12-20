@@ -803,7 +803,7 @@ pub async fn schedule_entry(
     };
 
     // 2. Rotate `schedule_nonce` in `entry_schedules` and cancel any prior sleeping run.
-    let new_nonce = ulid::Ulid::new().to_string();
+    let new_nonce = ulid::Ulid::generate().to_string();
     let scheduled_ts = chrono_to_jiff(publish_dt)?;
 
     let previous_run_id = if let Some(mut prev_row) = EntrySchedule::query()

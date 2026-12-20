@@ -768,7 +768,7 @@ async fn broadcasting_auth_enforces_csrf_on_cross_site_requests_and_accepts_xsrf
             .await;
         login_resp.assert_redirect();
 
-        // A cross-site POST without any CSRF token MUST fail with 419.
+        // A cross-site POST without any CSRF token MUST fail with 403 + X-CSRF-Error: token-mismatch.
         let csrf_rejected = app
             .post("/broadcasting/auth")
             .with_cookies_from(&login_resp)
@@ -780,9 +780,10 @@ async fn broadcasting_auth_enforces_csrf_on_cross_site_requests_and_accepts_xsrf
             .await;
         assert_eq!(
             csrf_rejected.status(),
-            419,
-            "expected 419 CSRF rejection on /broadcasting/auth without token"
+            403,
+            "expected 403 CSRF rejection on /broadcasting/auth without token"
         );
+        assert_eq!(csrf_rejected.header("x-csrf-error"), Some("token-mismatch"));
 
         // 1. Plaintext session CSRF token (e.g. `<meta name="csrf-token">`) passes via `X-CSRF-TOKEN`.
         let plaintext_csrf_token = login_resp
@@ -840,7 +841,11 @@ async fn broadcasting_auth_enforces_csrf_on_cross_site_requests_and_accepts_xsrf
                 "channel_name": "private-cp.ai.inbox",
             }))
             .await;
-        assert_eq!(stale_meta_rejected.status(), 419);
+        assert_eq!(stale_meta_rejected.status(), 403);
+        assert_eq!(
+            stale_meta_rejected.header("x-csrf-error"),
+            Some("token-mismatch")
+        );
 
         // 4. Session-bound preview tokens authorize ONLY inside the session that minted them,
         //    failing closed even for the same user in a second distinct login session.

@@ -14,7 +14,9 @@ const mockVisit = vi.fn();
 const mockPost = vi.fn();
 const mockReload = vi.fn();
 const mockToastSuccess = vi.fn();
+const mockToastError = vi.fn();
 let currentMockFlash: Record<string, unknown> = {};
+let currentMockPropFlash: Record<string, unknown> = {};
 let currentMockBrand: SharedBrand = {
     name: 'Stoke',
     logoSvg: null,
@@ -71,7 +73,7 @@ function buildMockSharedProps(): SharedPageProps {
             monogram: 'FF',
             isDefault: true,
         },
-        flash: {},
+        flash: currentMockPropFlash,
         aiPendingCount: 3,
         errors: {},
     };
@@ -80,7 +82,7 @@ function buildMockSharedProps(): SharedPageProps {
 vi.mock('sonner', () => ({
     toast: Object.assign(vi.fn(), {
         success: (...args: unknown[]) => mockToastSuccess(...args),
-        error: vi.fn(),
+        error: (...args: unknown[]) => mockToastError(...args),
         warning: vi.fn(),
     }),
 }));
@@ -117,7 +119,9 @@ describe('T4.2 StudioLayout, Dashboard & StudioPortalContext', () => {
         mockPost.mockReset();
         mockReload.mockReset();
         mockToastSuccess.mockReset();
+        mockToastError.mockReset();
         currentMockFlash = {};
+        currentMockPropFlash = {};
         currentMockBrand = {
             name: 'Stoke',
             logoSvg: null,
@@ -381,5 +385,19 @@ describe('T4.2 StudioLayout, Dashboard & StudioPortalContext', () => {
         );
         expect(customSvgRender.container.querySelector('svg[data-stoke-logo]')).toBeNull();
         customSvgRender.unmount();
+    });
+
+    it('bridges session-shared flash errors into Sonner toasts on AuthLayout', () => {
+        currentMockPropFlash = {
+            error: 'Your session expired. Please try again.',
+        };
+
+        render(
+            <AuthLayout variant="login">
+                <div>Sign in form</div>
+            </AuthLayout>,
+        );
+
+        expect(mockToastError).toHaveBeenCalledWith('Your session expired. Please try again.');
     });
 });

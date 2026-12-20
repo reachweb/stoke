@@ -9,9 +9,9 @@ The Control Panel (`/cp/*`) is a React 19 + TypeScript + Tailwind CSS v4 + `shad
 
 ## Strict Route & Middleware Isolation
 
-- **Control Panel (`/cp/*`):** Mounted inside `routing.web(...)` with session, CSRF (`PreventRequestForgery`), auth/RBAC middleware, and `inertia::Middleware`.
+- **Control Panel (`/cp/*`):** Mounted inside `routing.web(...)` with session, CSRF (`PreventRequestForgery`, returning `403` + `X-CSRF-Error: token-mismatch`, or `303` redirect-back + flash on `X-Inertia: true` CP visits), auth/RBAC middleware, and `inertia::Middleware`.
 - **Stateless routes (public delivery, `/img/*`, `/sitemap.xml`, `/robots.txt`, `/rss/*`, `/api/v1/content/*`, `/mcp`):** Mounted inside `routing.routes(...)` with **zero** session, CSRF, or Inertia overhead.
-- **Routing syntax (`laravel-rust v0.1.5`):** Use `{*path}` for catch-all wildcards; path params must terminate their segment; `Router` has no `nest_service` (use `route.on(&[Method::GET, Method::POST, Method::DELETE], path, handler)`).
+- **Routing syntax (`laravel-rust v0.4.0`):** Use `{*path}` for catch-all wildcards; path params must terminate their segment; `Router` has no `nest_service` (use `route.on(&[Method::GET, Method::POST, Method::DELETE], path, handler)`); keep `.fallback(public::resolve)` (`GET`/`HEAD`-only in `v0.3+`, preserving `public/` static file serving).
 
 ## Three-Layer Design Token Architecture (`resources/css/app.css`)
 
@@ -24,9 +24,9 @@ Stoke follows the **"Quiet Studio" (Ink and Coral)** visual system: cool Graphit
 
 **Token rule:** Never hardcode hex/RGB colors inside `resources/js/` React components. Always reference semantic Tailwind classes backed by Layer 2/3 tokens. Never use coral for buttons, small text, badges, neutral notices, or focus outlines.
 
-## Mandatory `src/compat/` Adapters (`laravel-rust v0.1.5`)
+## Mandatory `src/compat/` Adapters (`laravel-rust v0.4.0`)
 
-Isolate CP handlers and services from `0.1.x` beta framework churn by routing through `src/compat/`:
+Isolate CP handlers and services from `0.x` beta framework churn by routing through `src/compat/`:
 
 | Adapter | Purpose & Key Symbols |
 | :--- | :--- |
