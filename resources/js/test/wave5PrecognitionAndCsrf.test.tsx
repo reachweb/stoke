@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getErrorMessageAtPath } from '@/components/fields/BlueprintForm';
 import {
     LivePreviewPane,
     type PreviewSessionState,
@@ -394,6 +395,50 @@ describe('Wave 5 — Centralized X-CSRF-Error: token-mismatch Recovery', () => {
         expect(mockToastWarning).not.toHaveBeenCalled();
     });
 
+    it('concurrent cpFetch calls deduplicate GET /cp/csrf into a single refresh request', async () => {
+        let resolveRefresh!: (resp: Response) => void;
+        let refreshCalls = 0;
+        const mutatingAttempts = new Map<string, number>();
+
+        vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+            const url = String(input);
+            if (url === '/cp/csrf') {
+                refreshCalls += 1;
+                return new Promise<Response>((resolve) => {
+                    resolveRefresh = resolve;
+                });
+            }
+            const attempt = (mutatingAttempts.get(url) ?? 0) + 1;
+            mutatingAttempts.set(url, attempt);
+            if (attempt === 1) {
+                return Promise.resolve(
+                    new Response('CSRF mismatch', {
+                        status: 403,
+                        headers: { 'X-CSRF-Error': 'token-mismatch' },
+                    }),
+                );
+            }
+            const headers = init?.headers as Record<string, string> | undefined;
+            expect(headers?.['X-XSRF-TOKEN']).toBe('deduped-fresh-token');
+            return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+        });
+
+        const p1 = cpFetch('/cp/settings', { method: 'PUT', body: '{}' }, { cpPrefix: '/cp' });
+        const p2 = cpFetch('/cp/entries/1/autosave', { method: 'PUT', body: '{}' }, { cpPrefix: '/cp' });
+
+        await waitFor(() => {
+            expect(refreshCalls).toBe(1);
+        });
+
+        document.cookie = 'XSRF-TOKEN=deduped-fresh-token; path=/';
+        resolveRefresh(new Response(null, { status: 204 }));
+
+        const [r1, r2] = await Promise.all([p1, p2]);
+        expect(r1.status).toBe(200);
+        expect(r2.status).toBe(200);
+        expect(refreshCalls).toBe(1);
+    });
+
     it('handleInertiaCsrfHttpException prevents default modal, refreshes CSRF, and notifies via Sonner', async () => {
         const fetchSpy = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(null, { status: 204 }));
         const preventDefault = vi.fn();
@@ -628,6 +673,9 @@ describe('Wave 5 — Client Precognition Blur Validation (Auth/Setup & Entries/E
 
         render(<SetupPage />);
 
+        const passwordInput = document.getElementById('setup-password') as HTMLInputElement;
+        fireEvent.change(passwordInput, { target: { value: 'super-secret-password-99!' } });
+
         const emailInput = screen.getByLabelText(/^email$/i);
         fireEvent.change(emailInput, { target: { value: 'bad-email' } });
         fireEvent.blur(emailInput);
@@ -647,6 +695,22 @@ describe('Wave 5 — Client Precognition Blur Validation (Auth/Setup & Entries/E
                 }),
             }),
         );
+        const sentSetupBody = JSON.parse(String(fetchSpy.mock.calls[0]![1]?.body)) as Record<
+            string,
+            unknown
+        >;
+        expect(sentSetupBody).toEqual({ email: 'bad-email' });
+        expect(sentSetupBody).not.toHaveProperty('password');
+        expect(sentSetupBody).not.toHaveProperty('password_confirmation');
+
+        // Emptying email clears any stale Precognition error cleanly.
+        fireEvent.change(emailInput, { target: { value: '' } });
+        fireEvent.blur(emailInput);
+        await waitFor(() => {
+            expect(
+                screen.queryByText(/must be a valid email address/i),
+            ).not.toBeInTheDocument();
+        });
 
         fireEvent.change(emailInput, { target: { value: 'theo@fieldnotes.dev' } });
         fireEvent.blur(emailInput);
@@ -717,6 +781,102 @@ describe('Wave 5 — Client Precognition Blur Validation (Auth/Setup & Entries/E
             expect(
                 screen.queryByText(/is already used by an entry in Articles/i),
             ).not.toBeInTheDocument();
+        });
+    });
+
+    it('resolves indexed relation errors inline and isolates concurrent per-field Precognition blurs', async () => {
+        // Direct unit check for array-backed RHF relation errors (`data.related.0`).
+        expect(
+            getErrorMessageAtPath(
+                {
+                    data: {
+                        related: [{ type: 'server', message: 'Referenced entry "ghost" does not exist.' }],
+                    },
+                },
+                'data.related',
+            ),
+        ).toBe('Referenced entry "ghost" does not exist.');
+
+        let resolveSlug!: (resp: Response) => void;
+        let resolveCode!: (resp: Response) => void;
+        let slugAborted = false;
+
+        vi.spyOn(globalThis, 'fetch').mockImplementation((_input, init) => {
+            const headers = init?.headers as Record<string, string> | undefined;
+            const validateOnly = headers?.['Precognition-Validate-Only'];
+            if (validateOnly === 'slug') {
+                init?.signal?.addEventListener('abort', () => {
+                    slugAborted = true;
+                });
+                return new Promise<Response>((resolve) => {
+                    resolveSlug = resolve;
+                });
+            }
+            if (validateOnly === 'data.code') {
+                return new Promise<Response>((resolve) => {
+                    resolveCode = resolve;
+                });
+            }
+            return Promise.resolve(
+                new Response(null, { status: 204, headers: { 'Precognition-Success': 'true' } }),
+            );
+        });
+
+        const payload = makeCreateEntryPayload();
+        payload.blueprint.sections[0]!.fields.push({
+            handle: 'code',
+            display: 'Reference Code',
+            type: 'text',
+            required: false,
+            localizable: true,
+            width: 100,
+            validate: [{ rule: 'unique_in_collection' }],
+        });
+        payload.entry.data = { title: 'Hello', code: 'DUP-01' };
+
+        render(
+            <TooltipProvider>
+                <EntriesEdit {...payload} />
+            </TooltipProvider>,
+        );
+
+        const slugInput = document.getElementById('entry-slug') as HTMLInputElement;
+        const codeInput = screen.getByLabelText(/reference code/i);
+
+        fireEvent.change(slugInput, { target: { value: 'colliding-slug' } });
+        fireEvent.blur(slugInput);
+        fireEvent.blur(codeInput);
+
+        await waitFor(() => {
+            expect(resolveSlug).toBeTypeOf('function');
+            expect(resolveCode).toBeTypeOf('function');
+        });
+        expect(slugAborted).toBe(false);
+
+        resolveSlug(
+            new Response(
+                JSON.stringify({
+                    message: 'Slug collision',
+                    errors: { slug: ['Slug "colliding-slug" is already used.'] },
+                }),
+                { status: 422, headers: { 'Content-Type': 'application/json' } },
+            ),
+        );
+        resolveCode(
+            new Response(
+                JSON.stringify({
+                    message: 'Code collision',
+                    errors: { 'data.code': ['Reference code "DUP-01" is already in use.'] },
+                }),
+                { status: 422, headers: { 'Content-Type': 'application/json' } },
+            ),
+        );
+
+        await waitFor(() => {
+            expect(screen.getByText(/Slug "colliding-slug" is already used\./i)).toBeInTheDocument();
+            expect(
+                screen.getByText(/Reference code "DUP-01" is already in use\./i),
+            ).toBeInTheDocument();
         });
     });
 });

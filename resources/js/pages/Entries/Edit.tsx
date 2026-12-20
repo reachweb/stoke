@@ -504,12 +504,18 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
     const bypassLeaveGuardRef = React.useRef(false);
     const autosaveAbortRef = React.useRef<AbortController | null>(null);
     const autosaveSeqRef = React.useRef(0);
-    const precognitionAbortRef = React.useRef<AbortController | null>(null);
-    const precognitionSeqRef = React.useRef(0);
+    const precognitionRequestsRef = React.useRef<
+        Map<string, { controller: AbortController; seq: number }>
+    >(new Map());
+    const precognitionSeqCounterRef = React.useRef(0);
     React.useEffect(() => {
+        const activePrecognition = precognitionRequestsRef.current;
         return () => {
             autosaveAbortRef.current?.abort();
-            precognitionAbortRef.current?.abort();
+            for (const entryReq of activePrecognition.values()) {
+                entryReq.controller.abort();
+            }
+            activePrecognition.clear();
         };
     }, []);
     const [pendingNavigationUrl, setPendingNavigationUrl] = React.useState<string | null>(null);
@@ -883,10 +889,12 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                 return;
             }
 
-            precognitionAbortRef.current?.abort();
+            const requestKey = fields.join(',');
+            const activeRequests = precognitionRequestsRef.current;
+            activeRequests.get(requestKey)?.controller.abort();
             const controller = new AbortController();
-            precognitionAbortRef.current = controller;
-            const seq = ++precognitionSeqRef.current;
+            const seq = ++precognitionSeqCounterRef.current;
+            activeRequests.set(requestKey, { controller, seq });
 
             try {
                 const result = await precognitiveValidate({
@@ -907,7 +915,8 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                     cpPrefix,
                 });
 
-                if (controller.signal.aborted || seq !== precognitionSeqRef.current) {
+                const latest = activeRequests.get(requestKey);
+                if (controller.signal.aborted || !latest || latest.seq !== seq) {
                     return;
                 }
 
@@ -916,18 +925,19 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                         form.clearErrors(field as Path<EntryFormValues>);
                     }
                 } else if (result.status === 422) {
-                    const returnedKeys = new Set(
-                        Object.keys(result.errors).map((k) => (k === 'meta.slug' ? 'slug' : k)),
-                    );
+                    // Clear each validated field (including stale indexed entries like `data.related.0`)
+                    // before hydrating the latest server errors for that field or its descendants.
                     for (const field of fields) {
-                        if (!returnedKeys.has(field)) {
-                            form.clearErrors(field as Path<EntryFormValues>);
-                        }
+                        form.clearErrors(field as Path<EntryFormValues>);
                     }
                     applyServerErrorsToForm(result.errors, form.setError);
                 }
             } catch {
                 // Ignore transient abort/network errors during background blur checks.
+            } finally {
+                if (activeRequests.get(requestKey)?.seq === seq) {
+                    activeRequests.delete(requestKey);
+                }
             }
         },
         [

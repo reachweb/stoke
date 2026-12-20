@@ -1068,13 +1068,29 @@ async fn precognition_validates_entries_slug_uri_collisions_relations_and_terms_
             .await
             .assert_forbidden();
 
-        // 6. Zero files created on disk after all Precognition requests.
+        // 6. Non-Precognitive PUT with stale expectedEtag + invalid Blueprint field must still
+        //    preserve 409 Conflict (`etag_mismatch`) precedence over 422 validation errors.
+        let stale_etag_put = app
+            .put("/cp/collections/articles/entries/01JART00000000000000000002")
+            .header("Accept", "application/json")
+            .json(json!({
+                "slug": "blueprints-in-git",
+                "status": "draft",
+                "expectedEtag": "stale-etag-from-another-tab",
+                "data": { "title": "" }
+            }))
+            .acting_as(&admin)
+            .await;
+        stale_etag_put.assert_status(409);
+        assert_eq!(stale_etag_put.json()["error"], "etag_mismatch");
+
+        // 7. Zero files created on disk after all Precognition requests.
         let after_files: usize = fs::read_dir(root.join("content/collections/articles"))
             .unwrap()
             .count();
         assert_eq!(initial_files, after_files);
 
-        // 7. POST /cp/api/taxonomies/tags/terms Precognition checks duplicate/reserved slugs without writing YAML.
+        // 8. POST /cp/api/taxonomies/tags/terms Precognition checks duplicate/reserved slugs without writing YAML.
         let dup_term = app
             .post("/cp/api/taxonomies/tags/terms")
             .precognitive()

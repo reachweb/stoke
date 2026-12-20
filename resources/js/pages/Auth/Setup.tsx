@@ -71,21 +71,26 @@ export default function Setup() {
         (field: 'name' | 'email' | 'password') => {
             const value = data[field];
             if (typeof value !== 'string' || !value.trim()) {
+                precognitionAbortRef.current?.abort();
+                clearErrors(field);
                 return;
             }
             precognitionAbortRef.current?.abort();
             const controller = new AbortController();
             precognitionAbortRef.current = controller;
 
+            const payload: Record<string, string> =
+                field === 'password'
+                    ? {
+                          password: data.password,
+                          password_confirmation: data.password_confirmation,
+                      }
+                    : { [field]: value };
+
             void precognitiveValidate({
                 url: `${cpPrefix}/setup`,
                 method: 'POST',
-                payload: {
-                    name: data.name,
-                    email: data.email,
-                    password: data.password,
-                    password_confirmation: data.password_confirmation,
-                },
+                payload,
                 validateOnly: [field],
                 signal: controller.signal,
                 cpPrefix,

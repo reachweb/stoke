@@ -18,6 +18,12 @@ use laravel::http::{Request, Response};
 
 use crate::compat::inertia::{FieldError, normalize_field_path, to_invalid_input};
 
+/// Maximum byte length accepted for `Precognition-Validate-Only` headers.
+pub const MAX_VALIDATE_ONLY_BYTES: usize = 4_096;
+
+/// Maximum comma-separated field patterns accepted in `Precognition-Validate-Only`.
+pub const MAX_VALIDATE_ONLY_PATTERNS: usize = 128;
+
 /// Zero-allocation, ReDoS-safe matcher for the `Precognition-Validate-Only` header.
 ///
 /// Supports comma-separated dotted field patterns where `*` matches one or more non-`.`
@@ -37,18 +43,38 @@ impl ValidateOnlyMatcher {
 
     /// Parses the optional `Precognition-Validate-Only` header from `request`.
     ///
-    /// Returns `400 Bad Request` when the header contains invalid UTF-8, matching `laravel-rust`.
+    /// - Returns `Ok(None)` when the header is absent or blank/whitespace-only so invalid
+    ///   payloads are never silently passed by an empty filter.
+    /// - Returns `400 Bad Request` on invalid UTF-8 or headers exceeding [`MAX_VALIDATE_ONLY_BYTES`]
+    ///   or [`MAX_VALIDATE_ONLY_PATTERNS`].
     pub fn from_request(request: &Request) -> laravel::Result<Option<Self>> {
-        request
-            .headers()
-            .get("precognition-validate-only")
-            .map(|header| {
-                header
-                    .to_str()
-                    .map(Self::new)
-                    .map_err(|_| laravel::abort_with(400, "Invalid Precognition-Validate-Only header."))
-            })
-            .transpose()
+        let Some(header) = request.headers().get("precognition-validate-only") else {
+            return Ok(None);
+        };
+        let raw = header
+            .to_str()
+            .map_err(|_| laravel::abort_with(400, "Invalid Precognition-Validate-Only header."))?;
+        if raw.len() > MAX_VALIDATE_ONLY_BYTES {
+            return Err(laravel::abort_with(
+                400,
+                "Precognition-Validate-Only header exceeds maximum allowed length.",
+            ));
+        }
+        let pattern_count = raw
+            .split(',')
+            .map(str::trim)
+            .filter(|pat| !pat.is_empty())
+            .count();
+        if pattern_count == 0 {
+            return Ok(None);
+        }
+        if pattern_count > MAX_VALIDATE_ONLY_PATTERNS {
+            return Err(laravel::abort_with(
+                400,
+                "Precognition-Validate-Only header exceeds maximum allowed pattern count.",
+            ));
+        }
+        Ok(Some(Self::new(raw)))
     }
 
     /// Returns `true` when normalized dotted `path` matches any pattern in this header.
@@ -232,5 +258,39 @@ mod tests {
         let matcher = ValidateOnlyMatcher::new(huge);
         assert!(matcher.matches("a.f1999.b"));
         assert!(!matcher.matches("a.f2000.b"));
+    }
+
+    #[test]
+    fn validate_only_from_request_treats_blank_as_none_and_rejects_oversized_headers() {
+        let make_req = |header_val: &str| {
+            let http_req = laravel::axum::http::Request::builder()
+                .method("POST")
+                .uri("/cp/settings")
+                .header("precognition-validate-only", header_val)
+                .body(laravel::axum::body::Body::empty())
+                .unwrap();
+            Request::from_http(http_req)
+        };
+
+        let blank_req = make_req("   ,  ");
+        assert!(ValidateOnlyMatcher::from_request(&blank_req).unwrap().is_none());
+
+        let too_many = (0..=MAX_VALIDATE_ONLY_PATTERNS)
+            .map(|i| format!("f{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let many_req = make_req(&too_many);
+        assert!(ValidateOnlyMatcher::from_request(&many_req).is_err());
+
+        let oversized = "a".repeat(MAX_VALIDATE_ONLY_BYTES + 1);
+        let big_req = make_req(&oversized);
+        assert!(ValidateOnlyMatcher::from_request(&big_req).is_err());
+
+        let valid_req = make_req("slug, data.author");
+        let parsed = ValidateOnlyMatcher::from_request(&valid_req)
+            .unwrap()
+            .expect("valid header parses");
+        assert!(parsed.matches("meta.slug"));
+        assert!(parsed.matches("data.author"));
     }
 }

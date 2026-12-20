@@ -315,10 +315,17 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedBlueprintCreate {
     }
 }
 
+/// Validated schema AST produced by [`ValidatedBlueprintUpdate`] without redundant rebuilds.
+enum ValidatedSchemaAst {
+    Fieldset(Fieldset),
+    Blueprint(Blueprint),
+}
+
 /// Precognition-aware validated payload for `PUT /cp/blueprints/{*key}`.
 pub struct ValidatedBlueprintUpdate {
     parsed_key: ParsedSchemaKey,
-    payload: UpdateSchemaPayload,
+    schema: Option<ValidatedSchemaAst>,
+    expected_etag: Option<String>,
     request: Request,
 }
 
@@ -407,11 +414,22 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedBlueprintUpdate {
         }
 
         // Run full Blueprint/Fieldset/Block AST, YAML round-trip, and reserved-handle validation
-        // without touching disk so Precognition and live saves share one authoritative validator.
+        // without touching disk or compiling Draft 2020-12 JSON Schema redundantly.
         let graph = app_state.content_store.load();
-        let (_, _, _, ast_errors) =
-            validate_and_render_preview(&app_state, &graph, &parsed_key, &payload);
-        errors.extend(ast_errors);
+        let validated_ast = match validate_schema_ast(&graph, &parsed_key, &payload) {
+            Ok((ast, _yaml)) => Some(ast),
+            Err((_yaml, ast_errors)) => {
+                errors.extend(ast_errors);
+                None
+            }
+        };
+
+        let expected_etag = payload
+            .expected_etag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
 
         if request.is_precognitive() {
             if let Some(rejection) = precognitive_rejection_for_errors(&request, errors) {
@@ -419,7 +437,8 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedBlueprintUpdate {
             }
             return Ok(Self {
                 parsed_key,
-                payload,
+                schema: validated_ast,
+                expected_etag,
                 request,
             });
         }
@@ -448,7 +467,8 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedBlueprintUpdate {
 
         Ok(Self {
             parsed_key,
-            payload,
+            schema: validated_ast,
+            expected_etag,
             request,
         })
     }
@@ -1255,99 +1275,94 @@ fn build_builder_catalogs(state: &AppState, graph: &ContentGraph) -> BuilderCata
     }
 }
 
+/// Builds and validates a Fieldset/Block/Blueprint AST + YAML round-trip + resolved imports
+/// without compiling Draft 2020-12 JSON Schema (shared by `ValidatedBlueprintUpdate` and preview).
+fn validate_schema_ast(
+    graph: &ContentGraph,
+    parsed_key: &ParsedSchemaKey,
+    payload: &UpdateSchemaPayload,
+) -> Result<(ValidatedSchemaAst, String), (String, Vec<FieldError>)> {
+    match parsed_key {
+        ParsedSchemaKey::Fieldset { handle } => {
+            let fs = build_fieldset_from_payload(handle, payload)
+                .map_err(|errors| (String::new(), errors))?;
+            let yaml = serialize_fieldset_yaml(&fs)
+                .map_err(|msg| (String::new(), vec![FieldError::new("schema", msg)]))?;
+            if let Err(err) = Fieldset::from_yaml_str(&yaml) {
+                return Err((yaml, map_blueprint_error_to_field_errors(&err)));
+            }
+            let mut candidate_fieldsets = graph.fieldsets.clone();
+            candidate_fieldsets.insert(fs.handle.clone(), Arc::new(fs.clone()));
+            let probe = Blueprint {
+                handle: fs.handle.clone(),
+                namespace: "fieldsets".to_owned(),
+                title: fs.title.clone(),
+                description: fs.description.clone(),
+                icon: None,
+                color: None,
+                sections: IndexMap::from([(
+                    "main".to_owned(),
+                    BlueprintSection {
+                        display: fs.title.clone(),
+                        placement: SectionPlacement::Main,
+                        fields: vec![BlueprintFieldEntry::Import {
+                            import: fs.handle.clone(),
+                            prefix: None,
+                        }],
+                    },
+                )]),
+            };
+            if let Err(err) = probe.resolve_fields(&candidate_fieldsets, &graph.blocks) {
+                return Err((yaml, map_blueprint_error_to_field_errors(&err)));
+            }
+            Ok((ValidatedSchemaAst::Fieldset(fs), yaml))
+        }
+        ParsedSchemaKey::Block { .. } | ParsedSchemaKey::Blueprint { .. } => {
+            let bp = build_blueprint_from_payload(parsed_key, payload)
+                .map_err(|errors| (String::new(), errors))?;
+            let yaml = serialize_blueprint_yaml(&bp)
+                .map_err(|msg| (String::new(), vec![FieldError::new("schema", msg)]))?;
+            if let Err(err) = Blueprint::from_yaml_str(&yaml) {
+                return Err((yaml, map_blueprint_error_to_field_errors(&err)));
+            }
+            let mut candidate_blocks = graph.blocks.clone();
+            if matches!(parsed_key, ParsedSchemaKey::Block { .. }) {
+                candidate_blocks.insert(bp.handle.clone(), Arc::new(bp.clone()));
+            }
+            if let Err(err) = bp.resolve_fields(&graph.fieldsets, &candidate_blocks) {
+                return Err((yaml, map_blueprint_error_to_field_errors(&err)));
+            }
+            Ok((ValidatedSchemaAst::Blueprint(bp), yaml))
+        }
+    }
+}
+
 fn validate_and_render_preview(
     state: &AppState,
     graph: &ContentGraph,
     parsed_key: &ParsedSchemaKey,
     payload: &UpdateSchemaPayload,
 ) -> (bool, String, Value, Vec<FieldError>) {
-    match parsed_key {
-        ParsedSchemaKey::Fieldset { handle } => match build_fieldset_from_payload(handle, payload) {
-            Err(errors) => (false, String::new(), json!({}), errors),
-            Ok(fs) => {
-                let yaml = match serialize_fieldset_yaml(&fs) {
-                    Ok(y) => y,
-                    Err(msg) => {
-                        return (false, String::new(), json!({}), vec![FieldError::new("schema", msg)]);
-                    }
-                };
-                if let Err(err) = Fieldset::from_yaml_str(&yaml) {
-                    return (false, yaml, json!({}), map_blueprint_error_to_field_errors(&err));
-                }
-                let mut candidate_fieldsets = graph.fieldsets.clone();
-                candidate_fieldsets.insert(fs.handle.clone(), Arc::new(fs.clone()));
-                let probe = Blueprint {
-                    handle: fs.handle.clone(),
-                    namespace: "fieldsets".to_owned(),
-                    title: fs.title.clone(),
-                    description: fs.description.clone(),
-                    icon: None,
-                    color: None,
-                    sections: IndexMap::from([(
-                        "main".to_owned(),
-                        BlueprintSection {
-                            display: fs.title.clone(),
-                            placement: SectionPlacement::Main,
-                            fields: vec![BlueprintFieldEntry::Import {
-                                import: fs.handle.clone(),
-                                prefix: None,
-                            }],
-                        },
-                    )]),
-                };
-                if let Err(err) = probe.resolve_fields(&candidate_fieldsets, &graph.blocks) {
-                    return (false, yaml, json!({}), map_blueprint_error_to_field_errors(&err));
-                }
-                let schema = compile_fieldset_json_schema(state, graph, &fs);
-                (true, yaml, schema, Vec::new())
+    match validate_schema_ast(graph, parsed_key, payload) {
+        Err((yaml, errors)) => (false, yaml, json!({}), errors),
+        Ok((ValidatedSchemaAst::Fieldset(fs), yaml)) => {
+            let schema = compile_fieldset_json_schema(state, graph, &fs);
+            (true, yaml, schema, Vec::new())
+        }
+        Ok((ValidatedSchemaAst::Blueprint(bp), yaml)) => {
+            let mut candidate_blocks = graph.blocks.clone();
+            if matches!(parsed_key, ParsedSchemaKey::Block { .. }) {
+                candidate_blocks.insert(bp.handle.clone(), Arc::new(bp.clone()));
             }
-        },
-        ParsedSchemaKey::Block { .. } | ParsedSchemaKey::Blueprint { .. } => {
-            match build_blueprint_from_payload(parsed_key, payload) {
-                Err(errors) => (false, String::new(), json!({}), errors),
-                Ok(bp) => {
-                    let yaml = match serialize_blueprint_yaml(&bp) {
-                        Ok(y) => y,
-                        Err(msg) => {
-                            return (
-                                false,
-                                String::new(),
-                                json!({}),
-                                vec![FieldError::new("schema", msg)],
-                            );
-                        }
-                    };
-                    if let Err(err) = Blueprint::from_yaml_str(&yaml) {
-                        return (
-                            false,
-                            yaml,
-                            json!({}),
-                            map_blueprint_error_to_field_errors(&err),
-                        );
-                    }
-                    let mut candidate_blocks = graph.blocks.clone();
-                    if matches!(parsed_key, ParsedSchemaKey::Block { .. }) {
-                        candidate_blocks.insert(bp.handle.clone(), Arc::new(bp.clone()));
-                    }
-                    if let Err(err) = bp.resolve_fields(&graph.fieldsets, &candidate_blocks) {
-                        return (
-                            false,
-                            yaml,
-                            json!({}),
-                            map_blueprint_error_to_field_errors(&err),
-                        );
-                    }
-                    let hints = build_graph_hints(state, graph);
-                    let schema = compile_blueprint_to_json_schema(
-                        &bp,
-                        &graph.fieldsets,
-                        &candidate_blocks,
-                        &hints,
-                    )
-                    .unwrap_or_else(|_| json!({ "type": "object", "properties": {} }));
-                    (true, yaml, schema, Vec::new())
-                }
-            }
+            let hints = build_graph_hints(state, graph);
+            let schema = compile_blueprint_to_json_schema(
+                &bp,
+                &graph.fieldsets,
+                &candidate_blocks,
+                &hints,
+            )
+            .unwrap_or_else(|_| json!({ "type": "object", "properties": {} }));
+            (true, yaml, schema, Vec::new())
         }
     }
 }
@@ -1871,22 +1886,21 @@ pub async fn update(
 ) -> laravel::Result<Response> {
     let ValidatedBlueprintUpdate {
         parsed_key,
-        payload,
+        schema,
+        expected_etag,
         request,
     } = validated;
+    let expected_etag = expected_etag.as_deref();
 
-    let expected_etag = payload
-        .expected_etag
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let Some(validated_schema) = schema else {
+        return handle_validation_errors(
+            &request,
+            vec![FieldError::new("schema", "Invalid schema definition.")],
+        );
+    };
 
-    let save_outcome: Result<(String, Value, String), StoreError> = match &parsed_key {
-        ParsedSchemaKey::Fieldset { handle } => {
-            let fs = match build_fieldset_from_payload(handle, &payload) {
-                Ok(fs) => fs,
-                Err(errors) => return handle_validation_errors(&request, errors),
-            };
+    let save_outcome: Result<(String, Value, String), StoreError> = match validated_schema {
+        ValidatedSchemaAst::Fieldset(fs) => {
             match state.content_store.save_fieldset(fs, expected_etag).await {
                 Ok(saved) => {
                     let updated_graph = state.content_store.load();
@@ -1897,11 +1911,7 @@ pub async fn update(
                 Err(err) => Err(err),
             }
         }
-        ParsedSchemaKey::Block { .. } | ParsedSchemaKey::Blueprint { .. } => {
-            let bp = match build_blueprint_from_payload(&parsed_key, &payload) {
-                Ok(bp) => bp,
-                Err(errors) => return handle_validation_errors(&request, errors),
-            };
+        ValidatedSchemaAst::Blueprint(bp) => {
             match state.content_store.save_blueprint(bp, expected_etag).await {
                 Ok(saved) => {
                     let updated_graph = state.content_store.load();

@@ -225,6 +225,17 @@ pub enum StoreEvent {
     },
 }
 
+/// Internal result of preparing and validating an [`UpsertEntryInput`] against a graph snapshot.
+struct PreparedEntryCandidate {
+    existing: Option<Arc<Entry>>,
+    blueprint_opt: Option<Arc<Blueprint>>,
+    candidate_entry: Entry,
+    write_path: PathBuf,
+    final_rel_path: PathBuf,
+    canonical_rel: String,
+    blocking_errors: Vec<ValidationDiagnostic>,
+}
+
 /// Input payload for [`ContentStore::upsert_entry`].
 #[derive(Debug, Clone)]
 pub struct UpsertEntryInput {
@@ -621,16 +632,23 @@ impl ContentStore {
     /// Validates a candidate entry mutation purely in memory against the current [`ContentGraph`]
     /// snapshot without acquiring `write_lock`, writing to disk, or mutating any indexes.
     ///
-    /// Used by Laravel Precognition live validation (`POST /cp/collections/{handle}`,
-    /// `PUT /cp/collections/{handle}/entries/{id}`) so slug / `duplicate_uri` collisions,
-    /// coercion issues, Blueprint rules, and relation references are collected in one pass
-    /// without short-circuiting unrelated fields.
+    /// Shares the same candidate preparation and validation pipeline as [`Self::upsert_entry`]
+    /// while collecting all field diagnostics in one pass for Laravel Precognition live validation.
     pub fn validate_entry_input(
         &self,
         input: &UpsertEntryInput,
     ) -> Result<Vec<ValidationDiagnostic>, StoreError> {
         let current = self.graph.load_full();
+        let prepared = self.prepare_entry_candidate(&current, input, true)?;
+        Ok(prepared.blocking_errors)
+    }
 
+    fn prepare_entry_candidate(
+        &self,
+        current: &Arc<ContentGraph>,
+        input: &UpsertEntryInput,
+        collect_all_errors: bool,
+    ) -> Result<PreparedEntryCandidate, StoreError> {
         let collection_cfg =
             current
                 .collections
@@ -643,9 +661,10 @@ impl ContentStore {
         let existing = input
             .id
             .as_deref()
-            .and_then(|id| current.entries_by_id.get(id));
+            .and_then(|id| current.entries_by_id.get(id))
+            .cloned();
 
-        if let Some(prev) = existing
+        if let Some(ref prev) = existing
             && prev.collection != input.collection
         {
             return Err(StoreError::InvalidInput {
@@ -665,14 +684,14 @@ impl ContentStore {
                 }
                 id.to_owned()
             }
-            None => "__precognition_new__".to_owned(),
+            None => ulid::Ulid::generate().to_string(),
         };
 
         let default_site = default_site_handle(&current.config);
         let site = input
             .site
             .clone()
-            .or_else(|| existing.map(|e| e.site.clone()))
+            .or_else(|| existing.as_ref().map(|e| e.site.clone()))
             .unwrap_or_else(|| {
                 infer_root_fallback_site(&current.config, Some(collection_cfg), &default_site)
             });
@@ -692,7 +711,7 @@ impl ContentStore {
             });
         }
 
-        if let Some(prev) = existing
+        if let Some(ref prev) = existing
             && prev.site != site
         {
             return Err(StoreError::InvalidInput {
@@ -706,7 +725,7 @@ impl ContentStore {
         let blueprint_key = input
             .blueprint
             .clone()
-            .or_else(|| existing.map(|e| e.blueprint.clone()))
+            .or_else(|| existing.as_ref().map(|e| e.blueprint.clone()))
             .or_else(|| collection_cfg.default_blueprint.clone())
             .unwrap_or_else(|| {
                 format!(
@@ -718,7 +737,10 @@ impl ContentStore {
         let normalized_body = normalize_body_for_storage(input.body_markdown.as_deref());
 
         let mut all_diagnostics = Vec::new();
-        let slug_valid = if input.slug.trim().is_empty() {
+        let slug_valid = if !collect_all_errors {
+            validate_safe_slug(&input.slug)?;
+            true
+        } else if input.slug.trim().is_empty() {
             all_diagnostics.push(ValidationDiagnostic {
                 severity: DiagnosticSeverity::Error,
                 category: DiagnosticCategory::Schema,
@@ -754,6 +776,7 @@ impl ContentStore {
             "_precognition_placeholder"
         };
 
+        // Compute target file path (handling dated prefix, multi-site subfolder, and extension).
         let target_rel_path = compute_entry_rel_path(
             collection_cfg,
             &current.config,
@@ -761,294 +784,7 @@ impl ContentStore {
             &default_site,
             effective_slug,
             input.published_at,
-            existing.map(Arc::as_ref),
-            normalized_body.is_some(),
-        );
-        let safe_target = SafePath::resolve(&self.root, &target_rel_path)?;
-        let resolved_rel_posix = posix_path(safe_target.relative());
-
-        let final_rel_path = if resolved_rel_posix != target_rel_path
-            && resolved_rel_posix.eq_ignore_ascii_case(&target_rel_path)
-            && let Some(desired_leaf) = Path::new(&target_rel_path).file_name()
-        {
-            safe_target
-                .relative()
-                .parent()
-                .map(|p| p.join(desired_leaf))
-                .unwrap_or_else(|| safe_target.relative().to_path_buf())
-        } else {
-            safe_target.relative().to_path_buf()
-        };
-        let canonical_rel = posix_path(&final_rel_path);
-
-        let mut slug_collision_recorded = false;
-        if slug_valid
-            && let Some(conflict) = current.entries_by_id.values().find(|e| {
-                e.id != entry_id && posix_path(&e.source_path).eq_ignore_ascii_case(&canonical_rel)
-            })
-        {
-            slug_collision_recorded = true;
-            all_diagnostics.push(ValidationDiagnostic {
-                severity: DiagnosticSeverity::Error,
-                category: DiagnosticCategory::Reference,
-                file: canonical_rel.clone(),
-                field_path: Some("meta.slug".to_owned()),
-                rule: "duplicate_uri".to_owned(),
-                expected: format!("Unique slug in collection '{}'", collection_cfg.handle),
-                actual: truncate_actual(&input.slug),
-                message: format!(
-                    "Entry path '{canonical_rel}' collides with existing entry '{}'.",
-                    conflict.id
-                ),
-                fix_hint: format!(
-                    "Choose a different slug so it does not collide with '{}'.",
-                    conflict.id
-                ),
-            });
-        }
-
-        let blueprint_opt =
-            current.resolve_collection_blueprint(&blueprint_key, &collection_cfg.handle);
-        let mut coerced_data = if let Some(bp) = blueprint_opt {
-            let mut raw_json = field_map_to_json_map(&input.data)
-                .map_err(|msg| StoreError::InvalidInput { message: msg })?;
-
-            if current.blueprint_declares_field(bp, "slug") && !raw_json.contains_key("slug") {
-                raw_json.insert("slug".to_owned(), Value::String(input.slug.clone()));
-            }
-
-            let (mut data, coercion_errs) = coerce_data_for_blueprint(
-                raw_json,
-                bp,
-                &current.fieldsets,
-                &current.blocks,
-                input.coercion_options,
-            );
-            for err in &coercion_errs {
-                all_diagnostics.push(ValidationDiagnostic::from_coercion_error(
-                    &canonical_rel,
-                    err,
-                ));
-            }
-
-            if input.origin_id.is_some()
-                && let Some(resolved) = current.resolved_fields_for_blueprint(bp)
-            {
-                let non_localizable: HashSet<&str> = resolved
-                    .iter()
-                    .filter(|rf| !rf.field.localizable && rf.field.handle != "slug")
-                    .map(|rf| rf.field.handle.as_str())
-                    .collect();
-                data.retain(|k, _| !non_localizable.contains(k.as_str()));
-            }
-
-            data
-        } else {
-            input.data.clone()
-        };
-
-        if coerced_data.contains_key("slug") {
-            coerced_data.insert("slug".to_owned(), FieldValue::String(input.slug.clone()));
-        }
-
-        let candidate_entry = Entry {
-            id: entry_id.clone(),
-            collection: collection_cfg.handle.clone(),
-            blueprint: blueprint_key,
-            site: site.clone(),
-            origin_id: input.origin_id.clone(),
-            slug: input.slug.clone(),
-            uri: None,
-            status: input.status,
-            published_at: input.published_at,
-            updated_at: input.updated_at.unwrap_or_else(Utc::now),
-            updated_by: input.updated_by.clone(),
-            data: coerced_data,
-            body_markdown: normalized_body,
-            source_path: final_rel_path,
-            content_hash: String::new(),
-        };
-
-        let lineage_has_errors =
-            current.validate_entry_lineage(&candidate_entry, &mut all_diagnostics);
-
-        if let Some(bp) = blueprint_opt {
-            let ctx = ValidationContext::new(&current.fieldsets, &current.blocks)
-                .with_file(&canonical_rel)
-                .with_site(&site)
-                .with_collection(&collection_cfg.handle)
-                .with_entry_id(&entry_id)
-                .with_referential(current.as_ref());
-
-            if candidate_entry.origin_id.is_some() && !lineage_has_errors {
-                let effective = current.build_effective_data_for_validation(&candidate_entry, bp);
-                all_diagnostics
-                    .extend(current.validate_entry_data_against_blueprint(bp, &effective, &ctx));
-            } else {
-                all_diagnostics.extend(current.validate_entry_data_against_blueprint(
-                    bp,
-                    &candidate_entry.data,
-                    &ctx,
-                ));
-            }
-        }
-
-        if slug_valid
-            && !slug_collision_recorded
-            && let Some(candidate_uri) = compute_candidate_entry_uri(&current, &candidate_entry)
-            && let Some(existing_owner) = current
-                .entries_by_uri
-                .get(&(site.clone(), candidate_uri.clone()))
-            && existing_owner != &entry_id
-        {
-            all_diagnostics.push(ValidationDiagnostic {
-                severity: DiagnosticSeverity::Error,
-                category: DiagnosticCategory::Reference,
-                file: canonical_rel,
-                field_path: Some("meta.slug".to_owned()),
-                rule: "duplicate_uri".to_owned(),
-                expected: format!("Unique URI in site '{site}'"),
-                actual: truncate_actual(&candidate_uri),
-                message: format!(
-                    "Computed URI '{candidate_uri}' in site '{site}' collides with entry '{existing_owner}'."
-                ),
-                fix_hint: format!(
-                    "Choose a different slug so '{entry_id}' does not collide with '{existing_owner}'."
-                ),
-            });
-        }
-
-        Ok(all_diagnostics
-            .into_iter()
-            .filter(|d| d.severity == DiagnosticSeverity::Error)
-            .collect())
-    }
-
-    /// Creates or updates a flat-file content entry atomically.
-    ///
-    /// Performs optimistic locking (`expected_etag`), Tier-2 Blueprint coercion, full runtime +
-    /// referential + lineage + URI-collision validation BEFORE touching disk, writes atomically
-    /// with deterministic frontmatter ordering, cleans up the previous file on slug/date rename,
-    /// swaps the immutable [`ContentGraph`] snapshot, and emits [`StoreEvent::EntryUpserted`].
-    pub async fn upsert_entry(&self, input: UpsertEntryInput) -> Result<Arc<Entry>, StoreError> {
-        let _guard = self.write_lock.lock().await;
-        let current = self.graph.load_full();
-
-        let collection_cfg =
-            current
-                .collections
-                .get(&input.collection)
-                .ok_or_else(|| StoreError::NotFound {
-                    kind: "collection",
-                    id: input.collection.clone(),
-                })?;
-
-        validate_safe_slug(&input.slug)?;
-
-        let existing = input
-            .id
-            .as_deref()
-            .and_then(|id| current.entries_by_id.get(id));
-
-        // 1. Optimistic concurrency check against live on-disk bytes (closes both stale-memory
-        //    stdio sessions and pre-watcher-debounce races over HTTP).
-        if let Some(expected) = input.expected_etag.as_deref() {
-            match existing {
-                Some(prev) => {
-                    let prev_rel = posix_path(&prev.source_path);
-                    let prev_safe = SafePath::resolve(&self.root, &prev_rel)?;
-                    verify_file_etag(prev_safe.as_path(), Some(expected)).await?;
-                }
-                None => {
-                    return Err(StoreError::EtagMismatch {
-                        expected: expected.to_owned(),
-                        actual: None,
-                    });
-                }
-            }
-        }
-
-        if let Some(prev) = existing
-            && prev.collection != input.collection
-        {
-            return Err(StoreError::InvalidInput {
-                message: format!(
-                    "entry '{}' belongs to collection '{}' and cannot be upserted into '{}'",
-                    prev.id, prev.collection, input.collection
-                ),
-            });
-        }
-
-        let entry_id = match input.id {
-            Some(id) => {
-                if id.trim().is_empty() {
-                    return Err(StoreError::InvalidInput {
-                        message: "entry id must not be empty".to_owned(),
-                    });
-                }
-                id
-            }
-            None => ulid::Ulid::generate().to_string(),
-        };
-
-        let default_site = default_site_handle(&current.config);
-        let site = input
-            .site
-            .clone()
-            .or_else(|| existing.map(|e| e.site.clone()))
-            .unwrap_or_else(|| {
-                infer_root_fallback_site(&current.config, Some(collection_cfg), &default_site)
-            });
-
-        validate_site_handle_input(&site)?;
-        if current.config.site(&site).is_none() {
-            return Err(StoreError::InvalidInput {
-                message: format!("unconfigured site handle '{site}'"),
-            });
-        }
-        if !collection_cfg.sites.is_empty() && !collection_cfg.sites.iter().any(|s| s == &site) {
-            return Err(StoreError::InvalidInput {
-                message: format!(
-                    "site '{site}' is not enabled for collection '{}'",
-                    collection_cfg.handle
-                ),
-            });
-        }
-
-        if let Some(prev) = existing
-            && prev.site != site
-        {
-            return Err(StoreError::InvalidInput {
-                message: format!(
-                    "entry '{}' belongs to site '{}' and cannot be moved to site '{}'",
-                    prev.id, prev.site, site
-                ),
-            });
-        }
-
-        let blueprint_key = input
-            .blueprint
-            .clone()
-            .or_else(|| existing.map(|e| e.blueprint.clone()))
-            .or_else(|| collection_cfg.default_blueprint.clone())
-            .unwrap_or_else(|| {
-                format!(
-                    "collections/{}/{}",
-                    collection_cfg.handle, collection_cfg.handle
-                )
-            });
-
-        let normalized_body = normalize_body_for_storage(input.body_markdown.as_deref());
-
-        // 2. Compute target file path (handling dated prefix, multi-site subfolder, and extension).
-        let target_rel_path = compute_entry_rel_path(
-            collection_cfg,
-            &current.config,
-            &site,
-            &default_site,
-            &input.slug,
-            input.published_at,
-            existing.map(Arc::as_ref),
+            existing.as_deref(),
             normalized_body.is_some(),
         );
         let safe_target = SafePath::resolve(&self.root, &target_rel_path)?;
@@ -1082,19 +818,44 @@ impl ContentStore {
 
         // Reject accidental overwrite of a DIFFERENT entry's source file (case-insensitive to
         // prevent clobbering across macOS APFS / Windows NTFS).
-        if let Some(conflict) = current.entries_by_id.values().find(|e| {
-            e.id != entry_id && posix_path(&e.source_path).eq_ignore_ascii_case(&canonical_rel)
-        }) {
-            return Err(StoreError::AlreadyExists {
-                kind: "entry_path",
-                id: format!("{canonical_rel} (owned by '{}')", conflict.id),
+        let mut slug_collision_recorded = false;
+        if slug_valid
+            && let Some(conflict) = current.entries_by_id.values().find(|e| {
+                e.id != entry_id && posix_path(&e.source_path).eq_ignore_ascii_case(&canonical_rel)
+            })
+        {
+            if !collect_all_errors {
+                return Err(StoreError::AlreadyExists {
+                    kind: "entry_path",
+                    id: format!("{canonical_rel} (owned by '{}')", conflict.id),
+                });
+            }
+            slug_collision_recorded = true;
+            all_diagnostics.push(ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                category: DiagnosticCategory::Reference,
+                file: canonical_rel.clone(),
+                field_path: Some("meta.slug".to_owned()),
+                rule: "duplicate_uri".to_owned(),
+                expected: format!("Unique slug in collection '{}'", collection_cfg.handle),
+                actual: truncate_actual(&input.slug),
+                message: format!(
+                    "Entry path '{canonical_rel}' collides with existing entry '{}'.",
+                    conflict.id
+                ),
+                fix_hint: format!(
+                    "Choose a different slug so it does not collide with '{}'.",
+                    conflict.id
+                ),
             });
         }
 
-        // 3. Coerce data against resolved Blueprint (if registered).
-        let blueprint_opt =
-            current.resolve_collection_blueprint(&blueprint_key, &collection_cfg.handle);
-        let mut coerced_data = if let Some(bp) = blueprint_opt {
+        // Coerce data against resolved Blueprint (if registered).
+        let blueprint_opt = current
+            .resolve_collection_blueprint(&blueprint_key, &collection_cfg.handle)
+            .cloned();
+        let mut coerced_error_paths: HashSet<String> = HashSet::new();
+        let mut coerced_data = if let Some(ref bp) = blueprint_opt {
             let mut raw_json = field_map_to_json_map(&input.data)
                 .map_err(|msg| StoreError::InvalidInput { message: msg })?;
 
@@ -1112,11 +873,19 @@ impl ContentStore {
                 input.coercion_options,
             );
             if !coercion_errs.is_empty() {
-                let diagnostics = coercion_errs
+                let diagnostics: Vec<ValidationDiagnostic> = coercion_errs
                     .iter()
                     .map(|err| ValidationDiagnostic::from_coercion_error(&canonical_rel, err))
                     .collect();
-                return Err(StoreError::ValidationFailed { diagnostics });
+                if !collect_all_errors {
+                    return Err(StoreError::ValidationFailed { diagnostics });
+                }
+                for diag in diagnostics {
+                    if let Some(ref fp) = diag.field_path {
+                        coerced_error_paths.insert(fp.clone());
+                    }
+                    all_diagnostics.push(diag);
+                }
             }
 
             // Per R1.1 §1.3, strip local overrides on non-localizable fields when saving a
@@ -1142,32 +911,29 @@ impl ContentStore {
             coerced_data.insert("slug".to_owned(), FieldValue::String(input.slug.clone()));
         }
 
-        let updated_at_mem = input.updated_at.unwrap_or_else(Utc::now);
-
         let candidate_entry = Entry {
             id: entry_id.clone(),
             collection: collection_cfg.handle.clone(),
-            blueprint: blueprint_key.clone(),
+            blueprint: blueprint_key,
             site: site.clone(),
             origin_id: input.origin_id.clone(),
             slug: input.slug.clone(),
             uri: None,
             status: input.status,
             published_at: input.published_at,
-            updated_at: updated_at_mem,
+            updated_at: input.updated_at.unwrap_or_else(Utc::now),
             updated_by: input.updated_by.clone(),
-            data: coerced_data.clone(),
+            data: coerced_data,
             body_markdown: normalized_body,
             source_path: final_rel_path.clone(),
             content_hash: String::new(),
         };
 
-        // 4. Validate lineage, Blueprint rules, referential integrity, and URI collisions BEFORE disk write.
-        let mut all_diagnostics = Vec::new();
+        // Validate lineage, Blueprint rules, referential integrity, and URI collisions BEFORE disk write.
         let lineage_has_errors =
             current.validate_entry_lineage(&candidate_entry, &mut all_diagnostics);
 
-        if let Some(bp) = blueprint_opt {
+        if let Some(ref bp) = blueprint_opt {
             let ctx = ValidationContext::new(&current.fieldsets, &current.blocks)
                 .with_file(&canonical_rel)
                 .with_site(&site)
@@ -1175,21 +941,30 @@ impl ContentStore {
                 .with_entry_id(&entry_id)
                 .with_referential(current.as_ref());
 
-            if candidate_entry.origin_id.is_some() && !lineage_has_errors {
+            let bp_diagnostics = if candidate_entry.origin_id.is_some() && !lineage_has_errors {
                 let effective = current.build_effective_data_for_validation(&candidate_entry, bp);
-                all_diagnostics
-                    .extend(current.validate_entry_data_against_blueprint(bp, &effective, &ctx));
+                current.validate_entry_data_against_blueprint(bp, &effective, &ctx)
             } else {
-                all_diagnostics.extend(current.validate_entry_data_against_blueprint(
-                    bp,
-                    &candidate_entry.data,
-                    &ctx,
-                ));
+                current.validate_entry_data_against_blueprint(bp, &candidate_entry.data, &ctx)
+            };
+
+            // Avoid emitting spurious secondary Blueprint errors (e.g. `required`) on fields that
+            // already emitted a coercion error in this pass.
+            for diag in bp_diagnostics {
+                let shadowed_by_coercion = diag
+                    .field_path
+                    .as_deref()
+                    .is_some_and(|fp| coerced_error_paths.contains(fp));
+                if !shadowed_by_coercion {
+                    all_diagnostics.push(diag);
+                }
             }
         }
 
         // Check URI collision against other entries in the same site.
-        if let Some(candidate_uri) = compute_candidate_entry_uri(&current, &candidate_entry)
+        if slug_valid
+            && !slug_collision_recorded
+            && let Some(candidate_uri) = compute_candidate_entry_uri(current, &candidate_entry)
             && let Some(existing_owner) = current
                 .entries_by_uri
                 .get(&(site.clone(), candidate_uri.clone()))
@@ -1216,18 +991,84 @@ impl ContentStore {
             .into_iter()
             .filter(|d| d.severity == DiagnosticSeverity::Error)
             .collect();
-        if !blocking_errors.is_empty() {
+
+        if !collect_all_errors && !blocking_errors.is_empty() {
             return Err(StoreError::ValidationFailed {
                 diagnostics: blocking_errors,
             });
         }
 
+        Ok(PreparedEntryCandidate {
+            existing,
+            blueprint_opt,
+            candidate_entry,
+            write_path,
+            final_rel_path,
+            canonical_rel,
+            blocking_errors,
+        })
+    }
+
+    /// Creates or updates a flat-file content entry atomically.
+    ///
+    /// Performs optimistic locking (`expected_etag`), Tier-2 Blueprint coercion, full runtime +
+    /// referential + lineage + URI-collision validation BEFORE touching disk, writes atomically
+    /// with deterministic frontmatter ordering, cleans up the previous file on slug/date rename,
+    /// swaps the immutable [`ContentGraph`] snapshot, and emits [`StoreEvent::EntryUpserted`].
+    pub async fn upsert_entry(&self, input: UpsertEntryInput) -> Result<Arc<Entry>, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let current = self.graph.load_full();
+
+        if !current.collections.contains_key(&input.collection) {
+            return Err(StoreError::NotFound {
+                kind: "collection",
+                id: input.collection.clone(),
+            });
+        }
+
+        validate_safe_slug(&input.slug)?;
+
+        let existing_for_etag = input
+            .id
+            .as_deref()
+            .and_then(|id| current.entries_by_id.get(id));
+
+        // 1. Optimistic concurrency check against live on-disk bytes (closes both stale-memory
+        //    stdio sessions and pre-watcher-debounce races over HTTP).
+        if let Some(expected) = input.expected_etag.as_deref() {
+            match existing_for_etag {
+                Some(prev) => {
+                    let prev_rel = posix_path(&prev.source_path);
+                    let prev_safe = SafePath::resolve(&self.root, &prev_rel)?;
+                    verify_file_etag(prev_safe.as_path(), Some(expected)).await?;
+                }
+                None => {
+                    return Err(StoreError::EtagMismatch {
+                        expected: expected.to_owned(),
+                        actual: None,
+                    });
+                }
+            }
+        }
+
+        // 2–4. Prepare target path, coerce data, and validate lineage/Blueprint/URI collisions.
+        let PreparedEntryCandidate {
+            existing,
+            blueprint_opt,
+            candidate_entry,
+            write_path,
+            final_rel_path,
+            canonical_rel,
+            ..
+        } = self.prepare_entry_candidate(&current, &input, false)?;
+
         // 5. Serialize deterministically (ordered by SYSTEM_KEYS -> Blueprint fields -> unknown keys).
+        let entry_id = candidate_entry.id.clone();
         let is_yaml_entry = canonical_rel.ends_with(".yaml");
         let serialized = serialize_entry_document(
             &candidate_entry,
             input.updated_at,
-            blueprint_opt.map(Arc::as_ref),
+            blueprint_opt.as_deref(),
             &current,
             is_yaml_entry,
         )?;

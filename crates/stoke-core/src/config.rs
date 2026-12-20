@@ -641,38 +641,50 @@ impl StokeConfig {
         Ok(())
     }
 
-    /// Performs semantic validation across all configuration sections.
+    /// Performs semantic validation across all configuration sections, returning the first error.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        match self.validate_all().into_iter().next() {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    /// Performs semantic validation across all configuration sections without short-circuiting
+    /// across independent fields (used by Laravel Precognition `Precognition-Validate-Only`).
+    #[must_use]
+    pub fn validate_all(&self) -> Vec<ConfigError> {
+        let mut errors = Vec::new();
+
         if self.brand.name.trim().is_empty() {
-            return Err(ConfigError::InvalidField {
+            errors.push(ConfigError::InvalidField {
                 field: "brand.name",
                 message: "must not be empty".to_string(),
             });
         }
 
         if !is_valid_hex_color(&self.brand.accent_hex) {
-            return Err(ConfigError::InvalidHexColor {
+            errors.push(ConfigError::InvalidHexColor {
                 field: "brand.accent_hex",
                 value: self.brand.accent_hex.clone(),
             });
         }
 
         if !is_valid_url_path_prefix(&self.brand.cp_prefix, false) {
-            return Err(ConfigError::InvalidPathPrefix {
+            errors.push(ConfigError::InvalidPathPrefix {
                 field: "brand.cp_prefix",
                 value: self.brand.cp_prefix.clone(),
             });
         }
 
         if !is_valid_url_path_prefix(&self.mcp.http_path, false) {
-            return Err(ConfigError::InvalidPathPrefix {
+            errors.push(ConfigError::InvalidPathPrefix {
                 field: "mcp.http_path",
                 value: self.mcp.http_path.clone(),
             });
         }
 
         if self.brand.cp_prefix == self.mcp.http_path {
-            return Err(ConfigError::InvalidField {
+            errors.push(ConfigError::InvalidField {
                 field: "mcp.http_path",
                 message: format!(
                     "must not collide with brand.cp_prefix ('{}')",
@@ -682,112 +694,113 @@ impl StokeConfig {
         }
 
         if self.sites.is_empty() {
-            return Err(ConfigError::NoSitesConfigured);
-        }
+            errors.push(ConfigError::NoSitesConfigured);
+        } else {
+            let mut seen_handles = HashMap::with_capacity(self.sites.len());
+            let mut default_count = 0usize;
 
-        let mut seen_handles = HashMap::with_capacity(self.sites.len());
-        let mut default_count = 0usize;
-
-        for site in &self.sites {
-            if !is_valid_site_handle(&site.handle) {
-                return Err(ConfigError::InvalidField {
-                    field: "sites[].handle",
-                    message: format!(
-                        "site handle '{}' must be non-empty and match [a-zA-Z0-9_-]+",
-                        site.handle
-                    ),
-                });
-            }
-            if seen_handles.insert(site.handle.as_str(), site).is_some() {
-                return Err(ConfigError::DuplicateSiteHandle {
-                    handle: site.handle.clone(),
-                });
-            }
-            if site.name.trim().is_empty() {
-                return Err(ConfigError::InvalidField {
-                    field: "sites[].name",
-                    message: format!("site '{}' name must not be empty", site.handle),
-                });
-            }
-            if site.locale.trim().is_empty() {
-                return Err(ConfigError::InvalidField {
-                    field: "sites[].locale",
-                    message: format!("site '{}' locale must not be empty", site.handle),
-                });
-            }
-            if site.url.trim().is_empty() {
-                return Err(ConfigError::InvalidField {
-                    field: "sites[].url",
-                    message: format!("site '{}' url must not be empty", site.handle),
-                });
-            }
-            if !is_valid_url_path_prefix(&site.url_prefix, true) {
-                return Err(ConfigError::InvalidPathPrefix {
-                    field: "sites[].url_prefix",
-                    value: site.url_prefix.clone(),
-                });
-            }
-            if site.default {
-                default_count += 1;
-            }
-        }
-
-        if default_count != 1 {
-            return Err(ConfigError::InvalidDefaultSiteCount {
-                count: default_count,
-            });
-        }
-
-        let mut seen_routes = HashSet::with_capacity(self.sites.len());
-        for site in &self.sites {
-            let normalized_url = normalize_site_url(&site.url);
-            if !seen_routes.insert((normalized_url.clone(), site.url_prefix.as_str())) {
-                return Err(ConfigError::InvalidField {
-                    field: "sites[]",
-                    message: format!(
-                        "duplicate site route ('{normalized_url}', '{}') for site '{}'",
-                        site.url_prefix, site.handle
-                    ),
-                });
-            }
-        }
-
-        for site in &self.sites {
-            if let Some(fallback) = &site.fallback_site {
-                if fallback == &site.handle || !seen_handles.contains_key(fallback.as_str()) {
-                    return Err(ConfigError::InvalidFallbackSite {
-                        site: site.handle.clone(),
-                        fallback: fallback.clone(),
+            for site in &self.sites {
+                if !is_valid_site_handle(&site.handle) {
+                    errors.push(ConfigError::InvalidField {
+                        field: "sites[].handle",
+                        message: format!(
+                            "site handle '{}' must be non-empty and match [a-zA-Z0-9_-]+",
+                            site.handle
+                        ),
                     });
                 }
+                if seen_handles.insert(site.handle.as_str(), site).is_some() {
+                    errors.push(ConfigError::DuplicateSiteHandle {
+                        handle: site.handle.clone(),
+                    });
+                }
+                if site.name.trim().is_empty() {
+                    errors.push(ConfigError::InvalidField {
+                        field: "sites[].name",
+                        message: format!("site '{}' name must not be empty", site.handle),
+                    });
+                }
+                if site.locale.trim().is_empty() {
+                    errors.push(ConfigError::InvalidField {
+                        field: "sites[].locale",
+                        message: format!("site '{}' locale must not be empty", site.handle),
+                    });
+                }
+                if site.url.trim().is_empty() {
+                    errors.push(ConfigError::InvalidField {
+                        field: "sites[].url",
+                        message: format!("site '{}' url must not be empty", site.handle),
+                    });
+                }
+                if !is_valid_url_path_prefix(&site.url_prefix, true) {
+                    errors.push(ConfigError::InvalidPathPrefix {
+                        field: "sites[].url_prefix",
+                        value: site.url_prefix.clone(),
+                    });
+                }
+                if site.default {
+                    default_count += 1;
+                }
+            }
 
-                // Walk fallback chain to detect multi-node cycles (e.g., a -> b -> c -> a).
-                let mut visited = HashSet::new();
-                visited.insert(site.handle.as_str());
-                let mut current = fallback.as_str();
-                while let Some(next_site) = seen_handles.get(current) {
-                    if !visited.insert(current) {
-                        return Err(ConfigError::InvalidFallbackSite {
+            if default_count != 1 {
+                errors.push(ConfigError::InvalidDefaultSiteCount {
+                    count: default_count,
+                });
+            }
+
+            let mut seen_routes = HashSet::with_capacity(self.sites.len());
+            for site in &self.sites {
+                let normalized_url = normalize_site_url(&site.url);
+                if !seen_routes.insert((normalized_url.clone(), site.url_prefix.as_str())) {
+                    errors.push(ConfigError::InvalidField {
+                        field: "sites[]",
+                        message: format!(
+                            "duplicate site route ('{normalized_url}', '{}') for site '{}'",
+                            site.url_prefix, site.handle
+                        ),
+                    });
+                }
+            }
+
+            for site in &self.sites {
+                if let Some(fallback) = &site.fallback_site {
+                    if fallback == &site.handle || !seen_handles.contains_key(fallback.as_str()) {
+                        errors.push(ConfigError::InvalidFallbackSite {
                             site: site.handle.clone(),
                             fallback: fallback.clone(),
                         });
+                        continue;
                     }
-                    match next_site.fallback_site.as_deref() {
-                        Some(next) => current = next,
-                        None => break,
+
+                    // Walk fallback chain to detect multi-node cycles (e.g., a -> b -> c -> a).
+                    let mut visited = HashSet::new();
+                    visited.insert(site.handle.as_str());
+                    let mut current = fallback.as_str();
+                    while let Some(next_site) = seen_handles.get(current) {
+                        if !visited.insert(current) {
+                            errors.push(ConfigError::InvalidFallbackSite {
+                                site: site.handle.clone(),
+                                fallback: fallback.clone(),
+                            });
+                            break;
+                        }
+                        match next_site.fallback_site.as_deref() {
+                            Some(next) => current = next,
+                            None => break,
+                        }
                     }
                 }
             }
         }
 
         if self.storage.default_disk.trim().is_empty() {
-            return Err(ConfigError::InvalidField {
+            errors.push(ConfigError::InvalidField {
                 field: "storage.default_disk",
                 message: "must not be empty".to_string(),
             });
-        }
-        if !self.storage.disks.contains_key(&self.storage.default_disk) {
-            return Err(ConfigError::InvalidField {
+        } else if !self.storage.disks.contains_key(&self.storage.default_disk) {
+            errors.push(ConfigError::InvalidField {
                 field: "storage.default_disk",
                 message: format!(
                     "disk '{}' is not defined in storage.disks",
@@ -797,7 +810,7 @@ impl StokeConfig {
         }
         for (disk_name, disk) in &self.storage.disks {
             if disk_name.trim().is_empty() {
-                return Err(ConfigError::InvalidField {
+                errors.push(ConfigError::InvalidField {
                     field: "storage.disks",
                     message: "disk name must not be empty".to_string(),
                 });
@@ -805,7 +818,7 @@ impl StokeConfig {
             match disk.driver.as_str() {
                 "local" => {
                     if disk.root.as_deref().is_none_or(|r| r.trim().is_empty()) {
-                        return Err(ConfigError::InvalidField {
+                        errors.push(ConfigError::InvalidField {
                             field: "storage.disks[].root",
                             message: format!(
                                 "local disk '{disk_name}' must specify a non-empty root"
@@ -815,7 +828,7 @@ impl StokeConfig {
                 }
                 "s3" => {
                     if disk.bucket.as_deref().is_none_or(|b| b.trim().is_empty()) {
-                        return Err(ConfigError::InvalidField {
+                        errors.push(ConfigError::InvalidField {
                             field: "storage.disks[].bucket",
                             message: format!(
                                 "s3 disk '{disk_name}' must specify a non-empty bucket"
@@ -827,7 +840,7 @@ impl StokeConfig {
                             || prefix.contains('\\')
                             || prefix.chars().any(char::is_control))
                     {
-                        return Err(ConfigError::InvalidField {
+                        errors.push(ConfigError::InvalidField {
                             field: "storage.disks[].prefix",
                             message: format!(
                                 "s3 disk '{disk_name}' prefix must not contain '..', backslashes, or control characters"
@@ -835,7 +848,7 @@ impl StokeConfig {
                         });
                     }
                     if disk.connect_timeout_ms == Some(0) {
-                        return Err(ConfigError::InvalidField {
+                        errors.push(ConfigError::InvalidField {
                             field: "storage.disks[].connect_timeout_ms",
                             message: format!(
                                 "s3 disk '{disk_name}' connect_timeout_ms must be greater than 0"
@@ -843,7 +856,7 @@ impl StokeConfig {
                         });
                     }
                     if disk.timeout_ms == Some(0) {
-                        return Err(ConfigError::InvalidField {
+                        errors.push(ConfigError::InvalidField {
                             field: "storage.disks[].timeout_ms",
                             message: format!(
                                 "s3 disk '{disk_name}' timeout_ms must be greater than 0"
@@ -852,7 +865,7 @@ impl StokeConfig {
                     }
                 }
                 other => {
-                    return Err(ConfigError::InvalidField {
+                    errors.push(ConfigError::InvalidField {
                         field: "storage.disks[].driver",
                         message: format!(
                             "disk '{disk_name}' has unsupported driver '{other}' (expected 'local' or 's3')"
@@ -861,7 +874,7 @@ impl StokeConfig {
                 }
             }
             if !matches!(disk.visibility.as_str(), "public" | "private") {
-                return Err(ConfigError::InvalidField {
+                errors.push(ConfigError::InvalidField {
                     field: "storage.disks[].visibility",
                     message: format!(
                         "disk '{disk_name}' has invalid visibility '{}' (expected 'public' or 'private')",
@@ -871,38 +884,38 @@ impl StokeConfig {
             }
         }
         if self.storage.asset_root.trim().is_empty() {
-            return Err(ConfigError::InvalidField {
+            errors.push(ConfigError::InvalidField {
                 field: "storage.asset_root",
                 message: "must not be empty".to_string(),
             });
         }
         if self.storage.image_cache_dir.trim().is_empty() {
-            return Err(ConfigError::InvalidField {
+            errors.push(ConfigError::InvalidField {
                 field: "storage.image_cache_dir",
                 message: "must not be empty".to_string(),
             });
         }
         if self.storage.html_cache_dir.trim().is_empty() {
-            return Err(ConfigError::InvalidField {
+            errors.push(ConfigError::InvalidField {
                 field: "storage.html_cache_dir",
                 message: "must not be empty".to_string(),
             });
         }
 
         if self.media.max_width == 0 {
-            return Err(ConfigError::InvalidField {
+            errors.push(ConfigError::InvalidField {
                 field: "media.max_width",
                 message: "must be greater than 0".to_string(),
             });
         }
         if self.media.max_height == 0 {
-            return Err(ConfigError::InvalidField {
+            errors.push(ConfigError::InvalidField {
                 field: "media.max_height",
                 message: "must be greater than 0".to_string(),
             });
         }
         if self.media.max_upload_bytes == 0 {
-            return Err(ConfigError::InvalidField {
+            errors.push(ConfigError::InvalidField {
                 field: "media.max_upload_bytes",
                 message: "must be greater than 0".to_string(),
             });
@@ -910,7 +923,7 @@ impl StokeConfig {
 
         for mime in &self.media.allowed_mime_types {
             if !is_valid_mime_type(mime) {
-                return Err(ConfigError::InvalidField {
+                errors.push(ConfigError::InvalidField {
                     field: "media.allowed_mime_types",
                     message: format!("invalid MIME type '{mime}' (expected 'type/subtype')"),
                 });
@@ -919,20 +932,19 @@ impl StokeConfig {
 
         for (name, preset) in &self.media.presets {
             if preset.quality == 0 || preset.quality > 100 {
-                return Err(ConfigError::InvalidField {
+                errors.push(ConfigError::InvalidField {
                     field: "media.presets[].quality",
                     message: format!("preset '{name}' quality must be between 1 and 100"),
                 });
             }
             if let Some(width) = preset.width {
                 if width == 0 {
-                    return Err(ConfigError::InvalidField {
+                    errors.push(ConfigError::InvalidField {
                         field: "media.presets[].width",
                         message: format!("preset '{name}' width must be greater than 0"),
                     });
-                }
-                if width > self.media.max_width {
-                    return Err(ConfigError::InvalidField {
+                } else if width > self.media.max_width {
+                    errors.push(ConfigError::InvalidField {
                         field: "media.presets[].width",
                         message: format!(
                             "preset '{name}' width ({width}) exceeds media.max_width ({})",
@@ -943,13 +955,12 @@ impl StokeConfig {
             }
             if let Some(height) = preset.height {
                 if height == 0 {
-                    return Err(ConfigError::InvalidField {
+                    errors.push(ConfigError::InvalidField {
                         field: "media.presets[].height",
                         message: format!("preset '{name}' height must be greater than 0"),
                     });
-                }
-                if height > self.media.max_height {
-                    return Err(ConfigError::InvalidField {
+                } else if height > self.media.max_height {
+                    errors.push(ConfigError::InvalidField {
                         field: "media.presets[].height",
                         message: format!(
                             "preset '{name}' height ({height}) exceeds media.max_height ({})",
@@ -959,7 +970,7 @@ impl StokeConfig {
                 }
             }
             if preset.width.is_none() && preset.height.is_none() {
-                return Err(ConfigError::InvalidField {
+                errors.push(ConfigError::InvalidField {
                     field: "media.presets[]",
                     message: format!("preset '{name}' must specify width, height, or both"),
                 });
@@ -967,7 +978,7 @@ impl StokeConfig {
             if let Some(format) = &preset.format
                 && !matches!(format.as_str(), "webp" | "avif" | "jpeg" | "jpg" | "png")
             {
-                return Err(ConfigError::InvalidField {
+                errors.push(ConfigError::InvalidField {
                     field: "media.presets[].format",
                     message: format!(
                         "preset '{name}' has unsupported format '{format}' (expected webp, avif, jpeg, jpg, or png)"
@@ -977,7 +988,7 @@ impl StokeConfig {
         }
 
         if !is_valid_git_branch(&self.git.branch) {
-            return Err(ConfigError::InvalidField {
+            errors.push(ConfigError::InvalidField {
                 field: "git.branch",
                 message: format!(
                     "invalid git branch '{}' (must be non-empty, not start with '-', and contain no '..', whitespace, or control characters)",
@@ -986,27 +997,27 @@ impl StokeConfig {
             });
         }
         if self.git.commit_template.trim().is_empty() {
-            return Err(ConfigError::InvalidField {
+            errors.push(ConfigError::InvalidField {
                 field: "git.commit_template",
                 message: "must not be empty".to_string(),
             });
         }
 
         if self.auth.remember_days == 0 || self.auth.remember_days > MAX_AUTH_REMEMBER_DAYS {
-            return Err(ConfigError::InvalidField {
+            errors.push(ConfigError::InvalidField {
                 field: "auth.remember_days",
                 message: format!("must be between 1 and {MAX_AUTH_REMEMBER_DAYS}"),
             });
         }
 
         if self.mcp.rate_limit_rpm == 0 {
-            return Err(ConfigError::InvalidField {
+            errors.push(ConfigError::InvalidField {
                 field: "mcp.rate_limit_rpm",
                 message: "must be greater than 0".to_string(),
             });
         }
 
-        Ok(())
+        errors
     }
 }
 

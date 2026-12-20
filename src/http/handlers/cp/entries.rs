@@ -2266,12 +2266,13 @@ struct EntriesIndexSnapshot {
     total_in_collection: usize,
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn load_entries_index_snapshot(
-    state: &AppState,
-    user: &User,
-    cp_prefix: &str,
-    handle: &str,
+/// Shared lazy loader for `Entries/Index` props, encapsulating query parameters and a single
+/// per-request `OnceCell` so `entries`, `filters`, and `totalInCollection` share one query pass.
+struct EntriesIndexLoader {
+    state: AppState,
+    user: User,
+    cp_prefix: String,
+    handle: String,
     q: String,
     status_param: String,
     blueprint_param: String,
@@ -2280,8 +2281,31 @@ async fn load_entries_index_snapshot(
     dir_param: String,
     page: usize,
     per_page: usize,
-) -> EntriesIndexSnapshot {
-    let graph = state.content_store.load();
+    snapshot: OnceCell<EntriesIndexSnapshot>,
+}
+
+impl EntriesIndexLoader {
+    async fn get_snapshot(&self) -> &EntriesIndexSnapshot {
+        self.snapshot
+            .get_or_init(|| async { self.compute_snapshot().await })
+            .await
+    }
+
+    async fn compute_snapshot(&self) -> EntriesIndexSnapshot {
+        let state = &self.state;
+        let user = &self.user;
+        let cp_prefix = self.cp_prefix.as_str();
+        let handle = self.handle.as_str();
+        let q = self.q.clone();
+        let status_param = self.status_param.clone();
+        let blueprint_param = self.blueprint_param.clone();
+        let site = self.site.clone();
+        let sort_param = self.sort_param.clone();
+        let dir_param = self.dir_param.clone();
+        let page = self.page;
+        let per_page = self.per_page;
+
+        let graph = state.content_store.load();
     let sort_dir = if dir_param == "asc" {
         SortDirection::Asc
     } else {
@@ -2449,6 +2473,7 @@ async fn load_entries_index_snapshot(
         filters,
         total_in_collection,
     }
+    }
 }
 
 /// Converts a JSON map into `IndexMap<String, FieldValue>`, keeping all valid entries even when
@@ -2611,31 +2636,31 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedEntryStore {
             coercion_options: CoercionOptions::default(),
         };
 
-        match app_state.content_store.validate_entry_input(&input) {
-            Ok(diagnostics) if !diagnostics.is_empty() => {
-                if let Some(mapped) = map_store_error_to_field_errors(
-                    &StoreError::ValidationFailed { diagnostics },
-                    &collection_cfg.title,
-                    &slug,
-                ) {
-                    errors.extend(mapped);
-                }
-            }
-            Ok(_) => {}
-            Err(err) => {
-                if let Some(mapped) =
-                    map_store_error_to_field_errors(&err, &collection_cfg.title, &slug)
-                {
-                    errors.extend(mapped);
-                } else {
-                    return Err(error_to_axum_response(
-                        std::io::Error::other(err.to_string()).into(),
-                    ));
-                }
-            }
-        }
-
         if request.is_precognitive() {
+            match app_state.content_store.validate_entry_input(&input) {
+                Ok(diagnostics) if !diagnostics.is_empty() => {
+                    if let Some(mapped) = map_store_error_to_field_errors(
+                        &StoreError::ValidationFailed { diagnostics },
+                        &collection_cfg.title,
+                        &slug,
+                    ) {
+                        errors.extend(mapped);
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    if let Some(mapped) =
+                        map_store_error_to_field_errors(&err, &collection_cfg.title, &slug)
+                    {
+                        errors.extend(mapped);
+                    } else {
+                        return Err(error_to_axum_response(
+                            std::io::Error::other(err.to_string()).into(),
+                        ));
+                    }
+                }
+            }
+
             if let Some(rejection) = precognitive_rejection_for_errors(&request, errors) {
                 return Err(rejection);
             }
@@ -2835,31 +2860,31 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedEntryUpdate {
             coercion_options: CoercionOptions::default(),
         };
 
-        match app_state.content_store.validate_entry_input(&input) {
-            Ok(diagnostics) if !diagnostics.is_empty() => {
-                if let Some(mapped) = map_store_error_to_field_errors(
-                    &StoreError::ValidationFailed { diagnostics },
-                    &collection_cfg.title,
-                    &slug,
-                ) {
-                    errors.extend(mapped);
-                }
-            }
-            Ok(_) => {}
-            Err(err) => {
-                if let Some(mapped) =
-                    map_store_error_to_field_errors(&err, &collection_cfg.title, &slug)
-                {
-                    errors.extend(mapped);
-                } else {
-                    return Err(error_to_axum_response(
-                        std::io::Error::other(err.to_string()).into(),
-                    ));
-                }
-            }
-        }
-
         if request.is_precognitive() {
+            match app_state.content_store.validate_entry_input(&input) {
+                Ok(diagnostics) if !diagnostics.is_empty() => {
+                    if let Some(mapped) = map_store_error_to_field_errors(
+                        &StoreError::ValidationFailed { diagnostics },
+                        &collection_cfg.title,
+                        &slug,
+                    ) {
+                        errors.extend(mapped);
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    if let Some(mapped) =
+                        map_store_error_to_field_errors(&err, &collection_cfg.title, &slug)
+                    {
+                        errors.extend(mapped);
+                    } else {
+                        return Err(error_to_axum_response(
+                            std::io::Error::other(err.to_string()).into(),
+                        ));
+                    }
+                }
+            }
+
             if let Some(rejection) = precognitive_rejection_for_errors(&request, errors) {
                 return Err(rejection);
             }
@@ -2980,124 +3005,40 @@ pub async fn index(
 
     let collection = build_collection_meta(&state, &graph, collection_cfg, &user, &roles);
     let live_channel = format!("cp.collection.{handle}");
+    let loader = Arc::new(EntriesIndexLoader {
+        state: (*state).clone(),
+        user,
+        cp_prefix,
+        handle,
+        q,
+        status_param,
+        blueprint_param,
+        site,
+        sort_param,
+        dir_param,
+        page,
+        per_page,
+        snapshot: OnceCell::new(),
+    });
 
-    let snapshot_cell: Arc<OnceCell<EntriesIndexSnapshot>> = Arc::new(OnceCell::new());
-    let state_arc = Arc::new((*state).clone());
-    let user_arc = Arc::new(user);
-    let cp_prefix_arc = Arc::new(cp_prefix);
-    let handle_arc = Arc::new(handle);
-    let q_arc = Arc::new(q);
-    let status_arc = Arc::new(status_param);
-    let blueprint_arc = Arc::new(blueprint_param);
-    let site_arc = Arc::new(site);
-    let sort_arc = Arc::new(sort_param);
-    let dir_arc = Arc::new(dir_param);
-
-    let cell_e = Arc::clone(&snapshot_cell);
-    let s_e = Arc::clone(&state_arc);
-    let u_e = Arc::clone(&user_arc);
-    let p_e = Arc::clone(&cp_prefix_arc);
-    let h_e = Arc::clone(&handle_arc);
-    let q_e = Arc::clone(&q_arc);
-    let st_e = Arc::clone(&status_arc);
-    let bp_e = Arc::clone(&blueprint_arc);
-    let si_e = Arc::clone(&site_arc);
-    let so_e = Arc::clone(&sort_arc);
-    let di_e = Arc::clone(&dir_arc);
+    let entries_loader = Arc::clone(&loader);
     let entries_prop = live_on_private::<EntrySaved>(
         inertia::lazy(async move || -> PaginatedEntriesDto {
-            let snap = cell_e
-                .get_or_init(|| async move {
-                    load_entries_index_snapshot(
-                        &s_e,
-                        &u_e,
-                        &p_e,
-                        &h_e,
-                        (*q_e).clone(),
-                        (*st_e).clone(),
-                        (*bp_e).clone(),
-                        (*si_e).clone(),
-                        (*so_e).clone(),
-                        (*di_e).clone(),
-                        page,
-                        per_page,
-                    )
-                    .await
-                })
-                .await;
-            snap.entries.clone()
+            entries_loader.get_snapshot().await.entries.clone()
         }),
         &live_channel,
     )?
     .throttle(std::time::Duration::from_millis(500));
 
-    let cell_f = Arc::clone(&snapshot_cell);
-    let s_f = Arc::clone(&state_arc);
-    let u_f = Arc::clone(&user_arc);
-    let p_f = Arc::clone(&cp_prefix_arc);
-    let h_f = Arc::clone(&handle_arc);
-    let q_f = Arc::clone(&q_arc);
-    let st_f = Arc::clone(&status_arc);
-    let bp_f = Arc::clone(&blueprint_arc);
-    let si_f = Arc::clone(&site_arc);
-    let so_f = Arc::clone(&sort_arc);
-    let di_f = Arc::clone(&dir_arc);
+    let filters_loader = Arc::clone(&loader);
     let filters_prop = inertia::lazy(async move || -> CollectionFiltersDto {
-        let snap = cell_f
-            .get_or_init(|| async move {
-                load_entries_index_snapshot(
-                    &s_f,
-                    &u_f,
-                    &p_f,
-                    &h_f,
-                    (*q_f).clone(),
-                    (*st_f).clone(),
-                    (*bp_f).clone(),
-                    (*si_f).clone(),
-                    (*so_f).clone(),
-                    (*di_f).clone(),
-                    page,
-                    per_page,
-                )
-                .await
-            })
-            .await;
-        snap.filters.clone()
+        filters_loader.get_snapshot().await.filters.clone()
     });
 
-    let cell_t = Arc::clone(&snapshot_cell);
-    let s_t = Arc::clone(&state_arc);
-    let u_t = Arc::clone(&user_arc);
-    let p_t = Arc::clone(&cp_prefix_arc);
-    let h_t = Arc::clone(&handle_arc);
-    let q_t = Arc::clone(&q_arc);
-    let st_t = Arc::clone(&status_arc);
-    let bp_t = Arc::clone(&blueprint_arc);
-    let si_t = Arc::clone(&site_arc);
-    let so_t = Arc::clone(&sort_arc);
-    let di_t = Arc::clone(&dir_arc);
+    let total_loader = Arc::clone(&loader);
     let total_prop = live_on_private::<EntrySaved>(
         inertia::lazy(async move || -> usize {
-            let snap = cell_t
-                .get_or_init(|| async move {
-                    load_entries_index_snapshot(
-                        &s_t,
-                        &u_t,
-                        &p_t,
-                        &h_t,
-                        (*q_t).clone(),
-                        (*st_t).clone(),
-                        (*bp_t).clone(),
-                        (*si_t).clone(),
-                        (*so_t).clone(),
-                        (*di_t).clone(),
-                        page,
-                        per_page,
-                    )
-                    .await
-                })
-                .await;
-            snap.total_in_collection
+            total_loader.get_snapshot().await.total_in_collection
         }),
         &live_channel,
     )?

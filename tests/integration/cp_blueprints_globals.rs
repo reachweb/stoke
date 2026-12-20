@@ -963,7 +963,8 @@ async fn precognition_validates_blueprints_settings_tokens_and_folders_without_s
             "Precognition blueprint update must not mutate disk"
         );
 
-        // 3. PUT /cp/settings Precognition validates accentHex independently without mutating config/stoke.yaml.
+        // 3. PUT /cp/settings Precognition validates accentHex & sites independently without
+        //    short-circuiting sibling fields or mutating config/stoke.yaml.
         let before_config = fs::read_to_string(root.join("config/stoke.yaml")).unwrap();
         let bad_accent = app
             .put("/cp/settings")
@@ -979,6 +980,34 @@ async fn precognition_validates_blueprints_settings_tokens_and_folders_without_s
         let bad_accent_json: Value = bad_accent.json();
         assert!(bad_accent_json["errors"]["accentHex"].is_array());
         assert!(bad_accent_json["errors"]["brandName"].is_null());
+
+        // Regression: invalid accentHex must NOT mask invalid sites under `Precognition-Validate-Only: sites`.
+        let bad_sites_with_bad_accent = app
+            .put("/cp/settings")
+            .precognitive()
+            .header("Precognition-Validate-Only", "sites")
+            .json(json!({
+                "accentHex": "not-a-hex",
+                "sites": [
+                    { "handle": "default", "name": "EN", "locale": "en", "urlPrefix": "/", "url": "http://127.0.0.1:8000", "isDefault": true },
+                    { "handle": "default", "name": "Dup", "locale": "de", "urlPrefix": "/de", "url": "http://127.0.0.1:8000", "isDefault": false }
+                ]
+            }))
+            .acting_as(&admin)
+            .await;
+        bad_sites_with_bad_accent.assert_unprocessable();
+        let bad_sites_json: Value = bad_sites_with_bad_accent.json();
+        assert!(bad_sites_json["errors"]["sites"].is_array());
+        assert!(bad_sites_json["errors"]["accentHex"].is_null());
+
+        // Regression: blank `Precognition-Validate-Only` validates all fields instead of silently passing.
+        app.put("/cp/settings")
+            .precognitive()
+            .header("Precognition-Validate-Only", "   ")
+            .json(json!({ "accentHex": "not-a-hex" }))
+            .acting_as(&admin)
+            .await
+            .assert_unprocessable();
 
         app.put("/cp/settings")
             .precognitive()

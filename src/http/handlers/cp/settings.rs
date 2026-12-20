@@ -223,7 +223,7 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedSettingsUpdate {
         // Security & routing invariant: `brand.cp_prefix` is boot-time only and cannot be altered via CP UI.
         updated.brand.cp_prefix = original_cp_prefix.clone();
 
-        if let Err(err) = updated.validate() {
+        for err in updated.validate_all() {
             let mapped = map_config_error(&err);
             if !errors.iter().any(|e| e.field_path == mapped.field_path) {
                 errors.push(mapped);
@@ -281,9 +281,13 @@ fn map_config_error(err: &ConfigError) -> FieldError {
             let key = match *field {
                 "brand.name" => "brandName",
                 "brand.accent_hex" => "accentHex",
+                f if f.starts_with("sites") => "sites",
                 other => other,
             };
             FieldError::new(key, message.clone())
+        }
+        ConfigError::InvalidPathPrefix { field, .. } if field.starts_with("sites") => {
+            FieldError::new("sites", err.to_string())
         }
         ConfigError::NoSitesConfigured
         | ConfigError::DuplicateSiteHandle { .. }

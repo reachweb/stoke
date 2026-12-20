@@ -6,7 +6,7 @@ export const CSRF_TOAST_ID = 'stoke-csrf-mismatch';
 
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
-let inFlightRefreshPromise: Promise<boolean> | null = null;
+const inFlightRefreshes = new Map<string, Promise<boolean>>();
 
 /**
  * Reads the Laravel `XSRF-TOKEN` cookie (URL-decoded) or `<meta name="csrf-token">` tag
@@ -207,20 +207,24 @@ export interface RefreshCsrfOptions {
 
 /**
  * Issues a lightweight `GET {cpPrefix}/csrf` request so Laravel's `PreventRequestForgery`
- * middleware emits a fresh `XSRF-TOKEN` cookie. Deduplicates concurrent default refreshes.
+ * middleware emits a fresh `XSRF-TOKEN` cookie. Deduplicates concurrent default refreshes
+ * per resolved ping URL.
  */
 export async function refreshCsrfToken(options: RefreshCsrfOptions = {}): Promise<boolean> {
-    const useSharedDedupe = !options.fetchImpl && !options.pingUrl && !options.signal;
-    if (useSharedDedupe && inFlightRefreshPromise) {
-        return inFlightRefreshPromise;
-    }
-
     const doFetch = options.fetchImpl ?? globalThis.fetch;
     if (typeof doFetch !== 'function') {
         return false;
     }
 
     const pingUrl = options.pingUrl ?? resolveCsrfPingUrl(options.cpPrefix);
+    const useSharedDedupe = !options.fetchImpl && !options.signal;
+    if (useSharedDedupe) {
+        const existing = inFlightRefreshes.get(pingUrl);
+        if (existing) {
+            return existing;
+        }
+    }
+
     const run = (async () => {
         try {
             const res = await doFetch(pingUrl, {
@@ -242,10 +246,13 @@ export async function refreshCsrfToken(options: RefreshCsrfOptions = {}): Promis
         return run;
     }
 
-    inFlightRefreshPromise = run.finally(() => {
-        inFlightRefreshPromise = null;
+    const tracked = run.finally(() => {
+        if (inFlightRefreshes.get(pingUrl) === tracked) {
+            inFlightRefreshes.delete(pingUrl);
+        }
     });
-    return inFlightRefreshPromise;
+    inFlightRefreshes.set(pingUrl, tracked);
+    return tracked;
 }
 
 function isSameOriginRequest(input: RequestInfo | URL): boolean {
@@ -379,8 +386,7 @@ export async function cpFetch(
         const refreshed = await refreshCsrfToken({
             pingUrl: options.pingUrl,
             cpPrefix: options.cpPrefix,
-            fetchImpl: doFetch,
-            signal: init.signal ?? undefined,
+            fetchImpl: options.fetchImpl,
         });
 
         if (refreshed && !init.signal?.aborted) {
@@ -438,5 +444,5 @@ export function handleInertiaCsrfHttpException(
 
 /** Resets in-flight CSRF refresh deduplication state between Vitest runs. */
 export function resetCsrfRefreshForTests(): void {
-    inFlightRefreshPromise = null;
+    inFlightRefreshes.clear();
 }
