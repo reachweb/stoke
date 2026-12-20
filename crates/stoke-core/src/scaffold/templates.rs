@@ -87,7 +87,7 @@ pub fn build_starter_files(site_name: &str, preset: ScaffoldPreset) -> Vec<Scaff
     // 4. Sample Content — Collections, Taxonomies, Globals, Trees
     files.push(ScaffoldFile::new(
         "content/globals/site.yaml",
-        render_site_global(&quoted_name, preset),
+        render_site_global(&clean_name, &quoted_name, preset),
     ));
 
     // Root homepage collection (`route: /`)
@@ -204,8 +204,9 @@ pub fn build_starter_files(site_name: &str, preset: ScaffoldPreset) -> Vec<Scaff
         ));
     }
 
-    // 6. Cross-Agent AI Workspace Files (`R3.1 §5.3–5.4`)
+    // 6. Cross-Agent AI Workspace & Local Server Files (`R3.1 §5.3–5.4`)
     files.push(ScaffoldFile::new(".mcp.json", MCP_JSON));
+    files.push(ScaffoldFile::new("herd.yml", HERD_YML));
     files.push(ScaffoldFile::new("AGENTS.md", render_agents_md(&clean_name, preset)));
     files.push(ScaffoldFile::new("CLAUDE.md", CLAUDE_MD));
 
@@ -241,7 +242,7 @@ sites:
     name: {quoted_name}
     locale: en
     url_prefix: /
-    url: http://localhost:8000
+    url: "${{APP_URL:-http://127.0.0.1:8000}}"
     default: true
 storage:
   default_disk: public
@@ -287,6 +288,7 @@ mcp:
   enabled: true
   http_path: /mcp
   allowed_origins:
+    - "${{APP_URL:-http://127.0.0.1:8000}}"
     - http://127.0.0.1:8000
     - http://localhost:8000
   draft_only_policy: false
@@ -475,10 +477,6 @@ sections:
         config:
           blocks:
 {blocks_list}
-      - handle: body
-        display: Body
-        type: markdown
-        localizable: true
   sidebar:
     display: SEO
     placement: sidebar
@@ -526,10 +524,6 @@ sections:
         validate:
           - rule: max_length
             value: 220
-      - handle: body
-        display: Body
-        type: markdown
-        localizable: true
   sidebar:
     display: Metadata & SEO
     placement: sidebar
@@ -591,9 +585,6 @@ sections:
             - hero
             - callout
             - feature_grid
-      - handle: body
-        display: Narrative
-        type: markdown
   sidebar:
     display: Taxonomy & SEO
     placement: sidebar
@@ -608,9 +599,9 @@ sections:
         prefix: seo_
 "#;
 
-fn render_site_global(quoted_name: &str, preset: ScaffoldPreset) -> String {
+fn render_site_global(clean_name: &str, quoted_name: &str, preset: ScaffoldPreset) -> String {
     let tagline = match preset {
-        ScaffoldPreset::Minimal => "Fast, Git-native flat-file publishing powered by Stoke CMS.",
+        ScaffoldPreset::Minimal => "Fast, Git-native flat-file publishing.",
         ScaffoldPreset::Editorial => {
             "Independent editorial publishing on flat files, strict Blueprints, and Zero-JS HTML."
         }
@@ -618,11 +609,12 @@ fn render_site_global(quoted_name: &str, preset: ScaffoldPreset) -> String {
             "Design-forward digital studio sites modeled with reusable blocks and AI-native schemas."
         }
     };
+    let footer_note = yaml_quote(&format!("© {clean_name}."));
     format!(
         r#"blueprint: globals/site
 site_name: {quoted_name}
 tagline: "{tagline}"
-footer_note: "Built with Stoke CMS."
+footer_note: {footer_note}
 "#
     )
 }
@@ -662,7 +654,7 @@ title: {quoted_name}
 slug: home
 status: published
 published_at: 2025-01-10T09:00:00Z
-summary: Welcome to {clean_name}, powered by Stoke CMS.
+summary: Welcome to {clean_name}.
 blocks:
   - id: 01JFA000000000000000000101
     type: hero
@@ -678,7 +670,7 @@ blocks:
     body: Run `stoke validate --strict` or connect any MCP client via `.mcp.json` to inspect blueprints, author content, and preview rendered routes.
     tone: tip
 {extra_block}seo_title: {quoted_name}
-seo_description: Structured flat-file publishing powered by Stoke CMS.
+seo_description: Structured flat-file publishing on Git and Zero-JS HTML.
 seo_noindex: false
 ---
 
@@ -892,14 +884,14 @@ const BASE_LAYOUT_HTML: &str = r#"<!doctype html>
     * { box-sizing: border-box; }
     body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--ink); line-height: 1.65; }
     a { color: var(--accent); text-underline-offset: 3px; }
-    .container { max-width: 72rem; margin: 0 auto; padding: 0 1.5rem; }
+    .container { max-width: 72rem; margin: 0 auto; padding-inline: 1.5rem; }
     header.site-header { border-bottom: 1px solid var(--border); background: var(--surface); }
-    header.site-header .inner { display: flex; justify-content: space-between; align-items: center; padding: 1rem 0; gap: 1rem; }
+    header.site-header .inner { display: flex; justify-content: space-between; align-items: center; padding-block: 1rem; gap: 1rem; }
     .brand { font-weight: 700; text-decoration: none; color: var(--ink); }
     nav.primary { display: flex; gap: 1.25rem; flex-wrap: wrap; }
     nav.primary a { text-decoration: none; color: var(--muted); font-weight: 500; }
     nav.primary a[aria-current="page"] { color: var(--ink); font-weight: 700; }
-    main { padding: 3rem 0 4rem; }
+    main { padding-block: 3rem 4rem; }
     .prose { max-width: 68ch; }
     .card { border: 1px solid var(--border); background: var(--surface); border-radius: 0.75rem; padding: 1.5rem; margin-bottom: 1.25rem; }
     .cta { display: inline-block; padding: 0.65rem 1.25rem; background: var(--accent); color: #fff; border-radius: 0.5rem; text-decoration: none; font-weight: 600; }
@@ -954,6 +946,9 @@ fn render_home_template(has_agency: bool) -> String {
 
 {{% block content %}}
   {{{{ render_blocks(entry.blocks) }}}}
+  {{% if entry.summary %}}
+  <p class="prose" {{{{ stoke_field('summary') }}}}>{{{{ entry.summary }}}}</p>
+  {{% endif %}}
 {work_section}
   {{% set recent = collection('articles', sort='published_at:desc', limit=3) %}}
   {{% if recent %}}
@@ -977,18 +972,18 @@ const PAGE_SHOW_HTML: &str = r#"{% extends "layouts/base.html" %}
 {% block content %}
 <article>
   <header>
-    <h1>{{ entry.title | widont }}</h1>
-    {% if entry.summary %}<p>{{ entry.summary }}</p>{% endif %}
+    <h1 {{ stoke_field('title') }}>{{ entry.title | widont }}</h1>
+    {% if entry.summary %}<p {{ stoke_field('summary') }}>{{ entry.summary }}</p>{% endif %}
   </header>
   {% if entry.blocks %}
     {{ render_blocks(entry.blocks) }}
   {% endif %}
   {% if entry.body and entry.body.html %}
-    <div class="prose">
+    <div class="prose" {{ stoke_field('body') }}>
       {{ entry.body.html | safe }}
     </div>
   {% elif entry.body_html %}
-    <div class="prose">
+    <div class="prose" {{ stoke_field('body') }}>
       {{ entry.body_html | safe }}
     </div>
   {% endif %}
@@ -1018,7 +1013,7 @@ const ARTICLES_INDEX_HTML: &str = r#"{% extends "layouts/base.html" %}
 fn render_article_show_template(has_tags: bool) -> String {
     let tags_block = if has_tags {
         r#"    {% if entry.tags %}
-      <p>
+      <p {{ stoke_field('tags') }}>
         {% for tag in entry.tags %}
           <a href="{{ tag.uri }}">#{{ tag.title }}</a>{% if not loop.last %}, {% endif %}
         {% endfor %}
@@ -1034,18 +1029,18 @@ fn render_article_show_template(has_tags: bool) -> String {
 {{% block content %}}
 <article class="prose">
   <header>
-    <h1>{{{{ entry.title | widont }}}}</h1>
+    <h1 {{{{ stoke_field('title') }}}}>{{{{ entry.title | widont }}}}</h1>
     {{% if entry.published_at %}}
-      <p><time datetime="{{{{ entry.published_at }}}}">{{{{ entry.published_at | date_format("%B %-d, %Y") }}}}</time></p>
+      <p><time datetime="{{{{ entry.published_at }}}}" {{{{ stoke_field('published_at') }}}}>{{{{ entry.published_at | date_format("%B %-d, %Y") }}}}</time></p>
     {{% endif %}}
-    {{% if entry.excerpt %}}<p>{{{{ entry.excerpt }}}}</p>{{% endif %}}
+    {{% if entry.excerpt %}}<p {{{{ stoke_field('excerpt') }}}}>{{{{ entry.excerpt }}}}</p>{{% endif %}}
 {tags_block}  </header>
   {{% if entry.body and entry.body.html %}}
-  <div>
+  <div {{{{ stoke_field('body') }}}}>
     {{{{ entry.body.html | safe }}}}
   </div>
   {{% elif entry.body_html %}}
-  <div>
+  <div {{{{ stoke_field('body') }}}}>
     {{{{ entry.body_html | safe }}}}
   </div>
   {{% endif %}}
@@ -1132,19 +1127,19 @@ const CASE_STUDIES_SHOW_HTML: &str = r#"{% extends "layouts/base.html" %}
 {% block content %}
 <article class="prose">
   <header>
-    <h1>{{ entry.title | widont }}</h1>
-    <p><strong>{{ entry.client }}</strong> — {{ entry.outcome }}</p>
-    <p>{{ entry.summary }}</p>
+    <h1 {{ stoke_field('title') }}>{{ entry.title | widont }}</h1>
+    <p><strong {{ stoke_field('client') }}>{{ entry.client }}</strong> — <span {{ stoke_field('outcome') }}>{{ entry.outcome }}</span></p>
+    <p {{ stoke_field('summary') }}>{{ entry.summary }}</p>
   </header>
   {% if entry.blocks %}
     {{ render_blocks(entry.blocks) }}
   {% endif %}
   {% if entry.body and entry.body.html %}
-  <div>
+  <div {{ stoke_field('body') }}>
     {{ entry.body.html | safe }}
   </div>
   {% elif entry.body_html %}
-  <div>
+  <div {{ stoke_field('body') }}>
     {{ entry.body_html | safe }}
   </div>
   {% endif %}
@@ -1172,6 +1167,10 @@ const MCP_JSON: &str = r#"{
     }
   }
 }
+"#;
+
+const HERD_YML: &str = r#"app_server:
+  command: stoke serve --port {{port}}
 "#;
 
 fn render_agents_md(clean_name: &str, preset: ScaffoldPreset) -> String {

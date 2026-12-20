@@ -56,8 +56,17 @@ Variables merge from lowest to highest precedence. Later layers override earlier
 | `taxonomy` | `taxonomy(handle)` — returns terms for taxonomy `handle` with counts and URIs. |
 | `global` | `global(handle)` — returns the resolved global set map for `handle`. |
 | `picture` | `picture(asset, preset="hero", sizes="100vw", class="", loading="lazy", alt=none, widths=[...])` — emits responsive `<picture>` with AVIF/WebP `<source>` and `<img>`. See `.agents/skills/stoke-media-seo/SKILL.md`. |
-| `render_blocks` | `render_blocks(blocks)` — dispatches each enabled Replicator/Aesop block to `templates/blocks/<type>.html`. |
+| `render_blocks` | `render_blocks(blocks)` — dispatches each enabled Replicator/Aesop block to `templates/blocks/<type>.html`. In CP Live Preview, automatically injects `data-stoke-block`, `data-stoke-block-type`, and `data-stoke-block-field` onto each single-root partial's opening tag without adding wrapper `<div>`s. |
+| `stoke_field` | `stoke_field(path, label=none)` — emits preview-only `data-stoke-field="<path>"` (plus optional HTML-escaped `data-stoke-label`) strictly during authenticated CP Live Preview renders; returns zero bytes on public SSR, static export, and MCP previews. |
+| `stoke_block` | `stoke_block(block, field=none)` — emits preview-only `data-stoke-block="<id>" data-stoke-block-type="<type>"` (plus optional `data-stoke-block-field`) for custom block loops; returns zero bytes outside CP Live Preview. |
 | `seo_head` | `seo_head(title=none, description=none, image=none, canonical=none, noindex=none)` — emits `<title>`, meta, OG, Twitter, `hreflang`, and JSON-LD. See `.agents/skills/stoke-media-seo/SKILL.md`. |
+
+## Visual Click-to-Edit Markers (Split-Screen Live Preview)
+
+- Place `{{ stoke_field('title') }}` inside an element's opening HTML tag (e.g., `<h1 {{ stoke_field('title') }}>`) so editors can hover and click elements in Split-Screen Live Preview to jump directly to the matching field or Inspector sheet.
+- Valid `path` values contain ASCII alphanumeric characters, `_`, `.`, and `-` (`1..=128` bytes, no leading/trailing/consecutive dots), matching Blueprint handles (`title`, `excerpt`, `author`, `seo.meta_title`) or system fields (`slug`, `status`, `published_at`, `body`).
+- `render_blocks(entry.blocks)` instruments Replicator and Aesop block partials automatically during CP Live Preview by splicing `data-stoke-block` attributes onto the partial's single root opening HTML tag (zero extra wrapper `<div>`s; falls back to a wrapper `<div>` only when a partial has multiple root siblings or bare text). Use `{{ stoke_block(block) }}` only when manually iterating blocks without `render_blocks()`.
+- **Zero public leakage:** `RenderScope.visual_edit_markers` defaults to `false` across public SSR, `stoke build --static`, and MCP `render_route_preview`, so zero `data-stoke-*` overlay bytes ever ship to production HTML.
 
 ## Block Partial Contract (`templates/blocks/<type>.html`)
 
@@ -105,13 +114,13 @@ Inside any block partial invoked by `render_blocks(entry.blocks)`:
 {% block content %}
 <article>
   <header>
-    <h1>{{ entry.title | widont }}</h1>
+    <h1 {{ stoke_field('title') }}>{{ entry.title | widont }}</h1>
     {% if entry.published_at %}
-      <time datetime="{{ entry.published_at }}">{{ entry.published_at | date_format("%B %-d, %Y") }}</time>
+      <time datetime="{{ entry.published_at }}" {{ stoke_field('published_at') }}>{{ entry.published_at | date_format("%B %-d, %Y") }}</time>
     {% endif %}
-    {% if entry.excerpt %}<p>{{ entry.excerpt }}</p>{% endif %}
+    {% if entry.excerpt %}<p {{ stoke_field('excerpt') }}>{{ entry.excerpt }}</p>{% endif %}
   </header>
-  <div class="prose">
+  <div class="prose" {{ stoke_field('body') }}>
     {{ entry.body_html | safe }}
   </div>
 </article>

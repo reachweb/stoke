@@ -63,6 +63,12 @@ Authorize private and presence channels in `src/routes/channels.rs` checking aut
 3. Structured `aesop` fields render inline `AesopNode::Set` blocks as TipTap React NodeViews while serializing losslessly back to `Vec<AesopNode>`.
 4. Server-side Blueprint validation errors map through `src/compat/inertia.rs` (`normalize_field_path`) so nested block errors (`data.blocks.1.cta_url`) highlight the exact field in `react-hook-form`.
 
+## Split-Screen Live Preview & Visual Click-to-Edit Overlays
+
+- **Parent-hosted overlay layer (`PreviewClickToEditOverlay.tsx` + `LivePreviewPane.tsx`):** Attaches same-origin `pointermove`, `click`, `scroll`, `resize`, `MutationObserver`, and `ResizeObserver` listeners to the preview iframe and renders hover/selected outlines, floating white/Ink pills, and block quick actions (`↑`, `↓`, `EyeOff`) strictly in the parent Control Panel DOM. Never inject `<script>` or `<style>` nodes into the preview iframe (keeping `Idiomorph` morphs flicker-free and `PREVIEW_CSP_HEADER` strict).
+- **Bidirectional Editor ↔ Preview sync (`PreviewLinkContext.tsx`, `previewClickToEdit.ts`, `Entries/Edit.tsx`):** Clicking `[data-stoke-field]` or `[data-stoke-block]` switches tabs, auto-expands collapsed Replicator (`ReplicatorBuilder.tsx`) or Aesop (`AesopSetNodeView.tsx`) cards tagged with `data-block-id`, applies a 3px coral left edge accent (`stoke-linked-block` / `stoke-linked-field`), and opens a floating 336px right-edge `Details` sheet (no dimmed backdrop, no blur, `Esc` dismiss) for inspector/sidebar fields. Focusing fields or block cards in the editor mirrors the active target in the preview and scrolls it into view only when off-screen.
+- **Uninstrumented templates:** When `Click to edit` is ON and zero markers exist in the loaded preview document, `LivePreviewPane` displays a dismissible two-line neutral grey notice strip with a one-click `Copy helper` button (`{{ stoke_field('title') }}`).
+
 ## Verification Commands
 
 Always run both Rust and frontend checks when changing CP backend handlers or `resources/`:
