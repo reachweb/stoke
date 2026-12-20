@@ -41,6 +41,7 @@ use stoke_media::{
 };
 
 use crate::compat::inertia::{FieldError, render_cp, to_invalid_input};
+use crate::http::errors::cp_json_error;
 use crate::http::handlers::cp::entries::{
     json_no_store, load_user_roles, not_found_response, parse_query_map, read_json_payload,
     record_cp_audit, roles_allow_any, wants_json_api,
@@ -1002,14 +1003,16 @@ fn build_limits(state: &AppState) -> AssetLimitsDto {
     }
 }
 
-fn map_media_error_to_http(err: MediaError) -> (StatusCode, String, &'static str) {
+fn map_media_error_to_http(
+    err: MediaError,
+) -> laravel::Result<(StatusCode, String, &'static str)> {
     match err {
-        MediaError::EmptyUpload => (
+        MediaError::EmptyUpload => Ok((
             StatusCode::UNPROCESSABLE_ENTITY,
             "Uploaded file is empty.".to_owned(),
             "empty_upload",
-        ),
-        MediaError::FileTooLarge { size, max_bytes } => (
+        )),
+        MediaError::FileTooLarge { size, max_bytes } => Ok((
             StatusCode::PAYLOAD_TOO_LARGE,
             format!(
                 "File size ({}) exceeds the {} limit.",
@@ -1017,22 +1020,22 @@ fn map_media_error_to_http(err: MediaError) -> (StatusCode, String, &'static str
                 format_bytes(max_bytes)
             ),
             "file_too_large",
-        ),
-        MediaError::DisallowedMimeType { mime } => (
+        )),
+        MediaError::DisallowedMimeType { mime } => Ok((
             StatusCode::UNPROCESSABLE_ENTITY,
             format!("File type '{mime}' is not allowed."),
             "disallowed_mime",
-        ),
-        MediaError::MimeMismatch { declared, detected } => (
+        )),
+        MediaError::MimeMismatch { declared, detected } => Ok((
             StatusCode::UNPROCESSABLE_ENTITY,
             format!("File content ({detected}) does not match declared type ({declared})."),
             "mime_mismatch",
-        ),
-        MediaError::UnsafeSvg(reason) => (
+        )),
+        MediaError::UnsafeSvg(reason) => Ok((
             StatusCode::UNPROCESSABLE_ENTITY,
             format!("Unsafe SVG rejected: {reason}"),
             "unsafe_svg",
-        ),
+        )),
         MediaError::DimensionsExceeded {
             width,
             height,
@@ -1046,50 +1049,53 @@ fn map_media_error_to_http(err: MediaError) -> (StatusCode, String, &'static str
                 .saturating_mul(u64::from(max_height))
                 .min(HARD_MAX_DECODE_PIXELS) as f64)
                 / 1_000_000.0;
-            (
+            Ok((
                 StatusCode::UNPROCESSABLE_ENTITY,
                 format!(
                     "Over the {max_mp:.1} MP / {max_width}×{max_height} limit ({width}×{height}, {mp:.1} MP)."
                 ),
                 "dimensions_exceeded",
-            )
+            ))
         }
-        MediaError::UnsupportedImageDimensions(reason) => (
+        MediaError::UnsupportedImageDimensions(_) => Ok((
             StatusCode::UNPROCESSABLE_ENTITY,
-            format!("Could not read image dimensions: {reason}"),
+            "Could not read image dimensions. Ensure the file is a valid image.".to_owned(),
             "invalid_image",
-        ),
-        MediaError::InvalidPath(reason) => (
+        )),
+        MediaError::InvalidPath(_) => Ok((
             StatusCode::BAD_REQUEST,
-            format!("Invalid asset path: {reason}"),
+            "Invalid asset path.".to_owned(),
             "invalid_path",
-        ),
-        MediaError::InvalidFocalPoint { .. } => (
+        )),
+        MediaError::InvalidFocalPoint { .. } => Ok((
             StatusCode::UNPROCESSABLE_ENTITY,
             "Focal point coordinates must be within 0..=100.".to_owned(),
             "invalid_focal_point",
-        ),
-        MediaError::AssetNotFound(path) => (
+        )),
+        MediaError::AssetNotFound(path) => Ok((
             StatusCode::NOT_FOUND,
             format!("Asset '{path}' was not found."),
             "not_found",
-        ),
+        )),
+        MediaError::AssetAlreadyExists(path) => Ok((
+            StatusCode::CONFLICT,
+            format!("Asset '{path}' already exists."),
+            "asset_already_exists",
+        )),
         MediaError::AssetReferenced {
             path,
             referencing_entries,
-        } => (
+        } => Ok((
             StatusCode::CONFLICT,
             format!(
                 "Asset '{path}' is still referenced by {} item(s).",
                 referencing_entries.len()
             ),
             "asset_referenced",
-        ),
-        other => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Media operation failed: {other}"),
-            "media_error",
-        ),
+        )),
+        // Internal storage, filesystem I/O, or sidecar codec failures propagate as 5xx errors so
+        // Laravel's error handler reports stack frames and sanitizes messages via `public_message`.
+        other => Err(other.into()),
     }
 }
 
@@ -1606,14 +1612,8 @@ pub async fn upload(
             item
         }
         Err(err) => {
-            let (status, message, code) = map_media_error_to_http(err);
-            return Ok(json_no_store(
-                status,
-                json!({
-                    "error": code,
-                    "message": message,
-                }),
-            ));
+            let (status, message, code) = map_media_error_to_http(err)?;
+            return Ok(cp_json_error(status, code, message));
         }
     };
 
@@ -1706,20 +1706,35 @@ pub async fn create_folder(
         format!("{parent}/{name}")
     };
 
+    enum FolderCreateFailure {
+        InvalidPath,
+        Io(io::Error),
+    }
+
     let asset_root = state.root().join(&config.storage.asset_root);
     let abs_root = asset_root.clone();
     let rel_clone = rel_folder.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
-        fs::create_dir_all(&abs_root).map_err(|e| format!("failed to prepare asset root: {e}"))?;
+    let create_res = tokio::task::spawn_blocking(move || -> Result<(), FolderCreateFailure> {
+        fs::create_dir_all(&abs_root).map_err(FolderCreateFailure::Io)?;
         let safe = SafePath::resolve(&abs_root, &rel_clone)
-            .map_err(|e| format!("invalid folder path: {e}"))?;
-        fs::create_dir_all(safe.as_path())
-            .map_err(|e| format!("failed to create folder: {e}"))?;
+            .map_err(|_| FolderCreateFailure::InvalidPath)?;
+        fs::create_dir_all(safe.as_path()).map_err(FolderCreateFailure::Io)?;
         Ok(())
     })
     .await
-    .map_err(|err| io::Error::other(format!("folder task failed: {err}")))?
-    .map_err(|msg| to_invalid_input(&[FieldError::new("name", msg)], None))?;
+    .map_err(|err| io::Error::other(format!("folder task failed: {err}")))?;
+
+    match create_res {
+        Ok(()) => {}
+        Err(FolderCreateFailure::InvalidPath) => {
+            return Err(to_invalid_input(
+                &[FieldError::new("name", "Invalid folder path.")],
+                None,
+            )
+            .into());
+        }
+        Err(FolderCreateFailure::Io(err)) => return Err(err.into()),
+    }
 
     record_cp_audit(
         &user,
@@ -1842,14 +1857,8 @@ pub async fn update_meta(
     let updated_meta = match state.media_service.update_meta(clean_path, patch).await {
         Ok(meta) => meta,
         Err(err) => {
-            let (status, message, code) = map_media_error_to_http(err);
-            return Ok(json_no_store(
-                status,
-                json!({
-                    "error": code,
-                    "message": message,
-                }),
-            ));
+            let (status, message, code) = map_media_error_to_http(err)?;
+            return Ok(cp_json_error(status, code, message));
         }
     };
 
@@ -1966,14 +1975,8 @@ pub async fn destroy(
         .delete(clean_path, Some(&graph), force)
         .await
     {
-        let (status, message, code) = map_media_error_to_http(err);
-        return Ok(json_no_store(
-            status,
-            json!({
-                "error": code,
-                "message": message,
-            }),
-        ));
+        let (status, message, code) = map_media_error_to_http(err)?;
+        return Ok(cp_json_error(status, code, message));
     }
     state.invalidate_assets_count_cache();
 

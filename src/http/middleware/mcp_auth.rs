@@ -1,7 +1,7 @@
 //! Fail-closed Streamable HTTP MCP authentication, DNS-rebinding (`Origin` + `Host`) protection,
-//! token-to-session binding, and per-token sliding-window rate limiting (`T3.6`, `R3.1` §4).
+//! token-to-session binding, and shared-store per-token rate limiting (`T3.6`, `R3.1` §4, `R7.1` Wave 3).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -9,18 +9,18 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use laravel::http::header::{
-    AUTHORIZATION, CONTENT_TYPE, HOST, HeaderName, HeaderValue, ORIGIN, RETRY_AFTER,
-    WWW_AUTHENTICATE,
+    AUTHORIZATION, HOST, HeaderName, HeaderValue, ORIGIN, RETRY_AFTER,
 };
 use laravel::http::{Method, Middleware, Next, Request, Response, StatusCode};
 use laravel::model::update;
-use serde_json::json;
+use laravel::rate_limit::{self, Limit, Quota, TooManyAttempts};
 use sha2::{Digest as _, Sha256};
 use stoke_core::config::StokeConfig;
 use stoke_mcp::{McpCallerContext, McpScope};
 use subtle::ConstantTimeEq as _;
 use url::Url;
 
+use crate::http::errors::mcp_json_error;
 use crate::models::McpToken;
 use crate::services::mcp_sinks::McpHttpRuntime;
 
@@ -29,9 +29,6 @@ pub const PAT_PREFIX: &str = "stoke_pat_";
 
 /// Number of leading characters stored in `mcp_tokens.token_prefix` for CP display.
 pub const PAT_DISPLAY_PREFIX_LEN: usize = 16;
-
-/// Sliding rate-limit window duration (60 seconds for RPM enforcement).
-const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 
 /// Minimum interval between `mcp_tokens.last_used_at` database writes per token.
 const LAST_USED_UPDATE_THROTTLE: Duration = Duration::from_secs(60);
@@ -42,7 +39,7 @@ const MAX_TRACKED_SESSIONS: usize = 16_384;
 /// Idle TTL for tracked session bindings (2x `LocalSessionManager` default 300s keep-alive).
 const SESSION_BINDING_TTL: Duration = Duration::from_secs(600);
 
-/// Soft upper bound triggering stale-entry pruning on per-token in-memory maps.
+/// Soft upper bound triggering stale-entry pruning on per-token `last_used_at` throttle cache.
 const MAX_TRACKED_TOKENS: usize = 16_384;
 
 /// Custom MCP session ID header (`Mcp-Session-Id`).
@@ -53,6 +50,15 @@ pub const HEADER_RATE_LIMIT: HeaderName = HeaderName::from_static("x-ratelimit-l
 
 /// Custom rate-limit header advertising remaining requests in the active 60-second window.
 pub const HEADER_RATE_REMAINING: HeaderName = HeaderName::from_static("x-ratelimit-remaining");
+
+/// Custom rate-limit header advertising the Unix timestamp when the next request is allowed.
+pub const HEADER_RATE_RESET: HeaderName = HeaderName::from_static("x-ratelimit-reset");
+
+/// Returns the canonical shared-cache rate-limit key for an MCP Personal Access Token.
+#[must_use]
+pub fn mcp_token_rate_limit_key(token_id: i64) -> String {
+    format!("mcp:token:{token_id}")
+}
 
 /// Freshly generated Personal Access Token materials (plaintext returned once, hash persisted).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -334,7 +340,6 @@ pub struct McpAuthState {
     allowed_origin_rules: Vec<AllowedOriginRule>,
     raw_allowed_hosts: Vec<String>,
     allowed_host_rules: Vec<ParsedHost>,
-    rate_windows: Mutex<HashMap<i64, VecDeque<Instant>>>,
     session_bindings: Mutex<HashMap<String, SessionBinding>>,
     last_used_throttle: Mutex<HashMap<i64, Instant>>,
 }
@@ -379,7 +384,6 @@ impl McpAuthState {
             allowed_origin_rules,
             raw_allowed_hosts,
             allowed_host_rules,
-            rate_windows: Mutex::new(HashMap::new()),
             session_bindings: Mutex::new(HashMap::new()),
             last_used_throttle: Mutex::new(HashMap::new()),
         }
@@ -465,55 +469,18 @@ impl McpAuthState {
         Some(allowed)
     }
 
-    /// Checks and records one request against the per-token 60-second sliding window.
+    /// Checks and records one request against the per-token 60-second rate limit stored in
+    /// Laravel's configured shared cache store (`database`, `redis`, or `memory`).
     ///
-    /// Returns `Ok(remaining)` when allowed, or `Err(retry_after_secs)` when exceeded.
-    pub fn check_rate_limit(&self, token_id: i64, limit_rpm: u32) -> Result<u32, u64> {
-        let limit = limit_rpm.max(1) as usize;
-        let now = Instant::now();
-        let mut guard = self
-            .rate_windows
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.len() >= MAX_TRACKED_TOKENS && !guard.contains_key(&token_id) {
-            guard.retain(|_, w| {
-                while let Some(&oldest) = w.front() {
-                    if now.saturating_duration_since(oldest) >= RATE_LIMIT_WINDOW {
-                        w.pop_front();
-                    } else {
-                        break;
-                    }
-                }
-                !w.is_empty()
-            });
-        }
-        let window = guard.entry(token_id).or_default();
-
-        while let Some(&oldest) = window.front() {
-            if now.saturating_duration_since(oldest) >= RATE_LIMIT_WINDOW {
-                window.pop_front();
-            } else {
-                break;
-            }
-        }
-
-        if window.len() >= limit {
-            let retry_after = window
-                .front()
-                .map(|&oldest| {
-                    let elapsed = now.saturating_duration_since(oldest);
-                    RATE_LIMIT_WINDOW
-                        .saturating_sub(elapsed)
-                        .as_secs()
-                        .clamp(1, 60)
-                })
-                .unwrap_or(60);
-            return Err(retry_after);
-        }
-
-        window.push_back(now);
-        let remaining = limit.saturating_sub(window.len());
-        Ok(u32::try_from(remaining).unwrap_or(0))
+    /// Survives process restarts and coordinates across multi-node replicas.
+    pub async fn check_rate_limit(
+        &self,
+        token_id: i64,
+        limit_rpm: u32,
+    ) -> laravel::Result<Result<Quota, TooManyAttempts>> {
+        let limit = Limit::per_minute(limit_rpm.max(1));
+        let key = mcp_token_rate_limit_key(token_id);
+        rate_limit::attempt(&key, limit).await
     }
 
     /// Verifies that `session_id` (if tracked) belongs to `token_id`, refreshing its TTL on hit.
@@ -640,7 +607,7 @@ impl McpBearerAuth {
 impl Middleware for McpBearerAuth {
     async fn handle(&self, mut request: Request, next: Next) -> laravel::Result<Response> {
         let Some(auth_state) = self.resolve_state().await else {
-            return Ok(json_error_response(
+            return Ok(mcp_json_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "MCP_UNAVAILABLE",
                 "Stoke MCP Streamable HTTP runtime is not initialized.",
@@ -649,7 +616,7 @@ impl Middleware for McpBearerAuth {
         };
 
         if !auth_state.is_enabled() {
-            return Ok(json_error_response(
+            return Ok(mcp_json_error(
                 StatusCode::NOT_FOUND,
                 "MCP_DISABLED",
                 "Stoke MCP HTTP transport is disabled.",
@@ -662,7 +629,7 @@ impl Middleware for McpBearerAuth {
         let mut origin_headers = request.headers().get_all(ORIGIN).iter();
         if let Some(origin_hdr) = origin_headers.next() {
             if origin_headers.next().is_some() {
-                return Ok(json_error_response(
+                return Ok(mcp_json_error(
                     StatusCode::FORBIDDEN,
                     "FORBIDDEN_ORIGIN",
                     "Multiple Origin headers are not permitted.",
@@ -670,7 +637,7 @@ impl Middleware for McpBearerAuth {
                 ));
             }
             let Ok(origin_str) = origin_hdr.to_str() else {
-                return Ok(json_error_response(
+                return Ok(mcp_json_error(
                     StatusCode::FORBIDDEN,
                     "FORBIDDEN_ORIGIN",
                     "Origin header is not valid UTF-8.",
@@ -678,7 +645,7 @@ impl Middleware for McpBearerAuth {
                 ));
             };
             if !auth_state.is_origin_allowed(origin_str) {
-                return Ok(json_error_response(
+                return Ok(mcp_json_error(
                     StatusCode::FORBIDDEN,
                     "FORBIDDEN_ORIGIN",
                     format!("Origin '{origin_str}' is not in the MCP allowed_origins allowlist."),
@@ -692,7 +659,7 @@ impl Middleware for McpBearerAuth {
         let mut host_headers = request.headers().get_all(HOST).iter();
         let host_candidate: Option<String> = if let Some(host_hdr) = host_headers.next() {
             if host_headers.next().is_some() {
-                return Ok(json_error_response(
+                return Ok(mcp_json_error(
                     StatusCode::BAD_REQUEST,
                     "INVALID_HOST",
                     "Multiple Host headers are not permitted.",
@@ -702,7 +669,7 @@ impl Middleware for McpBearerAuth {
             match host_hdr.to_str() {
                 Ok(s) => Some(s.to_owned()),
                 Err(_) => {
-                    return Ok(json_error_response(
+                    return Ok(mcp_json_error(
                         StatusCode::BAD_REQUEST,
                         "INVALID_HOST",
                         "Host header is not valid UTF-8.",
@@ -715,7 +682,7 @@ impl Middleware for McpBearerAuth {
         };
 
         let Some(host_str) = host_candidate else {
-            return Ok(json_error_response(
+            return Ok(mcp_json_error(
                 StatusCode::BAD_REQUEST,
                 "MISSING_HOST",
                 "Missing Host header.",
@@ -725,7 +692,7 @@ impl Middleware for McpBearerAuth {
 
         match auth_state.is_host_allowed(&host_str) {
             None => {
-                return Ok(json_error_response(
+                return Ok(mcp_json_error(
                     StatusCode::BAD_REQUEST,
                     "INVALID_HOST",
                     format!("Malformed Host header '{host_str}'."),
@@ -733,7 +700,7 @@ impl Middleware for McpBearerAuth {
                 ));
             }
             Some(false) => {
-                return Ok(json_error_response(
+                return Ok(mcp_json_error(
                     StatusCode::FORBIDDEN,
                     "FORBIDDEN_HOST",
                     format!("Host '{host_str}' is not in the MCP allowed_hosts allowlist."),
@@ -745,7 +712,7 @@ impl Middleware for McpBearerAuth {
 
         // 3. Extract Bearer PAT from `Authorization` header.
         let Some(raw_token) = extract_bearer_token(&request) else {
-            return Ok(json_error_response(
+            return Ok(mcp_json_error(
                 StatusCode::UNAUTHORIZED,
                 "UNAUTHENTICATED",
                 "Missing or malformed Authorization: Bearer token.",
@@ -790,7 +757,7 @@ impl Middleware for McpBearerAuth {
         .iter()
         .any(|scope| caller.has_scope(scope.as_str()));
         if !has_any_mcp_scope {
-            return Ok(json_error_response(
+            return Ok(mcp_json_error(
                 StatusCode::FORBIDDEN,
                 "INSUFFICIENT_SCOPE",
                 "Access token does not grant any valid MCP scope for MCP transport.",
@@ -812,7 +779,7 @@ impl Middleware for McpBearerAuth {
         if let Some(ref sid) = incoming_session_id
             && !auth_state.check_session_owner(sid, token_row.id)
         {
-            return Ok(json_error_response(
+            return Ok(mcp_json_error(
                 StatusCode::FORBIDDEN,
                 "SESSION_OWNER_MISMATCH",
                 "Mcp-Session-Id belongs to a different access token.",
@@ -820,16 +787,28 @@ impl Middleware for McpBearerAuth {
             ));
         }
 
-        // 7. Per-token sliding-window rate limiting (`R3.1` §4.6).
+        // 7. Distributed per-token RPM rate limiting backed by Laravel's shared cache store (`R7.1` Wave 3).
         let effective_limit = u32::try_from(token_row.rate_limit_rpm)
             .ok()
             .filter(|&v| v > 0)
             .unwrap_or(auth_state.default_rate_limit_rpm);
 
-        let remaining = match auth_state.check_rate_limit(token_row.id, effective_limit) {
-            Ok(rem) => rem,
-            Err(retry_after_secs) => {
-                let mut resp = json_error_response(
+        let remaining = match auth_state
+            .check_rate_limit(token_row.id, effective_limit)
+            .await?
+        {
+            Ok(quota) => quota.remaining(),
+            Err(too_many) => {
+                let retry_after_secs = u64::try_from(
+                    too_many.retry_after().as_nanos().div_ceil(1_000_000_000),
+                )
+                .unwrap_or(60)
+                .max(1);
+                let reset_at = laravel::now()
+                    .timestamp()
+                    .as_second()
+                    .saturating_add(i64::try_from(retry_after_secs).unwrap_or(60));
+                let mut resp = mcp_json_error(
                     StatusCode::TOO_MANY_REQUESTS,
                     "RATE_LIMITED",
                     format!(
@@ -845,6 +824,9 @@ impl Middleware for McpBearerAuth {
                 }
                 resp.headers_mut()
                     .insert(HEADER_RATE_REMAINING, HeaderValue::from_static("0"));
+                if let Ok(val) = HeaderValue::from_str(&reset_at.to_string()) {
+                    resp.headers_mut().insert(HEADER_RATE_RESET, val);
+                }
                 return Ok(resp);
             }
         };
@@ -915,7 +897,7 @@ fn extract_bearer_token(request: &Request) -> Option<&str> {
 }
 
 fn invalid_token_response() -> Response {
-    json_error_response(
+    mcp_json_error(
         StatusCode::UNAUTHORIZED,
         "INVALID_TOKEN",
         "The access token is invalid, expired, or revoked.",
@@ -923,32 +905,6 @@ fn invalid_token_response() -> Response {
             "Bearer realm=\"Stoke CMS MCP\", error=\"invalid_token\", error_description=\"The access token is invalid, expired, or revoked\"",
         ),
     )
-}
-
-fn json_error_response(
-    status: StatusCode,
-    code: &str,
-    message: impl Into<String>,
-    www_authenticate: Option<&str>,
-) -> Response {
-    let body = json!({
-        "error": {
-            "code": code,
-            "message": message.into(),
-        }
-    })
-    .to_string();
-
-    let mut builder = laravel::axum::http::Response::builder()
-        .status(status)
-        .header(CONTENT_TYPE, "application/json");
-    if let Some(auth_hdr) = www_authenticate {
-        builder = builder.header(WWW_AUTHENTICATE, auth_hdr);
-    }
-    let http_resp = builder
-        .body(laravel::axum::body::Body::from(body))
-        .expect("valid json error response");
-    Response::from_http(http_resp)
 }
 
 #[cfg(test)]
@@ -1023,21 +979,57 @@ mod tests {
         assert_eq!(prod_state.is_host_allowed("localhost"), Some(false));
     }
 
-    #[test]
-    fn sliding_window_rate_limit_enforces_exact_rpm_and_session_binding() {
-        let cfg = StokeConfig::default();
-        let state = McpAuthState::from_config(&cfg, None, true);
+    #[tokio::test]
+    async fn shared_store_rate_limit_enforces_exact_rpm_across_reinstantiation_and_session_binding()
+    {
+        let app = laravel::Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .create();
 
-        assert_eq!(state.check_rate_limit(1, 2), Ok(1));
-        assert_eq!(state.check_rate_limit(1, 2), Ok(0));
-        assert!(state.check_rate_limit(1, 2).is_err());
-        // Different token has an independent window.
-        assert_eq!(state.check_rate_limit(2, 2), Ok(1));
+        app.scope(async || {
+            let cfg = StokeConfig::default();
+            let state_a = McpAuthState::from_config(&cfg, None, true);
 
-        state.bind_session("sess-a".to_owned(), 1);
-        assert!(state.check_session_owner("sess-a", 1));
-        assert!(!state.check_session_owner("sess-a", 2));
-        state.unbind_session("sess-a");
-        assert!(state.check_session_owner("sess-a", 2));
+            let q1 = state_a
+                .check_rate_limit(1, 2)
+                .await
+                .expect("cache ok")
+                .expect("attempt 1 allowed");
+            assert_eq!(q1.limit(), 2);
+            assert_eq!(q1.remaining(), 1);
+
+            // Re-instantiating `McpAuthState` (simulating restart or another replica) MUST share
+            // the same Laravel cache-backed rate-limit state.
+            let state_b = McpAuthState::from_config(&cfg, None, true);
+            let q2 = state_b
+                .check_rate_limit(1, 2)
+                .await
+                .expect("cache ok")
+                .expect("attempt 2 allowed");
+            assert_eq!(q2.remaining(), 0);
+
+            let throttled = state_b
+                .check_rate_limit(1, 2)
+                .await
+                .expect("cache ok")
+                .expect_err("attempt 3 must be rate limited across instances");
+            assert_eq!(throttled.limit(), 2);
+            assert!(throttled.retry_after().as_nanos() > 0);
+
+            // Different token has an independent bucket.
+            let other = state_b
+                .check_rate_limit(2, 2)
+                .await
+                .expect("cache ok")
+                .expect("other token allowed");
+            assert_eq!(other.remaining(), 1);
+
+            state_a.bind_session("sess-a".to_owned(), 1);
+            assert!(state_a.check_session_owner("sess-a", 1));
+            assert!(!state_a.check_session_owner("sess-a", 2));
+            state_a.unbind_session("sess-a");
+            assert!(state_a.check_session_owner("sess-a", 2));
+        })
+        .await;
     }
 }

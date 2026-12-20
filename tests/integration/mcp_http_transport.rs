@@ -7,14 +7,16 @@ use std::path::Path;
 use std::time::Duration;
 
 use app::events::McpActionLogged;
-use app::http::middleware::mcp_auth::generate_pat;
+use app::http::middleware::mcp_auth::{McpAuthState, McpBearerAuth, generate_pat};
 use app::models::{AuditLog, EditorialReview, McpToken};
 use laravel::Application;
 use laravel::broadcast;
 use laravel::model::create;
+use laravel::prelude::Router;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
 use serde_json::{Value, json};
+use stoke_core::config::StokeConfig;
 use tempfile::TempDir;
 
 fn write_file(root: &Path, rel: &str, content: &str) {
@@ -679,4 +681,120 @@ sites:
         .header("Authorization", format!("Bearer {pat}"))
         .await;
     resp.assert_not_found();
+}
+
+#[tokio::test]
+async fn shared_store_rate_limit_persists_across_middleware_reinstantiation_with_database_cache() {
+    let dir = TempDir::new().expect("temp workspace");
+    write_file(
+        dir.path(),
+        "config/stoke.yaml",
+        r#"
+brand:
+  name: Distributed MCP Rate Limit Test
+mcp:
+  enabled: true
+  http_path: /mcp
+  allowed_origins:
+    - http://localhost:8000
+  draft_only_policy: false
+  rate_limit_rpm: 2
+sites:
+  - handle: default
+    name: Default
+    locale: en
+    url_prefix: /
+    url: http://localhost:8000
+    default: true
+"#,
+    );
+
+    let cfg = StokeConfig::load_from_file(dir.path().join("config/stoke.yaml"))
+        .expect("load stoke config");
+
+    // Mount two SEPARATE `McpBearerAuth::with_state(...)` middleware instances on two routes
+    // backed by Laravel's shared `CACHE_STORE=database` SQL table (simulating restart / replica).
+    let state_node_a = std::sync::Arc::new(McpAuthState::from_config(
+        &cfg,
+        Some("http://localhost:8000"),
+        true,
+    ));
+    let state_node_b = std::sync::Arc::new(McpAuthState::from_config(
+        &cfg,
+        Some("http://localhost:8000"),
+        true,
+    ));
+
+    let app = app::app::configure_with_root(dir.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("CACHE_STORE", "database"),
+            ("APP_URL", "http://localhost:8000"),
+        ])
+        .with_routing(move |routing, _| {
+            routing.routes(move |route: &mut Router| {
+                route
+                    .post("/mcp-node-a", async || "ok-a")
+                    .middleware(McpBearerAuth::with_state(std::sync::Arc::clone(&state_node_a)));
+                route
+                    .post("/mcp-node-b", async || "ok-b")
+                    .middleware(McpBearerAuth::with_state(std::sync::Arc::clone(&state_node_b)));
+            });
+        })
+        .refresh_database()
+        .create();
+
+    let (pat, _) = app
+        .scope(async || insert_pat("distributed-rl", json!(["mcp:read"]), false, 2, false, false).await)
+        .await;
+
+    // Request 1 hits Node A -> remaining 1.
+    let r1 = app
+        .post("/mcp-node-a")
+        .header("Host", "localhost:8000")
+        .header("Origin", "http://localhost:8000")
+        .header("Authorization", format!("Bearer {pat}"))
+        .await;
+    r1.assert_ok();
+    assert_eq!(r1.header("x-ratelimit-limit"), Some("2"));
+    assert_eq!(r1.header("x-ratelimit-remaining"), Some("1"));
+
+    // Request 2 hits Node B (brand-new McpAuthState!) -> sees shared DB cache state -> remaining 0.
+    let r2 = app
+        .post("/mcp-node-b")
+        .header("Host", "localhost:8000")
+        .header("Origin", "http://localhost:8000")
+        .header("Authorization", format!("Bearer {pat}"))
+        .await;
+    r2.assert_ok();
+    assert_eq!(r2.header("x-ratelimit-remaining"), Some("0"));
+
+    // Request 3 hits Node B -> 429 RATE_LIMITED with Retry-After, X-RateLimit-Reset, and MCP JSON envelope.
+    let r3 = app
+        .post("/mcp-node-b")
+        .header("Host", "localhost:8000")
+        .header("Origin", "http://localhost:8000")
+        .header("Authorization", format!("Bearer {pat}"))
+        .await;
+    assert_eq!(r3.status().as_u16(), 429);
+    assert!(r3.header("retry-after").is_some());
+    assert!(r3.header("x-ratelimit-reset").is_some());
+    assert_eq!(r3.header("x-ratelimit-limit"), Some("2"));
+    assert_eq!(r3.header("x-ratelimit-remaining"), Some("0"));
+    assert_eq!(r3.header("cache-control"), Some("no-store"));
+    let body: Value = r3.json();
+    assert_eq!(body["error"]["code"], "RATE_LIMITED");
+
+    // Advance Laravel's clock past the 60s rate-limit window -> quota refills cleanly.
+    app.travel(61.seconds());
+    let r4 = app
+        .post("/mcp-node-a")
+        .header("Host", "localhost:8000")
+        .header("Origin", "http://localhost:8000")
+        .header("Authorization", format!("Bearer {pat}"))
+        .await;
+    r4.assert_ok();
+    assert_eq!(r4.header("x-ratelimit-remaining"), Some("1"));
 }

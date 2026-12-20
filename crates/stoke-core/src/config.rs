@@ -20,6 +20,12 @@ pub const MAX_CONFIG_BYTES: usize = 1_048_576;
 /// Default maximum upload size for media assets (25 MiB).
 pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = 25 * 1024 * 1024;
 
+/// Default lifetime (in days) for Control Panel "Remember this device" cookies.
+pub const DEFAULT_AUTH_REMEMBER_DAYS: u32 = 30;
+
+/// Browser ceiling (in days) for persistent cookies (`400` days per RFC 6265bis / Chrome).
+pub const MAX_AUTH_REMEMBER_DAYS: u32 = 400;
+
 /// Returns the locked `serde-saphyr` v2.2 deserialization options for Stoke
 /// configuration, blueprint, and collection YAML files.
 ///
@@ -153,6 +159,8 @@ pub struct StokeConfig {
     pub git: GitConfig,
     /// Static / HTML response caching configuration.
     pub cache: CacheConfig,
+    /// Control Panel authentication and remember-me lifetime settings.
+    pub auth: AuthConfig,
     /// Model Context Protocol (MCP) server configuration.
     pub mcp: McpConfig,
 }
@@ -166,6 +174,7 @@ impl Default for StokeConfig {
             media: MediaConfig::default(),
             git: GitConfig::default(),
             cache: CacheConfig::default(),
+            auth: AuthConfig::default(),
             mcp: McpConfig::default(),
         }
     }
@@ -420,6 +429,22 @@ impl Default for CacheConfig {
     }
 }
 
+/// Control Panel authentication and remember-me cookie settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AuthConfig {
+    /// Lifetime in days for "Remember this device" cookies (`1..=400`, default `30`).
+    pub remember_days: u32,
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            remember_days: DEFAULT_AUTH_REMEMBER_DAYS,
+        }
+    }
+}
+
 /// Model Context Protocol (MCP) server settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -574,6 +599,10 @@ impl StokeConfig {
         }
         if let Some(val) = env("STOKE_CACHE_TTL_SECONDS") {
             self.cache.ttl_seconds = parse_env_u64("STOKE_CACHE_TTL_SECONDS", &val)?;
+        }
+
+        if let Some(val) = env("STOKE_AUTH_REMEMBER_DAYS") {
+            self.auth.remember_days = parse_env_u32("STOKE_AUTH_REMEMBER_DAYS", &val)?;
         }
 
         if let Some(val) = env("STOKE_MCP_ENABLED") {
@@ -920,6 +949,13 @@ impl StokeConfig {
             return Err(ConfigError::InvalidField {
                 field: "git.commit_template",
                 message: "must not be empty".to_string(),
+            });
+        }
+
+        if self.auth.remember_days == 0 || self.auth.remember_days > MAX_AUTH_REMEMBER_DAYS {
+            return Err(ConfigError::InvalidField {
+                field: "auth.remember_days",
+                message: format!("must be between 1 and {MAX_AUTH_REMEMBER_DAYS}"),
             });
         }
 
@@ -2300,5 +2336,51 @@ git:
             .media
             .allowed_mime_types
             .contains(&"image/svg+xml".to_string()));
+    }
+
+    #[test]
+    fn auth_remember_days_defaults_overrides_and_validates_bounds() {
+        let default_cfg = StokeConfig::default();
+        assert_eq!(default_cfg.auth.remember_days, DEFAULT_AUTH_REMEMBER_DAYS);
+
+        let yaml_cfg = StokeConfig::load_from_str_with_env(
+            "auth:\n  remember_days: 14\n",
+            no_env(),
+        )
+        .expect("valid auth.remember_days");
+        assert_eq!(yaml_cfg.auth.remember_days, 14);
+
+        let env_cfg = StokeConfig::load_from_str_with_env(
+            "auth:\n  remember_days: 14\n",
+            env_from(&[("STOKE_AUTH_REMEMBER_DAYS", "7")]),
+        )
+        .expect("env override auth.remember_days");
+        assert_eq!(env_cfg.auth.remember_days, 7);
+
+        let zero_err = StokeConfig::load_from_str_with_env(
+            "auth:\n  remember_days: 0\n",
+            no_env(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            zero_err,
+            ConfigError::InvalidField {
+                field: "auth.remember_days",
+                ..
+            }
+        ));
+
+        let high_err = StokeConfig::load_from_str_with_env(
+            "auth:\n  remember_days: 401\n",
+            no_env(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            high_err,
+            ConfigError::InvalidField {
+                field: "auth.remember_days",
+                ..
+            }
+        ));
     }
 }

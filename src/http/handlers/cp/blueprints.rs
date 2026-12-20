@@ -725,6 +725,19 @@ fn map_blueprint_error_to_field_errors(err: &BlueprintError) -> Vec<FieldError> 
             format!("fields.{handle}.config"),
             message.clone(),
         )],
+        BlueprintError::Io { .. } => vec![FieldError::new(
+            "schema",
+            "Unable to access schema file on disk.",
+        )],
+        BlueprintError::SafePath(_) => vec![FieldError::new("path", "Unsafe or invalid schema path.")],
+        BlueprintError::FileTooLarge { size, limit, .. } => vec![FieldError::new(
+            "schema",
+            format!("Schema YAML size ({size} bytes) exceeds maximum allowed ({limit} bytes)."),
+        )],
+        BlueprintError::YamlParse { .. } => vec![FieldError::new(
+            "schema",
+            "Failed to parse schema YAML.",
+        )],
         _ => vec![FieldError::new("schema", err.to_string())],
     }
 }
@@ -1426,9 +1439,13 @@ pub async fn store(
     };
 
     if let Err(err) = save_res {
-        let field_errs = match &err {
-            StoreError::Blueprint(bp_err) => map_blueprint_error_to_field_errors(bp_err),
-            _ => vec![FieldError::new("schema", err.to_string())],
+        let field_errs = match err {
+            StoreError::Blueprint(ref bp_err) => map_blueprint_error_to_field_errors(bp_err),
+            StoreError::SafePath(_) => {
+                vec![FieldError::new("path", "Unsafe or invalid schema path.")]
+            }
+            StoreError::InvalidInput { message } => vec![FieldError::new("schema", message)],
+            other => return Err(other.into()),
         };
         if wants_json_api(&request) {
             let map: HashMap<String, String> = field_errs
@@ -1803,10 +1820,10 @@ pub async fn update(
             let errors = map_blueprint_error_to_field_errors(&bp_err);
             return handle_validation_errors(&request, errors);
         }
-        Err(StoreError::SafePath(sp_err)) => {
+        Err(StoreError::SafePath(_)) => {
             return handle_validation_errors(
                 &request,
-                vec![FieldError::new("path", format!("Unsafe schema path: {sp_err}"))],
+                vec![FieldError::new("path", "Unsafe or invalid schema path.")],
             );
         }
         Err(StoreError::InvalidInput { message }) => {

@@ -7,14 +7,17 @@
 //! - `POST /cp/site` (`switch_site`) — validated multi-site switcher stored in session
 
 use laravel::auth::Auth;
+use laravel::auth::events::{LoginFailed, LoginThrottled, Registered};
 use laravel::container::Inject;
 use laravel::db;
+use laravel::event;
 use laravel::hash::Password;
-use laravel::http::{IntoResponse, Redirect, Response};
+use laravel::http::{IntoResponse, Redirect, Request, Response};
 use laravel::inertia::{Inertia, props};
 use laravel::model::create;
 use laravel::rate_limit::{self, Limit};
 use laravel::session::Session;
+use laravel::str::Str as _;
 use laravel::time::ToSpan;
 use laravel::validation::{Valid, ValidRequest, invalid};
 
@@ -91,16 +94,38 @@ pub async fn show_login() -> laravel::Result<Response> {
     Ok(render_cp("Auth/Login", props! {}).into_response())
 }
 
-/// `POST /cp/login` — rate-limited session login with remaining-attempt lockout feedback.
+/// `POST /cp/login` — rate-limited session login with remaining-attempt lockout feedback
+/// and `laravel::auth::events` audit dispatching.
+///
+/// Uses `rate_limit` + `auth.validate` rather than `auth.attempt().throttle()` so Stoke preserves
+/// the Paraframe `frame:z4z0csskqi` remaining-attempts countdown on the `password` field while
+/// still normalizing the `(email, ip)` throttle key identically and emitting `LoginThrottled`,
+/// `LoginFailed`, and `LoggedIn` events.
 pub async fn login(
     auth: Auth<User>,
     session: Session,
     login: ValidRequest<LoginInput>,
 ) -> laravel::Result<Redirect> {
     let limit = Limit::per(LOGIN_MAX_ATTEMPTS, LOGIN_LOCKOUT_MINUTES.minutes());
-    let key = format!("cp:login:{}|{}", login.email.trim(), login.request().ip());
+    let client_ip = login.request().ip();
+    let normalized_login = login.email.trim().ascii().to_lowercase();
+    let key = format!("cp:login:{normalized_login}|{client_ip}");
 
     if let Err(too_many) = rate_limit::check(&key, limit).await? {
+        if let Err(err) = event::dispatch(LoginThrottled {
+            login: login.email.clone(),
+            ip: client_ip,
+            retry_after: too_many.retry_after(),
+        })
+        .await
+        {
+            tracing::warn!(
+                target: "stoke::auth",
+                error = %err,
+                "failed to dispatch LoginThrottled event"
+            );
+        }
+
         let retry_mins = too_many.retry_after().as_secs().div_ceil(60).max(1);
         let unit = if retry_mins == 1 { "minute" } else { "minutes" };
         invalid!(
@@ -112,6 +137,20 @@ pub async fn login(
 
     let Some(user) = auth.validate(&login.email, &login.password).await? else {
         rate_limit::hit(&key, limit).await?;
+        // Pass `user: None` to preserve constant-time non-enumeration on failed logins.
+        if let Err(err) = event::dispatch(LoginFailed::<User> {
+            user: None,
+            login: login.email.clone(),
+        })
+        .await
+        {
+            tracing::warn!(
+                target: "stoke::auth",
+                error = %err,
+                "failed to dispatch LoginFailed event"
+            );
+        }
+
         let message = match rate_limit::check(&key, limit).await? {
             Ok(quota) if quota.remaining() > 0 => {
                 let remaining = quota.remaining();
@@ -139,9 +178,25 @@ pub async fn login(
     Ok(Redirect::to(target))
 }
 
-/// `POST /cp/logout` — logs out the user, regenerates session/CSRF tokens, and clears Inertia history.
-pub async fn logout(auth: Auth<User>, inertia: Inertia) -> laravel::Result<Redirect> {
-    auth.logout().await?;
+/// `POST /cp/logout` — logs out the user from the current device (or all devices when
+/// `?all_devices=1` is passed), regenerates session/CSRF tokens, and clears Inertia history.
+pub async fn logout(
+    auth: Auth<User>,
+    inertia: Inertia,
+    request: Request,
+) -> laravel::Result<Redirect> {
+    let all_devices = request.uri().query().is_some_and(|raw| {
+        url::form_urlencoded::parse(raw.as_bytes()).any(|(k, v)| {
+            k == "all_devices"
+                && matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+        })
+    });
+
+    if all_devices {
+        auth.logout().await?;
+    } else {
+        auth.logout_current_device().await?;
+    }
     inertia.clear_history();
 
     let config = resolve_stoke_config().await;
@@ -200,6 +255,13 @@ pub async fn store_setup(
         return Ok(Redirect::to(cp_url(&config.brand.cp_prefix, "login")));
     };
 
+    if let Err(err) = event::dispatch(Registered { user: user.clone() }).await {
+        tracing::warn!(
+            target: "stoke::auth",
+            error = %err,
+            "failed to dispatch Registered event"
+        );
+    }
     auth.login(&user).await?;
     inertia.flash("success", format!("Welcome to {}, {}!", config.brand.name, user.name));
 

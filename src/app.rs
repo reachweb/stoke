@@ -13,16 +13,23 @@ use laravel::http::header::{
 use laravel::http::middleware::TokenMismatch;
 use laravel::http::{IntoResponse, Redirect, Response, StatusCode};
 use laravel::model::Users;
-use stoke_core::config::{ConfigError, StokeConfig};
+use laravel::time::ToSpan;
+use stoke_core::config::{ConfigError, MAX_AUTH_REMEMBER_DAYS, StokeConfig};
 use stoke_core::store::ContentWatcher;
 use stoke_templates::TemplateWatcher;
 
+use crate::http::errors::{
+    ApiErrorFormat, JsonErrorEnvelope, cp_json_error, format_handled_error,
+    log_reported_server_error,
+};
 use crate::http::handlers::cp::shared::ReverbPublicUrl;
 use crate::http::middleware::html_cache::spawn_store_invalidation_listener;
 use crate::http::middleware::mcp_auth::McpAuthState;
+use crate::http::middleware::reverb_hardening::{ReverbHardeningEnv, ReverbHardeningMiddleware};
 use crate::http::middleware::security_headers::StokeSecurityHeaders;
 use crate::models::User;
 use crate::routes;
+use crate::services::auth_audit::register_auth_audit_listeners;
 use crate::services::mcp_sinks::McpHttpRuntime;
 use crate::services::webhooks::{WebhookDispatcher, WebhookDispatcherConfig, WebhooksConfig};
 use crate::state::{AppState, resolve_media_signing_key_from_config};
@@ -39,6 +46,7 @@ struct StokeCoreProvider {
     resolved_mcp_env: Arc<OnceLock<(bool, Option<String>)>>,
     resolved_is_local_env: Arc<OnceLock<bool>>,
     resolved_reverb_public_url: Arc<OnceLock<Option<String>>>,
+    resolved_reverb_hardening_env: Arc<OnceLock<ReverbHardeningEnv>>,
     sqlite_parent_dir: Arc<OnceLock<PathBuf>>,
     content_watcher: OnceLock<ContentWatcher>,
     template_watcher: OnceLock<TemplateWatcher>,
@@ -51,6 +59,7 @@ impl StokeCoreProvider {
         stoke_config: StokeConfig,
         resolved_stoke_config: Arc<OnceLock<StokeConfig>>,
         resolved_reverb_public_url: Arc<OnceLock<Option<String>>>,
+        resolved_reverb_hardening_env: Arc<OnceLock<ReverbHardeningEnv>>,
     ) -> Self {
         Self {
             root_dir,
@@ -60,6 +69,7 @@ impl StokeCoreProvider {
             resolved_mcp_env: Arc::new(OnceLock::new()),
             resolved_is_local_env: Arc::new(OnceLock::new()),
             resolved_reverb_public_url,
+            resolved_reverb_hardening_env,
             sqlite_parent_dir: Arc::new(OnceLock::new()),
             content_watcher: OnceLock::new(),
             template_watcher: OnceLock::new(),
@@ -143,13 +153,23 @@ impl ServiceProvider for StokeCoreProvider {
         let include_loopback = matches!(config.app.env, Environment::Local | Environment::Testing);
         let is_local_env = config.app.env == Environment::Local;
         let app_url = env.get::<String>("APP_URL");
-        let _ = self.resolved_mcp_env.set((include_loopback, app_url));
+        let _ = self.resolved_mcp_env.set((include_loopback, app_url.clone()));
         let _ = self.resolved_is_local_env.set(is_local_env);
         let reverb_public_url = env
             .get::<String>("STOKE_REVERB_PUBLIC_URL")
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty());
         let _ = self.resolved_reverb_public_url.set(reverb_public_url);
+        let reverb_hardening_env = ReverbHardeningEnv {
+            explicit_app_url: app_url,
+            extra_allowed_origins: env
+                .get::<String>("STOKE_REVERB_ALLOWED_ORIGINS")
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty()),
+            upgrade_rpm: env.get::<u32>("STOKE_REVERB_UPGRADE_RPM"),
+            api_rpm: env.get::<u32>("STOKE_REVERB_API_RPM"),
+        };
+        let _ = self.resolved_reverb_hardening_env.set(reverb_hardening_env);
     }
 
     fn register(&self, app: &mut Registrar) {
@@ -303,20 +323,35 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
     };
     let fallback_cp_prefix = stoke_config.brand.cp_prefix.clone();
     let fallback_mcp_path = stoke_config.mcp.http_path.clone();
+    let fallback_remember_days = stoke_config.auth.remember_days;
+    let fallback_stoke_for_reverb = stoke_config.clone();
     let resolved_stoke_config: Arc<OnceLock<StokeConfig>> = Arc::new(OnceLock::new());
+    let resolved_for_auth = Arc::clone(&resolved_stoke_config);
     let resolved_for_routing = Arc::clone(&resolved_stoke_config);
     let resolved_for_errors = Arc::clone(&resolved_stoke_config);
     let resolved_for_headers = Arc::clone(&resolved_stoke_config);
+    let resolved_for_reverb = Arc::clone(&resolved_stoke_config);
     let fallback_cp_for_routing = fallback_cp_prefix.clone();
     let fallback_cp_for_errors = fallback_cp_prefix.clone();
     let fallback_cp_for_headers = fallback_cp_prefix;
     let resolved_reverb_public_url: Arc<OnceLock<Option<String>>> = Arc::new(OnceLock::new());
     let reverb_public_url_for_headers = Arc::clone(&resolved_reverb_public_url);
+    let resolved_reverb_hardening_env: Arc<OnceLock<ReverbHardeningEnv>> =
+        Arc::new(OnceLock::new());
+    let reverb_env_for_middleware = Arc::clone(&resolved_reverb_hardening_env);
 
     Application::configure()
         .with_migrations(migrations())
-        .with_auth(|auth, _| {
-            auth.session::<Users<User>>();
+        .with_auth(move |auth, _| {
+            let remember_days = resolved_for_auth
+                .get()
+                .map_or(fallback_remember_days, |c| c.auth.remember_days)
+                .clamp(1, MAX_AUTH_REMEMBER_DAYS);
+            auth.session::<Users<User>>()
+                .remember_for(i64::from(remember_days).days());
+        })
+        .with_events(|events, _| {
+            register_auth_audit_listeners(events);
         })
         .with_providers(move |providers| {
             providers.add(StokeCoreProvider::new(
@@ -324,6 +359,7 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
                 stoke_config,
                 resolved_stoke_config,
                 resolved_reverb_public_url,
+                resolved_reverb_hardening_env,
             ));
         })
         .with_views(|views, _| {
@@ -352,6 +388,11 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
                 .health("/up");
         })
         .with_errors(move |errors, _| {
+            // Capture unresolved backtraces for 5xx failures and panics even when APP_DEBUG=false,
+            // logging structured `error.frames()` strictly to server-side tracing.
+            errors.capture_backtraces(true);
+            errors.report_all(log_reported_server_error);
+
             let resolved_for_csrf = Arc::clone(&resolved_for_errors);
             let fallback_cp_for_csrf = fallback_cp_for_errors.clone();
             errors.render(move |_: &TokenMismatch, request, _| {
@@ -378,6 +419,14 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
                 {
                     return render_migrations_required_response(request);
                 }
+                // Ensure router-level `/api/*` errors (such as 405 Method Not Allowed dispatched
+                // before `middleware.api` runs) share Stoke's unified `{ error, message }` JSON contract.
+                let path = request.path();
+                if (path == "/api" || path.starts_with("/api/"))
+                    && !error.is::<laravel::validation::InvalidInput>()
+                {
+                    return format_handled_error(response, error, ApiErrorFormat::Api, false);
+                }
                 response
             });
         })
@@ -396,7 +445,24 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
                     cp_prefix,
                     config,
                     reverb_public_url,
-                ));
+                ))
+                .api(|api| {
+                    api.prepend(JsonErrorEnvelope::api());
+                });
+        })
+        .with_reverb(move |reverb, config| {
+            let active_stoke = resolved_for_reverb
+                .get()
+                .unwrap_or(&fallback_stoke_for_reverb);
+            let env_overrides = reverb_env_for_middleware
+                .get()
+                .cloned()
+                .unwrap_or_default();
+            reverb.middleware(ReverbHardeningMiddleware::from_config(
+                active_stoke,
+                config,
+                &env_overrides,
+            ));
         })
 }
 
@@ -634,7 +700,7 @@ fn is_missing_operational_table_message(raw_message: &str) -> bool {
     OPERATIONAL_TABLES.contains(&table)
 }
 
-fn is_missing_operational_table_error(error: &laravel::Error) -> bool {
+pub(crate) fn is_missing_operational_table_error(error: &laravel::Error) -> bool {
     let combined = format!("{error:#} {error:?}");
     is_missing_operational_table_message(&combined)
 }
@@ -717,11 +783,11 @@ fn location_path(location: &str) -> Option<String> {
 
 fn render_migrations_required_response(request: &laravel::http::Request) -> Response {
     let mut response = if request.expects_json() {
-        let body = serde_json::json!({
-            "error": "DATABASE_NOT_MIGRATED",
-            "message": "Database migrations have not been run. Run `stoke migrate --force` and reload."
-        });
-        (StatusCode::SERVICE_UNAVAILABLE, laravel::http::Json(body)).into_response()
+        cp_json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "DATABASE_NOT_MIGRATED",
+            "Database migrations have not been run. Run `stoke migrate --force` and reload.",
+        )
     } else {
         let mut resp = (StatusCode::SERVICE_UNAVAILABLE, MIGRATIONS_REQUIRED_HTML).into_response();
         resp.headers_mut().insert(

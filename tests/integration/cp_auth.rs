@@ -1,10 +1,11 @@
 //! Control Panel Authentication, First-Run Setup, CLI `user:create`, Shared Props & RBAC Tests (`T4.3`).
 
-use app::models::{Role, User};
+use app::models::{AuditLog, Role, User};
 use laravel::Application;
 use laravel::db;
 use laravel::model::create;
 use laravel::testing::prelude::*;
+use laravel::time::ToSpan;
 use serde_json::Value;
 
 fn cp_auth_app() -> Application {
@@ -703,4 +704,312 @@ async fn dashboard_defers_project_validation_and_resolves_health_on_partial_relo
     assert_eq!(partial_body["props"]["health"]["checkedLabel"], "just now");
 
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 6. Wave 3: Auth Events -> AuditLog, logout_current_device & remember_for
+// ---------------------------------------------------------------------------
+
+#[laravel::test(app = cp_auth_app)]
+async fn auth_events_write_audit_logs_for_setup_login_failure_throttle_and_logout(
+    app: Application,
+) -> laravel::Result<()> {
+    // 1. First-run setup dispatches `Registered<User>` (`auth.setup_registered`) + `LoggedIn<User>` (`auth.login`).
+    let setup_resp = app
+        .post("/cp/setup")
+        .form([
+            ("name", "Theo Brennan"),
+            ("email", "theo-audit@fieldnotes.dev"),
+            ("password", "AuditEventPass2026!"),
+            ("password_confirmation", "AuditEventPass2026!"),
+        ])
+        .await;
+    setup_resp.assert_redirect().assert_authenticated();
+
+    let admin = User::query()
+        .filter(User::email.eq("theo-audit@fieldnotes.dev"))
+        .first()
+        .await?
+        .expect("admin created");
+
+    let setup_audits = AuditLog::query()
+        .filter(AuditLog::action.eq("auth.setup_registered"))
+        .get()
+        .await?;
+    assert_eq!(setup_audits.len(), 1);
+    assert_eq!(setup_audits[0].actor_type, "human");
+    assert_eq!(
+        setup_audits[0].actor_id.as_deref(),
+        Some(admin.id.to_string().as_str())
+    );
+    assert_eq!(setup_audits[0].outcome, "ok");
+
+    // 2. Logout dispatches `CurrentDeviceLoggedOut<User>` (`auth.logout`).
+    let logout_resp = app.post("/cp/logout").with_cookies_from(&setup_resp).await;
+    logout_resp.assert_redirect();
+
+    let logout_audits = AuditLog::query()
+        .filter(AuditLog::action.eq("auth.logout"))
+        .get()
+        .await?;
+    assert_eq!(logout_audits.len(), 1);
+    assert!(
+        logout_audits[0]
+            .diff_summary
+            .as_deref()
+            .unwrap_or_default()
+            .contains("current device"),
+        "default logout must use logout_current_device, got: {:?}",
+        logout_audits[0].diff_summary
+    );
+
+    // 3. Failed logins dispatch `LoginFailed<User>` (`auth.login_failed`) and never log plaintext password.
+    for idx in 1..=5 {
+        let secret_attempt = format!("WrongSecretAttempt-{idx}!");
+        let resp = app
+            .post("/cp/login")
+            .from("/cp/login")
+            .form([
+                ("email", "theo-audit@fieldnotes.dev"),
+                ("password", secret_attempt.as_str()),
+            ])
+            .await;
+        resp.assert_redirect().assert_guest();
+    }
+
+    let failed_audits = AuditLog::query()
+        .filter(AuditLog::action.eq("auth.login_failed"))
+        .get()
+        .await?;
+    assert_eq!(failed_audits.len(), 5);
+    for row in &failed_audits {
+        assert_eq!(row.outcome, "denied");
+        let summary = row.diff_summary.as_deref().unwrap_or_default();
+        assert!(summary.contains("theo-audit@fieldnotes.dev"));
+        assert!(
+            !summary.contains("WrongSecretAttempt"),
+            "audit summary must NEVER log plaintext passwords: {summary}"
+        );
+    }
+
+    // 4. 6th attempt triggers lockout and dispatches `LoginThrottled` (`auth.login_throttled`).
+    let throttled = app
+        .post("/cp/login")
+        .from("/cp/login")
+        .form([
+            ("email", "theo-audit@fieldnotes.dev"),
+            ("password", "AuditEventPass2026!"),
+        ])
+        .await;
+    throttled.assert_redirect().assert_guest();
+
+    let throttled_audits = AuditLog::query()
+        .filter(AuditLog::action.eq("auth.login_throttled"))
+        .get()
+        .await?;
+    assert_eq!(throttled_audits.len(), 1);
+    assert_eq!(throttled_audits[0].outcome, "throttled");
+    assert!(
+        throttled_audits[0]
+            .diff_summary
+            .as_deref()
+            .unwrap_or_default()
+            .contains("retry_after="),
+        "throttled audit must include retry_after metadata"
+    );
+
+    // 5. After lockout expires, valid sign-in writes another `auth.login` audit row.
+    app.travel(16.minutes());
+    let signed_in = app
+        .post("/cp/login")
+        .form([
+            ("email", "theo-audit@fieldnotes.dev"),
+            ("password", "AuditEventPass2026!"),
+            ("remember", "true"),
+        ])
+        .await;
+    signed_in.assert_redirect().assert_authenticated_as(&admin);
+
+    let login_audits = AuditLog::query()
+        .filter(AuditLog::action.eq("auth.login"))
+        .get()
+        .await?;
+    assert_eq!(
+        login_audits.len(),
+        2,
+        "expected auth.login rows from both setup auto-login and explicit login"
+    );
+    assert!(
+        login_audits.iter().any(|row| {
+            row.diff_summary
+                .as_deref()
+                .is_some_and(|s| s.contains("remember=true"))
+        }),
+        "expected remember=true login audit row, got: {login_audits:?}"
+    );
+
+    Ok(())
+}
+
+#[laravel::test(app = cp_auth_app)]
+async fn logout_current_device_preserves_other_devices_while_all_devices_revokes_all(
+    app: Application,
+) -> laravel::Result<()> {
+    let user = create!(User {
+        name: "Multi Device Editor",
+        email: "devices@fieldnotes.dev",
+        password: "MultiDevicePassword2026!",
+        is_super_admin: true,
+    })
+    .await?;
+
+    // Sign in from Device A and Device B with remember-me enabled.
+    let device_a = app
+        .post("/cp/login")
+        .form([
+            ("email", "devices@fieldnotes.dev"),
+            ("password", "MultiDevicePassword2026!"),
+            ("remember", "true"),
+        ])
+        .await;
+    device_a.assert_redirect().assert_authenticated_as(&user);
+    let remember_a = device_a
+        .cookie("remember_web")
+        .expect("device A remember_web cookie");
+
+    let device_b = app
+        .post("/cp/login")
+        .form([
+            ("email", "devices@fieldnotes.dev"),
+            ("password", "MultiDevicePassword2026!"),
+            ("remember", "true"),
+        ])
+        .await;
+    device_b.assert_redirect().assert_authenticated_as(&user);
+    let remember_b = device_b
+        .cookie("remember_web")
+        .expect("device B remember_web cookie");
+
+    // Default `POST /cp/logout` on Device A uses `logout_current_device()`:
+    // Device A's session ends, while Device B's remember cookie remains valid!
+    let logout_a = app.post("/cp/logout").with_cookies_from(&device_a).await;
+    logout_a.assert_redirect();
+
+    let device_a_after = app.get("/cp").with_cookies_from(&logout_a).await;
+    device_a_after.assert_redirect();
+    assert!(
+        device_a_after
+            .header("location")
+            .unwrap_or_default()
+            .ends_with("/cp/login")
+    );
+
+    // Device B (presenting only its remember cookie after a simulated browser restart) still authenticates!
+    let device_b_remembered = app.get("/cp").cookie("remember_web", &remember_b).await;
+    device_b_remembered.assert_ok().assert_authenticated_as(&user);
+
+    // `POST /cp/logout?all_devices=1` rotates `remember_token`, invalidating BOTH devices' remember cookies!
+    let logout_all = app
+        .post("/cp/logout?all_devices=1")
+        .with_cookies_from(&device_b_remembered)
+        .await;
+    logout_all.assert_redirect();
+
+    let replay_a = app.get("/cp").cookie("remember_web", &remember_a).await;
+    replay_a.assert_redirect();
+    assert!(
+        replay_a
+            .header("location")
+            .unwrap_or_default()
+            .ends_with("/cp/login")
+    );
+
+    let replay_b = app.get("/cp").cookie("remember_web", &remember_b).await;
+    replay_b.assert_redirect();
+    assert!(
+        replay_b
+            .header("location")
+            .unwrap_or_default()
+            .ends_with("/cp/login")
+    );
+
+    let all_device_audits = AuditLog::query()
+        .filter(AuditLog::action.eq("auth.logout"))
+        .get()
+        .await?;
+    assert!(
+        all_device_audits.iter().any(|row| {
+            row.diff_summary
+                .as_deref()
+                .is_some_and(|s| s.contains("all devices"))
+        }),
+        "expected all-devices logout audit row, got: {all_device_audits:?}"
+    );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn remember_for_config_enforces_remember_cookie_lifetime() -> laravel::Result<()> {
+    let workspace = tempfile::TempDir::new().expect("temp workspace");
+    let opts = stoke_core::scaffold::ScaffoldOptions {
+        name: "Remember Lifetime Site".to_owned(),
+        preset: stoke_core::scaffold::ScaffoldPreset::Minimal,
+        frontend: stoke_core::scaffold::ScaffoldFrontend::default(),
+        force: false,
+    };
+    stoke_core::scaffold::init_workspace(workspace.path(), &opts).expect("init workspace");
+
+    let app = app::app::configure_with_root(workspace.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("STOKE_AUTH_REMEMBER_DAYS", "7"),
+        ])
+        .refresh_database()
+        .create();
+
+    app.scope(async || {
+        let user = create!(User {
+            name: "Remember User",
+            email: "remember@fieldnotes.dev",
+            password: "RememberLifetime2026!",
+            is_super_admin: true,
+        })
+        .await?;
+
+        let login = app
+            .post("/cp/login")
+            .form([
+                ("email", "remember@fieldnotes.dev"),
+                ("password", "RememberLifetime2026!"),
+                ("remember", "true"),
+            ])
+            .await;
+        login.assert_redirect().assert_authenticated_as(&user);
+        let remember_cookie = login
+            .cookie("remember_web")
+            .expect("remember_web cookie must be issued");
+
+        // Within 7-day window (day 6): remember cookie still authenticates cleanly.
+        app.travel(6.days());
+        let still_valid = app.get("/cp").cookie("remember_web", &remember_cookie).await;
+        still_valid.assert_ok().assert_authenticated_as(&user);
+
+        // Past 7-day window (day 8): remember cookie is rejected server-side even if replayed.
+        app.travel(2.days());
+        let expired = app.get("/cp").cookie("remember_web", &remember_cookie).await;
+        expired.assert_redirect();
+        assert!(
+            expired
+                .header("location")
+                .unwrap_or_default()
+                .ends_with("/cp/login"),
+            "expired remember_web cookie must redirect to /cp/login"
+        );
+
+        Ok(())
+    })
+    .await
 }

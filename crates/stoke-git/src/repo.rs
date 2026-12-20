@@ -550,7 +550,12 @@ pub fn validate_allowlisted_path(repo_root: &Path, raw_path: &str) -> Result<Str
 
     // Reject symlinks anywhere along the component chain (including in-repo symlinks!).
     let mut current = canonical_root.clone();
+    let mut rel_chain = String::new();
     for segment in normalized.split('/') {
+        if !rel_chain.is_empty() {
+            rel_chain.push('/');
+        }
+        rel_chain.push_str(segment);
         current.push(segment);
         match fs::symlink_metadata(&current) {
             Ok(meta) => {
@@ -558,8 +563,7 @@ pub fn validate_allowlisted_path(repo_root: &Path, raw_path: &str) -> Result<Str
                     return Err(GitError::DisallowedPath {
                         path: raw_path.to_owned(),
                         reason: format!(
-                            "symlinks are forbidden in Git staging/diffing ('{}')",
-                            current.display()
+                            "symlinks are forbidden in Git staging/diffing ('{rel_chain}')"
                         ),
                     });
                 }
@@ -573,11 +577,12 @@ pub fn validate_allowlisted_path(repo_root: &Path, raw_path: &str) -> Result<Str
         }
     }
 
-    // Defense-in-depth: also validate through `stoke_core::fs::SafePath`.
-    let safe = SafePath::resolve(&canonical_root, &normalized).map_err(|err| {
+    // Defense-in-depth: also validate through `stoke_core::fs::SafePath` without echoing raw
+    // server-side canonical filesystem paths in client-facing error reasons.
+    let safe = SafePath::resolve(&canonical_root, &normalized).map_err(|_| {
         GitError::DisallowedPath {
             path: raw_path.to_owned(),
-            reason: err.to_string(),
+            reason: "path failed workspace sandbox validation".to_owned(),
         }
     })?;
 

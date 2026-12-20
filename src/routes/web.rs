@@ -5,6 +5,7 @@ use laravel::inertia;
 use laravel::prelude::*;
 use laravel::routing::Params;
 
+use crate::http::errors::JsonErrorEnvelope;
 use crate::http::handlers::cp::{
     ai_inbox as cp_ai_inbox, assets as cp_assets, auth as cp_auth, blueprints as cp_blueprints,
     dashboard as cp_dashboard, entries as cp_entries, git as cp_git, globals as cp_globals,
@@ -51,6 +52,7 @@ pub fn cp_routes(route: &mut Router, cp_prefix: &str) {
         route.get("/favicon.svg", cp_shared::serve_favicon);
 
         route
+            .middleware(JsonErrorEnvelope::cp())
             .middleware(inertia::middleware(HandleInertiaRequests))
             .group(|route| {
             // Guest-only auth & first-run setup routes.

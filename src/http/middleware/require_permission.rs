@@ -5,12 +5,12 @@
 //! matching Paraframe `frame:hl73lfm6qf`) for Inertia/browser visits or JSON `403` for API callers.
 
 use laravel::http::{
-    IntoResponse, Json, Method, Middleware, Next, Redirect, Request, Response, StatusCode,
+    IntoResponse, Method, Middleware, Next, Redirect, Request, Response, StatusCode,
 };
 use laravel::inertia::props;
-use serde_json::json;
 
 use crate::app::is_inertia_request;
+use crate::http::errors::{cp_json_error, cp_json_error_with};
 use crate::http::handlers::cp::shared::{project_shared_user, resolve_stoke_config};
 use crate::models::User;
 
@@ -81,14 +81,11 @@ impl Middleware for CpAuthenticate {
 
         let is_inertia = is_inertia_request(&request);
         if (request.wants_json() || request.expects_json()) && !is_inertia {
-            return Ok((
+            return Ok(cp_json_error(
                 StatusCode::UNAUTHORIZED,
-                Json(json!({
-                    "error": "unauthenticated",
-                    "message": "Authentication is required.",
-                })),
-            )
-                .into_response());
+                "unauthenticated",
+                "Authentication is required.",
+            ));
         }
 
         let config = resolve_stoke_config().await;
@@ -194,14 +191,11 @@ impl Middleware for RequirePermission {
             // Fail closed when unauthenticated.
             let is_inertia = request.header("x-inertia").is_some();
             if (request.wants_json() || request.expects_json()) && !is_inertia {
-                return Ok((
+                return Ok(cp_json_error(
                     StatusCode::UNAUTHORIZED,
-                    Json(json!({
-                        "error": "unauthenticated",
-                        "message": "Authentication is required.",
-                    })),
-                )
-                    .into_response());
+                    "unauthenticated",
+                    "Authentication is required.",
+                ));
             }
             let config = resolve_stoke_config().await;
             let login_url = cp_url(&config.brand.cp_prefix, "login");
@@ -239,16 +233,21 @@ impl Middleware for RequirePermission {
 
         let is_inertia = request.header("x-inertia").is_some();
         if (request.wants_json() || request.expects_json()) && !is_inertia {
-            return Ok((
+            let mut extra = serde_json::Map::new();
+            extra.insert(
+                "permission".to_owned(),
+                serde_json::Value::String(effective_permission),
+            );
+            extra.insert(
+                "resource".to_owned(),
+                serde_json::Value::String(self.resource.to_owned()),
+            );
+            return Ok(cp_json_error_with(
                 StatusCode::FORBIDDEN,
-                Json(json!({
-                    "error": "forbidden",
-                    "permission": effective_permission,
-                    "resource": self.resource,
-                    "message": format!("You do not have permission to access {}.", self.resource),
-                })),
-            )
-                .into_response());
+                "forbidden",
+                format!("You do not have permission to access {}.", self.resource),
+                extra,
+            ));
         }
 
         if let Some(inertia) = request.inertia() {

@@ -164,6 +164,9 @@ fn map_config_error(err: &ConfigError) -> FieldError {
         | ConfigError::DuplicateSiteHandle { .. }
         | ConfigError::InvalidDefaultSiteCount { .. }
         | ConfigError::InvalidFallbackSite { .. } => FieldError::new("sites", err.to_string()),
+        ConfigError::Io { .. } => {
+            FieldError::new("settings", "Unable to access site configuration file.")
+        }
         _ => FieldError::new("settings", err.to_string()),
     }
 }
