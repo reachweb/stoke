@@ -542,3 +542,78 @@
 .stoke-aesop-prose .hljs-function {
   color: var(--status-ai);
 }
+
+/* ============================================================================
+   VISUAL CLICK-TO-EDIT LINKED EDITOR ACCENTS (v0.2, frame:br0qt008pt & 2w7gt43uej)
+   ============================================================================ */
+.stoke-linked-block {
+  position: relative;
+  border-left-color: var(--signal) !important;
+}
+
+.stoke-linked-block::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 2px 0 0 var(--signal);
+  pointer-events: none;
+  z-index: 10;
+}
+
+.stoke-linked-field {
+  position: relative;
+}
+
+/* On ElementCard (e.g. Author in Details sheet, frame:2w7gt43uej), hug the rounded card corners
+   with a 3px coral left accent and reserve the Ink/Bone outline for focus. */
+.stoke-linked-field .stoke-element-card {
+  position: relative;
+  padding-left: 0.75rem;
+  border-left-color: var(--signal);
+}
+
+.stoke-linked-field .stoke-element-card::before {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  box-shadow: inset 3px 0 0 var(--signal);
+  pointer-events: none;
+}
+
+.stoke-element-card:focus {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+}
+
+/* On standard inputs, textareas, triggers, and tag/group containers inside a linked field,
+   render a subtle 3px coral left edge without conflicting with the Ink/Bone focus ring. */
+.stoke-linked-field:not(:has(.stoke-element-card)) > input,
+.stoke-linked-field:not(:has(.stoke-element-card)) > textarea,
+.stoke-linked-field:not(:has(.stoke-element-card)) > button[role="combobox"],
+.stoke-linked-field:not(:has(.stoke-element-card)) > div > input,
+.stoke-linked-field:not(:has(.stoke-element-card)) > div > textarea,
+.stoke-linked-field:not(:has(.stoke-element-card)) > div[data-field-control="true"],
+fieldset.stoke-linked-field {
+  border-left-color: var(--signal);
+  box-shadow: inset 2px 0 0 var(--signal);
+}
+
+/* Borderless display headline linked accent */
+.stoke-linked-title {
+  position: relative;
+  padding-left: 0.75rem;
+}
+
+.stoke-linked-title::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0.125rem;
+  bottom: 0.125rem;
+  width: 3px;
+  border-radius: 3px;
+  background-color: var(--signal);
+  pointer-events: none;
+}

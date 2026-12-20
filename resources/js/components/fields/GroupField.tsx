@@ -1,6 +1,7 @@
 import { FieldRenderer, gridSpanClassForWidth } from '@/components/fields/FieldRenderer';
 import { FieldLocalizationBadges } from '@/components/fields/FieldWrapper';
 import type { FieldComponentProps } from '@/components/fields/types';
+import { usePreviewLinkContext } from '@/components/studio/PreviewLinkContext';
 import { isFieldVisible } from '@/lib/conditions';
 import { cn } from '@/lib/utils';
 
@@ -33,6 +34,8 @@ export function GroupField({
     const isInherited = Boolean(
         showLocalization && localization?.nonLocalizableHandles.has(field.handle),
     );
+    const { linkedFieldPath } = usePreviewLinkContext();
+    const isPreviewLinked = Boolean(linkedFieldPath && linkedFieldPath === name);
 
     const handleChildChange = (childHandle: string, nextChildVal: unknown) => {
         onChange({
@@ -45,6 +48,7 @@ export function GroupField({
         <fieldset
             id={id}
             data-field-path={name}
+            data-preview-linked={isPreviewLinked ? 'true' : undefined}
             data-localization-state={
                 isInherited ? 'inherited' : showLocalization ? 'localizable' : undefined
             }
@@ -53,6 +57,7 @@ export function GroupField({
                 'rounded-md border p-4',
                 isInherited ? 'bg-subtle/60' : 'bg-surface',
                 error ? 'border-danger ring-3 ring-danger/15' : 'border-border',
+                isPreviewLinked && 'stoke-linked-field',
             )}
         >
             <legend className="flex flex-wrap items-center gap-2 px-1 text-[13px] font-semibold text-ink">

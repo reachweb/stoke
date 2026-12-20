@@ -20,8 +20,9 @@ import {
     Search,
     SlidersHorizontal,
     Trash2,
+    X,
 } from 'lucide-react';
-import { Controller, useForm as useRhfForm, useWatch } from 'react-hook-form';
+import { Controller, useForm as useRhfForm, useWatch, type Path } from 'react-hook-form';
 import { toast } from 'sonner';
 import {
     BlueprintForm,
@@ -46,7 +47,14 @@ import {
     type ConflictLatestEntry,
     type EntryConflictState,
 } from '@/components/studio/ConflictResolutionModal';
-import { LivePreviewPane } from '@/components/studio/LivePreviewPane';
+import {
+    LivePreviewPane,
+    loadClickToEditPreference,
+} from '@/components/studio/LivePreviewPane';
+import {
+    PreviewLinkProvider,
+    type PreviewBlockHostController,
+} from '@/components/studio/PreviewLinkContext';
 import {
     LocalizationPanel,
     TranslationChangesDrawer,
@@ -107,6 +115,16 @@ import {
     flattenFormErrors,
 } from '@/lib/blueprintResolver';
 import { buildCsrfHeaders, buildJsonHeaders } from '@/lib/csrf';
+import {
+    applyBlockActionToList,
+    resolveBlockTarget,
+    resolveFieldTarget,
+    rhfPathToTemplateFieldPath,
+    type BlockQuickAction,
+    type PreviewSelectionOrigin,
+    type PreviewTarget,
+    type ResolvedPreviewBlock,
+} from '@/lib/previewClickToEdit';
 import { cn } from '@/lib/utils';
 import type {
     BlueprintSectionDef,
@@ -301,6 +319,15 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
     const [activeTab, setActiveTab] = React.useState<string>(mainSections[0]?.key ?? '');
     const [focusMode, setFocusMode] = React.useState(false);
     const [splitPreviewOpen, setSplitPreviewOpen] = React.useState(false);
+    const [splitDetailsOpen, setSplitDetailsOpen] = React.useState(false);
+    const [clickToEditEnabled, setClickToEditEnabled] = React.useState<boolean>(() =>
+        loadClickToEditPreference(),
+    );
+    const [previewHasMarkers, setPreviewHasMarkers] = React.useState(false);
+    const [selectedPreviewTarget, setSelectedPreviewTarget] =
+        React.useState<PreviewTarget | null>(null);
+    const [previewSelectionOrigin, setPreviewSelectionOrigin] =
+        React.useState<PreviewSelectionOrigin | null>(null);
     const [livePreviewUri, setLivePreviewUri] = React.useState<string | null>(entry.uri ?? null);
     const [revisionsOpen, setRevisionsOpen] = React.useState(false);
     const [revisionCount, setRevisionCount] = React.useState<number>(props.revisionCount ?? 0);
@@ -364,12 +391,20 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
 
     const toggleFocusMode = React.useCallback(() => {
         setSplitPreviewOpen(false);
+        setSplitDetailsOpen(false);
+        setSelectedPreviewTarget(null);
         setFocusMode((prev) => !prev);
     }, []);
 
     const toggleSplitPreview = React.useCallback(() => {
         setFocusMode(false);
-        setSplitPreviewOpen((prev) => !prev);
+        setSplitPreviewOpen((prev) => {
+            if (prev) {
+                setSplitDetailsOpen(false);
+                setSelectedPreviewTarget(null);
+            }
+            return !prev;
+        });
     }, []);
 
     // Relation summary maps updated live when SlideoutDrawers save or new terms are created.
@@ -478,7 +513,307 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
     const [savingAndLeaving, setSavingAndLeaving] = React.useState(false);
 
     const canvasRef = React.useRef<HTMLDivElement | null>(null);
+    const splitDetailsSheetRef = React.useRef<HTMLElement | null>(null);
     const titleTextareaRef = React.useRef<HTMLTextAreaElement | null>(null);
+    const blockHostsRef = React.useRef<Map<string, PreviewBlockHostController>>(new Map());
+    const suppressEditorFocusSyncUntilRef = React.useRef<number>(0);
+
+    const registerBlockHost = React.useCallback(
+        (ownerKey: string, controller: PreviewBlockHostController) => {
+            blockHostsRef.current.set(ownerKey, controller);
+        },
+        [],
+    );
+
+    const unregisterBlockHost = React.useCallback((ownerKey: string) => {
+        blockHostsRef.current.delete(ownerKey);
+    }, []);
+
+    const clickToEditOverlaysActive =
+        splitPreviewOpen && clickToEditEnabled && previewHasMarkers;
+
+    const activeLinkedFieldPath = React.useMemo(() => {
+        if (!clickToEditOverlaysActive || selectedPreviewTarget?.kind !== 'field') {
+            return null;
+        }
+        return resolveFieldTarget(
+            blueprint,
+            selectedPreviewTarget.fieldPath,
+            selectedPreviewTarget.labelOverride,
+        ).rhfPath;
+    }, [blueprint, clickToEditOverlaysActive, selectedPreviewTarget]);
+
+    const activeLinkedBlockId = React.useMemo(() => {
+        if (!clickToEditOverlaysActive || selectedPreviewTarget?.kind !== 'block') {
+            return null;
+        }
+        const resolved = resolveBlockTarget(
+            blueprint,
+            watchedData,
+            selectedPreviewTarget.blockId,
+            selectedPreviewTarget.blockType,
+            selectedPreviewTarget.blockField,
+        );
+        return resolved?.blockId ?? selectedPreviewTarget.blockId;
+    }, [blueprint, clickToEditOverlaysActive, selectedPreviewTarget, watchedData]);
+
+    const previewLinkContextValue = React.useMemo(
+        () => ({
+            linkedFieldPath: activeLinkedFieldPath,
+            linkedBlockId: activeLinkedBlockId,
+            registerBlockHost,
+            unregisterBlockHost,
+        }),
+        [activeLinkedBlockId, activeLinkedFieldPath, registerBlockHost, unregisterBlockHost],
+    );
+
+    // Close the floating right-edge Details sheet on Esc (unless a nested Select/Popover/Slideout is open).
+    React.useEffect(() => {
+        if (!splitPreviewOpen || !splitDetailsOpen) {
+            return undefined;
+        }
+        const onKeyDown = (event: KeyboardEvent) => {
+            if (event.key !== 'Escape' || event.defaultPrevented) {
+                return;
+            }
+            const hasBlockingOverlay = Boolean(
+                document.querySelector(
+                    '[data-slideout-drawer], [role="listbox"], [role="menu"], [data-radix-popper-content-wrapper]',
+                ),
+            );
+            if (hasBlockingOverlay) {
+                return;
+            }
+            event.preventDefault();
+            setSplitDetailsOpen(false);
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+    }, [splitDetailsOpen, splitPreviewOpen]);
+
+    const focusEditorFieldByRhfPath = React.useCallback(
+        (rhfPath: string, inDetailsSheet: boolean) => {
+            const escapeCss = (val: string) =>
+                typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+                    ? CSS.escape(val)
+                    : val.replace(/["\\]/g, '\\$&');
+
+            const performFocus = () => {
+                const root: ParentNode =
+                    (inDetailsSheet ? splitDetailsSheetRef.current : canvasRef.current) ??
+                    document;
+                const anchor =
+                    root.querySelector<HTMLElement>(`[data-field-path="${escapeCss(rhfPath)}"]`) ??
+                    document.querySelector<HTMLElement>(
+                        `[data-field-path="${escapeCss(rhfPath)}"]`,
+                    );
+                if (!anchor) return;
+                if (typeof anchor.scrollIntoView === 'function') {
+                    try {
+                        anchor.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                    } catch {
+                        // Ignore scroll errors in JSDOM.
+                    }
+                }
+                const focusTarget =
+                    anchor.querySelector<HTMLElement>('[data-field-focus-target]') ??
+                    anchor.querySelector<HTMLElement>(
+                        'textarea:not([disabled]), input:not([type="hidden"]):not([disabled]), select:not([disabled]), [contenteditable="true"], button[role="combobox"]:not([disabled]), button:not([disabled])',
+                    );
+                if (focusTarget && typeof focusTarget.focus === 'function') {
+                    if (typeof window !== 'undefined' && typeof window.focus === 'function') {
+                        try {
+                            window.focus();
+                        } catch {
+                            // Ignore focus restrictions.
+                        }
+                    }
+                    try {
+                        focusTarget.focus({ preventScroll: true });
+                    } catch {
+                        focusTarget.focus();
+                    }
+                }
+            };
+
+            requestAnimationFrame(() => {
+                requestAnimationFrame(performFocus);
+            });
+        },
+        [],
+    );
+
+    const focusEditorBlockById = React.useCallback((blockId: string) => {
+        const escapeCss = (val: string) =>
+            typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+                ? CSS.escape(val)
+                : val.replace(/["\\]/g, '\\$&');
+
+        for (const controller of blockHostsRef.current.values()) {
+            controller.expandBlock(blockId);
+        }
+
+        const performFocus = () => {
+            const root: ParentNode = canvasRef.current ?? document;
+            const card =
+                root.querySelector<HTMLElement>(`[data-block-id="${escapeCss(blockId)}"]`) ??
+                document.querySelector<HTMLElement>(`[data-block-id="${escapeCss(blockId)}"]`);
+            if (!card) return;
+            if (typeof card.scrollIntoView === 'function') {
+                try {
+                    card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                } catch {
+                    // Ignore scroll errors in JSDOM.
+                }
+            }
+            const bodyContainer = card.querySelector<HTMLElement>('[data-block-body]') ?? card;
+            const focusTarget = bodyContainer.querySelector<HTMLElement>(
+                'textarea:not([disabled]), input:not([type="hidden"]):not([disabled]), select:not([disabled]), [contenteditable="true"], button[role="combobox"]:not([disabled])',
+            );
+            if (focusTarget && typeof focusTarget.focus === 'function') {
+                if (typeof window !== 'undefined' && typeof window.focus === 'function') {
+                    try {
+                        window.focus();
+                    } catch {
+                        // Ignore focus restrictions.
+                    }
+                }
+                try {
+                    focusTarget.focus({ preventScroll: true });
+                } catch {
+                    focusTarget.focus();
+                }
+            }
+        };
+
+        requestAnimationFrame(() => {
+            requestAnimationFrame(performFocus);
+        });
+    }, []);
+
+    // Preview -> Editor click jump (`frame:br0qt008pt`, `frame:2w7gt43uej`).
+    const handleSelectPreviewTarget = React.useCallback(
+        (target: PreviewTarget | null) => {
+            if (!target) {
+                setSelectedPreviewTarget(null);
+                setPreviewSelectionOrigin(null);
+                return;
+            }
+
+            suppressEditorFocusSyncUntilRef.current = Date.now() + 300;
+            setPreviewSelectionOrigin('preview');
+
+            if (target.kind === 'field') {
+                const resolved = resolveFieldTarget(
+                    blueprint,
+                    target.fieldPath,
+                    target.labelOverride,
+                );
+                setSelectedPreviewTarget({
+                    kind: 'field',
+                    fieldPath: resolved.handle,
+                    labelOverride: target.labelOverride ?? null,
+                });
+
+                if (resolved.placement === 'inspector' || resolved.placement === 'sidebar') {
+                    const isMobileViewport =
+                        typeof window !== 'undefined' &&
+                        window.innerWidth > 0 &&
+                        window.innerWidth < 1024;
+                    if (isMobileViewport) {
+                        setMobileDetailsOpen(true);
+                    } else {
+                        setSplitDetailsOpen(true);
+                    }
+                    focusEditorFieldByRhfPath(resolved.rhfPath, !isMobileViewport);
+                } else {
+                    setSplitDetailsOpen(false);
+                    if (resolved.sectionKey && resolved.sectionKey !== activeTab) {
+                        setActiveTab(resolved.sectionKey);
+                    }
+                    focusEditorFieldByRhfPath(resolved.rhfPath, false);
+                }
+                return;
+            }
+
+            const currentData = (form.getValues('data') as Record<string, unknown>) ?? {};
+            const resolvedBlock = resolveBlockTarget(
+                blueprint,
+                currentData,
+                target.blockId,
+                target.blockType,
+                target.blockField,
+            );
+            const canonicalBlockId = resolvedBlock?.blockId ?? target.blockId;
+
+            setSplitDetailsOpen(false);
+            setSelectedPreviewTarget({
+                kind: 'block',
+                blockId: canonicalBlockId,
+                blockType: resolvedBlock?.blockType ?? target.blockType ?? null,
+                blockField: resolvedBlock?.fieldPath ?? target.blockField ?? null,
+            });
+
+            if (resolvedBlock?.sectionKey && resolvedBlock.sectionKey !== activeTab) {
+                setActiveTab(resolvedBlock.sectionKey);
+            }
+            focusEditorBlockById(canonicalBlockId);
+        },
+        [activeTab, blueprint, focusEditorBlockById, focusEditorFieldByRhfPath, form],
+    );
+
+    // Editor -> Preview focus sync (updates selected overlay in preview when focusing a field/block).
+    const handleEditorFocusCapture = React.useCallback(
+        (event: React.FocusEvent<HTMLElement>) => {
+            if (!splitPreviewOpen || !clickToEditEnabled || !previewHasMarkers) {
+                return;
+            }
+            if (Date.now() < suppressEditorFocusSyncUntilRef.current) {
+                return;
+            }
+            const target = event.target instanceof Element ? event.target : null;
+            if (!target) return;
+
+            const blockCard = target.closest<HTMLElement>('[data-block-id]');
+            if (blockCard) {
+                const blockId = blockCard.getAttribute('data-block-id')?.trim();
+                if (blockId) {
+                    const blockType =
+                        blockCard.getAttribute('data-replicator-block') ??
+                        blockCard.getAttribute('data-stoke-set') ??
+                        null;
+                    setPreviewSelectionOrigin('editor');
+                    setSelectedPreviewTarget({
+                        kind: 'block',
+                        blockId,
+                        blockType,
+                    });
+                    return;
+                }
+            }
+
+            const fieldWrap = target.closest<HTMLElement>('[data-field-path]');
+            if (fieldWrap) {
+                const rhfPath = fieldWrap.getAttribute('data-field-path')?.trim();
+                if (rhfPath) {
+                    setPreviewSelectionOrigin('editor');
+                    setSelectedPreviewTarget({
+                        kind: 'field',
+                        fieldPath: rhfPathToTemplateFieldPath(rhfPath),
+                    });
+                }
+            }
+        },
+        [clickToEditEnabled, previewHasMarkers, splitPreviewOpen],
+    );
+
+    const handleMarkersAvailableChange = React.useCallback((hasMarkers: boolean) => {
+        setPreviewHasMarkers(hasMarkers);
+        if (!hasMarkers) {
+            setSelectedPreviewTarget(null);
+            setPreviewSelectionOrigin(null);
+        }
+    }, []);
 
     // Auto-grow the Ghost-style borderless display title textarea.
     React.useLayoutEffect(() => {
@@ -1522,6 +1857,56 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
 
     const canWrite =
         mode === 'create' ? collection.permissions.canCreate : collection.permissions.canEdit;
+
+    // Preview pill block quick actions (`↑`, `↓`, `EyeOff`) wired to both Replicator & TipTap/Aesop.
+    const handlePreviewBlockAction = React.useCallback(
+        (resolved: ResolvedPreviewBlock, action: BlockQuickAction) => {
+            if (!canWrite || saving) return;
+
+            const hostKey = `${resolved.kind}:${resolved.rhfFieldPath}`;
+            const mountedHost = blockHostsRef.current.get(hostKey);
+            let handled = false;
+
+            if (mountedHost) {
+                if (action === 'move-up') {
+                    handled = mountedHost.moveBlock?.(resolved.blockId, 'up') ?? false;
+                } else if (action === 'move-down') {
+                    handled = mountedHost.moveBlock?.(resolved.blockId, 'down') ?? false;
+                } else if (action === 'hide') {
+                    handled = mountedHost.hideBlock?.(resolved.blockId) ?? false;
+                }
+            }
+
+            if (!handled) {
+                const rhfPath = resolved.rhfFieldPath as Path<EntryFormValues>;
+                const currentVal = form.getValues(rhfPath);
+                if (Array.isArray(currentVal)) {
+                    const liveIndex = currentVal.findIndex(
+                        (item) =>
+                            item &&
+                            typeof item === 'object' &&
+                            (item as { id?: unknown }).id === resolved.blockId,
+                    );
+                    const nextVal = applyBlockActionToList(
+                        currentVal as Array<{ id?: string; enabled?: boolean }>,
+                        liveIndex >= 0 ? liveIndex : resolved.index,
+                        action,
+                    );
+                    if (nextVal) {
+                        form.setValue(rhfPath, nextVal as never, { shouldDirty: true });
+                        handled = true;
+                    }
+                }
+            }
+
+            if (handled && action === 'hide') {
+                setSelectedPreviewTarget(null);
+                setPreviewSelectionOrigin(null);
+                toast(`Hid ${resolved.blockTitle} block.`);
+            }
+        },
+        [canWrite, form, saving],
+    );
     const canPublish = collection.permissions.canPublish;
     const primaryActionLabel = canPublish ? 'Publish' : 'Save Draft';
     const primaryTargetStatus = canPublish ? 'published' : watchedStatus === 'published' ? 'draft' : watchedStatus;
@@ -1730,7 +2115,14 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
 
             {/* Status & Publish Date */}
             <div className={cn('grid gap-3', mobile ? 'grid-cols-1' : 'grid-cols-2')}>
-                <div data-field-path="status" className="min-w-0 space-y-1.5">
+                <div
+                    data-field-path="status"
+                    data-preview-linked={activeLinkedFieldPath === 'status' ? 'true' : undefined}
+                    className={cn(
+                        'min-w-0 space-y-1.5',
+                        activeLinkedFieldPath === 'status' && 'stoke-linked-field',
+                    )}
+                >
                     <Label htmlFor={mobile ? 'mobile-entry-status' : 'entry-status'}>
                         Status
                     </Label>
@@ -1928,7 +2320,10 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
     const resolvedPreviewUri = livePreviewUri || entry.uri || `/${watchedSlug || 'preview'}`;
 
     const editorColumn = (
-        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-canvas">
+        <div
+            onFocusCapture={handleEditorFocusCapture}
+            className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-canvas"
+        >
             {/* Sticky Horizontal Section Tabs + Locale Switcher */}
             {(mainSections.length > 1 || localeSwitcher) && (
                 <BlueprintSectionTabs
@@ -2010,7 +2405,16 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                         (mainSections.length <= 1 || activeTab === mainSections[0]?.key) && (
                             <div
                                 data-field-path={`data.${promotedTitleField.handle}`}
-                                className="space-y-2.5"
+                                data-preview-linked={
+                                    activeLinkedFieldPath === `data.${promotedTitleField.handle}`
+                                        ? 'true'
+                                        : undefined
+                                }
+                                className={cn(
+                                    'space-y-2.5',
+                                    activeLinkedFieldPath === `data.${promotedTitleField.handle}` &&
+                                        'stoke-linked-title',
+                                )}
                             >
                                 {!splitPreviewOpen && (
                                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2536,28 +2940,80 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                 <PresenceBanner coEditors={coEditors} isConnected={presenceConnected} />
             )}
 
+            <PreviewLinkProvider value={previewLinkContextValue}>
             {splitPreviewOpen ? (
-                <SplitPreviewLayout
-                    editorPane={editorColumn}
-                    previewPane={
-                        <LivePreviewPane
-                            collection={collection.handle}
-                            entryId={entry.id ?? null}
-                            site={entry.site}
-                            blueprint={watchedBlueprint}
-                            slug={watchedSlug}
-                            status={watchedStatus}
-                            publishedAt={watchedPublishedAt ?? null}
-                            originId={watchedOriginId}
-                            data={watchedData}
-                            bodyMarkdown={watchedBodyMarkdown}
-                            isDirty={isDirty}
-                            fallbackUri={entry.uri ?? null}
-                            cpPrefix={cpPrefix}
-                            onUriChange={setLivePreviewUri}
-                        />
-                    }
-                />
+                <div className="relative flex min-h-0 flex-1 overflow-hidden">
+                    <SplitPreviewLayout
+                        editorPane={editorColumn}
+                        previewPane={
+                            <LivePreviewPane
+                                collection={collection.handle}
+                                entryId={entry.id ?? null}
+                                site={entry.site}
+                                blueprint={watchedBlueprint}
+                                blueprintDef={blueprint}
+                                slug={watchedSlug}
+                                status={watchedStatus}
+                                publishedAt={watchedPublishedAt ?? null}
+                                originId={watchedOriginId}
+                                data={watchedData}
+                                bodyMarkdown={watchedBodyMarkdown}
+                                isDirty={isDirty}
+                                fallbackUri={entry.uri ?? null}
+                                cpPrefix={cpPrefix}
+                                clickToEditEnabled={clickToEditEnabled}
+                                onClickToEditChange={(next) => {
+                                    setClickToEditEnabled(next);
+                                    if (!next) {
+                                        setSelectedPreviewTarget(null);
+                                        setPreviewSelectionOrigin(null);
+                                    }
+                                }}
+                                selectedTarget={
+                                    clickToEditOverlaysActive ? selectedPreviewTarget : null
+                                }
+                                selectionOrigin={previewSelectionOrigin}
+                                onSelectTarget={handleSelectPreviewTarget}
+                                onBlockAction={handlePreviewBlockAction}
+                                onMarkersAvailableChange={handleMarkersAvailableChange}
+                                onRequestCloseOverlayUi={() => setSplitDetailsOpen(false)}
+                                readOnly={!canWrite || saving}
+                                onUriChange={setLivePreviewUri}
+                            />
+                        }
+                    />
+
+                    {/* Floating Right-Edge `Details` Sheet for Inspector Field Jumps (`frame:2w7gt43uej`, 336px, no dimming, no blur) */}
+                    {splitDetailsOpen && (
+                        <aside
+                            ref={splitDetailsSheetRef}
+                            role="dialog"
+                            aria-label="Details"
+                            data-testid="split-preview-details-sheet"
+                            onFocusCapture={handleEditorFocusCapture}
+                            className="absolute inset-y-0 right-0 z-30 flex w-[var(--inspector-width)] max-w-[calc(100vw-3.5rem)] flex-col border-l border-border bg-surface shadow-slideout"
+                        >
+                            <div className="flex h-10 shrink-0 items-center gap-1.5 border-b border-border pl-5 pr-1.5">
+                                <h2 className="mr-auto text-sm font-semibold leading-5 text-ink">
+                                    Details
+                                </h2>
+                                <Kbd>Esc</Kbd>
+                                <button
+                                    type="button"
+                                    title="Close"
+                                    aria-label="Close details"
+                                    onClick={() => setSplitDetailsOpen(false)}
+                                    className="inline-flex h-7 w-7 items-center justify-center rounded-sm text-ink-secondary transition-colors hover:bg-subtle hover:text-ink cursor-pointer"
+                                >
+                                    <X className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
+                                </button>
+                            </div>
+                            <div className="min-h-0 flex-1 overflow-y-auto">
+                                {renderInspectorBody(false)}
+                            </div>
+                        </aside>
+                    )}
+                </div>
             ) : (
                 <div className="flex min-h-0 flex-1 overflow-hidden">
                     {editorColumn}
@@ -2574,6 +3030,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                     )}
                 </div>
             )}
+            </PreviewLinkProvider>
 
             {/* Mobile Bottom "Details" Sheet (`<1024px`, matching `frame:av7yt46j02`) */}
             <Sheet open={mobileDetailsOpen} onOpenChange={setMobileDetailsOpen}>

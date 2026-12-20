@@ -44,6 +44,7 @@ import {
 } from '@/components/editor/blockIcons';
 import { FieldRenderer, gridSpanClassForWidth } from '@/components/fields/FieldRenderer';
 import type { FieldRenderContext } from '@/components/fields/types';
+import { usePreviewLinkContext } from '@/components/studio/PreviewLinkContext';
 import {
     useStudioFloatingZIndex,
     useStudioPortalContainer,
@@ -374,16 +375,22 @@ function SortableReplicatorCard({
         transition,
     };
 
+    const { linkedBlockId } = usePreviewLinkContext();
+    const isPreviewLinked = Boolean(linkedBlockId && linkedBlockId === block.id);
+
     return (
         <div
             ref={setNodeRef}
             style={style}
+            data-block-id={block.id}
             data-replicator-block={block.type}
             data-replicator-id={block.id}
             data-replicator-index={index}
+            data-preview-linked={isPreviewLinked ? 'true' : undefined}
             className={cn(
                 'overflow-hidden rounded-lg border bg-surface shadow-sm transition-colors',
                 hasErrors ? 'border-danger ring-3 ring-danger/15' : 'border-border',
+                isPreviewLinked && 'stoke-linked-block',
                 !block.enabled && 'opacity-60',
                 isDragging && 'opacity-35 ring-2 ring-signal',
             )}
@@ -528,7 +535,7 @@ function SortableReplicatorCard({
 
             {/* Expanded Block Form Body */}
             {!collapsed && (
-                <div className="bg-surface p-4">
+                <div data-block-body="" className="bg-surface p-4">
                     {envelopeError && (
                         <p
                             role="alert"
@@ -655,6 +662,50 @@ export function ReplicatorBuilder({
     const [collapsedIds, setCollapsedIds] = React.useState<Set<string>>(() => new Set());
     const [activeDragId, setActiveDragId] = React.useState<string | null>(null);
     const [announcement, setAnnouncement] = React.useState('');
+
+    const { registerBlockHost, unregisterBlockHost } = usePreviewLinkContext();
+    const latestBlocksRef = React.useRef(blocks);
+    latestBlocksRef.current = blocks;
+    const latestDisabledRef = React.useRef(disabled);
+    latestDisabledRef.current = disabled;
+    const latestOnChangeRef = React.useRef(onChange);
+    latestOnChangeRef.current = onChange;
+
+    React.useEffect(() => {
+        const ownerKey = `replicator:${name}`;
+        registerBlockHost(ownerKey, {
+            expandBlock: (blockId) => {
+                setCollapsedIds((prev) => {
+                    if (!prev.has(blockId)) return prev;
+                    const next = new Set(prev);
+                    next.delete(blockId);
+                    return next;
+                });
+            },
+            moveBlock: (blockId, direction) => {
+                if (latestDisabledRef.current) return false;
+                const current = latestBlocksRef.current;
+                const idx = current.findIndex((b) => b.id === blockId);
+                if (idx < 0) return false;
+                const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
+                if (targetIdx < 0 || targetIdx >= current.length) return false;
+                latestOnChangeRef.current(arrayMove(current, idx, targetIdx));
+                return true;
+            },
+            hideBlock: (blockId) => {
+                if (latestDisabledRef.current) return false;
+                const current = latestBlocksRef.current;
+                const idx = current.findIndex((b) => b.id === blockId);
+                if (idx < 0) return false;
+                const next = current.map((blk, i) =>
+                    i === idx ? { ...blk, enabled: false } : blk,
+                );
+                latestOnChangeRef.current(next);
+                return true;
+            },
+        });
+        return () => unregisterBlockHost(ownerKey);
+    }, [name, registerBlockHost, unregisterBlockHost]);
 
     // Auto-expand any collapsed block that currently has a client or server validation error.
     React.useEffect(() => {

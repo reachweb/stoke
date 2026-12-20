@@ -178,6 +178,7 @@ export function TermsRelationField({
             error={error}
         >
             <div
+                data-field-control="true"
                 className={cn(
                     'flex min-h-[var(--input-height)] flex-wrap items-center gap-1.5 rounded-sm border bg-surface px-2 py-1.5 transition-colors',
                     error

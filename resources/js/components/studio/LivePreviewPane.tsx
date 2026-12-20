@@ -4,13 +4,17 @@ import {
     Check,
     Copy,
     ExternalLink,
+    Info,
     Monitor,
+    MousePointerClick,
     RotateCw,
     Smartphone,
     Tablet,
     Unplug,
+    X,
 } from 'lucide-react';
 import { toast } from 'sonner';
+import { PreviewClickToEditOverlay } from '@/components/studio/PreviewClickToEditOverlay';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { buildCsrfHeaders, buildJsonHeaders } from '@/lib/csrf';
@@ -23,8 +27,18 @@ import {
     useRealtimeStatus,
     type RealtimeStatus,
 } from '@/lib/echo';
+import type {
+    BlockQuickAction,
+    PreviewSelectionOrigin,
+    PreviewTarget,
+    ResolvedPreviewBlock,
+} from '@/lib/previewClickToEdit';
 import { morphPreviewIframe } from '@/lib/previewMorph';
 import { cn } from '@/lib/utils';
+import type { ResolvedBlueprintDef } from '@/types/blueprint';
+
+export const CLICK_TO_EDIT_STORAGE_KEY = 'stoke-preview-click-to-edit';
+const CLICK_TO_EDIT_HELPER_SNIPPET = "{{ stoke_field('title') }}";
 
 export type PreviewViewport = 'desktop' | 'tablet' | 'mobile';
 
@@ -95,7 +109,37 @@ export interface LivePreviewPaneProps {
     realtimeStatusOverride?: RealtimeStatus;
     /** Optional callback fired whenever the computed preview URI updates. */
     onUriChange?: (uri: string | null) => void;
+    /** Active Blueprint definition for Click-to-Edit pill labels, icons, and block resolution. */
+    blueprintDef?: ResolvedBlueprintDef | null;
+    /** Currently selected/linked Click-to-Edit target (field or block). */
+    selectedTarget?: PreviewTarget | null;
+    /** Whether the current selection originated from the preview or the editor. */
+    selectionOrigin?: PreviewSelectionOrigin | null;
+    /** Optional controlled Click-to-Edit state (defaults to `localStorage`-persisted ON). */
+    clickToEditEnabled?: boolean;
+    /** Fired when the user toggles Click-to-Edit via toolbar button or `Cmd+Shift+E`. */
+    onClickToEditChange?: (enabled: boolean) => void;
+    /** Fired when the user clicks an annotated element (or clears selection) in the preview. */
+    onSelectTarget?: (target: PreviewTarget | null) => void;
+    /** Fired when the user invokes a block quick action (`↑`, `↓`, `EyeOff`) on a selected block pill. */
+    onBlockAction?: (resolved: ResolvedPreviewBlock, action: BlockQuickAction) => void;
+    /** Fired when marker detection changes (`true` when `>= 1` marker exists, `false` otherwise). */
+    onMarkersAvailableChange?: (hasMarkers: boolean) => void;
+    /** Fired when `Esc` is pressed inside the preview iframe. */
+    onRequestCloseOverlayUi?: () => void;
+    /** Disables block quick actions when the editor is read-only or saving. */
+    readOnly?: boolean;
     className?: string;
+}
+
+export function loadClickToEditPreference(): boolean {
+    if (typeof window === 'undefined') return true;
+    try {
+        const stored = window.localStorage.getItem(CLICK_TO_EDIT_STORAGE_KEY);
+        return stored === null ? true : stored === 'true';
+    } catch {
+        return true;
+    }
 }
 
 const VIEWPORT_OPTIONS: ReadonlyArray<{
@@ -141,12 +185,15 @@ function buildPreviewHeaders(): Record<string, string> {
 }
 
 /**
- * Real-time Split-Screen Live Preview Pane (`T5.2`).
+ * Real-time Split-Screen Live Preview Pane (`T5.2`, v0.2 Click-to-Edit Overlays).
  *
  * Implements Paraframe frames:
  * - `frame:x3jnuw562v` (healthy split preview, Desktop/Tablet/Mobile switcher, `Idiomorph` latency)
  * - `frame:7fnm3b0owy` (render error card above stale non-blurred last working preview)
  * - `frame:0pw8gcnwuv` (amber `Reconnecting…` indicator + slim 1.5s polling fallback banner)
+ * - `frame:br0qt008pt` (Click-to-Edit toolbar toggle, hover & selected overlays + block actions)
+ * - `frame:2w7gt43uej` (inspector field jump with smart pill placement below inline targets)
+ * - `frame:kbaanixo7t` (quiet two-line grey notice strip when template has zero markers)
  */
 export function LivePreviewPane({
     collection,
@@ -167,6 +214,16 @@ export function LivePreviewPane({
     fetchImpl,
     realtimeStatusOverride,
     onUriChange,
+    blueprintDef = null,
+    selectedTarget = null,
+    selectionOrigin = null,
+    clickToEditEnabled,
+    onClickToEditChange,
+    onSelectTarget,
+    onBlockAction,
+    onMarkersAvailableChange,
+    onRequestCloseOverlayUi,
+    readOnly = false,
     className,
 }: LivePreviewPaneProps) {
     const normalizedPrefix = cpPrefix.replace(/\/+$/, '');
@@ -179,6 +236,14 @@ export function LivePreviewPane({
         isReconnecting || (realtimeStatusOverride === undefined && shouldUsePollingFallback(realtimeStatus));
 
     const [viewport, setViewport] = React.useState<PreviewViewport>('desktop');
+    const [uncontrolledClickToEdit, setUncontrolledClickToEdit] = React.useState<boolean>(() =>
+        loadClickToEditPreference(),
+    );
+    const effectiveClickToEdit = clickToEditEnabled ?? uncontrolledClickToEdit;
+    const [iframeRevision, setIframeRevision] = React.useState(0);
+    const [markersCount, setMarkersCount] = React.useState<number | null>(null);
+    const [noticeDismissed, setNoticeDismissed] = React.useState(false);
+
     const [sessionState, setSessionState] = React.useState<PreviewSessionState | null>(null);
     const [iframeSrc, setIframeSrc] = React.useState<string | null>(null);
     const [bootError, setBootError] = React.useState<string | null>(null);
@@ -186,6 +251,61 @@ export function LivePreviewPane({
     const [copiedDetails, setCopiedDetails] = React.useState(false);
     const [nowMs, setNowMs] = React.useState<number>(() => Date.now());
     const [sessionResetCounter, setSessionResetCounter] = React.useState(0);
+
+    const toggleClickToEdit = React.useCallback(() => {
+        const next = !effectiveClickToEdit;
+        if (clickToEditEnabled === undefined) {
+            setUncontrolledClickToEdit(next);
+        }
+        try {
+            window.localStorage.setItem(CLICK_TO_EDIT_STORAGE_KEY, String(next));
+        } catch {
+            // Ignore storage errors.
+        }
+        if (!next) {
+            onSelectTarget?.(null);
+        }
+        onClickToEditChange?.(next);
+    }, [clickToEditEnabled, effectiveClickToEdit, onClickToEditChange, onSelectTarget]);
+
+    // Non-conflicting keyboard shortcut `Cmd+Shift+E` / `Ctrl+Shift+E` toggles Click to edit.
+    React.useEffect(() => {
+        const onKeyDown = (event: KeyboardEvent) => {
+            if (
+                (event.metaKey || event.ctrlKey) &&
+                event.shiftKey &&
+                !event.altKey &&
+                event.key.toLowerCase() === 'e'
+            ) {
+                event.preventDefault();
+                toggleClickToEdit();
+            }
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+    }, [toggleClickToEdit]);
+
+    const handleMarkersCountChange = React.useCallback(
+        (count: number | null) => {
+            setMarkersCount(count);
+            if (count !== null && count > 0) {
+                setNoticeDismissed(false);
+            }
+            onMarkersAvailableChange?.(count !== null && count > 0);
+        },
+        [onMarkersAvailableChange],
+    );
+
+    const handleCopyHelperSnippet = React.useCallback(async () => {
+        try {
+            if (navigator.clipboard?.writeText) {
+                await navigator.clipboard.writeText(CLICK_TO_EDIT_HELPER_SNIPPET);
+            }
+            toast(`Copied ${CLICK_TO_EDIT_HELPER_SNIPPET} helper.`);
+        } catch {
+            toast.error('Could not copy template helper.');
+        }
+    }, []);
 
     const iframeRef = React.useRef<HTMLIFrameElement | null>(null);
     const pendingScrollRef = React.useRef<{ x: number; y: number } | null>(null);
@@ -317,11 +437,18 @@ export function LivePreviewPane({
                     return;
                 }
 
-                morphPreviewIframe(currentIframe, html, (scrollX, scrollY) => {
-                    pendingScrollRef.current = { x: scrollX, y: scrollY };
-                    lastLoadedUrlRef.current = versionedUrl;
-                    setIframeSrc(versionedUrl);
-                });
+                const morphResult = morphPreviewIframe(
+                    currentIframe,
+                    html,
+                    (scrollX, scrollY) => {
+                        pendingScrollRef.current = { x: scrollX, y: scrollY };
+                        lastLoadedUrlRef.current = versionedUrl;
+                        setIframeSrc(versionedUrl);
+                    },
+                );
+                if (morphResult.mode === 'morphed') {
+                    setIframeRevision((rev) => rev + 1);
+                }
             } catch (error) {
                 if ((error as { name?: string })?.name === 'AbortError') {
                     return;
@@ -390,6 +517,9 @@ export function LivePreviewPane({
                 setSessionState(next);
                 sessionPreviewUrlRef.current = next.previewUrl;
 
+                if (options?.retry) {
+                    setNoticeDismissed(false);
+                }
                 if (!next.hasRenderError && next.hasLastGoodHtml) {
                     void applyHtmlVersion(next.previewUrl, next.version, Boolean(options?.forceHtml));
                 }
@@ -417,6 +547,8 @@ export function LivePreviewPane({
         setSessionState(null);
         setIframeSrc(null);
         setBootError(null);
+        setMarkersCount(null);
+        setNoticeDismissed(false);
 
         const initialDraft = latestDraftRef.current;
         const initialSignature = JSON.stringify({
@@ -637,6 +769,8 @@ export function LivePreviewPane({
                 }
             }
         }
+        setNoticeDismissed(false);
+        setIframeRevision((rev) => rev + 1);
     }, []);
 
     const handleReconnectNow = React.useCallback(() => {
@@ -699,8 +833,8 @@ export function LivePreviewPane({
             data-live-preview-pane=""
             className={cn('flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-subtle', className)}
         >
-            {/* Compact 40px Single-Line Preview Toolbar (`frame:x3jnuw562v`, `7fnm3b0owy`, `0pw8gcnwuv`) */}
-            <div className="flex h-10 shrink-0 items-center gap-2 border-b border-border bg-surface px-3">
+            {/* Compact 40px Single-Line Preview Toolbar (`frame:x3jnuw562v`, `7fnm3b0owy`, `0pw8gcnwuv`, `br0qt008pt`) */}
+            <div className="flex h-10 shrink-0 items-center gap-2 whitespace-nowrap border-b border-border bg-surface pl-3 pr-1.5">
                 {/* Segmented Desktop / Tablet / Mobile Viewport Switcher */}
                 <div
                     role="group"
@@ -718,7 +852,7 @@ export function LivePreviewPane({
                                         aria-pressed={active}
                                         onClick={() => setViewport(id)}
                                         className={cn(
-                                            'inline-flex h-6 w-7 items-center justify-center rounded-[4px] transition-colors cursor-pointer',
+                                            'inline-flex h-6 w-[26px] items-center justify-center rounded-[4px] transition-colors cursor-pointer',
                                             active
                                                 ? 'bg-surface text-ink shadow-sm'
                                                 : 'text-ink-muted hover:text-ink',
@@ -737,16 +871,49 @@ export function LivePreviewPane({
                     })}
                 </div>
 
-                {/* Monospace URL Bar + Unsaved Draft Overlay Pill */}
-                <div className="flex h-7 min-w-0 flex-1 items-center gap-2 rounded-sm border border-border bg-subtle/70 px-2.5">
+                {/* Click-to-Edit Visual Overlay Toggle (`frame:br0qt008pt`) */}
+                <Tooltip>
+                    <TooltipTrigger asChild>
+                        <button
+                            type="button"
+                            data-testid="preview-click-to-edit-toggle"
+                            aria-pressed={effectiveClickToEdit}
+                            onClick={toggleClickToEdit}
+                            className={cn(
+                                'inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-sm border pl-[7px] pr-2 text-xs font-medium leading-4 transition-colors cursor-pointer',
+                                effectiveClickToEdit
+                                    ? 'border-signal/25 bg-accent-soft text-ink'
+                                    : 'border-border bg-surface text-ink-secondary hover:bg-subtle hover:text-ink',
+                            )}
+                        >
+                            <MousePointerClick
+                                className={cn(
+                                    'h-3.5 w-3.5 shrink-0',
+                                    effectiveClickToEdit ? 'text-signal-strong' : 'text-ink-muted',
+                                )}
+                                strokeWidth={1.5}
+                                aria-hidden="true"
+                            />
+                            <span>Click to edit</span>
+                        </button>
+                    </TooltipTrigger>
+                    <TooltipContent>
+                        {effectiveClickToEdit
+                            ? 'Click to edit is on (⌘⇧E)'
+                            : 'Enable click to edit overlays (⌘⇧E)'}
+                    </TooltipContent>
+                </Tooltip>
+
+                {/* Monospace URL Bar + Unsaved Draft Overlay Pill (only URL truncates with ellipsis) */}
+                <div className="flex h-7 min-w-0 flex-1 items-center justify-between gap-2 rounded-sm border border-border bg-canvas pl-2 pr-1">
                     <span
                         title={displayUri}
-                        className="min-w-0 flex-1 truncate font-mono text-xs text-ink-secondary"
+                        className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-secondary"
                     >
                         {displayUri}
                     </span>
                     {(isDirty || sessionState?.isUnsavedOverlay) && (
-                        <span className="shrink-0 rounded-sm border border-warning-border bg-warning-soft px-1.5 py-0.5 text-[11px] font-medium leading-none text-draft">
+                        <span className="shrink-0 whitespace-nowrap rounded-[4px] border border-border bg-surface px-1.5 py-0.5 text-[11px] font-medium leading-none text-draft">
                             Unsaved Draft Overlay
                         </span>
                     )}
@@ -862,6 +1029,54 @@ export function LivePreviewPane({
                 </div>
             )}
 
+            {/* Quiet Two-Line Neutral Grey Notice Strip when Template Has Zero Click-to-Edit Markers (`frame:kbaanixo7t`) */}
+            {effectiveClickToEdit &&
+                !isReconnecting &&
+                !renderError &&
+                !bootError &&
+                markersCount === 0 &&
+                !noticeDismissed && (
+                    <div
+                        role="status"
+                        data-testid="preview-no-markers-notice"
+                        className="flex shrink-0 items-center gap-2 border-b border-border bg-subtle py-1.5 pl-3 pr-1.5 text-xs leading-[18px] text-ink-secondary"
+                    >
+                        <Info
+                            className="mt-0.5 h-3.5 w-3.5 shrink-0 self-start text-ink-secondary"
+                            strokeWidth={1.5}
+                            aria-hidden="true"
+                        />
+                        <p className="min-w-0 flex-1">
+                            <span className="block">
+                                No click-to-edit markers in this template yet.
+                            </span>
+                            <span className="mt-0.5 block">
+                                Add{' '}
+                                <code className="inline-block whitespace-nowrap rounded-[4px] border border-border bg-surface px-1 font-mono text-[11px] leading-4 text-ink">
+                                    {CLICK_TO_EDIT_HELPER_SNIPPET}
+                                </code>{' '}
+                                inside an element&apos;s tag, like &lt;h1 …&gt;.
+                            </span>
+                        </p>
+                        <button
+                            type="button"
+                            onClick={() => void handleCopyHelperSnippet()}
+                            className="h-6 shrink-0 rounded-sm border border-border-strong bg-surface px-2 text-xs font-medium leading-4 text-ink transition-colors hover:bg-interactive-hover cursor-pointer"
+                        >
+                            Copy helper
+                        </button>
+                        <button
+                            type="button"
+                            title="Dismiss"
+                            aria-label="Dismiss"
+                            onClick={() => setNoticeDismissed(true)}
+                            className="-ml-1 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-sm text-ink-muted transition-colors hover:bg-surface hover:text-ink cursor-pointer"
+                        >
+                            <X className="h-3.5 w-3.5" strokeWidth={1.5} aria-hidden="true" />
+                        </button>
+                    </div>
+                )}
+
             {/* Main Preview Stage */}
             <div className="flex min-h-0 flex-1 flex-col overflow-auto p-4">
                 {/* Calm Render Error Card above the faded stale preview (`frame:7fnm3b0owy`) */}
@@ -967,13 +1182,13 @@ export function LivePreviewPane({
                     </div>
                 )}
 
-                {/* Viewport-Constrained Same-Origin Preview Iframe */}
+                {/* Viewport-Constrained Same-Origin Preview Iframe + Parent-Hosted Click-to-Edit Overlay */}
                 <div className="flex min-h-0 flex-1 justify-center">
                     <div
                         data-preview-viewport={viewport}
                         data-preview-stale={hasStaleWorkingPreview ? 'true' : 'false'}
                         className={cn(
-                            'flex h-full min-h-[420px] flex-col overflow-hidden rounded-md border border-border bg-surface shadow-sm transition-[width,opacity] duration-150',
+                            'relative flex h-full min-h-[420px] flex-col overflow-hidden rounded-md border border-border bg-surface shadow-sm transition-[width,opacity] duration-150',
                             viewport === 'desktop' && 'w-full',
                             viewport === 'tablet' && 'w-[768px] max-w-full',
                             viewport === 'mobile' && 'w-[390px] max-w-full',
@@ -981,13 +1196,30 @@ export function LivePreviewPane({
                         )}
                     >
                         {iframeSrc ? (
-                            <iframe
-                                ref={iframeRef}
-                                title="Live preview"
-                                src={iframeSrc}
-                                onLoad={handleIframeLoad}
-                                className="h-full w-full flex-1 border-0 bg-surface"
-                            />
+                            <>
+                                <iframe
+                                    ref={iframeRef}
+                                    title="Live preview"
+                                    src={iframeSrc}
+                                    onLoad={handleIframeLoad}
+                                    className="h-full w-full flex-1 border-0 bg-surface"
+                                />
+                                <PreviewClickToEditOverlay
+                                    iframeRef={iframeRef}
+                                    enabled={effectiveClickToEdit && !renderError}
+                                    iframeRevision={iframeRevision}
+                                    blueprint={blueprintDef}
+                                    data={data}
+                                    selectedTarget={selectedTarget}
+                                    selectionOrigin={selectionOrigin}
+                                    readOnly={readOnly}
+                                    onSelectTarget={onSelectTarget}
+                                    onBlockAction={onBlockAction}
+                                    onMarkersCountChange={handleMarkersCountChange}
+                                    onRequestCloseOverlayUi={onRequestCloseOverlayUi}
+                                    onToggleClickToEdit={toggleClickToEdit}
+                                />
+                            </>
                         ) : (
                             <div className="flex flex-1 items-center justify-center p-8 text-xs text-ink-muted">
                                 {bootError

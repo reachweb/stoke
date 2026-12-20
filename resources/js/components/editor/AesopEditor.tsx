@@ -32,6 +32,7 @@ import {
 } from '@/components/editor/SlashCommandMenu';
 import type { FieldRenderContext } from '@/components/fields/types';
 import { MediaPickerModal } from '@/components/media/MediaPickerModal';
+import { usePreviewLinkContext } from '@/components/studio/PreviewLinkContext';
 import {
     aesopNodesToTiptapDoc,
     isSafeLinkHref,
@@ -211,6 +212,14 @@ export function AesopEditor({
     const [uploadError, setUploadError] = React.useState<string | null>(null);
     const [dragOverCanvas, setDragOverCanvas] = React.useState(false);
     const [mediaPickerOpen, setMediaPickerOpen] = React.useState(false);
+    const [expandRequest, setExpandRequest] = React.useState<{
+        blockId: string;
+        seq: number;
+    } | null>(null);
+    const expandSeqRef = React.useRef(0);
+    const { registerBlockHost, unregisterBlockHost } = usePreviewLinkContext();
+    const disabledRef = React.useRef(disabled);
+    disabledRef.current = disabled;
 
     // Track last emitted serialized AesopNode[] so external form resets sync cleanly without clobbering typing.
     const initialDoc = React.useMemo(() => aesopNodesToTiptapDoc(value), []); // eslint-disable-line react-hooks/exhaustive-deps
@@ -511,6 +520,76 @@ export function AesopEditor({
         editor.commands.setContent(incomingDoc, { emitUpdate: false });
     }, [editor, value]);
 
+    // Register imperative Aesop block host controller so Split-Screen Click-to-Edit can expand,
+    // reorder, and hide inline `stokeSet` nodes via genuine ProseMirror transactions.
+    React.useEffect(() => {
+        const ownerKey = `aesop:${name}`;
+        registerBlockHost(ownerKey, {
+            expandBlock: (blockId) => {
+                expandSeqRef.current += 1;
+                setExpandRequest({ blockId, seq: expandSeqRef.current });
+            },
+            moveBlock: (blockId, direction) => {
+                const ed = editorInstanceRef.current;
+                if (!ed || ed.isDestroyed || disabledRef.current) return false;
+                const { doc, tr } = ed.state;
+                let foundIdx = -1;
+                let foundPos = -1;
+                let pos = 0;
+                for (let i = 0; i < doc.childCount; i += 1) {
+                    const child = doc.child(i);
+                    if (child.type.name === 'stokeSet' && child.attrs?.id === blockId) {
+                        foundIdx = i;
+                        foundPos = pos;
+                        break;
+                    }
+                    pos += child.nodeSize;
+                }
+                if (foundIdx < 0 || foundPos < 0) return false;
+                const targetIdx = direction === 'up' ? foundIdx - 1 : foundIdx + 1;
+                if (targetIdx < 0 || targetIdx >= doc.childCount) return false;
+                const currentNode = doc.child(foundIdx);
+                if (direction === 'up') {
+                    const prevNode = doc.child(targetIdx);
+                    const prevPos = foundPos - prevNode.nodeSize;
+                    tr.delete(foundPos, foundPos + currentNode.nodeSize);
+                    tr.insert(prevPos, currentNode);
+                } else {
+                    const nextNode = doc.child(targetIdx);
+                    const afterNextPos = foundPos + currentNode.nodeSize + nextNode.nodeSize;
+                    tr.insert(afterNextPos, currentNode);
+                    tr.delete(foundPos, foundPos + currentNode.nodeSize);
+                }
+                ed.view.dispatch(tr);
+                flushEmit(ed.getJSON());
+                return true;
+            },
+            hideBlock: (blockId) => {
+                const ed = editorInstanceRef.current;
+                if (!ed || ed.isDestroyed || disabledRef.current) return false;
+                const { doc, tr } = ed.state;
+                let foundPos = -1;
+                let foundAttrs: Record<string, unknown> | null = null;
+                let pos = 0;
+                for (let i = 0; i < doc.childCount; i += 1) {
+                    const child = doc.child(i);
+                    if (child.type.name === 'stokeSet' && child.attrs?.id === blockId) {
+                        foundPos = pos;
+                        foundAttrs = { ...(child.attrs as Record<string, unknown>) };
+                        break;
+                    }
+                    pos += child.nodeSize;
+                }
+                if (foundPos < 0 || !foundAttrs) return false;
+                tr.setNodeMarkup(foundPos, undefined, { ...foundAttrs, enabled: false });
+                ed.view.dispatch(tr);
+                flushEmit(ed.getJSON());
+                return true;
+            },
+        });
+        return () => unregisterBlockHost(ownerKey);
+    }, [flushEmit, name, registerBlockHost, unregisterBlockHost]);
+
     const blocksByHandle = React.useMemo(
         () => new Map(blocks.map((blk) => [blk.handle, blk])),
         [blocks],
@@ -525,8 +604,9 @@ export function AesopEditor({
             fieldContext: context,
             disabled,
             getErrorAtPath,
+            expandRequest,
         }),
-        [blocksByHandle, context, disabled, getErrorAtPath, id, name, rootData],
+        [blocksByHandle, context, disabled, expandRequest, getErrorAtPath, id, name, rootData],
     );
 
     return (

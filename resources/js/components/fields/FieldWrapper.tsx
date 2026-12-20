@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { AlertCircle, AlertTriangle, Globe2, Link2 } from 'lucide-react';
 import type { FieldLocalizationRenderMeta } from '@/components/fields/types';
+import { usePreviewLinkContext } from '@/components/studio/PreviewLinkContext';
 import { Label } from '@/components/ui/label';
 import { cn } from '@/lib/utils';
 
@@ -108,6 +109,8 @@ export function FieldWrapper({
     const errorId = `${id}-error`;
     const helpId = `${id}-help`;
     const localization = React.useContext(FieldLocalizationContext);
+    const { linkedFieldPath } = usePreviewLinkContext();
+    const isPreviewLinked = Boolean(linkedFieldPath && linkedFieldPath === name);
 
     const isTopLevelField =
         Boolean(handle) && (name === 'bodyMarkdown' || /^data\.[^.]+$/.test(name));
@@ -127,6 +130,7 @@ export function FieldWrapper({
     return (
         <div
             data-field-path={name}
+            data-preview-linked={isPreviewLinked ? 'true' : undefined}
             data-localization-state={
                 isInheritedFromOrigin
                     ? 'inherited'
@@ -139,6 +143,7 @@ export function FieldWrapper({
             className={cn(
                 'group/field space-y-1.5',
                 isInheritedFromOrigin && 'rounded-md border border-border bg-subtle/60 p-3',
+                isPreviewLinked && 'stoke-linked-field',
                 className,
             )}
         >

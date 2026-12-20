@@ -1,0 +1,1008 @@
+import * as React from 'react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+    CLICK_TO_EDIT_STORAGE_KEY,
+    LivePreviewPane,
+    type PreviewSessionState,
+} from '@/components/studio/LivePreviewPane';
+import { TooltipProvider } from '@/components/ui/tooltip';
+import {
+    computeOverlayGeometry,
+    resolveBlockTarget,
+    resolveFieldTarget,
+} from '@/lib/previewClickToEdit';
+import EntriesEdit from '@/pages/Entries/Edit';
+import type { EntryEditorPayload, ResolvedBlueprintDef } from '@/types/blueprint';
+import type { SharedPageProps } from '@/types/inertia';
+
+const mockToast = vi.fn();
+const mockToastSuccess = vi.fn();
+const mockToastError = vi.fn();
+const mockToastWarning = vi.fn();
+
+const sharedProps: SharedPageProps = {
+    brand: { name: 'Stoke', accentHex: '#1B1B1F', cpPrefix: '/cp', version: '0.1.0' },
+    auth: {
+        user: {
+            id: 1,
+            name: 'Theo Brennan',
+            email: 'theo@fieldnotes.dev',
+            initials: 'TB',
+            isSuperAdmin: true,
+            roles: ['admin'],
+            primaryRole: 'Admin',
+            permissions: ['*'],
+        },
+    },
+    nav: {
+        collections: [{ handle: 'articles', title: 'Articles', entryCount: 42 }],
+        taxonomies: [{ handle: 'tags', title: 'Tags', termCount: 12 }],
+        globals: [],
+        navigationsCount: 2,
+        assetsCount: 218,
+        git: { enabled: true, branch: 'main', ahead: 2, syncedLabel: 'synced 2m ago' },
+    },
+    sites: [
+        {
+            handle: 'default',
+            name: 'Fieldnotes Journal',
+            locale: 'en',
+            urlPrefix: '/',
+            domain: 'fieldnotes.dev',
+            monogram: 'FF',
+            isDefault: true,
+        },
+    ],
+    activeSite: {
+        handle: 'default',
+        name: 'Fieldnotes Journal',
+        locale: 'en',
+        urlPrefix: '/',
+        domain: 'fieldnotes.dev',
+        monogram: 'FF',
+        isDefault: true,
+    },
+    flash: {},
+    aiPendingCount: 3,
+    errors: {},
+};
+
+vi.mock('sonner', () => ({
+    toast: Object.assign((...args: unknown[]) => mockToast(...args), {
+        success: (...args: unknown[]) => mockToastSuccess(...args),
+        error: (...args: unknown[]) => mockToastError(...args),
+        warning: (...args: unknown[]) => mockToastWarning(...args),
+    }),
+}));
+
+vi.mock('@inertiajs/react', () => ({
+    Head: ({ title }: { title?: string }) => <title>{title}</title>,
+    Link: ({
+        href,
+        children,
+        ...rest
+    }: {
+        href: string;
+        children: React.ReactNode;
+        [key: string]: unknown;
+    }) => (
+        <a href={href} {...rest}>
+            {children}
+        </a>
+    ),
+    usePage: () => ({ props: sharedProps, flash: {} }),
+    router: {
+        visit: vi.fn(),
+        post: vi.fn(),
+        put: vi.fn(),
+        delete: vi.fn(),
+        reload: vi.fn(),
+        on: () => () => {},
+    },
+}));
+
+function makePreviewSession(overrides: Partial<PreviewSessionState> = {}): PreviewSessionState {
+    return {
+        token: '01JCTE00000000000000000001',
+        previewUrl: '/cp/preview/01JCTE00000000000000000001',
+        channel: 'cp.preview.01JCTE00000000000000000001',
+        collection: 'articles',
+        entryId: '01JART00000000000000000001',
+        site: 'default',
+        uri: '/articles/field-types-every-day',
+        version: 1,
+        lastGoodVersion: 1,
+        renderUs: 1400,
+        hasErrors: false,
+        hasRenderError: false,
+        hasLastGoodHtml: true,
+        layoutSignature: 'sig-v1',
+        warnings: [],
+        renderError: null,
+        isUnsavedOverlay: true,
+        updatedAt: '2026-12-20T10:45:00Z',
+        lastGoodAt: '2026-12-20T10:45:00Z',
+        ...overrides,
+    };
+}
+
+function mockElementRect(el: Element | null, rect: Partial<DOMRect>): void {
+    if (!el) return;
+    const left = rect.left ?? 0;
+    const top = rect.top ?? 0;
+    const width = rect.width ?? 200;
+    const height = rect.height ?? 32;
+    const full: DOMRect = {
+        x: left,
+        y: top,
+        left,
+        top,
+        width,
+        height,
+        right: left + width,
+        bottom: top + height,
+        toJSON: () => ({}),
+    };
+    Object.defineProperty(el, 'getBoundingClientRect', {
+        value: () => full,
+        configurable: true,
+    });
+}
+
+function attachPreviewIframeDocument(
+    iframe: HTMLIFrameElement,
+    html: string,
+    rectsBySelector: Record<string, Partial<DOMRect>> = {},
+): Document {
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    Object.defineProperty(doc, 'readyState', { value: 'complete', configurable: true });
+
+    const listeners = new Map<string, Set<EventListenerOrEventListenerObject>>();
+    const fakeWin = {
+        innerWidth: 690,
+        innerHeight: 820,
+        scrollX: 0,
+        scrollY: 0,
+        scrollTo: vi.fn(),
+        getComputedStyle: (el: Element) => ({
+            display: el.tagName === 'SPAN' || el.tagName === 'A' ? 'inline' : 'block',
+            paddingTop: el.tagName === 'ASIDE' ? '18px' : '0px',
+            paddingLeft: el.tagName === 'ASIDE' ? '22px' : '0px',
+        }),
+        addEventListener: (type: string, fn: EventListenerOrEventListenerObject) => {
+            if (!listeners.has(type)) listeners.set(type, new Set());
+            listeners.get(type)!.add(fn);
+        },
+        removeEventListener: (type: string, fn: EventListenerOrEventListenerObject) => {
+            listeners.get(type)?.delete(fn);
+        },
+    } as unknown as Window;
+
+    for (const [selector, rect] of Object.entries(rectsBySelector)) {
+        mockElementRect(doc.querySelector(selector), rect);
+    }
+
+    Object.defineProperty(iframe, 'clientWidth', { value: 690, configurable: true });
+    Object.defineProperty(iframe, 'clientHeight', { value: 820, configurable: true });
+    Object.defineProperty(iframe, 'contentDocument', { value: doc, configurable: true });
+    Object.defineProperty(iframe, 'contentWindow', { value: fakeWin, configurable: true });
+
+    fireEvent.load(iframe);
+    return doc;
+}
+
+const SAMPLE_BLUEPRINT: ResolvedBlueprintDef = {
+    key: 'collections/articles/article',
+    handle: 'article',
+    namespace: 'collections/articles',
+    title: 'Article',
+    sections: [
+        {
+            key: 'main',
+            display: 'Content',
+            placement: 'main',
+            fields: [
+                { handle: 'title', display: 'Title', type: 'text', required: true },
+                {
+                    handle: 'body',
+                    display: 'Body',
+                    type: 'aesop',
+                    blocks: [
+                        {
+                            handle: 'callout',
+                            title: 'Callout',
+                            icon: 'callout',
+                            fields: [
+                                { handle: 'heading', display: 'Heading', type: 'text' },
+                                { handle: 'body', display: 'Body', type: 'textarea' },
+                            ],
+                        },
+                    ],
+                },
+                {
+                    handle: 'sections',
+                    display: 'Page Sections',
+                    type: 'replicator',
+                    blocks: [
+                        {
+                            handle: 'hero',
+                            title: 'Hero',
+                            icon: 'hero',
+                            fields: [{ handle: 'heading', display: 'Heading', type: 'text' }],
+                        },
+                        {
+                            handle: 'callout',
+                            title: 'Callout',
+                            icon: 'callout',
+                            fields: [{ handle: 'heading', display: 'Heading', type: 'text' }],
+                        },
+                    ],
+                },
+            ],
+        },
+        {
+            key: 'seo',
+            display: 'SEO',
+            placement: 'main',
+            fields: [
+                {
+                    handle: 'seo',
+                    display: 'SEO Metadata',
+                    type: 'group',
+                    fields: [
+                        { handle: 'meta_title', display: 'Meta Title', type: 'text' },
+                        { handle: 'meta_description', display: 'Meta Description', type: 'textarea' },
+                    ],
+                },
+            ],
+        },
+        {
+            key: 'sidebar',
+            display: 'Details',
+            placement: 'sidebar',
+            fields: [
+                {
+                    handle: 'author',
+                    display: 'Author',
+                    type: 'entries',
+                    isMultiple: false,
+                    config: { collections: ['authors'], display: 'card' },
+                },
+                {
+                    handle: 'tags',
+                    display: 'Tags',
+                    type: 'terms',
+                    isMultiple: true,
+                    config: { taxonomies: ['tags'] },
+                },
+            ],
+        },
+    ],
+};
+
+function buildEditorPayload(): EntryEditorPayload {
+    return {
+        mode: 'edit',
+        collection: {
+            handle: 'articles',
+            title: 'Articles',
+            singularTitle: 'Article',
+            route: '/articles/{slug}',
+            dated: true,
+            structured: false,
+            sortDir: 'desc',
+            contentDir: 'content/collections/articles',
+            createUrl: '/cp/collections/articles/create',
+            indexUrl: '/cp/collections/articles',
+            bulkUrl: '/cp/collections/articles/bulk',
+            blueprints: [{ key: SAMPLE_BLUEPRINT.key, handle: 'article', title: 'Article' }],
+            sites: [{ handle: 'default', name: 'Fieldnotes Journal', locale: 'en', code: 'EN' }],
+            permissions: {
+                canCreate: true,
+                canEdit: true,
+                canPublish: true,
+                canDelete: true,
+            },
+        },
+        blueprint: SAMPLE_BLUEPRINT,
+        jsonSchema: { type: 'object', properties: {} },
+        entry: {
+            id: '01JART00000000000000000001',
+            collection: 'articles',
+            blueprint: SAMPLE_BLUEPRINT.key,
+            site: 'default',
+            originId: null,
+            slug: 'field-types-every-day',
+            uri: '/articles/field-types-every-day',
+            status: 'draft',
+            publishedAt: '2026-12-15',
+            updatedAt: '2026-12-20T10:40:00Z',
+            updatedLabel: 'Saved 2m ago',
+            updatedBy: 'Theo Brennan',
+            sourcePath: 'content/collections/articles/field-types-every-day.md',
+            etag: 'etag-1',
+            data: {
+                title: 'Field types we use every day',
+                body: [
+                    {
+                        kind: 'prose',
+                        node: {
+                            type: 'paragraph',
+                            content: [{ type: 'text', text: 'Opening paragraph.' }],
+                        },
+                    },
+                    {
+                        kind: 'set',
+                        id: 'set_callout_1',
+                        type: 'callout',
+                        enabled: true,
+                        values: {
+                            heading: 'Start with fewer fields',
+                            body: 'Add a field when an editor asks for it.',
+                        },
+                    },
+                    {
+                        kind: 'prose',
+                        node: {
+                            type: 'paragraph',
+                            content: [{ type: 'text', text: 'Closing paragraph.' }],
+                        },
+                    },
+                ],
+                sections: [
+                    {
+                        id: 'rep_hero_1',
+                        type: 'hero',
+                        enabled: true,
+                        heading: 'First Replicator Hero',
+                    },
+                    {
+                        id: 'rep_callout_2',
+                        type: 'callout',
+                        enabled: true,
+                        heading: 'Second Replicator Callout',
+                    },
+                ],
+                seo: {
+                    meta_title: 'Field types we use every day',
+                    meta_description: 'Six core fields we use in Fieldnotes Journal.',
+                },
+                author: 'author_hugo',
+                tags: ['blueprints', 'editorial'],
+            },
+            bodyMarkdown: '',
+            backlinks: [],
+        },
+        locales: [
+            {
+                site: 'default',
+                locale: 'en',
+                code: 'EN',
+                name: 'English',
+                isOrigin: true,
+                isCurrent: true,
+                status: 'draft',
+                entryId: '01JART00000000000000000001',
+                editUrl: '/cp/collections/articles/entries/01JART00000000000000000001',
+            },
+            {
+                site: 'fr',
+                locale: 'fr',
+                code: 'FR',
+                name: 'Français',
+                isOrigin: false,
+                isCurrent: false,
+                status: null,
+                entryId: null,
+                editUrl: null,
+            },
+        ],
+        hydratedRelations: {
+            entries: {
+                author_hugo: {
+                    id: 'author_hugo',
+                    title: 'Hugo Martin',
+                    subtitle: 'Staff Writer',
+                    slug: 'hugo-martin',
+                    collection: 'authors',
+                    collectionTitle: 'Authors',
+                    blueprint: 'author',
+                    blueprintTitle: 'Author',
+                    status: 'published',
+                    initials: 'HM',
+                    editUrl: '/cp/collections/authors/entries/author_hugo',
+                    jsonUrl: '/cp/collections/authors/entries/author_hugo',
+                },
+            },
+            terms: {
+                blueprints: {
+                    id: 't1',
+                    slug: 'blueprints',
+                    title: 'Blueprints',
+                    taxonomy: 'tags',
+                    taxonomyTitle: 'Tags',
+                    entryCount: 4,
+                },
+                editorial: {
+                    id: 't2',
+                    slug: 'editorial',
+                    title: 'Editorial',
+                    taxonomy: 'tags',
+                    taxonomyTitle: 'Tags',
+                    entryCount: 9,
+                },
+            },
+        },
+        colorPresets: [],
+        submitUrl: '/cp/collections/articles/entries/01JART00000000000000000001',
+        deleteUrl: '/cp/collections/articles/entries/01JART00000000000000000001',
+    };
+}
+
+beforeEach(() => {
+    window.localStorage.clear();
+    mockToast.mockClear();
+    mockToastSuccess.mockClear();
+    mockToastError.mockClear();
+    mockToastWarning.mockClear();
+    Object.defineProperty(window, 'innerWidth', { value: 1440, configurable: true });
+});
+
+afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+});
+
+// ============================================================================
+// 1. Pure Resolution & Smart Pill Placement Solver
+// ============================================================================
+
+describe('v0.2 Click-to-Edit Pure Target Resolution & Smart Pill Placement', () => {
+    it('resolves system, main, nested group, and sidebar fields accurately', () => {
+        expect(resolveFieldTarget(SAMPLE_BLUEPRINT, 'title')).toMatchObject({
+            rhfPath: 'data.title',
+            handle: 'title',
+            label: 'Title',
+            placement: 'main',
+            sectionKey: 'main',
+        });
+
+        expect(resolveFieldTarget(SAMPLE_BLUEPRINT, 'seo.meta_title')).toMatchObject({
+            rhfPath: 'data.seo.meta_title',
+            handle: 'seo.meta_title',
+            label: 'Meta Title',
+            placement: 'main',
+            sectionKey: 'seo',
+        });
+
+        expect(resolveFieldTarget(SAMPLE_BLUEPRINT, 'author')).toMatchObject({
+            rhfPath: 'data.author',
+            handle: 'author',
+            label: 'Author',
+            placement: 'sidebar',
+        });
+
+        expect(resolveFieldTarget(SAMPLE_BLUEPRINT, 'published_at')).toMatchObject({
+            rhfPath: 'publishedAt',
+            handle: 'published_at',
+            label: 'Publish date',
+            placement: 'inspector',
+        });
+
+        expect(resolveFieldTarget(SAMPLE_BLUEPRINT, 'slug')).toMatchObject({
+            rhfPath: 'slug',
+            handle: 'slug',
+            label: 'Slug',
+            placement: 'inspector',
+        });
+    });
+
+    it('resolves Replicator and Aesop blocks with move/hide boundaries', () => {
+        const data = buildEditorPayload().entry.data;
+
+        const repFirst = resolveBlockTarget(SAMPLE_BLUEPRINT, data, 'rep_hero_1');
+        expect(repFirst).toMatchObject({
+            kind: 'replicator',
+            blockTitle: 'Hero',
+            index: 0,
+            canMoveUp: false,
+            canMoveDown: true,
+        });
+
+        const repSecond = resolveBlockTarget(SAMPLE_BLUEPRINT, data, 'rep_callout_2');
+        expect(repSecond).toMatchObject({
+            kind: 'replicator',
+            blockTitle: 'Callout',
+            index: 1,
+            canMoveUp: true,
+            canMoveDown: false,
+        });
+
+        const aesopSet = resolveBlockTarget(SAMPLE_BLUEPRINT, data, 'set_callout_1');
+        expect(aesopSet).toMatchObject({
+            kind: 'aesop',
+            blockTitle: 'Callout',
+            fieldPath: 'body',
+            index: 1,
+            canMoveUp: true,
+            canMoveDown: true,
+        });
+    });
+
+    it('docks top by default and flips below when top clips or overlaps an element above (frame:2w7gt43uej)', () => {
+        // Clear space above headline -> docks top
+        const headlineGeom = computeOverlayGeometry({
+            targetRect: { left: 48, top: 100, width: 460, height: 44 },
+            viewportWidth: 690,
+            viewportHeight: 820,
+            isBoxElement: false,
+            obstacleRects: [],
+        });
+        expect(headlineGeom.visible).toBe(true);
+        expect(headlineGeom.pill.side).toBe('top');
+
+        // Byline "Hugo Martin" sitting 12px below <h1> -> flips below so headline is never covered
+        const authorGeom = computeOverlayGeometry({
+            targetRect: { left: 48, top: 156, width: 84, height: 18 },
+            viewportWidth: 690,
+            viewportHeight: 820,
+            isBoxElement: false,
+            obstacleRects: [{ left: 48, top: 100, width: 460, height: 44 }],
+        });
+        expect(authorGeom.visible).toBe(true);
+        expect(authorGeom.pill.side).toBe('bottom');
+        expect(authorGeom.pill.top).toBeGreaterThan(156 + 18);
+
+        // Element near right edge clamps pill horizontally within preview viewport
+        const clampedGeom = computeOverlayGeometry({
+            targetRect: { left: 620, top: 200, width: 60, height: 24 },
+            viewportWidth: 690,
+            viewportHeight: 820,
+            isBoxElement: false,
+            pillWidth: 180,
+        });
+        expect(clampedGeom.pill.left).toBeLessThanOrEqual(690 - 180 - 4);
+    });
+});
+
+// ============================================================================
+// 2. LivePreviewPane Toolbar, Overlays, Flip-Below & No-Markers Notice
+// ============================================================================
+
+describe('v0.2 LivePreviewPane Click-to-Edit Overlays & Notice Strip', () => {
+    it('persists Click to edit toggle in localStorage and responds to Cmd+Shift+E', async () => {
+        const fetchMock = vi.fn<typeof fetch>(async () =>
+            new Response(JSON.stringify(makePreviewSession()), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+            }),
+        );
+
+        render(
+            <TooltipProvider>
+                <LivePreviewPane
+                    collection="articles"
+                    entryId="01JART00000000000000000001"
+                    site="default"
+                    blueprint={SAMPLE_BLUEPRINT.key}
+                    blueprintDef={SAMPLE_BLUEPRINT}
+                    slug="field-types-every-day"
+                    status="draft"
+                    publishedAt={null}
+                    data={buildEditorPayload().entry.data}
+                    bodyMarkdown=""
+                    isDirty
+                    fetchImpl={fetchMock}
+                    realtimeStatusOverride="connected"
+                    pollIntervalMs={0}
+                />
+            </TooltipProvider>,
+        );
+
+        const toggle = await screen.findByTestId('preview-click-to-edit-toggle');
+        expect(toggle).toHaveAttribute('aria-pressed', 'true');
+
+        fireEvent.click(toggle);
+        expect(toggle).toHaveAttribute('aria-pressed', 'false');
+        expect(window.localStorage.getItem(CLICK_TO_EDIT_STORAGE_KEY)).toBe('false');
+
+        // Cmd+Shift+E toggles it back ON
+        fireEvent.keyDown(window, { key: 'E', metaKey: true, shiftKey: true });
+        expect(toggle).toHaveAttribute('aria-pressed', 'true');
+        expect(window.localStorage.getItem(CLICK_TO_EDIT_STORAGE_KEY)).toBe('true');
+    });
+
+    it('renders hover pill, selected block pill with quick actions, intercepts link clicks, and flips inline pill below', async () => {
+        const fetchMock = vi.fn<typeof fetch>(async () =>
+            new Response(JSON.stringify(makePreviewSession()), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+            }),
+        );
+        const onSelectTarget = vi.fn();
+        const onBlockAction = vi.fn();
+
+        const { rerender } = render(
+            <TooltipProvider>
+                <LivePreviewPane
+                    collection="articles"
+                    entryId="01JART00000000000000000001"
+                    site="default"
+                    blueprint={SAMPLE_BLUEPRINT.key}
+                    blueprintDef={SAMPLE_BLUEPRINT}
+                    slug="field-types-every-day"
+                    status="draft"
+                    publishedAt={null}
+                    data={buildEditorPayload().entry.data}
+                    bodyMarkdown=""
+                    isDirty
+                    selectedTarget={{
+                        kind: 'block',
+                        blockId: 'rep_callout_2',
+                        blockType: 'callout',
+                        blockField: 'sections',
+                    }}
+                    selectionOrigin="preview"
+                    onSelectTarget={onSelectTarget}
+                    onBlockAction={onBlockAction}
+                    fetchImpl={fetchMock}
+                    realtimeStatusOverride="connected"
+                    pollIntervalMs={0}
+                />
+            </TooltipProvider>,
+        );
+
+        const iframe = (await screen.findByTitle('Live preview')) as HTMLIFrameElement;
+        const doc = attachPreviewIframeDocument(
+            iframe,
+            `<!doctype html><html><body>
+                <h1 data-stoke-field="title"><a href="/should-not-navigate">Field types we use every day</a></h1>
+                <div class="by"><span data-stoke-field="author">Hugo Martin</span> · December 15, 2026</div>
+                <aside data-stoke-block="rep_callout_2" data-stoke-block-type="callout" data-stoke-block-field="sections">
+                    <h2>Start with fewer fields</h2>
+                </aside>
+            </body></html>`,
+            {
+                h1: { left: 48, top: 100, width: 460, height: 44 },
+                'span[data-stoke-field="author"]': { left: 48, top: 156, width: 84, height: 18 },
+                'aside[data-stoke-block="rep_callout_2"]': {
+                    left: 48,
+                    top: 340,
+                    width: 520,
+                    height: 112,
+                },
+            },
+        );
+
+        // Selected block renders dark Ink pill with Callout + block + ↑ ↓ EyeOff
+        const selectedPill = await screen.findByRole('toolbar', { name: 'Callout block' });
+        expect(selectedPill).toHaveTextContent('Callout');
+        expect(selectedPill).toHaveTextContent('block');
+        expect(within(selectedPill).getByRole('button', { name: 'Move up' })).not.toBeDisabled();
+        expect(within(selectedPill).getByRole('button', { name: 'Move down' })).toBeDisabled();
+        expect(within(selectedPill).getByRole('button', { name: 'Hide' })).not.toBeDisabled();
+
+        // Clicking Move up invokes onBlockAction('move-up')
+        fireEvent.click(within(selectedPill).getByRole('button', { name: 'Move up' }));
+        expect(onBlockAction).toHaveBeenCalledWith(
+            expect.objectContaining({ blockId: 'rep_callout_2', kind: 'replicator' }),
+            'move-up',
+        );
+
+        // Hovering headline shows dashed hover outline + white pill with "Click to edit"
+        const h1 = doc.querySelector('h1')!;
+        act(() => {
+            h1.dispatchEvent(new Event('pointermove', { bubbles: true }));
+        });
+        await waitFor(() => {
+            const hoverPill = document.querySelector('[data-preview-overlay="hover-pill"]');
+            expect(hoverPill).toBeInTheDocument();
+            expect(hoverPill).toHaveTextContent('Title');
+            expect(hoverPill).toHaveTextContent('title');
+            expect(hoverPill).toHaveTextContent('Click to edit');
+        });
+
+        // Clicking an <a> inside [data-stoke-field="title"] prevents navigation and emits target
+        const anchor = doc.querySelector('h1 a')!;
+        const clickEvt = new MouseEvent('click', { bubbles: true, cancelable: true });
+        act(() => {
+            anchor.dispatchEvent(clickEvt);
+        });
+        expect(clickEvt.defaultPrevented).toBe(true);
+        expect(onSelectTarget).toHaveBeenCalledWith(
+            expect.objectContaining({ kind: 'field', fieldPath: 'title' }),
+        );
+
+        // Selecting Author right under <h1> flips the dark Ink pill BELOW (no block buttons)
+        rerender(
+            <TooltipProvider>
+                <LivePreviewPane
+                    collection="articles"
+                    entryId="01JART00000000000000000001"
+                    site="default"
+                    blueprint={SAMPLE_BLUEPRINT.key}
+                    blueprintDef={SAMPLE_BLUEPRINT}
+                    slug="field-types-every-day"
+                    status="draft"
+                    publishedAt={null}
+                    data={buildEditorPayload().entry.data}
+                    bodyMarkdown=""
+                    isDirty
+                    selectedTarget={{ kind: 'field', fieldPath: 'author' }}
+                    selectionOrigin="preview"
+                    onSelectTarget={onSelectTarget}
+                    onBlockAction={onBlockAction}
+                    fetchImpl={fetchMock}
+                    realtimeStatusOverride="connected"
+                    pollIntervalMs={0}
+                />
+            </TooltipProvider>,
+        );
+
+        await waitFor(() => {
+            const pill = document.querySelector('[data-preview-overlay="selected-pill"]');
+            expect(pill).toBeInTheDocument();
+            expect(pill).toHaveAttribute('data-pill-side', 'bottom');
+            expect(pill).toHaveTextContent('Author');
+            expect(pill).toHaveTextContent('author');
+            expect(pill?.querySelector('button')).toBeNull();
+        });
+    });
+
+    it('shows the two-line grey notice strip when template has zero markers, copies helper, and dismisses (frame:kbaanixo7t)', async () => {
+        const writeTextSpy = vi.fn().mockResolvedValue(undefined);
+        Object.defineProperty(navigator, 'clipboard', {
+            value: { writeText: writeTextSpy },
+            configurable: true,
+        });
+
+        const fetchMock = vi.fn<typeof fetch>(async () =>
+            new Response(JSON.stringify(makePreviewSession()), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+            }),
+        );
+
+        render(
+            <TooltipProvider>
+                <LivePreviewPane
+                    collection="articles"
+                    entryId="01JART00000000000000000001"
+                    site="default"
+                    blueprint={SAMPLE_BLUEPRINT.key}
+                    blueprintDef={SAMPLE_BLUEPRINT}
+                    slug="field-types-every-day"
+                    status="draft"
+                    publishedAt={null}
+                    data={buildEditorPayload().entry.data}
+                    bodyMarkdown=""
+                    isDirty
+                    fetchImpl={fetchMock}
+                    realtimeStatusOverride="connected"
+                    pollIntervalMs={0}
+                />
+            </TooltipProvider>,
+        );
+
+        const iframe = (await screen.findByTitle('Live preview')) as HTMLIFrameElement;
+        attachPreviewIframeDocument(
+            iframe,
+            `<!doctype html><html><body><h1>Plain uninstrumented template</h1></body></html>`,
+        );
+
+        const notice = await screen.findByTestId('preview-no-markers-notice');
+        expect(notice).toHaveTextContent('No click-to-edit markers in this template yet.');
+        expect(notice).toHaveTextContent(
+            "Add {{ stoke_field('title') }} inside an element's tag, like <h1 …>.",
+        );
+
+        // Copy helper copies `{{ stoke_field('title') }}` with Sonner confirmation
+        fireEvent.click(within(notice).getByRole('button', { name: 'Copy helper' }));
+        await waitFor(() => {
+            expect(writeTextSpy).toHaveBeenCalledWith("{{ stoke_field('title') }}");
+            expect(mockToast).toHaveBeenCalled();
+        });
+
+        // Dismiss × hides the notice strip
+        fireEvent.click(within(notice).getByRole('button', { name: 'Dismiss' }));
+        expect(screen.queryByTestId('preview-no-markers-notice')).not.toBeInTheDocument();
+    });
+});
+
+// ============================================================================
+// 3. Full Entries/Edit Bidirectional Sync, Floating Details Sheet & Block Actions
+// ============================================================================
+
+describe('v0.2 Entries/Edit Click-to-Edit Sync, Details Sheet & Block Quick Actions', () => {
+    it('jumps to main fields, cross-tab fields, inspector Details sheet (with Esc close), collapsed blocks, Replicator & Aesop quick actions, and syncs Editor -> Preview focus', async () => {
+        const fetchMock = vi.fn<typeof fetch>(async (input) => {
+            const url = String(input);
+            if (url.includes('/cp/preview')) {
+                return new Response(JSON.stringify(makePreviewSession()), {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                });
+            }
+            return new Response(JSON.stringify({ ok: true }), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+            });
+        });
+        vi.stubGlobal('fetch', fetchMock);
+
+        render(
+            <TooltipProvider>
+                <EntriesEdit {...buildEditorPayload()} />
+            </TooltipProvider>,
+        );
+
+        // Open Split Preview
+        fireEvent.click(screen.getByRole('button', { name: /Preview/i }));
+        const iframe = (await screen.findByTitle('Live preview')) as HTMLIFrameElement;
+
+        const doc = attachPreviewIframeDocument(
+            iframe,
+            `<!doctype html><html><body>
+                <h1 data-stoke-field="title">Field types we use every day</h1>
+                <div class="by"><span data-stoke-field="author">Hugo Martin</span></div>
+                <p data-stoke-field="seo.meta_title">SEO Title</p>
+                <aside data-stoke-block="set_callout_1" data-stoke-block-type="callout" data-stoke-block-field="body">Aesop Callout</aside>
+                <section data-stoke-block="rep_hero_1" data-stoke-block-type="hero" data-stoke-block-field="sections">Hero</section>
+                <aside data-stoke-block="rep_callout_2" data-stoke-block-type="callout" data-stoke-block-field="sections">Replicator Callout</aside>
+            </body></html>`,
+            {
+                h1: { left: 48, top: 80, width: 460, height: 44 },
+                'span[data-stoke-field="author"]': { left: 48, top: 136, width: 84, height: 18 },
+                'p[data-stoke-field="seo.meta_title"]': { left: 48, top: 180, width: 200, height: 20 },
+                'aside[data-stoke-block="set_callout_1"]': {
+                    left: 48,
+                    top: 260,
+                    width: 500,
+                    height: 100,
+                },
+                'section[data-stoke-block="rep_hero_1"]': {
+                    left: 48,
+                    top: 390,
+                    width: 500,
+                    height: 90,
+                },
+                'aside[data-stoke-block="rep_callout_2"]': {
+                    left: 48,
+                    top: 500,
+                    width: 500,
+                    height: 90,
+                },
+            },
+        );
+
+        // 1. Verify both Replicator and Aesop cards carry `data-block-id`
+        expect(document.querySelector('[data-block-id="set_callout_1"]')).toBeInTheDocument();
+        expect(document.querySelector('[data-block-id="rep_hero_1"]')).toBeInTheDocument();
+        expect(document.querySelector('[data-block-id="rep_callout_2"]')).toBeInTheDocument();
+
+        // Collapse Replicator block #2, then click it in preview -> auto-expands + links with coral edge!
+        const repCardBefore = document.querySelector('[data-block-id="rep_callout_2"]') as HTMLElement;
+        fireEvent.click(within(repCardBefore).getByRole('button', { name: 'Collapse Callout' }));
+        expect(repCardBefore.querySelector('[data-block-body]')).toBeNull();
+
+        act(() => {
+            doc.querySelector('aside[data-stoke-block="rep_callout_2"]')!.dispatchEvent(
+                new MouseEvent('click', { bubbles: true, cancelable: true }),
+            );
+        });
+
+        await waitFor(() => {
+            const repCard = document.querySelector('[data-block-id="rep_callout_2"]');
+            expect(repCard).toHaveAttribute('data-preview-linked', 'true');
+            expect(repCard?.querySelector('[data-block-body]')).toBeInTheDocument();
+        });
+
+        // 2. Click Replicator quick action `Move up` from the selected preview pill -> reorders Replicator blocks!
+        const repToolbar = await screen.findByRole('toolbar', { name: 'Callout block' });
+        fireEvent.click(within(repToolbar).getByRole('button', { name: 'Move up' }));
+
+        await waitFor(() => {
+            const cards = Array.from(document.querySelectorAll('[data-replicator-id]')).map((el) =>
+                el.getAttribute('data-replicator-id'),
+            );
+            expect(cards).toEqual(['rep_callout_2', 'rep_hero_1']);
+        });
+
+        // 3. Collapse Aesop inline set (`set_callout_1`), click in preview -> auto-expands, moves up via TipTap transaction, then hides (`EyeOff`)!
+        const aesopCardBefore = document.querySelector('[data-block-id="set_callout_1"]') as HTMLElement;
+        fireEvent.click(within(aesopCardBefore).getByRole('button', { name: 'Collapse Callout' }));
+        expect(aesopCardBefore.querySelector('[data-block-body]')).toBeNull();
+
+        act(() => {
+            doc.querySelector('aside[data-stoke-block="set_callout_1"]')!.dispatchEvent(
+                new MouseEvent('click', { bubbles: true, cancelable: true }),
+            );
+        });
+        await waitFor(() => {
+            const aesopCard = document.querySelector('[data-block-id="set_callout_1"]');
+            expect(aesopCard).toHaveAttribute('data-preview-linked', 'true');
+            expect(aesopCard?.querySelector('[data-block-body]')).toBeInTheDocument();
+            expect(aesopCard).toHaveAttribute('data-aesop-index', '1');
+        });
+
+        const aesopToolbar = await screen.findByRole('toolbar', { name: 'Callout block' });
+        fireEvent.click(within(aesopToolbar).getByRole('button', { name: 'Move up' }));
+        await waitFor(() => {
+            expect(document.querySelector('[data-block-id="set_callout_1"]')).toHaveAttribute(
+                'data-aesop-index',
+                '0',
+            );
+        });
+
+        fireEvent.click(within(aesopToolbar).getByRole('button', { name: 'Hide' }));
+        await waitFor(() => {
+            expect(mockToast).toHaveBeenCalledWith('Hid Callout block.');
+            // Set card switch reflects disabled (`aria-checked="false"`)
+            const setCard = document.querySelector('[data-block-id="set_callout_1"]') as HTMLElement;
+            const enabledSwitch = within(setCard).getByRole('switch', { name: 'Callout enabled' });
+            expect(enabledSwitch).toHaveAttribute('aria-checked', 'false');
+        });
+
+        // 4. Click inspector field `Hugo Martin` (`data-stoke-field="author"`) -> opens floating 336px Details sheet (no backdrop blur), clears Callout link, links Author & closes on Esc (`frame:2w7gt43uej`)
+        act(() => {
+            doc.querySelector('span[data-stoke-field="author"]')!.dispatchEvent(
+                new MouseEvent('click', { bubbles: true, cancelable: true }),
+            );
+        });
+
+        const detailsSheet = await screen.findByTestId('split-preview-details-sheet');
+        expect(detailsSheet).toHaveAttribute('role', 'dialog');
+        expect(within(detailsSheet).getByText('Details')).toBeInTheDocument();
+        expect(within(detailsSheet).getByText('Esc')).toBeInTheDocument();
+        expect(within(detailsSheet).getByText('Hugo Martin')).toBeInTheDocument();
+        expect(within(detailsSheet).getByText('Localizations')).toBeInTheDocument();
+
+        // No dimmed backdrop scrim rendered behind Details sheet
+        expect(document.querySelector('[data-slot="sheet-overlay"]')).toBeNull();
+
+        // Callout lost its coral edge; Author field gained `data-preview-linked="true"`
+        expect(document.querySelector('[data-block-id="set_callout_1"]')).not.toHaveAttribute(
+            'data-preview-linked',
+            'true',
+        );
+        expect(
+            detailsSheet.querySelector('[data-field-path="data.author"]'),
+        ).toHaveAttribute('data-preview-linked', 'true');
+
+        // Pressing Esc closes the floating Details sheet cleanly
+        fireEvent.keyDown(window, { key: 'Escape' });
+        await waitFor(() => {
+            expect(screen.queryByTestId('split-preview-details-sheet')).not.toBeInTheDocument();
+        });
+
+        // 5. Click cross-tab field (`seo.meta_title`) -> switches automatically to SEO tab!
+        act(() => {
+            doc.querySelector('p[data-stoke-field="seo.meta_title"]')!.dispatchEvent(
+                new MouseEvent('click', { bubbles: true, cancelable: true }),
+            );
+        });
+
+        await waitFor(() => {
+            const seoTab = screen.getByRole('tab', { name: /SEO/i });
+            expect(seoTab).toHaveAttribute('aria-selected', 'true');
+            expect(
+                document.querySelector('[data-field-path="data.seo.meta_title"]'),
+            ).toHaveAttribute('data-preview-linked', 'true');
+        });
+
+        // 6. Editor -> Preview focus sync: switch back to Content and focus the Title input -> preview selects Title!
+        fireEvent.click(screen.getByRole('tab', { name: /Content/i }));
+        // Wait past the 300ms programmatic focus suppression window
+        await new Promise((resolve) => setTimeout(resolve, 320));
+        const titleInput = screen.getByLabelText('Title');
+        fireEvent.focus(titleInput);
+
+        await waitFor(() => {
+            const selectedPill = document.querySelector('[data-preview-overlay="selected-pill"]');
+            expect(selectedPill).toBeInTheDocument();
+            expect(selectedPill).toHaveTextContent('Title');
+            expect(selectedPill).toHaveTextContent('title');
+        });
+    });
+});

@@ -17,6 +17,8 @@ export interface AesopEditorContextValue {
     disabled?: boolean;
     /** Reads RHF / server validation error message at a dot-notation path. */
     getErrorAtPath?: (path: string) => string | undefined;
+    /** Imperative expand signal sent by Split-Screen Click-to-Edit when jumping to a collapsed set. */
+    expandRequest?: { blockId: string; seq: number } | null;
 }
 
 const AesopEditorContext = createContext<AesopEditorContextValue>({

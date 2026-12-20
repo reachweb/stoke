@@ -36,8 +36,10 @@ export function ElementCard({
 
     return (
         <div
+            tabIndex={disabled ? undefined : -1}
+            data-field-focus-target=""
             className={cn(
-                'flex items-center gap-3 rounded-md border border-border bg-surface px-3 py-2.5 transition-colors hover:border-border-strong',
+                'stoke-element-card flex items-center gap-3 rounded-md border border-border bg-surface px-3 py-2.5 transition-colors hover:border-border-strong focus:outline-2 focus:outline-offset-2 focus:outline-border-focus',
                 disabled && 'opacity-60',
                 className,
             )}

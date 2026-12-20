@@ -18,6 +18,7 @@ import {
 } from '@/components/editor/AesopContext';
 import { extractBlockSummary, iconForBlock } from '@/components/editor/blockIcons';
 import { FieldRenderer, gridSpanClassForWidth } from '@/components/fields/FieldRenderer';
+import { usePreviewLinkContext } from '@/components/studio/PreviewLinkContext';
 import {
     DropdownMenu,
     DropdownMenuContent,
@@ -74,6 +75,21 @@ export function AesopSetNodeView({
     const blockTitle = blockSchema?.title ?? (blockType || 'Inline Set');
 
     const [collapsed, setCollapsed] = React.useState(false);
+    const { linkedBlockId } = usePreviewLinkContext();
+    const isPreviewLinked = Boolean(linkedBlockId && linkedBlockId === setId);
+
+    // Auto-expand once per unique Click-to-Edit expand request without blocking manual re-collapse.
+    const lastExpandSeqRef = React.useRef(0);
+    React.useEffect(() => {
+        if (
+            ctx.expandRequest &&
+            ctx.expandRequest.blockId === setId &&
+            ctx.expandRequest.seq !== lastExpandSeqRef.current
+        ) {
+            lastExpandSeqRef.current = ctx.expandRequest.seq;
+            setCollapsed(false);
+        }
+    }, [ctx.expandRequest, setId]);
 
     // Resolve live top-level child index (`aesopIndex`) safely with TipTap v3 `getPos()` guard.
     const pos = typeof getPos === 'function' ? getPos() : undefined;
@@ -203,16 +219,20 @@ export function AesopSetNodeView({
 
     return (
         <NodeViewWrapper
+            data-block-id={setId}
             data-stoke-set={blockType}
             data-stoke-set-id={setId}
             data-aesop-index={aesopIndex ?? undefined}
+            data-preview-linked={isPreviewLinked ? 'true' : undefined}
             className={cn(
                 'my-4 overflow-hidden rounded-lg border bg-surface shadow-sm transition-colors select-none',
                 hasFieldErrors
                     ? 'border-danger ring-3 ring-danger/15'
-                    : selected
-                      ? 'border-signal-strong ring-2 ring-signal/15'
-                      : 'border-border',
+                    : isPreviewLinked
+                      ? 'border-border stoke-linked-block'
+                      : selected
+                        ? 'border-signal-strong ring-2 ring-signal/15'
+                        : 'border-border',
                 !enabled && 'opacity-65',
             )}
         >
@@ -342,6 +362,7 @@ export function AesopSetNodeView({
             {!collapsed && (
                 <div
                     data-stoke-set-interactive=""
+                    data-block-body=""
                     className="select-text bg-surface p-4"
                 >
                     {envelopeError && (
