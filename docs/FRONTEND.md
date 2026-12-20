@@ -91,6 +91,10 @@ Stoke registers two context-free MiniJinja global functions on public templates 
 - Rejects empty paths, traversal (`..`), backslashes, control characters, and external schemes (`http://`, `https://`, `//`, `javascript:`, `data:`).
 - `stoke validate` (`LinkChecker`) verifies every local `<link rel="stylesheet|icon|apple-touch-icon|modulepreload">`, `<script src>`, `<img>`, and `<a>` target against `public/` (percent-decoded safely) and configured media disks.
 
+### Pairing with Live Preview Click-to-Edit (`stoke_field` & `stoke_block`)
+
+Starter templates also include preview-only `{{ stoke_field('title') }}` markers inside opening HTML tags (and automatic root-tag block instrumentation via `{{ render_blocks(...) }}`) so editors can click directly on rendered text or blocks inside Split-Screen Live Preview without adding any wrapper `<div>`s or leaking attributes/JS into public SSR or static exports. See [`docs/LIVE_PREVIEW.md`](LIVE_PREVIEW.md).
+
 ---
 
 ## 4. Customizing Styles, Scripts & Tooling

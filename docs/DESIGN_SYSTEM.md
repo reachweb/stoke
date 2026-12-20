@@ -43,7 +43,7 @@ When `brand.accent_hex` differs from default Ink (`#1B1B1F`), `HandleInertiaRequ
 ## 3. UI Primitives & Studio Components
 
 - **Source-owned `shadcn/ui` primitives** (`resources/js/components/ui/`): `alert-dialog`, `badge`, `button`, `checkbox`, `command`, `dialog`, `dropdown-menu`, `input`, `kbd`, `label`, `popover`, `scroll-area`, `select`, `separator`, `sheet`, `switch`, `table`, `tabs`, `textarea`, `tooltip`.
-- **Studio chrome** (`resources/js/layouts/` & `resources/js/components/studio/`): `StudioLayout` (248px collapsible rail + 52px sticky top bar + 336px Meta Inspector drawer), `SplitPreviewLayout` (`react-resizable-panels` + `Idiomorph` live preview iframe), `CommandPalette` (`cmdk`), `SlideoutDrawer` (up to 3 stacked contextual edit drawers), `ElementCard` / `ElementChip`, `StatusChip`, `DataTable` (`@tanstack/react-table`), `PublishPopover`, `RevisionsDrawer`, `FieldDiffViewer`, `LocalizationPanel`, and `SiteSwitcher`.
+- **Studio chrome** (`resources/js/layouts/` & `resources/js/components/studio/`): `StudioLayout` (248px collapsible rail + 52px sticky top bar + 336px Meta Inspector drawer), `SplitPreviewLayout` (`react-resizable-panels` + `Idiomorph` live preview iframe), `LivePreviewPane` + `PreviewClickToEditOverlay` + `PreviewLinkContext` (parent-hosted Click-to-Edit hover/selected outlines, block quick actions, empty-template notice strip, and floating 336px right-edge non-modal `Details` sheet with zero dimming/blur), `CommandPalette` (`cmdk`), `SlideoutDrawer` (up to 3 stacked contextual edit drawers), `ElementCard` / `ElementChip`, `StatusChip`, `DataTable` (`@tanstack/react-table`), `PublishPopover`, `RevisionsDrawer`, `FieldDiffViewer`, `LocalizationPanel`, and `SiteSwitcher`.
 - **Rich editors & media** (`resources/js/components/editor/` & `resources/js/components/media/`): `AesopEditor` (TipTap v3 + `/` slash menu + bubble toolbar + inline `stokeSet` React NodeViews), `ReplicatorBuilder` & `TreeBuilder` (`@dnd-kit`), `MediaPickerModal`, and `FocalPointEditor`.
 
 ---
@@ -55,6 +55,7 @@ When `brand.accent_hex` differs from default Ink (`#1B1B1F`), `HandleInertiaRequ
 | `Cmd+K` / `Ctrl+K` | Open / close Command Palette | Active everywhere (including inside inputs) |
 | `Cmd+S` / `Ctrl+S` | Save current editor or topmost Slideout Drawer | Dispatched via LIFO `SaveScopeRegistry` (stacked Slideouts take priority `10 + depth` over main editor `0`) |
 | `Cmd+Shift+P` / `Ctrl+Shift+P` | Toggle split-screen Live Preview | Entry Editor |
+| `Cmd+Shift+E` / `Ctrl+Shift+E` | Toggle Click-to-Edit overlays | Split-Screen Live Preview (works in both editor and preview iframe) |
 | `Cmd+\` / `Ctrl+\` | Toggle Meta Inspector drawer | Entry Editor |
 | `Cmd+.` / `Ctrl+.` | Toggle distraction-free Focus Mode | Entry Editor |
 | `G` then `C` | Jump to Collections | Ignored while typing in inputs or `contenteditable` |

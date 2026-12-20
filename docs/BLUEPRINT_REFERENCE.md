@@ -327,3 +327,18 @@ Merged from lowest to highest priority (protected namespace keys `config`, `site
 | `seo_head` | `seo_head(title=none, description=none, image=none, canonical=none, noindex=none)` | Emits `<title>`, meta description, canonical, robots, Open Graph, Twitter Cards, reciprocal `hreflang`, RSS link, and `</script>`-safe JSON-LD `@graph` |
 | `vite` | `vite('resources/css/site.css', 'resources/js/site.js')` or `vite([...])` | Emits local Vite+ HMR tags in `APP_ENV=local` when `public/hot` is active, or hashed `/build/assets/*` `<link>`/`<script type="module">` tags (with `modulepreload` & SRI) from `public/build/manifest.json` in production, `stoke validate`, and `stoke build --static`. See [docs/FRONTEND.md](FRONTEND.md). |
 | `asset` | `asset('favicon.svg')` | Resolves a static file path under `public/` to a safe, percent-encoded root-relative URL (`/favicon.svg`) |
+
+### Visual Click-to-Edit Markers (`stoke_field` & `stoke_block`)
+
+Place `{{ stoke_field('...') }}` inside any opening HTML element tag to make that field clickable in Split-Screen Live Preview (`Cmd+Shift+P` / `Cmd+Shift+E`):
+
+```jinja
+<h1 {{ stoke_field('title') }}>{{ entry.title | widont }}</h1>
+<span {{ stoke_field('author') }}>{{ entry.author.title }}</span>
+<p {{ stoke_field('seo.meta_title', label='SEO Title') }}>{{ entry.seo.meta_title }}</p>
+{{ render_blocks(entry.blocks) }}
+```
+
+- **Zero public output:** Both `stoke_field()` and `stoke_block()` return an empty safe string on public SSR, `stoke build --static`, and MCP `render_route_preview`.
+- **Automatic block instrumentation:** `render_blocks()` splices `data-stoke-block` / `data-stoke-block-type` directly onto each partial's single root opening tag during CP Live Preview without adding wrapper `<div>`s. Use `{{ stoke_block(block, field='blocks') }}` only for custom block loops or multi-root partials.
+- See [`docs/LIVE_PREVIEW.md`](LIVE_PREVIEW.md) for the full Live Preview & Click-to-Edit architecture, field path mapping, block quick actions, and security invariants.

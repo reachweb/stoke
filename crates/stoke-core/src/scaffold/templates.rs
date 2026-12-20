@@ -1611,7 +1611,7 @@ Read only the skill matching your current task before making edits:
 | :--- | :--- |
 | Workspace layout, `config/stoke.yaml`, routing, CLI, MCP transports | `.agents/skills/stoke-architecture/SKILL.md` |
 | Blueprints, fieldsets, global blocks, 18 fieldtypes, `show_when`, validation | `.agents/skills/stoke-blueprints/SKILL.md` |
-| MiniJinja templates, Data Cascade, filters, global functions, `vite()`/`asset()` | `.agents/skills/stoke-templating/SKILL.md` |
+| MiniJinja templates, Data Cascade, filters, global functions, `vite()`/`asset()`, `stoke_field()`/`stoke_block()` | `.agents/skills/stoke-templating/SKILL.md` |
 | Collections, taxonomies, globals, navs, structured trees, multi-site entries | `.agents/skills/stoke-content-modeling/SKILL.md` |
 | Media assets, `.meta/*.yaml`, focal points, `/img/*`, `seo_head()`, sitemaps | `.agents/skills/stoke-media-seo/SKILL.md` |
 | Control Panel React/Inertia, 3-layer design tokens, Reverb, Durable Workflows | `.agents/skills/stoke-control-panel/SKILL.md` |

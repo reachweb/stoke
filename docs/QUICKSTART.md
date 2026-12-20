@@ -122,7 +122,7 @@ Open:
 - **Public Content API:** `/api/v1/content/collections/articles`
 - **Health check:** `/up`
 
-Try creating or editing an article in `/cp/collections/articles`, or edit `content/collections/articles/2025-01-15.welcome-to-stoke.md` directly in your editor. Stoke's `notify` watcher reloads the flat-file `ContentGraph` automatically.
+Try creating or editing an article in `/cp/collections/articles` — press **`Cmd+Shift+P`** to open Split-Screen Live Preview and click any headline, field, or block directly in the preview (toggle overlays with **`Cmd+Shift+E`**; see [`docs/LIVE_PREVIEW.md`](LIVE_PREVIEW.md)). You can also edit `content/collections/articles/2025-01-15.welcome-to-stoke.md` directly in your editor; Stoke's `notify` watcher reloads the flat-file `ContentGraph` automatically.
 
 ---
 
@@ -177,6 +177,7 @@ To restrict a local agent to draft-only changes that wait for human review, chan
 
 ## Next Steps
 
+- Instrument custom templates for Split-Screen Live Preview and Visual Click-to-Edit using [`docs/LIVE_PREVIEW.md`](LIVE_PREVIEW.md).
 - Customize brand name, accent color, sites, and image presets in `config/stoke.yaml` (see [`docs/DESIGN_SYSTEM.md`](DESIGN_SYSTEM.md)).
 - Define new Collections, Fieldsets, Global Blocks, and MiniJinja templates using [`docs/BLUEPRINT_REFERENCE.md`](BLUEPRINT_REFERENCE.md).
 - Deploy to a VPS, Docker, or static CDN using [`docs/DEPLOYMENT.md`](DEPLOYMENT.md).

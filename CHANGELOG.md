@@ -17,8 +17,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Context-free public template helpers `{{ vite(...) }}` (variadic & list args, mtime-cached manifest resolution, `modulepreload` & SRI `integrity`, `APP_ENV=local`-only `public/hot` HMR) and `{{ asset(...) }}` (percent-encoded `public/` URL resolution) in `crates/stoke-templates/src/vite.rs`.
   - Dedicated developer guide in `docs/FRONTEND.md`.
 - **Control Panel Visual Click-to-Edit Overlays (`V2.1`):**
-  - Preview-only `{{ stoke_field(path, label=none) }}` and `{{ stoke_block(block, field=none) }}` MiniJinja helpers plus automatic `render_blocks()` root-tag instrumentation in CP Live Preview (zero `data-stoke-*` leakage on public SSR, static export, or MCP previews).
-  - Interactive Split-Screen Live Preview overlay (`PreviewClickToEditOverlay`), bidirectional editor-to-preview focus sync, block quick actions, and Inspector Details sheet.
+  - Preview-only `{{ stoke_field(path, label=none) }}` and `{{ stoke_block(block, field=none) }}` MiniJinja helpers plus zero-wrapper-`<div>` automatic `render_blocks()` root-tag instrumentation gated by `RenderScope.visual_edit_markers` (zero `data-stoke-*` leakage on public SSR, static export, or MCP previews).
+  - Idiomorph-safe parent-hosted Split-Screen Live Preview overlay layer (`PreviewClickToEditOverlay`), compact `Click to edit` toolbar toggle (`Cmd+Shift+E` / `Ctrl+Shift+E`, `localStorage`-persisted), hover/selected coral outlines with smart flip-below pill placement, bidirectional Editor ↔ Preview focus sync, Replicator & Aesop block quick actions (`↑`, `↓`, `EyeOff`), floating 336px right-edge `Details` sheet (`Esc` close, zero backdrop blur), and dismissible empty-template notice strip with `Copy helper`.
+  - Updated `stoke init` starter templates with `{{ stoke_field(...) }}` markers, embedded templating/CP agent skills, and dedicated developer guide in `docs/LIVE_PREVIEW.md`.
 - **Local DX & Licensing:**
   - `herd.yml` scaffolded by `stoke init` for one-step Laravel Herd local hosting, plus root MIT `LICENSE`.
   - Operational `cache` and `jobs` SQL migrations and helpful HTTP `503` guidance on `/cp` when migrations have not yet been run.
@@ -38,6 +39,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Fixed `HtmlLinkSink` (`crates/stoke-templates/src/links.rs`) where duplicated tag arms inside the `<img>` attribute match could enter `Rawtext`/`Rcdata` mode on `<img style="..." title="...">` and skip validating the rest of the page.
 - Hardened `STOKE_CP_PREFIX` / `STOKE_MCP_HTTP_PATH` env resolution, `stdio` MCP workspace SQLite DB resolution, on-disk ETag verification, and CP Markdown body editing.
+- Hardened Click-to-Edit Live Preview overlays and root-tag parser: split iframe `load` vs. `Idiomorph` morph revisions to avoid listener teardown/cursor flicker on keystrokes, keyed pill width measurement by target to prevent right-edge clamping glitches, routed sidebar-placed block jumps into `Details` with post-mount cross-tab auto-expand, guarded `Details` `Esc` dismissal against nested modals/alertdialogs, added clipboard `execCommand` fallback with honest failure toasts, prevented unintended clicks on unannotated preview links while Click-to-Edit is ON, upgraded `find_tag_end` for unquoted HTML5 attributes ending in `/`, and suppressed unresolvable `_stoke_field` handles on nested sub-blocks.
 
 ---
 
