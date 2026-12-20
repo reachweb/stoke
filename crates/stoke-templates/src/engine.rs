@@ -28,6 +28,7 @@ use stoke_core::validation::{
 use crate::filters::{DefaultMediaUrlResolver, MediaUrlResolver, register_filters};
 use crate::functions::register_functions;
 use crate::seo::register_seo_function;
+use crate::vite::{SiteViteResolver, register_vite_functions};
 
 /// Default MiniJinja VM recursion limit locked by `R2.1 §4.3`.
 pub const DEFAULT_RECURSION_LIMIT: usize = 64;
@@ -70,6 +71,9 @@ pub struct RenderScope {
     pub visual_edit_markers: bool,
     /// Optional explicit clock override for deterministic tests / previews (`Utc::now()` if `None`).
     pub now: Option<DateTime<Utc>>,
+    /// Whether `vite()` may use local `public/hot` HMR when enabled on the engine (default `true`).
+    /// Forced to `false` during `stoke build --static` and `stoke validate`.
+    pub allow_vite_hmr: bool,
 }
 
 impl RenderScope {
@@ -88,6 +92,7 @@ impl RenderScope {
             include_drafts: false,
             visual_edit_markers: false,
             now: None,
+            allow_vite_hmr: true,
         }
     }
 
@@ -109,6 +114,13 @@ impl RenderScope {
     #[must_use]
     pub const fn with_now(mut self, now: DateTime<Utc>) -> Self {
         self.now = Some(now);
+        self
+    }
+
+    /// Controls whether `vite()` may use local `public/hot` HMR during this render.
+    #[must_use]
+    pub const fn with_allow_vite_hmr(mut self, allow: bool) -> Self {
+        self.allow_vite_hmr = allow;
         self
     }
 
@@ -206,6 +218,12 @@ pub struct TemplateEngineConfig {
     pub debug_info: bool,
     /// Decoupled media URL resolver for `| image(...)` and `picture(...)`.
     pub media_resolver: Arc<dyn MediaUrlResolver>,
+    /// Optional explicit `public/` directory for `vite()` and `asset()` resolution
+    /// (defaults to `<templates_root>/../public`).
+    pub public_dir: Option<PathBuf>,
+    /// Whether `vite()` may read `public/hot` for local Vite HMR dev mode (default `false`;
+    /// enable strictly in `APP_ENV=local`).
+    pub allow_vite_hmr: bool,
 }
 
 impl Default for TemplateEngineConfig {
@@ -217,6 +235,8 @@ impl Default for TemplateEngineConfig {
             strict_missing_blocks: false,
             debug_info: cfg!(debug_assertions),
             media_resolver: Arc::new(DefaultMediaUrlResolver),
+            public_dir: None,
+            allow_vite_hmr: false,
         }
     }
 }
@@ -232,6 +252,8 @@ impl TemplateEngineConfig {
             strict_missing_blocks: true,
             debug_info: true,
             media_resolver: Arc::new(DefaultMediaUrlResolver),
+            public_dir: None,
+            allow_vite_hmr: false,
         }
     }
 
@@ -274,6 +296,20 @@ impl TemplateEngineConfig {
     #[must_use]
     pub fn with_media_resolver(mut self, resolver: Arc<dyn MediaUrlResolver>) -> Self {
         self.media_resolver = resolver;
+        self
+    }
+
+    /// Sets an explicit `public/` directory for `vite()` and `asset()` resolution.
+    #[must_use]
+    pub fn with_public_dir(mut self, public_dir: impl Into<PathBuf>) -> Self {
+        self.public_dir = Some(public_dir.into());
+        self
+    }
+
+    /// Enables or disables local `public/hot` Vite HMR mode for `vite()`.
+    #[must_use]
+    pub const fn with_vite_hmr(mut self, allow: bool) -> Self {
+        self.allow_vite_hmr = allow;
         self
     }
 }
@@ -690,6 +726,15 @@ fn build_environment(templates_root: &Path, config: &TemplateEngineConfig) -> En
         Arc::clone(&config.media_resolver),
     );
     register_seo_function(&mut env, Arc::clone(&config.media_resolver));
+
+    let public_dir = config.public_dir.clone().unwrap_or_else(|| {
+        templates_root
+            .parent()
+            .map_or_else(|| PathBuf::from("public"), |parent| parent.join("public"))
+    });
+    let vite_resolver =
+        Arc::new(SiteViteResolver::new(public_dir).with_allow_hmr(config.allow_vite_hmr));
+    register_vite_functions(&mut env, vite_resolver);
 
     let root = templates_root.to_path_buf();
     env.set_loader(move |name| load_template_safe(&root, name));

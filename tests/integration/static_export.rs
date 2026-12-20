@@ -52,16 +52,22 @@ fn write_file(root: &Path, rel: &str, content: &str) {
 }
 
 fn assert_zero_spa_scripts(html: &str, file_label: &str) {
-    // Allow `<script type="application/ld+json">` from `seo_head()`, forbid any JS `<script>` tags.
+    // Allow `<script type="application/ld+json">` from `seo_head()` and the site's own compiled
+    // Vite+ ES module bundle (`src="/build/assets/..."`). Strictly forbid inline scripts,
+    // dev HMR `@vite/client`, and Control Panel `/vendor/stoke-cp/` or Inertia/React scripts.
     let lower = html.to_ascii_lowercase();
     let mut rest = lower.as_str();
     while let Some(idx) = rest.find("<script") {
         let after = &rest[idx..];
         let end_tag = after.find('>').unwrap_or(after.len());
         let open_tag = &after[..end_tag];
+        let is_json_ld = open_tag.contains("application/ld+json");
+        let is_site_module = open_tag.contains(r#"type="module""#)
+            && open_tag.contains(r#"src="/build/assets/"#)
+            && !open_tag.contains("/vendor/stoke-cp/");
         assert!(
-            open_tag.contains("application/ld+json"),
-            "unexpected non-JSON-LD <script> tag in exported HTML {file_label}: {open_tag}"
+            is_json_ld || is_site_module,
+            "unexpected SPA/CP/inline <script> tag in exported HTML {file_label}: {open_tag}"
         );
         rest = &after[end_tag..];
     }
@@ -544,4 +550,84 @@ sites:
     let fr_rss = fs::read_to_string(dist.join("fr/rss/articles.xml")).unwrap();
     assert!(fr_rss.contains("Bonjour"));
     assert!(fr_rss.contains("https://multi.example.com/fr/rss/articles.xml"));
+}
+
+#[tokio::test]
+async fn static_exporter_copies_public_vite_bundle_ignores_hot_and_excludes_cp_vendor() {
+    let workspace = TempDir::new().expect("workspace");
+    let root = workspace.path();
+
+    let report_init = stoke_core::scaffold::init_workspace(
+        root,
+        &stoke_core::scaffold::ScaffoldOptions {
+            name: "Vite Static Export".to_owned(),
+            preset: stoke_core::scaffold::ScaffoldPreset::Editorial,
+            frontend: stoke_core::scaffold::ScaffoldFrontend::Vite,
+            force: true,
+        },
+    )
+    .expect("scaffold vite workspace");
+    assert!(!report_init.created.is_empty());
+
+    // Simulate an active local Vite+ dev server (`public/hot`) AND isolated CP assets on disk.
+    write_file(root, "public/hot", "http://127.0.0.1:5173\n");
+    write_file(
+        root,
+        "public/vendor/stoke-cp/assets/cp-secret.js",
+        "console.log('cp');",
+    );
+    write_file(root, "public/fonts/custom.woff2", "fake-woff2-bytes");
+
+    let config =
+        stoke_core::config::StokeConfig::load_from_file_or_default(root.join("config/stoke.yaml"))
+            .unwrap();
+    let state = AppState::try_from_config_with_signing_key_and_hmr(
+        root,
+        config,
+        Arc::from(&b"static-export-test-key-32-bytes!!"[..]),
+        true,
+    )
+    .expect("load state with HMR enabled");
+    let graph = state.content_store.load();
+    let out_dir = TempDir::new().expect("out dir");
+    let dist = out_dir.path().join("dist");
+
+    let report = StaticExporter::new(
+        Arc::clone(&graph),
+        Arc::clone(&state.templates),
+        Arc::clone(&state.site_router),
+        Arc::clone(&state.config),
+        &dist,
+    )
+    .with_options(
+        StaticExportOptions::default()
+            .with_clean(true)
+            .with_workspace_root(root),
+    )
+    .export()
+    .await
+    .expect("static export with Vite+ assets succeeds");
+
+    assert!(report.broken_links.is_empty(), "{:#?}", report.broken_links);
+
+    // Public compiled bundle + static files are copied into `dist/`.
+    assert!(dist.join("build/assets/site-starter.css").is_file());
+    assert!(dist.join("build/assets/site-starter.js").is_file());
+    assert!(dist.join("favicon.svg").is_file());
+    assert!(dist.join("fonts/custom.woff2").is_file());
+
+    // Dev hot file, manifest metadata, and CP vendor assets MUST NOT leak into `dist/`.
+    assert!(!dist.join("hot").exists());
+    assert!(!dist.join("build/manifest.json").exists());
+    assert!(!dist.join("vendor/stoke-cp").exists());
+
+    // Exported HTML references compiled `/build/assets/...`, NEVER `http://127.0.0.1:5173`.
+    let index_html = fs::read_to_string(dist.join("index.html")).unwrap();
+    assert!(index_html.contains("/build/assets/site-starter.css"));
+    assert!(index_html.contains("/build/assets/site-starter.js"));
+    assert!(index_html.contains("/favicon.svg"));
+    assert!(
+        !index_html.contains("5173") && !index_html.contains("@vite/client"),
+        "static export must never leak local Vite HMR URLs into exported HTML"
+    );
 }

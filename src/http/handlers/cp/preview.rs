@@ -19,6 +19,7 @@ use std::time::Instant;
 use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
 use laravel::auth::Authenticated;
+use laravel::config::app::Environment;
 use laravel::container::Inject;
 use laravel::http::header::{
     CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderName, HeaderValue,
@@ -50,6 +51,7 @@ use crate::http::handlers::cp::entries::{
     resolve_site, roles_allow_any, wants_json_api,
 };
 use crate::http::handlers::cp::shared::extract_site_domain;
+use crate::http::middleware::security_headers::read_vite_hmr_origins;
 use crate::models::User;
 use crate::services::preview_store::{
     DEFAULT_PREVIEW_TTL, PreviewRenderError, PreviewSnapshot, PreviewWarning, RecordPreviewError,
@@ -74,6 +76,30 @@ const PREVIEW_ACCESS_PERMISSIONS: &[&str] = &[
 /// inspect `contentDocument` for `Idiomorph` DOM morphing, while forbidding inline script
 /// execution, plugins, external frames, and form submissions (`form-action 'none'`).
 const PREVIEW_CSP_HEADER: &str = "default-src 'self'; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; script-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'self'";
+
+/// Builds the Live Preview iframe CSP, extending it with the validated local site Vite HMR origin
+/// (`public/hot`) strictly when `is_local_env == true` so split-screen previews load live
+/// Tailwind/Vite styles during local development while staying locked down in production.
+fn build_preview_csp(is_local_env: bool, site_hot_file: &std::path::Path) -> String {
+    let Some((http_origin, ws_origin)) =
+        is_local_env.then(|| read_vite_hmr_origins(site_hot_file)).flatten()
+    else {
+        return PREVIEW_CSP_HEADER.to_owned();
+    };
+
+    format!(
+        "default-src 'self'; \
+         img-src 'self' data: https: {http_origin}; \
+         style-src 'self' 'unsafe-inline' {http_origin}; \
+         font-src 'self' data: {http_origin}; \
+         script-src 'self' {http_origin}; \
+         connect-src 'self' {http_origin} {ws_origin}; \
+         object-src 'none'; \
+         base-uri 'self'; \
+         form-action 'none'; \
+         frame-ancestors 'self'"
+    )
+}
 
 const HEADER_X_ROBOTS_TAG: HeaderName = HeaderName::from_static("x-robots-tag");
 const HEADER_PREVIEW_VERSION: HeaderName = HeaderName::from_static("x-stoke-preview-version");
@@ -608,9 +634,12 @@ pub async fn show(
         CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
+    let is_local_env = laravel::config().app.env == Environment::Local;
+    let preview_csp = build_preview_csp(is_local_env, &state.root().join("public/hot"));
     headers.insert(
         CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(PREVIEW_CSP_HEADER),
+        HeaderValue::from_str(&preview_csp)
+            .unwrap_or_else(|_| HeaderValue::from_static(PREVIEW_CSP_HEADER)),
     );
     headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("SAMEORIGIN"));
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
@@ -1267,5 +1296,35 @@ async fn broadcast_preview_updated(snapshot: &PreviewSnapshot) {
             error = %err,
             "failed to broadcast PreviewUpdated event"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PREVIEW_CSP_HEADER, build_preview_csp};
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn preview_csp_allows_site_vite_hmr_only_in_local_env_with_valid_hot_file() {
+        let dir = TempDir::new().unwrap();
+        let hot = dir.path().join("hot");
+        fs::write(&hot, "http://127.0.0.1:5173\n").unwrap();
+
+        // Production/Testing MUST ignore public/hot even when present on disk.
+        assert_eq!(build_preview_csp(false, &hot), PREVIEW_CSP_HEADER);
+
+        // Local env with valid public/hot adds HTTP + WS origins cleanly.
+        let local_csp = build_preview_csp(true, &hot);
+        assert!(local_csp.contains("style-src 'self' 'unsafe-inline' http://127.0.0.1:5173;"));
+        assert!(local_csp.contains("script-src 'self' http://127.0.0.1:5173;"));
+        assert!(
+            local_csp.contains("connect-src 'self' http://127.0.0.1:5173 ws://127.0.0.1:5173;")
+        );
+        assert!(local_csp.contains("frame-ancestors 'self'"));
+
+        // Malicious hot file fails closed back to strict baseline.
+        fs::write(&hot, "http://127.0.0.1:5173; script-src 'unsafe-inline' *").unwrap();
+        assert_eq!(build_preview_csp(true, &hot), PREVIEW_CSP_HEADER);
     }
 }

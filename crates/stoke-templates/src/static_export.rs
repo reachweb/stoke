@@ -668,6 +668,32 @@ impl StaticExporter {
             }
         }
 
+        // 8b. Copy public site static files (`public/**`, including `public/build/assets/**` and
+        // `public/favicon.svg`) into `out_dir`, strictly excluding `public/hot`, dotfiles,
+        // `public/build/manifest.json`, symlinks, already-claimed CMS/SEO paths, and isolated CP
+        // assets (`public/vendor/stoke-cp/`).
+        let public_dir = self
+            .options
+            .workspace_root
+            .as_deref()
+            .map(|r| r.join("public"))
+            .or_else(|| {
+                self.templates
+                    .templates_root()
+                    .parent()
+                    .map(|p| p.join("public"))
+            });
+        if let Some(public_dir) = public_dir.filter(|dir| dir.is_dir()) {
+            copy_public_static_files(
+                &public_dir,
+                &canonical_out_dir,
+                &mut written_files,
+                &mut assets_written,
+                &mut bytes_written,
+                &mut warnings,
+            )?;
+        }
+
         // 9. Post-export on-disk internal link & asset integrity verification pass.
         let broken_links = if self.options.verify_links {
             verify_exported_links(&canonical_out_dir, &rendered_pages, &site_origins)?
@@ -1066,6 +1092,134 @@ fn write_seo_file(
     Ok(())
 }
 
+fn copy_public_static_files(
+    public_dir: &Path,
+    canonical_out_dir: &Path,
+    written_files: &mut BTreeSet<String>,
+    assets_written: &mut usize,
+    bytes_written: &mut u64,
+    warnings: &mut Vec<String>,
+) -> Result<(), StaticExportError> {
+    let Ok(canonical_public) = fs::canonicalize(public_dir) else {
+        return Ok(());
+    };
+    if !canonical_public.is_dir() {
+        return Ok(());
+    }
+    copy_public_dir_recursive(
+        &canonical_public,
+        &canonical_public,
+        canonical_out_dir,
+        0,
+        written_files,
+        assets_written,
+        bytes_written,
+        warnings,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_public_dir_recursive(
+    canonical_public_root: &Path,
+    current_dir: &Path,
+    canonical_out_dir: &Path,
+    depth: usize,
+    written_files: &mut BTreeSet<String>,
+    assets_written: &mut usize,
+    bytes_written: &mut u64,
+    warnings: &mut Vec<String>,
+) -> Result<(), StaticExportError> {
+    if depth > MAX_CLEAN_DEPTH {
+        warnings.push(format!(
+            "Skipped public/ directory '{}' exceeding maximum export nesting depth ({MAX_CLEAN_DEPTH}).",
+            current_dir.display()
+        ));
+        return Ok(());
+    }
+
+    let entries = fs::read_dir(current_dir).map_err(|source| StaticExportError::Io {
+        path: current_dir.to_path_buf(),
+        source,
+    })?;
+
+    let mut children: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    children.sort();
+
+    for path in children {
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        // Strictly ignore symlinks inside `public/` so static export cannot exfiltrate external files.
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(rel_os) = path.strip_prefix(canonical_public_root) else {
+            continue;
+        };
+        let rel_posix = rel_os.to_string_lossy().replace('\\', "/");
+        if should_skip_public_export_path(&rel_posix) {
+            continue;
+        }
+        if meta.file_type().is_dir() {
+            if let Ok(canon_child) = fs::canonicalize(&path)
+                && (canon_child == canonical_out_dir || canon_child.starts_with(canonical_out_dir))
+            {
+                continue;
+            }
+            copy_public_dir_recursive(
+                canonical_public_root,
+                &path,
+                canonical_out_dir,
+                depth + 1,
+                written_files,
+                assets_written,
+                bytes_written,
+                warnings,
+            )?;
+        } else if meta.file_type().is_file() {
+            // Never overwrite a CMS route, SEO feed, or pre-rendered derivative already written.
+            if written_files.contains(&rel_posix) {
+                continue;
+            }
+            let safe_dest = resolve_export_safe_path(canonical_out_dir, &rel_posix)?;
+            let bytes = fs::read(&path).map_err(|source| StaticExportError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            let write_res = atomic_write_bytes(safe_dest.as_path(), &bytes).map_err(|source| {
+                StaticExportError::AtomicWrite {
+                    rel_path: rel_posix.clone(),
+                    source,
+                }
+            })?;
+            if written_files.insert(rel_posix) {
+                *assets_written += 1;
+                *bytes_written += write_res.bytes_written as u64;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn should_skip_public_export_path(rel_posix: &str) -> bool {
+    if rel_posix.is_empty()
+        || rel_posix == "hot"
+        || rel_posix == "vendor/stoke-cp"
+        || rel_posix.starts_with("vendor/stoke-cp/")
+        || rel_posix == "build/manifest.json"
+    {
+        return true;
+    }
+    rel_posix
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == ".." || seg.starts_with('.'))
+}
+
 // =============================================================================
 // Clean URL Mapping & Route Discovery
 // =============================================================================
@@ -1313,7 +1467,8 @@ fn render_matched_route_html(
         route_match.matched_path().to_owned(),
     )
     .with_include_drafts(false)
-    .with_now(now);
+    .with_now(now)
+    .with_allow_vite_hmr(false);
 
     templates
         .render_with_graph(template, MiniJinjaValue::from_object(ctx), scope)
@@ -1353,7 +1508,8 @@ fn render_404_html(
     let ctx = LazyCascadeContext::new(base_vars, None);
     let scope = RenderScope::new(Arc::clone(graph), site.handle.clone(), "/404.html")
         .with_include_drafts(false)
-        .with_now(now);
+        .with_now(now)
+        .with_allow_vite_hmr(false);
 
     templates
         .render_with_graph(template, MiniJinjaValue::from_object(ctx), scope)
@@ -1527,6 +1683,7 @@ impl TokenSink for ExportHtmlSink {
                                             | "apple-touch-icon"
                                             | "stylesheet"
                                             | "preload"
+                                            | "modulepreload"
                                             | "image_src"
                                     )
                                 }) {
@@ -1553,6 +1710,18 @@ impl TokenSink for ExportHtmlSink {
                     return TokenSinkResult::RawData(html5ever::tokenizer::states::RawKind::Rcdata);
                 }
                 "script" => {
+                    for attr in &tag.attrs {
+                        if &*attr.name.local == "src" {
+                            let val = attr.value.trim();
+                            if !val.is_empty() {
+                                self.extracted
+                                    .borrow_mut()
+                                    .media_urls
+                                    .push(val.to_owned());
+                            }
+                            break;
+                        }
+                    }
                     return TokenSinkResult::RawData(
                         html5ever::tokenizer::states::RawKind::ScriptData,
                     );

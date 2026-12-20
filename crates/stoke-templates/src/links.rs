@@ -37,6 +37,7 @@ use crate::engine::{RenderScope, TemplateEngine};
 use crate::lazy_entry::{LazyCascadeContext, LazyEntry};
 use crate::lint::{AssetChecker, FilesystemAssetChecker, path_to_posix};
 use crate::router::{RouteMatch, SiteRouter, is_entry_visible, normalize_host};
+use crate::vite::public_static_file_exists;
 
 // =============================================================================
 // Public Report & Option Types
@@ -201,6 +202,7 @@ impl LinkChecker {
         let default_checker =
             FilesystemAssetChecker::new(root.join(&graph.config.storage.asset_root));
         let asset_checker: &dyn AssetChecker = media.unwrap_or(&default_checker);
+        let public_dir = root.join("public");
         let now = options.effective_now();
 
         let disk_url_prefixes = collect_local_disk_url_prefixes(&graph);
@@ -298,7 +300,8 @@ impl LinkChecker {
                 route_match.matched_path().to_owned(),
             )
             .with_include_drafts(options.include_drafts)
-            .with_now(now);
+            .with_now(now)
+            .with_allow_vite_hmr(false);
 
             checked_routes += 1;
 
@@ -331,6 +334,7 @@ impl LinkChecker {
                     &graph,
                     active_router,
                     asset_checker,
+                    &public_dir,
                     site_cfg,
                     &route.host,
                     &resolved_uri,
@@ -455,9 +459,14 @@ impl LinkChecker {
                     &disk_url_prefixes,
                 );
 
+                let resolved_public_uri =
+                    resolve_internal_href(&local_src, &route.uri, site_origin_url.as_ref());
                 let exists = resolved_asset
                     .as_deref()
-                    .is_some_and(|rel| asset_checker.asset_exists(rel));
+                    .is_some_and(|rel| asset_checker.asset_exists(rel))
+                    || resolved_public_uri
+                        .as_deref()
+                        .is_some_and(|uri| public_static_file_exists(&public_dir, uri));
 
                 if !exists {
                     let reason = match resolved_asset.as_deref() {
@@ -495,6 +504,57 @@ impl LinkChecker {
                     });
                 }
             }
+            }
+
+            // Check local `<link rel="stylesheet|icon|apple-touch-icon|modulepreload">` and `<script src>`.
+            for asset_ref in extracted.public_assets {
+                let Some(resolved_uri) =
+                    resolve_internal_href(&asset_ref.url, &route.uri, site_origin_url.as_ref())
+                else {
+                    continue;
+                };
+                links_checked += 1;
+
+                let exists = public_static_file_exists(&public_dir, &resolved_uri)
+                    || extract_asset_path_from_uri(&resolved_uri, &disk_url_prefixes)
+                        .is_some_and(|rel| asset_checker.asset_exists(&rel));
+
+                if !exists {
+                    let reason = format!(
+                        "Static asset '{resolved_uri}' referenced by <{}> does not exist in public/ or configured asset storage.",
+                        asset_ref.tag
+                    );
+                    diagnostics.push(ValidationDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        category: DiagnosticCategory::Link,
+                        file: source_file.clone(),
+                        field_path: Some(format!(
+                            "html.{}[{}]",
+                            asset_ref.tag,
+                            truncate_actual(&asset_ref.url)
+                        )),
+                        rule: "missing_public_asset".to_owned(),
+                        expected: "Existing compiled bundle or static file under public/"
+                            .to_owned(),
+                        actual: truncate_actual(&resolved_uri),
+                        message: format!(
+                            "Missing static asset '{}' (resolved to '{resolved_uri}') on route '{}'.",
+                            truncate_actual(&asset_ref.url),
+                            route.uri
+                        ),
+                        fix_hint: format!(
+                            "Run 'npm run build' to compile public/build/ assets or place the file under public/ for '{source_file}'."
+                        ),
+                    });
+                    broken_links.push(BrokenLink {
+                        source_uri: route.uri.clone(),
+                        source_file: source_file.clone(),
+                        site: site_cfg.handle.clone(),
+                        href: asset_ref.url,
+                        resolved_uri,
+                        reason,
+                    });
+                }
             }
         }
 
@@ -774,10 +834,17 @@ struct HtmlImageTag {
     has_alt: bool,
 }
 
+#[derive(Debug)]
+struct HtmlPublicAssetTag {
+    tag: &'static str,
+    url: String,
+}
+
 #[derive(Debug, Default)]
 struct ExtractedHtml {
     links: Vec<String>,
     images: Vec<HtmlImageTag>,
+    public_assets: Vec<HtmlPublicAssetTag>,
 }
 
 struct HtmlLinkSink {
@@ -822,13 +889,59 @@ impl TokenSink for HtmlLinkSink {
                             "alt" => {
                                 has_alt = true;
                             }
-                            "style" | "xmp" | "iframe" | "noembed" | "noframes" => {
+                            "link" => {
+                    let mut is_static_asset = false;
+                    let mut href: Option<String> = None;
+                    for attr in &tag.attrs {
+                        match &*attr.name.local {
+                            "rel" => {
+                                let lower = attr.value.to_ascii_lowercase();
+                                if lower.split_whitespace().any(|tok| {
+                                    matches!(
+                                        tok,
+                                        "stylesheet" | "icon" | "apple-touch-icon" | "modulepreload"
+                                    )
+                                }) {
+                                    is_static_asset = true;
+                                }
+                            }
+                            "href" if href.is_none() => {
+                                let val = attr.value.trim();
+                                if !val.is_empty() {
+                                    href = Some(val.to_owned());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if is_static_asset && let Some(url) = href {
+                        self.extracted
+                            .borrow_mut()
+                            .public_assets
+                            .push(HtmlPublicAssetTag { tag: "link", url });
+                    }
+                }
+                "style" | "xmp" | "iframe" | "noembed" | "noframes" => {
                     return TokenSinkResult::RawData(html5ever::tokenizer::states::RawKind::Rawtext);
                 }
                 "textarea" | "title" => {
                     return TokenSinkResult::RawData(html5ever::tokenizer::states::RawKind::Rcdata);
                 }
                 "script" => {
+                    for attr in &tag.attrs {
+                        if &*attr.name.local == "src" {
+                            let val = attr.value.trim();
+                            if !val.is_empty() {
+                                self.extracted.borrow_mut().public_assets.push(
+                                    HtmlPublicAssetTag {
+                                        tag: "script",
+                                        url: val.to_owned(),
+                                    },
+                                );
+                            }
+                            break;
+                        }
+                    }
                     return TokenSinkResult::RawData(
                         html5ever::tokenizer::states::RawKind::ScriptData,
                     );
@@ -841,6 +954,38 @@ impl TokenSink for HtmlLinkSink {
                         .images
                         .push(HtmlImageTag { src, has_alt });
                 }
+                "link" => {
+                    let mut is_static_asset = false;
+                    let mut href: Option<String> = None;
+                    for attr in &tag.attrs {
+                        match &*attr.name.local {
+                            "rel" => {
+                                let lower = attr.value.to_ascii_lowercase();
+                                if lower.split_whitespace().any(|tok| {
+                                    matches!(
+                                        tok,
+                                        "stylesheet" | "icon" | "apple-touch-icon" | "modulepreload"
+                                    )
+                                }) {
+                                    is_static_asset = true;
+                                }
+                            }
+                            "href" if href.is_none() => {
+                                let val = attr.value.trim();
+                                if !val.is_empty() {
+                                    href = Some(val.to_owned());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if is_static_asset && let Some(url) = href {
+                        self.extracted
+                            .borrow_mut()
+                            .public_assets
+                            .push(HtmlPublicAssetTag { tag: "link", url });
+                    }
+                }
                 "style" | "xmp" | "iframe" | "noembed" | "noframes" => {
                     return TokenSinkResult::RawData(html5ever::tokenizer::states::RawKind::Rawtext);
                 }
@@ -848,6 +993,20 @@ impl TokenSink for HtmlLinkSink {
                     return TokenSinkResult::RawData(html5ever::tokenizer::states::RawKind::Rcdata);
                 }
                 "script" => {
+                    for attr in &tag.attrs {
+                        if &*attr.name.local == "src" {
+                            let val = attr.value.trim();
+                            if !val.is_empty() {
+                                self.extracted.borrow_mut().public_assets.push(
+                                    HtmlPublicAssetTag {
+                                        tag: "script",
+                                        url: val.to_owned(),
+                                    },
+                                );
+                            }
+                            break;
+                        }
+                    }
                     return TokenSinkResult::RawData(
                         html5ever::tokenizer::states::RawKind::ScriptData,
                     );
@@ -963,6 +1122,7 @@ fn is_valid_internal_target(
     graph: &ContentGraph,
     router: &SiteRouter,
     asset_checker: &dyn AssetChecker,
+    public_dir: &Path,
     site: &SiteConfig,
     host: &str,
     resolved_uri: &str,
@@ -990,7 +1150,8 @@ fn is_valid_internal_target(
         return true;
     }
 
-    false
+    // 4. Static files under `public/` (e.g., `/favicon.svg`, `/build/assets/*`, `/fonts/*`).
+    public_static_file_exists(public_dir, resolved_uri)
 }
 
 fn is_builtin_public_route(graph: &ContentGraph, site: &SiteConfig, resolved_uri: &str) -> bool {

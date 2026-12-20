@@ -36,6 +36,7 @@ struct StokeCoreProvider {
     resolved_stoke_config: Arc<OnceLock<StokeConfig>>,
     resolved_key: Arc<OnceLock<Result<Arc<[u8]>, String>>>,
     resolved_mcp_env: Arc<OnceLock<(bool, Option<String>)>>,
+    resolved_is_local_env: Arc<OnceLock<bool>>,
     resolved_reverb_public_url: Arc<OnceLock<Option<String>>>,
     sqlite_parent_dir: Arc<OnceLock<PathBuf>>,
     content_watcher: OnceLock<ContentWatcher>,
@@ -56,6 +57,7 @@ impl StokeCoreProvider {
             resolved_stoke_config,
             resolved_key: Arc::new(OnceLock::new()),
             resolved_mcp_env: Arc::new(OnceLock::new()),
+            resolved_is_local_env: Arc::new(OnceLock::new()),
             resolved_reverb_public_url,
             sqlite_parent_dir: Arc::new(OnceLock::new()),
             content_watcher: OnceLock::new(),
@@ -138,8 +140,10 @@ impl ServiceProvider for StokeCoreProvider {
         let resolved = resolve_media_signing_key_from_config(config, env);
         let _ = self.resolved_key.set(resolved);
         let include_loopback = matches!(config.app.env, Environment::Local | Environment::Testing);
+        let is_local_env = config.app.env == Environment::Local;
         let app_url = env.get::<String>("APP_URL");
         let _ = self.resolved_mcp_env.set((include_loopback, app_url));
+        let _ = self.resolved_is_local_env.set(is_local_env);
         let reverb_public_url = env
             .get::<String>("STOKE_REVERB_PUBLIC_URL")
             .map(|v| v.trim().to_owned())
@@ -175,10 +179,12 @@ impl ServiceProvider for StokeCoreProvider {
         ));
         app.instance(McpHttpRuntime::new(mcp_auth_state));
         app.instance(active_stoke_config.clone());
-        match AppState::try_from_config_with_signing_key(
+        let allow_vite_hmr = self.resolved_is_local_env.get().copied().unwrap_or(false);
+        match AppState::try_from_config_with_signing_key_and_hmr(
             self.root_dir.clone(),
             active_stoke_config,
             signing_key,
+            allow_vite_hmr,
         ) {
             Ok(state) => {
                 app.instance(state.media_transform_state.clone());

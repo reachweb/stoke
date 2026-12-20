@@ -738,6 +738,17 @@ impl AppState {
         config: StokeConfig,
         signing_key: Arc<[u8]>,
     ) -> Result<Self, String> {
+        Self::try_from_config_with_signing_key_and_hmr(root_dir, config, signing_key, false)
+    }
+
+    /// Fallible constructor for [`AppState`] with an explicit Vite HMR flag (`allow_vite_hmr`
+    /// must only be enabled when `APP_ENV=local`).
+    pub fn try_from_config_with_signing_key_and_hmr(
+        root_dir: impl Into<PathBuf>,
+        config: StokeConfig,
+        signing_key: Arc<[u8]>,
+        allow_vite_hmr: bool,
+    ) -> Result<Self, String> {
         let root_dir = root_dir.into();
         let brand_name: Arc<str> = Arc::from(config.brand.name.as_str());
 
@@ -772,7 +783,10 @@ impl AppState {
             Arc::new(config.media.clone()),
             signing_key,
         ));
-        let template_config = TemplateEngineConfig::default().with_media_resolver(media_resolver);
+        let template_config = TemplateEngineConfig::default()
+            .with_media_resolver(media_resolver)
+            .with_public_dir(root_dir.join("public"))
+            .with_vite_hmr(allow_vite_hmr);
         let templates = Arc::new(
             TemplateEngine::with_config(root_dir.join("templates"), template_config)
                 .map_err(|err| format!("failed to initialize Stoke template engine: {err}"))?,
