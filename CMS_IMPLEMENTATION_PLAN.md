@@ -19,7 +19,8 @@ Update counts and statuses as tasks are completed. Pick the first unchecked task
 | **Phase 4** | Control Panel Design System & Authoring MVP | `1R + 11T` | 12 | `12 / 12` | `Complete` |
 | **Phase 5** | Split-Screen Live Preview (Reverb), Durable Workflows, Git & Polish | `1R + 8T` | 9 | `9 / 9` | `Complete` |
 | **Phase 6** | End-to-End Agent Benchmark, Security Hardening & Production Readiness | `1R + 5T` | 6 | `6 / 6` | `Complete` |
-| **Total** | **All Phases** | **`9R + 57T`** | **66** | **`66 / 66`** | **`Complete`** |
+| **v0.2** | Visual Click-to-Edit Overlays in Split-Screen Live Preview | `1T` | 1 | `1 / 1` | `Complete` |
+| **Total** | **All Phases + v0.2** | **`9R + 58T`** | **67** | **`67 / 67`** | **`Complete`** |
 
 ---
 
@@ -1788,3 +1789,19 @@ Every task below is scoped for a single focused coding-agent or engineer session
     2. Verify every CLI flag, config key, and code snippet in docs against the compiled binary (`stoke --help`, `stoke validate --strict`).
     3. Run full workspace CI sweep (`cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `npx tsc --noEmit`, `npm run build`).
   - **Verification:** All Rust clippy lints, workspace unit/integration tests, TypeScript checks, and production Vite + Cargo release builds pass with zero warnings or errors.
+
+---
+
+### v0.2 Milestones: Visual Click-to-Edit Overlays in Split-Screen Live Preview
+
+- [x] **V2.1 — Implement Visual Click-to-Edit Overlays, Bidirectional Editor ↔ Preview Sync & Floating `Details` Inspector Sheet**
+  - **Depends on:** T5.2, T4.6, T4.8, T4.9, T3.7, T3.8
+  - **Files:** `crates/stoke-templates/src/engine.rs`, `crates/stoke-templates/src/functions.rs`, `crates/stoke-templates/src/lazy_entry.rs`, `crates/stoke-templates/src/lib.rs`, `src/http/handlers/cp/preview.rs`, `crates/stoke-core/src/scaffold/templates.rs`, `resources/css/app.css`, `resources/js/lib/previewClickToEdit.ts`, `resources/js/components/studio/PreviewLinkContext.tsx`, `resources/js/components/studio/PreviewClickToEditOverlay.tsx`, `resources/js/components/studio/LivePreviewPane.tsx`, `resources/js/components/studio/ElementCard.tsx`, `resources/js/components/fields/FieldWrapper.tsx`, `resources/js/components/fields/GroupField.tsx`, `resources/js/components/fields/TermsRelationField.tsx`, `resources/js/components/editor/ReplicatorBuilder.tsx`, `resources/js/components/editor/AesopContext.tsx`, `resources/js/components/editor/AesopSetNodeView.tsx`, `resources/js/components/editor/AesopEditor.tsx`, `resources/js/pages/Entries/Edit.tsx`, `.agents/skills/stoke-templating/SKILL.md`, `.agents/skills/stoke-control-panel/SKILL.md`, `tests/integration/live_preview.rs`, `tests/integration/static_export.rs`, `resources/js/test/clickToEditPreview.test.tsx`
+  - **Paraframe Frames:** `frame:br0qt008pt` (Click-to-edit overlays), `frame:2w7gt43uej` (Inspector field jump), `frame:kbaanixo7t` (No editable fields)
+  - **Steps:**
+    1. Added preview-only `RenderScope.visual_edit_markers: bool` (default `false`) enabled strictly in authenticated CP Live Preview renders (`src/http/handlers/cp/preview.rs`), ensuring zero `data-stoke-*` attributes ever leak into public SSR, `stoke build --static`, or MCP `render_route_preview`.
+    2. Registered strict, HTML-escaped MiniJinja helpers `stoke_field(path, label=none)` and `stoke_block(block, field=none)` plus zero-wrapper-`<div>` automatic root-tag instrumentation in `render_blocks()` (preserving all 4 security layers and strict `PREVIEW_CSP_HEADER`).
+    3. Built the Idiomorph-safe parent-hosted `PreviewClickToEditOverlay` layer with compact `Click to edit` toolbar toggle (`localStorage` + `Cmd+Shift+E`), dashed hover / solid selected coral outlines, dark Ink / white floating pills with smart flip-below placement, block quick actions (`↑`, `↓`, `EyeOff`) wired to both Replicator and TipTap/Aesop, and the dismissible two-line empty-template notice strip with `Copy helper`.
+    4. Implemented bidirectional Editor ↔ Preview sync with 3px coral left edge accents, cross-tab switching, collapsed block auto-expand, and the floating 336px right-edge `Details` sheet (`Esc` close, zero backdrop dimming/blur) for sidebar/inspector fields.
+    5. Updated `stoke init` starter templates and `.agents/skills/stoke-{templating,control-panel}/SKILL.md` (auto-embedded in `crates/stoke-core/src/scaffold/skills.rs`) and verified pixel parity across Light and Dark modes at `1440×900`.
+  - **Verification:** `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `npm run typecheck`, `npm run build`, and `npm test` (15 files, 106 tests) all pass cleanly with zero warnings.
