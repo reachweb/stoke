@@ -184,6 +184,36 @@ function buildPreviewHeaders(): Record<string, string> {
     return buildJsonHeaders(socketId ? { 'X-Socket-ID': socketId } : {});
 }
 
+async function copyTextToClipboard(text: string): Promise<boolean> {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        try {
+            await navigator.clipboard.writeText(text);
+            return true;
+        } catch {
+            // Fall through to legacy execCommand fallback (e.g. non-HTTPS LAN origin).
+        }
+    }
+    if (typeof document === 'undefined' || typeof document.execCommand !== 'function') {
+        return false;
+    }
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.top = '-9999px';
+    textarea.style.opacity = '0';
+    document.body.appendChild(textarea);
+    try {
+        textarea.focus();
+        textarea.select();
+        return document.execCommand('copy');
+    } catch {
+        return false;
+    } finally {
+        document.body.removeChild(textarea);
+    }
+}
+
 /**
  * Real-time Split-Screen Live Preview Pane (`T5.2`, v0.2 Click-to-Edit Overlays).
  *
@@ -240,7 +270,8 @@ export function LivePreviewPane({
         loadClickToEditPreference(),
     );
     const effectiveClickToEdit = clickToEditEnabled ?? uncontrolledClickToEdit;
-    const [iframeRevision, setIframeRevision] = React.useState(0);
+    const [iframeLoadRevision, setIframeLoadRevision] = React.useState(0);
+    const [morphRevision, setMorphRevision] = React.useState(0);
     const [markersCount, setMarkersCount] = React.useState<number | null>(null);
     const [noticeDismissed, setNoticeDismissed] = React.useState(false);
 
@@ -297,12 +328,10 @@ export function LivePreviewPane({
     );
 
     const handleCopyHelperSnippet = React.useCallback(async () => {
-        try {
-            if (navigator.clipboard?.writeText) {
-                await navigator.clipboard.writeText(CLICK_TO_EDIT_HELPER_SNIPPET);
-            }
+        const copied = await copyTextToClipboard(CLICK_TO_EDIT_HELPER_SNIPPET);
+        if (copied) {
             toast(`Copied ${CLICK_TO_EDIT_HELPER_SNIPPET} helper.`);
-        } catch {
+        } else {
             toast.error('Could not copy template helper.');
         }
     }, []);
@@ -447,7 +476,7 @@ export function LivePreviewPane({
                     },
                 );
                 if (morphResult.mode === 'morphed') {
-                    setIframeRevision((rev) => rev + 1);
+                    setMorphRevision((rev) => rev + 1);
                 }
             } catch (error) {
                 if ((error as { name?: string })?.name === 'AbortError') {
@@ -770,7 +799,7 @@ export function LivePreviewPane({
             }
         }
         setNoticeDismissed(false);
-        setIframeRevision((rev) => rev + 1);
+        setIframeLoadRevision((rev) => rev + 1);
     }, []);
 
     const handleReconnectNow = React.useCallback(() => {
@@ -797,14 +826,12 @@ export function LivePreviewPane({
                 : err.template
             : 'template';
         const text = `${location}\n${err.message}`;
-        try {
-            if (navigator.clipboard?.writeText) {
-                await navigator.clipboard.writeText(text);
-            }
+        const copied = await copyTextToClipboard(text);
+        if (copied) {
             setCopiedDetails(true);
             toast('Copied render error details.');
             window.setTimeout(() => setCopiedDetails(false), 1800);
-        } catch {
+        } else {
             toast.error('Could not copy error details.');
         }
     }, [sessionState?.renderError]);
@@ -1207,7 +1234,8 @@ export function LivePreviewPane({
                                 <PreviewClickToEditOverlay
                                     iframeRef={iframeRef}
                                     enabled={effectiveClickToEdit && !renderError}
-                                    iframeRevision={iframeRevision}
+                                    iframeLoadRevision={iframeLoadRevision}
+                                    morphRevision={morphRevision}
                                     blueprint={blueprintDef}
                                     data={data}
                                     selectedTarget={selectedTarget}

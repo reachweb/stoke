@@ -566,7 +566,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
         [activeLinkedBlockId, activeLinkedFieldPath, registerBlockHost, unregisterBlockHost],
     );
 
-    // Close the floating right-edge Details sheet on Esc (unless a nested Select/Popover/Slideout is open).
+    // Close the floating right-edge Details sheet on Esc (unless a nested modal/dialog/popover/drawer is open).
     React.useEffect(() => {
         if (!splitPreviewOpen || !splitDetailsOpen) {
             return undefined;
@@ -575,12 +575,15 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
             if (event.key !== 'Escape' || event.defaultPrevented) {
                 return;
             }
-            const hasBlockingOverlay = Boolean(
+            const hasBlockingPopoverOrAlert = Boolean(
                 document.querySelector(
-                    '[data-slideout-drawer], [role="listbox"], [role="menu"], [data-radix-popper-content-wrapper]',
+                    '[data-slideout-drawer], [role="alertdialog"], [role="listbox"], [role="menu"], [data-radix-popper-content-wrapper], [cmdk-dialog], [data-slot="sheet-content"], [data-slot="dialog-content"]',
                 ),
             );
-            if (hasBlockingOverlay) {
+            const hasOtherDialog = Array.from(document.querySelectorAll('[role="dialog"]')).some(
+                (el) => el !== splitDetailsSheetRef.current,
+            );
+            if (hasBlockingPopoverOrAlert || hasOtherDialog) {
                 return;
             }
             event.preventDefault();
@@ -589,6 +592,21 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
         window.addEventListener('keydown', onKeyDown);
         return () => window.removeEventListener('keydown', onKeyDown);
     }, [splitDetailsOpen, splitPreviewOpen]);
+
+    const pullParentWindowFocus = React.useCallback(() => {
+        if (
+            typeof window !== 'undefined' &&
+            typeof window.focus === 'function' &&
+            typeof navigator !== 'undefined' &&
+            !/jsdom/i.test(navigator.userAgent ?? '')
+        ) {
+            try {
+                window.focus();
+            } catch {
+                // Ignore focus restrictions.
+            }
+        }
+    }, []);
 
     const focusEditorFieldByRhfPath = React.useCallback(
         (rhfPath: string, inDetailsSheet: boolean) => {
@@ -620,13 +638,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                         'textarea:not([disabled]), input:not([type="hidden"]):not([disabled]), select:not([disabled]), [contenteditable="true"], button[role="combobox"]:not([disabled]), button:not([disabled])',
                     );
                 if (focusTarget && typeof focusTarget.focus === 'function') {
-                    if (typeof window !== 'undefined' && typeof window.focus === 'function') {
-                        try {
-                            window.focus();
-                        } catch {
-                            // Ignore focus restrictions.
-                        }
-                    }
+                    pullParentWindowFocus();
                     try {
                         focusTarget.focus({ preventScroll: true });
                     } catch {
@@ -639,56 +651,62 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                 requestAnimationFrame(performFocus);
             });
         },
-        [],
+        [pullParentWindowFocus],
     );
 
-    const focusEditorBlockById = React.useCallback((blockId: string) => {
-        const escapeCss = (val: string) =>
-            typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
-                ? CSS.escape(val)
-                : val.replace(/["\\]/g, '\\$&');
+    const focusEditorBlockById = React.useCallback(
+        (blockId: string, inDetailsSheet = false) => {
+            const escapeCss = (val: string) =>
+                typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+                    ? CSS.escape(val)
+                    : val.replace(/["\\]/g, '\\$&');
 
-        for (const controller of blockHostsRef.current.values()) {
-            controller.expandBlock(blockId);
-        }
-
-        const performFocus = () => {
-            const root: ParentNode = canvasRef.current ?? document;
-            const card =
-                root.querySelector<HTMLElement>(`[data-block-id="${escapeCss(blockId)}"]`) ??
-                document.querySelector<HTMLElement>(`[data-block-id="${escapeCss(blockId)}"]`);
-            if (!card) return;
-            if (typeof card.scrollIntoView === 'function') {
-                try {
-                    card.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                } catch {
-                    // Ignore scroll errors in JSDOM.
+            const expandMountedHosts = () => {
+                for (const controller of blockHostsRef.current.values()) {
+                    controller.expandBlock(blockId);
                 }
-            }
-            const bodyContainer = card.querySelector<HTMLElement>('[data-block-body]') ?? card;
-            const focusTarget = bodyContainer.querySelector<HTMLElement>(
-                'textarea:not([disabled]), input:not([type="hidden"]):not([disabled]), select:not([disabled]), [contenteditable="true"], button[role="combobox"]:not([disabled])',
-            );
-            if (focusTarget && typeof focusTarget.focus === 'function') {
-                if (typeof window !== 'undefined' && typeof window.focus === 'function') {
+            };
+
+            expandMountedHosts();
+
+            const performFocus = () => {
+                const root: ParentNode =
+                    (inDetailsSheet ? splitDetailsSheetRef.current : canvasRef.current) ??
+                    document;
+                const card =
+                    root.querySelector<HTMLElement>(`[data-block-id="${escapeCss(blockId)}"]`) ??
+                    document.querySelector<HTMLElement>(`[data-block-id="${escapeCss(blockId)}"]`);
+                if (!card) return;
+                if (typeof card.scrollIntoView === 'function') {
                     try {
-                        window.focus();
+                        card.scrollIntoView({ behavior: 'smooth', block: 'center' });
                     } catch {
-                        // Ignore focus restrictions.
+                        // Ignore scroll errors in JSDOM.
                     }
                 }
-                try {
-                    focusTarget.focus({ preventScroll: true });
-                } catch {
-                    focusTarget.focus();
+                const bodyContainer = card.querySelector<HTMLElement>('[data-block-body]') ?? card;
+                const focusTarget = bodyContainer.querySelector<HTMLElement>(
+                    'textarea:not([disabled]), input:not([type="hidden"]):not([disabled]), select:not([disabled]), [contenteditable="true"], button[role="combobox"]:not([disabled])',
+                );
+                if (focusTarget && typeof focusTarget.focus === 'function') {
+                    pullParentWindowFocus();
+                    try {
+                        focusTarget.focus({ preventScroll: true });
+                    } catch {
+                        focusTarget.focus();
+                    }
                 }
-            }
-        };
+            };
 
-        requestAnimationFrame(() => {
-            requestAnimationFrame(performFocus);
-        });
-    }, []);
+            // Re-run `expandMountedHosts()` after a newly switched tab or opened Details sheet mounts,
+            // then focus the expanded block body on the following animation frame.
+            requestAnimationFrame(() => {
+                expandMountedHosts();
+                requestAnimationFrame(performFocus);
+            });
+        },
+        [pullParentWindowFocus],
+    );
 
     // Preview -> Editor click jump (`frame:br0qt008pt`, `frame:2w7gt43uej`).
     const handleSelectPreviewTarget = React.useCallback(
@@ -745,7 +763,6 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
             );
             const canonicalBlockId = resolvedBlock?.blockId ?? target.blockId;
 
-            setSplitDetailsOpen(false);
             setSelectedPreviewTarget({
                 kind: 'block',
                 blockId: canonicalBlockId,
@@ -753,10 +770,24 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                 blockField: resolvedBlock?.fieldPath ?? target.blockField ?? null,
             });
 
-            if (resolvedBlock?.sectionKey && resolvedBlock.sectionKey !== activeTab) {
-                setActiveTab(resolvedBlock.sectionKey);
+            if (resolvedBlock?.placement === 'sidebar') {
+                const isMobileViewport =
+                    typeof window !== 'undefined' &&
+                    window.innerWidth > 0 &&
+                    window.innerWidth < 1024;
+                if (isMobileViewport) {
+                    setMobileDetailsOpen(true);
+                } else {
+                    setSplitDetailsOpen(true);
+                }
+                focusEditorBlockById(canonicalBlockId, !isMobileViewport);
+            } else {
+                setSplitDetailsOpen(false);
+                if (resolvedBlock?.sectionKey && resolvedBlock.sectionKey !== activeTab) {
+                    setActiveTab(resolvedBlock.sectionKey);
+                }
+                focusEditorBlockById(canonicalBlockId, false);
             }
-            focusEditorBlockById(canonicalBlockId);
         },
         [activeTab, blueprint, focusEditorBlockById, focusEditorFieldByRhfPath, form],
     );
@@ -2987,6 +3018,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                         <aside
                             ref={splitDetailsSheetRef}
                             role="dialog"
+                            aria-modal="false"
                             aria-label="Details"
                             data-testid="split-preview-details-sheet"
                             onFocusCapture={handleEditorFocusCapture}

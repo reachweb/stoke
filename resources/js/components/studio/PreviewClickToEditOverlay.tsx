@@ -226,8 +226,10 @@ function estimatePillWidth(label: string, mono: string, extraText: string, hasAc
 export interface PreviewClickToEditOverlayProps {
     iframeRef: React.RefObject<HTMLIFrameElement | null>;
     enabled: boolean;
-    /** Monotonic revision bumped on iframe load and after every Idiomorph morph. */
-    iframeRevision: number;
+    /** Monotonic revision bumped ONLY on full iframe `load` when `contentDocument` changes. */
+    iframeLoadRevision: number;
+    /** Monotonic revision bumped after in-place `Idiomorph` morphs (refreshes geometry only). */
+    morphRevision?: number;
     blueprint?: ResolvedBlueprintDef | null;
     data: Record<string, unknown>;
     selectedTarget: PreviewTarget | null;
@@ -242,12 +244,25 @@ export interface PreviewClickToEditOverlayProps {
 
 interface OverlayPresentation {
     target: PreviewTarget;
+    targetKey: string;
+    usedPillWidth: number;
     geometry: ComputedOverlayGeometry;
     label: string;
     mono: string;
     icon: LucideIcon;
     isBlockBox: boolean;
     resolvedBlock: ResolvedPreviewBlock | null;
+}
+
+function overlayTargetKey(
+    target: PreviewTarget,
+    variant: 'selected' | 'hover',
+    label: string,
+    hasActions: boolean,
+): string {
+    const idPart =
+        target.kind === 'block' ? `block:${target.blockId}` : `field:${target.fieldPath}`;
+    return `${variant}:${idPart}:${label}:${hasActions ? 'actions' : 'plain'}`;
 }
 
 /**
@@ -261,7 +276,8 @@ interface OverlayPresentation {
 export function PreviewClickToEditOverlay({
     iframeRef,
     enabled,
-    iframeRevision,
+    iframeLoadRevision,
+    morphRevision = 0,
     blueprint,
     data,
     selectedTarget,
@@ -303,6 +319,10 @@ export function PreviewClickToEditOverlay({
 
     const selectedPillRef = React.useRef<HTMLDivElement | null>(null);
     const hoverPillRef = React.useRef<HTMLDivElement | null>(null);
+    const measuredPillWidthsRef = React.useRef<{
+        selected?: { key: string; width: number };
+        hover?: { key: string; width: number };
+    }>({});
     const lastScrolledKeyRef = React.useRef<string | null>(null);
 
     const buildPresentation = React.useCallback(
@@ -367,11 +387,13 @@ export function PreviewClickToEditOverlay({
             }
 
             const isBox = isBoxLikeElement(el, target, win);
-            const hasActions = variant === 'selected' && target.kind === 'block';
+            const hasActions = variant === 'selected' && target.kind === 'block' && Boolean(resolvedBlock);
+            const targetKey = overlayTargetKey(target, variant, label, hasActions);
+            const cachedMeasurement = measuredPillWidthsRef.current[variant];
             const measuredWidth =
-                variant === 'selected'
-                    ? selectedPillRef.current?.offsetWidth
-                    : hoverPillRef.current?.offsetWidth;
+                cachedMeasurement && cachedMeasurement.key === targetKey
+                    ? cachedMeasurement.width
+                    : undefined;
             const pillWidth =
                 measuredWidth && measuredWidth > 0
                     ? measuredWidth
@@ -401,6 +423,8 @@ export function PreviewClickToEditOverlay({
 
             return {
                 target,
+                targetKey,
+                usedPillWidth: pillWidth,
                 geometry,
                 label,
                 mono,
@@ -531,11 +555,25 @@ export function PreviewClickToEditOverlay({
         };
 
         const onClickCapture = (event: MouseEvent) => {
-            // Only intercept primary unmodified clicks so Cmd+Click can still behave normally outside markers.
+            // Allow modified or non-primary clicks (e.g. Cmd/Ctrl+Click to open in new tab) to behave natively.
+            if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+                return;
+            }
+
             const match = resolveEventElement(event.target);
             if (!match) {
                 if (selectedTargetRef.current !== null) {
                     onSelectTargetRef.current?.(null);
+                }
+                // While Click to edit is ON, also block accidental navigation on unannotated `<a href>`
+                // links (e.g. site header nav) so the preview iframe never leaves `/cp/preview/{token}`.
+                const targetNode = event.target as Node | null;
+                const el =
+                    targetNode && targetNode.nodeType === 1
+                        ? (targetNode as Element)
+                        : targetNode?.parentElement ?? null;
+                if (el?.closest?.('a[href]')) {
+                    event.preventDefault();
                 }
                 return;
             }
@@ -600,9 +638,6 @@ export function PreviewClickToEditOverlay({
             }
         }
 
-        // Initial synchronous geometry + marker count sync.
-        refreshGeometryAndMarkers();
-
         return () => {
             if (rafId !== null) {
                 window.cancelAnimationFrame(rafId);
@@ -617,12 +652,73 @@ export function PreviewClickToEditOverlay({
             mutationObserver?.disconnect();
             resizeObserver?.disconnect();
         };
-    }, [enabled, iframeRef, iframeRevision, refreshGeometryAndMarkers]);
+    }, [enabled, iframeRef, iframeLoadRevision, refreshGeometryAndMarkers]);
 
-    // Recompute overlays whenever selected target, hovered target, Blueprint, or form data updates.
+    // Recompute overlays whenever selected/hovered target, Blueprint, form data, or Idiomorph revision updates
+    // without tearing down iframe listeners or resetting pointer cursor.
     React.useEffect(() => {
         refreshGeometryAndMarkers();
-    }, [blueprint, data, hoveredTarget, iframeRevision, refreshGeometryAndMarkers, selectedTarget]);
+    }, [
+        blueprint,
+        data,
+        enabled,
+        hoveredTarget,
+        iframeLoadRevision,
+        morphRevision,
+        refreshGeometryAndMarkers,
+        selectedTarget,
+    ]);
+
+    // Post-paint refinement: once a newly mounted pill is measured in the DOM, re-solve geometry once
+    // if its real rendered width differs meaningfully from the initial estimate.
+    React.useLayoutEffect(() => {
+        if (!enabled) return;
+        let needsRefresh = false;
+
+        if (selectedOverlay && selectedPillRef.current) {
+            const actualWidth = selectedPillRef.current.offsetWidth;
+            if (actualWidth > 0) {
+                const prev = measuredPillWidthsRef.current.selected;
+                if (
+                    !prev ||
+                    prev.key !== selectedOverlay.targetKey ||
+                    Math.abs(prev.width - actualWidth) > 2
+                ) {
+                    measuredPillWidthsRef.current.selected = {
+                        key: selectedOverlay.targetKey,
+                        width: actualWidth,
+                    };
+                    if (Math.abs(selectedOverlay.usedPillWidth - actualWidth) > 2) {
+                        needsRefresh = true;
+                    }
+                }
+            }
+        }
+
+        if (hoverOverlay && hoverPillRef.current) {
+            const actualWidth = hoverPillRef.current.offsetWidth;
+            if (actualWidth > 0) {
+                const prev = measuredPillWidthsRef.current.hover;
+                if (
+                    !prev ||
+                    prev.key !== hoverOverlay.targetKey ||
+                    Math.abs(prev.width - actualWidth) > 2
+                ) {
+                    measuredPillWidthsRef.current.hover = {
+                        key: hoverOverlay.targetKey,
+                        width: actualWidth,
+                    };
+                    if (Math.abs(hoverOverlay.usedPillWidth - actualWidth) > 2) {
+                        needsRefresh = true;
+                    }
+                }
+            }
+        }
+
+        if (needsRefresh) {
+            refreshGeometryAndMarkers();
+        }
+    }, [enabled, hoverOverlay, refreshGeometryAndMarkers, selectedOverlay]);
 
     // Smoothly scroll out-of-view preview target into view on Editor -> Preview focus sync
     // without fighting manual scrolling when already visible.

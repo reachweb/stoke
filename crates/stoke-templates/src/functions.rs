@@ -1387,38 +1387,92 @@ fn parse_opening_tag_name(html: &str, lt_pos: usize) -> Option<(&str, usize)> {
     Some((&html[name_start..name_end], name_end))
 }
 
-/// Finds the closing `>` of an HTML tag respecting single- and double-quoted attribute values.
+/// Finds the closing `>` of an HTML tag respecting single-/double-quoted and unquoted attribute
+/// values so a trailing `/` inside an unquoted value (e.g. `<a href=https://example.com/>`) is
+/// never misclassified as a self-closing tag slash.
 /// Returns `(gt_pos, self_closing_slash_pos)`.
 fn find_tag_end(bytes: &[u8], start: usize) -> Option<(usize, Option<usize>)> {
+    #[derive(Clone, Copy)]
+    enum AttrState {
+        TagSpace,
+        AttrName,
+        AfterAttrName,
+        BeforeAttrValue,
+        QuotedValue(u8),
+        UnquotedValue,
+    }
+
     let mut i = start;
-    let mut in_quote: Option<u8> = None;
-    let mut last_non_ws: Option<(usize, u8)> = None;
+    let mut state = AttrState::TagSpace;
+    let mut standalone_slash: Option<usize> = None;
 
     while i < bytes.len() {
         let b = bytes[i];
-        if let Some(q) = in_quote {
-            if b == q {
-                in_quote = None;
-                last_non_ws = Some((i, b));
-            }
-        } else {
-            match b {
-                b'"' | b'\'' => {
-                    in_quote = Some(b);
-                    last_non_ws = Some((i, b));
+        match state {
+            AttrState::TagSpace => match b {
+                b'>' => return Some((i, standalone_slash)),
+                b'/' => {
+                    standalone_slash = Some(i);
                 }
-                b'>' => {
-                    let slash_pos = match last_non_ws {
-                        Some((pos, b'/')) => Some(pos),
-                        _ => None,
-                    };
-                    return Some((i, slash_pos));
+                _ if b.is_ascii_whitespace() => {}
+                _ => {
+                    standalone_slash = None;
+                    state = AttrState::AttrName;
                 }
-                _ if !b.is_ascii_whitespace() => {
-                    last_non_ws = Some((i, b));
+            },
+            AttrState::AttrName => match b {
+                b'>' => return Some((i, None)),
+                b'=' => {
+                    standalone_slash = None;
+                    state = AttrState::BeforeAttrValue;
+                }
+                b'/' => {
+                    standalone_slash = Some(i);
+                    state = AttrState::TagSpace;
+                }
+                _ if b.is_ascii_whitespace() => {
+                    state = AttrState::AfterAttrName;
                 }
                 _ => {}
+            },
+            AttrState::AfterAttrName => match b {
+                b'>' => return Some((i, None)),
+                b'=' => {
+                    standalone_slash = None;
+                    state = AttrState::BeforeAttrValue;
+                }
+                b'/' => {
+                    standalone_slash = Some(i);
+                    state = AttrState::TagSpace;
+                }
+                _ if b.is_ascii_whitespace() => {}
+                _ => {
+                    standalone_slash = None;
+                    state = AttrState::AttrName;
+                }
+            },
+            AttrState::BeforeAttrValue => match b {
+                b'>' => return Some((i, None)),
+                b'"' | b'\'' => {
+                    state = AttrState::QuotedValue(b);
+                }
+                _ if b.is_ascii_whitespace() => {}
+                _ => {
+                    state = AttrState::UnquotedValue;
+                }
+            },
+            AttrState::QuotedValue(q) => {
+                if b == q {
+                    state = AttrState::TagSpace;
+                }
             }
+            AttrState::UnquotedValue => match b {
+                b'>' => return Some((i, None)),
+                _ if b.is_ascii_whitespace() => {
+                    state = AttrState::TagSpace;
+                }
+                _ => {}
+            },
         }
         i += 1;
     }
@@ -2511,8 +2565,30 @@ GLOB:{{ g.tagline }}/{{ g.copyright }}
             "expected outer nested block marker: {preview_html}"
         );
         assert!(
-            preview_html.contains(r#"data-stoke-block="blk_inner" data-stoke-block-type="callout""#),
-            "expected inner nested block marker: {preview_html}"
+            preview_html.contains(r#"<aside class="note" data-cond="a > b" data-stoke-block="blk_inner" data-stoke-block-type="callout">"#),
+            "expected inner nested block marker without misleading field attr: {preview_html}"
+        );
+
+        // Unquoted HTML5 attribute ending in `/` must NOT be split as a self-closing slash.
+        let unquoted_link = super::inject_block_markers_into_html(
+            "<a href=https://example.com/>Read more</a>",
+            "blk_link_1",
+            r#"data-stoke-block="blk_link_1" data-stoke-block-type="cta""#,
+        );
+        assert_eq!(
+            unquoted_link,
+            r#"<a href=https://example.com/ data-stoke-block="blk_link_1" data-stoke-block-type="cta">Read more</a>"#
+        );
+
+        // True self-closing tags still inject cleanly before `/>`.
+        let self_closing = super::inject_block_markers_into_html(
+            r#"<img src="/hero.jpg" />"#,
+            "blk_img_1",
+            r#"data-stoke-block="blk_img_1" data-stoke-block-type="image""#,
+        );
+        assert_eq!(
+            self_closing,
+            r#"<img src="/hero.jpg" data-stoke-block="blk_img_1" data-stoke-block-type="image" />"#
         );
     }
 

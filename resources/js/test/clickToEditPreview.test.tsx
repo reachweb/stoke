@@ -953,6 +953,7 @@ describe('v0.2 Entries/Edit Click-to-Edit Sync, Details Sheet & Block Quick Acti
 
         const detailsSheet = await screen.findByTestId('split-preview-details-sheet');
         expect(detailsSheet).toHaveAttribute('role', 'dialog');
+        expect(detailsSheet).toHaveAttribute('aria-modal', 'false');
         expect(within(detailsSheet).getByText('Details')).toBeInTheDocument();
         expect(within(detailsSheet).getByText('Esc')).toBeInTheDocument();
         expect(within(detailsSheet).getByText('Hugo Martin')).toBeInTheDocument();
@@ -970,7 +971,15 @@ describe('v0.2 Entries/Edit Click-to-Edit Sync, Details Sheet & Block Quick Acti
             detailsSheet.querySelector('[data-field-path="data.author"]'),
         ).toHaveAttribute('data-preview-linked', 'true');
 
-        // Pressing Esc closes the floating Details sheet cleanly
+        // Pressing Esc while an alertdialog is open must NOT close the underlying Details sheet
+        const fakeAlertDialog = document.createElement('div');
+        fakeAlertDialog.setAttribute('role', 'alertdialog');
+        document.body.appendChild(fakeAlertDialog);
+        fireEvent.keyDown(window, { key: 'Escape' });
+        expect(screen.getByTestId('split-preview-details-sheet')).toBeInTheDocument();
+        document.body.removeChild(fakeAlertDialog);
+
+        // Pressing Esc once the alertdialog is gone closes the floating Details sheet cleanly
         fireEvent.keyDown(window, { key: 'Escape' });
         await waitFor(() => {
             expect(screen.queryByTestId('split-preview-details-sheet')).not.toBeInTheDocument();
@@ -1004,5 +1013,118 @@ describe('v0.2 Entries/Edit Click-to-Edit Sync, Details Sheet & Block Quick Acti
             expect(selectedPill).toHaveTextContent('Title');
             expect(selectedPill).toHaveTextContent('title');
         });
+    });
+
+    it('keeps iframe listeners attached across morphs, guards unannotated links, and reports clipboard failures honestly', async () => {
+        const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+            const url = String(input);
+            if (url.endsWith('/cp/preview/session')) {
+                return new Response(JSON.stringify(makePreviewSession()), {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                });
+            }
+            if (init?.method === 'POST') {
+                return new Response(
+                    JSON.stringify(makePreviewSession({ version: 2, lastGoodVersion: 2 })),
+                    {
+                        status: 200,
+                        headers: { 'Content-Type': 'application/json' },
+                    },
+                );
+            }
+            return new Response(
+                '<!doctype html><html><body><nav><a href="/articles">Articles</a></nav><h1 data-stoke-field="title">Updated</h1></body></html>',
+                {
+                    status: 200,
+                    headers: { 'Content-Type': 'text/html' },
+                },
+            );
+        });
+
+        const onSelectTarget = vi.fn();
+        render(
+            <TooltipProvider>
+                <LivePreviewPane
+                    collection="articles"
+                    entryId="01JART00000000000000000001"
+                    site="default"
+                    blueprint="collections/articles/article"
+                    blueprintDef={SAMPLE_BLUEPRINT}
+                    slug="field-types-every-day"
+                    status="draft"
+                    publishedAt="2026-12-15T09:00:00Z"
+                    originId={null}
+                    data={{ title: 'Field types we use every day' }}
+                    bodyMarkdown=""
+                    isDirty={false}
+                    fallbackUri="/articles/field-types-every-day"
+                    fetchImpl={fetchMock as unknown as typeof fetch}
+                    realtimeStatusOverride="connected"
+                    onSelectTarget={onSelectTarget}
+                />
+            </TooltipProvider>,
+        );
+
+        const iframe = (await screen.findByTitle('Live preview')) as HTMLIFrameElement;
+        const doc = attachPreviewIframeDocument(
+            iframe,
+            '<!doctype html><html><body><nav><a id="nav-link" href="/articles">Articles</a></nav><h1 data-stoke-field="title">Field types</h1></body></html>',
+            {
+                'h1[data-stoke-field="title"]': { left: 48, top: 72, width: 320, height: 42 },
+            },
+        );
+
+        // Spy on iframe document listener registration: an in-place Idiomorph morph must NOT tear down listeners!
+        const addSpy = vi.spyOn(doc, 'addEventListener');
+        const removeSpy = vi.spyOn(doc, 'removeEventListener');
+
+        fireEvent.click(screen.getByRole('button', { name: 'Refresh preview' }));
+        await waitFor(() => {
+            expect(doc.querySelector('h1')?.textContent).toBe('Updated');
+        });
+        expect(addSpy).not.toHaveBeenCalled();
+        expect(removeSpy).not.toHaveBeenCalled();
+
+        // Unannotated link click is prevented while Click to edit is ON, whereas Cmd+Click passes through.
+        const navLink = doc.querySelector('nav a')!;
+        const normalClick = new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 });
+        act(() => {
+            navLink.dispatchEvent(normalClick);
+        });
+        expect(normalClick.defaultPrevented).toBe(true);
+
+        const cmdClick = new MouseEvent('click', {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            metaKey: true,
+        });
+        act(() => {
+            navLink.dispatchEvent(cmdClick);
+        });
+        expect(cmdClick.defaultPrevented).toBe(false);
+
+        // Verify empty-markers Copy helper falls back honestly when navigator.clipboard is unavailable.
+        const origClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+        const origExecCommand = document.execCommand;
+        Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+        document.execCommand = vi.fn(() => false);
+        try {
+            attachPreviewIframeDocument(iframe, '<article><h1>No markers</h1></article>', {});
+            const copyBtn = await screen.findByRole('button', { name: 'Copy helper' });
+            fireEvent.click(copyBtn);
+            await waitFor(() => {
+                expect(mockToastError).toHaveBeenCalledWith('Could not copy template helper.');
+            });
+            expect(mockToast).not.toHaveBeenCalledWith(
+                expect.stringContaining("Copied {{ stoke_field('title') }}"),
+            );
+        } finally {
+            document.execCommand = origExecCommand;
+            if (origClipboard) {
+                Object.defineProperty(navigator, 'clipboard', origClipboard);
+            }
+        }
     });
 });

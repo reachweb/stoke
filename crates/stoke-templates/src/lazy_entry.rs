@@ -462,13 +462,12 @@ impl LazyEntry {
                 }
                 FieldType::Aesop => {
                     if let FieldValue::Aesop(nodes) = value {
-                        return self.hydrate_aesop(nodes, field_path.or(Some(def.handle.as_str())));
+                        return self.hydrate_aesop(nodes, field_path);
                     }
                 }
                 FieldType::Replicator => {
                     if let FieldValue::Replicator(blocks) = value {
-                        return self
-                            .hydrate_replicator(blocks, field_path.or(Some(def.handle.as_str())));
+                        return self.hydrate_replicator(blocks, field_path);
                     }
                 }
                 FieldType::Entries => {
@@ -520,11 +519,7 @@ impl LazyEntry {
                 FieldType::Group => {
                     if let FieldValue::Map(map) = value {
                         let child_defs = extract_group_field_defs(def);
-                        return self.hydrate_map_with_defs(
-                            map,
-                            &child_defs,
-                            field_path.or(Some(def.handle.as_str())),
-                        );
+                        return self.hydrate_map_with_defs(map, &child_defs, field_path);
                     }
                 }
                 _ => {}
@@ -664,12 +659,7 @@ impl LazyEntry {
             if let Some(raw_val) = map.get(&def.handle) {
                 handled.insert(def.handle.as_str());
                 let child_path = parent_path.map(|p| format!("{p}.{}", def.handle));
-                let val = self.hydrate_field_value(
-                    raw_val,
-                    Some(def),
-                    child_path.as_deref().or(Some(def.handle.as_str())),
-                    false,
-                );
+                let val = self.hydrate_field_value(raw_val, Some(def), child_path.as_deref(), false);
                 pairs.push((def.handle.clone(), val));
             }
         }
