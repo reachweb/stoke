@@ -27,7 +27,7 @@ use crate::models::{AuditLog, EntrySchedule};
 use crate::state::AppState;
 
 /// Deterministic completion outcome recorded by [`ScheduledPublishWorkflow`].
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, laravel::Enum)]
 #[serde(rename_all = "snake_case")]
 pub enum ScheduledPublishOutcome {
     /// Entry matched the active `schedule_nonce` and was atomically published.

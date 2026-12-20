@@ -38,9 +38,13 @@ FROM rust:${RUST_VERSION} AS rust-builder
 
 WORKDIR /app
 
-# Install nasm in builder stage only so `ravif` SIMD assembly builds on x86_64 Linux.
+# Install build-only native toolchains in the builder stage (excluded from runtime images):
+# - `nasm` for `ravif` x86_64 SIMD assembly.
+# - `cmake` (alongside the base image's GCC/C toolchain) so `aws-lc-rs` / `aws-lc-sys` builds
+#   cleanly both via its default `cc` path and whenever it falls back to CMake (e.g. `NO_ASM` or
+#   non-pregenerated targets).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends nasm \
+    && apt-get install -y --no-install-recommends nasm cmake \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy workspace manifests, build script, source crates, embedded migrations, brand favicon,

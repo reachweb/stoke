@@ -523,7 +523,7 @@ Third duplicate heading.
 <iframe src="https://evil.example"></iframe>
 <object data="evil.swf"></object>
 <embed src="evil.swf">
-[Safe Link](https://stoke.dev/docs)
+[Safe Link](https://stoke.rs/docs)
 "#;
 
         let rendered = render_markdown(malicious);
@@ -537,7 +537,7 @@ Third duplicate heading.
         assert!(!lower.contains("<iframe"));
         assert!(!lower.contains("<object"));
         assert!(!lower.contains("<embed"));
-        assert!(rendered.html.contains("https://stoke.dev/docs"));
+        assert!(rendered.html.contains("https://stoke.rs/docs"));
         assert!(rendered.html.contains("<h1 id=\"safe-heading\">Safe Heading</h1>"));
         assert!(!rendered.plain_text.contains("alert('xss')"));
     }
@@ -566,7 +566,7 @@ Third duplicate heading.
                         { "type": "text", "text": " " },
                         {
                             "type": "text",
-                            "marks": [{ "type": "link", "attrs": { "href": "https://stoke.dev" } }],
+                            "marks": [{ "type": "link", "attrs": { "href": "https://stoke.rs" } }],
                             "text": "good link"
                         }
                     ]
@@ -589,7 +589,7 @@ Third duplicate heading.
         let html = render_prose_node_to_html(&doc);
         assert!(html.contains("<h2>Rich Prose &lt;escaped&gt;</h2>"));
         assert!(html.contains("<strong>Stoke</strong>"));
-        assert!(html.contains("https://stoke.dev"));
+        assert!(html.contains("https://stoke.rs"));
         assert!(!html.to_ascii_lowercase().contains("javascript:"));
         assert!(html.contains("<ul><li><p>Item 1</p></li></ul>"));
     }
@@ -646,7 +646,7 @@ Third duplicate heading.
                             "type": "text",
                             "marks": [{
                                 "type": "link",
-                                "attrs": { "href": "https://stoke.dev/external", "target": "_blank" }
+                                "attrs": { "href": "https://stoke.rs/external", "target": "_blank" }
                             }],
                             "text": "External"
                         }

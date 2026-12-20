@@ -13,7 +13,7 @@ Stoke depends on `laravel-rust = "0.4.0"` with the following Cargo features enab
 
 - `inertia` — Inertia.js v3 integration (`laravel::inertia`)
 - `minijinja` — Built-in MiniJinja view engine (`laravel::view`, used exclusively for `resources/views/app.html` and transactional mail; CMS public templates use a separate CMS-owned `Arc<RwLock<minijinja::Environment<'static>>>` in `crates/stoke-templates`)
-- `database-sqlite` / `database-postgres` — Native `rusqlite` (`0.43`) and `tokio-postgres` (`0.7`) drivers (`laravel::db`, `laravel::model`, SQL workflow store `laravel::workflow::tables!()`, SQLite `BEGIN IMMEDIATE` writable transactions; `libsqlite3-sys 0.40.0` unifies cleanly with `stoke-core`'s SQLite FTS5 search index)
+- `database-sqlite` / `database-postgres` — Native `rusqlite` (`0.43`) and `tokio-postgres` (`0.7`) drivers (`laravel::db`, `laravel::model`, SQL workflow store `laravel::workflow::tables!()`, SQLite `BEGIN IMMEDIATE` writable transactions; `stoke-core`'s SQLite FTS5 search index uses the same bundled `rusqlite 0.43` directly with zero `sqlx` dependency in the workspace)
 - `reverb` — Local development WebSocket server (`reverb:start`)
 - `s3` — S3-compatible storage backend (`S3Disk`)
 
@@ -81,7 +81,7 @@ Stoke depends on `laravel-rust = "0.4.0"` with the following Cargo features enab
 
 | Symbol | Contract |
 | :--- | :--- |
-| `WorkflowRunStatus` | Stoke-owned `#[serde(rename_all = "snake_case")]` enum (`Pending`, `Running`, `Waiting`, `Completed`, `Failed`, `Cancelled`, `Unknown`) with `is_terminal()`, `to_laravel_status()`, `as_str()`, and `From<laravel::workflow::Status>` mapped via `status.as_str()`. |
+| `WorkflowRunStatus` | Stoke-owned `#[derive(laravel::Enum)]` / `#[serde(rename_all = "snake_case")]` enum (`Pending`, `Running`, `Waiting`, `Completed`, `Failed`, `Cancelled`, `Unknown`) with `VARIANTS`, `is_terminal()`, `to_laravel_status()`, `as_str()`, and `From<laravel::workflow::Status>` mapped via `status.as_str()`. |
 | `WorkflowRunFilter` | Stoke-owned builder filter (`workflow`, `status`, `attributes`, `limit`) passed to `WorkflowController::list_runs`. |
 | `WorkflowRunSummary` | Stoke-owned serializable summary DTO (`id`, `workflow`, `status`, `attributes`, `wake_at`, `created_at`, `finished_at` in `chrono::DateTime<Utc>`) converted from `laravel::workflow::RunSummary`. |
 | `chrono_to_jiff(DateTime<Utc>) -> laravel::Result<Timestamp>` | Lossless `i128` epoch-nanosecond conversion from `chrono::DateTime<Utc>` to `laravel::time::Timestamp` (handles pre-1970 timestamps and full subsecond precision). |

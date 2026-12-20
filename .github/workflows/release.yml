@@ -419,6 +419,7 @@ jobs:
 
             docker buildx imagetools create \
               --annotation "index:org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+              --annotation "index:org.opencontainers.image.url=https://stoke.rs" \
               --annotation "index:org.opencontainers.image.version=${VERSION}" \
               --annotation "index:org.opencontainers.image.licenses=MIT" \
               "${tag_args[@]}" \

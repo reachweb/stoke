@@ -904,10 +904,10 @@ mod tests {
         assert_eq!(
             env.render_str(
                 "{{ '/articles/hello' | absolute_url }}",
-                context! { site => context! { url => "https://stoke.dev/" } },
+                context! { site => context! { url => "https://stoke.rs/" } },
             )
             .unwrap(),
-            "https:&#x2f;&#x2f;stoke.dev&#x2f;articles&#x2f;hello"
+            "https:&#x2f;&#x2f;stoke.rs&#x2f;articles&#x2f;hello"
         );
 
         assert_eq!(
@@ -921,7 +921,7 @@ mod tests {
 
         assert_eq!(
             env.render_str(
-                "{{ 'https://cdn.example.com/a.png' | absolute_url('https://stoke.dev') }}",
+                "{{ 'https://cdn.example.com/a.png' | absolute_url('https://stoke.rs') }}",
                 context! {},
             )
             .unwrap(),
@@ -1000,15 +1000,15 @@ mod tests {
 
         // absolute_url handles uppercase schemes, mailto/tel, and rejects protocol-relative + javascript:.
         assert_eq!(
-            env.render_str("{{ 'HTTPS://CDN.EXAMPLE/a.png' | absolute_url('https://stoke.dev') }}", context! {}).unwrap(),
+            env.render_str("{{ 'HTTPS://CDN.EXAMPLE/a.png' | absolute_url('https://stoke.rs') }}", context! {}).unwrap(),
             "HTTPS:&#x2f;&#x2f;CDN.EXAMPLE&#x2f;a.png"
         );
         assert_eq!(
-            env.render_str("{{ 'mailto:hi@stoke.dev' | absolute_url('https://stoke.dev') }}", context! {}).unwrap(),
-            "mailto:hi@stoke.dev"
+            env.render_str("{{ 'mailto:hi@stoke.rs' | absolute_url('https://stoke.rs') }}", context! {}).unwrap(),
+            "mailto:hi@stoke.rs"
         );
         assert_eq!(
-            env.render_str("{{ '//evil.example/x' | absolute_url('https://stoke.dev') }}", context! {}).unwrap(),
+            env.render_str("{{ '//evil.example/x' | absolute_url('https://stoke.rs') }}", context! {}).unwrap(),
             ""
         );
         assert_eq!(

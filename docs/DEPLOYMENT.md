@@ -63,6 +63,8 @@ sudo install -m 755 -o stoke -g stoke "stoke-${VERSION}-${TARGET}/stoke" /srv/st
 
 ### Option B: Build Release Artifacts from Source
 
+Prerequisites: Rust `1.99+` (Edition `2024`), Node.js `22+` (for compiling the embedded Control Panel bundle), a C compiler toolchain (`gcc`/`clang` for bundled `rusqlite`/SQLite and `aws-lc-rs`), `nasm` (on `x86_64` Linux for `ravif` SIMD assembly), and `cmake` (if `aws-lc-rs` falls back to its CMake builder, e.g. under `AWS_LC_SYS_NO_ASM=1` or custom targets).
+
 ```bash
 # Build Control Panel assets first so `build.rs` embeds `public/vendor/stoke-cp/` into `stoke`
 npm ci && npm run build
@@ -281,6 +283,8 @@ docker run -d --name stoke --restart unless-stopped --env-file .env \
 To use the prebuilt GHCR image with `docker-compose.yml` instead of building locally, replace `image: stoke-cms:local` (or add a `docker-compose.override.yml`) pointing at `ghcr.io/reachweb/stoke:0.1.0` and run `docker compose up -d`.
 
 ### Multi-Stage Image Targets (`Dockerfile`)
+
+The ephemeral `rust-builder` stage (`rust:1.99-bookworm`) installs `nasm` (for `ravif` x86_64 SIMD) and `cmake` alongside the base C toolchain so `aws-lc-rs` (TLS/post-quantum crypto, with `OPENSSL_SMALL` under `opt-level=s`) and bundled SQLite (`rusqlite`) build cleanly for both `linux/amd64` and `linux/arm64` without leaking any build tools into the runtime images.
 
 - **`runtime` (default, `debian:bookworm-slim`)**: Runs as non-root `stoke` (UID `10001`), includes `ca-certificates` and `curl` for built-in `/up` `HEALTHCHECK`. Pass `--build-arg INCLUDE_GIT=true` only if you need in-CP Git commits (`git.enabled: true`); note that installing `git` adds roughly 35–40 MB to the runtime image.
 - **`runtime-distroless` (`gcr.io/distroless/cc-debian12:nonroot`)**: Runs as UID `65532` with zero shell or package manager, built with `LTO=thin`, `opt-level=s`, and stripped symbols to keep the single-binary + `public/vendor/stoke-cp/` + distroless runtime image compact (typically ~45–60 MB depending on architecture, bundling SQLite, PostgreSQL, S3, SIMD WebP/AVIF, `gix`, and `rmcp`). Pair with orchestrator HTTP health probes against `GET /up`.

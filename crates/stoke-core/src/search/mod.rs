@@ -45,9 +45,13 @@ pub struct SearchHit {
 /// Errors emitted by [`SearchIndex`] backends.
 #[derive(Debug, thiserror::Error)]
 pub enum SearchError {
-    /// Underlying SQLx database error.
+    /// Underlying SQLite database error.
     #[error("search database error: {0}")]
-    Sqlx(#[from] sqlx::Error),
+    Sqlite(#[from] rusqlite::Error),
+
+    /// Search backend configuration, connection, or worker task error.
+    #[error("search backend error: {0}")]
+    Backend(String),
 
     /// Caller-supplied search query could not be processed.
     #[error("invalid search query: {0}")]

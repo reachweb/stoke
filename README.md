@@ -4,7 +4,7 @@
 [![Release](https://github.com/reachweb/stoke/actions/workflows/release.yml/badge.svg)](https://github.com/reachweb/stoke/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**Content as code. Editing as craft.**
+**Content as code. Editing as craft.** · [stoke.rs](https://stoke.rs)
 
 The flat-file CMS that agents and editors both understand — shipped as a single compiled Rust binary built on [`laravel-rust`](https://github.com/laravel/rust-framework) (`v0.4.0`, public beta).
 

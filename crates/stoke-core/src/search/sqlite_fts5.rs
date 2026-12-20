@@ -2,10 +2,11 @@
 //! transactional upserts, XSS-safe `<mark>` snippets, and reactive [`StoreEvent`] sync.
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use sqlx::sqlite::SqlitePoolOptions;
-use sqlx::{Row, SqlitePool};
+use rusqlite::{Connection, MAIN_DB, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use tokio::sync::broadcast;
 
 use crate::models::Entry;
@@ -15,6 +16,8 @@ use crate::search::{
     sanitize_search_tokens, sanitize_snippet_with_sentinels, strip_control_chars,
 };
 use crate::store::{ContentGraph, ContentStore, MAX_LINEAGE_HOPS, StoreEvent};
+
+const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5_000;
 
 /// Exact FTS5 virtual table DDL matching `database/migrations/2026_12_03_000006_create_content_fts5.rs`.
 const CREATE_CONTENT_FTS_SQL: &str = "CREATE VIRTUAL TABLE IF NOT EXISTS content_fts USING fts5(\
@@ -26,6 +29,13 @@ const CREATE_CONTENT_FTS_SQL: &str = "CREATE VIRTUAL TABLE IF NOT EXISTS content
     body_text, \
     tokenize='porter unicode61'\
 )";
+
+const DELETE_FTS_BY_ENTRY_SITE_SQL: &str =
+    "DELETE FROM content_fts WHERE entry_id = ?1 AND site = ?2";
+const DELETE_FTS_BY_ENTRY_SQL: &str = "DELETE FROM content_fts WHERE entry_id = ?1";
+const INSERT_FTS_SQL: &str = "INSERT INTO content_fts \
+    (entry_id, collection, site, title, slug, body_text) \
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
 
 /// Ranked FTS5 query using BM25 weights `(0.0, 0.0, 0.0, 10.0, 5.0, 1.0)` for
 /// `(entry_id, collection, site, title, slug, body_text)` and `\u{0002}`/`\u{0003}` sentinels.
@@ -39,81 +49,368 @@ WHERE content_fts MATCH ?1 \
 ORDER BY bm25(content_fts, 0.0, 0.0, 0.0, 10.0, 5.0, 1.0) ASC, entry_id ASC \
 LIMIT ?4";
 
-/// SQLite FTS5 implementation of [`SearchIndex`].
+#[derive(Debug, Clone)]
+struct IndexedDocument {
+    entry_id: String,
+    collection: String,
+    site: String,
+    title: String,
+    slug: String,
+    body_text: String,
+}
+
+impl IndexedDocument {
+    fn from_entry_parts(entry: &Entry, title: String, body_text: String) -> Self {
+        Self {
+            entry_id: entry.id.clone(),
+            collection: entry.collection.clone(),
+            site: entry.site.clone(),
+            title,
+            slug: strip_control_chars(&entry.slug),
+            body_text,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ParsedSqliteUrl {
+    path: Option<PathBuf>,
+    in_memory: bool,
+    read_only: bool,
+    create_if_missing: bool,
+    shared_cache: bool,
+    busy_timeout_ms: u64,
+}
+
+fn percent_decode_path(raw: &str) -> Result<String, SearchError> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(SearchError::Backend(format!(
+                    "invalid percent-encoding in SQLite URL path '{raw}'"
+                )));
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).map_err(|_| {
+                SearchError::Backend(format!(
+                    "invalid UTF-8 percent-encoding in SQLite URL path '{raw}'"
+                ))
+            })?;
+            let decoded = u8::from_str_radix(hex, 16).map_err(|_| {
+                SearchError::Backend(format!(
+                    "invalid hex escape '%{hex}' in SQLite URL path '{raw}'"
+                ))
+            })?;
+            if decoded == 0 {
+                return Err(SearchError::Backend(format!(
+                    "NUL byte is not allowed in SQLite URL path '{raw}'"
+                )));
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            if bytes[i] == 0 {
+                return Err(SearchError::Backend(format!(
+                    "NUL byte is not allowed in SQLite URL path '{raw}'"
+                )));
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| {
+        SearchError::Backend(format!(
+            "decoded SQLite URL path '{raw}' is not valid UTF-8"
+        ))
+    })
+}
+
+fn parse_sqlite_url(database_url: &str) -> Result<ParsedSqliteUrl, SearchError> {
+    let trimmed = database_url.trim();
+    if trimmed.is_empty() {
+        return Err(SearchError::Backend(
+            "SQLite database URL must not be empty".to_owned(),
+        ));
+    }
+
+    if trimmed == ":memory:" {
+        return Ok(ParsedSqliteUrl {
+            path: None,
+            in_memory: true,
+            read_only: false,
+            create_if_missing: true,
+            shared_cache: false,
+            busy_timeout_ms: DEFAULT_BUSY_TIMEOUT_MS,
+        });
+    }
+
+    let Some(rest) = trimmed.strip_prefix("sqlite:") else {
+        if trimmed.contains("://") {
+            return Err(SearchError::Backend(format!(
+                "unsupported database URL scheme for SQLite FTS5: '{trimmed}'"
+            )));
+        }
+        return Ok(ParsedSqliteUrl {
+            path: Some(PathBuf::from(trimmed)),
+            in_memory: false,
+            read_only: false,
+            create_if_missing: true,
+            shared_cache: false,
+            busy_timeout_ms: DEFAULT_BUSY_TIMEOUT_MS,
+        });
+    };
+
+    let (raw_path, query) = match rest.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (rest, None),
+    };
+    let path_part = raw_path.strip_prefix("//").unwrap_or(raw_path);
+
+    let mut parsed = if path_part.is_empty() || path_part == ":memory:" {
+        ParsedSqliteUrl {
+            path: None,
+            in_memory: true,
+            read_only: false,
+            create_if_missing: true,
+            shared_cache: false,
+            busy_timeout_ms: DEFAULT_BUSY_TIMEOUT_MS,
+        }
+    } else {
+        let decoded = percent_decode_path(path_part)?;
+        ParsedSqliteUrl {
+            path: Some(PathBuf::from(decoded)),
+            in_memory: false,
+            read_only: false,
+            create_if_missing: true,
+            shared_cache: false,
+            busy_timeout_ms: DEFAULT_BUSY_TIMEOUT_MS,
+        }
+    };
+
+    if let Some(query_str) = query {
+        for pair in query_str.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            match key {
+                "mode" => match value {
+                    "ro" => {
+                        parsed.read_only = true;
+                        parsed.create_if_missing = false;
+                        parsed.in_memory = false;
+                    }
+                    "rw" => {
+                        parsed.read_only = false;
+                        parsed.create_if_missing = false;
+                    }
+                    "rwc" => {
+                        parsed.read_only = false;
+                        parsed.create_if_missing = true;
+                    }
+                    "memory" => {
+                        parsed.in_memory = true;
+                        parsed.path = None;
+                        parsed.read_only = false;
+                    }
+                    other => {
+                        return Err(SearchError::Backend(format!(
+                            "unsupported SQLite URL mode '{other}'"
+                        )));
+                    }
+                },
+                "cache" => match value {
+                    "shared" => parsed.shared_cache = true,
+                    "private" => parsed.shared_cache = false,
+                    other => {
+                        return Err(SearchError::Backend(format!(
+                            "unsupported SQLite URL cache '{other}'"
+                        )));
+                    }
+                },
+                "busy_timeout" => {
+                    let ms = value.parse::<u64>().map_err(|_| {
+                        SearchError::Backend(format!(
+                            "invalid SQLite URL busy_timeout '{value}'"
+                        ))
+                    })?;
+                    parsed.busy_timeout_ms = ms;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if !parsed.in_memory && parsed.path.is_none() {
+        return Err(SearchError::Backend(format!(
+            "SQLite URL '{trimmed}' requires a filesystem path when mode is not memory"
+        )));
+    }
+
+    Ok(parsed)
+}
+
+fn open_parsed_connection(parsed: &ParsedSqliteUrl) -> Result<Connection, SearchError> {
+    let mut flags = if parsed.read_only {
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX
+    } else if parsed.create_if_missing {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX
+    };
+    flags |= if parsed.shared_cache {
+        OpenFlags::SQLITE_OPEN_SHARED_CACHE
+    } else {
+        OpenFlags::SQLITE_OPEN_PRIVATE_CACHE
+    };
+
+    let conn = if parsed.in_memory {
+        Connection::open_in_memory_with_flags(flags)?
+    } else {
+        let path = parsed.path.as_ref().ok_or_else(|| {
+            SearchError::Backend("missing SQLite database file path".to_owned())
+        })?;
+        Connection::open_with_flags(path, flags)?
+    };
+
+    conn.busy_timeout(Duration::from_millis(parsed.busy_timeout_ms))?;
+    if !parsed.in_memory && !parsed.read_only {
+        let _ = conn.execute_batch("PRAGMA journal_mode = WAL;");
+    }
+
+    ensure_schema_on_connection(&conn, parsed.read_only)?;
+    Ok(conn)
+}
+
+fn ensure_schema_on_connection(conn: &Connection, read_only: bool) -> Result<(), SearchError> {
+    if read_only {
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'content_fts'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(SearchError::Backend(
+                "SQLite FTS5 table 'content_fts' does not exist in read-only database".to_owned(),
+            ));
+        }
+        return Ok(());
+    }
+
+    conn.execute_batch(CREATE_CONTENT_FTS_SQL)?;
+    Ok(())
+}
+
+fn upsert_documents_in_tx(
+    conn: &mut Connection,
+    docs: &[IndexedDocument],
+) -> Result<(), SearchError> {
+    if docs.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    {
+        let mut delete_stmt = tx.prepare_cached(DELETE_FTS_BY_ENTRY_SITE_SQL)?;
+        let mut insert_stmt = tx.prepare_cached(INSERT_FTS_SQL)?;
+        for doc in docs {
+            delete_stmt.execute(params![&doc.entry_id, &doc.site])?;
+            insert_stmt.execute(params![
+                &doc.entry_id,
+                &doc.collection,
+                &doc.site,
+                &doc.title,
+                &doc.slug,
+                &doc.body_text
+            ])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// SQLite FTS5 implementation of [`SearchIndex`] backed directly by bundled `rusqlite`
+/// without requiring a booted web framework context.
 #[derive(Debug, Clone)]
 pub struct SqliteFts5Search {
-    pool: SqlitePool,
+    conn: Arc<Mutex<Connection>>,
 }
 
 impl SqliteFts5Search {
-    /// Connects to a SQLite database at `database_url` and ensures `content_fts` exists.
+    /// Connects to a SQLite database at `database_url` (supporting `sqlite://...`, `sqlite:...`,
+    /// `:memory:`, and filesystem paths) and ensures `content_fts` exists.
     pub async fn connect(database_url: &str) -> Result<Self, SearchError> {
-        let pool = SqlitePoolOptions::new().connect(database_url).await?;
-        Self::from_pool(pool).await
+        let parsed = parse_sqlite_url(database_url)?;
+        let conn = tokio::task::spawn_blocking(move || open_parsed_connection(&parsed))
+            .await
+            .map_err(|err| {
+                SearchError::Backend(format!("SQLite FTS5 connect task failed: {err}"))
+            })??;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
     }
 
     /// Creates an isolated in-memory SQLite FTS5 index backed by a single persistent connection.
     pub async fn in_memory() -> Result<Self, SearchError> {
-        let pool = SqlitePoolOptions::new()
-            .min_connections(1)
-            .max_connections(1)
-            .idle_timeout(None)
-            .max_lifetime(None)
-            .connect("sqlite::memory:")
-            .await?;
-        Self::from_pool(pool).await
+        let conn = tokio::task::spawn_blocking(|| {
+            let conn = Connection::open_in_memory()?;
+            conn.busy_timeout(Duration::from_millis(DEFAULT_BUSY_TIMEOUT_MS))?;
+            ensure_schema_on_connection(&conn, false)?;
+            Ok::<_, SearchError>(conn)
+        })
+        .await
+        .map_err(|err| {
+            SearchError::Backend(format!("SQLite FTS5 in-memory init task failed: {err}"))
+        })??;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
     }
 
-    /// Wraps an existing [`SqlitePool`] and ensures the `content_fts` virtual table exists.
-    pub async fn from_pool(pool: SqlitePool) -> Result<Self, SearchError> {
-        let instance = Self { pool };
-        instance.ensure_schema().await?;
-        Ok(instance)
+    /// Wraps an existing [`rusqlite::Connection`] and ensures the `content_fts` virtual table exists.
+    pub async fn from_connection(conn: Connection) -> Result<Self, SearchError> {
+        let conn = tokio::task::spawn_blocking(move || {
+            let read_only = conn.is_readonly(MAIN_DB).unwrap_or(false);
+            ensure_schema_on_connection(&conn, read_only)?;
+            Ok::<_, SearchError>(conn)
+        })
+        .await
+        .map_err(|err| {
+            SearchError::Backend(format!("SQLite FTS5 schema init task failed: {err}"))
+        })??;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
     }
 
-    /// Returns a reference to the underlying [`SqlitePool`].
-    #[must_use]
-    pub const fn pool(&self) -> &SqlitePool {
-        &self.pool
+    async fn run_blocking<T, F>(&self, op: F) -> Result<T, SearchError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, SearchError> + Send + 'static,
+    {
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let mut guard = conn.lock().map_err(|_| {
+                SearchError::Backend("SQLite FTS5 connection lock poisoned".to_owned())
+            })?;
+            op(&mut guard)
+        })
+        .await
+        .map_err(|err| SearchError::Backend(format!("SQLite FTS5 worker task failed: {err}")))?
     }
 
-    async fn ensure_schema(&self) -> Result<(), SearchError> {
-        sqlx::query(CREATE_CONTENT_FTS_SQL)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
-    async fn upsert_fts_row(
-        &self,
-        entry: &Entry,
-        title: &str,
-        body_text: &str,
-    ) -> Result<(), SearchError> {
-        let clean_slug = strip_control_chars(&entry.slug);
-        let mut tx = self.pool.begin().await?;
-
-        sqlx::query("DELETE FROM content_fts WHERE entry_id = ?1 AND site = ?2")
-            .bind(&entry.id)
-            .bind(&entry.site)
-            .execute(&mut *tx)
-            .await?;
-
-        sqlx::query(
-            "INSERT INTO content_fts (entry_id, collection, site, title, slug, body_text) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        )
-        .bind(&entry.id)
-        .bind(&entry.collection)
-        .bind(&entry.site)
-        .bind(title)
-        .bind(&clean_slug)
-        .bind(body_text)
-        .execute(&mut *tx)
-        .await?;
-
-        tx.commit().await?;
-        Ok(())
+    async fn upsert_documents(&self, docs: Vec<IndexedDocument>) -> Result<(), SearchError> {
+        if docs.is_empty() {
+            return Ok(());
+        }
+        self.run_blocking(move |conn| upsert_documents_in_tx(conn, &docs))
+            .await
     }
 
     /// Inserts or replaces a single entry's full-text document using multi-site field and body
@@ -124,15 +421,15 @@ impl SqliteFts5Search {
         graph: &ContentGraph,
     ) -> Result<(), SearchError> {
         let (title, body_text) = extract_searchable_entry_fields_in_graph(entry, graph);
-        self.upsert_fts_row(entry, &title, &body_text).await
+        let doc = IndexedDocument::from_entry_parts(entry, title, body_text);
+        self.upsert_documents(vec![doc]).await
     }
 
-    async fn reindex_descendants(
-        &self,
+    fn collect_descendant_documents(
         graph: &ContentGraph,
         ancestor_id: &str,
-    ) -> Result<(), SearchError> {
-        // Re-index any localized entries whose `origin_id` lineage includes `ancestor_id`.
+    ) -> Vec<IndexedDocument> {
+        // Collect any localized entries whose `origin_id` lineage includes `ancestor_id`.
         let mut descendant_ids: Vec<&String> = graph
             .entries_by_id
             .iter()
@@ -142,12 +439,27 @@ impl SqliteFts5Search {
             .map(|(id, _)| id)
             .collect();
         descendant_ids.sort();
+
+        let mut docs = Vec::with_capacity(descendant_ids.len());
         for desc_id in descendant_ids {
             if let Some(desc_entry) = graph.entry(desc_id) {
-                self.index_entry_in_graph(desc_entry, graph).await?;
+                let (title, body_text) =
+                    extract_searchable_entry_fields_in_graph(desc_entry, graph);
+                docs.push(IndexedDocument::from_entry_parts(
+                    desc_entry, title, body_text,
+                ));
             }
         }
-        Ok(())
+        docs
+    }
+
+    async fn reindex_descendants(
+        &self,
+        graph: &ContentGraph,
+        ancestor_id: &str,
+    ) -> Result<(), SearchError> {
+        let docs = Self::collect_descendant_documents(graph, ancestor_id);
+        self.upsert_documents(docs).await
     }
 
     /// Applies a single [`StoreEvent`] to the FTS5 index using the latest snapshot from `store`.
@@ -160,8 +472,13 @@ impl SqliteFts5Search {
             StoreEvent::EntryUpserted { entry_id, site, .. } => {
                 let graph = store.load();
                 if let Some(entry) = graph.entry(entry_id) {
-                    self.index_entry_in_graph(entry, &graph).await?;
-                    self.reindex_descendants(&graph, entry_id).await
+                    let (title, body_text) =
+                        extract_searchable_entry_fields_in_graph(entry, &graph);
+                    let mut docs = vec![IndexedDocument::from_entry_parts(
+                        entry, title, body_text,
+                    )];
+                    docs.extend(Self::collect_descendant_documents(&graph, entry_id));
+                    self.upsert_documents(docs).await
                 } else {
                     self.remove_entry(entry_id, Some(site)).await?;
                     self.reindex_descendants(&graph, entry_id).await
@@ -241,7 +558,8 @@ impl SearchIndex for SqliteFts5Search {
     fn index_entry<'a>(&'a self, entry: &'a Entry) -> BoxFuture<'a, Result<(), SearchError>> {
         Box::pin(async move {
             let (title, body_text) = extract_searchable_entry_fields(entry);
-            self.upsert_fts_row(entry, &title, &body_text).await
+            let doc = IndexedDocument::from_entry_parts(entry, title, body_text);
+            self.upsert_documents(vec![doc]).await
         })
     }
 
@@ -250,20 +568,20 @@ impl SearchIndex for SqliteFts5Search {
         entry_id: &'a str,
         site: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), SearchError>> {
+        let entry_id = entry_id.to_owned();
+        let site = site.map(str::to_owned);
         Box::pin(async move {
-            if let Some(site_handle) = site {
-                sqlx::query("DELETE FROM content_fts WHERE entry_id = ?1 AND site = ?2")
-                    .bind(entry_id)
-                    .bind(site_handle)
-                    .execute(&self.pool)
-                    .await?;
-            } else {
-                sqlx::query("DELETE FROM content_fts WHERE entry_id = ?1")
-                    .bind(entry_id)
-                    .execute(&self.pool)
-                    .await?;
-            }
-            Ok(())
+            self.run_blocking(move |conn| {
+                if let Some(site_handle) = site {
+                    let mut stmt = conn.prepare_cached(DELETE_FTS_BY_ENTRY_SITE_SQL)?;
+                    stmt.execute(params![&entry_id, &site_handle])?;
+                } else {
+                    let mut stmt = conn.prepare_cached(DELETE_FTS_BY_ENTRY_SQL)?;
+                    stmt.execute(params![&entry_id])?;
+                }
+                Ok(())
+            })
+            .await
         })
     }
 
@@ -275,32 +593,35 @@ impl SearchIndex for SqliteFts5Search {
             let mut entry_ids: Vec<&String> = graph.entries_by_id.keys().collect();
             entry_ids.sort();
 
-            let mut tx = self.pool.begin().await?;
-            sqlx::query("DELETE FROM content_fts")
-                .execute(&mut *tx)
-                .await?;
-
+            let mut docs = Vec::with_capacity(entry_ids.len());
             for id in entry_ids {
                 if let Some(entry) = graph.entries_by_id.get(id) {
-                    let (title, body_text) = extract_searchable_entry_fields_in_graph(entry, graph);
-                    let clean_slug = strip_control_chars(&entry.slug);
-                    sqlx::query(
-                        "INSERT INTO content_fts (entry_id, collection, site, title, slug, body_text) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    )
-                    .bind(&entry.id)
-                    .bind(&entry.collection)
-                    .bind(&entry.site)
-                    .bind(&title)
-                    .bind(&clean_slug)
-                    .bind(&body_text)
-                    .execute(&mut *tx)
-                    .await?;
+                    let (title, body_text) =
+                        extract_searchable_entry_fields_in_graph(entry, graph);
+                    docs.push(IndexedDocument::from_entry_parts(entry, title, body_text));
                 }
             }
 
-            tx.commit().await?;
-            Ok(())
+            self.run_blocking(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                {
+                    tx.execute("DELETE FROM content_fts", [])?;
+                    let mut insert_stmt = tx.prepare_cached(INSERT_FTS_SQL)?;
+                    for doc in &docs {
+                        insert_stmt.execute(params![
+                            &doc.entry_id,
+                            &doc.collection,
+                            &doc.site,
+                            &doc.title,
+                            &doc.slug,
+                            &doc.body_text
+                        ])?;
+                    }
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .await
         })
     }
 
@@ -311,12 +632,15 @@ impl SearchIndex for SqliteFts5Search {
         site: Option<&'a str>,
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<SearchHit>, SearchError>> {
+        let query = query.to_owned();
+        let collection = collection.map(str::to_owned);
+        let site = site.map(str::to_owned);
         Box::pin(async move {
             if limit == 0 {
                 return Ok(Vec::new());
             }
 
-            let tokens = sanitize_search_tokens(query);
+            let tokens = sanitize_search_tokens(&query);
             if tokens.is_empty() {
                 return Ok(Vec::new());
             }
@@ -324,32 +648,34 @@ impl SearchIndex for SqliteFts5Search {
             let match_expr = build_fts5_match_query(&tokens, true);
             let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
 
-            let rows = sqlx::query(SEARCH_FTS_SQL)
-                .bind(&match_expr)
-                .bind(collection)
-                .bind(site)
-                .bind(limit_i64)
-                .fetch_all(&self.pool)
-                .await?;
+            self.run_blocking(move |conn| {
+                let mut stmt = conn.prepare_cached(SEARCH_FTS_SQL)?;
+                let mut rows = stmt.query(params![&match_expr, &collection, &site, limit_i64])?;
+                let mut hits = Vec::new();
+                while let Some(row) = rows.next()? {
+                    let entry_id: String = row.get(0)?;
+                    let row_collection: String = row.get(1)?;
+                    let row_site: String = row.get(2)?;
+                    let title: String = row.get(3)?;
+                    let slug: String = row.get(4)?;
+                    let raw_snippet: String = row.get(5)?;
+                    let raw_score: f64 = row.get(6)?;
+                    let score = if raw_score == 0.0 { 0.0 } else { raw_score };
 
-            let mut hits = Vec::with_capacity(rows.len());
-            for row in rows {
-                let raw_snippet: String = row.try_get("raw_snippet")?;
-                let raw_score: f64 = row.try_get("score")?;
-                let score = if raw_score == 0.0 { 0.0 } else { raw_score };
+                    hits.push(SearchHit {
+                        entry_id,
+                        collection: row_collection,
+                        site: row_site,
+                        title,
+                        slug,
+                        snippet: sanitize_snippet_with_sentinels(&raw_snippet),
+                        score,
+                    });
+                }
 
-                hits.push(SearchHit {
-                    entry_id: row.try_get("entry_id")?,
-                    collection: row.try_get("collection")?,
-                    site: row.try_get("site")?,
-                    title: row.try_get("title")?,
-                    slug: row.try_get("slug")?,
-                    snippet: sanitize_snippet_with_sentinels(&raw_snippet),
-                    score,
-                });
-            }
-
-            Ok(hits)
+                Ok(hits)
+            })
+            .await
         })
     }
 }
@@ -436,12 +762,17 @@ mod tests {
         let search = SqliteFts5Search::in_memory().await.unwrap();
 
         // 1. Verify exact `content_fts` schema matches Phase 0 migration.
-        let ddl: String = sqlx::query_scalar(
-            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'content_fts'",
-        )
-        .fetch_one(search.pool())
-        .await
-        .unwrap();
+        let ddl: String = search
+            .run_blocking(|conn| {
+                let sql: String = conn.query_row(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'content_fts'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                Ok(sql)
+            })
+            .await
+            .unwrap();
         assert!(ddl.contains("entry_id UNINDEXED"));
         assert!(ddl.contains("collection UNINDEXED"));
         assert!(ddl.contains("site UNINDEXED"));
@@ -590,20 +921,32 @@ mod tests {
             "Fresh body copy.",
         );
         search.index_entry(&updated_title).await.unwrap();
-        let row_count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM content_fts WHERE entry_id = 'e-title'")
-                .fetch_one(search.pool())
-                .await
-                .unwrap();
+        let row_count: i64 = search
+            .run_blocking(|conn| {
+                let count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM content_fts WHERE entry_id = 'e-title'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                Ok(count)
+            })
+            .await
+            .unwrap();
         assert_eq!(row_count, 1);
 
         // Remove entry
         search.remove_entry("e-title", Some("en")).await.unwrap();
-        let after_del: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM content_fts WHERE entry_id = 'e-title'")
-                .fetch_one(search.pool())
-                .await
-                .unwrap();
+        let after_del: i64 = search
+            .run_blocking(|conn| {
+                let count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM content_fts WHERE entry_id = 'e-title'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                Ok(count)
+            })
+            .await
+            .unwrap();
         assert_eq!(after_del, 0);
     }
 
@@ -1123,5 +1466,71 @@ status: published
             .await
             .expect("sync listener should exit promptly once ContentStore is dropped");
         assert!(result.is_ok(), "sync listener should exit cleanly without panic");
+    }
+
+    #[tokio::test]
+    async fn connect_supports_memory_file_readonly_percent_encoded_and_rejects_invalid_urls() {
+        // 1. In-memory URL variants work identically.
+        for url in [":memory:", "sqlite::memory:", "sqlite://:memory:"] {
+            let mem = SqliteFts5Search::connect(url).await.unwrap();
+            let e = make_entry("e-mem", "articles", "en", "mem-slug", "Memory Entry", "Body text.");
+            mem.index_entry(&e).await.unwrap();
+            let hits = mem.search("Memory", None, None, 5).await.unwrap();
+            assert_eq!(hits.len(), 1, "expected match for {url}");
+        }
+
+        // 2. File-backed `sqlite://...` persists across reconnects, supports percent-encoded paths,
+        //    and supports `mode=ro` read-only queries.
+        let dir = TempDir::new().unwrap();
+        let spaced_dir = dir.path().join("fts dir");
+        fs::create_dir_all(&spaced_dir).unwrap();
+        let db_path = spaced_dir.join("search index.sqlite");
+        let encoded_path = db_path.to_string_lossy().replace(' ', "%20");
+        let rwc_url = format!("sqlite://{encoded_path}?mode=rwc&busy_timeout=2500");
+
+        let writer = SqliteFts5Search::connect(&rwc_url).await.unwrap();
+        let persisted = make_entry(
+            "e-file",
+            "articles",
+            "en",
+            "persisted-file",
+            "Persisted Rusqlite Index",
+            "Survives reconnect across handles.",
+        );
+        writer.index_entry(&persisted).await.unwrap();
+        drop(writer);
+
+        let ro_url = format!("sqlite://{encoded_path}?mode=ro");
+        let reader = SqliteFts5Search::connect(&ro_url).await.unwrap();
+        let hits = reader.search("Rusqlite", Some("articles"), Some("en"), 5).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].entry_id, "e-file");
+
+        // 3. `from_connection` wraps both writable and read-only rusqlite::Connections cleanly.
+        let raw_conn = Connection::open_in_memory().unwrap();
+        let wrapped = SqliteFts5Search::from_connection(raw_conn).await.unwrap();
+        wrapped.index_entry(&persisted).await.unwrap();
+        assert_eq!(wrapped.search("Persisted", None, None, 5).await.unwrap().len(), 1);
+
+        let ro_conn =
+            Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let ro_wrapped = SqliteFts5Search::from_connection(ro_conn).await.unwrap();
+        assert_eq!(ro_wrapped.search("Rusqlite", None, None, 5).await.unwrap().len(), 1);
+
+        // 4. Rejects unsupported schemes, empty URLs, NUL bytes, and invalid query options.
+        for bad_url in [
+            "",
+            "   ",
+            "postgres://user:pass@localhost/stoke",
+            "sqlite::memory:?mode=invalid",
+            "sqlite::memory:?cache=bogus",
+            "sqlite::memory:?busy_timeout=notanumber",
+            "sqlite:///tmp/test%ZZ.sqlite",
+            "sqlite:///tmp/null%00byte.sqlite",
+            "sqlite://?mode=ro",
+        ] {
+            let err = SqliteFts5Search::connect(bad_url).await;
+            assert!(err.is_err(), "expected error for invalid SQLite URL '{bad_url}'");
+        }
     }
 }

@@ -969,6 +969,25 @@ fn workflow_status_mapping_and_chrono_jiff_roundtrip() -> laravel::Result<()> {
     assert_eq!(WorkflowRunStatus::from(Status::Failed), WorkflowRunStatus::Failed);
     assert_eq!(WorkflowRunStatus::from(Status::Cancelled), WorkflowRunStatus::Cancelled);
 
+    assert_eq!(
+        <WorkflowRunStatus as laravel::Enum>::VARIANTS,
+        &[
+            WorkflowRunStatus::Pending,
+            WorkflowRunStatus::Running,
+            WorkflowRunStatus::Waiting,
+            WorkflowRunStatus::Completed,
+            WorkflowRunStatus::Failed,
+            WorkflowRunStatus::Cancelled,
+            WorkflowRunStatus::Unknown,
+        ]
+    );
+    for &variant in <WorkflowRunStatus as laravel::Enum>::VARIANTS {
+        let json = serde_json::to_string(&variant)?;
+        assert_eq!(json, format!("\"{}\"", variant.as_str()));
+        let decoded: WorkflowRunStatus = serde_json::from_str(&json)?;
+        assert_eq!(decoded, variant);
+    }
+
     assert!(!WorkflowRunStatus::Waiting.is_terminal());
     assert!(WorkflowRunStatus::Completed.is_terminal());
     assert!(WorkflowRunStatus::Cancelled.is_terminal());

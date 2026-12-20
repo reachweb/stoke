@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 const NANOS_PER_SECOND: i128 = 1_000_000_000;
 
 /// Stoke-owned workflow run status enum decoupled from `#[non_exhaustive] laravel::workflow::Status`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, laravel::Enum)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkflowRunStatus {
     /// Run has been created and is waiting for its first advance.

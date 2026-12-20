@@ -14,6 +14,8 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
+homepage = "https://stoke.rs"
+repository = "https://github.com/reachweb/stoke"
 
 [workspace.dependencies]
 ammonia = "4.2"
@@ -49,13 +51,13 @@ ravif = { version = "0.13", default-features = false, features = ["asm", "thread
 regex = "1.13"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 rmcp = { version = "3.12", default-features = false, features = ["server", "macros", "transport-io", "transport-streamable-http-server", "base64", "chrono"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "cache"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }
 schemars = { version = "1.2", features = ["derive", "chrono04", "indexmap2", "preserve_order"] }
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize", "serialize"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.11"
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
 subtle = "2.6"
 tempfile = "3.27"
 thiserror = "2"
@@ -77,6 +79,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
 default-run = "stoke"
 
 [lib]
