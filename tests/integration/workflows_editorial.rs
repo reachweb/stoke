@@ -1575,3 +1575,77 @@ Published body.
     })
     .await
 }
+
+#[laravel::test]
+async fn plain_queue_work_without_queue_flag_publishes_scheduled_entry() -> laravel::Result<()> {
+    let dir = build_workflows_workspace();
+    let app = app::app::configure_with_root(dir.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("QUEUE_CONNECTION", "database"),
+            ("BROADCAST_CONNECTION", "discard"),
+        ])
+        .refresh_database()
+        .create();
+
+    app.scope(async || {
+        let admin = create!(User {
+            name: "Queue Admin",
+            email: "queue-admin@fieldnotes.dev",
+            password: "password-secret-123",
+            is_super_admin: true,
+        })
+        .await?;
+
+        let now_chrono = app::compat::workflow::jiff_to_chrono(laravel::now().timestamp())?;
+        let publish_at = now_chrono + ChronoDuration::seconds(10);
+
+        let resp = app
+            .post(format!("/cp/collections/articles/entries/{ARTICLE_ID}/schedule"))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "publishAt": publish_at.to_rfc3339() }))
+            .await;
+        resp.assert_ok();
+
+        let state = laravel::resolve::<AppState>().await?;
+        let scheduled_entry = state
+            .content_store
+            .load()
+            .entry(ARTICLE_ID)
+            .expect("scheduled entry exists")
+            .clone();
+        assert_eq!(scheduled_entry.status, EntryStatus::Scheduled);
+
+        // Travel past the scheduled publish time and run the plain default worker (no `--queue`).
+        app.travel(15.seconds());
+        app.command("queue:work --stop-when-empty")
+            .await
+            .assert_successful();
+
+        let published_entry = state
+            .content_store
+            .load()
+            .entry(ARTICLE_ID)
+            .expect("entry exists after worker")
+            .clone();
+        assert_eq!(
+            published_entry.status,
+            EntryStatus::Published,
+            "plain `stoke queue:work` must process ScheduledPublishWorkflow without a `--queue` flag"
+        );
+        assert_eq!(EntrySchedule::query().count().await?, 0);
+
+        // Verify docker-compose worker includes workflows alongside default & webhooks for upgrades.
+        let compose = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docker-compose.yml"))?;
+        assert!(
+            compose.contains("--queue=default,workflows,webhooks"),
+            "docker-compose.yml worker command must cover default, workflows, and webhooks queues"
+        );
+
+        Ok(())
+    })
+    .await
+}

@@ -51,7 +51,7 @@ pub struct ScheduledPublishWorkflow {
     pub schedule_nonce: String,
 }
 
-#[workflow(name = "stoke.scheduled_publish", queue = "workflows")]
+#[workflow(name = "stoke.scheduled_publish")]
 impl ScheduledPublishWorkflow {
     async fn handle(
         self,

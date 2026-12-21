@@ -64,7 +64,7 @@ pub struct EditorialApprovalWorkflow {
     pub site: String,
 }
 
-#[workflow(name = "stoke.editorial_approval", queue = "workflows")]
+#[workflow(name = "stoke.editorial_approval")]
 impl EditorialApprovalWorkflow {
     async fn handle(
         self,
