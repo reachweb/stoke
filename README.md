@@ -29,7 +29,7 @@ Stoke gives developers, editors, and coding agents one content system with plain
 Tagged releases publish self-contained, stripped `stoke` binaries (with the compiled Control Panel embedded) for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin`, alongside multi-arch GHCR container images (`ghcr.io/reachweb/stoke`).
 
 ```bash
-VERSION="v0.2.0"
+VERSION="v0.2.1"
 TARGET="aarch64-apple-darwin" # or x86_64-unknown-linux-gnu / aarch64-unknown-linux-gnu
 
 # 1. Download, verify SHA-256 checksum, and install the binary

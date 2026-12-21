@@ -57,7 +57,7 @@ Never commit `.env` or bake secrets into container images. Stoke fails closed ou
 Tagged releases publish stripped, self-contained tarballs (`stoke-<tag>-<target>.tar.gz`) plus `SHA256SUMS.txt` on [GitHub Releases](https://github.com/reachweb/stoke/releases) for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin`. Each binary embeds the compiled Control Panel bundle (`public/vendor/stoke-cp/`) and `resources/views/app.html` shell so no separate CP asset sync is required.
 
 ```bash
-VERSION="v0.2.0"
+VERSION="v0.2.1"
 TARGET="x86_64-unknown-linux-gnu" # or aarch64-unknown-linux-gnu
 
 curl -fsSLO "https://github.com/reachweb/stoke/releases/download/${VERSION}/stoke-${VERSION}-${TARGET}.tar.gz"
@@ -270,17 +270,17 @@ sqlite3 /srv/stoke/storage/stoke.sqlite ".backup '/var/backups/stoke/stoke-$(dat
 
 Every tagged release publishes multi-architecture (`linux/amd64` and `linux/arm64`) images to GitHub Container Registry (`ghcr.io/reachweb/stoke`) directly from [`Dockerfile`](../Dockerfile), with Control Panel assets both served from `/app/public/vendor/stoke-cp` and embedded inside `/usr/local/bin/stoke`:
 
-- **Default slim runtime (`runtime`)**: `ghcr.io/reachweb/stoke:0.2.0`, `ghcr.io/reachweb/stoke:0.2`, `ghcr.io/reachweb/stoke:latest`
-- **Distroless runtime (`runtime-distroless`)**: `ghcr.io/reachweb/stoke:0.2.0-distroless`, `ghcr.io/reachweb/stoke:0.2-distroless`, `ghcr.io/reachweb/stoke:distroless`
+- **Default slim runtime (`runtime`)**: `ghcr.io/reachweb/stoke:0.2.1`, `ghcr.io/reachweb/stoke:0.2`, `ghcr.io/reachweb/stoke:latest`
+- **Distroless runtime (`runtime-distroless`)**: `ghcr.io/reachweb/stoke:0.2.1-distroless`, `ghcr.io/reachweb/stoke:0.2-distroless`, `ghcr.io/reachweb/stoke:distroless`
 
 ```bash
-# Pull the slim runtime (or :0.2.0-distroless for distroless)
-docker pull ghcr.io/reachweb/stoke:0.2.0
+# Pull the slim runtime (or :0.2.1-distroless for distroless)
+docker pull ghcr.io/reachweb/stoke:0.2.1
 
 # Run migrations and start Stoke against your site directory
 docker run --rm --env-file .env \
   -v "$(pwd)/storage:/app/storage" \
-  ghcr.io/reachweb/stoke:0.2.0 migrate --force
+  ghcr.io/reachweb/stoke:0.2.1 migrate --force
 
 docker run -d --name stoke --restart unless-stopped --env-file .env \
   -p 8000:8000 \
@@ -292,10 +292,10 @@ docker run -d --name stoke --restart unless-stopped --env-file .env \
   -v "$(pwd)/templates:/app/templates" \
   -v "$(pwd)/public/build:/app/public/build:ro" \
   -v "$(pwd)/storage:/app/storage" \
-  ghcr.io/reachweb/stoke:0.2.0
+  ghcr.io/reachweb/stoke:0.2.1
 ```
 
-To use the prebuilt GHCR image with `docker-compose.yml` instead of building locally, replace `image: stoke-cms:local` (or add a `docker-compose.override.yml`) pointing at `ghcr.io/reachweb/stoke:0.2.0` and run `docker compose up -d`.
+To use the prebuilt GHCR image with `docker-compose.yml` instead of building locally, replace `image: stoke-cms:local` (or add a `docker-compose.override.yml`) pointing at `ghcr.io/reachweb/stoke:0.2.1` and run `docker compose up -d`.
 
 ### Multi-Stage Image Targets (`Dockerfile`)
 

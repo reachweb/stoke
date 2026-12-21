@@ -38,7 +38,7 @@ export function AuthLayout({
         name: 'Stoke',
         accentHex: '',
         cpPrefix: '/cp',
-        version: '0.2.0',
+        version: '0.2.1',
     };
     const activeSite = page.props.activeSite;
 
@@ -56,7 +56,7 @@ export function AuthLayout({
             .padEnd(1, 'S');
     const brandInitial = brand.name.trim().charAt(0).toUpperCase() || 'S';
     const useStokeLogo = shouldUseStokeLogo(brand);
-    const version = brand.version ?? '0.2.0';
+    const version = brand.version ?? '0.2.1';
 
     if (variant === 'setup') {
         return (

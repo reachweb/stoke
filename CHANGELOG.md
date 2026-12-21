@@ -10,6 +10,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.2.1] — 2026-12-21
+
+Patch release fixing fresh-workspace scaffolding, Markdown rendering in templates and blocks, MCP no-op round-trips and navigation backlinks, default-queue workflow execution, CLI version/help branding, and Docker/GHCR end-to-end verification.
+
+### Fixed
+
+- **Starter Scaffolding & Local Vite DX:**
+  - `stoke init` now generates a local `.env` (with a fresh 32-byte CSPRNG `APP_KEY`, SQLite defaults, and owner-only `0o600` Unix permissions without ever overwriting an existing `.env` even under `--force`), plus committed `.env.example` and starter `README.md` documenting fresh-clone setup (`cp .env.example .env && stoke key:generate && npm install && npm run build`).
+  - Added YAML quoting for starter entry frontmatter dates and site-name-interpolated scalars in `crates/stoke-core/src/scaffold/templates.rs`.
+  - Added a local-development-only (`APP_ENV=local` / `allow_vite_hmr`) diagnostic page when `public/build/manifest.json` is missing after a fresh clone, while keeping production/staging strictly on the generic `500` page.
+- **Markdown Block & Template Rendering:**
+  - Updated the MiniJinja `| markdown` filter to accept already-augmented `RenderedMarkdown` mappings (`{ html, toc, plain_text }`) and re-sanitize their `html` through Ammonia instead of stringifying raw JSON.
+  - Updated starter block partials (`callout`, `feature_grid`) and the MCP `scaffold_template` tool to emit `{{ field.html | safe }}` for augmented Markdown fields with safe fallback to `| markdown`.
+- **MCP No-Op Round-Trips & Backlink Parity:**
+  - Added a semantic no-op guard in `ContentStore::upsert_entry` so unchanged entry upserts preserve exact on-disk bytes and produce a zero-byte Git diff without injecting `updated_by` or re-quoting frontmatter scalars.
+  - Unified `get_entry` and `delete_entry` backlink collection (`collect_entry_backlinks`) so `get_entry` reports `navigation:<site>/<handle>` references consistently with deletion guards.
+- **Durable Workflows & Worker Queues:**
+  - Moved `EditorialApprovalWorkflow` and `ScheduledPublishWorkflow` to the default queue so plain `stoke queue:work` processes scheduled publishes and editorial approvals out of the box, while `docker-compose.yml` and `docs/DEPLOYMENT.md` configure workers with `--queue=default,workflows,webhooks` to also drain any in-flight `v0.2.0` `workflows`-queue jobs during upgrade.
+- **CLI Branding & Docker/GHCR Release Verification:**
+  - Branded `stoke --version`, `stoke -V`, `stoke help`, and `stoke list` with `Stoke <version>`.
+  - Mounted `public/build` (and `public/favicon.svg`) in `.github/workflows/release.yml`'s `docker-verify` job, `docker-compose.yml`, and `docs/DEPLOYMENT.md`, and verified `stoke --version`, `/build/assets/*`, and `/favicon.svg` end-to-end on both `linux/amd64` and `linux/arm64` GHCR images.
+
+---
+
 ## [0.2.0] — 2026-12-21
 
 Major feature and framework release upgrading Stoke CMS to `laravel-rust v0.4.0` (zero `sqlx`, bundled `rusqlite 0.43`, `aws-lc-rs`), shipping Public Frontend Kickstart (`stoke dev` + Vite+ / Tailwind v4), Visual Click-to-Edit Live Preview overlays, Control Panel hot-path query optimizations, Precognition & CSRF recovery, durable queued webhooks, S3 multi-disk storage, and interactive/isolated CLI operations.
