@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::models::Entry;
 use crate::store::{ContentGraph, MAX_LINEAGE_HOPS};
 
-pub use sqlite_fts5::SqliteFts5Search;
+pub use sqlite_fts5::{SqliteFts5Search, sqlite_file_has_table};
 
 /// Object-safe boxed future alias for async [`SearchIndex`] methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;

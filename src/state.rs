@@ -13,7 +13,7 @@ use laravel::config::{Config, Env};
 use sha2::{Digest as _, Sha256};
 use stoke_core::config::{ConfigError, MediaConfig, MediaFit, StokeConfig, StorageConfig};
 use stoke_core::models::Entry;
-use stoke_core::search::{SearchError, SearchIndex, SqliteFts5Search};
+use stoke_core::search::{SearchError, SqliteFts5Search};
 use stoke_core::store::{ContentStore, StoreError};
 use stoke_git::{GitAuthor, GitService, GitSummary};
 use subtle::ConstantTimeEq;
@@ -839,6 +839,9 @@ pub struct AppState {
     assets_count_cache: Arc<RwLock<Option<(Instant, usize)>>>,
     /// Monotonic invalidation epoch preventing in-flight directory scans from writing stale counts.
     assets_count_epoch: Arc<AtomicU64>,
+    /// Optional fallback `laravel::context::Context` cell shared with [`LaravelStorageDisk`] so
+    /// S3-backed media operations succeed inside spawned tasks (e.g. `rmcp::LocalSessionManager`).
+    storage_fallback_context: Arc<OnceLock<laravel::context::Context>>,
     /// Lazily initialized, auto-synced SQLite FTS5 search index backing `/cp/api/search`.
     search_index: Arc<OnceCell<Arc<SqliteFts5Search>>>,
 }
@@ -900,13 +903,18 @@ impl AppState {
         let brand_name: Arc<str> = Arc::from(config.brand.name.as_str());
 
         let cache_dir = root_dir.join(&config.storage.image_cache_dir);
+        let storage_fallback_context = Arc::new(OnceLock::new());
         let active_disk_settings = config.storage.disks.get(&config.storage.default_disk);
         let stoke_disk: Arc<dyn StokeDisk> = if active_disk_settings
             .is_some_and(|disk| disk.driver != "local")
         {
             // Non-local disks (e.g. `driver: s3`) resolve lazily through Laravel's configured
-            // storage manager (`LaravelStorageDisk` -> `StokeDiskMediaAdapter`).
-            Arc::new(LaravelStorageDisk::new(&config.storage.default_disk))
+            // storage manager (`LaravelStorageDisk` -> `StokeDiskMediaAdapter`), with a fallback
+            // `Context` cell populated at boot for spawned MCP tasks.
+            Arc::new(LaravelStorageDisk::with_fallback_context(
+                &config.storage.default_disk,
+                Arc::clone(&storage_fallback_context),
+            ))
         } else {
             let default_asset_root = StorageConfig::default().asset_root;
             let local_root_rel = active_disk_settings
@@ -991,8 +999,29 @@ impl AppState {
             git_summary_cache,
             assets_count_cache,
             assets_count_epoch,
+            storage_fallback_context,
             search_index,
         })
+    }
+
+    /// Returns `true` when the active default media disk uses a non-local storage driver (e.g. S3).
+    #[must_use]
+    pub fn uses_remote_storage(&self) -> bool {
+        self.config
+            .storage
+            .disks
+            .get(&self.config.storage.default_disk)
+            .is_some_and(|disk| disk.driver != "local")
+    }
+
+    /// Attaches a booted [`laravel::context::Context`] fallback for non-local storage adapters
+    /// (such as S3) invoked from spawned tasks that do not inherit task-local request context.
+    ///
+    /// No-op on local disks so `AppState` never retains an unnecessary `Context` reference.
+    pub fn attach_storage_context(&self, ctx: laravel::context::Context) {
+        if self.uses_remote_storage() {
+            let _ = self.storage_fallback_context.set(ctx);
+        }
     }
 
     /// Build application state with an explicit workspace root directory and brand name (tests).
@@ -1027,16 +1056,16 @@ impl AppState {
     }
 
     /// Returns the shared, auto-synced [`SqliteFts5Search`] index for Control Panel search
-    /// (`GET /cp/api/search`), initializing and hydrating it on first use.
+    /// (`GET /cp/api/search`), initializing and hydrating it atomically on first use.
     pub async fn search_index(&self) -> Result<Arc<SqliteFts5Search>, SearchError> {
         let store = Arc::clone(&self.content_store);
         let fts = self
             .search_index
             .get_or_try_init(|| async move {
                 let index = Arc::new(SqliteFts5Search::in_memory().await?);
-                let _sync_task = Arc::clone(&index).spawn_sync_listener(Arc::clone(&store));
-                let graph = store.load();
-                index.rebuild_all(&graph).await?;
+                let _sync_task = Arc::clone(&index)
+                    .hydrate_and_spawn_sync_listener(Arc::clone(&store))
+                    .await?;
                 Ok::<_, SearchError>(index)
             })
             .await?;
@@ -1106,14 +1135,28 @@ impl AppState {
         }
 
         let epoch_before = self.assets_count_epoch();
-        let count = self
-            .media_service
-            .list_folder("", true)
-            .await
-            .map(|items| items.len())
-            .unwrap_or(0);
-        self.set_assets_count_cache_if_epoch(count, epoch_before);
-        count
+        match self.media_service.disk().list_files("", true).await {
+            Ok(files) => {
+                let count = files
+                    .iter()
+                    .filter(|path| {
+                        !path.is_empty()
+                            && !path.ends_with('/')
+                            && !stoke_media::is_sidecar_path(path)
+                    })
+                    .count();
+                self.set_assets_count_cache_if_epoch(count, epoch_before);
+                count
+            }
+            Err(err) => {
+                // Never poison the 30s sidebar cache with `0` on transient S3/storage failures.
+                tracing::warn!(
+                    error = %err,
+                    "failed to count media assets for CP sidebar (skipping cache write)"
+                );
+                0
+            }
+        }
     }
 
     /// Updates the cached recursive asset count only if no invalidation occurred since

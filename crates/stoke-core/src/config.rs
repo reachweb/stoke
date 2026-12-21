@@ -847,19 +847,24 @@ impl StokeConfig {
                             ),
                         });
                     }
-                    if disk.connect_timeout_ms == Some(0) {
+                    const MAX_S3_TIMEOUT_MS: u64 = 3_600_000;
+                    if let Some(ms) = disk.connect_timeout_ms
+                        && (ms == 0 || ms > MAX_S3_TIMEOUT_MS)
+                    {
                         errors.push(ConfigError::InvalidField {
                             field: "storage.disks[].connect_timeout_ms",
                             message: format!(
-                                "s3 disk '{disk_name}' connect_timeout_ms must be greater than 0"
+                                "s3 disk '{disk_name}' connect_timeout_ms must be between 1 and {MAX_S3_TIMEOUT_MS} ms"
                             ),
                         });
                     }
-                    if disk.timeout_ms == Some(0) {
+                    if let Some(ms) = disk.timeout_ms
+                        && (ms == 0 || ms > MAX_S3_TIMEOUT_MS)
+                    {
                         errors.push(ConfigError::InvalidField {
                             field: "storage.disks[].timeout_ms",
                             message: format!(
-                                "s3 disk '{disk_name}' timeout_ms must be greater than 0"
+                                "s3 disk '{disk_name}' timeout_ms must be between 1 and {MAX_S3_TIMEOUT_MS} ms"
                             ),
                         });
                     }

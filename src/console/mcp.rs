@@ -177,14 +177,17 @@ pub async fn build_mcp_server_from_state(
         );
     }
 
+    if let Some(ctx) = laravel::context::Context::current() {
+        state.attach_storage_context(ctx);
+    }
+
     let fts = Arc::new(
         SqliteFts5Search::in_memory()
             .await
             .map_err(|err| format!("failed to initialize in-memory FTS5 search index: {err}"))?,
     );
-    let _sync_task = Arc::clone(&fts).spawn_sync_listener(Arc::clone(&state.content_store));
-    let graph = state.content_store.load();
-    fts.rebuild_all(&graph)
+    let _sync_task = Arc::clone(&fts)
+        .hydrate_and_spawn_sync_listener(Arc::clone(&state.content_store))
         .await
         .map_err(|err| format!("failed to hydrate FTS5 search index from content graph: {err}"))?;
 

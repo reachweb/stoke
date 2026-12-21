@@ -3,11 +3,11 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use rusqlite::{Connection, MAIN_DB, OpenFlags, OptionalExtension, TransactionBehavior, params};
-use tokio::sync::broadcast;
+use tokio::sync::{Mutex, broadcast};
 
 use crate::models::Entry;
 use crate::search::{
@@ -75,6 +75,7 @@ impl IndexedDocument {
 #[derive(Debug, Clone)]
 struct ParsedSqliteUrl {
     path: Option<PathBuf>,
+    memory_name: Option<String>,
     in_memory: bool,
     read_only: bool,
     create_if_missing: bool,
@@ -127,6 +128,20 @@ fn percent_decode_path(raw: &str) -> Result<String, SearchError> {
     })
 }
 
+fn strip_windows_leading_slash(path: &str) -> &str {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 4
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && (bytes[3] == b'/' || bytes[3] == b'\\')
+    {
+        &path[1..]
+    } else {
+        path
+    }
+}
+
 fn parse_sqlite_url(database_url: &str) -> Result<ParsedSqliteUrl, SearchError> {
     let trimmed = database_url.trim();
     if trimmed.is_empty() {
@@ -138,6 +153,7 @@ fn parse_sqlite_url(database_url: &str) -> Result<ParsedSqliteUrl, SearchError> 
     if trimmed == ":memory:" {
         return Ok(ParsedSqliteUrl {
             path: None,
+            memory_name: None,
             in_memory: true,
             read_only: false,
             create_if_missing: true,
@@ -146,7 +162,11 @@ fn parse_sqlite_url(database_url: &str) -> Result<ParsedSqliteUrl, SearchError> 
         });
     }
 
-    let Some(rest) = trimmed.strip_prefix("sqlite:") else {
+    let rest = if let Some(after_sqlite) = trimmed.strip_prefix("sqlite:") {
+        after_sqlite
+    } else if let Some(after_file) = trimmed.strip_prefix("file:") {
+        after_file
+    } else {
         if trimmed.contains("://") {
             return Err(SearchError::Backend(format!(
                 "unsupported database URL scheme for SQLite FTS5: '{trimmed}'"
@@ -154,6 +174,7 @@ fn parse_sqlite_url(database_url: &str) -> Result<ParsedSqliteUrl, SearchError> 
         }
         return Ok(ParsedSqliteUrl {
             path: Some(PathBuf::from(trimmed)),
+            memory_name: None,
             in_memory: false,
             read_only: false,
             create_if_missing: true,
@@ -167,11 +188,25 @@ fn parse_sqlite_url(database_url: &str) -> Result<ParsedSqliteUrl, SearchError> 
         None => (rest, None),
     };
     let path_part = raw_path.strip_prefix("//").unwrap_or(raw_path);
+    // Tolerate `sqlite://file:name?mode=memory&cache=shared` inner `file:` prefix.
+    let path_part = path_part.strip_prefix("file:").unwrap_or(path_part);
 
-    let mut parsed = if path_part.is_empty() || path_part == ":memory:" {
+    let mut explicit_mode = false;
+    let mut parsed = if path_part == ":memory:" {
         ParsedSqliteUrl {
             path: None,
+            memory_name: None,
             in_memory: true,
+            read_only: false,
+            create_if_missing: true,
+            shared_cache: false,
+            busy_timeout_ms: DEFAULT_BUSY_TIMEOUT_MS,
+        }
+    } else if path_part.is_empty() {
+        ParsedSqliteUrl {
+            path: None,
+            memory_name: None,
+            in_memory: false,
             read_only: false,
             create_if_missing: true,
             shared_cache: false,
@@ -179,8 +214,10 @@ fn parse_sqlite_url(database_url: &str) -> Result<ParsedSqliteUrl, SearchError> 
         }
     } else {
         let decoded = percent_decode_path(path_part)?;
+        let normalized_path = strip_windows_leading_slash(&decoded);
         ParsedSqliteUrl {
-            path: Some(PathBuf::from(decoded)),
+            path: Some(PathBuf::from(normalized_path)),
+            memory_name: Some(decoded),
             in_memory: false,
             read_only: false,
             create_if_missing: true,
@@ -196,31 +233,36 @@ fn parse_sqlite_url(database_url: &str) -> Result<ParsedSqliteUrl, SearchError> 
             }
             let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
             match key {
-                "mode" => match value {
-                    "ro" => {
-                        parsed.read_only = true;
-                        parsed.create_if_missing = false;
-                        parsed.in_memory = false;
+                "mode" => {
+                    explicit_mode = true;
+                    match value {
+                        "ro" => {
+                            parsed.read_only = true;
+                            parsed.create_if_missing = false;
+                            parsed.in_memory = false;
+                        }
+                        "rw" => {
+                            parsed.read_only = false;
+                            parsed.create_if_missing = false;
+                            parsed.in_memory = false;
+                        }
+                        "rwc" => {
+                            parsed.read_only = false;
+                            parsed.create_if_missing = true;
+                            parsed.in_memory = false;
+                        }
+                        "memory" => {
+                            parsed.in_memory = true;
+                            parsed.path = None;
+                            parsed.read_only = false;
+                        }
+                        other => {
+                            return Err(SearchError::Backend(format!(
+                                "unsupported SQLite URL mode '{other}'"
+                            )));
+                        }
                     }
-                    "rw" => {
-                        parsed.read_only = false;
-                        parsed.create_if_missing = false;
-                    }
-                    "rwc" => {
-                        parsed.read_only = false;
-                        parsed.create_if_missing = true;
-                    }
-                    "memory" => {
-                        parsed.in_memory = true;
-                        parsed.path = None;
-                        parsed.read_only = false;
-                    }
-                    other => {
-                        return Err(SearchError::Backend(format!(
-                            "unsupported SQLite URL mode '{other}'"
-                        )));
-                    }
-                },
+                }
                 "cache" => match value {
                     "shared" => parsed.shared_cache = true,
                     "private" => parsed.shared_cache = false,
@@ -241,6 +283,11 @@ fn parse_sqlite_url(database_url: &str) -> Result<ParsedSqliteUrl, SearchError> 
                 _ => {}
             }
         }
+    }
+
+    if path_part.is_empty() && !explicit_mode {
+        // Bare `sqlite:` / `sqlite://` with no explicit file mode defaults to in-memory.
+        parsed.in_memory = true;
     }
 
     if !parsed.in_memory && parsed.path.is_none() {
@@ -269,7 +316,15 @@ fn open_parsed_connection(parsed: &ParsedSqliteUrl) -> Result<Connection, Search
     };
 
     let conn = if parsed.in_memory {
-        Connection::open_in_memory_with_flags(flags)?
+        if parsed.shared_cache
+            && let Some(ref name) = parsed.memory_name
+            && !name.is_empty()
+        {
+            let uri = format!("file:{name}?mode=memory&cache=shared");
+            Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)?
+        } else {
+            Connection::open_in_memory_with_flags(flags)?
+        }
     } else {
         let path = parsed.path.as_ref().ok_or_else(|| {
             SearchError::Backend("missing SQLite database file path".to_owned())
@@ -278,12 +333,41 @@ fn open_parsed_connection(parsed: &ParsedSqliteUrl) -> Result<Connection, Search
     };
 
     conn.busy_timeout(Duration::from_millis(parsed.busy_timeout_ms))?;
-    if !parsed.in_memory && !parsed.read_only {
-        let _ = conn.execute_batch("PRAGMA journal_mode = WAL;");
+    if !parsed.in_memory
+        && !parsed.read_only
+        && let Err(err) = conn.execute_batch("PRAGMA journal_mode = WAL;")
+    {
+        tracing::warn!(
+            error = %err,
+            "failed to enable WAL journal mode on SQLite FTS5 connection"
+        );
     }
 
     ensure_schema_on_connection(&conn, parsed.read_only)?;
     Ok(conn)
+}
+
+/// Checks read-only whether a SQLite database file on disk already contains `table_name`
+/// without ever creating or modifying the file.
+#[must_use]
+pub fn sqlite_file_has_table(path: &std::path::Path, table_name: &str) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Ok(conn) = Connection::open_with_flags(path, flags) else {
+        return false;
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(250));
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        params![table_name],
+        |row| row.get::<_, i64>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
 }
 
 fn ensure_schema_on_connection(conn: &Connection, read_only: bool) -> Result<(), SearchError> {
@@ -394,15 +478,12 @@ impl SqliteFts5Search {
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> Result<T, SearchError> + Send + 'static,
     {
-        let conn = Arc::clone(&self.conn);
-        tokio::task::spawn_blocking(move || {
-            let mut guard = conn.lock().map_err(|_| {
-                SearchError::Backend("SQLite FTS5 connection lock poisoned".to_owned())
-            })?;
-            op(&mut guard)
-        })
-        .await
-        .map_err(|err| SearchError::Backend(format!("SQLite FTS5 worker task failed: {err}")))?
+        // Acquire the async mutex BEFORE spawning onto Tokio's blocking pool so concurrent
+        // searches suspend asynchronously rather than parking OS blocking threads.
+        let mut guard = Arc::clone(&self.conn).lock_owned().await;
+        tokio::task::spawn_blocking(move || op(&mut guard))
+            .await
+            .map_err(|err| SearchError::Backend(format!("SQLite FTS5 worker task failed: {err}")))?
     }
 
     async fn upsert_documents(&self, docs: Vec<IndexedDocument>) -> Result<(), SearchError> {
@@ -500,6 +581,22 @@ impl SqliteFts5Search {
         }
     }
 
+    /// Subscribes eagerly to [`ContentStore::subscribe`], snapshots and hydrates the full index via
+    /// [`SearchIndex::rebuild_all`] while live events buffer safely in the broadcast receiver, and
+    /// spawns the background sync loop ONLY after hydration succeeds.
+    ///
+    /// Eliminates both the hydration race (where a concurrent write indexed by an already-running
+    /// listener could be wiped by `rebuild_all`) and task leaks when `rebuild_all` returns `Err`.
+    pub async fn hydrate_and_spawn_sync_listener(
+        self: Arc<Self>,
+        store: Arc<ContentStore>,
+    ) -> Result<tokio::task::JoinHandle<()>, SearchError> {
+        let rx = store.subscribe();
+        let graph = store.load();
+        self.rebuild_all(&graph).await?;
+        Ok(self.spawn_sync_loop(rx, store))
+    }
+
     /// Spawns a background Tokio task subscribing to [`ContentStore::subscribe`] and keeping
     /// the FTS5 index automatically synchronized on every entry mutation or graph reload.
     ///
@@ -512,7 +609,15 @@ impl SqliteFts5Search {
         self: Arc<Self>,
         store: Arc<ContentStore>,
     ) -> tokio::task::JoinHandle<()> {
-        let mut rx = store.subscribe();
+        let rx = store.subscribe();
+        self.spawn_sync_loop(rx, store)
+    }
+
+    fn spawn_sync_loop(
+        self: Arc<Self>,
+        mut rx: broadcast::Receiver<StoreEvent>,
+        store: Arc<ContentStore>,
+    ) -> tokio::task::JoinHandle<()> {
         let weak_store = Arc::downgrade(&store);
         drop(store);
 
@@ -1517,7 +1622,8 @@ status: published
         let ro_wrapped = SqliteFts5Search::from_connection(ro_conn).await.unwrap();
         assert_eq!(ro_wrapped.search("Rusqlite", None, None, 5).await.unwrap().len(), 1);
 
-        // 4. Rejects unsupported schemes, empty URLs, NUL bytes, and invalid query options.
+        // 4. Rejects unsupported schemes, empty URLs, NUL bytes, invalid query options,
+        //    and empty path with explicit file mode (`sqlite://?mode=rw`).
         for bad_url in [
             "",
             "   ",
@@ -1528,9 +1634,62 @@ status: published
             "sqlite:///tmp/test%ZZ.sqlite",
             "sqlite:///tmp/null%00byte.sqlite",
             "sqlite://?mode=ro",
+            "sqlite://?mode=rw",
+            "sqlite://?mode=rwc",
         ] {
             let err = SqliteFts5Search::connect(bad_url).await;
             assert!(err.is_err(), "expected error for invalid SQLite URL '{bad_url}'");
         }
+
+        // 5. `file:` URI with `mode=ro` fails closed instead of creating a literal `file:...` file.
+        let missing_file_uri = format!(
+            "file:{}?mode=ro",
+            dir.path().join("does_not_exist.sqlite").display()
+        );
+        assert!(SqliteFts5Search::connect(&missing_file_uri).await.is_err());
+        assert!(
+            !dir.path().join("does_not_exist.sqlite").exists(),
+            "read-only file: URI must never create a database file"
+        );
+
+        // 6. Named shared-cache in-memory SQLite URLs share the same `content_fts` state.
+        let shared_url = format!(
+            "sqlite://stoke_shared_fts_{}?mode=memory&cache=shared",
+            std::process::id()
+        );
+        let shared_a = SqliteFts5Search::connect(&shared_url).await.unwrap();
+        let shared_b = SqliteFts5Search::connect(&shared_url).await.unwrap();
+        let shared_entry = make_entry(
+            "e-shared",
+            "articles",
+            "en",
+            "shared-mem",
+            "SharedCacheToken",
+            "Visible across shared-cache handles.",
+        );
+        shared_a.index_entry(&shared_entry).await.unwrap();
+        let shared_hits = shared_b
+            .search("SharedCacheToken", None, None, 5)
+            .await
+            .unwrap();
+        assert_eq!(shared_hits.len(), 1);
+        assert_eq!(shared_hits[0].entry_id, "e-shared");
+
+        // 7. Windows drive-letter leading slash normalization.
+        assert_eq!(
+            strip_windows_leading_slash("/C:/stoke/db.sqlite"),
+            "C:/stoke/db.sqlite"
+        );
+        assert_eq!(
+            strip_windows_leading_slash("/var/lib/stoke/db.sqlite"),
+            "/var/lib/stoke/db.sqlite"
+        );
+
+        // 8. `sqlite_file_has_table` checks table presence read-only without creating files.
+        assert!(sqlite_file_has_table(&db_path, "content_fts"));
+        assert!(!sqlite_file_has_table(&db_path, "cache_locks"));
+        let non_existent = dir.path().join("never-created.sqlite");
+        assert!(!sqlite_file_has_table(&non_existent, "cache_locks"));
+        assert!(!non_existent.exists());
     }
 }
