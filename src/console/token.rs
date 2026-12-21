@@ -18,6 +18,9 @@ use crate::http::middleware::mcp_auth::generate_pat;
 use crate::models::{AuditLog, McpToken, User};
 use crate::state::AppState;
 
+/// Maximum permitted `--expires-in-days` lifetime (100 years) to prevent `jiff` date math overflow.
+const MAX_TOKEN_EXPIRES_IN_DAYS: i64 = 36_500;
+
 /// CLI command creating a scoped Personal Access Token for Streamable HTTP `/mcp`.
 #[derive(Debug, Clone, clap::Parser)]
 #[command(
@@ -76,11 +79,17 @@ impl TokenCreateCommand {
             }
         };
 
-        if let Some(days) = self.expires_in_days
-            && days <= 0
-        {
-            console.error("'--expires-in-days' must be a positive integer.");
-            return Ok(1);
+        if let Some(days) = self.expires_in_days {
+            if days <= 0 {
+                console.error("'--expires-in-days' must be a positive integer.");
+                return Ok(1);
+            }
+            if days > MAX_TOKEN_EXPIRES_IN_DAYS {
+                console.error(format!(
+                    "'--expires-in-days' must not exceed {MAX_TOKEN_EXPIRES_IN_DAYS} days (100 years)."
+                ));
+                return Ok(1);
+            }
         }
 
         let default_rpm = laravel::resolve::<AppState>()
@@ -106,20 +115,17 @@ impl TokenCreateCommand {
                 if User::query().exists().await? {
                     match console
                         .search("Assign token to a user", |query: String| async move {
-                            let mut options: Vec<Choice<Option<i64>>> =
-                                search_user_matches(&query)
-                                    .await?
-                                    .into_iter()
-                                    .map(|(id, label)| Choice::new(Some(id), label))
-                                    .collect();
+                            let mut options: Vec<Choice<Option<i64>>> = search_user_matches(&query)
+                                .await?
+                                .into_iter()
+                                .map(|(id, label)| Choice::new(Some(id), label))
+                                .collect();
                             let needle = query.trim().to_lowercase();
                             if needle.is_empty()
                                 || "none unassigned service token".contains(&needle)
                             {
-                                options.push(Choice::new(
-                                    None,
-                                    "No owner (unassigned service token)",
-                                ));
+                                options
+                                    .push(Choice::new(None, "No owner (unassigned service token)"));
                             }
                             Ok(options)
                         })
@@ -195,7 +201,9 @@ impl TokenCreateCommand {
                 "rate_limit_rpm": created.rate_limit_rpm,
                 "expires_at": created.expires_at.map(|ts| ts.to_string()),
             }))
-            .map_err(|err| std::io::Error::other(format!("failed to serialize token JSON: {err}")))?;
+            .map_err(|err| {
+                std::io::Error::other(format!("failed to serialize token JSON: {err}"))
+            })?;
             console.line(payload);
         } else {
             console.info(format!(
@@ -239,4 +247,56 @@ fn parse_and_validate_scopes(raw: &str) -> Result<Vec<String>, String> {
     }
 
     Ok(scopes)
+}
+
+#[cfg(test)]
+mod tests {
+    use laravel::testing::prelude::*;
+    use serde_json::Value;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn token_create_rejects_overflowing_expires_in_days_without_panicking() {
+        let dir = TempDir::new().expect("temp dir");
+        let app = crate::app::configure_with_root(dir.path())
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_envs([
+                ("APP_ENV", "testing"),
+                (
+                    "APP_KEY",
+                    "base64:dGVzdC1zdG9rZS10b2tlbi1jcmVhdGUta2V5LTMyYnk=",
+                ),
+                ("DB_CONNECTION", "sqlite"),
+                ("DATABASE_URL", "sqlite::memory:"),
+            ])
+            .create();
+        app.command("migrate --force").await.assert_successful();
+
+        // Extreme overflow value and boundary+1 must fail cleanly with exit 1 instead of panicking.
+        for bad_days in [0_i64, -5, MAX_TOKEN_EXPIRES_IN_DAYS + 1, 999_999_999_999] {
+            let res = app
+                .command(&format!(
+                    "token:create --name overflow-test --scopes mcp:read --no-user --expires-in-days={bad_days}"
+                ))
+                .await;
+            res.assert_exit_code(1);
+            assert!(
+                res.error_output().contains("--expires-in-days"),
+                "expected clear --expires-in-days error for {bad_days}, got: {:?}",
+                res.error_output()
+            );
+        }
+
+        // Maximum supported value (36_500 days) succeeds cleanly.
+        let ok = app
+            .command(&format!(
+                "token:create --name max-lifetime --scopes mcp:read --no-user --expires-in-days {MAX_TOKEN_EXPIRES_IN_DAYS} --json"
+            ))
+            .await;
+        ok.assert_successful();
+        let parsed: Value = serde_json::from_str(ok.output()).expect("valid token JSON");
+        assert!(parsed["expires_at"].is_string());
+    }
 }

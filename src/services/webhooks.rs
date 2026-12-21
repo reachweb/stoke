@@ -17,22 +17,24 @@
 //!   `collection`, `site`, `slug`, `status`, public `uri`, `generation`) — never `source_path`
 //!   or draft body content.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{ErrorKind, Read as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use laravel::container::Inject;
 use laravel::context::{self, Context};
+use laravel::db;
 use laravel::event::{self, Dispatcher as EventDispatcher, Event};
 use laravel::model::{create, update};
 use laravel::queue::events::{JobOutcome, JobProcessed};
 use laravel::queue::{Attempt, Job as _, JobId};
-use laravel::time::ToSpan;
+use laravel::time::{Timestamp, ToSpan};
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -62,6 +64,16 @@ pub const HEADER_WEBHOOK_SIGNATURE: &str = "X-Stoke-Signature-256";
 /// Default per-request HTTP delivery timeout.
 pub const DEFAULT_WEBHOOK_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Minimum allowed per-endpoint `timeout_ms` configuration (100 ms).
+pub const MIN_WEBHOOK_TIMEOUT_MS: u64 = 100;
+
+/// Maximum allowed per-endpoint `timeout_ms` configuration (30 seconds), bounded well below
+/// the queued job worker timeout (`45.seconds()`) so timeouts fail cleanly inside `handle()`.
+pub const MAX_WEBHOOK_TIMEOUT_MS: u64 = 30_000;
+
+/// Maximum time spent awaiting DNS resolution before failing cleanly inside `handle()`.
+const MAX_DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Default number of retries on transient failures (network errors, HTTP 5xx, HTTP 429).
 ///
 /// Corresponds to 4 total attempts (`1` initial + `3` retries), matching `tries = 4` and the 3
@@ -77,12 +89,16 @@ pub const DEFAULT_WEBHOOK_BASE_BACKOFF: Duration = Duration::from_millis(500);
 /// Maximum number of concurrent background webhook delivery tasks spawned in standalone mode.
 pub const DEFAULT_MAX_CONCURRENT_WEBHOOK_DELIVERIES: usize = 32;
 
-/// Upper ceiling (in seconds) for deploy-hook coalescing delay, bounded within
-/// [`DeliverDeployWebhookJob`]'s `unique_for = 10.minutes()` lock window.
-pub const MAX_WEBHOOK_COALESCE_SECONDS: u64 = 600;
+/// Upper ceiling (in seconds) for deploy-hook coalescing delay (5 minutes), keeping generous
+/// headroom inside [`DeliverDeployWebhookJob`]'s `unique_for = 15.minutes()` lock window across
+/// its delay, 4 attempts (`timeout = 45.seconds()`), and retry backoffs (`[5s, 30s, 120s]`).
+pub const MAX_WEBHOOK_COALESCE_SECONDS: u64 = 300;
 
 /// Maximum sanitized error message length persisted to `webhook_deliveries.error_message`.
 const MAX_DELIVERY_ERROR_CHARS: usize = 512;
+
+/// Upper bound on in-flight job correlation entries retained for worker-timeout fallback.
+const MAX_ATTEMPT_CORRELATIONS: usize = 4096;
 
 const CTX_DELIVERY_ID: &str = "stoke_webhook_delivery_id";
 const CTX_ENDPOINT_ID: &str = "stoke_webhook_endpoint_id";
@@ -133,7 +149,11 @@ impl std::fmt::Display for WebhookError {
             Self::InvalidUrl(msg) => write!(f, "invalid webhook URL: {msg}"),
             Self::DnsResolution(msg) => write!(f, "webhook DNS resolution failed: {msg}"),
             Self::SsrfBlocked { target, reason } => {
-                write!(f, "webhook target '{target}' blocked by SSRF policy: {reason}")
+                let redacted = redact_webhook_url(target);
+                write!(
+                    f,
+                    "webhook target '{redacted}' blocked by SSRF policy: {reason}"
+                )
             }
             Self::Client(msg) => write!(f, "webhook HTTP client error: {msg}"),
             Self::DeliveryFailed {
@@ -147,6 +167,20 @@ impl std::fmt::Display for WebhookError {
                 "webhook delivery '{delivery_id}' to endpoint '{endpoint_id}' failed after {attempts} attempt(s) (status={status_code:?}): {message}"
             ),
         }
+    }
+}
+
+/// Redacts userinfo, path, query string, and fragment from a webhook URL so secret deploy-hook
+/// tokens (e.g. Vercel/Netlify/Slack URLs) are never printed verbatim in logs or error displays.
+pub(crate) fn redact_webhook_url(raw: &str) -> String {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return "[REDACTED_URL]".to_owned();
+    };
+    let scheme = parsed.scheme();
+    match (parsed.host_str(), parsed.port()) {
+        (Some(host), Some(port)) => format!("{scheme}://{host}:{port}/[REDACTED]"),
+        (Some(host), None) => format!("{scheme}://{host}/[REDACTED]"),
+        (None, _) => format!("{scheme}://[REDACTED]"),
     }
 }
 
@@ -176,16 +210,16 @@ pub struct WebhookEndpoint {
     /// Whether this endpoint is active.
     #[serde(default = "default_enabled")]
     pub enabled: bool,
-    /// Optional per-endpoint HTTP timeout override in milliseconds.
+    /// Optional per-endpoint HTTP timeout override in milliseconds (`100..=30_000`).
     #[serde(default)]
     pub timeout_ms: Option<u64>,
     /// Optional per-endpoint maximum retry count override.
     #[serde(default)]
     pub max_retries: Option<u32>,
-    /// Optional deploy-hook coalescing window in seconds (`1..=600`).
+    /// Optional deploy-hook coalescing window in seconds (`1..=300`).
     ///
     /// When set to a positive value, matching events dispatch a deduplicated
-    /// [`DeliverDeployWebhookJob`] (`#[job(unique_for = 10.minutes())]`) keyed by endpoint ID and
+    /// [`DeliverDeployWebhookJob`] (`#[job(unique_for = 15.minutes())]`) keyed by endpoint ID and
     /// delayed by `coalesce_seconds`, collapsing bursts of edits into a single rebuild trigger.
     #[serde(default)]
     pub coalesce_seconds: Option<u64>,
@@ -195,7 +229,7 @@ impl std::fmt::Debug for WebhookEndpoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WebhookEndpoint")
             .field("id", &self.id)
-            .field("url", &self.url)
+            .field("url", &redact_webhook_url(&self.url))
             .field("secret", &"[REDACTED]")
             .field("events", &self.events)
             .field("enabled", &self.enabled)
@@ -261,15 +295,17 @@ impl WebhooksConfig {
             return Ok(Self::default());
         }
 
-        let parsed: Option<Self> = serde_saphyr::from_str_with_options(cleaned, config_yaml_options())
-            .map_err(|err| WebhookError::Config(err.to_string()))?;
+        let parsed: Option<Self> =
+            serde_saphyr::from_str_with_options(cleaned, config_yaml_options())
+                .map_err(|err| WebhookError::Config(err.to_string()))?;
         let config = parsed.unwrap_or_default();
         config.validate()?;
         Ok(config)
     }
 
-    /// Validates that every configured endpoint has a non-empty, unique `id` and a supported
-    /// `max_retries` value (`0..=3`, matching queued job `tries = 4`).
+    /// Validates that every configured endpoint has a non-empty, unique `id`, a bounded
+    /// `timeout_ms` (`100..=30_000`), and a supported `max_retries` value (`0..=3`, matching
+    /// queued job `tries = 4`).
     pub fn validate(&self) -> Result<(), WebhookError> {
         let mut seen = std::collections::HashSet::with_capacity(self.endpoints.len());
         for ep in &self.endpoints {
@@ -282,6 +318,13 @@ impl WebhooksConfig {
             if !seen.insert(trimmed) {
                 return Err(WebhookError::Config(format!(
                     "duplicate webhook endpoint id '{trimmed}'"
+                )));
+            }
+            if let Some(timeout_ms) = ep.timeout_ms
+                && !(MIN_WEBHOOK_TIMEOUT_MS..=MAX_WEBHOOK_TIMEOUT_MS).contains(&timeout_ms)
+            {
+                return Err(WebhookError::Config(format!(
+                    "webhook endpoint '{trimmed}' timeout_ms ({timeout_ms}) must be between {MIN_WEBHOOK_TIMEOUT_MS} and {MAX_WEBHOOK_TIMEOUT_MS} ms"
                 )));
             }
             if let Some(max_retries) = ep.max_retries
@@ -399,25 +442,29 @@ impl WebhookDispatcherConfig {
 // Mandatory SSRF Validation & Pinned DNS Resolution
 // =============================================================================
 
-/// Validated webhook URL paired with its pinned, SSRF-checked [`SocketAddr`].
+/// Validated webhook URL paired with its pinned, SSRF-checked [`SocketAddr`] list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedWebhookTarget {
     /// Parsed HTTP/HTTPS URL.
     pub url: Url,
     /// Hostname or IP literal string.
     pub host: String,
-    /// Pinned socket address verified against the SSRF blocklist.
-    pub resolved_addr: SocketAddr,
+    /// All pinned socket addresses verified against the SSRF blocklist.
+    pub resolved_addrs: Vec<SocketAddr>,
 }
 
 /// Returns `true` if `ip` falls inside any blocked SSRF address range.
 ///
 /// Always blocks:
-/// - IPv4: `0.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`
-///   (cloud metadata `169.254.169.254`), `100.64.0.0/10`, `224.0.0.0/4`, `240.0.0.0/4`
-/// - IPv6: `::`, `fc00::/7`, `fe80::/10`, `fec0::/10`, `ff00::/8`, plus IPv4-mapped IPv6
-///   (`::ffff:a.b.c.d`) and NAT64 well-known prefix (`64:ff9b::/96`) checked recursively against
-///   all IPv4 rules.
+/// - IPv4: `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`, `169.254.0.0/16` (cloud metadata
+///   `169.254.169.254`), `172.16.0.0/12`, `192.0.0.0/24`, `192.0.2.0/24`, `192.88.99.0/24`,
+///   `192.168.0.0/16`, `198.18.0.0/15`, `198.51.100.0/24`, `203.0.113.0/24`, `224.0.0.0/4`,
+///   `240.0.0.0/4`
+/// - IPv6: `::`, `100::/64` (discard), `::ffff:0:0:0/96` (SIIT), `2001:0000::/32` (Teredo),
+///   `2001:2::/48` (benchmarking), `2001:db8::/32` (documentation), `2002::/16` (6to4),
+///   `fc00::/7`, `fe80::/10`, `fec0::/10`, `ff00::/8`, plus IPv4-mapped IPv6
+///   (`::ffff:a.b.c.d`), deprecated IPv4-compatible IPv6 (`::a.b.c.d`), and NAT64
+///   (`64:ff9b::/96`, `64:ff9b:1::/48`) checked recursively against all IPv4 rules.
 ///
 /// Loopback (`127.0.0.0/8` and `::1`, including `::ffff:127.0.0.1`) is blocked UNLESS
 /// `allow_loopback == true`.
@@ -448,6 +495,16 @@ pub fn is_blocked_ip(ip: IpAddr, allow_loopback: bool) -> bool {
                 );
                 return is_blocked_ipv4(embedded, allow_loopback);
             }
+            // RFC 2765 / RFC 6052 SIIT IPv4-translated `::ffff:0:0:0/96` (`0:0:0:0:ffff:0:xxxx:xxxx`).
+            if segs[0] == 0
+                && segs[1] == 0
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0xffff
+                && segs[5] == 0
+            {
+                return true;
+            }
             // NAT64 well-known prefix 64:ff9b::/96 and RFC 8215 local-use NAT64 64:ff9b:1::/48.
             if segs[0] == 0x0064 && segs[1] == 0xff9b {
                 if segs[2] == 0x0001 {
@@ -462,6 +519,26 @@ pub fn is_blocked_ip(ip: IpAddr, allow_loopback: bool) -> bool {
                     );
                     return is_blocked_ipv4(embedded, allow_loopback);
                 }
+            }
+            // RFC 6666 Discard-Only prefix `100::/64`.
+            if segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 {
+                return true;
+            }
+            // RFC 4380 Teredo tunneling `2001:0000::/32`.
+            if segs[0] == 0x2001 && segs[1] == 0x0000 {
+                return true;
+            }
+            // RFC 5180 Benchmarking `2001:2::/48`.
+            if segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000 {
+                return true;
+            }
+            // RFC 3849 Documentation `2001:db8::/32`.
+            if segs[0] == 0x2001 && segs[1] == 0x0db8 {
+                return true;
+            }
+            // RFC 3056 / RFC 7526 historic 6to4 `2002::/16`.
+            if segs[0] == 0x2002 {
+                return true;
             }
 
             if v6.is_unspecified() {
@@ -494,7 +571,7 @@ pub fn is_blocked_ip(ip: IpAddr, allow_loopback: bool) -> bool {
 }
 
 fn is_blocked_ipv4(v4: Ipv4Addr, allow_loopback: bool) -> bool {
-    let [a, b, _, _] = v4.octets();
+    let [a, b, c, _] = v4.octets();
 
     // 0.0.0.0/8 ("this network")
     if a == 0 {
@@ -510,6 +587,14 @@ fn is_blocked_ipv4(v4: Ipv4Addr, allow_loopback: bool) -> bool {
     }
     // 172.16.0.0/12 (RFC 1918 private)
     if a == 172 && (16..=31).contains(&b) {
+        return true;
+    }
+    // 192.0.0.0/24 (RFC 6890 IETF protocol assignments) and 192.0.2.0/24 (RFC 5737 TEST-NET-1)
+    if a == 192 && b == 0 && (c == 0 || c == 2) {
+        return true;
+    }
+    // 192.88.99.0/24 (RFC 7526 deprecated 6to4 relay anycast)
+    if a == 192 && b == 88 && c == 99 {
         return true;
     }
     // 192.168.0.0/16 (RFC 1918 private)
@@ -528,6 +613,14 @@ fn is_blocked_ipv4(v4: Ipv4Addr, allow_loopback: bool) -> bool {
     if a == 198 && (18..=19).contains(&b) {
         return true;
     }
+    // 198.51.100.0/24 (RFC 5737 TEST-NET-2)
+    if a == 198 && b == 51 && c == 100 {
+        return true;
+    }
+    // 203.0.113.0/24 (RFC 5737 TEST-NET-3)
+    if a == 203 && b == 0 && c == 113 {
+        return true;
+    }
     // 224.0.0.0/4 (multicast) and 240.0.0.0/4 (reserved + broadcast)
     if a >= 224 {
         return true;
@@ -536,11 +629,22 @@ fn is_blocked_ipv4(v4: Ipv4Addr, allow_loopback: bool) -> bool {
     false
 }
 
-/// Validates a webhook URL and resolves its destination IP(s), rejecting any disallowed scheme,
-/// embedded credentials, missing host, or SSRF-blocked IP address.
+/// Validates a webhook URL and resolves its destination IP(s) under [`DEFAULT_WEBHOOK_TIMEOUT`],
+/// rejecting any disallowed scheme, embedded credentials, missing host, or SSRF-blocked IP address.
 pub async fn validate_webhook_url_and_resolve(
     raw_url: &str,
     allow_loopback: bool,
+) -> Result<ValidatedWebhookTarget, WebhookError> {
+    validate_webhook_url_and_resolve_with_timeout(raw_url, allow_loopback, DEFAULT_WEBHOOK_TIMEOUT)
+        .await
+}
+
+/// Validates a webhook URL and resolves its destination IP(s) with an explicit DNS lookup timeout,
+/// rejecting any disallowed scheme, embedded credentials, missing host, or SSRF-blocked IP address.
+pub async fn validate_webhook_url_and_resolve_with_timeout(
+    raw_url: &str,
+    allow_loopback: bool,
+    dns_timeout: Duration,
 ) -> Result<ValidatedWebhookTarget, WebhookError> {
     let parsed = Url::parse(raw_url.trim())
         .map_err(|err| WebhookError::InvalidUrl(format!("failed to parse URL: {err}")))?;
@@ -549,7 +653,7 @@ pub async fn validate_webhook_url_and_resolve(
         "http" | "https" => {}
         other => {
             return Err(WebhookError::SsrfBlocked {
-                target: raw_url.to_owned(),
+                target: redact_webhook_url(raw_url),
                 reason: format!("scheme '{other}' is not allowed (only http/https permitted)"),
             });
         }
@@ -561,9 +665,9 @@ pub async fn validate_webhook_url_and_resolve(
         ));
     }
 
-    let port = parsed
-        .port_or_known_default()
-        .ok_or_else(|| WebhookError::InvalidUrl("webhook URL is missing a valid port".to_owned()))?;
+    let port = parsed.port_or_known_default().ok_or_else(|| {
+        WebhookError::InvalidUrl("webhook URL is missing a valid port".to_owned())
+    })?;
     if port == 0 {
         return Err(WebhookError::InvalidUrl(
             "webhook URL port must be non-zero".to_owned(),
@@ -581,13 +685,13 @@ pub async fn validate_webhook_url_and_resolve(
             let ip = IpAddr::V4(v4);
             if is_blocked_ip(ip, allow_loopback) {
                 return Err(WebhookError::SsrfBlocked {
-                    target: raw_url.to_owned(),
+                    target: redact_webhook_url(raw_url),
                     reason: format!("IPv4 address {v4} is in a blocked range"),
                 });
             }
             Ok(ValidatedWebhookTarget {
                 host: v4.to_string(),
-                resolved_addr: SocketAddr::new(ip, port),
+                resolved_addrs: vec![SocketAddr::new(ip, port)],
                 url: parsed,
             })
         }
@@ -595,13 +699,13 @@ pub async fn validate_webhook_url_and_resolve(
             let ip = IpAddr::V6(v6);
             if is_blocked_ip(ip, allow_loopback) {
                 return Err(WebhookError::SsrfBlocked {
-                    target: raw_url.to_owned(),
+                    target: redact_webhook_url(raw_url),
                     reason: format!("IPv6 address {v6} is in a blocked range"),
                 });
             }
             Ok(ValidatedWebhookTarget {
                 host: v6.to_string(),
-                resolved_addr: SocketAddr::new(ip, port),
+                resolved_addrs: vec![SocketAddr::new(ip, port)],
                 url: parsed,
             })
         }
@@ -612,14 +716,25 @@ pub async fn validate_webhook_url_and_resolve(
                 ));
             }
             let domain_owned = domain.to_owned();
-            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((domain_owned.as_str(), port))
-                .await
-                .map_err(|err| {
-                    WebhookError::DnsResolution(format!(
+            let resolved: Vec<SocketAddr> = match tokio::time::timeout(
+                dns_timeout,
+                tokio::net::lookup_host((domain_owned.as_str(), port)),
+            )
+            .await
+            {
+                Ok(Ok(addrs)) => addrs.collect(),
+                Ok(Err(err)) => {
+                    return Err(WebhookError::DnsResolution(format!(
                         "DNS lookup for '{domain_owned}:{port}' failed: {err}"
-                    ))
-                })?
-                .collect();
+                    )));
+                }
+                Err(_) => {
+                    return Err(WebhookError::DnsResolution(format!(
+                        "DNS lookup for '{domain_owned}:{port}' timed out after {}ms",
+                        dns_timeout.as_millis()
+                    )));
+                }
+            };
 
             if resolved.is_empty() {
                 return Err(WebhookError::DnsResolution(format!(
@@ -631,7 +746,7 @@ pub async fn validate_webhook_url_and_resolve(
             for addr in &resolved {
                 if is_blocked_ip(addr.ip(), allow_loopback) {
                     return Err(WebhookError::SsrfBlocked {
-                        target: raw_url.to_owned(),
+                        target: redact_webhook_url(raw_url),
                         reason: format!(
                             "host '{domain_owned}' resolved to blocked IP {}",
                             addr.ip()
@@ -642,7 +757,7 @@ pub async fn validate_webhook_url_and_resolve(
 
             Ok(ValidatedWebhookTarget {
                 host: domain_owned,
-                resolved_addr: resolved[0],
+                resolved_addrs: resolved,
                 url: parsed,
             })
         }
@@ -657,8 +772,8 @@ pub async fn validate_webhook_url_and_resolve(
 /// returning `"sha256=<lowercase_hex>"`.
 #[must_use]
 pub fn sign_webhook_payload(secret: &str, timestamp: i64, body: &[u8]) -> String {
-    let mut mac =
-        HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC-SHA256 accepts keys of any size");
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
+        .expect("HMAC-SHA256 accepts keys of any size");
     mac.update(timestamp.to_string().as_bytes());
     mac.update(b".");
     mac.update(body);
@@ -667,12 +782,7 @@ pub fn sign_webhook_payload(secret: &str, timestamp: i64, body: &[u8]) -> String
 
 /// Verifies an `X-Stoke-Signature-256` header (`"sha256=<hex>"`) in constant time.
 #[must_use]
-pub fn verify_webhook_signature(
-    secret: &str,
-    timestamp: i64,
-    body: &[u8],
-    header: &str,
-) -> bool {
+pub fn verify_webhook_signature(secret: &str, timestamp: i64, body: &[u8], header: &str) -> bool {
     let Some(sig_hex) = header.trim().strip_prefix("sha256=") else {
         return false;
     };
@@ -851,6 +961,11 @@ pub fn map_store_event_to_webhook(
 /// Domain event emitted after [`WebhookDispatcher::enqueue_event`] schedules one or more
 /// outgoing webhook deliveries (only constructed and dispatched when
 /// `laravel::event::has_listeners::<WebhookDispatched>()` is `true`).
+///
+/// Deploy hooks coalesced in-process (via `context::on_finish_for` within an active unit of work,
+/// or suppressed while a [`DeliverDeployWebhookJob`] for the same endpoint is already in-flight)
+/// do not emit phantom `WebhookDispatched` events; a single truthful event is emitted when the
+/// winning or trailing-edge deploy job is actually pushed.
 #[derive(Debug, Clone, laravel::event::Event)]
 pub struct WebhookDispatched {
     /// Logical CMS webhook event name (e.g. `"entry.published"`).
@@ -894,19 +1009,52 @@ pub struct QueuedWebhookDispatch {
     pub deferred_to_finish: bool,
 }
 
+/// Per-endpoint coalescing state tracking trailing-edge edits arriving while a
+/// [`DeliverDeployWebhookJob`] is executing in-flight.
+#[derive(Debug, Default)]
+struct DeployCoalesceState {
+    /// Monotonically increasing sequence incremented on every matching deploy trigger.
+    latest_seq: u64,
+    /// Snapshot of `latest_seq` captured when the current/most-recent deploy job started delivery.
+    started_seq: u64,
+    /// Most recent event name triggered for this endpoint.
+    latest_event: Option<String>,
+    /// Most recent safe metadata payload triggered for this endpoint.
+    latest_data: Option<Value>,
+    /// `true` while a [`DeliverDeployWebhookJob`] is actively running `handle()` or retrying.
+    in_flight: bool,
+}
+
+/// Correlation fallback stored by [`JobId`] when a queued webhook attempt begins executing so
+/// [`on_webhook_job_processed`] retains the real `delivery_id`, `endpoint_id`, and `event` even
+/// if the worker cancels `handle()` on timeout (leaving `JobProcessed` context empty).
+#[derive(Debug, Clone)]
+struct AttemptCorrelation {
+    delivery_id: String,
+    endpoint_id: String,
+    event: String,
+}
+
 /// Outgoing webhook dispatcher enforcing SSRF validation, DNS pinning, HMAC-SHA256 signing,
 /// durable queue dispatch, deploy-hook deduplication, and delivery telemetry.
 #[derive(Debug, Clone)]
 pub struct WebhookDispatcher {
     endpoints: Vec<WebhookEndpoint>,
     config: WebhookDispatcherConfig,
+    deploy_coalesce: Arc<Mutex<HashMap<String, DeployCoalesceState>>>,
+    attempt_correlation: Arc<Mutex<HashMap<String, AttemptCorrelation>>>,
 }
 
 impl WebhookDispatcher {
     /// Creates a new [`WebhookDispatcher`] with explicit endpoints and configuration.
     #[must_use]
     pub fn new(endpoints: Vec<WebhookEndpoint>, config: WebhookDispatcherConfig) -> Self {
-        Self { endpoints, config }
+        Self {
+            endpoints,
+            config,
+            deploy_coalesce: Arc::new(Mutex::new(HashMap::new())),
+            attempt_correlation: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
 
     /// Creates a [`WebhookDispatcher`] from a parsed [`WebhooksConfig`].
@@ -967,16 +1115,23 @@ impl WebhookDispatcher {
             .map_err(|err| WebhookError::Client(format!("failed to serialize payload: {err}")))?;
         let signature = sign_webhook_payload(&endpoint.secret, timestamp, &body_bytes);
 
-        let timeout = endpoint
-            .timeout_ms
-            .map(Duration::from_millis)
-            .unwrap_or(self.config.default_timeout);
+        let timeout = endpoint.timeout_ms.map_or_else(
+            || {
+                self.config.default_timeout.clamp(
+                    Duration::from_millis(MIN_WEBHOOK_TIMEOUT_MS),
+                    Duration::from_millis(MAX_WEBHOOK_TIMEOUT_MS),
+                )
+            },
+            |ms| Duration::from_millis(ms.clamp(MIN_WEBHOOK_TIMEOUT_MS, MAX_WEBHOOK_TIMEOUT_MS)),
+        );
+        let dns_timeout = timeout.min(MAX_DNS_LOOKUP_TIMEOUT);
 
         // Re-validate and re-resolve before EVERY attempt so DNS rebinding cannot sneak
-        // past validation between queue retries.
-        let target = validate_webhook_url_and_resolve(
+        // past validation between queue retries, keeping DNS bounded well under worker timeout.
+        let target = validate_webhook_url_and_resolve_with_timeout(
             &endpoint.url,
             self.config.allow_loopback_for_tests,
+            dns_timeout,
         )
         .await?;
 
@@ -1070,15 +1225,124 @@ impl WebhookDispatcher {
         })
     }
 
+    /// Records a matching trigger for a coalesced deploy endpoint and returns `true` if a
+    /// [`DeliverDeployWebhookJob`] for `endpoint_id` is currently in-flight.
+    fn record_deploy_trigger(&self, endpoint_id: &str, event: &str, data: &Value) -> bool {
+        let mut guard = self
+            .deploy_coalesce
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let state = guard.entry(endpoint_id.to_owned()).or_default();
+        state.latest_seq = state.latest_seq.saturating_add(1);
+        state.latest_event = Some(event.to_owned());
+        state.latest_data = Some(data.clone());
+        state.in_flight
+    }
+
+    fn is_deploy_in_flight(&self, endpoint_id: &str) -> bool {
+        let guard = self
+            .deploy_coalesce
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.get(endpoint_id).is_some_and(|state| state.in_flight)
+    }
+
+    /// Marks `endpoint_id` as in-flight when [`DeliverDeployWebhookJob::handle`] starts executing,
+    /// snapshotting `latest_seq` and returning the freshest `(event, data)` triggered so far.
+    fn begin_deploy_delivery(
+        &self,
+        endpoint_id: &str,
+        fallback_event: String,
+        fallback_data: Value,
+    ) -> (String, Value) {
+        let mut guard = self
+            .deploy_coalesce
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let state = guard.entry(endpoint_id.to_owned()).or_default();
+        state.in_flight = true;
+        state.started_seq = state.latest_seq;
+        if state.latest_seq > 0 {
+            let event = state.latest_event.clone().unwrap_or(fallback_event);
+            let data = state.latest_data.clone().unwrap_or(fallback_data);
+            (event, data)
+        } else {
+            (fallback_event, fallback_data)
+        }
+    }
+
+    /// Completes a [`DeliverDeployWebhookJob`] attempt once `JobProcessed` fires (after the worker
+    /// has released the `unique_for` lock on terminal outcomes).
+    ///
+    /// When `is_terminal` is `true` and newer triggers arrived while delivery was in-flight
+    /// (`latest_seq > started_seq`), returns `Some((event, data))` so a trailing-edge follow-up
+    /// deploy job is re-dispatched and edits are never permanently lost.
+    fn finish_deploy_delivery(
+        &self,
+        endpoint_id: &str,
+        is_terminal: bool,
+    ) -> Option<(String, Value)> {
+        let mut guard = self
+            .deploy_coalesce
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let state = guard.get_mut(endpoint_id)?;
+        if !is_terminal {
+            return None;
+        }
+        state.in_flight = false;
+        if state.latest_seq > state.started_seq {
+            return state.latest_event.clone().zip(state.latest_data.clone());
+        }
+        None
+    }
+
+    fn record_attempt_correlation(
+        &self,
+        job_id: String,
+        delivery_id: &str,
+        endpoint_id: &str,
+        event: &str,
+    ) {
+        let mut guard = self
+            .attempt_correlation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.len() >= MAX_ATTEMPT_CORRELATIONS && !guard.contains_key(&job_id) {
+            guard.clear();
+        }
+        guard.insert(
+            job_id,
+            AttemptCorrelation {
+                delivery_id: delivery_id.to_owned(),
+                endpoint_id: endpoint_id.to_owned(),
+                event: event.to_owned(),
+            },
+        );
+    }
+
+    fn take_attempt_correlation(&self, job_id: &str) -> Option<AttemptCorrelation> {
+        let mut guard = self
+            .attempt_correlation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.remove(job_id)
+    }
+
     /// Enqueues durable Laravel Rust jobs for every enabled endpoint subscribed to `event`.
     ///
     /// - Skips all work immediately when zero endpoints match and no [`WebhookDispatched`]
     ///   listeners are registered (`laravel::event::has_listeners`).
     /// - Endpoints with `coalesce_seconds > 0` dispatch [`DeliverDeployWebhookJob`]
-    ///   (`#[job(unique_for = 10.minutes())]`, keyed by endpoint ID) delayed by
+    ///   (`#[job(unique_for = 15.minutes())]`, keyed by endpoint ID) delayed by
     ///   `coalesce_seconds`. Inside an HTTP request context, repeated triggers for the same deploy
     ///   endpoint within one request coalesce cleanly via `laravel::context::on_finish_for` so the
-    ///   final payload flushes once at request completion.
+    ///   final payload flushes once at request completion. If a deploy job is already executing
+    ///   in-flight for that endpoint, the newer trigger is retained in-process and re-dispatched as
+    ///   a trailing-edge follow-up once the in-flight job completes and releases its unique lock,
+    ///   suppressing redundant queue pushes and phantom [`WebhookDispatched`] events.
+    ///   (Cross-process `unique_for` deduplication across separate workers is handled by
+    ///   `laravel::queue::PendingDispatch`, which returns `Ok(JobId)` even when absorbed.)
     /// - Standard endpoints dispatch [`DeliverWebhookJob`] directly to the `webhooks` queue.
     pub async fn enqueue_event(
         &self,
@@ -1104,19 +1368,29 @@ impl WebhookDispatcher {
             let delivery_id = ulid::Ulid::generate().to_string();
 
             if let Some(coalesce_secs) = endpoint.effective_coalesce_seconds() {
-                let delay_secs = i64::try_from(coalesce_secs).unwrap_or(600);
-                let job = DeliverDeployWebhookJob {
-                    delivery_id: delivery_id.clone(),
-                    endpoint_id: endpoint.id.clone(),
-                    event: event.to_owned(),
-                    data: data.clone(),
-                };
+                let in_flight = self.record_deploy_trigger(&endpoint.id, event, &data);
+                let delay_secs = i64::try_from(coalesce_secs)
+                    .unwrap_or(i64::try_from(MAX_WEBHOOK_COALESCE_SECONDS).unwrap_or(300));
 
                 if in_http_request {
                     let finish_key = format!("stoke:webhook:deploy:{}", endpoint.id);
                     let deferred_event = event.to_owned();
                     let deferred_delivery_id = delivery_id.clone();
+                    let deferred_endpoint_id = endpoint.id.clone();
+                    let deferred_data = data.clone();
+                    let disp = self.clone();
                     context::on_finish_for(&finish_key, move || async move {
+                        if disp.is_deploy_in_flight(&deferred_endpoint_id) {
+                            // The active in-flight job will re-dispatch a trailing-edge follow-up
+                            // once its unique lock is released in `on_webhook_job_processed`.
+                            return Ok(());
+                        }
+                        let job = DeliverDeployWebhookJob {
+                            delivery_id: deferred_delivery_id.clone(),
+                            endpoint_id: deferred_endpoint_id,
+                            event: deferred_event.clone(),
+                            data: deferred_data,
+                        };
                         job.dispatch().delay(delay_secs.seconds()).await?;
                         if event::has_listeners::<WebhookDispatched>() {
                             event::dispatch(WebhookDispatched {
@@ -1135,7 +1409,23 @@ impl WebhookDispatcher {
                         coalesced: true,
                         deferred_to_finish: true,
                     });
+                } else if in_flight {
+                    // Retained as trailing-edge state on `deploy_coalesce`; avoid a doomed
+                    // duplicate queue push and avoid emitting a phantom `WebhookDispatched`.
+                    dispatched.push(QueuedWebhookDispatch {
+                        endpoint_id: endpoint.id.clone(),
+                        delivery_id,
+                        job_id: None,
+                        coalesced: true,
+                        deferred_to_finish: false,
+                    });
                 } else {
+                    let job = DeliverDeployWebhookJob {
+                        delivery_id: delivery_id.clone(),
+                        endpoint_id: endpoint.id.clone(),
+                        event: event.to_owned(),
+                        data: data.clone(),
+                    };
                     let job_id = job.dispatch().delay(delay_secs.seconds()).await?;
                     immediate_delivery_ids.push(delivery_id.clone());
                     dispatched.push(QueuedWebhookDispatch {
@@ -1165,7 +1455,8 @@ impl WebhookDispatcher {
             }
         }
 
-        if has_dispatched_listeners && (!immediate_delivery_ids.is_empty() || dispatched.is_empty()) {
+        if has_dispatched_listeners && (!immediate_delivery_ids.is_empty() || dispatched.is_empty())
+        {
             event::dispatch(WebhookDispatched {
                 event: event.to_owned(),
                 matched_endpoints: immediate_delivery_ids.len(),
@@ -1177,14 +1468,17 @@ impl WebhookDispatcher {
         Ok(dispatched)
     }
 
-    /// Synchronously schedules matching outgoing webhooks onto the active HTTP request's
-    /// `context::on_finish_for` hooks.
+    /// Synchronously schedules matching outgoing webhooks onto the active context's
+    /// `context::on_finish_for` hooks (works across HTTP requests, queue jobs, workflows, CLI
+    /// commands, and `Application::scope`).
     ///
-    /// - Deploy hooks (`coalesce_seconds > 0`) share the per-endpoint key
-    ///   `stoke:webhook:deploy:<id>`, so repeated mutations within a single HTTP request overwrite
-    ///   earlier callbacks and flush ONLY the final payload once the request completes.
+    /// - Deploy hooks (`coalesce_seconds > 0`) record trailing-edge state immediately and share
+    ///   the per-endpoint key `stoke:webhook:deploy:<id>`, so repeated mutations within a single
+    ///   unit of work overwrite earlier callbacks and flush ONLY the final payload once the unit
+    ///   of work completes (or defer to the in-flight deploy job's trailing-edge follow-up).
     /// - Standard hooks register under a unique per-delivery key (`stoke:webhook:std:<ulid>`) and
-    ///   flush at request completion without spawning detached tasks or holding `Context` cycles.
+    ///   flush at unit-of-work completion without spawning detached tasks or holding `Context`
+    ///   reference cycles.
     pub fn schedule_in_request(&self, event: &str, data: Value) {
         let matching: Vec<&WebhookEndpoint> = self
             .endpoints
@@ -1201,15 +1495,23 @@ impl WebhookDispatcher {
             let event_owned = event.to_owned();
 
             if let Some(coalesce_secs) = endpoint.effective_coalesce_seconds() {
-                let delay_secs = i64::try_from(coalesce_secs).unwrap_or(600);
-                let job = DeliverDeployWebhookJob {
-                    delivery_id: delivery_id.clone(),
-                    endpoint_id: endpoint.id.clone(),
-                    event: event_owned.clone(),
-                    data: data.clone(),
-                };
-                let finish_key = format!("stoke:webhook:deploy:{}", endpoint.id);
+                let _ = self.record_deploy_trigger(&endpoint.id, event, &data);
+                let delay_secs = i64::try_from(coalesce_secs)
+                    .unwrap_or(i64::try_from(MAX_WEBHOOK_COALESCE_SECONDS).unwrap_or(300));
+                let endpoint_id = endpoint.id.clone();
+                let finish_key = format!("stoke:webhook:deploy:{endpoint_id}");
+                let payload_data = data.clone();
+                let disp = self.clone();
                 context::on_finish_for(&finish_key, move || async move {
+                    if disp.is_deploy_in_flight(&endpoint_id) {
+                        return Ok(());
+                    }
+                    let job = DeliverDeployWebhookJob {
+                        delivery_id: delivery_id.clone(),
+                        endpoint_id,
+                        event: event_owned.clone(),
+                        data: payload_data,
+                    };
                     job.dispatch().delay(delay_secs.seconds()).await?;
                     if event::has_listeners::<WebhookDispatched>() {
                         event::dispatch(WebhookDispatched {
@@ -1317,11 +1619,10 @@ impl WebhookDispatcher {
     /// Registers a leak-free synchronous [`stoke_core::store::StoreEventHook`] on `store` that
     /// dispatches matching webhooks inside the mutating caller's active `Context`:
     ///
-    /// - **HTTP requests (`ctx.is_request()`):** calls [`Self::schedule_in_request`] synchronously,
-    ///   coalescing deploy hooks via `context::on_finish_for` and flushing at request end with zero
-    ///   background tasks or `Context` reference cycles.
-    /// - **Non-request contexts (jobs, workflows, CLI, `app.scope`):** spawns a short-lived finite
-    ///   `laravel::task::spawn` that enqueues once and immediately drops its `Context`.
+    /// - **Active Laravel contexts (HTTP requests, queue workers, workflows, CLI commands,
+    ///   `Application::scope`):** calls [`Self::schedule_in_request`] synchronously to register
+    ///   `context::on_finish_for` hooks, coalescing deploy hooks and awaiting queue enqueue before
+    ///   the unit of work exits so short-lived workers never drop webhook dispatches.
     /// - **Out-of-context external watcher events (`Context::current().is_none()`):** forwards
     ///   `(event_name, data)` to `out_of_context_tx` when supplied (active during `stoke serve`
     ///   alongside `ContentWatcher`).
@@ -1345,20 +1646,8 @@ impl WebhookDispatcher {
             }
 
             match active_ctx {
-                Some(ctx) if ctx.is_request() => {
-                    dispatcher.schedule_in_request(&event_name, data);
-                }
                 Some(_) => {
-                    let disp = Arc::clone(&dispatcher);
-                    drop(laravel::task::spawn(async move {
-                        if let Err(err) = disp.enqueue_event(&event_name, data).await {
-                            tracing::warn!(
-                                error = %err,
-                                event = %event_name,
-                                "failed to enqueue outgoing webhook job"
-                            );
-                        }
-                    }));
+                    dispatcher.schedule_in_request(&event_name, data);
                 }
                 None => {
                     if let Some(tx) = &out_of_context_tx
@@ -1394,112 +1683,15 @@ impl WebhookDispatcher {
         })
     }
 
-    /// Spawns a cancellable context-bound background listener subscribing to
-    /// [`ContentStore::subscribe`] and enqueuing durable webhook jobs until `shutdown` signals
-    /// `true` (or its sender drops) or the broadcast channel closes.
+    /// Spawns a bounded standalone background listener subscribing to [`ContentStore::subscribe`]
+    /// and delivering directly in-process (retained for standalone/non-Laravel test fixtures).
     ///
-    /// Prefer [`Self::attach_store_hook`] for `ServiceProvider::boot` so no detached task holds a
-    /// strong `Context` reference cycle across application lifetimes.
-    pub fn spawn_queued_listener_with_shutdown(
-        dispatcher: Arc<Self>,
-        store: Arc<ContentStore>,
-        shutdown: tokio::sync::watch::Receiver<bool>,
-    ) -> tokio::task::JoinHandle<()> {
-        Self::spawn_queued_listener_inner(dispatcher, store, Some(shutdown))
-    }
-
-    /// Spawns a context-bound background listener subscribing to [`ContentStore::subscribe`] and
-    /// enqueuing durable [`DeliverWebhookJob`] / [`DeliverDeployWebhookJob`] jobs onto Laravel's
-    /// queue for every matching [`StoreEvent`].
-    ///
-    /// Note: Because `laravel::task::spawn` captures the caller's `Context`, callers must abort
-    /// the returned `JoinHandle` (or use [`Self::spawn_queued_listener_with_shutdown`] /
-    /// [`Self::attach_store_hook`]) to release the `Application` cleanly on shutdown.
-    pub fn spawn_queued_listener(
-        dispatcher: Arc<Self>,
-        store: Arc<ContentStore>,
-    ) -> tokio::task::JoinHandle<()> {
-        Self::spawn_queued_listener_inner(dispatcher, store, None)
-    }
-
-    fn spawn_queued_listener_inner(
-        dispatcher: Arc<Self>,
-        store: Arc<ContentStore>,
-        mut shutdown: Option<tokio::sync::watch::Receiver<bool>>,
-    ) -> tokio::task::JoinHandle<()> {
-        let mut rx = store.subscribe();
-        let store_weak = Arc::downgrade(&store);
-        drop(store);
-        laravel::task::spawn(async move {
-            loop {
-                let wait_shutdown = async {
-                    match shutdown.as_mut() {
-                        Some(sig) => {
-                            if *sig.borrow() {
-                                return;
-                            }
-                            while sig.changed().await.is_ok() {
-                                if *sig.borrow() {
-                                    return;
-                                }
-                            }
-                        }
-                        None => std::future::pending::<()>().await,
-                    }
-                };
-
-                tokio::select! {
-                    biased;
-                    () = wait_shutdown => break,
-                    recv = rx.recv() => {
-                        match recv {
-                            Ok(event) => {
-                                let Some(st) = store_weak.upgrade() else {
-                                    break;
-                                };
-                                match dispatcher.enqueue_store_event(&event, &st).await {
-                                    Ok(dispatches) if !dispatches.is_empty() => {
-                                        tracing::debug!(
-                                            count = dispatches.len(),
-                                            "queued outgoing webhook job(s)"
-                                        );
-                                    }
-                                    Ok(_) => {}
-                                    Err(err) => {
-                                        tracing::warn!(
-                                            error = %err,
-                                            "failed to enqueue outgoing webhook job"
-                                        );
-                                    }
-                                }
-                            }
-                            Err(RecvError::Lagged(skipped)) => {
-                                tracing::warn!(
-                                    skipped,
-                                    "webhook queue listener lagged behind StoreEvent broadcast channel"
-                                );
-                            }
-                            Err(RecvError::Closed) => break,
-                        }
-                    }
-                }
-            }
-        })
-    }
-
-    /// Spawns a background listener subscribing to [`ContentStore::subscribe`].
-    ///
-    /// Inside a booted Laravel Rust context, delegates to [`Self::spawn_queued_listener`] so
-    /// deliveries run through durable queue jobs. Outside an application context (standalone
-    /// unit/integration fixtures), falls back to bounded direct delivery.
+    /// Inside a booted Laravel application, prefer [`Self::attach_store_hook`] alongside
+    /// [`Self::spawn_out_of_context_worker`] so deliveries run through durable queue jobs.
     pub fn spawn_listener(
         dispatcher: Arc<Self>,
         store: Arc<ContentStore>,
     ) -> tokio::task::JoinHandle<()> {
-        if Context::current().is_some() {
-            return Self::spawn_queued_listener(dispatcher, store);
-        }
-
         let mut rx = store.subscribe();
         let store_weak = Arc::downgrade(&store);
         drop(store);
@@ -1531,7 +1723,7 @@ impl WebhookDispatcher {
                                         "webhook delivered"
                                     ),
                                     Err(err) => tracing::warn!(
-                                        error = %err,
+                                        error = %format_safe_delivery_error(&err),
                                         "webhook delivery failed"
                                     ),
                                 }
@@ -1625,7 +1817,7 @@ fn build_pinned_client(
         .no_proxy();
 
     if matches!(target.url.host(), Some(Host::Domain(_))) {
-        builder = builder.resolve(&target.host, target.resolved_addr);
+        builder = builder.resolve_to_addrs(&target.host, &target.resolved_addrs);
     }
 
     builder
@@ -1653,20 +1845,12 @@ pub struct DeliverWebhookJob {
     pub data: Value,
 }
 
-impl DeliverWebhookJob {
-    /// Constructs a new [`DeliverWebhookJob`] with a freshly generated ULID `delivery_id`.
-    #[must_use]
-    pub fn new(endpoint_id: impl Into<String>, event: impl Into<String>, data: Value) -> Self {
-        Self {
-            delivery_id: ulid::Ulid::generate().to_string(),
-            endpoint_id: endpoint_id.into(),
-            event: event.into(),
-            data,
-        }
-    }
-}
-
-#[laravel::queue::job(queue = "webhooks", tries = 4, backoff = [5.seconds(), 30.seconds(), 120.seconds()])]
+#[laravel::queue::job(
+    queue = "webhooks",
+    tries = 4,
+    backoff = [5.seconds(), 30.seconds(), 120.seconds()],
+    timeout = 45.seconds()
+)]
 impl DeliverWebhookJob {
     async fn handle(
         self,
@@ -1687,8 +1871,9 @@ impl DeliverWebhookJob {
 
 /// Deduplicated queueable job for deploy / static-rebuild webhooks (`coalesce_seconds > 0`).
 ///
-/// Keyed by [`Self::unique_id`] (`endpoint_id`) with `unique_for = 10.minutes()`, collapsing
-/// bursts of content saves or MCP batch writes into a single queued rebuild trigger per endpoint.
+/// Keyed by [`Self::unique_id`] (`endpoint_id`) with `unique_for = 15.minutes()`, collapsing
+/// bursts of content saves or MCP batch writes into a single queued rebuild trigger per endpoint
+/// with generous headroom above `MAX_WEBHOOK_COALESCE_SECONDS` (5 min) + retries/timeouts.
 #[derive(Debug, Clone, laravel::queue::Queueable)]
 pub struct DeliverDeployWebhookJob {
     /// Stable ULID delivery ID (`X-Stoke-Delivery`) preserved across retries.
@@ -1701,24 +1886,12 @@ pub struct DeliverDeployWebhookJob {
     pub data: Value,
 }
 
-impl DeliverDeployWebhookJob {
-    /// Constructs a new [`DeliverDeployWebhookJob`] with a freshly generated ULID `delivery_id`.
-    #[must_use]
-    pub fn new(endpoint_id: impl Into<String>, event: impl Into<String>, data: Value) -> Self {
-        Self {
-            delivery_id: ulid::Ulid::generate().to_string(),
-            endpoint_id: endpoint_id.into(),
-            event: event.into(),
-            data,
-        }
-    }
-}
-
 #[laravel::queue::job(
     queue = "webhooks",
     tries = 4,
     backoff = [5.seconds(), 30.seconds(), 120.seconds()],
-    unique_for = 10.minutes()
+    timeout = 45.seconds(),
+    unique_for = 15.minutes()
 )]
 impl DeliverDeployWebhookJob {
     fn unique_id(&self) -> &str {
@@ -1730,11 +1903,13 @@ impl DeliverDeployWebhookJob {
         dispatcher: Inject<WebhookDispatcher>,
         attempt: &Attempt,
     ) -> laravel::Result<()> {
+        let (event, data) =
+            dispatcher.begin_deploy_delivery(&self.endpoint_id, self.event, self.data);
         execute_queued_webhook_delivery(
             self.delivery_id,
             self.endpoint_id,
-            self.event,
-            self.data,
+            event,
+            data,
             &dispatcher,
             attempt,
         )
@@ -1750,8 +1925,14 @@ async fn execute_queued_webhook_delivery(
     dispatcher: &WebhookDispatcher,
     attempt: &Attempt,
 ) -> laravel::Result<()> {
-    // Populate job context so the `JobProcessed` listener receives delivery correlation metadata
-    // regardless of whether this attempt succeeds, retries, skips, or fails permanently.
+    // Record job correlation in both the active Laravel context and the dispatcher's in-memory
+    // fallback map so `JobProcessed` keeps exact delivery correlation even on worker timeout.
+    dispatcher.record_attempt_correlation(
+        attempt.id().to_string(),
+        &delivery_id,
+        &endpoint_id,
+        &event,
+    );
     context::add(CTX_DELIVERY_ID, delivery_id.clone());
     context::add(CTX_ENDPOINT_ID, endpoint_id.clone());
     context::add(CTX_EVENT, event.clone());
@@ -1827,27 +2008,183 @@ fn is_webhook_job_name(name: &str) -> bool {
     name == DeliverWebhookJob::NAME || name == DeliverDeployWebhookJob::NAME
 }
 
+/// Guards `webhook_deliveries` updates so a terminal `"delivered"` row or a newer attempt count
+/// can never be overwritten or regressed by a stale/concurrent `"retrying"` or `"failed"` event.
+#[must_use]
+pub(crate) fn should_update_delivery_row(
+    existing_status: &str,
+    existing_attempts: i32,
+    incoming_status: &str,
+    incoming_attempts: i32,
+) -> bool {
+    if existing_status == "delivered" {
+        return false;
+    }
+    if incoming_attempts < existing_attempts {
+        return false;
+    }
+    if incoming_attempts == existing_attempts {
+        if incoming_status == "retrying" && existing_status != "retrying" {
+            return false;
+        }
+        if existing_status == incoming_status && existing_status != "retrying" {
+            return false;
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn persist_webhook_delivery_telemetry(
+    delivery_id: &str,
+    job_id_str: &str,
+    endpoint_id: &str,
+    event_name: &str,
+    status: &str,
+    http_status: Option<i32>,
+    attempts: i32,
+    duration_ms: Option<i64>,
+    error_message: Option<&str>,
+    now: Timestamp,
+    completed_at: Option<Timestamp>,
+) -> laravel::Result<bool> {
+    for attempt_idx in 0..2 {
+        let delivery_id_tx = delivery_id.to_owned();
+        let job_id_tx = job_id_str.to_owned();
+        let endpoint_id_tx = endpoint_id.to_owned();
+        let event_name_tx = event_name.to_owned();
+        let status_tx = status.to_owned();
+        let error_message_tx = error_message.map(str::to_owned);
+
+        let outcome = db::transaction(async move |_tx| {
+            if let Some(mut existing) = WebhookDelivery::query()
+                .filter(WebhookDelivery::delivery_id.eq(&delivery_id_tx))
+                .lock_for_update()
+                .first()
+                .await?
+            {
+                if !should_update_delivery_row(
+                    &existing.status,
+                    existing.attempts,
+                    &status_tx,
+                    attempts,
+                ) {
+                    return Ok(false);
+                }
+                update!(existing {
+                    job_id: Some(job_id_tx),
+                    endpoint_id: endpoint_id_tx,
+                    event: event_name_tx,
+                    status: status_tx,
+                    http_status: http_status,
+                    attempts: attempts,
+                    duration_ms: duration_ms,
+                    error_message: error_message_tx,
+                    completed_at: completed_at,
+                })
+                .await?;
+                return Ok(true);
+            }
+
+            create!(WebhookDelivery {
+                delivery_id: delivery_id_tx,
+                job_id: Some(job_id_tx),
+                endpoint_id: endpoint_id_tx,
+                event: event_name_tx,
+                status: status_tx,
+                http_status: http_status,
+                attempts: attempts,
+                duration_ms: duration_ms,
+                error_message: error_message_tx,
+                dispatched_at: now,
+                completed_at: completed_at,
+            })
+            .await?;
+            Ok::<bool, laravel::Error>(true)
+        })
+        .await;
+
+        match outcome {
+            Ok(changed) => return Ok(changed),
+            Err(err) if attempt_idx == 0 && db::is_unique_violation(&err) => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    Ok(false)
+}
+
 async fn on_webhook_job_processed(event: Event<JobProcessed>) {
     if !is_webhook_job_name(&event.job.name) {
         return;
     }
 
+    let dispatcher = laravel::resolve::<WebhookDispatcher>().await.ok();
     let job_id_str = event.job.id.to_string();
+    let fallback = dispatcher
+        .as_deref()
+        .and_then(|disp| disp.take_attempt_correlation(&job_id_str));
+
     let delivery_id = context::get::<String>(CTX_DELIVERY_ID)
+        .or_else(|| fallback.as_ref().map(|c| c.delivery_id.clone()))
         .unwrap_or_else(|| format!("job:{job_id_str}"));
     let endpoint_id = context::get::<String>(CTX_ENDPOINT_ID)
+        .or_else(|| fallback.as_ref().map(|c| c.endpoint_id.clone()))
         .unwrap_or_else(|| "unknown".to_owned());
     let event_name = context::get::<String>(CTX_EVENT)
+        .or_else(|| fallback.as_ref().map(|c| c.event.clone()))
         .unwrap_or_else(|| "unknown".to_owned());
     let http_status = context::get::<i32>(CTX_HTTP_STATUS);
 
     let (status, is_terminal) = match event.outcome {
         JobOutcome::Succeeded => ("delivered", true),
         JobOutcome::Retrying | JobOutcome::Released => ("retrying", false),
-        JobOutcome::Deleted | JobOutcome::Debounced | JobOutcome::MissingModels => ("skipped", true),
+        JobOutcome::Deleted | JobOutcome::Debounced | JobOutcome::MissingModels => {
+            ("skipped", true)
+        }
         JobOutcome::Failed => ("failed", true),
         _ => ("failed", true),
     };
+
+    // Always finalize trailing-edge deploy state once the worker has settled the job and released
+    // the `unique_for` lock (even if telemetry persistence fails or the table isn't migrated).
+    if event.job.name == DeliverDeployWebhookJob::NAME
+        && let Some(disp) = dispatcher.as_deref()
+        && let Some((trailing_event, trailing_data)) =
+            disp.finish_deploy_delivery(&endpoint_id, is_terminal)
+        && let Some(ep) = disp.endpoint(&endpoint_id).filter(|ep| ep.enabled)
+        && let Some(coalesce_secs) = ep.effective_coalesce_seconds()
+    {
+        let follow_up_delivery_id = ulid::Ulid::generate().to_string();
+        let delay_secs = i64::try_from(coalesce_secs)
+            .unwrap_or(i64::try_from(MAX_WEBHOOK_COALESCE_SECONDS).unwrap_or(300));
+        let follow_up = DeliverDeployWebhookJob {
+            delivery_id: follow_up_delivery_id.clone(),
+            endpoint_id: ep.id.clone(),
+            event: trailing_event.clone(),
+            data: trailing_data,
+        };
+        match follow_up.dispatch().delay(delay_secs.seconds()).await {
+            Ok(_) => {
+                if event::has_listeners::<WebhookDispatched>() {
+                    let _ = event::dispatch(WebhookDispatched {
+                        event: trailing_event,
+                        matched_endpoints: 1,
+                        delivery_ids: vec![follow_up_delivery_id],
+                    })
+                    .await;
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target: "stoke::webhooks",
+                    endpoint_id = %ep.id,
+                    error = %err,
+                    "failed to re-dispatch trailing-edge deploy webhook job"
+                );
+            }
+        }
+    }
 
     let attempts = i32::try_from(event.job.attempt).unwrap_or(i32::MAX);
     let duration_ms = i64::try_from(Duration::from(event.duration).as_millis()).ok();
@@ -1858,56 +2195,36 @@ async fn on_webhook_job_processed(event: Event<JobProcessed>) {
     let now = laravel::now().timestamp();
     let completed_at = is_terminal.then_some(now);
 
-    let persisted = async {
-        if let Some(mut existing) = WebhookDelivery::query()
-            .filter(WebhookDelivery::delivery_id.eq(&delivery_id))
-            .first()
-            .await?
-        {
-            update!(existing {
-                job_id: Some(job_id_str.clone()),
-                endpoint_id: endpoint_id.clone(),
-                event: event_name.clone(),
-                status: status,
-                http_status: http_status,
-                attempts: attempts,
-                duration_ms: duration_ms,
-                error_message: error_message.clone(),
-                completed_at: completed_at,
-            })
-            .await?;
-        } else {
-            create!(WebhookDelivery {
-                delivery_id: delivery_id.clone(),
-                job_id: Some(job_id_str.clone()),
-                endpoint_id: endpoint_id.clone(),
-                event: event_name.clone(),
-                status: status,
-                http_status: http_status,
-                attempts: attempts,
-                duration_ms: duration_ms,
-                error_message: error_message.clone(),
-                dispatched_at: now,
-                completed_at: completed_at,
-            })
-            .await?;
-        }
-        Ok::<_, laravel::Error>(())
-    }
+    let persisted = persist_webhook_delivery_telemetry(
+        &delivery_id,
+        &job_id_str,
+        &endpoint_id,
+        &event_name,
+        status,
+        http_status,
+        attempts,
+        duration_ms,
+        error_message.as_deref(),
+        now,
+        completed_at,
+    )
     .await;
 
-    if let Err(err) = persisted {
-        tracing::warn!(
-            target: "stoke::webhooks",
-            delivery_id = %delivery_id,
-            endpoint_id = %endpoint_id,
-            error = %err,
-            "failed to persist webhook delivery telemetry row"
-        );
-        return;
-    }
+    let changed = match persisted {
+        Ok(changed) => changed,
+        Err(err) => {
+            tracing::warn!(
+                target: "stoke::webhooks",
+                delivery_id = %delivery_id,
+                endpoint_id = %endpoint_id,
+                error = %err,
+                "failed to persist webhook delivery telemetry row"
+            );
+            return;
+        }
+    };
 
-    if event::has_listeners::<WebhookDeliveryRecorded>() {
+    if changed && event::has_listeners::<WebhookDeliveryRecorded>() {
         let _ = event::dispatch(WebhookDeliveryRecorded {
             delivery_id,
             endpoint_id,
@@ -1961,6 +2278,21 @@ mod tests {
             IpAddr::V6("::10.0.0.1".parse().unwrap()),
             IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),
             IpAddr::V4(Ipv4Addr::new(198, 19, 255, 254)),
+            // RFC 2765 SIIT, RFC 3056 6to4, RFC 4380 Teredo, discard, benchmarking, docs
+            IpAddr::V6("::ffff:0:169.254.169.254".parse().unwrap()),
+            IpAddr::V6("::ffff:0:127.0.0.1".parse().unwrap()),
+            IpAddr::V6("2002:a9fe:a9fe::1".parse().unwrap()),
+            IpAddr::V6("2002:7f00:0001::1".parse().unwrap()),
+            IpAddr::V6("2001:0000:4136:e378:8000:63bf:3fff:fdd2".parse().unwrap()),
+            IpAddr::V6("100::1".parse().unwrap()),
+            IpAddr::V6("2001:2::1".parse().unwrap()),
+            IpAddr::V6("2001:db8::1".parse().unwrap()),
+            // IETF protocol assignments, 6to4 relay anycast, and RFC 5737 TEST-NET-1/2/3
+            IpAddr::V4(Ipv4Addr::new(192, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            IpAddr::V4(Ipv4Addr::new(192, 88, 99, 1)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)),
         ];
 
         for &ip in always_blocked {
@@ -1982,8 +2314,14 @@ mod tests {
             IpAddr::V6("::ffff:127.0.0.1".parse().unwrap()),
         ];
         for &ip in loopbacks {
-            assert!(is_blocked_ip(ip, false), "expected loopback {ip} blocked by default");
-            assert!(!is_blocked_ip(ip, true), "expected loopback {ip} allowed for tests");
+            assert!(
+                is_blocked_ip(ip, false),
+                "expected loopback {ip} blocked by default"
+            );
+            assert!(
+                !is_blocked_ip(ip, true),
+                "expected loopback {ip} allowed for tests"
+            );
         }
 
         // Public IPs are permitted in both modes.
@@ -1993,6 +2331,7 @@ mod tests {
             IpAddr::V4(Ipv4Addr::new(172, 15, 255, 255)),
             IpAddr::V4(Ipv4Addr::new(172, 32, 0, 1)),
             IpAddr::V6("2606:2800:220:1:248:1893:25c8:1946".parse().unwrap()),
+            IpAddr::V6("2001:4860:4860::8888".parse().unwrap()),
         ];
         for &ip in public_ips {
             assert!(!is_blocked_ip(ip, false), "expected public IP {ip} allowed");
@@ -2014,7 +2353,12 @@ mod tests {
         assert!(!verify_webhook_signature("wrong-secret", ts, body, &sig));
         assert!(!verify_webhook_signature(secret, ts + 1, body, &sig));
         assert!(!verify_webhook_signature(secret, ts, b"tampered", &sig));
-        assert!(!verify_webhook_signature(secret, ts, body, "sha256=deadbeef"));
+        assert!(!verify_webhook_signature(
+            secret,
+            ts,
+            body,
+            "sha256=deadbeef"
+        ));
         assert!(!verify_webhook_signature(secret, ts, body, "md5=0000"));
     }
 
@@ -2066,16 +2410,21 @@ endpoints:
             "http://[::ffff:169.254.169.254]/latest/meta-data/",
         ] {
             assert!(
-                validate_webhook_url_and_resolve(bad_url, false).await.is_err(),
+                validate_webhook_url_and_resolve(bad_url, false)
+                    .await
+                    .is_err(),
                 "expected SSRF/URL rejection for {bad_url}"
             );
         }
 
         // Loopback allowed ONLY with allow_loopback=true; metadata still blocked!
-        assert!(
-            validate_webhook_url_and_resolve("http://127.0.0.1:9999/hook", true)
-                .await
-                .is_ok()
+        let loopback_target = validate_webhook_url_and_resolve("http://127.0.0.1:9999/hook", true)
+            .await
+            .expect("loopback target should validate when allow_loopback=true");
+        assert_eq!(loopback_target.resolved_addrs.len(), 1);
+        assert_eq!(
+            loopback_target.resolved_addrs[0],
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9999)
         );
         assert!(
             validate_webhook_url_and_resolve("http://169.254.169.254/latest/meta-data/", true)
@@ -2085,10 +2434,10 @@ endpoints:
     }
 
     #[test]
-    fn webhook_endpoint_debug_redacts_secret_and_clamps_coalesce_seconds() {
+    fn webhook_endpoint_debug_redacts_secret_url_and_clamps_coalesce_seconds() {
         let ep = WebhookEndpoint {
             id: "prod".to_owned(),
-            url: "https://hooks.example.com/deploy".to_owned(),
+            url: "https://hooks.example.com/deploy/SECRET_PATH_TOKEN?api_key=TOPSECRET".to_owned(),
             secret: "whsec_live_do_not_log_me".to_owned(),
             events: vec!["entry.published".to_owned()],
             enabled: true,
@@ -2101,8 +2450,14 @@ endpoints:
             !rendered.contains("whsec_live_do_not_log_me"),
             "Debug output leaked webhook secret: {rendered}"
         );
+        assert!(
+            !rendered.contains("SECRET_PATH_TOKEN") && !rendered.contains("TOPSECRET"),
+            "Debug output leaked secret deploy-hook URL token: {rendered}"
+        );
+        assert!(rendered.contains("https://hooks.example.com/[REDACTED]"));
         assert!(rendered.contains("[REDACTED]"));
-        assert_eq!(ep.effective_coalesce_seconds(), Some(MAX_WEBHOOK_COALESCE_SECONDS));
+        assert_eq!(MAX_WEBHOOK_COALESCE_SECONDS, 300);
+        assert_eq!(ep.effective_coalesce_seconds(), Some(300));
 
         let mut zero_ep = ep.clone();
         zero_ep.coalesce_seconds = Some(0);
@@ -2112,10 +2467,16 @@ endpoints:
     #[test]
     fn sanitize_delivery_error_strips_controls_and_bounds_length() {
         let dirty = "HTTP 503\r\nInjected:\tLine\0End";
-        assert_eq!(sanitize_delivery_error(dirty), "HTTP 503 Injected: Line End");
+        assert_eq!(
+            sanitize_delivery_error(dirty),
+            "HTTP 503 Injected: Line End"
+        );
 
         let huge = "x".repeat(1024);
-        assert_eq!(sanitize_delivery_error(&huge).chars().count(), MAX_DELIVERY_ERROR_CHARS);
+        assert_eq!(
+            sanitize_delivery_error(&huge).chars().count(),
+            MAX_DELIVERY_ERROR_CHARS
+        );
     }
 
     #[test]
@@ -2132,7 +2493,11 @@ endpoints:
     events: ["entry.deleted"]
 "#;
         let dup_err = WebhooksConfig::from_yaml_str(duplicate_yaml).unwrap_err();
-        assert!(dup_err.to_string().contains("duplicate webhook endpoint id"));
+        assert!(
+            dup_err
+                .to_string()
+                .contains("duplicate webhook endpoint id")
+        );
 
         let empty_yaml = r#"
 endpoints:
@@ -2153,7 +2518,11 @@ endpoints:
     events: ["entry.published"]
 "#;
         let retries_err = WebhooksConfig::from_yaml_str(excessive_retries_yaml).unwrap_err();
-        assert!(retries_err.to_string().contains("exceeds queued job ceiling"));
+        assert!(
+            retries_err
+                .to_string()
+                .contains("exceeds queued job ceiling")
+        );
 
         let max_allowed_yaml = r#"
 endpoints:
@@ -2167,9 +2536,9 @@ endpoints:
     }
 
     #[test]
-    fn format_safe_delivery_error_omits_secret_webhook_target_urls() {
+    fn format_safe_delivery_error_and_display_redact_secret_webhook_target_urls() {
         let err = WebhookError::SsrfBlocked {
-            target: "https://hooks.example.com/deploy/SECRET_TOKEN_XYZ?api_key=TOPSECRET"
+            target: "https://user:pass@hooks.example.com:8443/deploy/SECRET_TOKEN_XYZ?api_key=TOPSECRET#frag"
                 .to_owned(),
             reason: "host resolved to blocked IP 169.254.169.254".to_owned(),
         };
@@ -2177,5 +2546,146 @@ endpoints:
         assert!(safe.contains("SSRF"));
         assert!(!safe.contains("SECRET_TOKEN_XYZ"));
         assert!(!safe.contains("TOPSECRET"));
+
+        let displayed = err.to_string();
+        assert!(displayed.contains("https://hooks.example.com:8443/[REDACTED]"));
+        assert!(!displayed.contains("user:pass"));
+        assert!(!displayed.contains("SECRET_TOKEN_XYZ"));
+        assert!(!displayed.contains("TOPSECRET"));
+        assert!(!displayed.contains("frag"));
+
+        assert_eq!(
+            redact_webhook_url("not a valid url /secret"),
+            "[REDACTED_URL]"
+        );
+    }
+
+    #[test]
+    fn webhooks_config_validates_timeout_ms_bounds() {
+        for bad_ms in [0u64, 1, 99, 30_001, 120_000] {
+            let yaml = format!(
+                r#"
+endpoints:
+  - id: deploy
+    url: https://hooks.example.com/a
+    secret: s1
+    timeout_ms: {bad_ms}
+    events: ["entry.published"]
+"#
+            );
+            let err = WebhooksConfig::from_yaml_str(&yaml)
+                .expect_err(&format!("expected timeout_ms={bad_ms} to be rejected"));
+            assert!(
+                err.to_string().contains("timeout_ms"),
+                "expected timeout_ms error for {bad_ms}, got: {err}"
+            );
+        }
+
+        for good_ms in [100u64, 5_000, 30_000] {
+            let yaml = format!(
+                r#"
+endpoints:
+  - id: deploy
+    url: https://hooks.example.com/a
+    secret: s1
+    timeout_ms: {good_ms}
+    events: ["entry.published"]
+"#
+            );
+            assert!(
+                WebhooksConfig::from_yaml_str(&yaml).is_ok(),
+                "expected timeout_ms={good_ms} to be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn should_update_delivery_row_prevents_terminal_and_attempt_regressions() {
+        // Terminal `delivered` rows must NEVER be overwritten by anything.
+        assert!(!should_update_delivery_row("delivered", 1, "retrying", 2));
+        assert!(!should_update_delivery_row("delivered", 1, "failed", 2));
+        assert!(!should_update_delivery_row("delivered", 2, "delivered", 3));
+
+        // Lower attempt counts must NEVER overwrite newer attempts.
+        assert!(!should_update_delivery_row("retrying", 2, "retrying", 1));
+        assert!(!should_update_delivery_row("failed", 3, "delivered", 2));
+        assert!(!should_update_delivery_row("retrying", 3, "failed", 2));
+
+        // Terminal statuses on the same attempt cannot regress to `retrying`.
+        assert!(!should_update_delivery_row("failed", 1, "retrying", 1));
+        assert!(!should_update_delivery_row("skipped", 1, "retrying", 1));
+        assert!(!should_update_delivery_row("failed", 1, "failed", 1));
+
+        // Valid forward transitions remain permitted.
+        assert!(should_update_delivery_row("retrying", 1, "delivered", 2));
+        assert!(should_update_delivery_row("retrying", 1, "retrying", 2));
+        assert!(should_update_delivery_row("retrying", 1, "failed", 1));
+        assert!(should_update_delivery_row("failed", 1, "delivered", 2));
+    }
+
+    #[test]
+    fn deploy_coalesce_state_retains_trailing_edge_edits_and_recovers_attempt_correlation() {
+        let disp = WebhookDispatcher::new(Vec::new(), WebhookDispatcherConfig::default());
+
+        // Trigger #1 before delivery starts -> not in-flight.
+        assert!(!disp.record_deploy_trigger(
+            "vercel",
+            "entry.published",
+            &json!({ "slug": "first" }),
+        ));
+
+        // Delivery starts and snapshots seq = 1.
+        let (ev1, data1) = disp.begin_deploy_delivery(
+            "vercel",
+            "entry.published".to_owned(),
+            json!({ "slug": "fallback" }),
+        );
+        assert_eq!(ev1, "entry.published");
+        assert_eq!(data1["slug"], "first");
+        assert!(disp.is_deploy_in_flight("vercel"));
+
+        // Trigger #2 arrives WHILE in-flight -> reported as in-flight & retained.
+        assert!(disp.record_deploy_trigger(
+            "vercel",
+            "entry.deleted",
+            &json!({ "slug": "second" }),
+        ));
+
+        // Non-terminal retry keeps in-flight set and does not trigger premature follow-up.
+        assert!(disp.finish_deploy_delivery("vercel", false).is_none());
+        assert!(disp.is_deploy_in_flight("vercel"));
+
+        // Terminal completion clears in-flight and yields the trailing-edge payload!
+        let trailing = disp
+            .finish_deploy_delivery("vercel", true)
+            .expect("trailing-edge edit must be returned");
+        assert_eq!(trailing.0, "entry.deleted");
+        assert_eq!(trailing.1["slug"], "second");
+        assert!(!disp.is_deploy_in_flight("vercel"));
+
+        // Second delivery starts at seq = 2; with no further edits, terminal completion yields None.
+        let (ev2, data2) = disp.begin_deploy_delivery(
+            "vercel",
+            "entry.deleted".to_owned(),
+            json!({ "slug": "fallback" }),
+        );
+        assert_eq!(ev2, "entry.deleted");
+        assert_eq!(data2["slug"], "second");
+        assert!(disp.finish_deploy_delivery("vercel", true).is_none());
+
+        // Attempt correlation round-trips and cleans up on take.
+        disp.record_attempt_correlation(
+            "job-123".to_owned(),
+            "01JDELIVERY000000000000001",
+            "vercel",
+            "entry.published",
+        );
+        let recovered = disp
+            .take_attempt_correlation("job-123")
+            .expect("recovered attempt correlation");
+        assert_eq!(recovered.delivery_id, "01JDELIVERY000000000000001");
+        assert_eq!(recovered.endpoint_id, "vercel");
+        assert_eq!(recovered.event, "entry.published");
+        assert!(disp.take_attempt_correlation("job-123").is_none());
     }
 }

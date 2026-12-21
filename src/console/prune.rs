@@ -8,7 +8,7 @@ use laravel::config::Env;
 use laravel::console::{Console, clap};
 use laravel::db;
 use laravel::stream::TryStreamExt;
-use laravel::time::{Dates as _, Span, Timestamp, ToSpan};
+use laravel::time::{Dates as _, Timestamp, ToSpan};
 use serde::{Deserialize, Serialize};
 
 use crate::models::{AuditLog, DraftAutosave, WebhookDelivery};
@@ -35,6 +35,8 @@ pub const DEFAULT_PRUNE_AUDIT_LOGS_DAYS: u64 = 90;
 pub const DEFAULT_PRUNE_CHUNK_SIZE: u64 = 200;
 
 const MAX_PRUNE_CHUNK_SIZE: u64 = 5_000;
+
+const PRUNE_ISOLATION_LOCK_KEY: &str = "framework/command:17:maintenance:prune";
 
 /// Retention configuration resolved from `laravel::config::Env` (`.env`, process env, and test
 /// `.with_env(...)` overrides) during `StokeCoreProvider::config`.
@@ -126,6 +128,9 @@ pub struct PruneTableSummary {
 pub struct MaintenancePruneReport {
     /// `true` when pruning completed without errors.
     pub ok: bool,
+    /// Optional top-level error message when pruning could not run (e.g., invalid options or lock contention).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     /// Whether this run was a non-destructive `--dry-run`.
     pub dry_run: bool,
     /// Chunk size used for `chunk_by_id` pagination.
@@ -171,111 +176,148 @@ pub struct MaintenancePruneCommand {
     pub json: bool,
 }
 
-#[laravel::console::command(isolated, isolated_exit_code = 0)]
+#[laravel::console::command]
 impl MaintenancePruneCommand {
-    fn isolation_lock_expires_at(&self) -> Span {
-        30.minutes()
-    }
-
     async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
-        if self.chunk_size == 0 || self.chunk_size > MAX_PRUNE_CHUNK_SIZE {
-            console.error(format!(
-                "'--chunk-size' must be between 1 and {MAX_PRUNE_CHUNK_SIZE}."
-            ));
-            return Ok(1);
+        let as_json = self.json;
+        let dry_run = self.dry_run;
+        let chunk_size = self.chunk_size;
+        let lock = laravel::cache::lock(PRUNE_ISOLATION_LOCK_KEY, 30.minutes())?;
+        if let Some(code) = lock.get(|| execute_prune(self, console)).await? {
+            return Ok(code);
         }
 
-        let env_cfg = match laravel::resolve::<PruneRetentionConfig>().await {
-            Ok(cfg) => (*cfg).clone(),
-            Err(_) => PruneRetentionConfig::from_process_env(),
-        };
-
-        let autosaves_days = match resolve_retention_days(self.autosaves_days, &env_cfg.autosaves_days) {
-            Ok(days) => days,
-            Err(msg) => {
-                console.error(msg);
-                return Ok(1);
-            }
-        };
-        let webhooks_days =
-            match resolve_retention_days(self.webhooks_days, &env_cfg.webhook_deliveries_days) {
-                Ok(days) => days,
-                Err(msg) => {
-                    console.error(msg);
-                    return Ok(1);
-                }
-            };
-        let audit_days = match resolve_retention_days(self.audit_days, &env_cfg.audit_logs_days) {
-            Ok(days) => days,
-            Err(msg) => {
-                console.error(msg);
-                return Ok(1);
-            }
-        };
-
-        let conn = db::default_connection()?;
-
-        let draft_autosaves = if conn.schema().has_table("draft_autosaves").await? {
-            prune_draft_autosaves(autosaves_days, self.chunk_size, self.dry_run).await?
+        let msg = "The [maintenance:prune] command is already running.";
+        if as_json {
+            emit_prune_error(console, true, dry_run, chunk_size, msg)
         } else {
-            PruneTableSummary {
-                retention_days: autosaves_days,
-                table_present: false,
-                ..PruneTableSummary::default()
-            }
-        };
-
-        let webhook_deliveries = if conn.schema().has_table("webhook_deliveries").await? {
-            prune_webhook_deliveries(webhooks_days, self.chunk_size, self.dry_run).await?
-        } else {
-            PruneTableSummary {
-                retention_days: webhooks_days,
-                table_present: false,
-                ..PruneTableSummary::default()
-            }
-        };
-
-        let audit_logs = if conn.schema().has_table("audit_logs").await? {
-            prune_audit_logs(audit_days, self.chunk_size, self.dry_run).await?
-        } else {
-            PruneTableSummary {
-                retention_days: audit_days,
-                table_present: false,
-                ..PruneTableSummary::default()
-            }
-        };
-
-        let report = MaintenancePruneReport {
-            ok: true,
-            dry_run: self.dry_run,
-            chunk_size: self.chunk_size,
-            draft_autosaves,
-            webhook_deliveries,
-            audit_logs,
-        };
-
-        if self.json {
-            let payload = serde_json::to_string_pretty(&report).map_err(|err| {
-                std::io::Error::other(format!("failed to serialize prune report: {err}"))
-            })?;
-            console.line(payload);
-        } else {
-            let verb = if report.dry_run {
-                "Would prune"
-            } else {
-                "Pruned"
-            };
-            console.info(format!(
-                "{verb} {} draft autosave(s), {} webhook delivery row(s), and {} audit log(s) (chunk_size={}).",
-                report.draft_autosaves.rows,
-                report.webhook_deliveries.rows,
-                report.audit_logs.rows,
-                report.chunk_size,
-            ));
+            console.line(msg);
+            Ok(1)
         }
-
-        Ok(0)
     }
+}
+
+async fn execute_prune(cmd: MaintenancePruneCommand, console: &mut Console) -> laravel::Result<u8> {
+    if cmd.chunk_size == 0 || cmd.chunk_size > MAX_PRUNE_CHUNK_SIZE {
+        let msg = format!("'--chunk-size' must be between 1 and {MAX_PRUNE_CHUNK_SIZE}.");
+        return emit_prune_error(console, cmd.json, cmd.dry_run, cmd.chunk_size, &msg);
+    }
+
+    let env_cfg = match laravel::resolve::<PruneRetentionConfig>().await {
+        Ok(cfg) => (*cfg).clone(),
+        Err(_) => PruneRetentionConfig::from_process_env(),
+    };
+
+    let autosaves_days = match resolve_retention_days(cmd.autosaves_days, &env_cfg.autosaves_days) {
+        Ok(days) => days,
+        Err(msg) => {
+            return emit_prune_error(console, cmd.json, cmd.dry_run, cmd.chunk_size, &msg);
+        }
+    };
+    let webhooks_days =
+        match resolve_retention_days(cmd.webhooks_days, &env_cfg.webhook_deliveries_days) {
+            Ok(days) => days,
+            Err(msg) => {
+                return emit_prune_error(console, cmd.json, cmd.dry_run, cmd.chunk_size, &msg);
+            }
+        };
+    let audit_days = match resolve_retention_days(cmd.audit_days, &env_cfg.audit_logs_days) {
+        Ok(days) => days,
+        Err(msg) => {
+            return emit_prune_error(console, cmd.json, cmd.dry_run, cmd.chunk_size, &msg);
+        }
+    };
+
+    let conn = db::default_connection()?;
+
+    let draft_autosaves = if conn.schema().has_table("draft_autosaves").await? {
+        prune_draft_autosaves(autosaves_days, cmd.chunk_size, cmd.dry_run).await?
+    } else {
+        PruneTableSummary {
+            retention_days: autosaves_days,
+            table_present: false,
+            ..PruneTableSummary::default()
+        }
+    };
+
+    let webhook_deliveries = if conn.schema().has_table("webhook_deliveries").await? {
+        prune_webhook_deliveries(webhooks_days, cmd.chunk_size, cmd.dry_run).await?
+    } else {
+        PruneTableSummary {
+            retention_days: webhooks_days,
+            table_present: false,
+            ..PruneTableSummary::default()
+        }
+    };
+
+    let audit_logs = if conn.schema().has_table("audit_logs").await? {
+        prune_audit_logs(audit_days, cmd.chunk_size, cmd.dry_run).await?
+    } else {
+        PruneTableSummary {
+            retention_days: audit_days,
+            table_present: false,
+            ..PruneTableSummary::default()
+        }
+    };
+
+    let report = MaintenancePruneReport {
+        ok: true,
+        error: None,
+        dry_run: cmd.dry_run,
+        chunk_size: cmd.chunk_size,
+        draft_autosaves,
+        webhook_deliveries,
+        audit_logs,
+    };
+
+    if cmd.json {
+        let payload = serde_json::to_string_pretty(&report).map_err(|err| {
+            std::io::Error::other(format!("failed to serialize prune report: {err}"))
+        })?;
+        console.line(payload);
+    } else {
+        let verb = if report.dry_run {
+            "Would prune"
+        } else {
+            "Pruned"
+        };
+        console.info(format!(
+            "{verb} {} draft autosave(s), {} webhook delivery row(s), and {} audit log(s) (chunk_size={}).",
+            report.draft_autosaves.rows,
+            report.webhook_deliveries.rows,
+            report.audit_logs.rows,
+            report.chunk_size,
+        ));
+    }
+
+    Ok(0)
+}
+
+fn emit_prune_error(
+    console: &mut Console,
+    as_json: bool,
+    dry_run: bool,
+    chunk_size: u64,
+    message: &str,
+) -> laravel::Result<u8> {
+    if as_json {
+        let report = MaintenancePruneReport {
+            ok: false,
+            error: Some(message.to_owned()),
+            dry_run,
+            chunk_size,
+            draft_autosaves: PruneTableSummary::default(),
+            webhook_deliveries: PruneTableSummary::default(),
+            audit_logs: PruneTableSummary::default(),
+        };
+        let payload = serde_json::to_string_pretty(&report).map_err(|err| {
+            std::io::Error::other(format!("failed to serialize prune error report: {err}"))
+        })?;
+        console.line(payload);
+    } else {
+        console.error(message);
+    }
+    Ok(1)
 }
 
 fn parse_retention_env_value(
@@ -453,4 +495,84 @@ async fn prune_audit_logs(
         chunks,
         table_present: true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use laravel::testing::prelude::*;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn maintenance_prune_lock_contention_preserves_json_stdout_contract_and_exits_1() {
+        let dir = TempDir::new().expect("temp dir");
+        let app = crate::app::configure_with_root(dir.path())
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_envs([
+                ("APP_ENV", "testing"),
+                (
+                    "APP_KEY",
+                    "base64:dGVzdC1zdG9rZS1wcnVuZS1sb2NrLWtleS0zMmJ5dGU=",
+                ),
+                ("DB_CONNECTION", "sqlite"),
+                ("DATABASE_URL", "sqlite::memory:"),
+            ])
+            .create();
+        app.command("migrate --force").await.assert_successful();
+
+        let (owner_tx, owner_rx) = tokio::sync::oneshot::channel::<()>();
+        let (acquired_tx, acquired_rx) = tokio::sync::oneshot::channel::<()>();
+        let app_for_lock = app.clone();
+        let holder = tokio::spawn(async move {
+            app_for_lock
+                .scope(async move || {
+                    let lock = laravel::cache::lock(PRUNE_ISOLATION_LOCK_KEY, 5.minutes())
+                        .expect("create prune lock");
+                    assert!(lock.acquire().await.expect("acquire prune lock"));
+                    let _ = acquired_tx.send(());
+                    let _ = owner_rx.await;
+                    let _ = lock.release().await;
+                })
+                .await;
+        });
+
+        acquired_rx.await.expect("lock acquired");
+
+        // 1. `--json` contention MUST exit 1 and emit strictly valid JSON to stdout.
+        let blocked_json = app.command("maintenance:prune --json").await;
+        blocked_json.assert_exit_code(1);
+        assert!(
+            blocked_json.error_output().is_empty(),
+            "expected empty stderr in --json mode, got: {:?}",
+            blocked_json.error_output()
+        );
+        let report: MaintenancePruneReport = serde_json::from_str(blocked_json.output())
+            .expect("contended maintenance:prune --json must emit valid JSON");
+        assert!(!report.ok);
+        assert!(
+            report
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("already running")
+        );
+
+        // 2. Non-JSON contention exits 1 with the human message.
+        let blocked_plain = app.command("maintenance:prune").await;
+        blocked_plain
+            .assert_exit_code(1)
+            .assert_output_contains("The [maintenance:prune] command is already running.");
+
+        let _ = owner_tx.send(());
+        holder.await.expect("lock holder finished");
+
+        // 3. After release, command succeeds cleanly with valid JSON.
+        let ok = app.command("maintenance:prune --json").await;
+        ok.assert_successful();
+        let ok_report: MaintenancePruneReport =
+            serde_json::from_str(ok.output()).expect("valid json after lock release");
+        assert!(ok_report.ok);
+        assert!(ok_report.error.is_none());
+    }
 }
