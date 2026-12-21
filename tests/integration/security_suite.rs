@@ -1480,7 +1480,7 @@ async fn tm16_csrf_rejects_cross_site_cp_and_broadcasting_mutations_with_403()
             .await;
         login_resp.assert_redirect();
 
-        // 1. Cross-site POST /cp/assets/folders without CSRF token -> 403 + X-CSRF-Error
+        // 1. Cross-site POST /cp/assets/folders without CSRF token -> 403 + X-CSRF-Error + unified JSON envelope
         let csrf_folder = app
             .post("/cp/assets/folders")
             .with_cookies_from(&login_resp)
@@ -1490,6 +1490,9 @@ async fn tm16_csrf_rejects_cross_site_cp_and_broadcasting_mutations_with_403()
             .await;
         assert_eq!(csrf_folder.status(), 403);
         assert_eq!(csrf_folder.header("x-csrf-error"), Some("token-mismatch"));
+        assert_eq!(csrf_folder.header("cache-control"), Some("private, no-store"));
+        let csrf_folder_json: Value = csrf_folder.json();
+        assert_eq!(csrf_folder_json["error"], "csrf_token_mismatch");
 
         // 2. Cross-site POST /cp/collections/articles without CSRF token -> 403 + X-CSRF-Error
         let csrf_entry = app

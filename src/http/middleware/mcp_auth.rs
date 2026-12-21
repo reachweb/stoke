@@ -22,7 +22,7 @@ use url::Url;
 
 use crate::http::errors::mcp_json_error;
 use crate::http::origin::{
-    OriginRule, normalize_host, parse_allowed_origin_rule, parse_origin_header,
+    OriginRule, normalize_host, parse_allowed_origin_rule, parse_authority, parse_origin_header,
 };
 use crate::models::McpToken;
 use crate::services::mcp_sinks::McpHttpRuntime;
@@ -37,10 +37,13 @@ pub const PAT_DISPLAY_PREFIX_LEN: usize = 16;
 const LAST_USED_UPDATE_THROTTLE: Duration = Duration::from_secs(60);
 
 /// Hard upper bound on tracked session bindings to prevent unbounded memory growth.
+/// Once full, expired bindings (> [`SESSION_BINDING_TTL`]) are reaped; live sessions are never
+/// silently evicted (new session initialization fails closed with `503` until sessions close).
 const MAX_TRACKED_SESSIONS: usize = 16_384;
 
-/// Idle TTL for tracked session bindings (2x `LocalSessionManager` default 300s keep-alive).
-const SESSION_BINDING_TTL: Duration = Duration::from_secs(600);
+/// Conservative upper TTL (24h) before reaping unclosed session bindings at capacity so long-lived
+/// SSE streams (`sse_keep_alive: 15s`) are never prematurely evicted while active.
+const SESSION_BINDING_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Soft upper bound triggering stale-entry pruning on per-token `last_used_at` throttle cache.
 const MAX_TRACKED_TOKENS: usize = 16_384;
@@ -119,24 +122,8 @@ struct ParsedHost {
 }
 
 fn parse_host_authority(raw: &str) -> Option<ParsedHost> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains('@')
-        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        return None;
-    }
-    let authority = laravel::axum::http::uri::Authority::try_from(trimmed).ok()?;
-    let host = normalize_host(authority.host());
-    if host.is_empty() {
-        return None;
-    }
-    Some(ParsedHost {
-        host,
-        port: authority.port_u16(),
-    })
+    let (host, port) = parse_authority(raw)?;
+    Some(ParsedHost { host, port })
 }
 
 /// Derives the fail-closed `allowed_hosts` allowlist from `config.sites[].url`, optional `APP_URL`,
@@ -155,7 +142,7 @@ pub fn compute_allowed_hosts(
     };
 
     if include_loopback_defaults {
-        for loopback in ["localhost", "127.0.0.1", "::1"] {
+        for loopback in ["localhost", "127.0.0.1", "[::1]"] {
             push_unique(loopback.to_owned());
         }
     }
@@ -165,14 +152,15 @@ pub fn compute_allowed_hosts(
             && let Some(host) = parsed.host_str()
         {
             let norm = normalize_host(host);
-            if let Some(port) = parsed.port() {
-                if norm.contains(':') {
-                    push_unique(format!("[{norm}]:{port}"));
-                } else {
-                    push_unique(format!("{norm}:{port}"));
-                }
+            let formatted_host = if norm.contains(':') {
+                format!("[{norm}]")
             } else {
-                push_unique(norm);
+                norm
+            };
+            if let Some(port) = parsed.port() {
+                push_unique(format!("{formatted_host}:{port}"));
+            } else {
+                push_unique(formatted_host);
             }
         }
     }
@@ -182,14 +170,15 @@ pub fn compute_allowed_hosts(
         && let Some(host) = parsed.host_str()
     {
         let norm = normalize_host(host);
-        if let Some(port) = parsed.port() {
-            if norm.contains(':') {
-                push_unique(format!("[{norm}]:{port}"));
-            } else {
-                push_unique(format!("{norm}:{port}"));
-            }
+        let formatted_host = if norm.contains(':') {
+            format!("[{norm}]")
         } else {
-            push_unique(norm);
+            norm
+        };
+        if let Some(port) = parsed.port() {
+            push_unique(format!("{formatted_host}:{port}"));
+        } else {
+            push_unique(formatted_host);
         }
     }
 
@@ -198,7 +187,7 @@ pub fn compute_allowed_hosts(
     if hosts.is_empty() {
         hosts.push("localhost".to_owned());
         hosts.push("127.0.0.1".to_owned());
-        hosts.push("::1".to_owned());
+        hosts.push("[::1]".to_owned());
     }
 
     hosts
@@ -365,23 +354,36 @@ impl McpAuthState {
         }
     }
 
+    /// Returns `true` when there is capacity to track a new `Mcp-Session-Id` without evicting
+    /// active session ownership bindings.
+    #[must_use]
+    pub fn has_session_capacity(&self) -> bool {
+        let now = Instant::now();
+        let mut guard = self
+            .session_bindings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() < MAX_TRACKED_SESSIONS {
+            return true;
+        }
+        guard.retain(|_, b| now.saturating_duration_since(b.last_seen) < SESSION_BINDING_TTL);
+        guard.len() < MAX_TRACKED_SESSIONS
+    }
+
     /// Binds a newly initialized `Mcp-Session-Id` to its authenticating `token_id`.
-    pub fn bind_session(&self, session_id: String, token_id: i64) {
+    ///
+    /// Never evicts live ownership bindings (preventing cross-token hijack on capacity pressure);
+    /// reaps only expired (> [`SESSION_BINDING_TTL`]) entries and returns `false` if still full.
+    pub fn bind_session(&self, session_id: String, token_id: i64) -> bool {
         let now = Instant::now();
         let mut guard = self
             .session_bindings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.len() >= MAX_TRACKED_SESSIONS && !guard.contains_key(&session_id) {
-            // First reap idle sessions past TTL, then evict the least-recently-seen entry.
             guard.retain(|_, b| now.saturating_duration_since(b.last_seen) < SESSION_BINDING_TTL);
-            if guard.len() >= MAX_TRACKED_SESSIONS
-                && let Some(oldest_key) = guard
-                    .iter()
-                    .min_by_key(|(_, b)| b.last_seen)
-                    .map(|(k, _)| k.clone())
-            {
-                guard.remove(&oldest_key);
+            if guard.len() >= MAX_TRACKED_SESSIONS {
+                return false;
             }
         }
         guard.insert(
@@ -391,6 +393,7 @@ impl McpAuthState {
                 last_seen: now,
             },
         );
+        true
     }
 
     /// Removes a terminated or expired `Mcp-Session-Id` binding.
@@ -640,13 +643,20 @@ impl Middleware for McpBearerAuth {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
-        if let Some(ref sid) = incoming_session_id
-            && !auth_state.check_session_owner(sid, token_row.id)
-        {
+        if let Some(ref sid) = incoming_session_id {
+            if !auth_state.check_session_owner(sid, token_row.id) {
+                return Ok(mcp_json_error(
+                    StatusCode::FORBIDDEN,
+                    "SESSION_OWNER_MISMATCH",
+                    "Mcp-Session-Id belongs to a different access token.",
+                    None,
+                ));
+            }
+        } else if request.method() == Method::POST && !auth_state.has_session_capacity() {
             return Ok(mcp_json_error(
-                StatusCode::FORBIDDEN,
-                "SESSION_OWNER_MISMATCH",
-                "Mcp-Session-Id belongs to a different access token.",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "MCP_SESSION_CAPACITY_EXCEEDED",
+                "MCP active session capacity reached; close idle sessions and retry.",
                 None,
             ));
         }
@@ -726,8 +736,14 @@ impl Middleware for McpBearerAuth {
             .and_then(|h| h.to_str().ok())
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            && !auth_state.bind_session(new_sid.to_owned(), token_id)
         {
-            auth_state.bind_session(new_sid.to_owned(), token_id);
+            return Ok(mcp_json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "MCP_SESSION_CAPACITY_EXCEEDED",
+                "MCP active session capacity reached; close idle sessions and retry.",
+                None,
+            ));
         }
 
         if let Some(ref sid) = incoming_session_id
@@ -824,15 +840,33 @@ mod tests {
         assert!(!state.is_origin_allowed("http://127.0.0.1:8000/extra"));
         assert!(!state.is_origin_allowed("http://user@127.0.0.1:8000"));
 
-        // Allowed hosts
+        // Allowed hosts (including bracketed IPv6 loopback!)
         assert_eq!(state.is_host_allowed("localhost"), Some(true));
         assert_eq!(state.is_host_allowed("localhost:8000"), Some(true));
         assert_eq!(state.is_host_allowed("127.0.0.1:8000"), Some(true));
+        assert_eq!(state.is_host_allowed("[::1]"), Some(true));
+        assert_eq!(state.is_host_allowed("[::1]:8000"), Some(true));
         assert_eq!(state.is_host_allowed("cms.example.com"), Some(true));
 
-        // Disallowed and malformed hosts
+        // Disallowed and malformed hosts (including bracket spoofing & invalid ports)
         assert_eq!(state.is_host_allowed("evil.attacker.test"), Some(false));
         assert_eq!(state.is_host_allowed("bad host/path"), None);
+        assert_eq!(state.is_host_allowed("[cms.example.com]evil.com"), None);
+        assert_eq!(state.is_host_allowed("[localhost]evil.com"), None);
+        assert_eq!(state.is_host_allowed("localhost:99999"), None);
+        assert_eq!(state.is_host_allowed("localhost:evil"), None);
+        assert_eq!(state.is_host_allowed("localhost:"), None);
+        assert!(!state.is_origin_allowed("https://[cms.example.com]evil.com"));
+        assert!(!state.is_origin_allowed("https://cms.example.com:99999"));
+
+        // Production IPv6 site URLs (portless & explicit port) work cleanly with bracketed Host.
+        let mut ipv6_cfg = StokeConfig::default();
+        ipv6_cfg.sites[0].url = "https://[2001:db8::1]".to_owned();
+        let ipv6_state = McpAuthState::from_config(&ipv6_cfg, None, false);
+        assert_eq!(ipv6_state.allowed_hosts(), &["[2001:db8::1]".to_owned()]);
+        assert_eq!(ipv6_state.is_host_allowed("[2001:db8::1]"), Some(true));
+        assert_eq!(ipv6_state.is_host_allowed("[2001:db8::1]:443"), Some(true));
+        assert_eq!(ipv6_state.is_host_allowed("[2001:db8::2]"), Some(false));
 
         // Production site with explicit port rejects mismatched ports (no implicit wildcard port).
         let mut prod_cfg = StokeConfig::default();
@@ -888,7 +922,7 @@ mod tests {
                 .expect("other token allowed");
             assert_eq!(other.remaining(), 1);
 
-            state_a.bind_session("sess-a".to_owned(), 1);
+            assert!(state_a.bind_session("sess-a".to_owned(), 1));
             assert!(state_a.check_session_owner("sess-a", 1));
             assert!(!state_a.check_session_owner("sess-a", 2));
             state_a.unbind_session("sess-a");

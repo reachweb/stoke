@@ -920,3 +920,62 @@ async fn cli_token_create_and_token_revoke_support_console_search_and_revoke_htt
         })
         .await;
 }
+
+#[tokio::test]
+async fn mcp_http_rejects_bracket_spoofed_host_and_origin_and_accepts_ipv6_loopback() {
+    let fx = build_mcp_http_fixture();
+    let (token, _) = fx
+        .app
+        .scope(async || insert_pat("ipv6-pat", json!(["mcp:read"]), false, 60, false, false).await)
+        .await;
+
+    // 1. Valid bracketed IPv6 loopback Host MUST be accepted (200 OK).
+    let ipv6_resp = fx
+        .app
+        .post("/mcp")
+        .json(initialize_payload())
+        .header("Host", "[::1]:8000")
+        .header("Origin", "http://127.0.0.1:8000")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Authorization", format!("Bearer {token}"))
+        .await;
+    assert_eq!(
+        ipv6_resp.status().as_u16(),
+        200,
+        "valid IPv6 loopback Host must succeed: {}",
+        ipv6_resp.text()
+    );
+
+    // 2. Bracketed host-prefix spoof `[localhost]evil.com` MUST be rejected (400 INVALID_HOST).
+    let spoof_host = fx
+        .app
+        .post("/mcp")
+        .json(initialize_payload())
+        .header("Host", "[localhost]evil.com")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Authorization", format!("Bearer {token}"))
+        .await;
+    assert_eq!(spoof_host.status().as_u16(), 400);
+
+    // 3. Overflowing port `localhost:99999` and bracket-spoofed Origin MUST be rejected.
+    let bad_port_host = fx
+        .app
+        .post("/mcp")
+        .json(initialize_payload())
+        .header("Host", "localhost:99999")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Authorization", format!("Bearer {token}"))
+        .await;
+    assert_eq!(bad_port_host.status().as_u16(), 400);
+
+    let spoof_origin = fx
+        .app
+        .post("/mcp")
+        .json(initialize_payload())
+        .header("Host", "127.0.0.1:8000")
+        .header("Origin", "http://[127.0.0.1]evil.com:8000")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Authorization", format!("Bearer {token}"))
+        .await;
+    assert_eq!(spoof_origin.status().as_u16(), 403);
+}

@@ -18,6 +18,10 @@
 //! 3. **Baseline security headers** (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
 //!    `Referrer-Policy: no-referrer`, and `Cache-Control: no-store` on non-`101` HTTP responses).
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::str::FromStr as _;
+
+use laravel::axum::extract::ConnectInfo;
 use laravel::config::Config;
 use laravel::config::app::Environment;
 use laravel::http::header::{
@@ -30,7 +34,7 @@ use stoke_core::config::StokeConfig;
 
 use crate::http::errors::api_error_response;
 use crate::http::origin::{
-    OriginRule, ParsedOrigin, normalize_host, parse_allowed_origin_rule, parse_origin_from_url,
+    OriginRule, ParsedOrigin, parse_allowed_origin_rule, parse_authority, parse_origin_from_url,
     parse_origin_header,
 };
 
@@ -51,6 +55,103 @@ pub struct ReverbHardeningEnv {
     pub upgrade_rpm: Option<u32>,
     /// Optional `STOKE_REVERB_API_RPM` override.
     pub api_rpm: Option<u32>,
+    /// Opt-in comma-separated `STOKE_TRUSTED_PROXIES` IP/CIDR list (fail-closed when empty).
+    pub trusted_proxies: Vec<String>,
+}
+
+/// Parsed IP/CIDR trusted proxy matcher mirroring `laravel-rust`'s `TrustProxies`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TrustedProxyEntry {
+    All,
+    V4 { network: u32, mask: u32 },
+    V6 { network: u128, mask: u128 },
+}
+
+impl TrustedProxyEntry {
+    fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed == "*" {
+            return Some(Self::All);
+        }
+        if let Some((ip_str, prefix_str)) = trimmed.split_once('/') {
+            let prefix: u32 = prefix_str.parse().ok()?;
+            match IpAddr::from_str(ip_str).ok()?.to_canonical() {
+                IpAddr::V4(v4) if prefix <= 32 => {
+                    let mask = if prefix == 0 { 0 } else { !0u32 << (32 - prefix) };
+                    Some(Self::V4 {
+                        network: u32::from(v4) & mask,
+                        mask,
+                    })
+                }
+                IpAddr::V6(v6) if prefix <= 128 => {
+                    let mask = if prefix == 0 {
+                        0
+                    } else {
+                        !0u128 << (128 - prefix)
+                    };
+                    Some(Self::V6 {
+                        network: u128::from(v6) & mask,
+                        mask,
+                    })
+                }
+                _ => None,
+            }
+        } else {
+            match IpAddr::from_str(trimmed).ok()?.to_canonical() {
+                IpAddr::V4(v4) => Some(Self::V4 {
+                    network: u32::from(v4),
+                    mask: !0u32,
+                }),
+                IpAddr::V6(v6) => Some(Self::V6 {
+                    network: u128::from(v6),
+                    mask: !0u128,
+                }),
+            }
+        }
+    }
+
+    fn contains(&self, ip: IpAddr) -> bool {
+        match (self, ip.to_canonical()) {
+            (Self::All, _) => true,
+            (Self::V4 { network, mask }, IpAddr::V4(v4)) => (u32::from(v4) & mask) == *network,
+            (Self::V6 { network, mask }, IpAddr::V6(v6)) => (u128::from(v6) & mask) == *network,
+            _ => false,
+        }
+    }
+}
+
+/// Parses a single `X-Forwarded-For` element (`203.0.113.5`, `203.0.113.5:54321`, `[2001:db8::1]:443`).
+fn parse_forwarded_ip(entry: &str) -> Option<IpAddr> {
+    let trimmed = entry.trim();
+    let ip = IpAddr::from_str(trimmed)
+        .or_else(|_| SocketAddr::from_str(trimmed).map(|s| s.ip()))
+        .or_else(|_| {
+            let inner = trimmed
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or_default();
+            IpAddr::from_str(inner)
+        })
+        .ok()?;
+    Some(ip.to_canonical())
+}
+
+/// Validates a comma-separated `STOKE_TRUSTED_PROXIES` list, returning normalized entries or an error.
+pub(crate) fn parse_trusted_proxies_env(raw: &str) -> Result<Vec<String>, String> {
+    let mut entries = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if TrustedProxyEntry::parse(trimmed).is_none() {
+            return Err(format!(
+                "invalid STOKE_TRUSTED_PROXIES entry '{trimmed}': expected an IP address, CIDR network (e.g. 127.0.0.1, 10.0.0.0/8), or '*'"
+            ));
+        }
+        entries.push(trimmed.to_owned());
+    }
+    Ok(entries)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +182,7 @@ pub struct ReverbHardeningMiddleware {
     allowed_origins: Vec<ReverbOriginRule>,
     upgrade_limit_rpm: u32,
     api_limit_rpm: u32,
+    trusted_proxies: Vec<TrustedProxyEntry>,
 }
 
 impl ReverbHardeningMiddleware {
@@ -176,12 +278,61 @@ impl ReverbHardeningMiddleware {
             .filter(|&v| v > 0)
             .unwrap_or(DEFAULT_REVERB_API_RPM);
 
+        let trusted_proxies: Vec<TrustedProxyEntry> = env_overrides
+            .trusted_proxies
+            .iter()
+            .filter_map(|raw| TrustedProxyEntry::parse(raw))
+            .collect();
+
         Self {
             path_prefix: normalize_reverb_path_prefix(&config.reverb.path),
             allowed_origins: rules,
             upgrade_limit_rpm,
             api_limit_rpm,
+            trusted_proxies,
         }
+    }
+
+    fn is_trusted_proxy(&self, ip: IpAddr) -> bool {
+        self.trusted_proxies.iter().any(|rule| rule.contains(ip))
+    }
+
+    fn effective_client_ip(&self, request: &Request) -> IpAddr {
+        let peer = request
+            .extension::<ConnectInfo<SocketAddr>>()
+            .map(|info| info.0.ip().to_canonical())
+            .unwrap_or_else(|| request.ip().to_canonical());
+
+        if self.trusted_proxies.is_empty() || !self.is_trusted_proxy(peer) {
+            return peer;
+        }
+
+        let forwarded: Vec<IpAddr> = request
+            .headers()
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .filter_map(parse_forwarded_ip)
+            .collect();
+
+        let trusts_all = self
+            .trusted_proxies
+            .iter()
+            .any(|rule| matches!(rule, TrustedProxyEntry::All));
+        forwarded
+            .iter()
+            .rev()
+            .find(|&&addr| {
+                if trusts_all {
+                    addr != peer
+                } else {
+                    !self.is_trusted_proxy(addr)
+                }
+            })
+            .or_else(|| forwarded.first())
+            .copied()
+            .unwrap_or(peer)
     }
 
     /// Validates an incoming `Origin` header value against the fail-closed allowlist.
@@ -318,23 +469,24 @@ impl Middleware for ReverbHardeningMiddleware {
         }
 
         // 2. Shared-store per-IP rate limiting via `Throttle::by`.
+        let client_ip = self.effective_client_ip(&request);
         let response_result = match route_kind {
             ReverbRouteKind::WebSocketUpgrade => {
-                let key = format!("reverb:upgrade:{}", request.ip());
+                let key = format!("reverb:upgrade:{client_ip}");
                 let throttle = Throttle::per_minute(self.upgrade_limit_rpm)
                     .bucket("reverb-upgrade")
                     .by(key);
                 throttle.handle(request, next).await
             }
             ReverbRouteKind::HttpApi => {
-                let key = format!("reverb:api:{}", request.ip());
+                let key = format!("reverb:api:{client_ip}");
                 let throttle = Throttle::per_minute(self.api_limit_rpm)
                     .bucket("reverb-api")
                     .by(key);
                 throttle.handle(request, next).await
             }
             ReverbRouteKind::Other => {
-                let key = format!("reverb:other:{}", request.ip());
+                let key = format!("reverb:other:{client_ip}");
                 let throttle = Throttle::per_minute(self.upgrade_limit_rpm)
                     .bucket("reverb-other")
                     .by(key);
@@ -407,8 +559,13 @@ fn parse_reverb_host_pattern(raw: &str, allow_http: bool) -> Option<ReverbOrigin
         if rest.is_empty() || rest.contains('*') || rest.starts_with('.') || !rest.contains('.') {
             return None;
         }
+        let (host, port) = parse_authority(rest)?;
+        if port.is_some() || Ipv4Addr::from_str(&host).is_ok() || Ipv6Addr::from_str(&host).is_ok()
+        {
+            return None;
+        }
         return Some(ReverbOriginRule::HostPattern {
-            suffix: rest.to_owned(),
+            suffix: host,
             wildcard_subdomain: true,
             allow_http,
         });
@@ -418,9 +575,8 @@ fn parse_reverb_host_pattern(raw: &str, allow_http: bool) -> Option<ReverbOrigin
         return None;
     }
 
-    let authority = laravel::axum::http::uri::Authority::try_from(trimmed.as_str()).ok()?;
-    let host = normalize_host(authority.host());
-    if host.is_empty() || authority.port_u16().is_some() {
+    let (host, port) = parse_authority(&trimmed)?;
+    if host.is_empty() || port.is_some() {
         return None;
     }
 
@@ -461,6 +617,7 @@ mod tests {
             extra_allowed_origins: Some("https://preview.example.com".to_owned()),
             upgrade_rpm: None,
             api_rpm: None,
+            trusted_proxies: Vec::new(),
         };
         let mw = ReverbHardeningMiddleware::from_config(&stoke, &cfg, &env);
 
@@ -469,7 +626,8 @@ mod tests {
         assert!(mw.is_origin_allowed("https://studio.example.com:8443"));
         assert!(mw.is_origin_allowed("https://preview.example.com"));
 
-        // Scheme downgrade, wrong port, default localhost, null, subdomain spoof, evil domain rejected.
+        // Scheme downgrade, wrong port, default localhost, null, subdomain spoof, evil domain,
+        // bracketed authority spoof, and overflowing/invalid ports rejected.
         assert!(!mw.is_origin_allowed("http://cms.example.com"));
         assert!(!mw.is_origin_allowed("https://studio.example.com:9000"));
         assert!(!mw.is_origin_allowed("http://localhost:8000"));
@@ -478,6 +636,10 @@ mod tests {
         assert!(!mw.is_origin_allowed("https://cms.example.com.evil.test"));
         assert!(!mw.is_origin_allowed("https://cms.example.com/path"));
         assert!(!mw.is_origin_allowed("https://user@cms.example.com"));
+        assert!(!mw.is_origin_allowed("https://[cms.example.com]evil.com"));
+        assert!(!mw.is_origin_allowed("https://cms.example.com:99999"));
+        assert!(!mw.is_origin_allowed("https://cms.example.com:abc"));
+        assert!(!mw.is_origin_allowed("https://cms.example.com:"));
     }
 
     #[test]
@@ -487,6 +649,8 @@ mod tests {
             "*".to_owned(),
             "*.editorial.example.com".to_owned(),
             "admin.example.com".to_owned(),
+            "[cms.example.com]junk".to_owned(),
+            "bad.example.com:notaport".to_owned(),
         ];
         let mw = ReverbHardeningMiddleware::from_config(&stoke, &cfg, &ReverbHardeningEnv::default());
 
@@ -495,7 +659,136 @@ mod tests {
         assert!(!mw.is_origin_allowed("http://desk.editorial.example.com"));
         assert!(!mw.is_origin_allowed("https://editorial.example.com"));
         assert!(!mw.is_origin_allowed("https://evil-editorial.example.com"));
+        assert!(!mw.is_origin_allowed("https://[desk.editorial.example.com]evil.com"));
+        assert!(!mw.is_origin_allowed("https://bad.example.com"));
         assert!(!mw.is_origin_allowed("https://unlisted.other.test"));
+    }
+
+    #[tokio::test]
+    async fn trusted_proxies_isolate_client_ips_and_fail_closed_when_unconfigured() {
+        let (stoke, cfg) = prod_config();
+
+        // 1. Direct Reverb middleware IP resolution (Reverb does not run HTTP kernel TrustProxies).
+        let strict_mw = ReverbHardeningMiddleware::from_config(
+            &stoke,
+            &cfg,
+            &ReverbHardeningEnv {
+                upgrade_rpm: Some(1),
+                ..ReverbHardeningEnv::default()
+            },
+        );
+        let proxied_mw = ReverbHardeningMiddleware::from_config(
+            &stoke,
+            &cfg,
+            &ReverbHardeningEnv {
+                upgrade_rpm: Some(1),
+                trusted_proxies: vec!["127.0.0.1".to_owned(), "10.0.0.0/8".to_owned()],
+                ..ReverbHardeningEnv::default()
+            },
+        );
+
+        let build_req = |peer: IpAddr, xff: &str| {
+            let mut http_req = laravel::axum::http::Request::builder()
+                .method("GET")
+                .uri("/app/key")
+                .header("Origin", "https://cms.example.com")
+                .header("X-Forwarded-For", xff)
+                .body(laravel::axum::body::Body::empty())
+                .unwrap();
+            http_req
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::new(peer, 44321)));
+            Request::from_http(http_req)
+        };
+
+        let peer_loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let peer_untrusted = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42));
+
+        // Unconfigured trusted_proxies ignores XFF (fail-closed -> peer IP).
+        assert_eq!(
+            strict_mw.effective_client_ip(&build_req(peer_loopback, "203.0.113.10")),
+            peer_loopback
+        );
+        // Configured trusted_proxies strips trailing trusted proxies and selects rightmost untrusted hop.
+        assert_eq!(
+            proxied_mw.effective_client_ip(&build_req(
+                peer_loopback,
+                "198.51.100.1, 203.0.113.10, 10.0.0.5"
+            )),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))
+        );
+        // Untrusted peer cannot spoof X-Forwarded-For even when trusted_proxies is configured.
+        assert_eq!(
+            proxied_mw.effective_client_ip(&build_req(peer_untrusted, "203.0.113.10")),
+            peer_untrusted
+        );
+
+        // 2. End-to-end throttling with HTTP kernel TrustProxies aligned to STOKE_TRUSTED_PROXIES.
+        let make_app = |trusted: Vec<String>| {
+            let mw = ReverbHardeningMiddleware::from_config(
+                &stoke,
+                &cfg,
+                &ReverbHardeningEnv {
+                    upgrade_rpm: Some(1),
+                    trusted_proxies: trusted.clone(),
+                    ..ReverbHardeningEnv::default()
+                },
+            );
+            Application::configure()
+                .for_testing(env!("CARGO_MANIFEST_DIR"))
+                .with_middleware(move |middleware, _| {
+                    if !trusted.is_empty() {
+                        middleware
+                            .try_trust_proxies(&trusted)
+                            .expect("valid trusted proxies");
+                    }
+                })
+                .with_routing(move |routing, _| {
+                    routing.routes(move |route| {
+                        route.middleware(mw).group(|route| {
+                            route.get("/app/{key}", async || "upgrade-ok");
+                        });
+                    });
+                })
+                .create()
+        };
+
+        // Default (no STOKE_TRUSTED_PROXIES): XFF ignored -> both clients share 127.0.0.1.
+        let strict_app = make_app(Vec::new());
+        strict_app
+            .get("/app/key")
+            .header("Origin", "https://cms.example.com")
+            .header("X-Forwarded-For", "203.0.113.10")
+            .await
+            .assert_ok();
+        strict_app
+            .get("/app/key")
+            .header("Origin", "https://cms.example.com")
+            .header("X-Forwarded-For", "203.0.113.11")
+            .await
+            .assert_status(429);
+
+        // With 127.0.0.1 & 10.0.0.0/8 trusted: rightmost untrusted XFF hop isolates each client bucket.
+        let proxied_app = make_app(vec!["127.0.0.1".to_owned(), "10.0.0.0/8".to_owned()]);
+        proxied_app
+            .get("/app/key")
+            .header("Origin", "https://cms.example.com")
+            .header("X-Forwarded-For", "198.51.100.1, 203.0.113.10, 10.0.0.5")
+            .await
+            .assert_ok();
+        proxied_app
+            .get("/app/key")
+            .header("Origin", "https://cms.example.com")
+            .header("X-Forwarded-For", "203.0.113.11, 10.0.0.5")
+            .await
+            .assert_ok();
+        // Same rightmost untrusted client (`203.0.113.10`) is throttled even with forged left-hand hop.
+        proxied_app
+            .get("/app/key")
+            .header("Origin", "https://cms.example.com")
+            .header("X-Forwarded-For", "192.0.2.99, 203.0.113.10, 10.0.0.5")
+            .await
+            .assert_status(429);
     }
 
     #[tokio::test]

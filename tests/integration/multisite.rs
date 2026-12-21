@@ -608,3 +608,68 @@ async fn multisite_outdated_counts_batch_across_multiple_locales_without_n_plus_
     })
     .await
 }
+
+#[tokio::test]
+async fn production_trust_hosts_accepts_distinct_multisite_domains_and_blocks_untrusted_hosts() {
+    let dir = build_multisite_workspace();
+    // Configure distinct production domains for `en` and `fr`.
+    fs::write(
+        dir.path().join("config/stoke.yaml"),
+        r##"
+brand:
+  name: Stoke
+  accent_hex: "#1B1B1F"
+  cp_prefix: /cp
+sites:
+  - handle: en
+    name: Fieldnotes
+    locale: en-US
+    url_prefix: /
+    url: https://fieldnotes.dev
+    default: true
+  - handle: fr
+    name: Carnets
+    locale: fr-FR
+    url_prefix: /
+    url: https://carnets.fr
+"##,
+    )
+    .unwrap();
+
+    let prod_app = app::app::configure_with_root(dir.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("APP_ENV", "production"),
+            ("APP_DEBUG", "false"),
+            ("APP_URL", "https://fieldnotes.dev"),
+            (
+                "STOKE_MEDIA_SIGNING_KEY",
+                "multisite-prod-signing-key-32-bytes-min",
+            ),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("BROADCAST_CONNECTION", "discard"),
+        ])
+        .create();
+
+    // Primary APP_URL domain -> 200 OK.
+    let en_resp = prod_app
+        .get("/articles/zero-js-static-delivery")
+        .header("Host", "fieldnotes.dev")
+        .await;
+    en_resp.assert_ok();
+
+    // Distinct second site domain -> 200 OK on /robots.txt (NOT 400 Bad Request from TrustHosts).
+    let fr_robots = prod_app
+        .get("/robots.txt")
+        .header("Host", "carnets.fr")
+        .await;
+    fr_robots.assert_ok();
+
+    // Untrusted external Host header MUST still fail closed with 400 Bad Request.
+    let untrusted = prod_app
+        .get("/robots.txt")
+        .header("Host", "attacker.invalid")
+        .await;
+    untrusted.assert_status(400);
+}

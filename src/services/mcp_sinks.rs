@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use laravel::model::create;
-use stoke_core::search::{SearchIndex, SqliteFts5Search};
+use stoke_core::search::SearchIndex;
 use stoke_mcp::{
     BoxFuture, CompositeAuditSink, EditorialReviewReceipt, EditorialReviewRequest,
     EditorialReviewSink, LocalSessionManager, McpAuditRecord, McpAuditSink, McpEventHook,
@@ -391,12 +391,6 @@ impl EditorialReviewSink for SqlEditorialReviewSink {
     }
 }
 
-/// Builds a Streamable HTTP [`StokeMcpServer`] wired to [`SqlAuditSink`], [`ReverbMcpEventHook`],
-/// [`SqlEditorialReviewSink`], and an auto-synced in-memory [`SqliteFts5Search`] index.
-pub async fn build_http_mcp_server(state: &AppState) -> Result<StokeMcpServer, String> {
-    build_http_mcp_server_with_policy_flag(state, None).await
-}
-
 /// Builds a Streamable HTTP [`StokeMcpServer`] optionally linked to a live atomic
 /// `draft_only_policy` flag from [`McpAuthState`].
 pub async fn build_http_mcp_server_with_policy_flag(
@@ -406,16 +400,16 @@ pub async fn build_http_mcp_server_with_policy_flag(
     let ctx = laravel::context::Context::current()
         .ok_or_else(|| "cannot initialize HTTP MCP server outside laravel::context::Context".to_owned())?;
 
-    let fts = Arc::new(
-        SqliteFts5Search::in_memory()
-            .await
-            .map_err(|err| format!("failed to initialize MCP FTS5 search index: {err}"))?,
-    );
-    let _sync_task = Arc::clone(&fts).spawn_sync_listener(Arc::clone(&state.content_store));
-    let graph = state.content_store.load();
-    fts.rebuild_all(&graph)
+    // Ensure non-local storage adapters (e.g. S3) retain a fallback Context when invoked from
+    // `rmcp::LocalSessionManager` tasks spawned via `tokio::spawn`.
+    state.attach_storage_context(ctx.clone());
+
+    // Reuse the shared auto-synced FTS5 index from `AppState` instead of spawning a duplicate
+    // in-memory SQLite index and sync listener on first `/mcp` request.
+    let fts = state
+        .search_index()
         .await
-        .map_err(|err| format!("failed to hydrate MCP FTS5 search index: {err}"))?;
+        .map_err(|err| format!("failed to initialize MCP FTS5 search index: {err}"))?;
 
     let search_index: Arc<dyn SearchIndex> = fts;
     let policy = McpPolicy::from_config(&state.config.mcp, false, false);

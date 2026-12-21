@@ -1,7 +1,11 @@
-//! Shared RFC 6454 `Origin` parsing, normalization, and allowlist matching used by both
-//! MCP Streamable HTTP (`McpBearerAuth`) and Laravel Reverb (`ReverbHardeningMiddleware`).
+//! Shared RFC 6454 `Origin` and RFC 9110 `Host` authority parsing, normalization, and allowlist
+//! matching used by both MCP Streamable HTTP (`McpBearerAuth`) and Laravel Reverb
+//! (`ReverbHardeningMiddleware`).
 
-use url::Url;
+use std::net::Ipv6Addr;
+use std::str::FromStr as _;
+
+use url::{Host, Url};
 
 /// Port matching rule for an RFC 6454 origin allowlist entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,10 +97,101 @@ pub fn normalize_host(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn parse_strict_port(raw: &str) -> Option<u16> {
+    if raw.is_empty()
+        || raw.starts_with('0')
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    raw.parse::<u16>().ok().filter(|&port| port > 0)
+}
+
+/// Strictly parses a `host[:port]` authority into `(normalized_host, optional_port)`.
+///
+/// Defends against `http::uri::Authority` parser quirks:
+/// - Bracketed hosts (`[...]`) MUST contain a valid IPv6 literal (`Ipv6Addr`) and may only be
+///   followed by `""` or `:<valid_port>` (rejecting `[allowed.host]evil.com` spoofing).
+/// - Unbracketed hosts MUST NOT contain `[`/`]`, percent escapes, userinfo, slashes, backslashes,
+///   whitespace, or control characters, and MUST validate via `url::Host::parse` (`Domain`/`Ipv4`).
+/// - Any `:` port delimiter MUST be followed by a non-empty strict decimal port in `1..=65535`
+///   (rejecting empty `:`, non-numeric `:abc`, port `0`, leading zeros, and `>65535`).
+#[must_use]
+pub fn parse_authority(raw: &str) -> Option<(String, Option<u16>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('@')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('%')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+
+    if let Some(after_open) = trimmed.strip_prefix('[') {
+        let (inside, after_close) = after_open.split_once(']')?;
+        let ipv6 = Ipv6Addr::from_str(inside).ok()?;
+        let port = if after_close.is_empty() {
+            None
+        } else {
+            let port_raw = after_close.strip_prefix(':')?;
+            Some(parse_strict_port(port_raw)?)
+        };
+        return Some((ipv6.to_string(), port));
+    }
+
+    if trimmed.contains('[') || trimmed.contains(']') {
+        return None;
+    }
+
+    let (host_part, port) = match trimmed.split_once(':') {
+        Some((host_raw, port_raw)) => {
+            if port_raw.contains(':') {
+                return None;
+            }
+            (host_raw, Some(parse_strict_port(port_raw)?))
+        }
+        None => (trimmed, None),
+    };
+
+    if host_part.is_empty()
+        || host_part.starts_with('.')
+        || host_part.ends_with('.')
+        || host_part.contains("..")
+    {
+        return None;
+    }
+
+    let normalized = match Host::parse(host_part).ok()? {
+        Host::Domain(domain) => {
+            let lower = domain.to_ascii_lowercase();
+            if lower.is_empty()
+                || lower.starts_with('.')
+                || lower.ends_with('.')
+                || lower.contains("..")
+                || !lower
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+            {
+                return None;
+            }
+            lower
+        }
+        Host::Ipv4(ipv4) => ipv4.to_string(),
+        Host::Ipv6(_) => return None,
+    };
+
+    Some((normalized, port))
+}
+
 /// Strictly parses an incoming RFC 6454 `Origin` header (`<scheme>://<host>[:<port>]`).
 ///
 /// Rejects paths, query strings, fragments, userinfo, backslashes, control characters,
-/// non-HTTP(S) schemes, and (unless `allow_null` is `true`) the `"null"` opaque origin.
+/// non-HTTP(S) schemes, bracketed non-IPv6 spoofs, malformed/overflowing ports, and
+/// (unless `allow_null` is `true`) the `"null"` opaque origin.
 #[must_use]
 pub fn parse_origin_header(raw: &str, allow_null: bool) -> Option<ParsedOrigin> {
     let trimmed = raw.trim();
@@ -111,22 +206,8 @@ pub fn parse_origin_header(raw: &str, allow_null: bool) -> Option<ParsedOrigin> 
     let scheme = scheme_raw.to_ascii_lowercase();
     let default_port = default_port_for_scheme(&scheme)?;
 
-    if rest.is_empty()
-        || rest.contains('/')
-        || rest.contains('?')
-        || rest.contains('#')
-        || rest.contains('@')
-        || rest.contains('\\')
-    {
-        return None;
-    }
-
-    let authority = laravel::axum::http::uri::Authority::try_from(rest).ok()?;
-    let host = normalize_host(authority.host());
-    if host.is_empty() {
-        return None;
-    }
-    let effective_port = authority.port_u16().unwrap_or(default_port);
+    let (host, explicit_port) = parse_authority(rest)?;
+    let effective_port = explicit_port.unwrap_or(default_port);
 
     Some(ParsedOrigin::Tuple {
         scheme,
@@ -168,14 +249,12 @@ pub fn parse_allowed_origin_rule(raw: &str, allow_null: bool) -> Option<OriginRu
     }
 
     if let Some(base) = normalized.strip_suffix(":*") {
-        let ParsedOrigin::Tuple { scheme, host, .. } = parse_origin_header(base, false)? else {
-            return None;
-        };
-        // Reject double port such as `http://example.com:8080:*`.
-        let after_scheme = base.split_once("://")?.1;
-        if let Ok(auth) = laravel::axum::http::uri::Authority::try_from(after_scheme)
-            && auth.port_u16().is_some()
-        {
+        let (scheme_raw, authority_raw) = base.split_once("://")?;
+        let scheme = scheme_raw.to_ascii_lowercase();
+        let _ = default_port_for_scheme(&scheme)?;
+        let (host, explicit_port) = parse_authority(authority_raw)?;
+        // Reject double port such as `http://example.com:8080:*` or `http://localhost:99999:*`.
+        if explicit_port.is_some() {
             return None;
         }
         return Some(OriginRule::Tuple {
@@ -228,6 +307,45 @@ mod tests {
         assert_eq!(parse_origin_header("ws://example.com", false), None);
         assert_eq!(parse_origin_header("https://example.com?q=1", false), None);
         assert_eq!(parse_origin_header("https://example.com#frag", false), None);
+
+        // Adversarial authority bypass regressions (`http::uri::Authority` quirks).
+        assert_eq!(parse_origin_header("https://[example.com]evil.com", false), None);
+        assert_eq!(parse_origin_header("https://[example.com]:443", false), None);
+        assert_eq!(parse_origin_header("http://[::1]evil.com", false), None);
+        assert_eq!(parse_origin_header("https://example.com:99999", false), None);
+        assert_eq!(parse_origin_header("https://example.com:abc", false), None);
+        assert_eq!(parse_origin_header("https://example.com:", false), None);
+        assert_eq!(parse_origin_header("https://example.com:0", false), None);
+        assert_eq!(parse_origin_header("https://example.com:0443", false), None);
+        assert_eq!(parse_origin_header("https://example.com:+443", false), None);
+    }
+
+    #[test]
+    fn parses_strict_authorities_and_rejects_bracket_spoofing_and_bad_ports() {
+        assert_eq!(
+            parse_authority("CMS.Example.COM:8443"),
+            Some(("cms.example.com".to_owned(), Some(8443)))
+        );
+        assert_eq!(
+            parse_authority("[2001:DB8::1]:8000"),
+            Some(("2001:db8::1".to_owned(), Some(8000)))
+        );
+        assert_eq!(parse_authority("[::1]"), Some(("::1".to_owned(), None)));
+        assert_eq!(parse_authority("127.0.0.1:8000"), Some(("127.0.0.1".to_owned(), Some(8000))));
+
+        // Bracketed non-IPv6 spoofing and trailing suffixes MUST fail closed.
+        assert_eq!(parse_authority("[cms.example.com]evil.com"), None);
+        assert_eq!(parse_authority("[cms.example.com]:443"), None);
+        assert_eq!(parse_authority("[::1]evil.com"), None);
+        assert_eq!(parse_authority("::1"), None);
+
+        // Overflowing, non-numeric, zero, or empty ports MUST fail closed.
+        assert_eq!(parse_authority("cms.example.com:99999"), None);
+        assert_eq!(parse_authority("cms.example.com:abc"), None);
+        assert_eq!(parse_authority("cms.example.com:"), None);
+        assert_eq!(parse_authority("cms.example.com:0"), None);
+        assert_eq!(parse_authority("cms.example.com:080"), None);
+        assert_eq!(parse_authority("cms.example.com:80:80"), None);
     }
 
     #[test]
@@ -238,6 +356,8 @@ mod tests {
         assert!(!wildcard.matches(&parse_origin_header("https://localhost:3000", false).unwrap()));
 
         assert!(parse_allowed_origin_rule("http://localhost:8000:*", false).is_none());
+        assert!(parse_allowed_origin_rule("http://localhost:99999:*", false).is_none());
+        assert!(parse_allowed_origin_rule("https://[example.com]evil.com", false).is_none());
         assert!(parse_allowed_origin_rule("https://example.com///", false).is_none());
         assert!(parse_allowed_origin_rule("https://example.com/", false).is_some());
         assert_eq!(parse_allowed_origin_rule("null", false), None);

@@ -1,14 +1,13 @@
-//! Control Panel Authentication, First-Run Setup & Site Switcher Handlers (`T4.3`).
+//! Control Panel Authentication & First-Run Setup Handlers (`T4.3`).
 //!
 //! - `GET /cp/login` (`show_login`) — redirects to `/cp/setup` when zero users exist
 //! - `POST /cp/login` (`login`) — rate-limited (`5 attempts / 15 minutes`), constant-message credential validation
-//! - `POST /cp/logout` (`logout`) — clears session, invalidates remember tokens, clears Inertia history
+//! - `POST /cp/logout` (`logout`) — clears session, invalidates remember tokens (and other DB sessions on `all_devices`), clears Inertia history
 //! - `GET /cp/setup` (`show_setup`) & `POST /cp/setup` (`store_setup`) — fail-closed first-run super-admin creation
-//! - `POST /cp/site` (`switch_site`) — validated multi-site switcher stored in session
 
 use laravel::auth::Auth;
 use laravel::auth::events::{LoginFailed, LoginThrottled, Registered};
-use laravel::container::Inject;
+use laravel::config::session::Driver as SessionDriver;
 use laravel::db;
 use laravel::event;
 use laravel::hash::Password;
@@ -25,13 +24,12 @@ use laravel::validation::{Valid, ValidRequest, invalid};
 use crate::app::is_inertia_request;
 use crate::compat::inertia::render_cp;
 use crate::http::errors::cp_json_error;
-use crate::http::handlers::cp::shared::{ACTIVE_SITE_SESSION_KEY, resolve_stoke_config};
+use crate::http::handlers::cp::shared::resolve_stoke_config;
 use crate::http::handlers::cp::workflows::execute_observed_transaction;
 use crate::http::middleware::require_permission::{
     CP_INTENDED_SESSION_KEY, sanitize_cp_intended_url,
 };
 use crate::models::User;
-use crate::state::AppState;
 
 /// Maximum failed login attempts allowed per `(email, ip)` within [`LOGIN_LOCKOUT_MINUTES`].
 const LOGIN_MAX_ATTEMPTS: u32 = 5;
@@ -63,14 +61,6 @@ pub struct SetupInput {
     pub email: String,
     #[validate(required, min_length(12), confirmed)]
     pub password: Password,
-}
-
-/// Validated site switcher payload (`POST /cp/site`).
-#[laravel::input]
-#[validate(authenticated)]
-pub struct SwitchSiteInput {
-    #[validate(required, max_length(64))]
-    pub site: String,
 }
 
 fn cp_url(cp_prefix: &str, suffix: &str) -> String {
@@ -269,15 +259,47 @@ async fn requested_all_devices_logout(request: &mut Request) -> bool {
 }
 
 /// `POST /cp/logout` — logs out the user from the current device (or all devices when
-/// `all_devices=1`/`true` is passed in the query string or POST JSON/form body), regenerates
-/// session/CSRF tokens, and clears Inertia history.
+/// `all_devices=1`/`true` is passed in the query string or POST JSON/form body), revokes other
+/// stored database sessions when `all_devices=true`, regenerates session/CSRF tokens, and clears
+/// Inertia history.
 pub async fn logout(
     auth: Auth<User>,
+    session: Session,
     inertia: Inertia,
     mut request: Request,
 ) -> laravel::Result<Redirect> {
     if requested_all_devices_logout(&mut request).await {
+        let user_id = auth.user().await?.map(|user| user.id);
+        let current_session_id = session.id();
         auth.logout().await?;
+
+        if let Some(uid) = user_id {
+            let session_cfg = &laravel::config().session;
+            if session_cfg.driver == SessionDriver::Database {
+                let delete_others = async move {
+                    db::query!(
+                        "DELETE FROM sessions WHERE user_id = {uid} AND id != {current_session_id}"
+                    )
+                    .delete()
+                    .await
+                };
+                let res = if let Some(ref conn_name) = session_cfg.connection {
+                    db::manager()
+                        .using_connection(conn_name, delete_others)
+                        .await
+                } else {
+                    delete_others.await
+                };
+                if let Err(err) = res {
+                    tracing::warn!(
+                        target: "stoke::auth",
+                        user_id = uid,
+                        error = %err,
+                        "failed to revoke other stored database sessions during all-devices logout"
+                    );
+                }
+            }
+        }
     } else {
         auth.logout_current_device().await?;
     }
@@ -350,19 +372,4 @@ pub async fn store_setup(
     inertia.flash("success", format!("Welcome to {}, {}!", config.brand.name, user.name));
 
     Ok(Redirect::to(cp_url(&config.brand.cp_prefix, "")))
-}
-
-/// `POST /cp/site` — switches the Control Panel's active site handle in session after validation.
-pub async fn switch_site(
-    state: Inject<AppState>,
-    session: Session,
-    Valid(input): Valid<SwitchSiteInput>,
-) -> laravel::Result<Redirect> {
-    let requested = input.site.trim();
-    if !state.config.sites.iter().any(|s| s.handle == requested) {
-        invalid!(site => format!("Unknown site handle '{requested}'."));
-    }
-
-    session.put(ACTIVE_SITE_SESSION_KEY, requested);
-    Ok(Redirect::back())
 }

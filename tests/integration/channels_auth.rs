@@ -1195,6 +1195,7 @@ async fn reverb_hardening_middleware_blocks_disallowed_origins_throttles_upgrade
             extra_allowed_origins: None,
             upgrade_rpm: Some(2),
             api_rpm: Some(10),
+            ..ReverbHardeningEnv::default()
         },
     );
 
@@ -1305,6 +1306,7 @@ async fn reverb_hardening_enforces_origin_and_throttling_across_cli_path_overrid
             extra_allowed_origins: None,
             upgrade_rpm: Some(2),
             api_rpm: Some(10),
+            ..ReverbHardeningEnv::default()
         },
     );
 

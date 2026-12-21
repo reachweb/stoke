@@ -1,5 +1,8 @@
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::str::FromStr as _;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use laravel::Application;
 use laravel::config::app::Environment;
@@ -16,6 +19,7 @@ use laravel::http::{IntoResponse, Redirect, Response, StatusCode};
 use laravel::model::Users;
 use laravel::time::ToSpan;
 use stoke_core::config::{ConfigError, MAX_AUTH_REMEMBER_DAYS, StokeConfig};
+use stoke_core::search::sqlite_file_has_table;
 use stoke_core::store::ContentWatcher;
 use stoke_templates::TemplateWatcher;
 
@@ -27,8 +31,11 @@ use crate::http::errors::{
 use crate::http::handlers::cp::shared::ReverbPublicUrl;
 use crate::http::middleware::html_cache::spawn_store_invalidation_listener;
 use crate::http::middleware::mcp_auth::McpAuthState;
-use crate::http::middleware::reverb_hardening::{ReverbHardeningEnv, ReverbHardeningMiddleware};
+use crate::http::middleware::reverb_hardening::{
+    ReverbHardeningEnv, ReverbHardeningMiddleware, parse_trusted_proxies_env,
+};
 use crate::http::middleware::security_headers::StokeSecurityHeaders;
+use crate::http::origin::parse_origin_header;
 use crate::models::User;
 use crate::routes;
 use crate::services::auth_audit::register_auth_audit_listeners;
@@ -51,6 +58,7 @@ struct StokeCoreProvider {
     resolved_is_local_env: Arc<OnceLock<bool>>,
     resolved_reverb_public_url: Arc<OnceLock<Option<String>>>,
     resolved_reverb_hardening_env: Arc<OnceLock<ReverbHardeningEnv>>,
+    resolved_trusted_proxies: Arc<OnceLock<Vec<String>>>,
     resolved_prune_retention: Arc<OnceLock<PruneRetentionConfig>>,
     sqlite_parent_dir: Arc<OnceLock<PathBuf>>,
     content_watcher: OnceLock<ContentWatcher>,
@@ -65,6 +73,8 @@ impl StokeCoreProvider {
         resolved_stoke_config: Arc<OnceLock<StokeConfig>>,
         resolved_reverb_public_url: Arc<OnceLock<Option<String>>>,
         resolved_reverb_hardening_env: Arc<OnceLock<ReverbHardeningEnv>>,
+        resolved_trusted_proxies: Arc<OnceLock<Vec<String>>>,
+        init_error: Arc<OnceLock<String>>,
     ) -> Self {
         Self {
             root_dir,
@@ -75,11 +85,12 @@ impl StokeCoreProvider {
             resolved_is_local_env: Arc::new(OnceLock::new()),
             resolved_reverb_public_url,
             resolved_reverb_hardening_env,
+            resolved_trusted_proxies,
             resolved_prune_retention: Arc::new(OnceLock::new()),
             sqlite_parent_dir: Arc::new(OnceLock::new()),
             content_watcher: OnceLock::new(),
             template_watcher: OnceLock::new(),
-            init_error: Arc::new(OnceLock::new()),
+            init_error,
         }
     }
 }
@@ -243,16 +254,22 @@ pub(crate) fn sync_stoke_disks_to_laravel_filesystems(
             s3 = s3.public_url(public_url);
         }
 
-        if let Some(ms) = settings.connect_timeout_ms.or(env_connect_timeout_ms)
-            && let Ok(ms_i64) = i64::try_from(ms)
+        const MAX_S3_TIMEOUT_MS: u64 = 3_600_000;
+
+        if let Some(ms) = settings
+            .connect_timeout_ms
+            .or(env_connect_timeout_ms)
+            .filter(|&ms| ms > 0)
         {
-            s3 = s3.connect_timeout(ms_i64.milliseconds());
+            s3.connect_timeout = Some(Duration::from_millis(ms.min(MAX_S3_TIMEOUT_MS)).into());
         }
 
-        if let Some(ms) = settings.timeout_ms.or(env_timeout_ms)
-            && let Ok(ms_i64) = i64::try_from(ms)
+        if let Some(ms) = settings
+            .timeout_ms
+            .or(env_timeout_ms)
+            .filter(|&ms| ms > 0)
         {
-            s3 = s3.timeout(ms_i64.milliseconds());
+            s3.timeout = Some(Duration::from_millis(ms.min(MAX_S3_TIMEOUT_MS)).into());
         }
 
         s3.credentials = env_credentials.clone();
@@ -273,15 +290,16 @@ impl ServiceProvider for StokeCoreProvider {
         }
         // Offline keyless commands (e.g. `stoke build --static`, `stoke skills:sync`) use
         // `#[command(isolated)]` cache locks. When `.env` sets `CACHE_STORE=database` on a fresh
-        // static-only workspace whose SQLite file has not been migrated yet, fall back to the
-        // in-process memory cache store so offline static builds never fail on a missing DB.
+        // static-only workspace, pre-000009 SQLite DB, or CI runner pointing at an unreachable
+        // Postgres `DATABASE_URL`, fall back to the in-process memory cache store so offline
+        // flat-file commands never fail on missing or unreachable `cache_locks`.
         if crate::console::is_keyless_cli_invocation(std::env::args_os())
             && config.cache.default == "database"
             && config
                 .database
                 .connections
                 .get(&config.database.default)
-                .is_none_or(|db_cfg| !connection_source_ready(&db_cfg.source, &self.root_dir))
+                .is_none_or(|db_cfg| !connection_source_ready_for_cache_locks(&db_cfg.source, &self.root_dir))
         {
             config.cache.default = "memory".to_owned();
         }
@@ -314,6 +332,22 @@ impl ServiceProvider for StokeCoreProvider {
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty());
         let _ = self.resolved_reverb_public_url.set(reverb_public_url);
+        let trusted_proxies = match env
+            .get::<String>("STOKE_TRUSTED_PROXIES")
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+        {
+            Some(raw) => match parse_trusted_proxies_env(&raw) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    let _ = self.init_error.set(err);
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
+        let _ = self.resolved_trusted_proxies.set(trusted_proxies.clone());
+
         let reverb_hardening_env = ReverbHardeningEnv {
             explicit_app_url: app_url,
             extra_allowed_origins: env
@@ -322,6 +356,7 @@ impl ServiceProvider for StokeCoreProvider {
                 .filter(|v| !v.is_empty()),
             upgrade_rpm: env.get::<u32>("STOKE_REVERB_UPGRADE_RPM"),
             api_rpm: env.get::<u32>("STOKE_REVERB_API_RPM"),
+            trusted_proxies,
         };
         let _ = self.resolved_reverb_hardening_env.set(reverb_hardening_env);
         let _ = self
@@ -524,6 +559,11 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
     let resolved_reverb_hardening_env: Arc<OnceLock<ReverbHardeningEnv>> =
         Arc::new(OnceLock::new());
     let reverb_env_for_middleware = Arc::clone(&resolved_reverb_hardening_env);
+    let resolved_trusted_proxies: Arc<OnceLock<Vec<String>>> = Arc::new(OnceLock::new());
+    let trusted_proxies_for_middleware = Arc::clone(&resolved_trusted_proxies);
+    let provider_init_error: Arc<OnceLock<String>> = Arc::new(OnceLock::new());
+    let init_error_for_middleware = Arc::clone(&provider_init_error);
+    let fallback_stoke_for_hosts = stoke_config.clone();
 
     Application::configure()
         .with_migrations(migrations())
@@ -546,6 +586,8 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
                 resolved_stoke_config,
                 resolved_reverb_public_url,
                 resolved_reverb_hardening_env,
+                resolved_trusted_proxies,
+                provider_init_error,
             ));
         })
         .with_views(|views, _| {
@@ -602,7 +644,7 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
                     });
                 if is_inertia_request(request) && is_inertia_cp_page_path(request.path(), cp_prefix)
                 {
-                    return Some(render_inertia_csrf_redirect(cp_prefix));
+                    return Some(render_inertia_csrf_redirect(request, cp_prefix));
                 }
                 None
             });
@@ -628,6 +670,17 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
                 if is_mcp_request_path(path, mcp_path) {
                     return format_handled_error(response, error, ApiErrorFormat::Mcp, false);
                 }
+                // Ensure outer Web-group and route-limit CP JSON errors (`403 TokenMismatch`,
+                // `413 Payload Too Large` from `LimitUploads`, `405 Method Not Allowed`,
+                // `StartSession` `5xx`) share Stoke's `{ error, message }` envelope and
+                // `Cache-Control: private, no-store` while preserving `X-CSRF-Error` and `Allow`.
+                if is_cp_request_path(path, cp_prefix)
+                    && !is_inertia_request(request)
+                    && (request.wants_json() || request.expects_json())
+                    && !error.is::<laravel::validation::InvalidInput>()
+                {
+                    return format_handled_error(response, error, ApiErrorFormat::Api, true);
+                }
                 // Ensure router-level `/api/*` errors (such as 405 Method Not Allowed dispatched
                 // before `middleware.api` runs) share Stoke's unified `{ error, message }` JSON contract.
                 if (path == "/api" || path.starts_with("/api/"))
@@ -639,6 +692,9 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
             });
         })
         .with_middleware(move |middleware, config| {
+            let active_stoke = resolved_for_headers
+                .get()
+                .unwrap_or(&fallback_stoke_for_hosts);
             let cp_prefix = resolved_for_headers
                 .get()
                 .map_or(fallback_cp_for_headers.as_str(), |c| {
@@ -647,6 +703,17 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
             let reverb_public_url = reverb_public_url_for_headers
                 .get()
                 .and_then(|v| v.as_deref());
+            if let Some(trusted_proxies) = trusted_proxies_for_middleware.get()
+                && !trusted_proxies.is_empty()
+                && let Err(err) = middleware.try_trust_proxies(trusted_proxies)
+            {
+                let _ = init_error_for_middleware.set(format!(
+                    "invalid STOKE_TRUSTED_PROXIES configuration: {err}"
+                ));
+            }
+            if let Some(trusted_hosts) = compute_multi_site_trusted_hosts(active_stoke, config) {
+                middleware.trust_hosts(trusted_hosts);
+            }
             middleware
                 .remove::<laravel::http::middleware::SecurityHeaders>()
                 .prepend(StokeSecurityHeaders::from_config_with_reverb_public_url(
@@ -677,6 +744,126 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
 const CORE_OPERATIONAL_TABLES: &[&str] = &["sessions", "users", "cache"];
 
 const HEADER_X_ROBOTS_TAG: HeaderName = HeaderName::from_static("x-robots-tag");
+
+/// Extracts a normalized trusted hostname (lowercase, unbracketed, no wildcard) from a URL.
+fn extract_trusted_host_from_url(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    let host = parsed.host_str()?;
+    let normalized = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if normalized.is_empty() || normalized.contains('*') {
+        return None;
+    }
+    Some(normalized)
+}
+
+fn is_subdomain_of(host: &str, base: &str) -> bool {
+    host.strip_suffix(base)
+        .is_some_and(|prefix| prefix.ends_with('.') && prefix.len() > 1)
+}
+
+/// Computes an explicit `TrustHosts` host allowlist whenever configured `sites[].url` includes
+/// any valid hostname not already covered by `TrustHosts::default()` (`APP_URL` and its
+/// subdomains), preventing production multi-site deployments from returning `400 Bad Request`.
+pub(crate) fn compute_multi_site_trusted_hosts(
+    stoke_config: &StokeConfig,
+    config: &Config,
+) -> Option<Vec<String>> {
+    let app_host = extract_trusted_host_from_url(&config.app.url);
+    let mut site_hosts: Vec<String> = Vec::new();
+    for site in &stoke_config.sites {
+        if let Some(host) = extract_trusted_host_from_url(&site.url)
+            && !site_hosts.iter().any(|existing| existing == &host)
+        {
+            site_hosts.push(host);
+        }
+    }
+
+    let has_distinct_site_host = site_hosts.iter().any(|site_host| match app_host.as_deref() {
+        Some(base) => site_host != base && !is_subdomain_of(site_host, base),
+        None => true,
+    });
+
+    if !has_distinct_site_host {
+        return None;
+    }
+
+    let mut trusted: Vec<String> = Vec::new();
+    let mut push_unique = |candidate: String| {
+        if !candidate.is_empty()
+            && candidate != "*"
+            && !trusted.iter().any(|existing| existing == &candidate)
+        {
+            trusted.push(candidate);
+        }
+    };
+
+    if let Some(base) = app_host {
+        let is_ip = IpAddr::from_str(&base).is_ok();
+        push_unique(base.clone());
+        if !is_ip {
+            push_unique(format!("*.{base}"));
+        }
+    }
+
+    for host in site_hosts {
+        push_unique(host);
+    }
+
+    (!trusted.is_empty()).then_some(trusted)
+}
+
+/// Resolves a file-backed SQLite path from a [`DbSource`], returning `None` for non-SQLite
+/// connections (e.g. Postgres) or in-memory SQLite databases.
+fn sqlite_file_path_from_source(source: &DbSource, base_path: &Path) -> Option<PathBuf> {
+    match source {
+        DbSource::Url(url) => {
+            let rest = url.strip_prefix("sqlite:")?;
+            if rest.contains(":memory:") || rest.contains("mode=memory") {
+                return None;
+            }
+            let path_part = rest.split('?').next().unwrap_or("");
+            let path_str = path_part.strip_prefix("//").unwrap_or(path_part);
+            if path_str.is_empty() || path_str == ":memory:" {
+                return None;
+            }
+            let candidate = Path::new(path_str);
+            Some(if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else {
+                base_path.join(candidate)
+            })
+        }
+        DbSource::Sqlite(opts) => {
+            if opts.in_memory {
+                return None;
+            }
+            let raw = opts.filename.to_string_lossy();
+            if raw == ":memory:" || raw.is_empty() {
+                return None;
+            }
+            Some(if opts.filename.is_absolute() {
+                opts.filename.clone()
+            } else {
+                base_path.join(&opts.filename)
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Returns `true` ONLY when `source` is a local SQLite database file on disk that already
+/// contains the `cache_locks` table (safe for offline keyless CLI commands without network I/O
+/// or missing-table crashes on Postgres or pre-`000009` SQLite workspaces).
+pub(crate) fn connection_source_ready_for_cache_locks(source: &DbSource, base_path: &Path) -> bool {
+    let Some(path) = sqlite_file_path_from_source(source, base_path) else {
+        return false;
+    };
+    sqlite_file_has_table(&path, "cache_locks")
+}
 
 /// Returns `true` when `source` can be probed without creating a new empty SQLite file on disk.
 pub(crate) fn connection_source_ready(source: &DbSource, base_path: &Path) -> bool {
@@ -962,9 +1149,10 @@ const MIGRATIONS_REQUIRED_HTML: &str = r#"<!doctype html>
 </html>
 "#;
 
-fn render_inertia_csrf_redirect(cp_prefix: &str) -> Response {
+fn render_inertia_csrf_redirect(request: &laravel::http::Request, cp_prefix: &str) -> Response {
     const EXPIRED_MSG: &str = "Your session expired. Please try again.";
     let normalized = normalize_cp_prefix(cp_prefix);
+    let request_origin = request.origin();
     let back = Redirect::back()
         .status(StatusCode::SEE_OTHER)
         .with("error", EXPIRED_MSG)
@@ -972,15 +1160,19 @@ fn render_inertia_csrf_redirect(cp_prefix: &str) -> Response {
         .with_header("cache-control", "private, no-store")
         .into_response();
 
-    let stays_in_cp = back
+    let safe_relative_target = back
         .headers()
         .get(laravel::http::header::LOCATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(location_path)
-        .is_some_and(|path| is_inertia_cp_page_path(&path, &normalized));
+        .and_then(|loc| validated_cp_redirect_target(loc, Some(&request_origin), &normalized));
 
-    if stays_in_cp {
-        return back;
+    if let Some(target) = safe_relative_target {
+        return Redirect::to(target)
+            .status(StatusCode::SEE_OTHER)
+            .with("error", EXPIRED_MSG)
+            .with_header("vary", "X-Inertia")
+            .with_header("cache-control", "private, no-store")
+            .into_response();
     }
 
     Redirect::to(normalized)
@@ -991,15 +1183,55 @@ fn render_inertia_csrf_redirect(cp_prefix: &str) -> Response {
         .into_response()
 }
 
-fn location_path(location: &str) -> Option<String> {
+/// Extracts and validates the path component of a `Location` header, rejecting backslashes,
+/// control characters, protocol-relative URLs, non-HTTP(S) schemes, and (when `expected_origin`
+/// is supplied) cross-origin absolute URLs.
+fn location_path(location: &str, expected_origin: Option<&str>) -> Option<String> {
+    if location.is_empty()
+        || location.contains('\\')
+        || location.chars().any(char::is_control)
+    {
+        return None;
+    }
     if location.starts_with('/') && !location.starts_with("//") {
         let path = location.split(['?', '#']).next().unwrap_or("/");
         return Some(path.to_owned());
     }
-    url::Url::parse(location)
+    let parsed = url::Url::parse(location)
         .ok()
-        .filter(|parsed| matches!(parsed.scheme(), "http" | "https"))
-        .map(|parsed| parsed.path().to_owned())
+        .filter(|u| matches!(u.scheme(), "http" | "https"))?;
+    if let Some(expected_raw) = expected_origin {
+        let actual_origin = parse_origin_header(&parsed.origin().ascii_serialization(), false)?;
+        let expected_parsed = parse_origin_header(expected_raw, false)?;
+        if actual_origin != expected_parsed {
+            return None;
+        }
+    }
+    Some(parsed.path().to_owned())
+}
+
+/// Validates a redirect `Location` against `expected_origin` and `cp_prefix`, returning a
+/// normalized relative path (plus optional query string) guaranteed to stay on-origin inside CP.
+fn validated_cp_redirect_target(
+    location: &str,
+    expected_origin: Option<&str>,
+    normalized_cp_prefix: &str,
+) -> Option<String> {
+    let path = location_path(location, expected_origin)?;
+    if !is_inertia_cp_page_path(&path, normalized_cp_prefix) {
+        return None;
+    }
+    if location.starts_with('/') && !location.starts_with("//") {
+        let without_fragment = location.split('#').next().unwrap_or(&path);
+        return Some(without_fragment.to_owned());
+    }
+    let parsed = url::Url::parse(location).ok()?;
+    let mut relative = parsed.path().to_owned();
+    if let Some(query) = parsed.query() {
+        relative.push('?');
+        relative.push_str(query);
+    }
+    Some(relative)
 }
 
 fn render_migrations_required_response(request: &laravel::http::Request) -> Response {
@@ -1134,21 +1366,101 @@ mod tests {
     #[test]
     fn location_path_parses_paths_safely_without_query_or_scheme_confusion() {
         assert_eq!(
-            location_path("http://localhost:8000/cp/collections/articles?tab=main#top").as_deref(),
+            location_path(
+                "http://localhost:8000/cp/collections/articles?tab=main#top",
+                Some("http://localhost:8000")
+            )
+            .as_deref(),
             Some("/cp/collections/articles")
         );
         assert_eq!(
-            location_path("/cp/settings?saved=1").as_deref(),
+            location_path("/cp/settings?saved=1", Some("http://localhost:8000")).as_deref(),
             Some("/cp/settings")
         );
         // Slashes inside query strings must never be mistaken for a `/cp` path.
         assert_eq!(
-            location_path("http://localhost:8000?next=/cp/articles").as_deref(),
+            location_path("http://localhost:8000?next=/cp/articles", Some("http://localhost:8000"))
+                .as_deref(),
             Some("/")
         );
-        // Protocol-relative URLs and non-HTTP schemes must fail closed (`None`).
-        assert_eq!(location_path("//evil.example/cp/login"), None);
-        assert_eq!(location_path("javascript:alert(1)//cp"), None);
+        // Cross-origin absolute URLs, backslashes, control chars, protocol-relative URLs,
+        // and non-HTTP schemes must fail closed (`None`).
+        assert_eq!(
+            location_path("https://evil.example/cp/login", Some("https://cms.example.com")),
+            None
+        );
+        assert_eq!(
+            location_path("/\\evil.example/cp/login", Some("https://cms.example.com")),
+            None
+        );
+        assert_eq!(
+            location_path("/cp/login\r\nX-Injected: 1", Some("https://cms.example.com")),
+            None
+        );
+        assert_eq!(location_path("//evil.example/cp/login", None), None);
+        assert_eq!(location_path("javascript:alert(1)//cp", None), None);
+
+        assert_eq!(
+            validated_cp_redirect_target(
+                "https://cms.example.com/cp/entries?site=fr#top",
+                Some("https://cms.example.com"),
+                "/cp"
+            )
+            .as_deref(),
+            Some("/cp/entries?site=fr")
+        );
+        assert_eq!(
+            validated_cp_redirect_target(
+                "https://evil.example/cp/entries",
+                Some("https://cms.example.com"),
+                "/cp"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn compute_multi_site_trusted_hosts_registers_distinct_site_domains_without_wildcards() {
+        let mut stoke = StokeConfig::default();
+        stoke.sites[0].url = "https://fieldnotes.dev".to_owned();
+        let mut cfg = Config::default();
+        cfg.app.url = "https://fieldnotes.dev".to_owned();
+
+        // Single site matching APP_URL leaves Laravel's default `TrustHosts` untouched.
+        assert!(compute_multi_site_trusted_hosts(&stoke, &cfg).is_none());
+
+        // Adding a second distinct site domain triggers explicit TrustHosts allowlist.
+        let mut fr_site = stoke.sites[0].clone();
+        fr_site.handle = "fr".to_owned();
+        fr_site.url = "https://carnets.fr".to_owned();
+        stoke.sites.push(fr_site);
+
+        let trusted = compute_multi_site_trusted_hosts(&stoke, &cfg)
+            .expect("multi-site distinct domain requires explicit trusted hosts");
+        assert_eq!(
+            trusted,
+            vec![
+                "fieldnotes.dev".to_owned(),
+                "*.fieldnotes.dev".to_owned(),
+                "carnets.fr".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn connection_source_ready_for_cache_locks_rejects_postgres_and_unmigrated_sqlite() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        // Postgres URL returns false for offline keyless CLI commands.
+        let pg = DbSource::Url("postgres://user:pass@prod-db:5432/stoke".to_owned());
+        assert!(!connection_source_ready_for_cache_locks(&pg, dir.path()));
+
+        // Missing or empty/unmigrated SQLite file returns false without creating files.
+        let db_file = dir.path().join("storage/stoke.sqlite");
+        let sqlite_url = DbSource::Url("sqlite://storage/stoke.sqlite?mode=rwc".to_owned());
+        assert!(!connection_source_ready_for_cache_locks(&sqlite_url, dir.path()));
+        std::fs::create_dir_all(db_file.parent().unwrap()).unwrap();
+        std::fs::write(&db_file, b"").unwrap();
+        assert!(!connection_source_ready_for_cache_locks(&sqlite_url, dir.path()));
     }
 
     #[test]

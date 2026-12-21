@@ -1460,3 +1460,80 @@ async fn inertia_devtools_enabled_in_local_env_records_cp_entries(
 
     Ok(())
 }
+
+#[tokio::test]
+async fn logout_all_devices_revokes_other_active_database_sessions() -> laravel::Result<()> {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let db_app = app::app::configure_with_root(dir.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("APP_ENV", "testing"),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("SESSION_DRIVER", "database"),
+        ])
+        .create();
+    db_app.command("migrate --force").await.assert_successful();
+
+    db_app
+        .scope(async || {
+            let user = create!(User {
+                name: "Multi Device Admin",
+                email: "multi-device@fieldnotes.dev",
+                password: "MultiDevicePassword2026!",
+                is_super_admin: true,
+            })
+            .await?;
+
+            // Sign in from Device A.
+            let login_a_page = db_app.get("/cp/login").await;
+            login_a_page.assert_ok();
+            let login_a = db_app
+                .post("/cp/login")
+                .with_cookies_from(&login_a_page)
+                .form([
+                    ("email", user.email.as_str()),
+                    ("password", "MultiDevicePassword2026!"),
+                ])
+                .await;
+            login_a.assert_redirect();
+
+            // Sign in from Device B (separate session row in `sessions`).
+            let login_b_page = db_app.get("/cp/login").await;
+            login_b_page.assert_ok();
+            let login_b = db_app
+                .post("/cp/login")
+                .with_cookies_from(&login_b_page)
+                .form([
+                    ("email", user.email.as_str()),
+                    ("password", "MultiDevicePassword2026!"),
+                ])
+                .await;
+            login_b.assert_redirect();
+
+            // Confirm Device B is authenticated before all-devices logout.
+            let b_before = db_app.get("/cp").with_cookies_from(&login_b).await;
+            b_before.assert_ok();
+
+            // Device A triggers `POST /cp/logout?all_devices=1`.
+            let logout_all = db_app
+                .post("/cp/logout?all_devices=1")
+                .with_cookies_from(&login_a)
+                .await;
+            logout_all.assert_redirect();
+
+            // Device B's database session MUST now be revoked (redirected to /cp/login).
+            let b_after = db_app.get("/cp").with_cookies_from(&login_b).await;
+            b_after.assert_redirect();
+            assert!(
+                b_after
+                    .header("location")
+                    .is_some_and(|loc| loc.contains("/cp/login")),
+                "Device B must be logged out after all_devices=1, got {:?}",
+                b_after.header("location")
+            );
+
+            Ok(())
+        })
+        .await
+}

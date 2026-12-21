@@ -99,7 +99,7 @@ pub fn cp_routes_with_upload_limit(
             route.middleware(CpAuthenticate).group(|route| {
                 route.get("/", cp_dashboard::index);
                 route.post("/logout", cp_auth::logout);
-                route.post("/site", cp_auth::switch_site);
+                route.post("/site", cp_sites::switch_site);
                 route.post("/sites/switch", cp_sites::switch_site);
                 route.get("/api/search", cp_search::search);
                 route.get("/api/relations/entries", cp_entries::search_relations);
