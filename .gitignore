@@ -31,3 +31,9 @@ Thumbs.db
 .idea/
 .vscode/
 *.swp
+
+# Test output
+/coverage/
+/test-results/
+/playwright-report/
+/e2e/.auth/

@@ -60,8 +60,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
 # Frontend checks (whenever resources/ or package.json changes)
-npm run typecheck && npm run build
+npm run typecheck && npm run test:coverage && npm run build
+
+# Control Panel end-to-end (real browser against a fresh `stoke serve` site;
+# needs a binary built after `npm run build`, plus `npx playwright install chromium` once)
+cargo build --bin stoke && npm run test:e2e
 ```
+
+`npm run test:coverage` enforces the floors in `vitest.config.ts`; raise them when coverage improves, never lower them to land a change. `scripts/e2e-serve.sh` scaffolds the `editorial` preset into a throwaway `stoke-e2e-*` temp directory, so e2e specs share one site and run serially: keep each spec's edits on content the others don't assert on.
 
 ### Commit & Review Cadence
 1. Work in small, dependency-aligned waves (2–3 tasks per wave).
