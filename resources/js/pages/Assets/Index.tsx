@@ -115,6 +115,19 @@ function AssetsIndexContent() {
     );
     const [viewMode, setViewMode] = React.useState<'grid' | 'list'>('grid');
     const [searchInput, setSearchInput] = React.useState(props.filters.q ?? '');
+    const searchInputRef = React.useRef(searchInput);
+    searchInputRef.current = searchInput;
+    const searchTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+    const lastAppliedSearchRef = React.useRef((props.filters.q ?? '').trim());
+
+    const cancelPendingSearch = React.useCallback(() => {
+        if (searchTimerRef.current !== null) {
+            clearTimeout(searchTimerRef.current);
+            searchTimerRef.current = null;
+        }
+    }, []);
+
+    React.useEffect(() => cancelPendingSearch, [cancelPendingSearch]);
 
     // Drag-and-drop + Upload queue state (`frame:0etazl1bjs`)
     const [dragOverStage, setDragOverStage] = React.useState(false);
@@ -146,7 +159,6 @@ function AssetsIndexContent() {
         setAssets(props.assets ?? []);
         setFolders(props.folders ?? []);
         setSummary(props.summary);
-        setSearchInput(props.filters.q ?? '');
         setSelectedPath((prev) => {
             if (props.filters.select && props.assets.some((a) => a.path === props.filters.select)) {
                 return props.filters.select;
@@ -156,7 +168,15 @@ function AssetsIndexContent() {
             }
             return props.assets[0]?.path ?? null;
         });
-    }, [props.assets, props.folders, props.summary, props.filters.q, props.filters.select]);
+    }, [props.assets, props.folders, props.summary, props.filters.select]);
+
+    React.useEffect(() => {
+        cancelPendingSearch();
+        const nextQ = props.filters.q ?? '';
+        setSearchInput(nextQ);
+        searchInputRef.current = nextQ;
+        lastAppliedSearchRef.current = nextQ.trim();
+    }, [cancelPendingSearch, props.filters.q]);
 
     const selectedAsset = React.useMemo(
         () => assets.find((a) => a.path === selectedPath) ?? null,
@@ -181,12 +201,14 @@ function AssetsIndexContent() {
     // Navigate with query params via Inertia partial reload.
     const navigateFilters = React.useCallback(
         (patch: Partial<{ folder: string; q: string; mime: string; sort: string }>) => {
+            cancelPendingSearch();
             const next = {
                 folder: patch.folder !== undefined ? patch.folder : props.filters.folder,
-                q: patch.q !== undefined ? patch.q : props.filters.q,
+                q: patch.q !== undefined ? patch.q : searchInputRef.current.trim(),
                 mime: patch.mime !== undefined ? patch.mime : props.filters.mime,
                 sort: patch.sort !== undefined ? patch.sort : props.filters.sort,
             };
+            lastAppliedSearchRef.current = next.q.trim();
             const params: Record<string, string> = {};
             if (next.folder) params.folder = next.folder;
             if (next.q) params.q = next.q;
@@ -199,19 +221,32 @@ function AssetsIndexContent() {
                 replace: true,
             });
         },
-        [assetsUrl, props.filters.folder, props.filters.mime, props.filters.q, props.filters.sort],
+        [
+            assetsUrl,
+            cancelPendingSearch,
+            props.filters.folder,
+            props.filters.mime,
+            props.filters.sort,
+        ],
     );
 
-    // Debounced live search syncing.
-    const lastAppliedSearchRef = React.useRef(props.filters.q ?? '');
-    React.useEffect(() => {
-        if (searchInput === lastAppliedSearchRef.current) return;
-        const timer = setTimeout(() => {
-            lastAppliedSearchRef.current = searchInput;
-            navigateFilters({ q: searchInput.trim() });
-        }, 220);
-        return () => clearTimeout(timer);
-    }, [navigateFilters, searchInput]);
+    const navigateFiltersRef = React.useRef(navigateFilters);
+    navigateFiltersRef.current = navigateFilters;
+
+    const handleSearchInputChange = React.useCallback(
+        (value: string) => {
+            setSearchInput(value);
+            searchInputRef.current = value;
+            cancelPendingSearch();
+            const trimmed = value.trim();
+            if (trimmed === lastAppliedSearchRef.current) return;
+            searchTimerRef.current = setTimeout(() => {
+                searchTimerRef.current = null;
+                navigateFiltersRef.current({ q: trimmed });
+            }, 220);
+        },
+        [cancelPendingSearch],
+    );
 
     const updateAssetInList = React.useCallback((updated: AssetItemDto) => {
         setAssets((prev) => {
@@ -713,7 +748,7 @@ function AssetsIndexContent() {
                                     />
                                     <Input
                                         value={searchInput}
-                                        onChange={(e) => setSearchInput(e.target.value)}
+                                        onChange={(e) => handleSearchInputChange(e.target.value)}
                                         placeholder="Search filename, alt text, or caption…"
                                         aria-label="Search assets"
                                         className="h-8 pl-8 text-[12.5px]"
@@ -849,6 +884,7 @@ function AssetsIndexContent() {
                                                 size="sm"
                                                 onClick={() => {
                                                     setSearchInput('');
+                                                    searchInputRef.current = '';
                                                     navigateFilters({ q: '', mime: 'all' });
                                                 }}
                                             >

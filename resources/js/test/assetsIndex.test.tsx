@@ -624,17 +624,24 @@ describe('Assets index: empty states', () => {
         expect(clickSpy).toHaveBeenCalled();
     });
 
-    it('shows "No matching assets" when a filter is active and clears filters', () => {
+    it('shows "No matching assets" when a filter is active and clears filters without re-applying the old type filter', async () => {
         renderPage({ assets: [], filters: { q: 'desk', mime: 'images', folder: 'images' } });
         expect(screen.getByText('No matching assets')).toBeInTheDocument();
 
         fireEvent.click(screen.getByRole('button', { name: 'Clear filters' }));
+        expect(router.get).toHaveBeenCalledTimes(1);
         expect(router.get).toHaveBeenCalledWith(
             '/cp/assets',
             { folder: 'images' },
             { preserveState: true, preserveScroll: true, replace: true },
         );
         expect(screen.getByLabelText('Search assets')).toHaveValue('');
+
+        // Waiting past the 220ms search debounce must NOT fire a second visit restoring `mime: 'images'`.
+        await act(async () => {
+            await new Promise((r) => setTimeout(r, 300));
+        });
+        expect(router.get).toHaveBeenCalledTimes(1);
     });
 
     it('hides the upload CTA without upload permission', () => {
@@ -670,6 +677,28 @@ describe('Assets index: search, filters and sort', () => {
 
         await waitFor(() => expect(router.get).toHaveBeenCalledTimes(1));
         expect(router.get).toHaveBeenCalledWith('/cp/assets', { q: 'desk' }, expect.anything());
+    });
+
+    it('cancels the pending search debounce when clicking a folder immediately after typing', async () => {
+        renderPage();
+        const search = screen.getByLabelText('Search assets');
+
+        fireEvent.change(search, { target: { value: 'desk' } });
+        fireEvent.click(within(folderRail()).getByRole('button', { name: /images\s*5/ }));
+
+        // Immediately navigates to the clicked folder with the typed query in a single visit.
+        expect(router.get).toHaveBeenCalledTimes(1);
+        expect(router.get).toHaveBeenCalledWith(
+            '/cp/assets',
+            { folder: 'images', q: 'desk' },
+            expect.anything(),
+        );
+
+        // Waiting past the 220ms debounce must NOT revert the folder back to root.
+        await act(async () => {
+            await new Promise((r) => setTimeout(r, 300));
+        });
+        expect(router.get).toHaveBeenCalledTimes(1);
     });
 
     it('navigates when mime pills, missing-alt toggle and sort change', () => {

@@ -1649,3 +1649,167 @@ async fn plain_queue_work_without_queue_flag_publishes_scheduled_entry() -> lara
     })
     .await
 }
+
+#[laravel::test]
+async fn create_entry_supports_scheduled_and_in_review_workflows_atomically() -> laravel::Result<()> {
+    let dir = build_workflows_workspace();
+    let app = workflows_app(dir.path());
+
+    app.scope(async || {
+        let admin = create!(User {
+            name: "Elena Vance",
+            email: "elena-create-wf@fieldnotes.dev",
+            password: "password-secret-123",
+            is_super_admin: true,
+        })
+        .await?;
+
+        let viewer_role = create!(Role {
+            handle: "viewer_only",
+            title: "Viewer",
+            permissions: json!(["entries.view"]),
+        })
+        .await?;
+        let viewer = create!(User {
+            name: "Viewer Person",
+            email: "viewer-create-wf@fieldnotes.dev",
+            password: "password-secret-123",
+            is_super_admin: false,
+        })
+        .await?;
+        assign_role(&viewer, &viewer_role).await?;
+
+        let state = laravel::resolve::<AppState>().await?;
+        let now_chrono = app::compat::workflow::jiff_to_chrono(laravel::now().timestamp())?;
+        let past_at = (now_chrono - ChronoDuration::hours(2)).to_rfc3339();
+        let future_at = (now_chrono + ChronoDuration::hours(6)).to_rfc3339();
+
+        // 1. Scheduling a new entry with missing or past publish time fails 422 without writing to disk.
+        app.post("/cp/collections/articles")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({
+                "slug": "bad-past-schedule",
+                "status": "scheduled",
+                "publishedAt": past_at,
+                "data": { "title": "Past Schedule" }
+            }))
+            .await
+            .assert_unprocessable();
+        assert!(
+            !dir.path()
+                .join("content/collections/articles/bad-past-schedule.md")
+                .exists(),
+            "failed scheduled create must not write an orphan entry to disk"
+        );
+
+        // 2. Scheduling a new entry with a future timestamp persists entry + EntrySchedule + workflow.
+        let sched_resp = app
+            .post("/cp/collections/articles")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({
+                "slug": "future-launch",
+                "status": "scheduled",
+                "publishedAt": future_at,
+                "data": { "title": "Future Launch" }
+            }))
+            .await;
+        sched_resp.assert_created();
+        let sched_json = sched_resp.json();
+        let sched_id = sched_json["id"].as_str().expect("scheduled entry id").to_owned();
+        assert_eq!(sched_json["status"], "scheduled");
+        assert!(sched_json["scheduleNonce"].is_string());
+        assert!(sched_json["workflowRunId"].is_string());
+
+        let saved_sched = state
+            .content_store
+            .load()
+            .entry(&sched_id)
+            .expect("scheduled entry in graph")
+            .clone();
+        assert_eq!(saved_sched.status, EntryStatus::Scheduled);
+        assert!(saved_sched.published_at.is_some());
+
+        let schedule_row = EntrySchedule::query()
+            .filter(EntrySchedule::entry_id.eq(&sched_id))
+            .first()
+            .await?
+            .expect("EntrySchedule row persisted for newly created scheduled entry");
+        assert!(schedule_row.workflow_run_id.is_some());
+
+        // Editor GET immediately exposes `activeSchedule`.
+        let edit_sched = app
+            .get(format!("/cp/collections/articles/entries/{sched_id}"))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .await;
+        edit_sched.assert_ok();
+        assert!(edit_sched.json()["activeSchedule"].is_object());
+
+        // 3. Submitting a new entry for review with an ineligible reviewer fails 422 without writing to disk.
+        app.post("/cp/collections/articles")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({
+                "slug": "bad-reviewer-entry",
+                "status": "in_review",
+                "reviewerId": viewer.id,
+                "note": "Please look",
+                "data": { "title": "Bad Reviewer" }
+            }))
+            .await
+            .assert_unprocessable();
+        assert!(
+            !dir.path()
+                .join("content/collections/articles/bad-reviewer-entry.md")
+                .exists(),
+            "failed in_review create must not write an orphan entry to disk"
+        );
+
+        // 4. Submitting a new entry for review with an eligible reviewer & note persists entry + EditorialReview + workflow.
+        let review_resp = app
+            .post("/cp/collections/articles")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({
+                "slug": "fresh-review-piece",
+                "status": "in_review",
+                "reviewerId": admin.id,
+                "note": "  Double check figures.  ",
+                "data": { "title": "Fresh Review Piece" }
+            }))
+            .await;
+        review_resp.assert_created();
+        let review_json = review_resp.json();
+        let review_entry_id = review_json["id"].as_str().expect("review entry id").to_owned();
+        let review_id = review_json["reviewId"].as_i64().expect("review id");
+        assert_eq!(review_json["status"], "in_review");
+        assert_eq!(review_json["reviewerId"], admin.id);
+        assert!(review_json["workflowRunId"].is_string());
+
+        let review_row = EditorialReview::find_or_fail(review_id).await?;
+        assert_eq!(review_row.entry_id, review_entry_id);
+        assert_eq!(review_row.status, "in_review");
+        assert_eq!(review_row.reviewer_id, Some(admin.id));
+        assert_eq!(review_row.notes.as_deref(), Some("Double check figures."));
+        assert!(review_row.workflow_run_id.is_some());
+
+        // Editor GET immediately exposes `activeReview` with reviewer and note.
+        let edit_review = app
+            .get(format!("/cp/collections/articles/entries/{review_entry_id}"))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .await;
+        edit_review.assert_ok();
+        let edit_review_json = edit_review.json();
+        assert_eq!(edit_review_json["activeReview"]["reviewerId"], admin.id);
+        assert_eq!(
+            edit_review_json["activeReview"]["note"],
+            "Double check figures."
+        );
+
+        Ok(())
+    })
+    .await
+}

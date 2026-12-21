@@ -2,7 +2,7 @@ import { expect, test, type Locator, type Page } from '@playwright/test';
 import { MAIN_NAV_FILE, siteFile } from './fixture';
 
 function topLevelTitles(yaml: string): string[] {
-    return [...yaml.matchAll(/^ {2}- (?:id: \S+\n {4})?title: (.+)$/gm)].map((m) => m[1].trim());
+    return [...yaml.matchAll(/^ {2}- title: (.+)$/gm)].map((m) => m[1].trim());
 }
 
 /**
@@ -68,7 +68,9 @@ test('reorders navigation items by pointer drag and saves to YAML', async ({ pag
     await saveNavigation(page);
 
     await expect.poll(() => topLevelTitles(siteFile(MAIN_NAV_FILE))).toEqual(['Home', 'About', 'Articles']);
-    expect(siteFile(MAIN_NAV_FILE)).not.toContain('children:');
+    const reorderedYaml = siteFile(MAIN_NAV_FILE);
+    expect(reorderedYaml).not.toContain('children:');
+    expect(reorderedYaml).not.toMatch(/^\s*-?\s*id:/m);
 
     await page.reload();
     await expect.poll(() => rowLevels(tree)).toEqual(['1:Home', '1:About', '1:Articles']);
@@ -89,5 +91,6 @@ test('nests an item with the keyboard and saves the hierarchy', async ({ page })
 
     await expect.poll(() => topLevelTitles(siteFile(MAIN_NAV_FILE))).toEqual(['Home', 'About']);
     const yaml = siteFile(MAIN_NAV_FILE);
-    expect(yaml).toMatch(/title: About[\s\S]*children:\s*\n\s+- (?:id: \S+\n\s+)?title: Articles/);
+    expect(yaml).toMatch(/title: About[\s\S]*children:\s*\n\s+- title: Articles/);
+    expect(yaml).not.toMatch(/^\s*-?\s*id:/m);
 });

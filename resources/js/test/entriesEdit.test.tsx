@@ -440,6 +440,83 @@ describe('Entries/Edit — create mode', () => {
         expect(options.headers).toBeUndefined();
         expect(fetchCallsTo('/publish')).toHaveLength(0);
     });
+
+    it('preserves scheduled publishAt when scheduling a new entry', async () => {
+        renderEditor(buildCreatePayload());
+
+        editTitle('Scheduled Launch');
+        fireEvent.click(screen.getByTestId('publish-popover-trigger'));
+        fireEvent.click(await screen.findByTestId('publish-option-schedule'));
+        fireEvent.change(screen.getByLabelText('Schedule date (UTC)'), {
+            target: { value: '2030-12-24' },
+        });
+        fireEvent.change(screen.getByLabelText('Schedule time (UTC)'), {
+            target: { value: '09:00' },
+        });
+        fireEvent.click(screen.getByTestId('publish-popover-confirm'));
+
+        await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(1));
+        expect(mocks.post.mock.calls[0][1]).toMatchObject({
+            slug: 'scheduled-launch',
+            status: 'scheduled',
+            publishedAt: '2030-12-24T09:00:00.000Z',
+            data: { title: 'Scheduled Launch' },
+        });
+        expect(fetchCallsTo('/schedule')).toHaveLength(0);
+    });
+
+    it('preserves reviewer and note when submitting a new entry for review', async () => {
+        renderEditor({
+            ...buildCreatePayload(),
+            reviewers: [
+                {
+                    id: 10,
+                    name: 'Elena Vance',
+                    email: 'elena@fieldnotes.dev',
+                    initials: 'EV',
+                    role: 'Editor',
+                },
+            ],
+        });
+
+        editTitle('Review Draft');
+        fireEvent.click(screen.getByTestId('publish-popover-trigger'));
+        fireEvent.click(await screen.findByTestId('publish-option-review'));
+        fireEvent.click(screen.getByRole('button', { name: /Add a note/i }));
+        fireEvent.change(screen.getByPlaceholderText(/one-line note/i), {
+            target: { value: '  Please check the intro.  ' },
+        });
+        fireEvent.click(screen.getByTestId('publish-popover-confirm'));
+
+        await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(1));
+        expect(mocks.post.mock.calls[0][1]).toMatchObject({
+            slug: 'review-draft',
+            status: 'in_review',
+            reviewerId: 10,
+            note: 'Please check the intro.',
+            data: { title: 'Review Draft' },
+        });
+        expect(fetchCallsTo('/submit-review')).toHaveLength(0);
+    });
+
+    it('toasts a workflow-only server error when submitting a new entry for review fails', async () => {
+        mocks.post.mockImplementationOnce(
+            (_url: string, _data: unknown, options: VisitOptions) => {
+                options.onError?.({ reviewerId: 'Selected reviewer was not found.' });
+                options.onFinish?.();
+            },
+        );
+        renderEditor(buildCreatePayload());
+
+        editTitle('Bad Reviewer Draft');
+        fireEvent.click(screen.getByTestId('publish-popover-trigger'));
+        fireEvent.click(await screen.findByTestId('publish-option-review'));
+        fireEvent.click(screen.getByTestId('publish-popover-confirm'));
+
+        await waitFor(() =>
+            expect(mocks.toastError).toHaveBeenCalledWith('Selected reviewer was not found.'),
+        );
+    });
 });
 
 describe('Entries/Edit — saving an existing entry', () => {
@@ -1222,11 +1299,7 @@ describe('Entries/Edit — provisional autosave', () => {
         expect(mocks.toast).toHaveBeenCalledWith('Resumed provisional auto-saved draft.');
     });
 
-    // KNOWN BUG (Edit.tsx handleResumeAutosave): `form.reset(autosave)` makes the autosave the new
-    // defaults, so the follow-up `setValue('data', sameData, { shouldDirty: true })` is a no-op and
-    // the resumed draft is treated as clean — Cmd+S says "All changes saved" and nothing reaches
-    // disk. Flip `it.fails` to `it` once the resume path really marks the form dirty.
-    it.fails('marks a resumed provisional draft dirty so Cmd+S persists it', async () => {
+    it('marks a resumed provisional draft dirty so Cmd+S persists it', async () => {
         renderEditor({ ...buildPayload(), provisionalAutosave: AUTOSAVE });
 
         fireEvent.click(screen.getByRole('button', { name: 'Resume draft' }));

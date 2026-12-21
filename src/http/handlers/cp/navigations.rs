@@ -23,7 +23,6 @@ use serde_json::{Map, Value, json};
 use stoke_core::models::{NavNode, NavTree};
 use stoke_core::schema::FieldValue;
 use stoke_core::store::{ContentGraph, StoreError};
-use ulid::Ulid;
 use url::Url;
 
 use crate::compat::inertia::{FieldError, render_cp, to_invalid_input};
@@ -49,7 +48,7 @@ const MAX_URL_LEN: usize = 2_048;
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NavItemDto {
-    pub id: String,
+    pub id: Option<String>,
     pub title: String,
     pub entry_id: Option<String>,
     pub url: Option<String>,
@@ -260,7 +259,6 @@ fn list_site_navigations(graph: &ContentGraph, site: &str, cp_prefix: &str) -> V
 #[allow(clippy::too_many_arguments)]
 fn convert_nav_node_to_dto(
     node: &NavNode,
-    path_prefix: &str,
     graph: &ContentGraph,
     site: &str,
     cp_prefix: &str,
@@ -273,7 +271,7 @@ fn convert_nav_node_to_dto(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map_or_else(|| format!("nav_{path_prefix}"), str::to_owned);
+        .map(str::to_owned);
 
     let mut resolved_path = node
         .url
@@ -324,12 +322,9 @@ fn convert_nav_node_to_dto(
     let children = node
         .children
         .iter()
-        .enumerate()
-        .map(|(idx, child)| {
-            let child_path = format!("{path_prefix}_{idx}");
+        .map(|child| {
             convert_nav_node_to_dto(
                 child,
-                &child_path,
                 graph,
                 site,
                 cp_prefix,
@@ -411,11 +406,7 @@ fn validate_and_convert_nav_nodes(
                 }
                 Some(explicit.to_owned())
             }
-            None => {
-                let generated = Ulid::generate().to_string();
-                seen_ids.insert(generated.clone());
-                Some(generated)
-            }
+            None => None,
         };
 
         let entry_id = node
@@ -545,11 +536,9 @@ fn build_navigation_payload(
         .map(|n| {
             n.tree
                 .iter()
-                .enumerate()
-                .map(|(idx, item)| {
+                .map(|item| {
                     convert_nav_node_to_dto(
                         item,
-                        &idx.to_string(),
                         graph,
                         site,
                         cp_prefix,

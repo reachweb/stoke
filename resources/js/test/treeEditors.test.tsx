@@ -588,8 +588,13 @@ describe('TreeBuilder roving focus, Alt shortcuts, chevrons, and row menu', () =
         expect(shape()).toEqual(['a', 'b']);
     });
 
-    it('ignores Alt shortcuts and disables handles when the tree is disabled', () => {
-        render(<Harness disabled initial={[node('a', 'Alpha'), node('b', 'Beta')]} />);
+    it('ignores Alt shortcuts, collapse controls, and disables handles when the tree is disabled', () => {
+        render(
+            <Harness
+                disabled
+                initial={[node('a', 'Alpha', [node('a1', 'Alpha Child')]), node('b', 'Beta')]}
+            />,
+        );
 
         fireEvent.keyDown(screen.getByRole('treeitem', { name: 'Beta' }), {
             key: 'ArrowUp',
@@ -599,9 +604,17 @@ describe('TreeBuilder roving focus, Alt shortcuts, chevrons, and row menu', () =
             key: 'ArrowRight',
             altKey: true,
         });
-        expect(shape()).toEqual(['a', 'b']);
+        expect(shape()).toEqual([{ a: ['a1'] }, 'b']);
         expect(screen.getByRole('button', { name: 'Drag Beta' })).toBeDisabled();
         expect(screen.getByRole('button', { name: 'Actions for Beta' })).toBeDisabled();
+
+        // Collapse chevron and ArrowLeft must not mutate state while disabled.
+        const collapseBtn = screen.getByRole('button', { name: 'Collapse Alpha' });
+        expect(collapseBtn).toBeDisabled();
+        fireEvent.click(collapseBtn);
+        fireEvent.keyDown(screen.getByRole('treeitem', { name: 'Alpha' }), { key: 'ArrowLeft' });
+        expect(screen.getByRole('treeitem', { name: 'Alpha Child' })).toBeInTheDocument();
+        expect(shape()).toEqual([{ a: ['a1'] }, 'b']);
     });
 
     it('runs every overflow menu action through the same reducers', async () => {
@@ -769,12 +782,27 @@ describe('Entries/Tree page', () => {
         expect(rowIds()).toEqual(['p_about', 'p_history']);
         expect(screen.getByText(/showing draft pages only/i)).toBeInTheDocument();
         expect(screen.getByRole('button', { name: 'Drag History' })).toBeDisabled();
+        expect(screen.getByRole('button', { name: 'Collapse About' })).toBeDisabled();
+        expect(screen.getByRole('button', { name: /collapse all/i })).toBeDisabled();
 
+        // Attempting to collapse a filtered parent (via click or ArrowLeft) must NOT replace
+        // the full stored tree with the filtered subset or drop hidden pages.
+        fireEvent.click(screen.getByRole('button', { name: 'Collapse About' }));
+        fireEvent.keyDown(rowById('p_about'), { key: 'ArrowLeft' });
         fireEvent.keyDown(rowById('p_history'), { key: 'ArrowLeft', altKey: true });
         expect(screen.queryByText('Unsaved tree order')).not.toBeInTheDocument();
 
+        // Clearing the status filter restores all four pages intact.
         await chooseMenuItem(
             screen.getByRole('button', { name: /^draft$/i }),
+            'All statuses',
+            'menuitemradio',
+        );
+        expect(rowIds()).toEqual(['p_home', 'p_about', 'p_history', 'p_team']);
+        expect(screen.queryByText('Unsaved tree order')).not.toBeInTheDocument();
+
+        await chooseMenuItem(
+            screen.getByRole('button', { name: /all statuses/i }),
             'Scheduled',
             'menuitemradio',
         );
@@ -964,7 +992,11 @@ describe('Entries/Tree page', () => {
 // 3. Navigations/Edit page
 // ============================================================================
 
-function navDto(id: string, title: string, extra: Partial<NavItemDto> = {}): NavItemDto {
+function navDto(
+    id: string | null,
+    title: string,
+    extra: Partial<NavItemDto> = {},
+): NavItemDto {
     return {
         id,
         title,
@@ -1042,7 +1074,7 @@ function inspector() {
 }
 
 type WireNav = {
-    id: string;
+    id: string | null;
     title: string;
     url: string | null;
     entryId: string | null;
@@ -1399,5 +1431,33 @@ describe('Navigations/Edit page', () => {
         fireEvent.click(screen.getByRole('button', { name: /save navigation/i }));
         const docs = putTree().find((n) => n.id === 'nav_docs');
         expect(docs?.children.map((c) => c.id)).toEqual(['nav_guides', 'nav_hidden']);
+    });
+
+    it('does not synthesize persisted IDs for ID-less or newly added navigation items', () => {
+        renderNav(
+            navPayload({
+                tree: [
+                    navDto(null, 'Home', { url: '/', resolvedPath: '/' }),
+                    navDto('explicit_docs', 'Docs', { url: '/docs', resolvedPath: '/docs' }),
+                    navDto(null, 'About', { url: '/about', resolvedPath: '/about' }),
+                ],
+            }),
+        );
+
+        // Starts clean and selects the first ID-less item via its transient UI key.
+        expect(screen.queryByText('Unsaved changes')).not.toBeInTheDocument();
+        expect(within(inspector()).getByLabelText('Title')).toHaveValue('Home');
+
+        // Adding a new item marks the tree dirty, and saving sends `id: null` for ID-less & new
+        // items while preserving explicit YAML IDs.
+        fireEvent.click(screen.getByRole('button', { name: /add item/i }));
+        fireEvent.click(screen.getByRole('button', { name: /save navigation/i }));
+
+        expect(putTree().map((n) => [n.title, n.id])).toEqual([
+            ['Home', null],
+            ['Docs', 'explicit_docs'],
+            ['About', null],
+            ['New Link', null],
+        ]);
     });
 });

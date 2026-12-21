@@ -456,7 +456,7 @@ export interface ReplicatorBlockValue {
 }
 
 export interface NavItemDto {
-    id: string;
+    id?: string | null;
     title: string;
     entryId?: string | null;
     url?: string | null;

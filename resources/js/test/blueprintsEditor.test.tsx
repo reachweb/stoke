@@ -535,6 +535,36 @@ describe('Blueprints/Edit visual builder', () => {
         expect(saved[0].fields.map((f) => f.handle)).toEqual(['text']);
     });
 
+    it('adds a text field to a non-active empty section when clicking its empty-state button', () => {
+        installFetch();
+        renderEdit(
+            makeSchema({
+                sections: [
+                    {
+                        key: 'main',
+                        display: 'Content',
+                        placement: 'main',
+                        fields: [textField('title', 'Title')],
+                    },
+                    {
+                        key: 'meta',
+                        display: 'Meta',
+                        placement: 'sidebar',
+                        fields: [],
+                    },
+                ],
+            }),
+        );
+
+        // Section 0 ("main") is initially active; clicking "Add text field" inside empty section 1
+        // ("meta") must add the new field into "meta", NOT into "main".
+        fireEvent.click(within(section('meta')).getByRole('button', { name: /add text field/i }));
+
+        expect(tilesIn('main')).toEqual(['title']);
+        expect(tilesIn('meta')).toEqual(['text']);
+        expect(screen.getByLabelText('Handle')).toHaveValue('text');
+    });
+
     it('keeps the inspector on the same field when its section is moved', () => {
         installFetch();
         renderEdit();
@@ -652,6 +682,44 @@ describe('Blueprints/Edit visual builder', () => {
         });
     });
 
+    it('prevents silently merging options when renaming an option key to an existing key', async () => {
+        const fetchMock = installFetch();
+        renderEdit();
+
+        fireEvent.click(tile('summary'));
+        fireEvent.change(screen.getByLabelText('Field type'), { target: { value: 'select' } });
+        fireEvent.click(screen.getByRole('button', { name: '+ Add option' }));
+        fireEvent.click(screen.getByRole('button', { name: '+ Add option' }));
+
+        // Rename Option 1 key to match Option 2's key ("option_2"): neither row disappears,
+        // a duplicate-key warning appears, and saved options are NOT silently collapsed into one.
+        fireEvent.change(screen.getByLabelText('Option 1 key'), { target: { value: 'option_2' } });
+        expect(screen.getByLabelText('Option 1 key')).toHaveValue('option_2');
+        expect(screen.getByLabelText('Option 2 key')).toHaveValue('option_2');
+        expect(screen.getByLabelText('Option 1 key')).toHaveAttribute('aria-invalid', 'true');
+        expect(screen.getByRole('alert')).toHaveTextContent(/option keys must be unique/i);
+
+        // Finishing the rename to a unique key clears the warning and commits both options.
+        fireEvent.change(screen.getByLabelText('Option 1 key'), {
+            target: { value: 'option_2_alt' },
+        });
+        expect(screen.queryByText(/option keys must be unique/i)).not.toBeInTheDocument();
+
+        // Adding another option when `option_2` already exists skips the collision.
+        fireEvent.click(screen.getByRole('button', { name: '+ Add option' }));
+        expect(screen.getByLabelText('Option 3 key')).toHaveValue('option_3');
+
+        await clickSave();
+        await waitFor(() => expect(saveBodies(fetchMock)).toHaveLength(1));
+        expect(lastSavedSections(fetchMock)[0].fields[1].config).toEqual({
+            options: {
+                option_2_alt: 'Option 1',
+                option_2: 'Option 2',
+                option_3: 'Option 3',
+            },
+        });
+    });
+
     it('configures replicator blocks and aesop sets', async () => {
         const fetchMock = installFetch();
         renderEdit();
@@ -692,7 +760,7 @@ describe('Blueprints/Edit visual builder', () => {
         expect(screen.getByText(/no global blocks defined under/i)).toBeInTheDocument();
     });
 
-    it('configures entries collections, terms taxonomies and asset folder/max files', async () => {
+    it('configures entries collections, terms taxonomies and asset folder/max files without leaking old type config', async () => {
         const fetchMock = installFetch();
         renderEdit();
 
@@ -706,6 +774,11 @@ describe('Blueprints/Edit visual builder', () => {
         fireEvent.change(screen.getByLabelText('Field type'), { target: { value: 'terms' } });
         fireEvent.click(screen.getByRole('checkbox', { name: 'Topics' }));
         expect(screen.getByRole('checkbox', { name: 'Topics' })).toBeChecked();
+        await clickSave();
+        await waitFor(() => expect(saveBodies(fetchMock)).toHaveLength(2));
+        expect(lastSavedSections(fetchMock)[0].fields[1].config).toEqual({
+            taxonomies: ['topics'],
+        });
 
         fireEvent.change(screen.getByLabelText('Field type'), { target: { value: 'asset' } });
         fireEvent.change(screen.getByLabelText('Default folder'), {
@@ -717,10 +790,8 @@ describe('Blueprints/Edit visual builder', () => {
         expect(maxFiles).toHaveValue(6);
 
         await clickSave();
-        await waitFor(() => expect(saveBodies(fetchMock)).toHaveLength(2));
+        await waitFor(() => expect(saveBodies(fetchMock)).toHaveLength(3));
         expect(lastSavedSections(fetchMock)[0].fields[1].config).toEqual({
-            collections: ['notes'],
-            taxonomies: ['topics'],
             folder: 'images/2026',
             max_files: 6,
         });
@@ -728,8 +799,27 @@ describe('Blueprints/Edit visual builder', () => {
         // Invalid max files drops the key
         fireEvent.change(maxFiles, { target: { value: '0' } });
         await clickSave();
-        await waitFor(() => expect(saveBodies(fetchMock)).toHaveLength(3));
+        await waitFor(() => expect(saveBodies(fetchMock)).toHaveLength(4));
         expect(lastSavedSections(fetchMock)[0].fields[1].config).not.toHaveProperty('max_files');
+    });
+
+    it('preserves shared config keys when switching compatible types and drops them on incompatible types', async () => {
+        const fetchMock = installFetch();
+        renderEdit();
+
+        fireEvent.click(tile('summary'));
+        fireEvent.change(screen.getByLabelText('Field type'), { target: { value: 'select' } });
+        fireEvent.click(screen.getByRole('button', { name: '+ Add option' }));
+
+        // Switching select -> checkboxes keeps shared `options`.
+        fireEvent.change(screen.getByLabelText('Field type'), { target: { value: 'checkboxes' } });
+        expect(screen.getByLabelText('Option 1 key')).toHaveValue('option_1');
+
+        // Switching checkboxes -> text drops `options`.
+        fireEvent.change(screen.getByLabelText('Field type'), { target: { value: 'text' } });
+        await clickSave();
+        await waitFor(() => expect(saveBodies(fetchMock)).toHaveLength(1));
+        expect(lastSavedSections(fetchMock)[0].fields[1].config).toEqual({});
     });
 
     it('edits a show_when equals condition against sibling fields', async () => {
@@ -1001,6 +1091,48 @@ describe('Blueprints/Edit visual builder', () => {
         });
         await waitFor(() => expect(saveButton()).toBeDisabled());
         expect(screen.queryByText('Unsaved changes')).not.toBeInTheDocument();
+    });
+
+    it('preserves edits typed while a save is in flight and keeps the editor dirty', async () => {
+        let release: (r: Response) => void = () => {};
+        let callCount = 0;
+        const fetchMock = installFetch({
+            onSave: () => {
+                callCount += 1;
+                if (callCount === 1) {
+                    return new Promise<Response>((resolve) => (release = resolve));
+                }
+                return jsonResponse({ ok: true, etag: 'etag-v3' });
+            },
+        });
+        renderEdit();
+
+        fireEvent.change(screen.getByLabelText('Schema title'), { target: { value: 'Essay' } });
+        await act(async () => {
+            fireEvent.click(saveButton());
+        });
+
+        // Type more edits while the first PUT is still in flight.
+        fireEvent.change(screen.getByLabelText('Schema title'), {
+            target: { value: 'Essay Revised' },
+        });
+
+        await act(async () => {
+            release(jsonResponse({ ok: true, etag: 'etag-v2' }));
+        });
+
+        // In-flight edit survives, editor remains dirty, and the next save uses the fresh etag.
+        expect(screen.getByLabelText('Schema title')).toHaveValue('Essay Revised');
+        expect(screen.getByText('Unsaved changes')).toBeInTheDocument();
+        expect(saveButton()).toBeEnabled();
+
+        await clickSave();
+        await waitFor(() => expect(saveBodies(fetchMock)).toHaveLength(2));
+        expect(saveBodies(fetchMock)[1]).toMatchObject({
+            title: 'Essay Revised',
+            expectedEtag: 'etag-v2',
+        });
+        await waitFor(() => expect(screen.queryByText('Unsaved changes')).not.toBeInTheDocument());
     });
 
     describe('unsaved changes guard', () => {

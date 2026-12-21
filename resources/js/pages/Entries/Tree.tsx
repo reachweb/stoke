@@ -223,11 +223,15 @@ export default function EntriesTree({
         }
     }, [collection.handle, etag, initialTreeDto, site]);
 
+    const canEdit = collection.permissions.canEdit;
+    const isFiltering = statusFilter !== 'all';
+
     const handleTreeChange = React.useCallback(
         (nextTree: TreeItemNode<PageNodeMeta>[]) => {
+            if (isFiltering || !canEdit || saving) return;
             setTree(recomputeLiveUris(nextTree, routePattern));
         },
-        [routePattern],
+        [canEdit, isFiltering, routePattern, saving],
     );
 
     const currentSerialized = React.useMemo(
@@ -283,9 +287,6 @@ export default function EntriesTree({
         });
         return () => remove();
     }, [isDirty]);
-
-    const canEdit = collection.permissions.canEdit;
-    const isFiltering = statusFilter !== 'all';
 
     const handleSaveTree = React.useCallback((): Promise<boolean> => {
         if (saving || !canEdit) return Promise.resolve(false);
@@ -442,6 +443,7 @@ export default function EntriesTree({
                                         type="button"
                                         variant="ghost"
                                         size="sm"
+                                        disabled={isFiltering}
                                         onClick={() =>
                                             setTree((prev) =>
                                                 setAllTreeCollapsed(prev, !allCollapsed),
