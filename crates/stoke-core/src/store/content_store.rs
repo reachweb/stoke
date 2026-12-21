@@ -1062,6 +1062,21 @@ impl ContentStore {
             ..
         } = self.prepare_entry_candidate(&current, &input, false)?;
 
+        // True no-op guard: when an existing entry's coerced semantic fields and target path are
+        // completely unchanged (and no explicit `updated_at` was requested), skip rewriting disk so
+        // unchanged saves preserve existing bytes and produce a zero-byte Git diff without
+        // injecting `updated_by` or re-quoting frontmatter scalars.
+        if let Some(ref prev) = existing
+            && entry_is_semantically_unchanged(
+                prev,
+                &candidate_entry,
+                &canonical_rel,
+                input.updated_at,
+            )
+        {
+            return Ok(Arc::clone(prev));
+        }
+
         // 5. Serialize deterministically (ordered by SYSTEM_KEYS -> Blueprint fields -> unknown keys).
         let entry_id = candidate_entry.id.clone();
         let is_yaml_entry = canonical_rel.ends_with(".yaml");
@@ -2099,6 +2114,26 @@ fn compute_entry_rel_path(
     } else {
         format!("content/collections/{}/{filename}", collection.handle)
     }
+}
+
+fn entry_is_semantically_unchanged(
+    existing: &Entry,
+    candidate: &Entry,
+    canonical_rel: &str,
+    explicit_updated_at: Option<DateTime<Utc>>,
+) -> bool {
+    explicit_updated_at.is_none()
+        && posix_path(&existing.source_path) == canonical_rel
+        && existing.id == candidate.id
+        && existing.collection == candidate.collection
+        && existing.blueprint == candidate.blueprint
+        && existing.site == candidate.site
+        && existing.origin_id == candidate.origin_id
+        && existing.slug == candidate.slug
+        && existing.status == candidate.status
+        && existing.published_at == candidate.published_at
+        && existing.data == candidate.data
+        && normalize_body_for_storage(existing.body_markdown.as_deref()) == candidate.body_markdown
 }
 
 fn normalize_body_for_storage(body: Option<&str>) -> Option<String> {

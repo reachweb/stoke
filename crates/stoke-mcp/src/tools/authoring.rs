@@ -32,9 +32,9 @@ use crate::error::{McpErrorDetail, McpToolError};
 use crate::server::StokeMcpServer;
 use crate::tools::introspection::SortDirectionParam;
 use crate::tools::{
-    ToolOutcome, build_graph_schema_hints, default_site_handle, fieldset_as_blueprint,
-    map_blueprint_error, map_store_error, posix_path, resolve_site_handle, validate_safe_slug_param,
-    validate_safe_snake_handle,
+    ToolOutcome, build_graph_schema_hints, collect_entry_backlinks, default_site_handle,
+    fieldset_as_blueprint, map_blueprint_error, map_store_error, posix_path, resolve_site_handle,
+    validate_safe_slug_param, validate_safe_snake_handle,
 };
 
 /// Maximum navigation tree nesting depth accepted by `upsert_navigation`.
@@ -1325,28 +1325,6 @@ fn parse_fieldset_fields(
     ))
 }
 
-fn collect_entry_backlinks(graph: &ContentGraph, target_id: &str) -> Vec<String> {
-    let mut refs: Vec<String> = graph
-        .backlinks_for(target_id)
-        .map(|set| {
-            set.iter()
-                .filter(|id| id.as_str() != target_id)
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
-
-    for nav in graph.navigations.values() {
-        if nav.referenced_entry_ids().contains(&target_id) {
-            refs.push(format!("navigation:{}/{}", nav.site, nav.handle));
-        }
-    }
-
-    refs.sort();
-    refs.dedup();
-    refs
-}
-
 fn validate_and_convert_nav_node(
     node: NavNodeInput,
     graph: &ContentGraph,
@@ -1835,6 +1813,53 @@ mod tests {
                 .any(|b| b == "art_hello")
         );
         assert!(fx.server.content_store().load().entry("page_about").is_none());
+    }
+
+    #[tokio::test]
+    async fn upsert_entry_unchanged_round_trip_produces_zero_byte_diff() {
+        let fx = build_rich_fixture(McpPolicy::default()).await;
+
+        let entry_path = fx.dir.path().join("content/collections/articles/hello-stoke.md");
+        let bytes_before = std::fs::read(&entry_path).expect("read original article");
+
+        let (is_err, fetched) = call_tool_via_mcp(
+            fx.server.clone(),
+            "get_entry",
+            json!({ "id": "art_hello" }),
+        )
+        .await;
+        assert!(!is_err, "get_entry failed: {fetched}");
+        let entry = &fetched["entry"];
+
+        let (is_err, saved) = call_tool_via_mcp(
+            fx.server.clone(),
+            "upsert_entry",
+            json!({
+                "id": entry["id"],
+                "collection": entry["collection"],
+                "blueprint": entry["blueprint"],
+                "site": entry["site"],
+                "slug": entry["slug"],
+                "status": entry["status"],
+                "published_at": entry["published_at"],
+                "data": entry["data"],
+                "body_markdown": entry["body_markdown"],
+                "expected_etag": entry["etag"],
+            }),
+        )
+        .await;
+        assert!(!is_err, "upsert_entry failed: {saved}");
+        assert_eq!(
+            saved["etag"], entry["etag"],
+            "no-op upsert_entry must preserve exact ETag"
+        );
+
+        let bytes_after = std::fs::read(&entry_path).expect("read article after no-op upsert");
+        assert_eq!(
+            String::from_utf8_lossy(&bytes_after),
+            String::from_utf8_lossy(&bytes_before),
+            "unchanged MCP upsert_entry must produce a zero-byte diff (no added updated_by or date re-quoting)"
+        );
     }
 
     #[tokio::test]

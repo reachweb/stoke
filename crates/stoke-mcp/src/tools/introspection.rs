@@ -33,8 +33,8 @@ use crate::auth::McpScope;
 use crate::error::McpToolError;
 use crate::server::StokeMcpServer;
 use crate::tools::{
-    ToolOutcome, build_graph_schema_hints, map_blueprint_error, posix_path,
-    resolve_blueprint_for_schema, resolve_site_handle,
+    ToolOutcome, build_graph_schema_hints, collect_entry_backlinks, map_blueprint_error,
+    posix_path, resolve_blueprint_for_schema, resolve_site_handle,
 };
 
 // =============================================================================
@@ -858,11 +858,7 @@ impl StokeMcpServer {
                 ));
             };
 
-            let mut backlinks: Vec<String> = graph
-                .backlinks_for(&entry.id)
-                .map(|set| set.iter().cloned().collect())
-                .unwrap_or_default();
-            backlinks.sort();
+            let backlinks = collect_entry_backlinks(&graph, &entry.id);
 
             let data_json: serde_json::Map<String, Value> = entry
                 .data
@@ -1304,7 +1300,10 @@ mod tests {
         .await;
         assert!(!is_err, "unexpected error: {about}");
         assert_eq!(about["entry"]["id"], "page_about");
-        assert_eq!(about["backlinks"], json!(["art_hello"]));
+        assert_eq!(
+            about["backlinks"],
+            json!(["art_hello", "navigation:default/main"])
+        );
         assert!(about["augmented"]["body_html"].as_str().unwrap().contains("Welcome to Stoke CMS"));
 
         // Fetch by ID without augmented view omits `augmented`.
@@ -1317,6 +1316,67 @@ mod tests {
         assert!(!is_err);
         assert_eq!(hello["entry"]["slug"], "hello-stoke");
         assert!(hello.get("augmented").is_none());
+    }
+
+    #[tokio::test]
+    async fn get_entry_includes_navigation_backlinks_matching_delete_entry() {
+        let fx = build_rich_fixture(McpPolicy::default()).await;
+
+        // Create a page referenced ONLY from the main navigation (no entry-to-entry links).
+        let (is_err, created) = call_tool_via_mcp(
+            fx.server.clone(),
+            "upsert_entry",
+            json!({
+                "collection": "pages",
+                "slug": "nav-only-page",
+                "status": "published",
+                "data": { "title": "Nav Only" }
+            }),
+        )
+        .await;
+        assert!(!is_err, "upsert_entry failed: {created}");
+        let nav_page_id = created["id"].as_str().unwrap().to_owned();
+
+        let (is_err, nav_res) = call_tool_via_mcp(
+            fx.server.clone(),
+            "upsert_navigation",
+            json!({
+                "handle": "main",
+                "tree": [
+                    { "title": "About", "entry_id": "page_about" },
+                    { "title": "Nav Only", "entry_id": nav_page_id }
+                ]
+            }),
+        )
+        .await;
+        assert!(!is_err, "upsert_navigation failed: {nav_res}");
+
+        let (is_err, fetched) = call_tool_via_mcp(
+            fx.server.clone(),
+            "get_entry",
+            json!({ "id": nav_page_id }),
+        )
+        .await;
+        assert!(!is_err, "get_entry failed: {fetched}");
+        assert_eq!(
+            fetched["backlinks"],
+            json!(["navigation:default/main"]),
+            "get_entry must report navigation backlinks consistently with delete_entry"
+        );
+
+        let (is_err, del_err) = call_tool_via_mcp(
+            fx.server.clone(),
+            "delete_entry",
+            json!({ "id": nav_page_id }),
+        )
+        .await;
+        assert!(is_err);
+        assert!(
+            del_err["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("navigation:default/main")
+        );
     }
 
     #[tokio::test]

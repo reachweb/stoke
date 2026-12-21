@@ -482,6 +482,34 @@ pub(crate) fn map_blueprint_error(
     }
 }
 
+/// Collects all backlinks referencing `target_id` across both entry relation fields
+/// (`ContentGraph::backlinks_for`, excluding self-references) and navigation trees
+/// (`navigation:<site>/<handle>`), sorted and deduplicated.
+///
+/// Shared by both `get_entry` and `delete_entry` so introspection backlinks always match
+/// deletion guards.
+pub(crate) fn collect_entry_backlinks(graph: &ContentGraph, target_id: &str) -> Vec<String> {
+    let mut refs: Vec<String> = graph
+        .backlinks_for(target_id)
+        .map(|set| {
+            set.iter()
+                .filter(|id| id.as_str() != target_id)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for nav in graph.navigations.values() {
+        if nav.referenced_entry_ids().contains(&target_id) {
+            refs.push(format!("navigation:{}/{}", nav.site, nav.handle));
+        }
+    }
+
+    refs.sort();
+    refs.dedup();
+    refs
+}
+
 #[cfg(test)]
 pub(crate) mod test_support {
     use std::fs;
