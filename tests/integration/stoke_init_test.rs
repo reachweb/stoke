@@ -438,6 +438,16 @@ async fn stoke_init_writes_local_env_and_env_example_without_overwriting_existin
 
     let env_raw = fs::read_to_string(workspace.path().join(".env"))
         .expect("stoke init must create a local .env");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(workspace.path().join(".env"))
+            .expect("stat .env")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "scaffolded .env must be owner-only (0600)");
+    }
     let example_raw = fs::read_to_string(workspace.path().join(".env.example"))
         .expect("stoke init must create .env.example");
     assert!(env_raw.contains("APP_ENV=local"));

@@ -42,7 +42,7 @@ Never commit `.env` or bake secrets into container images. Stoke fails closed ou
 
 > **Upgrade rollout notes (`laravel-rust v0.1.5` -> `v0.4.0`):**
 > - Run `stoke migrate --force` on deploy to apply `2026_12_20_000011_add_jobs_queue_id_index` (`jobs(queue, id)` composite index) and `2026_12_20_000012_create_webhook_deliveries` (`webhook_deliveries` telemetry table).
-> - Outgoing webhooks now run on the dedicated `webhooks` queue (`DeliverWebhookJob` / `DeliverDeployWebhookJob`). Update worker units to `stoke queue:work --queue=default,webhooks` so webhooks drain alongside scheduled workflows.
+> - Outgoing webhooks run on the dedicated `webhooks` queue (`DeliverWebhookJob` / `DeliverDeployWebhookJob`), while durable editorial/scheduled workflows run on `default`. Update worker units to `stoke queue:work --queue=default,workflows,webhooks` so webhooks drain alongside workflows (and any in-flight `v0.2.0` `workflows`-queue jobs finish cleanly during upgrade).
 > - `ReverbHardeningMiddleware` ignores Reverb's permissive `*` default on `REVERB_APP_ALLOWED_ORIGINS` and validates browser upgrade `Origin` against `sites[].url`, `APP_URL`, `STOKE_REVERB_ALLOWED_ORIGINS`, and non-wildcard `REVERB_APP_ALLOWED_ORIGINS`. Ensure Reverb containers/units have access to `config/stoke.yaml` and the shared cache store (`storage/stoke.sqlite` or Postgres/Redis).
 > - Behind Caddy or Nginx, set `STOKE_TRUSTED_PROXIES=127.0.0.1` (or your proxy subnet CIDR) so per-IP rate limits (`cp:login`, Reverb upgrades) and `Redirect::back()` HTTPS origin checks see the real client IP and scheme.
 > - `laravel-rust v0.4.0` validates an `expires` timestamp on remember-me cookies; pre-`v0.4.0` remember-me cookies will prompt a one-time re-login once the current session expires.
@@ -167,10 +167,10 @@ PrivateTmp=true
 WantedBy=multi-user.target
 ```
 
-If you use durable scheduled publishing, editorial workflows, or outgoing webhooks, run a worker unit alongside `stoke.service` polling both `default` and `webhooks` queues:
+If you use durable scheduled publishing, editorial workflows, or outgoing webhooks, run a worker unit alongside `stoke.service` polling `default`, `workflows`, and `webhooks` queues:
 
 ```ini
-ExecStart=/srv/stoke/bin/stoke queue:work --queue=default,webhooks
+ExecStart=/srv/stoke/bin/stoke queue:work --queue=default,workflows,webhooks
 ```
 
 To run Stoke's daily `maintenance:prune` schedule (cleaning expired `draft_autosaves`, old `webhook_deliveries`, and aged `audit_logs` per `STOKE_PRUNE_*_DAYS`), either run `stoke schedule:work` as a lightweight sidecar unit or invoke `stoke schedule:run` every minute via cron/systemd timer:
@@ -290,6 +290,7 @@ docker run -d --name stoke --restart unless-stopped --env-file .env \
   -v "$(pwd)/blocks:/app/blocks" \
   -v "$(pwd)/content:/app/content" \
   -v "$(pwd)/templates:/app/templates" \
+  -v "$(pwd)/public/build:/app/public/build:ro" \
   -v "$(pwd)/storage:/app/storage" \
   ghcr.io/reachweb/stoke:0.2.0
 ```
@@ -391,5 +392,5 @@ What `stoke build --static` guarantees:
 
 Pair a private Stoke CP instance with `config/webhooks.yaml` (`entry.published`, `entry.updated`, `entry.deleted`) pointing at your CI deploy hook (Cloudflare Pages Deploy Hook, Netlify Build Hook, or GitHub Actions `repository_dispatch`) so every editorial publish triggers `stoke validate --strict && stoke build --static --clean --out dist --base-url https://example.com` automatically.
 
-- Run a queue worker polling the `webhooks` queue (`stoke queue:work --queue=default,webhooks` or `docker compose --profile worker up -d`) so queued `DeliverWebhookJob` / `DeliverDeployWebhookJob` dispatches drain reliably with delivery history recorded in `webhook_deliveries`.
+- Run a queue worker polling the `default`, `workflows`, and `webhooks` queues (`stoke queue:work --queue=default,workflows,webhooks` or `docker compose --profile worker up -d`) so queued `DeliverWebhookJob` / `DeliverDeployWebhookJob` dispatches drain reliably with delivery history recorded in `webhook_deliveries`.
 - Set `coalesce_seconds` (e.g. `30`–`300`) on deploy-hook endpoints in `config/webhooks.yaml` to coalesce rapid multi-entry editorial or MCP batches into a single deploy trigger while automatically scheduling a follow-up rebuild if an edit lands mid-delivery.

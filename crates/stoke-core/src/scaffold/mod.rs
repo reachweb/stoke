@@ -15,7 +15,9 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::fs::{AtomicWriteError, SafePath, SafePathError, atomic_write_string};
+use crate::fs::{
+    AtomicWriteError, SafePath, SafePathError, atomic_write_string, atomic_write_string_private,
+};
 use crate::scaffold::skills::sync_skills;
 use crate::scaffold::templates::{build_starter_files, render_local_env};
 
@@ -250,7 +252,7 @@ pub fn init_workspace(
     } else {
         let app_key = generate_local_app_key()?;
         let env_content = render_local_env(&options.name, &app_key);
-        atomic_write_string(env_safe.as_path(), &env_content)?;
+        atomic_write_string_private(env_safe.as_path(), &env_content)?;
         report.created.push(".env".to_owned());
     }
 

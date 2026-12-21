@@ -495,6 +495,10 @@ jobs:
             test "$actual_arch" = "$EXPECTED_ARCH"
 
             docker run --rm "$tag" --help >/dev/null
+            local cli_version
+            cli_version="$(docker run --rm "$tag" --version)"
+            echo "CLI version output: ${cli_version}"
+            test "$cli_version" = "Stoke ${VERSION}"
 
             local workdir empty_build cname
             workdir="$(mktemp -d)"
@@ -536,6 +540,8 @@ jobs:
               -v "${workdir}/blocks:/app/blocks" \
               -v "${workdir}/content:/app/content" \
               -v "${workdir}/templates:/app/templates" \
+              -v "${workdir}/public/build:/app/public/build:ro" \
+              -v "${workdir}/public/favicon.svg:/app/public/favicon.svg:ro" \
               -v "${workdir}/storage:/app/storage" \
               -v "${empty_build}:/app/public/vendor/stoke-cp:ro" \
               "$tag"
@@ -556,14 +562,27 @@ jobs:
               return 1
             fi
 
-            local home_html sitemap_xml cp_html asset_path
+            local home_html sitemap_xml cp_html site_asset_matches site_asset_path asset_path
             if ! home_html="$(curl -fsS "http://127.0.0.1:${port}/")" \
               || ! grep -q "Docker Verify" <<< "$home_html" \
+              || ! grep -q "/build/assets/" <<< "$home_html" \
+              || ! curl -fsS "http://127.0.0.1:${port}/favicon.svg" >/dev/null \
               || ! sitemap_xml="$(curl -fsS "http://127.0.0.1:${port}/sitemap.xml")" \
               || ! grep -q "<urlset" <<< "$sitemap_xml" \
               || ! cp_html="$(curl -fsS "http://127.0.0.1:${port}/cp/setup")" \
               || ! grep -q "/vendor/stoke-cp/assets/" <<< "$cp_html"; then
               echo "ERROR: HTTP verification failed for ${tag}"
+              docker logs "$cname" || true
+              docker rm -f "$cname" >/dev/null 2>&1 || true
+              sudo rm -rf "$workdir" "$empty_build"
+              return 1
+            fi
+
+            site_asset_matches="$(grep -oE '/build/assets/[A-Za-z0-9._-]+\.(js|css)' <<< "$home_html" || true)"
+            IFS= read -r site_asset_path <<< "$site_asset_matches"
+            echo "Verified site Vite asset path: ${site_asset_path}"
+            if [ -z "$site_asset_path" ] || ! curl -fsS "http://127.0.0.1:${port}${site_asset_path}" >/dev/null; then
+              echo "ERROR: Site Vite asset fetch failed for ${tag} (${site_asset_path})"
               docker logs "$cname" || true
               docker rm -f "$cname" >/dev/null 2>&1 || true
               sudo rm -rf "$workdir" "$empty_build"
