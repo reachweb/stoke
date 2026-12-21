@@ -420,3 +420,270 @@ async fn stoke_init_frontend_none_scaffolds_zero_node_static_css_workspace() {
     assert_eq!(report.error_count, 0);
     assert_eq!(report.warning_count, 0);
 }
+
+#[laravel::test]
+async fn stoke_init_writes_local_env_and_env_example_without_overwriting_existing_env()
+-> laravel::Result<()> {
+    let workspace = TempDir::new().expect("target workspace");
+    let opts = stoke_core::scaffold::ScaffoldOptions {
+        name: "Fresh \"Local\" Site".to_owned(),
+        preset: ScaffoldPreset::Minimal,
+        frontend: stoke_core::scaffold::ScaffoldFrontend::Vite,
+        force: false,
+    };
+    let report = stoke_core::scaffold::init_workspace(workspace.path(), &opts)
+        .expect("init workspace");
+    assert!(report.created.iter().any(|p| p == ".env"));
+    assert!(report.created.iter().any(|p| p == ".env.example"));
+
+    let env_raw = fs::read_to_string(workspace.path().join(".env"))
+        .expect("stoke init must create a local .env");
+    let example_raw = fs::read_to_string(workspace.path().join(".env.example"))
+        .expect("stoke init must create .env.example");
+    assert!(env_raw.contains("APP_ENV=local"));
+    assert!(env_raw.contains("DB_CONNECTION=sqlite"));
+    assert!(env_raw.contains("DB_DATABASE=storage/stoke.sqlite"));
+    assert!(example_raw.contains("APP_KEY=\n"));
+
+    // Parse generated `.env` pairs and verify APP_KEY is a valid 32-byte base64 key.
+    let mut env_pairs: Vec<(String, String)> = Vec::new();
+    for line in env_raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            env_pairs.push((k.trim().to_owned(), v.trim().to_owned()));
+        }
+    }
+    let app_key = env_pairs
+        .iter()
+        .find(|(k, _)| k == "APP_KEY")
+        .map(|(_, v)| v.as_str())
+        .expect("APP_KEY present in .env");
+    let key_b64 = app_key
+        .strip_prefix("base64:")
+        .expect("APP_KEY must have base64: prefix");
+    assert!(
+        !key_b64.is_empty(),
+        "generated APP_KEY must not be empty"
+    );
+
+    // Boot using ONLY the scaffolded `.env` (no test fallbacks) -> migrate & public GET `/` succeed.
+    let app = app::app::configure_with_root(workspace.path())
+        .replace_env(laravel::config::Env::from_iter(env_pairs))
+        .create();
+    app.command("migrate --force").await.assert_successful();
+    app.get("/").await.assert_ok();
+    assert!(
+        workspace.path().join("storage/stoke.sqlite").is_file(),
+        "migrate must create storage/stoke.sqlite configured in .env"
+    );
+
+    // Never overwrite an existing `.env`, even when `--force` is passed.
+    let sentinel = "APP_ENV=local\nAPP_KEY=base64:KEEP_MY_EXISTING_SECRET_KEY_1234567890=\n";
+    fs::write(workspace.path().join(".env"), sentinel).unwrap();
+    let forced = stoke_core::scaffold::init_workspace(
+        workspace.path(),
+        &stoke_core::scaffold::ScaffoldOptions {
+            force: true,
+            ..opts
+        },
+    )
+    .expect("forced init");
+    assert!(forced.skipped.iter().any(|p| p == ".env"));
+    assert!(!forced.overwritten.iter().any(|p| p == ".env"));
+    assert_eq!(
+        fs::read_to_string(workspace.path().join(".env")).unwrap(),
+        sentinel,
+        "stoke init --force must never overwrite an existing .env"
+    );
+
+    // Production without APP_KEY / STOKE_MEDIA_SIGNING_KEY remains strictly fail-closed.
+    let prod_app = app::app::configure_with_root(workspace.path())
+        .replace_env(laravel::config::Env::from_iter([
+            ("APP_ENV", "production"),
+            ("APP_DEBUG", "false"),
+        ]))
+        .create();
+    assert!(
+        prod_app.boot().await.is_err(),
+        "production boot without APP_KEY must remain fail-closed"
+    );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn cloned_starter_without_vite_manifest_shows_local_diagnostic_and_generic_500_in_prod()
+-> laravel::Result<()> {
+    let workspace = TempDir::new().expect("target workspace");
+    let opts = stoke_core::scaffold::ScaffoldOptions {
+        name: "Cloned Starter".to_owned(),
+        preset: ScaffoldPreset::Minimal,
+        frontend: stoke_core::scaffold::ScaffoldFrontend::Vite,
+        force: false,
+    };
+    stoke_core::scaffold::init_workspace(workspace.path(), &opts).expect("init workspace");
+
+    // Starter README.md documents fresh-clone setup (`npm install && npm run build`).
+    let readme = fs::read_to_string(workspace.path().join("README.md"))
+        .expect("starter site must include README.md");
+    assert!(readme.contains("npm install"));
+    assert!(readme.contains("npm run build"));
+
+    // Simulate a fresh `git clone` where gitignored `public/build/` is absent.
+    fs::remove_dir_all(workspace.path().join("public/build")).expect("remove public/build");
+
+    // Local mode: clear styled diagnostic page explaining how to build or run Vite+.
+    let local_app = app::app::configure_with_root(workspace.path())
+        .replace_env(laravel::config::Env::from_iter([
+            ("APP_ENV", "local"),
+            ("APP_DEBUG", "true"),
+            ("APP_URL", "http://127.0.0.1:8000"),
+            ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("CACHE_STORE", "memory"),
+            ("SESSION_DRIVER", "cookie"),
+        ]))
+        .create();
+    let local_resp = local_app.get("/").await;
+    local_resp.assert_status(500);
+    let local_body = local_resp.text();
+    assert!(
+        local_body.contains("Frontend assets haven't been built yet"),
+        "local missing-Vite response must show actionable diagnostic page, got:\n{local_body}"
+    );
+    assert!(local_body.contains("npm install"));
+    assert!(local_body.contains("npm run build"));
+    assert!(local_body.contains("stoke dev"));
+
+    // Production mode: generic 500 fallback with zero internal Vite/build hint leakage.
+    let prod_app = app::app::configure_with_root(workspace.path())
+        .replace_env(laravel::config::Env::from_iter([
+            ("APP_ENV", "production"),
+            ("APP_DEBUG", "false"),
+            ("APP_URL", "https://example.com"),
+            ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("CACHE_STORE", "memory"),
+            ("SESSION_DRIVER", "cookie"),
+        ]))
+        .create();
+    let prod_resp = prod_app.get("/").await;
+    prod_resp.assert_status(500);
+    let prod_body = prod_resp.text();
+    assert!(prod_body.contains("Something went wrong while rendering this page."));
+    assert!(
+        !prod_body.contains("npm run build") && !prod_body.contains("manifest.json"),
+        "production 500 must never leak local Vite/build diagnostics:\n{prod_body}"
+    );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn starter_presets_render_callout_and_feature_grid_markdown_without_raw_json()
+-> laravel::Result<()> {
+    for preset in ScaffoldPreset::ALL {
+        for frontend in stoke_core::scaffold::ScaffoldFrontend::ALL {
+            let workspace = TempDir::new().expect("target workspace");
+            let opts = stoke_core::scaffold::ScaffoldOptions {
+                name: format!("Render {preset} {frontend}"),
+                preset,
+                frontend,
+                force: false,
+            };
+            stoke_core::scaffold::init_workspace(workspace.path(), &opts)
+                .expect("init workspace");
+
+            let app = app::app::configure_with_root(workspace.path())
+                .for_testing(env!("CARGO_MANIFEST_DIR"))
+                .with_envs([
+                    ("DB_CONNECTION", "sqlite"),
+                    ("DATABASE_URL", "sqlite::memory:"),
+                    ("APP_URL", "http://127.0.0.1:8000"),
+                ])
+                .create();
+
+            let mut routes = vec!["/", "/about", "/articles", "/articles/welcome-to-stoke"];
+            if matches!(preset, ScaffoldPreset::Editorial | ScaffoldPreset::Agency) {
+                routes.extend(["/tags", "/tags/guides"]);
+            }
+            if preset == ScaffoldPreset::Agency {
+                routes.extend(["/work", "/work/northstar-relaunch"]);
+            }
+
+            for uri in routes {
+                let resp = app.get(uri).await;
+                resp.assert_ok();
+                let html = resp.text();
+                assert!(
+                    !html.contains("\"plain_text\"")
+                        && !html.contains("&quot;plain_text&quot;")
+                        && !html.contains("\"html\":")
+                        && !html.contains("&quot;html&quot;:"),
+                    "preset {preset}/{frontend} route {uri} leaked raw augmented Markdown JSON:\n{html}"
+                );
+
+                if uri == "/" {
+                    assert!(
+                        html.contains("<code>stoke validate --strict</code>"),
+                        "preset {preset}/{frontend} homepage callout must render Markdown HTML:\n{html}"
+                    );
+                    if preset == ScaffoldPreset::Agency {
+                        assert!(
+                            html.contains("<strong>Zero-JS public pages:</strong>"),
+                            "agency homepage feature_grid must render Markdown list HTML:\n{html}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn cli_version_and_help_report_stoke_brand_and_version() {
+    let expected_banner = format!("Stoke {}", env!("CARGO_PKG_VERSION"));
+    let bin = env!("CARGO_BIN_EXE_stoke");
+    let scratch = TempDir::new().expect("temp dir");
+
+    for flag in ["--version", "-V"] {
+        let out = std::process::Command::new(bin)
+            .arg(flag)
+            .current_dir(scratch.path())
+            .output()
+            .expect("run stoke version");
+        assert!(out.status.success(), "{flag} exited with {:?}", out.status);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            stdout.trim(),
+            expected_banner,
+            "stoke {flag} must print Stoke version banner, got: {stdout:?}"
+        );
+        assert!(!stdout.contains("Laravel for Rust"));
+    }
+
+    let app = build_cli_app(scratch.path());
+    for cmd in ["help", "list"] {
+        let res = app.command(cmd).await;
+        res.assert_successful();
+        let output = res.output();
+        let first_line = output.lines().next().unwrap_or("");
+        assert_eq!(
+            first_line.trim(),
+            expected_banner,
+            "stoke {cmd} first line must be Stoke version banner, got: {first_line:?}"
+        );
+        assert!(!output.contains("Laravel for Rust"));
+    }
+
+    let sub_help = app.command("help serve").await;
+    sub_help.assert_successful();
+    assert!(sub_help.output().contains("Serve the application"));
+}

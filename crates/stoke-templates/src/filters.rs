@@ -21,7 +21,7 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use minijinja::value::{Kwargs, ValueKind};
 use minijinja::{Environment, Error, ErrorKind, State, Value};
 use serde::{Deserialize, Serialize};
-use stoke_core::augment::render_markdown;
+use stoke_core::augment::{render_markdown, sanitize_html};
 
 use crate::engine::current_render_scope_site_url;
 
@@ -183,9 +183,24 @@ pub(crate) fn register_filters(
 // =============================================================================
 
 /// Renders Markdown string to Ammonia-sanitized safe HTML (`Value::from_safe_string`).
+///
+/// Also safely accepts an already-augmented `RenderedMarkdown` mapping (`{ html, toc, plain_text }`)
+/// by re-sanitizing its `html` field instead of stringifying the mapping to JSON.
 fn filter_markdown(value: Value) -> Result<Value, Error> {
     if value.is_undefined() || value.is_none() {
         return Ok(Value::from_safe_string(String::new()));
+    }
+    if value.kind() == ValueKind::Map
+        && let Ok(html_val) = value.get_attr("html")
+        && let Some(html) = html_val.as_str()
+        && value
+            .get_attr("toc")
+            .is_ok_and(|v| !v.is_undefined())
+        && value
+            .get_attr("plain_text")
+            .is_ok_and(|v| !v.is_undefined())
+    {
+        return Ok(Value::from_safe_string(sanitize_html(html)));
     }
     let text = value_to_string(&value);
     if text.trim().is_empty() {
@@ -783,6 +798,32 @@ mod tests {
         assert!(rendered.contains("<strong>Hello</strong>"));
         assert!(!rendered.contains("<script>"));
         assert!(!rendered.contains("&lt;strong&gt;"));
+    }
+
+    #[test]
+    fn markdown_filter_handles_already_augmented_markdown_map_and_sanitizes_xss() {
+        let env = test_env(Arc::new(DefaultMediaUrlResolver));
+        let rendered = env
+            .render_str(
+                "{{ md | markdown }}",
+                context! {
+                    md => context! {
+                        html => "<p><strong>Ready</strong></p><script>alert(1)</script>",
+                        toc => Vec::<String>::new(),
+                        plain_text => "Ready",
+                    }
+                },
+            )
+            .unwrap();
+        assert!(
+            rendered.contains("<p><strong>Ready</strong></p>"),
+            "expected rendered HTML, got: {rendered}"
+        );
+        assert!(!rendered.contains("<script>"), "XSS must be stripped: {rendered}");
+        assert!(
+            !rendered.contains("plain_text") && !rendered.contains("\"html\""),
+            "must not stringify augmented map as raw JSON: {rendered}"
+        );
     }
 
     #[test]

@@ -425,7 +425,7 @@ fn emit_field_markup(out: &mut String, field: &FieldDefinition, expr: &str, inde
         FieldType::Markdown => {
             let _ = writeln!(
                 out,
-                "{indent}{{% if {expr} %}}<div class=\"prose\">{{{{ {expr} | markdown }}}}</div>{{% endif %}}"
+                "{indent}{{% if {expr} is mapping %}}<div class=\"prose\">{{{{ {expr}.html | safe }}}}</div>{{% elif {expr} %}}<div class=\"prose\">{{{{ {expr} | markdown }}}}</div>{{% endif %}}"
             );
         }
         FieldType::Aesop => {
@@ -574,5 +574,96 @@ mod tests {
         .await;
         assert!(is_err);
         assert_eq!(trav["error"]["code"], PATH_TRAVERSAL_BLOCKED);
+    }
+
+    #[tokio::test]
+    async fn scaffold_template_renders_markdown_field_as_sanitized_html_not_raw_json() {
+        let fx = build_rich_fixture(McpPolicy::default()).await;
+
+        let (is_err, col) = call_tool_via_mcp(
+            fx.server.clone(),
+            "create_collection",
+            json!({
+                "handle": "notes",
+                "title": "Notes",
+                "route": "/notes/{slug}",
+                "template": "notes/show.html"
+            }),
+        )
+        .await;
+        assert!(!is_err, "create_collection failed: {col}");
+
+        let (is_err, bp) = call_tool_via_mcp(
+            fx.server.clone(),
+            "create_blueprint",
+            json!({
+                "namespace": "collections/notes",
+                "handle": "notes",
+                "title": "Note",
+                "overwrite": true,
+                "sections": {
+                    "main": {
+                        "display": "Main",
+                        "fields": [
+                            { "handle": "title", "display": "Title", "type": "text", "required": true },
+                            { "handle": "summary_md", "display": "Summary", "type": "markdown", "required": true }
+                        ]
+                    }
+                }
+            }),
+        )
+        .await;
+        assert!(!is_err, "create_blueprint failed: {bp}");
+
+        let (is_err, tpl) = call_tool_via_mcp(
+            fx.server.clone(),
+            "scaffold_template",
+            json!({
+                "template_path": "notes/show.html",
+                "blueprint": "collections/notes/notes",
+                "kind": "collection_show"
+            }),
+        )
+        .await;
+        assert!(!is_err, "scaffold_template failed: {tpl}");
+
+        let tpl_src =
+            std::fs::read_to_string(fx.dir.path().join("templates/notes/show.html")).unwrap();
+        assert!(
+            tpl_src.contains("summary_md.html | safe"),
+            "scaffold_template must emit augmented Markdown `.html | safe`, got:\n{tpl_src}"
+        );
+
+        let (is_err, entry) = call_tool_via_mcp(
+            fx.server.clone(),
+            "upsert_entry",
+            json!({
+                "collection": "notes",
+                "slug": "hello-md",
+                "status": "published",
+                "data": {
+                    "title": "Markdown Note",
+                    "summary_md": "**Bold** and `inline` <script>alert(1)</script>"
+                }
+            }),
+        )
+        .await;
+        assert!(!is_err, "upsert_entry failed: {entry}");
+
+        let (is_err, preview) = call_tool_via_mcp(
+            fx.server.clone(),
+            "render_route_preview",
+            json!({ "uri": "/notes/hello-md" }),
+        )
+        .await;
+        assert!(!is_err, "render_route_preview failed: {preview}");
+        let html = preview["html"].as_str().unwrap();
+        assert!(html.contains("<strong>Bold</strong>"), "expected bold HTML:\n{html}");
+        assert!(html.contains("<code>inline</code>"), "expected code HTML:\n{html}");
+        assert!(!html.contains("<script>"), "XSS must be stripped:\n{html}");
+        assert!(
+            !html.contains("\"plain_text\"") && !html.contains("\"html\":"),
+            "must not leak raw augmented JSON:\n{html}"
+        );
     }
 }

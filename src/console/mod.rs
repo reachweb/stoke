@@ -31,6 +31,101 @@ pub use user::UserCreateCommand;
 pub use user_role::UserRoleCommand;
 pub use validate::{ValidateCommand, ValidateCommandReport, run_workspace_validation};
 
+use std::io::IsTerminal as _;
+
+use laravel::console::{Console, clap};
+
+/// Canonical CLI version banner displayed by `stoke --version`, `stoke -V`, `stoke help`, and `stoke list`.
+pub const STOKE_VERSION_BANNER: &str = concat!("Stoke ", env!("CARGO_PKG_VERSION"));
+
+/// Renders a clap `StyledStr` preserving ANSI color only on interactive TTYs without `NO_COLOR`.
+fn format_help_text(help: &clap::builder::StyledStr) -> String {
+    let rendered = if std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none() {
+        help.ansi().to_string()
+    } else {
+        help.to_string()
+    };
+    rendered.trim_end_matches('\n').to_owned()
+}
+
+fn branded_commands_definition() -> clap::Command {
+    laravel::console::commands()
+        .display_name("Stoke")
+        .version(env!("CARGO_PKG_VERSION"))
+}
+
+/// Replaces `laravel-rust`'s built-in `list` command so the top banner displays `Stoke <version>`.
+#[derive(Debug, Clone, clap::Parser)]
+#[command(name = "list", about = "List the available commands")]
+pub struct ListCommand;
+
+#[laravel::console::command]
+impl ListCommand {
+    async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
+        let mut definition = branded_commands_definition();
+        console.line(format_help_text(&definition.render_help()));
+        Ok(0)
+    }
+}
+
+/// Replaces `laravel-rust`'s built-in `help` command so the top banner displays `Stoke <version>`.
+#[derive(Debug, Clone, clap::Parser)]
+#[command(name = "help", about = "Display help for a command")]
+pub struct HelpCommand {
+    /// The command to describe; omit it to list all commands.
+    pub command: Option<String>,
+}
+
+#[laravel::console::command]
+impl HelpCommand {
+    async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
+        let mut definition = branded_commands_definition();
+        let Some(name) = self.command else {
+            console.line(format_help_text(&definition.render_help()));
+            return Ok(0);
+        };
+
+        if let Some(command) = definition.find_subcommand_mut(&name) {
+            console.line(format_help_text(&command.render_long_help()));
+            Ok(0)
+        } else {
+            console.error(format!("unknown command `{name}`"));
+            Ok(2)
+        }
+    }
+}
+
+/// Returns `true` when CLI arguments ask for top-level `stoke --version` / `stoke -V`
+/// (ignoring leading global verbosity/interaction flags, stopping at `--` or any subcommand).
+#[must_use]
+pub fn is_top_level_version_invocation<I, T>(args: I) -> bool
+where
+    I: IntoIterator<Item = T>,
+    T: AsRef<std::ffi::OsStr>,
+{
+    for raw in args.into_iter().skip(1) {
+        let Some(arg) = raw.as_ref().to_str() else {
+            return false;
+        };
+        if arg == "--" {
+            return false;
+        }
+        if matches!(arg, "-V" | "--version") {
+            return true;
+        }
+        if matches!(arg, "-q" | "--quiet" | "-n" | "--no-interaction")
+            || arg.strip_prefix('-').is_some_and(|flags| {
+                !flags.is_empty() && flags.chars().all(|c| matches!(c, 'v' | 'q' | 'n'))
+            })
+            || arg == "--verbose"
+        {
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
 /// Computes a deterministic 16-hex-character isolation lock identifier for a filesystem target
 /// path, resolving relative paths against the current working directory, lexically collapsing `.`
 /// and `..` components, stripping trailing slashes, and canonicalizing the longest existing
@@ -196,7 +291,20 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{is_keyless_cli_invocation, is_serve_invocation};
+    use super::{is_keyless_cli_invocation, is_serve_invocation, is_top_level_version_invocation};
+
+    #[test]
+    fn top_level_version_invocation_matches_root_version_flags_only() {
+        assert!(is_top_level_version_invocation(["stoke", "--version"]));
+        assert!(is_top_level_version_invocation(["stoke", "-V"]));
+        assert!(is_top_level_version_invocation(["stoke", "-q", "--version"]));
+        assert!(is_top_level_version_invocation(["stoke", "-vv", "-V"]));
+
+        assert!(!is_top_level_version_invocation(["stoke"]));
+        assert!(!is_top_level_version_invocation(["stoke", "serve"]));
+        assert!(!is_top_level_version_invocation(["stoke", "mcp", "--version"]));
+        assert!(!is_top_level_version_invocation(["stoke", "--", "--version"]));
+    }
 
     #[test]
     fn keyless_cli_detection_allows_offline_commands_and_fails_closed_for_runtime_servers() {

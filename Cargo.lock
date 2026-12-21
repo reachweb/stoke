@@ -6543,8 +6543,10 @@ version = "0.2.0"
 dependencies = [
  "ammonia",
  "arc-swap",
+ "base64 0.23.1",
  "blake3",
  "chrono",
+ "getrandom 0.4.3",
  "indexmap",
  "jsonschema",
  "notify",

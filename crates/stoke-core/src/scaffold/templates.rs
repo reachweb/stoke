@@ -243,7 +243,15 @@ pub fn build_starter_files(
         ));
     }
 
-    // 6. Cross-Agent AI Workspace & Local Server Files (`R3.1 §5.3–5.4`)
+    // 6. Cross-Agent AI Workspace, Environment Example & Local Server Files (`R3.1 §5.3–5.4`)
+    files.push(ScaffoldFile::new(
+        ".env.example",
+        render_env_example(&clean_name),
+    ));
+    files.push(ScaffoldFile::new(
+        "README.md",
+        render_starter_readme(&clean_name, preset, frontend),
+    ));
     files.push(ScaffoldFile::new(".mcp.json", MCP_JSON));
     files.push(ScaffoldFile::new("herd.yml", HERD_YML));
     files.push(ScaffoldFile::new(
@@ -253,6 +261,139 @@ pub fn build_starter_files(
     files.push(ScaffoldFile::new("CLAUDE.md", CLAUDE_MD));
 
     files
+}
+
+/// Renders a committed `.env.example` template with blank `APP_KEY=` suitable for fresh clones.
+#[must_use]
+pub fn render_env_example(site_name: &str) -> String {
+    render_local_env(site_name, "")
+}
+
+/// Renders a local `.env` file configured for SQLite and `APP_ENV=local` with `app_key`.
+#[must_use]
+pub fn render_local_env(site_name: &str, app_key: &str) -> String {
+    let clean_name = sanitize_display_name(site_name);
+    let quoted_name = dotenv_quote(&clean_name);
+    format!(
+        r#"# Stoke Application Configuration
+APP_NAME={quoted_name}
+APP_ENV=local
+APP_DEBUG=true
+APP_KEY={app_key}
+APP_URL=http://127.0.0.1:8000
+
+# Operational Database (SQLite default; PostgreSQL supported in production)
+DB_CONNECTION=sqlite
+DB_DATABASE=storage/stoke.sqlite
+
+# Session, Cache & Queue
+SESSION_DRIVER=database
+CACHE_STORE=database
+QUEUE_CONNECTION=database
+BROADCAST_CONNECTION=discard
+"#
+    )
+}
+
+fn dotenv_quote(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len() + 2);
+    escaped.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '$' => escaped.push_str("\\$"),
+            '\n' | '\r' => {}
+            other => escaped.push(other),
+        }
+    }
+    escaped.push('"');
+    escaped
+}
+
+fn render_starter_readme(
+    clean_name: &str,
+    preset: ScaffoldPreset,
+    frontend: ScaffoldFrontend,
+) -> String {
+    let clone_steps = match frontend {
+        ScaffoldFrontend::Vite => {
+            r#"## Fresh Clone Setup
+
+Compiled frontend assets (`public/build/`) and local secrets (`.env`) are intentionally excluded from Git. After cloning this repository:
+
+```bash
+cp .env.example .env
+stoke key:generate
+npm install
+npm run build
+stoke migrate --force
+stoke serve
+```
+
+For local development with live Tailwind CSS v4 + Vite+ HMR, run `stoke dev` instead of `npm run build && stoke serve`.
+"#
+        }
+        ScaffoldFrontend::None => {
+            r#"## Fresh Clone Setup
+
+Local secrets (`.env`) are intentionally excluded from Git. After cloning this repository:
+
+```bash
+cp .env.example .env
+stoke key:generate
+stoke migrate --force
+stoke serve
+```
+"#
+        }
+    };
+    let dev_section = match frontend {
+        ScaffoldFrontend::Vite => {
+            r#"## Local Development
+
+```bash
+# Run operational SQLite migrations (first time only)
+stoke migrate --force
+
+# Serve immediately using the prebuilt starter bundle
+stoke serve
+
+# Or install Node dependencies and run Stoke + Vite+ HMR together
+npm install
+stoke dev
+```
+"#
+        }
+        ScaffoldFrontend::None => {
+            r#"## Local Development
+
+```bash
+# Run operational SQLite migrations (first time only)
+stoke migrate --force
+
+# Start the local Stoke HTTP server
+stoke serve
+```
+"#
+        }
+    };
+
+    format!(
+        r#"# {clean_name}
+
+> Powered by Stoke CMS (`preset: {preset}`, `frontend: {frontend}`).
+
+{dev_section}
+{clone_steps}
+## Verification & Static Export
+
+```bash
+stoke validate --strict
+stoke build --static --clean --out dist
+```
+"#
+    )
 }
 
 fn sanitize_display_name(raw: &str) -> String {
@@ -688,6 +829,9 @@ fn render_home_entry(clean_name: &str, quoted_name: &str, preset: ScaffoldPreset
         ""
     };
 
+    let summary = yaml_quote(&format!("Welcome to {clean_name}."));
+    let hero_heading = yaml_quote(&format!("Welcome to {clean_name}"));
+
     format!(
         r#"---
 id: {HOME_ENTRY_ID}
@@ -695,13 +839,13 @@ blueprint: collections/pages/page
 title: {quoted_name}
 slug: home
 status: published
-published_at: 2025-01-10T09:00:00Z
-summary: Welcome to {clean_name}.
+published_at: "2025-01-10T09:00:00Z"
+summary: {summary}
 blocks:
   - id: 01JFA000000000000000000101
     type: hero
     enabled: true
-    heading: Welcome to {clean_name}
+    heading: {hero_heading}
     lead: Structured flat-file content, strict YAML Blueprints, Zero-JS MiniJinja templates, and an embedded Rust MCP server.
     cta_label: {cta_label}
     cta_url: {cta_url}
@@ -730,6 +874,12 @@ default_blueprint: collections/pages/page
 "#;
 
 fn render_about_entry(clean_name: &str, quoted_name: &str) -> String {
+    let summary = yaml_quote(&format!(
+        "Learn how {clean_name} structures content, blueprints, and templates with Stoke CMS."
+    ));
+    let seo_description = yaml_quote(&format!(
+        "About {clean_name} and its Stoke CMS architecture."
+    ));
     format!(
         r#"---
 id: {ABOUT_ENTRY_ID}
@@ -737,8 +887,8 @@ blueprint: collections/pages/page
 title: About
 slug: about
 status: published
-published_at: 2025-01-11T09:00:00Z
-summary: Learn how {clean_name} structures content, blueprints, and templates with Stoke CMS.
+published_at: "2025-01-11T09:00:00Z"
+summary: {summary}
 blocks:
   - id: 01JFA000000000000000000110
     type: callout
@@ -747,7 +897,7 @@ blocks:
     body: Every page, article, blueprint, and template lives in Git as clean YAML, Markdown, and MiniJinja HTML.
     tone: info
 seo_title: "About"
-seo_description: "About {clean_name} and its Stoke CMS architecture."
+seo_description: {seo_description}
 seo_noindex: false
 ---
 
@@ -790,6 +940,9 @@ fn render_welcome_article(clean_name: &str, has_tags: bool) -> String {
     } else {
         ""
     };
+    let excerpt = yaml_quote(&format!(
+        "Get started with {clean_name}, deterministic YAML Blueprints, and Zero-JS MiniJinja delivery."
+    ));
     format!(
         r#"---
 id: {ARTICLE_WELCOME_ID}
@@ -797,8 +950,8 @@ blueprint: collections/articles/article
 title: Welcome to Stoke CMS
 slug: welcome-to-stoke
 status: published
-published_at: 2025-01-15T09:00:00Z
-excerpt: Get started with {clean_name}, deterministic YAML Blueprints, and Zero-JS MiniJinja delivery.
+published_at: "2025-01-15T09:00:00Z"
+excerpt: {excerpt}
 {tags_yaml}seo_title: Welcome to Stoke CMS
 seo_description: Quickstart guide to flat-file publishing and AI-native MCP workflows in Stoke CMS.
 seo_noindex: false
@@ -821,7 +974,7 @@ blueprint: collections/articles/article
 title: Modeling Content with YAML Blueprints
 slug: modeling-content-with-blueprints
 status: published
-published_at: 2025-02-01T09:00:00Z
+published_at: "2025-02-01T09:00:00Z"
 excerpt: How reusable fieldsets, global blocks, and JSON Schema compilation keep content consistent.
 tags:
   - architecture
@@ -874,7 +1027,7 @@ blueprint: collections/case_studies/case_study
 title: Northstar Editorial Platform Relaunch
 slug: northstar-relaunch
 status: published
-published_at: 2025-02-10T09:00:00Z
+published_at: "2025-02-10T09:00:00Z"
 client: Northstar Media
 outcome: 98 Lighthouse performance and 4x faster editorial publishing
 summary: Migrated a legacy database CMS to Git-native Stoke flat files with Zero-JS HTML delivery.
@@ -1429,14 +1582,14 @@ const BLOCK_HERO_HTML: &str = r#"<section class="rounded-2xl border border-line 
 
 const BLOCK_CALLOUT_HTML: &str = r#"<aside class="rounded-xl border border-line border-l-4 border-signal bg-surface p-6 shadow-xs block-callout" data-block-id="{{ block.id }}" data-tone="{{ values.tone | default('info') }}">
   <h2 class="text-lg font-semibold tracking-tight text-ink">{{ values.title }}</h2>
-  <div class="mt-2 prose max-w-[68ch] text-sm text-muted">{{ values.body | markdown }}</div>
+  <div class="mt-2 prose max-w-[68ch] text-sm text-muted">{% if values.body is mapping %}{{ values.body.html | safe }}{% elif values.body %}{{ values.body | markdown }}{% endif %}</div>
 </aside>
 "#;
 
 const BLOCK_FEATURE_GRID_HTML: &str = r#"<section class="rounded-xl border border-line bg-surface p-6 shadow-xs block-feature-grid" data-block-id="{{ block.id }}">
   <h2 class="text-xl font-semibold tracking-tight text-ink">{{ values.heading | widont }}</h2>
   {% if values.summary %}<p class="mt-2 text-sm text-muted">{{ values.summary }}</p>{% endif %}
-  <div class="mt-4 prose max-w-[68ch] text-sm">{{ values.highlights | markdown }}</div>
+  <div class="mt-4 prose max-w-[68ch] text-sm">{% if values.highlights is mapping %}{{ values.highlights.html | safe }}{% elif values.highlights %}{{ values.highlights | markdown }}{% endif %}</div>
 </section>
 "#;
 

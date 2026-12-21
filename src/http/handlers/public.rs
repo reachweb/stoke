@@ -30,7 +30,8 @@ use stoke_core::augment::Augmenter;
 use stoke_core::models::Entry;
 use stoke_core::store::{ContentGraph, normalize_uri};
 use stoke_templates::{
-    CascadeRequest, DataCascade, LazyCascadeContext, LazyEntry, RenderScope, RouteMatch, SiteRouter,
+    CascadeRequest, DataCascade, LazyCascadeContext, LazyEntry, RenderScope, RouteMatch,
+    SiteRouter, is_vite_manifest_missing_error,
 };
 
 use crate::http::handlers::http_utils::{extract_host, if_none_match_matches};
@@ -90,6 +91,49 @@ const FALLBACK_500_HTML: &str = r#"<!doctype html>
   <main>
     <h1>500 Internal Server Error</h1>
     <p>Something went wrong while rendering this page.</p>
+  </main>
+</body>
+</html>
+"#;
+
+/// Styled local-development diagnostic HTML emitted ONLY when `APP_ENV=local` (`allow_vite_hmr`)
+/// and `vite()` fails because compiled frontend assets (`public/build/manifest.json`) are missing
+/// (for example after a fresh `git clone`). Production/staging always falls back to
+/// [`FALLBACK_500_HTML`] without exposing build hints.
+const VITE_MANIFEST_MISSING_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Frontend assets haven't been built yet</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #FAFAFB; color: #1B1B1F; line-height: 1.6; }
+    main { max-width: 38rem; margin: 4rem auto; padding: 0 1.5rem; }
+    .card { background: #FFFFFF; border: 1px solid #E4E4E8; border-radius: 0.75rem; padding: 1.75rem; }
+    h1 { margin: 0 0 0.75rem; font-size: 1.25rem; line-height: 1.3; }
+    p { margin: 0 0 1rem; color: #56565F; font-size: 0.95rem; }
+    pre { margin: 0 0 1rem; padding: 0.75rem 1rem; background: #F2F2F4; border: 1px solid #E4E4E8; border-radius: 0.5rem; overflow-x: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9rem; color: #1B1B1F; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; }
+    @media (prefers-color-scheme: dark) {
+      body { background: #0D0D0F; color: #F5F5F6; }
+      .card { background: #151518; border-color: #2A2A30; }
+      p { color: #B2B2BA; }
+      pre { background: #1D1D21; border-color: #2A2A30; color: #F5F5F6; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="card">
+      <h1>Frontend assets haven't been built yet</h1>
+      <p>The Vite manifest at <code>public/build/manifest.json</code> is missing (compiled assets under <code>public/build/</code> are ignored by Git).</p>
+      <p>Build the frontend assets once and reload this page:</p>
+      <pre>npm install &amp;&amp; npm run build</pre>
+      <p>Or run Stoke together with the Vite+ dev server for live HMR:</p>
+      <pre>npm install &amp;&amp; stoke dev</pre>
+    </div>
   </main>
 </body>
 </html>
@@ -601,6 +645,13 @@ fn render_matched_response(
                 path = %cascade_req.path,
                 "public page render failed"
             );
+            if state.templates.config().allow_vite_hmr && is_vite_manifest_missing_error(&err) {
+                return build_error_html_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    VITE_MANIFEST_MISSING_HTML.to_owned(),
+                    is_head,
+                );
+            }
             return render_internal_error_response(
                 state,
                 base_graph,

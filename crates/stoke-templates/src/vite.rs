@@ -39,6 +39,21 @@ const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 /// Default Vite build subdirectory inside `public/`.
 pub const DEFAULT_SITE_BUILD_DIR: &str = "build";
 
+/// Canonical error prefix emitted when a site's Vite build manifest is missing on disk.
+pub const VITE_MANIFEST_MISSING_PREFIX: &str = "Vite manifest not found at ";
+
+/// Returns `true` when `err` is a MiniJinja render error caused by a missing site Vite manifest.
+#[must_use]
+pub fn is_vite_manifest_missing_error(err: &crate::TemplateError) -> bool {
+    let crate::TemplateError::Render { source, .. } = err else {
+        return false;
+    };
+    source.kind() == ErrorKind::InvalidOperation
+        && source
+            .detail()
+            .is_some_and(|detail| detail.starts_with(VITE_MANIFEST_MISSING_PREFIX))
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct SiteViteManifestEntry {
     file: String,
@@ -149,7 +164,7 @@ impl SiteViteResolver {
     fn load_manifest(&self) -> Result<Arc<BTreeMap<String, SiteViteManifestEntry>>, String> {
         let Some(manifest_path) = self.find_manifest_path() else {
             return Err(format!(
-                "Vite manifest not found at 'public/{}/manifest.json' (or 'public/{}/.vite/manifest.json'). Run 'npm run build' (or 'npm run dev' / 'stoke dev' for local HMR).",
+                "{VITE_MANIFEST_MISSING_PREFIX}'public/{}/manifest.json' (or 'public/{}/.vite/manifest.json'). Run 'npm run build' (or 'npm run dev' / 'stoke dev' for local HMR).",
                 self.build_dir, self.build_dir
             ));
         };

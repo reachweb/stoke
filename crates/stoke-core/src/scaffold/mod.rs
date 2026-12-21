@@ -11,12 +11,13 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::fs::{AtomicWriteError, SafePath, SafePathError, atomic_write_string};
 use crate::scaffold::skills::sync_skills;
-use crate::scaffold::templates::build_starter_files;
+use crate::scaffold::templates::{build_starter_files, render_local_env};
 
 /// Supported starter site presets for `stoke init --preset <preset>`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -240,7 +241,36 @@ pub fn init_workspace(
     let skills_report = sync_skills(root, options.force, false)?;
     report.extend(skills_report);
 
+    // Create a local `.env` with a fresh CSPRNG `APP_KEY` and SQLite defaults so
+    // `stoke migrate --force` and `stoke serve` work immediately after `stoke init`.
+    // Never overwrite an existing `.env` (even when `--force` is passed) to protect secrets.
+    let env_safe = SafePath::resolve(root, ".env")?;
+    if env_safe.as_path().exists() {
+        report.skipped.push(".env".to_owned());
+    } else {
+        let app_key = generate_local_app_key()?;
+        let env_content = render_local_env(&options.name, &app_key);
+        atomic_write_string(env_safe.as_path(), &env_content)?;
+        report.created.push(".env".to_owned());
+    }
+
     Ok(report)
+}
+
+/// Generates a 32-byte CSPRNG `APP_KEY` formatted identically to `stoke key:generate`
+/// (`base64:<44-char standard base64>`).
+fn generate_local_app_key() -> Result<String, ScaffoldError> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|err| ScaffoldError::Io {
+        path: PathBuf::from(".env"),
+        source: std::io::Error::other(format!(
+            "failed to read OS randomness for APP_KEY: {err}"
+        )),
+    })?;
+    Ok(format!(
+        "base64:{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    ))
 }
 
 #[cfg(test)]
