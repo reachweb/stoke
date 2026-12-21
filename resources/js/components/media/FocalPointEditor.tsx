@@ -28,7 +28,7 @@ import { Input } from '@/components/ui/input';
 import { Kbd } from '@/components/ui/kbd';
 import { Label } from '@/components/ui/label';
 import { useSaveScope } from '@/hooks/useHotkeys';
-import { buildJsonHeaders, cpFetch } from '@/lib/csrf';
+import { buildJsonHeaders, cpFetch, resolveCpPrefixFromDom } from '@/lib/csrf';
 import {
     clampFocalPoint,
     DEFAULT_FOCAL_POINT_PERCENT,
@@ -100,8 +100,8 @@ export function FocalPointEditor({
     onSaved,
     onDeleted,
     onCancel,
-    metaEndpoint = '/cp/assets/meta',
-    deleteEndpoint = '/cp/assets',
+    metaEndpoint = `${resolveCpPrefixFromDom()}/assets/meta`,
+    deleteEndpoint = `${resolveCpPrefixFromDom()}/assets`,
 }: FocalPointEditorProps) {
     const initialFocal = React.useMemo(
         () => clampFocalPoint(asset.focalPoint ?? DEFAULT_FOCAL_POINT_PERCENT),

@@ -115,9 +115,33 @@ export function isCsrfMismatchHttpException(
     return false;
 }
 
-function sanitizeRelativeCpPrefix(raw?: string | null): string {
+function isSafeSameOriginRelativePath(trimmed: string): boolean {
+    if (
+        !trimmed.startsWith('/') ||
+        trimmed.startsWith('//') ||
+        trimmed.includes('\\') ||
+        trimmed.includes('://') ||
+        /[\u0000-\u001f\u007f]/.test(trimmed)
+    ) {
+        return false;
+    }
+    if (
+        typeof window !== 'undefined' &&
+        window.location?.origin &&
+        window.location.origin !== 'null'
+    ) {
+        try {
+            return new URL(trimmed, window.location.origin).origin === window.location.origin;
+        } catch {
+            return false;
+        }
+    }
+    return true;
+}
+
+export function sanitizeRelativeCpPrefix(raw?: string | null): string {
     const trimmed = (raw ?? '').trim().replace(/\/+$/, '');
-    if (trimmed.startsWith('/') && !trimmed.startsWith('//') && !trimmed.includes('://')) {
+    if (trimmed && isSafeSameOriginRelativePath(trimmed)) {
         return trimmed;
     }
     return '/cp';
@@ -217,7 +241,8 @@ export async function refreshCsrfToken(options: RefreshCsrfOptions = {}): Promis
     }
 
     const pingUrl = options.pingUrl ?? resolveCsrfPingUrl(options.cpPrefix);
-    const useSharedDedupe = !options.fetchImpl && !options.signal;
+    const useSharedDedupe =
+        (!options.fetchImpl || options.fetchImpl === globalThis.fetch) && !options.signal;
     if (useSharedDedupe) {
         const existing = inFlightRefreshes.get(pingUrl);
         if (existing) {
@@ -236,7 +261,7 @@ export async function refreshCsrfToken(options: RefreshCsrfOptions = {}): Promis
                 },
                 signal: options.signal,
             });
-            return res.ok;
+            return res.status === 204 && !res.redirected;
         } catch {
             return false;
         }
@@ -255,7 +280,7 @@ export async function refreshCsrfToken(options: RefreshCsrfOptions = {}): Promis
     return tracked;
 }
 
-function isSameOriginRequest(input: RequestInfo | URL): boolean {
+export function isSameOriginRequest(input: RequestInfo | URL): boolean {
     const rawUrl =
         typeof input === 'string'
             ? input
@@ -266,21 +291,45 @@ function isSameOriginRequest(input: RequestInfo | URL): boolean {
                 : '';
 
     const trimmed = rawUrl.trim();
-    if (!trimmed) {
+    if (!trimmed || trimmed.includes('\\') || /[\u0000-\u001f\u007f]/.test(trimmed)) {
         return false;
     }
-    if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
-        return true;
+    if (
+        typeof window !== 'undefined' &&
+        window.location?.origin &&
+        window.location.origin !== 'null'
+    ) {
+        try {
+            const resolved = new URL(trimmed, window.location.origin);
+            return resolved.origin === window.location.origin;
+        } catch {
+            return false;
+        }
     }
-    if (typeof window === 'undefined' || !window.location?.origin) {
-        return false;
+    return isSafeSameOriginRelativePath(trimmed);
+}
+
+async function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T | null> {
+    if (!signal) {
+        return promise;
     }
-    try {
-        const resolved = new URL(trimmed, window.location.origin);
-        return resolved.origin === window.location.origin;
-    } catch {
-        return false;
+    if (signal.aborted) {
+        return null;
     }
+    return new Promise<T | null>((resolve, reject) => {
+        const onAbort = () => resolve(null);
+        signal.addEventListener('abort', onAbort, { once: true });
+        promise.then(
+            (value) => {
+                signal.removeEventListener('abort', onAbort);
+                resolve(value);
+            },
+            (err) => {
+                signal.removeEventListener('abort', onAbort);
+                reject(err);
+            },
+        );
+    });
 }
 
 function isReplayableRequest(input: RequestInfo | URL, body: BodyInit | null | undefined): boolean {
@@ -363,6 +412,7 @@ export async function cpFetch(
     const sameOrigin = isSameOriginRequest(input);
     const isMutating = MUTATING_METHODS.has(method);
     const baseHeaders = init.headers ?? (isRequestObj ? input.headers : undefined);
+    const signal = init.signal ?? (isRequestObj ? input.signal : undefined);
 
     const requestInit: RequestInit = {
         ...init,
@@ -377,25 +427,36 @@ export async function cpFetch(
         return response;
     }
 
+    if (signal?.aborted) {
+        return response;
+    }
+
     const shouldRetry =
         options.retryOnCsrfMismatch !== false &&
-        isReplayableRequest(input, init.body) &&
-        !init.signal?.aborted;
+        isReplayableRequest(input, init.body);
 
     if (shouldRetry) {
-        const refreshed = await refreshCsrfToken({
-            pingUrl: options.pingUrl,
-            cpPrefix: options.cpPrefix,
-            fetchImpl: options.fetchImpl,
-        });
+        const refreshed = await awaitWithAbort(
+            refreshCsrfToken({
+                pingUrl: options.pingUrl,
+                cpPrefix: options.cpPrefix,
+                fetchImpl: options.fetchImpl,
+            }),
+            signal,
+        );
 
-        if (refreshed && !init.signal?.aborted) {
+        if (signal?.aborted) {
+            return response;
+        }
+
+        if (refreshed) {
             const retryInit: RequestInit = {
                 ...requestInit,
                 headers: withFreshCsrfHeaders(requestInit.headers, true),
             };
             const retryResponse = await doFetch(input, retryInit);
             if (
+                !signal?.aborted &&
                 (isCsrfMismatchResponse(retryResponse) || retryResponse.status === 401) &&
                 options.notifyOnFailure !== false
             ) {
@@ -405,7 +466,7 @@ export async function cpFetch(
         }
     }
 
-    if (options.notifyOnFailure !== false) {
+    if (!signal?.aborted && options.notifyOnFailure !== false) {
         notifyCsrfMismatchToast({ refreshed: false });
     }
     return response;

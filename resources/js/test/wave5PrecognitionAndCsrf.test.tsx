@@ -2,29 +2,54 @@ import * as React from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getErrorMessageAtPath } from '@/components/fields/BlueprintForm';
+import { TermsRelationField } from '@/components/fields/TermsRelationField';
+import { FocalPointEditor } from '@/components/media/FocalPointEditor';
 import {
     LivePreviewPane,
     type PreviewSessionState,
 } from '@/components/studio/LivePreviewPane';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import {
+    createAssetFolder,
+    deleteAssetByPath,
+    fetchAssetsList,
+    updateAssetMeta,
+    uploadAssetFile,
+} from '@/lib/assetApi';
+import {
     CSRF_TOAST_ID,
     cpFetch,
     handleInertiaCsrfHttpException,
     isCsrfMismatchHttpException,
     isCsrfMismatchResponse,
+    isSameOriginRequest,
     refreshCsrfToken,
     resetCsrfRefreshForTests,
+    sanitizeRelativeCpPrefix,
 } from '@/lib/csrf';
+import { createBroadcastAuthHandler, resolveSafeAuthEndpoint } from '@/lib/echo';
 import { precognitiveValidate } from '@/lib/precognition';
 import SetupPage from '@/pages/Auth/Setup';
 import EntriesEdit from '@/pages/Entries/Edit';
+import EntriesIndex from '@/pages/Entries/Index';
+import TaxonomiesIndex from '@/pages/Taxonomies/Index';
 import type { EntryEditorPayload } from '@/types/blueprint';
 import type { SharedPageProps } from '@/types/inertia';
+import type { AssetItemDto } from '@/types/media';
 
 const mockToastWarning = vi.fn();
 const mockToastSuccess = vi.fn();
 const mockToastError = vi.fn();
+const mockRouterPost = vi.fn();
+const mockRouterPut = vi.fn();
+const mockRouterVisit = vi.fn();
+const mockFormPost = vi.fn();
+const routerBeforeListeners = new Set<
+    (event: {
+        detail: { visit: { url: URL; method: string; only?: string[] } };
+        preventDefault: () => void;
+    }) => void
+>();
 
 const sharedProps: SharedPageProps = {
     brand: { name: 'Stoke', accentHex: '#1B1B1F', cpPrefix: '/cp', version: '0.1.0' },
@@ -104,7 +129,7 @@ vi.mock('@inertiajs/react', () => ({
             data,
             setData: (key: keyof T, val: string) =>
                 setDataState((prev) => ({ ...prev, [key]: val })),
-            post: vi.fn(),
+            post: (...args: unknown[]) => mockFormPost(...args),
             processing: false,
             errors,
             setError: (key: keyof T, message: string) =>
@@ -121,12 +146,26 @@ vi.mock('@inertiajs/react', () => ({
         };
     },
     router: {
-        on: () => () => {},
+        on: (
+            event: string,
+            cb: (ev: {
+                detail: { visit: { url: URL; method: string; only?: string[] } };
+                preventDefault: () => void;
+            }) => void,
+        ) => {
+            if (event === 'before') {
+                routerBeforeListeners.add(cb);
+                return () => {
+                    routerBeforeListeners.delete(cb);
+                };
+            }
+            return () => {};
+        },
         get: vi.fn(),
-        post: vi.fn(),
-        put: vi.fn(),
+        post: (...args: unknown[]) => mockRouterPost(...args),
+        put: (...args: unknown[]) => mockRouterPut(...args),
         delete: vi.fn(),
-        visit: vi.fn(),
+        visit: (...args: unknown[]) => mockRouterVisit(...args),
         reload: vi.fn(),
     },
 }));
@@ -246,14 +285,23 @@ function makeCreateEntryPayload(): EntryEditorPayload {
 
 beforeEach(() => {
     document.cookie = 'XSRF-TOKEN=initial-stale-token; path=/';
+    document.body.querySelectorAll('script[data-page="app"]').forEach((el) => el.remove());
+    sharedProps.brand.cpPrefix = '/cp';
     mockToastWarning.mockClear();
     mockToastSuccess.mockClear();
     mockToastError.mockClear();
+    mockRouterPost.mockReset();
+    mockRouterPut.mockReset();
+    mockRouterVisit.mockReset();
+    mockFormPost.mockReset();
+    routerBeforeListeners.clear();
     resetCsrfRefreshForTests();
 });
 
 afterEach(() => {
     document.cookie = 'XSRF-TOKEN=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/';
+    document.body.querySelectorAll('script[data-page="app"]').forEach((el) => el.remove());
+    sharedProps.brand.cpPrefix = '/cp';
     vi.restoreAllMocks();
     resetCsrfRefreshForTests();
 });
@@ -878,5 +926,827 @@ describe('Wave 5 — Client Precognition Blur Validation (Auth/Setup & Entries/E
                 screen.getByText(/Reference code "DUP-01" is already in use\./i),
             ).toBeInTheDocument();
         });
+    });
+});
+
+describe('Slice 5 Review Fixes — CSRF Hardening, LivePreview, Precognition Races, XHR & Custom CP Prefix', () => {
+    it('Fix 2: deduplicates concurrent CSRF refreshes when fetchImpl === globalThis.fetch and in createBroadcastAuthHandler', async () => {
+        let resolvePing!: (res: Response) => void;
+        let pingCalls = 0;
+        const attemptMap = new Map<string, number>();
+
+        vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+            const url = String(input);
+            if (url === '/cp/csrf') {
+                pingCalls += 1;
+                return new Promise<Response>((resolve) => {
+                    resolvePing = resolve;
+                });
+            }
+            const attempt = (attemptMap.get(url) ?? 0) + 1;
+            attemptMap.set(url, attempt);
+            if (attempt === 1) {
+                return Promise.resolve(
+                    new Response('', {
+                        status: 403,
+                        headers: { 'X-CSRF-Error': 'token-mismatch' },
+                    }),
+                );
+            }
+            if (url === '/broadcasting/auth') {
+                return Promise.resolve(
+                    new Response(JSON.stringify({ auth: 'stoke:sig' }), {
+                        status: 200,
+                        headers: { 'Content-Type': 'application/json' },
+                    }),
+                );
+            }
+            return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+        });
+
+        // 1. Direct refreshCsrfToken({ fetchImpl: globalThis.fetch }) still participates in single-flight dedupe.
+        const r1 = refreshCsrfToken({ fetchImpl: globalThis.fetch });
+        const r2 = refreshCsrfToken();
+        expect(pingCalls).toBe(1);
+        resolvePing(new Response(null, { status: 204 }));
+        expect(await Promise.all([r1, r2])).toEqual([true, true]);
+
+        // 2. Production createBroadcastAuthHandler (no fetchImpl override) deduplicates with concurrent cpFetch.
+        pingCalls = 0;
+        const authHandler = createBroadcastAuthHandler('/broadcasting/auth');
+        const authPromise = new Promise<{ err: Error | null; auth: string | null }>((resolve) => {
+            authHandler({ socketId: '1234.5678', channelName: 'private-cp.test' }, (err, data) => {
+                resolve({ err, auth: data?.auth ?? null });
+            });
+        });
+        const settingsPromise = cpFetch(
+            '/cp/settings',
+            { method: 'PUT', body: '{}' },
+            { fetchImpl: globalThis.fetch, cpPrefix: '/cp' },
+        );
+
+        await waitFor(() => {
+            expect(pingCalls).toBe(1);
+        });
+        resolvePing(new Response(null, { status: 204 }));
+
+        const [authRes, settingsRes] = await Promise.all([authPromise, settingsPromise]);
+        expect(authRes).toEqual({ err: null, auth: 'stoke:sig' });
+        expect(settingsRes.status).toBe(200);
+        expect(pingCalls).toBe(1);
+    });
+
+    it('Fix 3: cpFetch suppresses false-positive CSRF toast when aborted before or during CSRF refresh', async () => {
+        let resolveRefresh!: (res: Response) => void;
+        const fetchSpy = vi
+            .fn<typeof fetch>()
+            .mockResolvedValueOnce(
+                new Response('', { status: 403, headers: { 'X-CSRF-Error': 'token-mismatch' } }),
+            )
+            .mockImplementationOnce(
+                () =>
+                    new Promise<Response>((resolve) => {
+                        resolveRefresh = resolve;
+                    }),
+            );
+
+        const controller = new AbortController();
+        const reqPromise = cpFetch(
+            '/cp/settings',
+            { method: 'PUT', body: '{}', signal: controller.signal },
+            { fetchImpl: fetchSpy, cpPrefix: '/cp' },
+        );
+
+        await waitFor(() => {
+            expect(resolveRefresh).toBeTypeOf('function');
+        });
+
+        // Abort while GET /cp/csrf is still in flight.
+        controller.abort();
+        const res = await reqPromise;
+        expect(res.status).toBe(403);
+        expect(fetchSpy).toHaveBeenCalledTimes(2);
+        expect(mockToastWarning).not.toHaveBeenCalled();
+
+        // Also handles `Request.signal` when `init.signal` is omitted.
+        const reqController = new AbortController();
+        const requestObj = new Request('http://localhost:3000/cp/settings', {
+            method: 'POST',
+            signal: reqController.signal,
+        });
+        const fetchSpy2 = vi.fn<typeof fetch>().mockImplementationOnce(async () => {
+            reqController.abort();
+            return new Response('', {
+                status: 403,
+                headers: { 'X-CSRF-Error': 'token-mismatch' },
+            });
+        });
+
+        const res2 = await cpFetch(requestObj, {}, { fetchImpl: fetchSpy2, cpPrefix: '/cp' });
+        expect(res2.status).toBe(403);
+        expect(fetchSpy2).toHaveBeenCalledTimes(1);
+        expect(mockToastWarning).not.toHaveBeenCalled();
+
+        // Resolve lingering promise cleanly.
+        resolveRefresh(new Response(null, { status: 204 }));
+    });
+
+    it('Fix 7: rejects backslash-prefixed and control-char paths across same-origin guards', () => {
+        expect(isSameOriginRequest('/cp/settings')).toBe(true);
+        expect(isSameOriginRequest('/\\evil.example/steal')).toBe(false);
+        expect(isSameOriginRequest('\\\\evil.example/steal')).toBe(false);
+        expect(isSameOriginRequest('//evil.example/steal')).toBe(false);
+        expect(isSameOriginRequest('/\t/evil.example/steal')).toBe(false);
+
+        expect(sanitizeRelativeCpPrefix('/admin/')).toBe('/admin');
+        expect(sanitizeRelativeCpPrefix('/\\evil.example')).toBe('/cp');
+        expect(sanitizeRelativeCpPrefix('\\\\evil.example')).toBe('/cp');
+        expect(sanitizeRelativeCpPrefix('/\t/evil.example')).toBe('/cp');
+
+        expect(resolveSafeAuthEndpoint('/admin/broadcasting/auth')).toBe('/admin/broadcasting/auth');
+        expect(resolveSafeAuthEndpoint('/\\evil.example/auth')).toBe('/broadcasting/auth');
+        expect(resolveSafeAuthEndpoint('\\\\evil.example/auth')).toBe('/broadcasting/auth');
+        expect(resolveSafeAuthEndpoint('/\n/evil.example/auth')).toBe('/broadcasting/auth');
+    });
+
+    it('Fix 8: refreshCsrfToken rejects redirected 200 OK and non-204 responses', async () => {
+        const redirected200 = new Response('<html>Login</html>', { status: 200 });
+        Object.defineProperty(redirected200, 'redirected', { value: true });
+
+        const fetchRedirected = vi.fn<typeof fetch>().mockResolvedValueOnce(redirected200);
+        expect(await refreshCsrfToken({ fetchImpl: fetchRedirected })).toBe(false);
+
+        const plain200 = new Response('OK', { status: 200 });
+        const fetch200 = vi.fn<typeof fetch>().mockResolvedValueOnce(plain200);
+        expect(await refreshCsrfToken({ fetchImpl: fetch200 })).toBe(false);
+
+        const redirected204 = new Response(null, { status: 204 });
+        Object.defineProperty(redirected204, 'redirected', { value: true });
+        const fetchRedirected204 = vi.fn<typeof fetch>().mockResolvedValueOnce(redirected204);
+        expect(await refreshCsrfToken({ fetchImpl: fetchRedirected204 })).toBe(false);
+
+        const valid204 = new Response(null, { status: 204 });
+        const fetch204 = vi.fn<typeof fetch>().mockResolvedValueOnce(valid204);
+        expect(await refreshCsrfToken({ fetchImpl: fetch204 })).toBe(true);
+    });
+
+    it('Fix 1 & Fix 11: LivePreviewPane handles 401 session expiry, RBAC 403 messages, and Refresh after token reset', async () => {
+        // 1. Push retry returns 401 Unauthorized -> toasts & shows session-expired bootError.
+        const push401Fetch = vi
+            .fn<typeof fetch>()
+            .mockResolvedValueOnce(
+                new Response(JSON.stringify(makePreviewSession()), {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                }),
+            )
+            .mockResolvedValueOnce(
+                new Response('', { status: 403, headers: { 'X-CSRF-Error': 'token-mismatch' } }),
+            )
+            .mockResolvedValueOnce(new Response(null, { status: 204 }))
+            .mockResolvedValueOnce(new Response('Unauthorized', { status: 401 }))
+            .mockResolvedValue(new Response(null, { status: 204 }));
+
+        const first = render(
+            <TooltipProvider>
+                <LivePreviewPane
+                    cpPrefix="/cp"
+                    collection="articles"
+                    entryId="01JENTRY000000000000000001"
+                    site="default"
+                    blueprint="collections/articles/article"
+                    slug="hello-stoke"
+                    status="draft"
+                    publishedAt={null}
+                    originId={null}
+                    data={{ title: 'Hello Stoke' }}
+                    bodyMarkdown=""
+                    isDirty={false}
+                    fallbackUri="/articles/hello-stoke"
+                    fetchImpl={push401Fetch}
+                    pollIntervalMs={0}
+                />
+            </TooltipProvider>,
+        );
+
+        const refreshBtn1 = await screen.findByRole('button', { name: /refresh preview/i });
+        await waitFor(() => expect(refreshBtn1).not.toBeDisabled());
+        fireEvent.click(refreshBtn1);
+
+        await waitFor(() => {
+            expect(
+                screen.getByText(/Session expired\. Reload to sign back in and resume live preview\./i),
+            ).toBeInTheDocument();
+        });
+        expect(mockToastWarning).toHaveBeenCalledTimes(1);
+        first.unmount();
+
+        // 2. Initial session boot returns 401 -> toasts & shows session-expired bootError.
+        mockToastWarning.mockClear();
+        const boot401Fetch = vi
+            .fn<typeof fetch>()
+            .mockResolvedValueOnce(new Response('Unauthorized', { status: 401 }));
+
+        const second = render(
+            <TooltipProvider>
+                <LivePreviewPane
+                    cpPrefix="/cp"
+                    collection="articles"
+                    entryId="01JENTRY000000000000000001"
+                    site="default"
+                    blueprint="collections/articles/article"
+                    slug="hello-stoke"
+                    status="draft"
+                    publishedAt={null}
+                    originId={null}
+                    data={{ title: 'Hello Stoke' }}
+                    bodyMarkdown=""
+                    isDirty={false}
+                    fallbackUri="/articles/hello-stoke"
+                    fetchImpl={boot401Fetch}
+                    pollIntervalMs={0}
+                />
+            </TooltipProvider>,
+        );
+
+        await waitFor(() => {
+            expect(
+                screen.getByText(/Session expired\. Reload to sign back in and resume live preview\./i),
+            ).toBeInTheDocument();
+        });
+        expect(mockToastWarning).toHaveBeenCalledTimes(1);
+        second.unmount();
+
+        // 3. Non-CSRF 403 surfaces server RBAC message and toolbar Refresh restarts a new session.
+        let sessionBootCount = 0;
+        const rbac403Fetch = vi.fn<typeof fetch>(async (input, init) => {
+            const url = String(input);
+            if (url === '/cp/preview/session' && init?.method === 'POST') {
+                sessionBootCount += 1;
+                return new Response(
+                    JSON.stringify(
+                        makePreviewSession({
+                            token: `01JPREVTOKEN0000000000000${sessionBootCount}`,
+                            previewUrl: `/cp/preview/01JPREVTOKEN0000000000000${sessionBootCount}`,
+                        }),
+                    ),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            if (init?.method === 'POST') {
+                return new Response(
+                    JSON.stringify({
+                        error: 'forbidden',
+                        message: 'You do not have permission to preview entries in Articles.',
+                    }),
+                    { status: 403, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            return new Response(null, { status: 204 });
+        });
+
+        render(
+            <TooltipProvider>
+                <LivePreviewPane
+                    cpPrefix="/cp"
+                    collection="articles"
+                    entryId="01JENTRY000000000000000001"
+                    site="default"
+                    blueprint="collections/articles/article"
+                    slug="hello-stoke"
+                    status="draft"
+                    publishedAt={null}
+                    originId={null}
+                    data={{ title: 'Hello Stoke' }}
+                    bodyMarkdown=""
+                    isDirty={false}
+                    fallbackUri="/articles/hello-stoke"
+                    fetchImpl={rbac403Fetch}
+                    pollIntervalMs={0}
+                />
+            </TooltipProvider>,
+        );
+
+        const refreshBtn3 = await screen.findByRole('button', { name: /refresh preview/i });
+        await waitFor(() => expect(refreshBtn3).not.toBeDisabled());
+        expect(sessionBootCount).toBe(1);
+
+        fireEvent.click(refreshBtn3);
+        await waitFor(() => {
+            expect(
+                screen.getByText(/You do not have permission to preview entries in Articles\./i),
+            ).toBeInTheDocument();
+        });
+        expect(screen.queryByText(/preview session expired/i)).not.toBeInTheDocument();
+
+        // Clicking toolbar Refresh when `sessionTokenRef.current` was cleared boots a fresh session.
+        fireEvent.click(refreshBtn3);
+        await waitFor(() => {
+            expect(sessionBootCount).toBe(2);
+        });
+    });
+
+    it('Fix 5 & Fix 10: prevents Precognition async races, ignores Radix Popover blur, and settles submitEntryValues on intercepted 403', async () => {
+        // 1. Auth/Setup: changing email or submitting aborts in-flight Precognition & discards stale 422.
+        let resolveSetupEmail!: (resp: Response) => void;
+        let setupAborted = false;
+        vi.spyOn(globalThis, 'fetch').mockImplementation((_input, init) => {
+            init?.signal?.addEventListener('abort', () => {
+                setupAborted = true;
+            });
+            return new Promise<Response>((resolve) => {
+                resolveSetupEmail = resolve;
+            });
+        });
+
+        const setupView = render(<SetupPage />);
+        const emailInput = screen.getByLabelText(/^email$/i);
+        fireEvent.change(emailInput, { target: { value: 'stale@bad' } });
+        fireEvent.blur(emailInput);
+
+        await waitFor(() => expect(resolveSetupEmail).toBeTypeOf('function'));
+        fireEvent.change(emailInput, { target: { value: 'fresh@fieldnotes.dev' } });
+        expect(setupAborted).toBe(true);
+
+        resolveSetupEmail(
+            new Response(
+                JSON.stringify({ errors: { email: ['Stale email error should not render'] } }),
+                { status: 422, headers: { 'Content-Type': 'application/json' } },
+            ),
+        );
+        await Promise.resolve();
+        expect(screen.queryByText(/Stale email error should not render/i)).not.toBeInTheDocument();
+
+        // Submit also aborts any in-flight Precognition controller.
+        setupAborted = false;
+        fireEvent.blur(emailInput);
+        await waitFor(() => expect(resolveSetupEmail).toBeTypeOf('function'));
+        const submitBtn = screen.getByRole('button', { name: /create admin and continue/i });
+        fireEvent.click(submitBtn);
+        expect(setupAborted).toBe(true);
+        expect(mockFormPost).toHaveBeenCalledTimes(1);
+        setupView.unmount();
+
+        // 2. Entries/Edit: clearing/changing slug aborts & clears error, Radix Popover blur is ignored,
+        // and submitEntryValues settles cleanly on intercepted CSRF 403 during Save & Leave.
+        let resolveSlugCheck!: (resp: Response) => void;
+        let slugCheckAborted = false;
+        const editFetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((_input, init) => {
+            init?.signal?.addEventListener('abort', () => {
+                slugCheckAborted = true;
+            });
+            return new Promise<Response>((resolve) => {
+                resolveSlugCheck = resolve;
+            });
+        });
+
+        const payload = makeCreateEntryPayload();
+        payload.blueprint.sections[0]!.fields.push({
+            handle: 'code',
+            display: 'Reference Code',
+            type: 'text',
+            required: false,
+            localizable: true,
+            width: 100,
+            validate: [{ rule: 'unique_in_collection' }],
+        });
+        payload.entry.data = { title: 'Race test', code: 'CODE-1' };
+
+        render(
+            <TooltipProvider>
+                <EntriesEdit {...payload} />
+            </TooltipProvider>,
+        );
+
+        const slugInput = document.getElementById('entry-slug') as HTMLInputElement;
+        fireEvent.change(slugInput, { target: { value: 'taken-slug' } });
+        fireEvent.blur(slugInput);
+        await waitFor(() => expect(resolveSlugCheck).toBeTypeOf('function'));
+
+        // Clearing slug aborts in-flight check and discards late 422.
+        fireEvent.change(slugInput, { target: { value: '' } });
+        expect(slugCheckAborted).toBe(true);
+        fireEvent.blur(slugInput);
+        resolveSlugCheck(
+            new Response(
+                JSON.stringify({ errors: { slug: ['Taken slug stale error'] } }),
+                { status: 422, headers: { 'Content-Type': 'application/json' } },
+            ),
+        );
+        await Promise.resolve();
+        expect(screen.queryByText(/Taken slug stale error/i)).not.toBeInTheDocument();
+
+        // Blur into a Radix Popover or floating overlay must NOT trigger Precognition.
+        editFetchSpy.mockClear();
+        const popperWrapper = document.createElement('div');
+        popperWrapper.setAttribute('data-radix-popper-content-wrapper', '');
+        const popperBtn = document.createElement('button');
+        popperWrapper.appendChild(popperBtn);
+        document.body.appendChild(popperWrapper);
+
+        const codeInput = screen.getByLabelText(/reference code/i);
+        fireEvent.blur(codeInput, { relatedTarget: popperBtn });
+        expect(editFetchSpy).not.toHaveBeenCalled();
+        popperWrapper.remove();
+
+        // Save & Leave must settle cleanly when router.post hits an intercepted 403 (onFinish only).
+        fireEvent.change(slugInput, { target: { value: 'valid-save-slug' } });
+        mockRouterPost.mockImplementationOnce(
+            (
+                _url: string,
+                _data: unknown,
+                options: {
+                    onHttpException?: (res: { status?: number }) => boolean | undefined;
+                    onFinish?: () => void;
+                },
+            ) => {
+                options.onHttpException?.({ status: 403 });
+                options.onFinish?.();
+            },
+        );
+
+        const preventDefault = vi.fn();
+        for (const listener of routerBeforeListeners) {
+            listener({
+                detail: {
+                    visit: {
+                        url: new URL('http://localhost:3000/cp/collections/articles'),
+                        method: 'get',
+                    },
+                },
+                preventDefault,
+            });
+        }
+        expect(preventDefault).toHaveBeenCalledTimes(1);
+
+        const saveAndLeaveBtn = await screen.findByRole('button', { name: /save and leave/i });
+        fireEvent.click(saveAndLeaveBtn);
+
+        await waitFor(() => {
+            expect(mockRouterPost).toHaveBeenCalledTimes(1);
+            expect(saveAndLeaveBtn).not.toBeDisabled();
+        });
+        expect(mockRouterVisit).not.toHaveBeenCalled();
+    });
+
+    it('Fix 6: uploadAssetFile XHR branch handles 401 after CSRF retry, same-origin guards, onabort, and ontimeout', async () => {
+        const OriginalXhr = globalThis.XMLHttpRequest;
+        interface MockXhrRecord {
+            url: string;
+            withCredentials: boolean;
+            headers: Record<string, string>;
+        }
+        const recorded: MockXhrRecord[] = [];
+        let scriptQueue: Array<(xhr: MockXhrInstance) => void> = [];
+
+        class MockXhrInstance {
+            status = 0;
+            responseText = '';
+            withCredentials = false;
+            upload = { onprogress: null as ((ev: ProgressEvent) => void) | null };
+            onload: (() => void) | null = null;
+            onerror: (() => void) | null = null;
+            onabort: (() => void) | null = null;
+            ontimeout: (() => void) | null = null;
+            private responseHeaders = new Map<string, string>();
+            private record: MockXhrRecord = { url: '', withCredentials: false, headers: {} };
+
+            open(_method: string, url: string) {
+                this.record.url = url;
+            }
+            setRequestHeader(name: string, value: string) {
+                this.record.headers[name] = value;
+            }
+            getResponseHeader(name: string) {
+                return this.responseHeaders.get(name.toLowerCase()) ?? null;
+            }
+            setMockResponse(status: number, body: string, headers: Record<string, string> = {}) {
+                this.status = status;
+                this.responseText = body;
+                for (const [k, v] of Object.entries(headers)) {
+                    this.responseHeaders.set(k.toLowerCase(), v);
+                }
+            }
+            send() {
+                this.record.withCredentials = this.withCredentials;
+                recorded.push({ ...this.record, headers: { ...this.record.headers } });
+                const step = scriptQueue.shift();
+                queueMicrotask(() => step?.(this));
+            }
+        }
+
+        globalThis.XMLHttpRequest = MockXhrInstance as unknown as typeof XMLHttpRequest;
+        try {
+            vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 204 }));
+            const file = new File(['hello'], 'hero.png', { type: 'image/png' });
+
+            // 1. Same-origin XHR: 403 CSRF mismatch -> refresh 204 -> retry 401 fires toast.
+            scriptQueue = [
+                (xhr) => {
+                    xhr.setMockResponse(403, JSON.stringify({ message: 'CSRF mismatch' }), {
+                        'X-CSRF-Error': 'token-mismatch',
+                    });
+                    xhr.onload?.();
+                },
+                (xhr) => {
+                    xhr.setMockResponse(401, JSON.stringify({ message: 'Unauthenticated.' }));
+                    xhr.onload?.();
+                },
+            ];
+
+            await expect(
+                uploadAssetFile({
+                    file,
+                    uploadUrl: '/cp/assets/upload',
+                    onProgress: vi.fn(),
+                    useFetch: false,
+                }),
+            ).rejects.toThrow(/Unauthenticated/i);
+
+            expect(recorded[0]!.withCredentials).toBe(true);
+            expect(recorded[0]!.headers['X-XSRF-TOKEN']).toBe('initial-stale-token');
+            expect(mockToastWarning).toHaveBeenCalledTimes(1);
+
+            // 2. Cross-origin XHR: omits withCredentials and CSRF headers completely.
+            recorded.length = 0;
+            mockToastWarning.mockClear();
+            scriptQueue = [
+                (xhr) => {
+                    xhr.setMockResponse(403, JSON.stringify({ message: 'Forbidden' }), {
+                        'X-CSRF-Error': 'token-mismatch',
+                    });
+                    xhr.onload?.();
+                },
+            ];
+            await expect(
+                uploadAssetFile({
+                    file,
+                    uploadUrl: 'https://cdn.evil.example/upload',
+                    onProgress: vi.fn(),
+                    useFetch: false,
+                }),
+            ).rejects.toThrow(/Forbidden/i);
+            expect(recorded[0]!.withCredentials).toBe(false);
+            expect(recorded[0]!.headers['X-XSRF-TOKEN']).toBeUndefined();
+            expect(recorded[0]!.headers['X-CSRF-TOKEN']).toBeUndefined();
+            expect(mockToastWarning).not.toHaveBeenCalled();
+
+            // 3. XHR onabort rejects cleanly.
+            scriptQueue = [(xhr) => xhr.onabort?.()];
+            await expect(
+                uploadAssetFile({
+                    file,
+                    uploadUrl: '/cp/assets/upload',
+                    onProgress: vi.fn(),
+                    useFetch: false,
+                }),
+            ).rejects.toThrow(/aborted/i);
+
+            // 4. XHR ontimeout rejects cleanly.
+            scriptQueue = [(xhr) => xhr.ontimeout?.()];
+            await expect(
+                uploadAssetFile({
+                    file,
+                    uploadUrl: '/cp/assets/upload',
+                    onProgress: vi.fn(),
+                    useFetch: false,
+                }),
+            ).rejects.toThrow(/timed out/i);
+
+            // 5. Cross-origin useFetch branch does not eagerly attach CSRF headers.
+            const fetchSpy = vi
+                .spyOn(globalThis, 'fetch')
+                .mockResolvedValueOnce(new Response(JSON.stringify({ message: 'Denied' }), { status: 403 }));
+            await expect(
+                uploadAssetFile({
+                    file,
+                    uploadUrl: 'https://cdn.evil.example/upload',
+                    useFetch: true,
+                }),
+            ).rejects.toThrow(/Denied/i);
+            const sentHeaders = fetchSpy.mock.calls[0]![1]?.headers as Record<string, string>;
+            expect(sentHeaders['X-XSRF-TOKEN']).toBeUndefined();
+            expect(sentHeaders['X-CSRF-TOKEN']).toBeUndefined();
+        } finally {
+            globalThis.XMLHttpRequest = OriginalXhr;
+        }
+    });
+
+    it('Fix 9: honors custom STOKE_CP_PREFIX (/admin) across assetApi, TermsRelationField, FocalPointEditor, Entries/Index, and Taxonomies/Index', async () => {
+        const script = document.createElement('script');
+        script.type = 'application/json';
+        script.setAttribute('data-page', 'app');
+        script.textContent = JSON.stringify({
+            props: { brand: { cpPrefix: '/admin' } },
+        });
+        document.body.appendChild(script);
+        sharedProps.brand.cpPrefix = '/admin';
+
+        const requestedUrls: string[] = [];
+        const stubAsset: AssetItemDto = {
+            path: 'images/desk.png',
+            filename: 'desk.png',
+            folder: 'images',
+            disk: 'public',
+            url: '/img/custom/images/desk.png',
+            thumbUrl: '/img/thumb/images/desk.png',
+            previewUrl: '/admin/assets/file/images/desk.png',
+            downloadUrl: '/admin/assets/file/images/desk.png?download=1',
+            mimeType: 'image/png',
+            category: 'image',
+            isImage: true,
+            isRaster: true,
+            isSvg: false,
+            size: 1024,
+            sizeLabel: '1 KB',
+            width: 800,
+            height: 600,
+            dimensions: '800 × 600',
+            alt: 'Desk',
+            caption: '',
+            credit: '',
+            missingAlt: false,
+            focalPoint: { x: 50, y: 50 },
+            focalPointNormalized: [0.5, 0.5],
+            updatedAt: '2026-12-20T12:00:00Z',
+            updatedLabel: 'just now',
+            backlinkCount: 0,
+            backlinks: [],
+        };
+
+        vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+            const url = String(input);
+            requestedUrls.push(url);
+            if (url.includes('/assets/folders')) {
+                return new Response(
+                    JSON.stringify({ ok: true, path: 'images/2026', name: '2026' }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            if (url.includes('/assets/meta') || url.includes('/assets/upload')) {
+                return new Response(
+                    JSON.stringify({ ok: true, asset: stubAsset, url: stubAsset.url, path: stubAsset.path }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            if (url.includes('/api/relations/terms')) {
+                return new Response(JSON.stringify({ items: [] }), {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                });
+            }
+            return new Response(JSON.stringify({ ok: true, assets: [], folders: [] }), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+            });
+        });
+
+        await fetchAssetsList();
+        await uploadAssetFile({
+            file: new File(['x'], 'desk.png', { type: 'image/png' }),
+            useFetch: true,
+        });
+        await updateAssetMeta({ path: 'images/desk.png', alt: 'Desk' });
+        await deleteAssetByPath({ path: 'images/desk.png' });
+        await createAssetFolder({ name: '2026' });
+
+        expect(requestedUrls).toEqual([
+            '/admin/assets',
+            '/admin/assets/upload',
+            '/admin/assets/meta',
+            '/admin/assets',
+            '/admin/assets/folders',
+        ]);
+
+        // TermsRelationField fetches `/admin/api/relations/terms`.
+        requestedUrls.length = 0;
+        const termsView = render(
+            <TermsRelationField
+                field={{
+                    handle: 'tags',
+                    display: 'Tags',
+                    type: 'terms',
+                    required: false,
+                    localizable: true,
+                    width: 100,
+                    isMultiple: true,
+                }}
+                name="data.tags"
+                id="field-tags"
+                value={[]}
+                onChange={vi.fn()}
+            />,
+        );
+        fireEvent.click(screen.getByRole('button', { name: 'Tags' }));
+        await waitFor(() => {
+            expect(requestedUrls.some((u) => u.startsWith('/admin/api/relations/terms'))).toBe(true);
+        });
+        termsView.unmount();
+
+        // FocalPointEditor defaults to `/admin/assets/meta`.
+        requestedUrls.length = 0;
+        const focalView = render(
+            <TooltipProvider>
+                <FocalPointEditor asset={stubAsset} canEdit canDelete onCancel={vi.fn()} />
+            </TooltipProvider>,
+        );
+        fireEvent.click(screen.getByRole('button', { name: /save/i }));
+        await waitFor(() => {
+            expect(requestedUrls).toContain('/admin/assets/meta');
+        });
+        focalView.unmount();
+
+        // Entries/Index and Taxonomies/Index links honor `/admin`.
+        const entriesView = render(
+            <TooltipProvider>
+                <EntriesIndex
+                    collection={makeCreateEntryPayload().collection}
+                    entries={{
+                        items: [],
+                        total: 0,
+                        page: 1,
+                        perPage: 25,
+                        totalPages: 1,
+                        hasPrev: false,
+                        hasNext: false,
+                    }}
+                    filters={{
+                        q: '',
+                        status: 'all',
+                        blueprint: 'all',
+                        site: 'default',
+                        sort: 'updated_at',
+                        dir: 'desc',
+                        page: 1,
+                        perPage: 25,
+                    }}
+                    totalInCollection={0}
+                />
+            </TooltipProvider>,
+        );
+        expect(screen.getByRole('link', { name: /configure/i })).toHaveAttribute(
+            'href',
+            '/admin/blueprints',
+        );
+        entriesView.unmount();
+
+        render(
+            <TooltipProvider>
+                <TaxonomiesIndex
+                    taxonomy={{
+                        handle: 'tags',
+                        title: 'Tags',
+                        singularTitle: 'Tag',
+                        route: '/tags/{slug}',
+                        collections: [{ handle: 'articles', title: 'Articles' }],
+                        usedBySummary: 'Used by Articles',
+                        indexUrl: '/admin/taxonomies/tags',
+                        createTermUrl: '/admin/api/taxonomies/tags/terms',
+                        canManage: true,
+                    }}
+                    terms={{
+                        items: [
+                            {
+                                id: 't1',
+                                slug: 'rust',
+                                title: 'Rust',
+                                entryCount: 2,
+                                unused: false,
+                                usedIn: [{ handle: 'articles', title: 'Articles', count: 2 }],
+                                updatedAt: '2026-12-20T12:00:00Z',
+                                updatedLabel: 'just now',
+                                updatedRelative: 'just now',
+                                sourcePath: 'content/taxonomies/tags/rust.yaml',
+                            },
+                        ],
+                        total: 1,
+                        page: 1,
+                        perPage: 25,
+                        totalPages: 1,
+                        hasPrev: false,
+                        hasNext: false,
+                    }}
+                    filters={{
+                        q: '',
+                        collection: 'all',
+                        usage: 'all',
+                        site: 'default',
+                        sort: 'entries',
+                        dir: 'desc',
+                        page: 1,
+                        perPage: 25,
+                    }}
+                    totalInTaxonomy={1}
+                />
+            </TooltipProvider>,
+        );
+        expect(screen.getByRole('link', { name: /configure/i })).toHaveAttribute(
+            'href',
+            '/admin/blueprints',
+        );
+        expect(screen.getByRole('link', { name: 'Articles' })).toHaveAttribute(
+            'href',
+            '/admin/collections/articles',
+        );
     });
 });

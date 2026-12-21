@@ -67,36 +67,47 @@ export default function Setup() {
         password_confirmation: '',
     });
 
+    const emailValueRef = React.useRef(data.email);
+    emailValueRef.current = data.email;
+    const processingRef = React.useRef(processing);
+    processingRef.current = processing;
+    const submittingRef = React.useRef(false);
+
     const validateFieldPrecognitively = React.useCallback(
-        (field: 'name' | 'email' | 'password') => {
-            const value = data[field];
+        (field: 'email') => {
+            if (processingRef.current || submittingRef.current) {
+                return;
+            }
+            const value = emailValueRef.current;
             if (typeof value !== 'string' || !value.trim()) {
                 precognitionAbortRef.current?.abort();
+                precognitionAbortRef.current = null;
                 clearErrors(field);
                 return;
             }
+            const snapshot = value.trim();
             precognitionAbortRef.current?.abort();
             const controller = new AbortController();
             precognitionAbortRef.current = controller;
 
-            const payload: Record<string, string> =
-                field === 'password'
-                    ? {
-                          password: data.password,
-                          password_confirmation: data.password_confirmation,
-                      }
-                    : { [field]: value };
-
             void precognitiveValidate({
                 url: `${cpPrefix}/setup`,
                 method: 'POST',
-                payload,
+                payload: { email: value },
                 validateOnly: [field],
                 signal: controller.signal,
                 cpPrefix,
             })
                 .then((result) => {
-                    if (controller.signal.aborted) return;
+                    if (
+                        controller.signal.aborted ||
+                        precognitionAbortRef.current !== controller ||
+                        processingRef.current ||
+                        submittingRef.current ||
+                        emailValueRef.current.trim() !== snapshot
+                    ) {
+                        return;
+                    }
                     if (result.ok) {
                         clearErrors(field);
                     } else if (result.status === 422) {
@@ -110,9 +121,14 @@ export default function Setup() {
                 })
                 .catch(() => {
                     // Network/abort errors never block form submission.
+                })
+                .finally(() => {
+                    if (precognitionAbortRef.current === controller) {
+                        precognitionAbortRef.current = null;
+                    }
                 });
         },
-        [clearErrors, cpPrefix, data, setError],
+        [clearErrors, cpPrefix, setError],
     );
 
     const strength = evaluatePasswordStrength(data.password);
@@ -123,8 +139,14 @@ export default function Setup() {
 
     const handleSubmit = (event: React.FormEvent<HTMLFormElement>): void => {
         event.preventDefault();
+        precognitionAbortRef.current?.abort();
+        precognitionAbortRef.current = null;
+        submittingRef.current = true;
         post(`${cpPrefix}/setup`, {
             preserveScroll: true,
+            onFinish: () => {
+                submittingRef.current = false;
+            },
         });
     };
 
@@ -205,7 +227,13 @@ export default function Setup() {
                         autoComplete="email"
                         required
                         value={data.email}
-                        onChange={(e) => setData('email', e.target.value)}
+                        onChange={(e) => {
+                            precognitionAbortRef.current?.abort();
+                            precognitionAbortRef.current = null;
+                            clearErrors('email');
+                            emailValueRef.current = e.target.value;
+                            setData('email', e.target.value);
+                        }}
                         onBlur={() => validateFieldPrecognitively('email')}
                         placeholder="theo@fieldnotes.dev"
                         aria-invalid={Boolean(errors.email)}

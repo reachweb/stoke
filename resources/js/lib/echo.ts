@@ -114,8 +114,27 @@ function emitStatus(next: RealtimeStatus): void {
 /** Sanitizes `authEndpoint` so credentials/CSRF headers are strictly restricted to same-origin paths. */
 export function resolveSafeAuthEndpoint(raw?: string | null): string {
     const trimmed = raw?.trim() ?? '';
-    if (trimmed.startsWith('/') && !trimmed.startsWith('//') && !trimmed.includes('://')) {
-        return trimmed;
+    if (
+        trimmed.startsWith('/') &&
+        !trimmed.startsWith('//') &&
+        !trimmed.includes('\\') &&
+        !trimmed.includes('://') &&
+        !/[\u0000-\u001f\u007f]/.test(trimmed)
+    ) {
+        if (
+            typeof window === 'undefined' ||
+            !window.location?.origin ||
+            window.location.origin === 'null'
+        ) {
+            return trimmed;
+        }
+        try {
+            if (new URL(trimmed, window.location.origin).origin === window.location.origin) {
+                return trimmed;
+            }
+        } catch {
+            return DEFAULT_AUTH_ENDPOINT;
+        }
     }
     return DEFAULT_AUTH_ENDPOINT;
 }
@@ -177,7 +196,7 @@ export function createBroadcastAuthHandler(
                 }),
             },
             {
-                fetchImpl: doFetch,
+                fetchImpl,
                 notifyOnFailure: false,
             },
         )

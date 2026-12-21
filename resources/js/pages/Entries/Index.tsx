@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { Head, Link, router } from '@inertiajs/react';
+import { Head, Link, router, usePage } from '@inertiajs/react';
 import type { ColumnVisibilityState, RowSelectionState } from '@tanstack/react-table';
 import {
     ArrowUpDown,
@@ -51,6 +51,7 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { Kbd } from '@/components/ui/kbd';
 import { StudioLayout } from '@/layouts/StudioLayout';
+import { resolveCpPrefixFromDom, sanitizeRelativeCpPrefix } from '@/lib/csrf';
 import { cn } from '@/lib/utils';
 import type {
     CollectionEntryRow,
@@ -59,6 +60,7 @@ import type {
     EntryBacklink,
     PaginatedEntries,
 } from '@/types/blueprint';
+import type { SharedPageProps } from '@/types/inertia';
 
 export interface EntriesIndexProps {
     collection: CollectionMeta;
@@ -108,6 +110,10 @@ export default function EntriesIndex({
     filters,
     totalInCollection,
 }: EntriesIndexProps) {
+    const page = usePage<SharedPageProps>();
+    const cpPrefix = page.props.brand?.cpPrefix
+        ? sanitizeRelativeCpPrefix(page.props.brand.cpPrefix)
+        : resolveCpPrefixFromDom();
     const [searchText, setSearchText] = React.useState(filters.q);
     const [rowSelection, setRowSelection] = React.useState<RowSelectionState>({});
     const [columnVisibility, setColumnVisibility] = React.useState<ColumnVisibilityState>({});
@@ -494,7 +500,7 @@ export default function EntriesIndex({
                             </div>
                         )}
                         <Button asChild variant="outline" size="default" className="gap-1.5">
-                            <Link href="/cp/blueprints">
+                            <Link href={`${cpPrefix}/blueprints`}>
                                 <SlidersHorizontal className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
                                 <span>Configure</span>
                             </Link>

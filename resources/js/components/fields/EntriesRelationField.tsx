@@ -15,6 +15,7 @@ import {
     CommandList,
 } from '@/components/ui/command';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { resolveCpPrefixFromDom } from '@/lib/csrf';
 import { cn } from '@/lib/utils';
 import type { ElementSummary } from '@/types/blueprint';
 
@@ -87,7 +88,8 @@ export function EntriesRelationField({
             params.set('site', context.site);
         }
 
-        fetch(`/cp/api/relations/entries?${params.toString()}`, {
+        const cpPrefix = resolveCpPrefixFromDom();
+        fetch(`${cpPrefix}/api/relations/entries?${params.toString()}`, {
             credentials: 'same-origin',
             headers: { Accept: 'application/json' },
             signal: controller.signal,
@@ -114,6 +116,7 @@ export function EntriesRelationField({
         const found = context?.entriesByRef?.[ref] ?? localCache[ref];
         if (found) return found;
         const defaultCol = allowedCollections[0] ?? 'entries';
+        const cpPrefix = resolveCpPrefixFromDom();
         return {
             id: ref,
             title: ref,
@@ -125,8 +128,8 @@ export function EntriesRelationField({
             blueprintTitle: defaultCol,
             status: 'draft',
             initials: ref.slice(0, 2).toUpperCase(),
-            editUrl: `/cp/collections/${defaultCol}/entries/${ref}`,
-            jsonUrl: `/cp/collections/${defaultCol}/entries/${ref}`,
+            editUrl: `${cpPrefix}/collections/${defaultCol}/entries/${ref}`,
+            jsonUrl: `${cpPrefix}/collections/${defaultCol}/entries/${ref}`,
         };
     };
 

@@ -15,6 +15,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Switch } from '@/components/ui/switch';
+import { resolveCpPrefixFromDom } from '@/lib/csrf';
 import { cn } from '@/lib/utils';
 import type { ElementSummary, LinkFieldValue } from '@/types/blueprint';
 
@@ -67,7 +68,8 @@ export function LinkField({
         if (query.trim()) params.set('q', query.trim());
         if (context?.site) params.set('site', context.site);
 
-        fetch(`/cp/api/relations/entries?${params.toString()}`, {
+        const cpPrefix = resolveCpPrefixFromDom();
+        fetch(`${cpPrefix}/api/relations/entries?${params.toString()}`, {
             credentials: 'same-origin',
             headers: { Accept: 'application/json' },
             signal: controller.signal,

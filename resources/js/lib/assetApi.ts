@@ -4,8 +4,10 @@ import {
     buildCsrfHeaders,
     buildJsonHeaders,
     cpFetch,
+    isSameOriginRequest,
     notifyCsrfMismatchToast,
     refreshCsrfToken,
+    resolveCpPrefixFromDom,
 } from '@/lib/csrf';
 import type {
     AssetBacklink,
@@ -26,7 +28,7 @@ export interface FetchAssetsParams {
 }
 
 export async function fetchAssetsList({
-    assetsUrl = '/cp/assets',
+    assetsUrl = `${resolveCpPrefixFromDom()}/assets`,
     folder = '',
     q = '',
     mime = 'all',
@@ -126,7 +128,7 @@ export async function uploadAssetFile({
     folder,
     alt,
     replacePath,
-    uploadUrl = '/cp/assets/upload',
+    uploadUrl = `${resolveCpPrefixFromDom()}/assets/upload`,
     onProgress,
     useFetch = !onProgress,
 }: UploadAssetOptions): Promise<UploadAssetResponse> {
@@ -142,13 +144,10 @@ export async function uploadAssetFile({
         formData.append('replace_path', replacePath.trim());
     }
 
-    const csrfHeaders = buildCsrfHeaders();
-
     if (useFetch || typeof XMLHttpRequest === 'undefined') {
         const headers: Record<string, string> = {
             Accept: 'application/json',
             'X-Requested-With': 'XMLHttpRequest',
-            ...csrfHeaders,
         };
 
         const resp = await cpFetch(uploadUrl, {
@@ -167,15 +166,19 @@ export async function uploadAssetFile({
         return body as UploadAssetResponse;
     }
 
+    const sameOrigin = isSameOriginRequest(uploadUrl);
+
     const sendViaXhr = (allowCsrfRetry: boolean): Promise<UploadAssetResponse> =>
         new Promise<UploadAssetResponse>((resolve, reject) => {
             const xhr = new XMLHttpRequest();
             xhr.open('POST', uploadUrl, true);
-            xhr.withCredentials = true;
             xhr.setRequestHeader('Accept', 'application/json');
             xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
-            for (const [headerName, headerValue] of Object.entries(buildCsrfHeaders())) {
-                xhr.setRequestHeader(headerName, headerValue);
+            if (sameOrigin) {
+                xhr.withCredentials = true;
+                for (const [headerName, headerValue] of Object.entries(buildCsrfHeaders())) {
+                    xhr.setRequestHeader(headerName, headerValue);
+                }
             }
 
             xhr.upload.onprogress = (ev) => {
@@ -187,6 +190,14 @@ export async function uploadAssetFile({
 
             xhr.onerror = () => {
                 reject(new Error(`Network error while uploading ${file.name}.`));
+            };
+
+            xhr.onabort = () => {
+                reject(new Error(`Upload aborted for ${file.name}.`));
+            };
+
+            xhr.ontimeout = () => {
+                reject(new Error(`Upload timed out for ${file.name}.`));
             };
 
             xhr.onload = () => {
@@ -205,7 +216,7 @@ export async function uploadAssetFile({
                 }
 
                 const csrfErr = xhr.getResponseHeader(CSRF_ERROR_HEADER)?.trim().toLowerCase();
-                if (xhr.status === 403 && csrfErr === CSRF_MISMATCH_VALUE) {
+                if (sameOrigin && xhr.status === 403 && csrfErr === CSRF_MISMATCH_VALUE) {
                     if (allowCsrfRetry) {
                         void refreshCsrfToken().then((refreshed) => {
                             if (refreshed) {
@@ -222,6 +233,8 @@ export async function uploadAssetFile({
                         });
                         return;
                     }
+                    notifyCsrfMismatchToast({ refreshed: false });
+                } else if (sameOrigin && !allowCsrfRetry && xhr.status === 401) {
                     notifyCsrfMismatchToast({ refreshed: false });
                 }
 
@@ -249,7 +262,7 @@ export async function updateAssetMeta({
     caption,
     credit,
     focalPoint,
-    metaUrl = '/cp/assets/meta',
+    metaUrl = `${resolveCpPrefixFromDom()}/assets/meta`,
 }: UpdateAssetMetaInput): Promise<{ asset: AssetItemDto; message: string }> {
     const resp = await cpFetch(metaUrl, {
         method: 'PUT',
@@ -280,7 +293,7 @@ export async function updateAssetMeta({
 export async function deleteAssetByPath({
     path,
     force = false,
-    deleteUrl = '/cp/assets',
+    deleteUrl = `${resolveCpPrefixFromDom()}/assets`,
 }: {
     path: string;
     force?: boolean;
@@ -329,7 +342,7 @@ export async function deleteAssetByPath({
 export async function createAssetFolder({
     name,
     parent,
-    foldersUrl = '/cp/assets/folders',
+    foldersUrl = `${resolveCpPrefixFromDom()}/assets/folders`,
 }: {
     name: string;
     parent?: string;

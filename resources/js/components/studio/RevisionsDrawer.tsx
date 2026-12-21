@@ -30,7 +30,7 @@ import {
 import { Button } from '@/components/ui/button';
 import { Kbd } from '@/components/ui/kbd';
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet';
-import { buildCsrfHeaders, buildJsonHeaders, cpFetch } from '@/lib/csrf';
+import { buildCsrfHeaders, buildJsonHeaders, cpFetch, resolveCpPrefixFromDom } from '@/lib/csrf';
 import { cn } from '@/lib/utils';
 import type { ProvisionalAutosave, ResolvedFieldDef } from '@/types/blueprint';
 
@@ -158,7 +158,7 @@ export function RevisionsDrawer({
     onOpenChange,
     entryId,
     blueprintFields,
-    cpPrefix = '/cp',
+    cpPrefix = resolveCpPrefixFromDom(),
     initialResponse = null,
     fetchImpl,
     onRestored,
@@ -311,7 +311,7 @@ export function RevisionsDrawer({
                         ...buildCsrfHeaders(),
                     },
                 },
-                { fetchImpl: doFetch, cpPrefix: normalizedPrefix },
+                { fetchImpl, cpPrefix: normalizedPrefix },
             );
             if (!res.ok) {
                 throw new Error(`Failed to discard auto-save (HTTP ${res.status}).`);
@@ -342,7 +342,7 @@ export function RevisionsDrawer({
                         expectedEtag: currentSnapshot.etag,
                     }),
                 },
-                { fetchImpl: doFetch, cpPrefix: normalizedPrefix },
+                { fetchImpl, cpPrefix: normalizedPrefix },
             );
             const body = (await res.json().catch(() => null)) as
                 | RestoredEntryPayload

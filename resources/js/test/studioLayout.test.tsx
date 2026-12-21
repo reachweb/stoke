@@ -4,6 +4,11 @@ import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { TooltipProvider } from '@/components/ui/tooltip';
+import {
+    dispatchFlashToast,
+    resetFlashToastsForTests,
+    setFlashHistoryRestore,
+} from '@/hooks/useFlashToasts';
 import { setTheme } from '@/hooks/useTheme';
 import { AuthLayout } from '@/layouts/AuthLayout';
 import { StudioLayout } from '@/layouts/StudioLayout';
@@ -120,6 +125,7 @@ describe('T4.2 StudioLayout, Dashboard & StudioPortalContext', () => {
         mockReload.mockReset();
         mockToastSuccess.mockReset();
         mockToastError.mockReset();
+        resetFlashToastsForTests();
         currentMockFlash = {};
         currentMockPropFlash = {};
         currentMockBrand = {
@@ -399,5 +405,113 @@ describe('T4.2 StudioLayout, Dashboard & StudioPortalContext', () => {
         );
 
         expect(mockToastError).toHaveBeenCalledWith('Your session expired. Please try again.');
+    });
+
+    it('emits consecutive identical flashes on a mounted layout while deduplicating partial reloads', () => {
+        const firstFlash = { success: 'Entry saved.' };
+        currentMockPropFlash = firstFlash;
+
+        const { rerender } = render(
+            <TooltipProvider>
+                <StudioLayout breadcrumbs={[{ label: 'Articles' }]} activeSection="collections">
+                    <div>Editor</div>
+                </StudioLayout>
+            </TooltipProvider>,
+        );
+        expect(mockToastSuccess).toHaveBeenCalledTimes(1);
+
+        // Partial/live-prop reload preserves the exact same `props.flash` object reference -> no replay.
+        rerender(
+            <TooltipProvider>
+                <StudioLayout breadcrumbs={[{ label: 'Articles' }]} activeSection="collections">
+                    <div>Editor reloaded</div>
+                </StudioLayout>
+            </TooltipProvider>,
+        );
+        expect(mockToastSuccess).toHaveBeenCalledTimes(1);
+
+        // Empty-flash visit resets cleanly without toasting.
+        currentMockPropFlash = {};
+        rerender(
+            <TooltipProvider>
+                <StudioLayout breadcrumbs={[{ label: 'Articles' }]} activeSection="collections">
+                    <div>Editor empty</div>
+                </StudioLayout>
+            </TooltipProvider>,
+        );
+        expect(mockToastSuccess).toHaveBeenCalledTimes(1);
+
+        // Fresh identical flash after empty visit toasts again.
+        currentMockPropFlash = { success: 'Entry saved.' };
+        rerender(
+            <TooltipProvider>
+                <StudioLayout breadcrumbs={[{ label: 'Articles' }]} activeSection="collections">
+                    <div>Editor saved 2</div>
+                </StudioLayout>
+            </TooltipProvider>,
+        );
+        expect(mockToastSuccess).toHaveBeenCalledTimes(2);
+
+        // Consecutive identical flash (no empty visit in between, fresh visit object) also toasts.
+        currentMockPropFlash = { success: 'Entry saved.' };
+        rerender(
+            <TooltipProvider>
+                <StudioLayout breadcrumbs={[{ label: 'Articles' }]} activeSection="collections">
+                    <div>Editor saved 3</div>
+                </StudioLayout>
+            </TooltipProvider>,
+        );
+        expect(mockToastSuccess).toHaveBeenCalledTimes(3);
+    });
+
+    it('suppresses stale props.flash on browser popstate history restores and deduplicates router.on(flash)', () => {
+        // Simulate Back/Forward history restore carrying a deserialized props.flash object.
+        window.dispatchEvent(new PopStateEvent('popstate'));
+        const restoredFlash = { error: 'Stale history flash.' };
+        currentMockPropFlash = restoredFlash;
+
+        const { rerender, unmount } = render(
+            <AuthLayout variant="login">
+                <div>Restored sign in</div>
+            </AuthLayout>,
+        );
+        expect(mockToastError).not.toHaveBeenCalled();
+
+        // Even after a subsequent partial reload clears historyRestoreActive, the already-seen
+        // restored object reference stays suppressed.
+        setFlashHistoryRestore(false);
+        rerender(
+            <AuthLayout variant="login">
+                <div>Restored sign in reloaded</div>
+            </AuthLayout>,
+        );
+        expect(mockToastError).not.toHaveBeenCalled();
+
+        // A genuinely new visit after history restore still displays its flash toast.
+        currentMockPropFlash = { error: 'Fresh session expired error.' };
+        rerender(
+            <AuthLayout variant="login">
+                <div>Fresh sign in</div>
+            </AuthLayout>,
+        );
+        expect(mockToastError).toHaveBeenCalledTimes(1);
+        expect(mockToastError).toHaveBeenCalledWith('Fresh session expired error.');
+        unmount();
+
+        // Native `page.flash` dispatched via `router.on('flash')` never double-toasts in `useFlashToasts`.
+        const nativeFlashObj = { success: 'Native Inertia v3 flash.' };
+        expect(dispatchFlashToast(nativeFlashObj)).toBe(true);
+        expect(mockToastSuccess).toHaveBeenCalledTimes(1);
+
+        currentMockPropFlash = {};
+        currentMockFlash = nativeFlashObj;
+        render(
+            <TooltipProvider>
+                <StudioLayout breadcrumbs={[{ label: 'Home' }]} activeSection="home">
+                    <div>Native flash view</div>
+                </StudioLayout>
+            </TooltipProvider>,
+        );
+        expect(mockToastSuccess).toHaveBeenCalledTimes(1);
     });
 });
