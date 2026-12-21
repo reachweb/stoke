@@ -1,6 +1,6 @@
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     // 1. Active scheduled publishing state per `(entry_id, site)` (`T5.4`, `R5.1 §2.2`).
     //    Stores a deterministic `schedule_nonce` + `workflow_run_id` so rescheduled or reverted
     //    `ScheduledPublishWorkflow` runs become 100% idempotent no-ops across restarts.

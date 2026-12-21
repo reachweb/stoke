@@ -15,12 +15,15 @@
 //! - `DELETE /cp/settings/tokens/{id}`    — Revoke PAT immediately (invalidates `/mcp` Bearer auth on next call)
 //! - `PUT    /cp/settings/tokens/policy`  — Toggle site-wide `mcp.draft_only_policy` live
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use laravel::auth::Authenticated;
+use laravel::axum::body::Body;
+use laravel::axum::extract::FromRequest;
+use laravel::axum::response::Response as AxumResponse;
 use laravel::container::Inject;
 use laravel::db;
 use laravel::http::header::{CACHE_CONTROL, PRAGMA, HeaderValue};
@@ -32,31 +35,36 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use stoke_core::codec::frontmatter_serializer_options;
 use stoke_core::fs::{SafePath, atomic_write_string};
-use stoke_core::schema::CoercionOptions;
-use stoke_core::store::{UpsertEntryInput, parse_entry_snapshot};
+use stoke_core::schema::{CoercionOptions, EntryStatus};
+use stoke_core::store::{StoreError, UpsertEntryInput, parse_entry_snapshot};
 use stoke_mcp::McpScope;
 use tokio::sync::OnceCell;
 
 use crate::compat::inertia::{FieldError, live_on_private_pair, render_cp, to_invalid_input};
 use crate::compat::workflow::{WorkflowController, chrono_to_jiff, jiff_to_chrono, review_token};
 use crate::events::{EditorialReviewUpdated, McpActionLogged};
+use crate::http::precognition::{
+    error_to_axum_response, precognitive_rejection_for_errors, response_to_axum,
+};
 use crate::http::handlers::cp::entries::{
     broadcast_entry_saved, collect_backlinks_for_targets, entry_display_title, forbidden_response,
     format_relative_time, format_table_timestamp, json_no_store, load_user_roles,
-    not_found_response, read_json_payload, record_cp_audit, resolve_blueprint_dto,
-    resolve_blueprint_for_collection, roles_allow_any, roles_allow_permission, wants_json_api,
+    map_store_error_to_field_errors, not_found_response, read_json_payload, record_cp_audit,
+    resolve_blueprint_dto, resolve_blueprint_for_collection, roles_allow_any,
+    roles_allow_permission, wants_json_api,
 };
 use crate::http::handlers::cp::revisions::{
     delete_all_autosaves_for_entry, field_map_to_json_value, record_entry_revision_best_effort,
 };
 use crate::http::handlers::cp::sites::delete_localization_states_for_entry;
+use crate::http::handlers::cp::workflows::{execute_observed_transaction, run_observed_transaction};
 use crate::http::middleware::mcp_auth::generate_pat;
 use crate::models::{AuditLog, EditorialReview, McpToken, Revision, Role, User};
 use crate::services::mcp_sinks::McpHttpRuntime;
 use crate::state::AppState;
 use crate::workflows::{
     ReviewDecision, apply_review_decision_idempotent, broadcast_review_updated,
-    cancel_active_schedule_for_entry,
+    delete_active_schedule_in_tx,
 };
 
 /// Permissions authorizing read access to `/cp/ai-inbox` (aligned 1:1 with `private-cp.ai.inbox`).
@@ -76,6 +84,7 @@ pub const AI_INBOX_VIEW_PERMISSIONS: &[&str] = &[
 pub const MCP_TOKENS_MANAGE_PERMISSIONS: &[&str] = &["mcp.manage", "settings.manage"];
 
 const MAX_ACTIVITY_ROWS: usize = 150;
+const MAX_PENDING_REVIEWS: usize = 200;
 const MAX_DECIDED_REVIEWS: usize = 25;
 const MAX_TOKEN_NAME_CHARS: usize = 120;
 const MAX_REASON_CHARS: usize = 2_000;
@@ -216,20 +225,194 @@ struct ReviewActionPayload {
     force: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct CreateTokenPayload {
+    #[serde(default)]
     name: String,
     #[serde(default)]
     scopes: Vec<String>,
-    #[serde(default)]
+    #[serde(default, alias = "draft_only")]
     draft_only: bool,
-    #[serde(default)]
+    #[serde(default, alias = "expires_in_days")]
     expires_in_days: Option<i64>,
-    #[serde(default)]
+    #[serde(default, alias = "expires_at")]
     expires_at: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "rate_limit_rpm")]
     rate_limit_rpm: Option<i32>,
+}
+
+/// Precognition-aware validated payload for `POST /cp/settings/tokens`.
+pub struct ValidatedTokenCreate {
+    clean_name: String,
+    canonical_scopes: Vec<String>,
+    draft_only: bool,
+    rate_limit_rpm: i32,
+    expires_dt: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    request: Request,
+}
+
+impl<S: Send + Sync> FromRequest<S> for ValidatedTokenCreate {
+    type Rejection = AxumResponse;
+
+    async fn from_request(
+        http_req: laravel::axum::http::Request<Body>,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let mut request = Request::from_request(http_req, state)
+            .await
+            .map_err(error_to_axum_response)?;
+        let app_state = laravel::resolve::<AppState>()
+            .await
+            .map_err(error_to_axum_response)?;
+        let config = app_state.content_store.config();
+
+        let payload: CreateTokenPayload = read_json_payload(&mut request)
+            .await
+            .map_err(error_to_axum_response)?;
+
+        let mut errors = Vec::new();
+
+        let clean_name = payload.name.trim().to_owned();
+        if clean_name.is_empty()
+            || clean_name.chars().count() > MAX_TOKEN_NAME_CHARS
+            || clean_name.chars().any(char::is_control)
+        {
+            errors.push(FieldError::new(
+                "name",
+                format!("Token name must be 1–{MAX_TOKEN_NAME_CHARS} printable characters."),
+            ));
+        }
+
+        // Validate scopes strictly against canonical Stoke MCP scopes.
+        let mut canonical_scopes: Vec<String> = Vec::new();
+        if payload.scopes.len() > 16 {
+            errors.push(FieldError::new("scopes", "Too many scopes specified."));
+        } else {
+            for raw_scope in &payload.scopes {
+                match raw_scope.trim().parse::<McpScope>() {
+                    Ok(parsed) => {
+                        let s = parsed.as_str().to_owned();
+                        if !canonical_scopes.contains(&s) {
+                            canonical_scopes.push(s);
+                        }
+                    }
+                    Err(_) => {
+                        errors.push(FieldError::new(
+                            "scopes",
+                            format!(
+                                "Invalid scope '{}'. Allowed scopes: mcp:read, mcp:schema, mcp:write, mcp:publish.",
+                                raw_scope.trim()
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        if canonical_scopes.is_empty() {
+            errors.push(FieldError::new(
+                "scopes",
+                "Select at least one MCP scope (for example mcp:read).",
+            ));
+        }
+        // Sort scopes into deterministic canonical display order.
+        let order = ["mcp:read", "mcp:schema", "mcp:write", "mcp:publish"];
+        canonical_scopes.sort_by_key(|s| order.iter().position(|o| o == s).unwrap_or(99));
+
+        let rate_limit_rpm = payload
+            .rate_limit_rpm
+            .unwrap_or_else(|| i32::try_from(config.mcp.rate_limit_rpm.max(1)).unwrap_or(60));
+        if !(1..=MAX_RATE_LIMIT_RPM).contains(&rate_limit_rpm) {
+            errors.push(FieldError::new(
+                "rateLimitRpm",
+                format!("Rate limit must be between 1 and {MAX_RATE_LIMIT_RPM} requests per minute."),
+            ));
+        }
+
+        let now = Utc::now();
+        let expires_dt: Option<DateTime<Utc>> = if let Some(raw_exp) = payload
+            .expires_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let parsed = DateTime::parse_from_rfc3339(raw_exp)
+                .map(|dt| dt.with_timezone(&Utc))
+                .or_else(|_| {
+                    NaiveDate::parse_from_str(raw_exp, "%Y-%m-%d").map(|d| {
+                        d.and_hms_opt(23, 59, 59)
+                            .expect("23:59:59 is valid")
+                            .and_utc()
+                    })
+                });
+            match parsed {
+                Ok(dt) if dt > now => Some(dt),
+                Ok(_) => {
+                    errors.push(FieldError::new(
+                        "expiresAt",
+                        "Expiration date must be in the future.",
+                    ));
+                    None
+                }
+                Err(_) => {
+                    errors.push(FieldError::new(
+                        "expiresAt",
+                        "Expiration date must be YYYY-MM-DD or RFC 3339.",
+                    ));
+                    None
+                }
+            }
+        } else if let Some(days) = payload.expires_in_days {
+            if !(1..=MAX_EXPIRY_DAYS).contains(&days) {
+                errors.push(FieldError::new(
+                    "expiresInDays",
+                    format!("Expiration must be between 1 and {MAX_EXPIRY_DAYS} days."),
+                ));
+                None
+            } else {
+                Some(now + Duration::days(days))
+            }
+        } else {
+            None
+        };
+
+        if request.is_precognitive() {
+            if let Some(rejection) = precognitive_rejection_for_errors(&request, errors) {
+                return Err(rejection);
+            }
+            return Ok(Self {
+                clean_name,
+                canonical_scopes,
+                draft_only: payload.draft_only,
+                rate_limit_rpm,
+                expires_dt,
+                now,
+                request,
+            });
+        }
+
+        if !errors.is_empty() {
+            let resp = handle_validation_error(
+                &request,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation_failed",
+                errors,
+            )
+            .map_err(error_to_axum_response)?;
+            return Err(response_to_axum(resp));
+        }
+
+        Ok(Self {
+            clean_name,
+            canonical_scopes,
+            draft_only: payload.draft_only,
+            rate_limit_rpm,
+            expires_dt,
+            now,
+            request,
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -476,38 +659,134 @@ async fn load_ai_inbox_snapshot(
     let draft_only_policy = resolve_live_draft_only_policy(state).await;
     let can_manage_tokens = roles_allow_any(user, roles, MCP_TOKENS_MANAGE_PERMISSIONS, None);
 
-    // Resolve token_id -> friendly token name and user_id -> user name maps.
-    let token_names: HashMap<String, String> = McpToken::query()
+    // Fetch bounded MCP audit logs directly in SQL (pushing filter, sort, and limit into the DB)
+    // alongside full-history SQL COUNT(*) aggregates so summary counters stay consistent with
+    // `total_calls` even once audit history exceeds `MAX_ACTIVITY_ROWS`.
+    let mcp_log_filter =
+        AuditLog::actor_type.eq("mcp_agent") | AuditLog::action.starts_with("mcp.");
+    let total_calls = usize::try_from(
+        AuditLog::query()
+            .filter(mcp_log_filter.clone())
+            .count()
+            .await
+            .unwrap_or(0),
+    )
+    .unwrap_or(0);
+    let today_start_ts = chrono_to_jiff(
+        today
+            .and_hms_opt(0, 0, 0)
+            .expect("00:00:00 is always valid")
+            .and_utc(),
+    )
+    .unwrap_or_else(|_| laravel::now().timestamp());
+    let total_calls_today = usize::try_from(
+        AuditLog::query()
+            .filter(mcp_log_filter.clone())
+            .filter(AuditLog::created_at.ge(today_start_ts))
+            .count()
+            .await
+            .unwrap_or(0),
+    )
+    .unwrap_or(0);
+    let failed_count = usize::try_from(
+        AuditLog::query()
+            .filter(mcp_log_filter.clone())
+            .filter(AuditLog::outcome.ne("ok"))
+            .count()
+            .await
+            .unwrap_or(0),
+    )
+    .unwrap_or(0);
+    let mcp_logs: Vec<AuditLog> = AuditLog::query()
+        .filter(mcp_log_filter)
+        .order_by(AuditLog::id.desc())
+        .limit(MAX_ACTIVITY_ROWS as u64)
         .get()
         .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|t| (format!("mcp_token:{}", t.id), t.name))
-        .collect();
+        .unwrap_or_default();
 
-    let user_names: HashMap<i64, String> = User::query()
+    // Fetch pending (`in_review`) and recent decided editorial reviews directly in SQL with
+    // eager-loaded `author` and `reviewer` relations (zero full-table scans on reviews or users).
+    let pending_reviews: Vec<EditorialReview> = EditorialReview::query()
+        .filter(EditorialReview::status.eq("in_review"))
+        .with(EditorialReview::author)
+        .with(EditorialReview::reviewer)
+        .order_by(EditorialReview::id.desc())
+        .limit(MAX_PENDING_REVIEWS as u64)
         .get()
         .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|u| (u.id, u.name))
-        .collect();
+        .unwrap_or_default();
+    let held_count = if pending_reviews.len() >= MAX_PENDING_REVIEWS {
+        usize::try_from(
+            EditorialReview::query()
+                .filter(EditorialReview::status.eq("in_review"))
+                .count()
+                .await
+                .unwrap_or(pending_reviews.len() as u64),
+        )
+        .unwrap_or(pending_reviews.len())
+    } else {
+        pending_reviews.len()
+    };
 
-    // Load recent editorial reviews (all in_review + up to MAX_DECIDED_REVIEWS recent decided).
-    let mut all_reviews = EditorialReview::query().get().await.unwrap_or_default();
-    all_reviews.sort_by_key(|a| std::cmp::Reverse(a.id));
-
-    // Pre-fetch recent MCP audit logs to link reviews -> MCP actors and build timeline.
-    let mut mcp_logs: Vec<AuditLog> = AuditLog::query()
+    let decided_reviews: Vec<EditorialReview> = EditorialReview::query()
+        .filter(EditorialReview::status.ne("in_review"))
+        .with(EditorialReview::author)
+        .with(EditorialReview::reviewer)
+        .order_by(EditorialReview::id.desc())
+        .limit(MAX_DECIDED_REVIEWS as u64)
         .get()
         .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|l| l.actor_type == "mcp_agent" || l.action.starts_with("mcp."))
-        .collect();
-    mcp_logs.sort_by_key(|a| std::cmp::Reverse(a.id));
+        .unwrap_or_default();
 
-    // Map normalized target_path -> latest MCP actor label.
+    // Build lookup from normalized entry source_path / entry_id -> newest in_review review ID.
+    let mut held_review_by_path: HashMap<String, i64> = HashMap::new();
+    let mut held_review_by_entry_id: HashMap<String, i64> = HashMap::new();
+    for rev in &pending_reviews {
+        held_review_by_entry_id
+            .entry(rev.entry_id.clone())
+            .or_insert(rev.id);
+        if let Some(entry) = graph.entries_by_id.get(&rev.entry_id) {
+            let norm = entry.source_path.to_string_lossy().replace('\\', "/");
+            held_review_by_path.entry(norm).or_insert(rev.id);
+        }
+    }
+
+    // Keep pending drafts at the top followed by recent decided reviews.
+    let mut selected_reviews: Vec<EditorialReview> =
+        Vec::with_capacity(pending_reviews.len() + decided_reviews.len());
+    selected_reviews.extend(pending_reviews);
+    selected_reviews.extend(decided_reviews);
+
+    // Resolve ONLY the `mcp_tokens` rows actually referenced by the bounded audit logs or reviews.
+    let mut referenced_token_ids: HashSet<i64> = HashSet::new();
+    for log in &mcp_logs {
+        if let Some(id) = log.actor_id.as_deref().and_then(parse_mcp_token_actor_id) {
+            referenced_token_ids.insert(id);
+        }
+    }
+    for rev in &selected_reviews {
+        if let Some(id) = extract_raw_actor_from_notes(rev.notes.as_deref())
+            .and_then(parse_mcp_token_actor_id)
+        {
+            referenced_token_ids.insert(id);
+        }
+    }
+    let token_names: HashMap<String, String> = if referenced_token_ids.is_empty() {
+        HashMap::new()
+    } else {
+        let ids: Vec<i64> = referenced_token_ids.into_iter().collect();
+        McpToken::query()
+            .filter(McpToken::id.is_in(ids))
+            .get()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| (format!("mcp_token:{}", t.id), t.name))
+            .collect()
+    };
+
+    // Map normalized target_path -> latest MCP actor label (logs are already ordered `id DESC`).
     let mut latest_mcp_actor_by_path: HashMap<String, String> = HashMap::new();
     for log in &mcp_logs {
         if let Some(ref target) = log.target_path {
@@ -519,45 +798,25 @@ async fn load_ai_inbox_snapshot(
         }
     }
 
-    // Build lookup from normalized entry source_path -> newest in_review review ID.
-    let mut held_review_by_path: HashMap<String, i64> = HashMap::new();
-    let mut held_review_by_entry_id: HashMap<String, i64> = HashMap::new();
-    for rev in &all_reviews {
-        if rev.status == "in_review" {
-            held_review_by_entry_id
-                .entry(rev.entry_id.clone())
-                .or_insert(rev.id);
-            if let Some(entry) = graph.entries_by_id.get(&rev.entry_id) {
-                let norm = entry.source_path.to_string_lossy().replace('\\', "/");
-                held_review_by_path.entry(norm).or_insert(rev.id);
-            }
-        }
-    }
-
-    // Split pending vs decided reviews so pending drafts always stay at the top.
-    let mut selected_reviews: Vec<EditorialReview> = all_reviews
+    // Batch-preload all referenced baseline revisions in a single `WHERE id IN (...)` query.
+    let base_rev_ids: Vec<i64> = selected_reviews
         .iter()
-        .filter(|r| r.status == "in_review")
-        .cloned()
+        .filter_map(|rev| rev.base_revision_id)
+        .collect::<HashSet<i64>>()
+        .into_iter()
         .collect();
-    let decided_reviews: Vec<EditorialReview> = all_reviews
-        .iter()
-        .filter(|r| r.status != "in_review")
-        .take(MAX_DECIDED_REVIEWS)
-        .cloned()
-        .collect();
-    selected_reviews.extend(decided_reviews);
-
-    // Preload any referenced baseline revisions.
-    let mut base_revisions: HashMap<i64, Revision> = HashMap::new();
-    for rev in &selected_reviews {
-        if let Some(rev_id) = rev.base_revision_id
-            && !base_revisions.contains_key(&rev_id)
-            && let Ok(Some(row)) = Revision::find(rev_id).await
-        {
-            base_revisions.insert(rev_id, row);
-        }
-    }
+    let base_revisions: HashMap<i64, Revision> = if base_rev_ids.is_empty() {
+        HashMap::new()
+    } else {
+        Revision::query()
+            .filter(Revision::id.is_in(base_rev_ids))
+            .get()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|row| (row.id, row))
+            .collect()
+    };
 
     let mut review_dtos = Vec::with_capacity(selected_reviews.len());
     for rev in &selected_reviews {
@@ -640,9 +899,10 @@ async fn load_ai_inbox_snapshot(
         let actor_label = if let Some(mcp_name) = path_mcp_actor {
             mcp_name
         } else if let Some(aid) = rev.author_id {
-            user_names
-                .get(&aid)
-                .cloned()
+            rev.author
+                .try_loaded()
+                .and_then(|u| u.as_ref())
+                .map(|u| u.name.clone())
                 .unwrap_or_else(|| format!("User #{aid}"))
         } else if let Some(extracted) = extract_actor_from_notes(rev.notes.as_deref(), &token_names)
         {
@@ -714,17 +974,14 @@ async fn load_ai_inbox_snapshot(
         });
     }
 
-    // Project MCP activity timeline rows.
-    let mut total_calls_today = 0usize;
-    let mut failed_count = 0usize;
-    let mut passed_count = 0usize;
+    // Project MCP activity timeline rows (summary counts are computed from full-history SQL
+    // aggregates above so `total_calls`, `total_calls_today`, `failed_count`, and `passed_count`
+    // remain consistent even when audit history exceeds `MAX_ACTIVITY_ROWS`).
+    let mut held_in_activity = 0usize;
 
     let mut activity = Vec::with_capacity(mcp_logs.len().min(MAX_ACTIVITY_ROWS));
     for log in mcp_logs.iter().take(MAX_ACTIVITY_ROWS) {
         let created_dt = jiff_to_chrono(log.created_at).unwrap_or(now);
-        if created_dt.date_naive() == today {
-            total_calls_today += 1;
-        }
 
         let actor_label = resolve_audit_actor_label(log.actor_id.as_deref(), &token_names);
         let raw_transport = log.transport.as_deref().unwrap_or("stdio");
@@ -759,12 +1016,11 @@ async fn load_ai_inbox_snapshot(
             });
 
         let (status_kind, status_label) = if log.outcome != "ok" {
-            failed_count += 1;
             ("failed".to_owned(), "Failed".to_owned())
         } else if linked_review_id.is_some() && mentions_in_review {
+            held_in_activity += 1;
             ("held".to_owned(), "Held in review".to_owned())
         } else {
-            passed_count += 1;
             ("passed".to_owned(), "Passed".to_owned())
         };
 
@@ -801,8 +1057,9 @@ async fn load_ai_inbox_snapshot(
         });
     }
 
-    let held_count = review_dtos.iter().filter(|r| r.status == "in_review").count();
-    let total_calls = mcp_logs.len();
+    let passed_count = total_calls
+        .saturating_sub(failed_count)
+        .saturating_sub(held_in_activity);
 
     AiInboxSnapshot {
         activity,
@@ -819,6 +1076,13 @@ async fn load_ai_inbox_snapshot(
     }
 }
 
+fn parse_mcp_token_actor_id(actor_id: &str) -> Option<i64> {
+    actor_id
+        .trim()
+        .strip_prefix("mcp_token:")
+        .and_then(|rest| rest.trim().parse::<i64>().ok())
+}
+
 fn resolve_audit_actor_label(
     actor_id: Option<&str>,
     token_names: &HashMap<String, String>,
@@ -833,19 +1097,21 @@ fn resolve_audit_actor_label(
     }
 }
 
-fn extract_actor_from_notes(
-    notes: Option<&str>,
-    token_names: &HashMap<String, String>,
-) -> Option<String> {
+fn extract_raw_actor_from_notes(notes: Option<&str>) -> Option<&str> {
     let text = notes?;
     let marker = "(actor: ";
     let start = text.find(marker)? + marker.len();
     let rest = &text[start..];
     let end = rest.find(')')?;
     let raw = rest[..end].trim();
-    if raw.is_empty() {
-        return None;
-    }
+    (!raw.is_empty()).then_some(raw)
+}
+
+fn extract_actor_from_notes(
+    notes: Option<&str>,
+    token_names: &HashMap<String, String>,
+) -> Option<String> {
+    let raw = extract_raw_actor_from_notes(notes)?;
     Some(resolve_audit_actor_label(Some(raw), token_names))
 }
 
@@ -1020,31 +1286,129 @@ pub async fn approve_review(
         );
     }
 
-    // Verify target entry still exists before claiming the review.
-    let graph = state.content_store.load();
-    if !graph.entries_by_id.contains_key(&review.entry_id) {
-        return Ok(not_found_response(
-            &request,
-            &format!(
-                "Entry '{}' referenced by review #{review_id} no longer exists on disk.",
-                review.entry_id
-            ),
+    if review.status != "in_review" {
+        return Ok(json_no_store_strict(
+            StatusCode::CONFLICT,
+            json!({
+                "ok": false,
+                "error": "review_already_decided",
+                "status": review.status,
+                "message": "This draft review has already been decided.",
+            }),
         ));
     }
 
+    // Verify target entry still exists and passes Blueprint validation BEFORE claiming the review
+    // so validation errors return `422` cleanly without committing `editorial_reviews.status = 'approved'`.
+    {
+        let graph = state.content_store.load();
+        let Some(existing) = graph
+            .entries_by_id
+            .get(&review.entry_id)
+            .filter(|e| e.collection == review.collection && e.site == review.site)
+        else {
+            return Ok(not_found_response(
+                &request,
+                &format!(
+                    "Entry '{}' referenced by review #{review_id} no longer exists on disk.",
+                    review.entry_id
+                ),
+            ));
+        };
+
+        if existing.status != EntryStatus::Published {
+            let collection_title = graph
+                .collections
+                .get(&existing.collection)
+                .map_or(existing.collection.as_str(), |c| c.title.as_str());
+            let validate_input = UpsertEntryInput {
+                id: Some(existing.id.clone()),
+                collection: existing.collection.clone(),
+                blueprint: Some(existing.blueprint.clone()),
+                site: Some(existing.site.clone()),
+                origin_id: existing.origin_id.clone(),
+                slug: existing.slug.clone(),
+                status: EntryStatus::Published,
+                published_at: existing.published_at.or_else(|| Some(Utc::now())),
+                updated_at: None,
+                updated_by: Some(user.name.clone()),
+                data: existing.data.clone(),
+                body_markdown: existing.body_markdown.clone(),
+                expected_etag: None,
+                coercion_options: CoercionOptions::default(),
+            };
+            match state.content_store.validate_entry_input(&validate_input) {
+                Ok(diagnostics) if !diagnostics.is_empty() => {
+                    let errs = map_store_error_to_field_errors(
+                        &StoreError::ValidationFailed { diagnostics },
+                        collection_title,
+                        &existing.slug,
+                    )
+                    .unwrap_or_else(|| {
+                        vec![FieldError::new(
+                            "data",
+                            "Entry failed blueprint validation.",
+                        )]
+                    });
+                    return handle_validation_error(
+                        &request,
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "validation_failed",
+                        errs,
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    if let Some(errs) =
+                        map_store_error_to_field_errors(&err, collection_title, &existing.slug)
+                    {
+                        return handle_validation_error(
+                            &request,
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "validation_failed",
+                            errs,
+                        );
+                    }
+                    return Err(io::Error::other(err.to_string()).into());
+                }
+            }
+        }
+    }
+
+    // Atomically transition `in_review -> approved` inside a `BEGIN IMMEDIATE` transaction
+    // observed via `db::observe_transaction`; workflow resume, disk publish, cache invalidations,
+    // and Reverb broadcasts run strictly after `TransactionOutcome::Committed`.
     let now_ts = chrono_to_jiff(Utc::now()).unwrap_or_else(|_| laravel::now().timestamp());
     let reviewer_id = user.id;
-    let feedback_ref = feedback.as_deref();
-    let claim = db::query!(
-        "UPDATE editorial_reviews SET status = 'approved', reviewer_id = {reviewer_id}, feedback = {feedback_ref}, decided_at = {now_ts} WHERE id = {review_id} AND status = 'in_review'"
-    )
-    .update()
-    .await?;
+    let feedback_for_tx = feedback.clone();
+    let decision = ReviewDecision::Approved {
+        reviewer_id: user.id,
+        feedback: feedback.clone(),
+    };
 
-    if claim == 0 {
-        let current_status = EditorialReview::find(review_id)
-            .await?
-            .map_or_else(|| "unknown".to_owned(), |r| r.status);
+    let (claim_result, tx_outcome): (Result<(), String>, Option<db::TransactionOutcome>) =
+        execute_observed_transaction(async move |_tx| {
+            let feedback_ref = feedback_for_tx.as_deref();
+            let claim = db::query!(
+                "UPDATE editorial_reviews SET status = 'approved', reviewer_id = {reviewer_id}, feedback = {feedback_ref}, decided_at = {now_ts}, updated_at = {now_ts} WHERE id = {review_id} AND status = 'in_review'"
+            )
+            .update()
+            .await?;
+
+            if claim == 0 {
+                let current_status = EditorialReview::find(review_id)
+                    .await?
+                    .map_or_else(|| "unknown".to_owned(), |r| r.status);
+                return Ok(Err(current_status));
+            }
+
+            Ok(Ok(()))
+        })
+        .await?;
+
+    let committed = tx_outcome == Some(db::TransactionOutcome::Committed);
+
+    if let Err(current_status) = claim_result {
         return Ok(json_no_store_strict(
             StatusCode::CONFLICT,
             json!({
@@ -1056,21 +1420,33 @@ pub async fn approve_review(
         ));
     }
 
-    let decision = ReviewDecision::Approved {
-        reviewer_id: user.id,
-        feedback: feedback.clone(),
-    };
+    if !committed {
+        return Err(io::Error::other("editorial review approval transaction did not commit").into());
+    }
 
-    // Resume durable `EditorialApprovalWorkflow` if one is suspended on this review token.
-    let _ = WorkflowController::resume_typed(
-        review_token::<ReviewDecision>(review_id),
-        decision.clone(),
-    )
-    .await;
+    // Resume durable `EditorialApprovalWorkflow` strictly after commit if one is suspended on
+    // this review token; log failures explicitly while still running the idempotent apply below.
+    if let Err(err) =
+        WorkflowController::resume_typed(review_token::<ReviewDecision>(review_id), decision.clone())
+            .await
+    {
+        tracing::warn!(
+            target: "stoke::ai_inbox",
+            review_id,
+            error = %err,
+            "failed to resume editorial approval workflow after AI inbox approval"
+        );
+    }
 
-    // Apply synchronously and idempotently so public route is immediately 200 OK even without
-    // an external queue worker running (also handles MCP reviews without a workflow run).
-    let outcome = apply_review_decision_idempotent(&state, review_id, Some(decision)).await?;
+    // Apply synchronously and idempotently strictly after commit so public route is immediately
+    // 200 OK even without an external queue worker running (also handles MCP reviews without a
+    // workflow run).
+    let outcome = Box::pin(apply_review_decision_idempotent(
+        &state,
+        review_id,
+        Some(decision),
+    ))
+    .await?;
 
     let updated_entry = state
         .content_store
@@ -1208,17 +1584,323 @@ pub async fn reject_review(
         }
     }
 
-    // Atomically transition review row `in_review -> rejected`.
+    // Keep the `BEGIN IMMEDIATE` transaction strictly SQL-only: claim `editorial_reviews`, load
+    // the baseline revision snapshot (if any), and delete any active `entry_schedules` row.
+    // Flat-file `upsert_entry` (revert) / `delete_entry` (discard), autosave/localization/audit
+    // cleanup, workflow cancellations, cache invalidations, auto-commit, and Reverb broadcasts run
+    // strictly after `TransactionOutcome::Committed` so disk I/O never runs inside an open DB tx.
     let now_ts = chrono_to_jiff(Utc::now()).unwrap_or_else(|_| laravel::now().timestamp());
-    let reviewer_id = user.id;
-    let reason_ref = reason.as_deref();
-    let claim = db::query!(
-        "UPDATE editorial_reviews SET status = 'rejected', reviewer_id = {reviewer_id}, feedback = {reason_ref}, decided_at = {now_ts} WHERE id = {review_id} AND status = 'in_review'"
+    let title = existing_entry
+        .as_deref()
+        .map(entry_display_title)
+        .unwrap_or_else(|| review.entry_id.clone());
+
+    struct RejectPostCommit {
+        state: AppState,
+        user: User,
+        review_id: i64,
+        review_entry_id: String,
+        review_collection: String,
+        review_site: String,
+        review_base_revision_id: Option<i64>,
+        review_workflow_run_id: Option<String>,
+        reason: Option<String>,
+        title: String,
+        base_rev_snapshot: Option<String>,
+        superseded_schedule_run_id: Option<String>,
+        result_slot: Arc<Mutex<Option<Result<&'static str, String>>>>,
+    }
+
+    let result_slot: Arc<Mutex<Option<Result<&'static str, String>>>> = Arc::new(Mutex::new(None));
+    let tx_state = (*state).clone();
+    let tx_user = user.clone();
+    let tx_review = review.clone();
+    let tx_reason = reason.clone();
+    let tx_title = title.clone();
+    let slot_for_post = Arc::clone(&result_slot);
+
+    let claimed: bool = run_observed_transaction(
+        async move |_tx| {
+            let reviewer_id = tx_user.id;
+            let reason_ref = tx_reason.as_deref();
+            let claim = db::query!(
+                "UPDATE editorial_reviews SET status = 'rejected', reviewer_id = {reviewer_id}, feedback = {reason_ref}, decided_at = {now_ts}, updated_at = {now_ts} WHERE id = {review_id} AND status = 'in_review'"
+            )
+            .update()
+            .await?;
+
+            if claim == 0 {
+                return Ok((false, None));
+            }
+
+            let base_rev_snapshot = if let Some(base_rev_id) = tx_review.base_revision_id {
+                Revision::find(base_rev_id).await?.map(|rev| rev.yaml_snapshot)
+            } else {
+                None
+            };
+
+            let superseded_schedule_run_id =
+                delete_active_schedule_in_tx(&tx_review.entry_id, &tx_review.site)
+                    .await?
+                    .flatten();
+
+            let post = RejectPostCommit {
+                state: tx_state,
+                user: tx_user,
+                review_id,
+                review_entry_id: tx_review.entry_id,
+                review_collection: tx_review.collection,
+                review_site: tx_review.site,
+                review_base_revision_id: tx_review.base_revision_id,
+                review_workflow_run_id: tx_review.workflow_run_id,
+                reason: tx_reason,
+                title: tx_title,
+                base_rev_snapshot,
+                superseded_schedule_run_id,
+                result_slot: slot_for_post,
+            };
+            Ok((true, Some(post)))
+        },
+        |maybe_post| async move {
+            let Some(post) = maybe_post else {
+                return;
+            };
+
+            let _ = WorkflowController::cancel_by_id_str(
+                post.review_workflow_run_id.as_deref(),
+                "rejected_in_ai_inbox",
+            )
+            .await;
+            let _ = WorkflowController::cancel_by_id_str(
+                post.superseded_schedule_run_id.as_deref(),
+                "ai_rejected",
+            )
+            .await;
+
+            let current_entry = post
+                .state
+                .content_store
+                .load()
+                .entries_by_id
+                .get(&post.review_entry_id)
+                .filter(|entry| {
+                    entry.collection == post.review_collection && entry.site == post.review_site
+                })
+                .cloned();
+
+            let mut action_taken: &'static str = "rejected";
+
+            if let Some(base_rev_id) = post.review_base_revision_id {
+                let mut reverted = false;
+                if let Some(current_entry) = current_entry
+                    && let Some(ref yaml_snapshot) = post.base_rev_snapshot
+                    && let Ok(parsed) = parse_entry_snapshot(yaml_snapshot)
+                {
+                    let before_hash = current_entry.content_hash.clone();
+                    match post
+                        .state
+                        .content_store
+                        .upsert_entry(UpsertEntryInput {
+                            id: Some(current_entry.id.clone()),
+                            collection: current_entry.collection.clone(),
+                            blueprint: parsed
+                                .blueprint
+                                .clone()
+                                .or_else(|| Some(current_entry.blueprint.clone())),
+                            site: Some(current_entry.site.clone()),
+                            origin_id: parsed.origin_id.clone(),
+                            slug: parsed
+                                .slug
+                                .clone()
+                                .unwrap_or_else(|| current_entry.slug.clone()),
+                            status: parsed.status.unwrap_or(current_entry.status),
+                            published_at: parsed.published_at,
+                            updated_at: None,
+                            updated_by: Some(post.user.name.clone()),
+                            data: parsed.data,
+                            body_markdown: parsed.body_markdown,
+                            expected_etag: None,
+                            coercion_options: CoercionOptions::default(),
+                        })
+                        .await
+                    {
+                        Ok(restored) => {
+                            reverted = true;
+                            action_taken = "reverted";
+                            let restored_title = entry_display_title(&restored);
+                            let rel = restored.source_path.to_string_lossy().replace('\\', "/");
+                            record_entry_revision_best_effort(
+                                &post.state,
+                                &restored,
+                                Some(post.user.id),
+                                Some(format!(
+                                    "Reverted AI draft review #{} to baseline revision #{base_rev_id}",
+                                    post.review_id
+                                )),
+                            )
+                            .await;
+                            record_cp_audit(
+                                &post.user,
+                                "cp.ai_inbox.review_rejected",
+                                Some(rel.clone()),
+                                Some(format!(
+                                    "Rejected review #{} and reverted '{restored_title}' to baseline{}",
+                                    post.review_id,
+                                    post.reason
+                                        .as_deref()
+                                        .map(|r| format!(": {r}"))
+                                        .unwrap_or_default()
+                                )),
+                                Some(before_hash),
+                                Some(restored.content_hash.clone()),
+                            )
+                            .await;
+
+                            post.state
+                                .html_cache
+                                .invalidate_tag(&format!("entry:{}", restored.id));
+                            post.state
+                                .html_cache
+                                .invalidate_tag(&format!("collection:{}", restored.collection));
+                            if let Ok(mut guard) = post.state.sitemap_cache.write() {
+                                guard.clear();
+                            }
+                            post.state
+                                .auto_commit_if_enabled(
+                                    &[rel],
+                                    &restored.collection,
+                                    "reject-revert",
+                                    &restored.slug,
+                                    &stoke_git::GitAuthor::new(&post.user.name, &post.user.email),
+                                )
+                                .await;
+                            broadcast_entry_saved(&restored, &restored_title).await;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                target: "stoke::ai_inbox",
+                                review_id = post.review_id,
+                                base_rev_id,
+                                error = %err,
+                                "failed to revert AI draft review to baseline revision"
+                            );
+                        }
+                    }
+                }
+                if !reverted {
+                    record_cp_audit(
+                        &post.user,
+                        "cp.ai_inbox.review_rejected",
+                        None,
+                        Some(format!(
+                            "Rejected review #{} (baseline revision #{base_rev_id} could not be restored)",
+                            post.review_id
+                        )),
+                        None,
+                        None,
+                    )
+                    .await;
+                }
+            } else if let Some(current_entry) = current_entry {
+                // Brand-new AI draft with no prior saved baseline -> discard cleanly from disk.
+                let before_hash = current_entry.content_hash.clone();
+                let rel = current_entry.source_path.to_string_lossy().replace('\\', "/");
+                if let Err(err) = post
+                    .state
+                    .content_store
+                    .delete_entry(&current_entry.id, None)
+                    .await
+                {
+                    *post
+                        .result_slot
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) =
+                        Some(Err(format!("failed to discard AI draft: {err}")));
+                    broadcast_review_updated(
+                        post.review_id,
+                        &post.review_entry_id,
+                        &post.review_collection,
+                        &post.review_site,
+                        "rejected",
+                        Some(post.user.id),
+                    )
+                    .await;
+                    return;
+                }
+
+                action_taken = "discarded";
+                delete_all_autosaves_for_entry(&current_entry.id).await;
+                delete_localization_states_for_entry(&current_entry.id).await;
+                record_cp_audit(
+                    &post.user,
+                    "cp.ai_inbox.review_rejected",
+                    Some(rel.clone()),
+                    Some(format!(
+                        "Rejected and discarded AI draft '{}' (review #{}){}",
+                        post.title,
+                        post.review_id,
+                        post.reason
+                            .as_deref()
+                            .map(|r| format!(": {r}"))
+                            .unwrap_or_default()
+                    )),
+                    Some(before_hash),
+                    None,
+                )
+                .await;
+
+                post.state
+                    .html_cache
+                    .invalidate_tag(&format!("entry:{}", current_entry.id));
+                post.state
+                    .html_cache
+                    .invalidate_tag(&format!("collection:{}", current_entry.collection));
+                if let Ok(mut guard) = post.state.sitemap_cache.write() {
+                    guard.clear();
+                }
+                post.state
+                    .auto_commit_if_enabled(
+                        &[rel],
+                        &current_entry.collection,
+                        "reject-discard",
+                        &current_entry.slug,
+                        &stoke_git::GitAuthor::new(&post.user.name, &post.user.email),
+                    )
+                    .await;
+            } else {
+                record_cp_audit(
+                    &post.user,
+                    "cp.ai_inbox.review_rejected",
+                    None,
+                    Some(format!(
+                        "Marked review #{} rejected (entry absent)",
+                        post.review_id
+                    )),
+                    None,
+                    None,
+                )
+                .await;
+            }
+
+            broadcast_review_updated(
+                post.review_id,
+                &post.review_entry_id,
+                &post.review_collection,
+                &post.review_site,
+                "rejected",
+                Some(post.user.id),
+            )
+            .await;
+
+            *post
+                .result_slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(Ok(action_taken));
+        },
     )
-    .update()
     .await?;
 
-    if claim == 0 {
+    if !claimed {
         return Ok(json_no_store_strict(
             StatusCode::CONFLICT,
             json!({
@@ -1229,166 +1911,15 @@ pub async fn reject_review(
         ));
     }
 
-    // Cancel any attached durable approval workflow so it won't attempt a duplicate transition later.
-    let _ = WorkflowController::cancel_by_id_str(
-        review.workflow_run_id.as_deref(),
-        "rejected_in_ai_inbox",
-    )
-    .await;
-
-    let mut action_taken = "rejected";
-    let title = existing_entry
-        .as_deref()
-        .map(entry_display_title)
-        .unwrap_or_else(|| review.entry_id.clone());
-
-    if let Some(base_rev_id) = review.base_revision_id {
-        // Restore prior baseline revision if the entry still exists.
-        if let Some(current_entry) = existing_entry
-            && let Ok(Some(base_rev)) = Revision::find(base_rev_id).await
-            && let Ok(parsed) = parse_entry_snapshot(&base_rev.yaml_snapshot)
-        {
-            let before_hash = current_entry.content_hash.clone();
-            if let Ok(restored) = state
-                .content_store
-                .upsert_entry(UpsertEntryInput {
-                    id: Some(current_entry.id.clone()),
-                    collection: current_entry.collection.clone(),
-                    blueprint: parsed
-                        .blueprint
-                        .clone()
-                        .or_else(|| Some(current_entry.blueprint.clone())),
-                    site: Some(current_entry.site.clone()),
-                    origin_id: parsed.origin_id.clone(),
-                    slug: parsed
-                        .slug
-                        .clone()
-                        .unwrap_or_else(|| current_entry.slug.clone()),
-                    status: parsed.status.unwrap_or(current_entry.status),
-                    published_at: parsed.published_at,
-                    updated_at: None,
-                    updated_by: Some(user.name.clone()),
-                    data: parsed.data,
-                    body_markdown: parsed.body_markdown,
-                    expected_etag: None,
-                    coercion_options: CoercionOptions::default(),
-                })
-                .await
-            {
-                action_taken = "reverted";
-                let restored_title = entry_display_title(&restored);
-                record_entry_revision_best_effort(
-                    &state,
-                    &restored,
-                    Some(user.id),
-                    Some(format!(
-                        "Reverted AI draft review #{review_id} to baseline revision #{base_rev_id}"
-                    )),
-                )
-                .await;
-
-                let rel = restored.source_path.to_string_lossy().replace('\\', "/");
-                record_cp_audit(
-                    &user,
-                    "cp.ai_inbox.review_rejected",
-                    Some(rel.clone()),
-                    Some(format!(
-                        "Rejected review #{review_id} and reverted '{restored_title}' to baseline{}",
-                        reason
-                            .as_deref()
-                            .map(|r| format!(": {r}"))
-                            .unwrap_or_default()
-                    )),
-                    Some(before_hash),
-                    Some(restored.content_hash.clone()),
-                )
-                .await;
-
-                state
-                    .auto_commit_if_enabled(
-                        &[rel],
-                        &restored.collection,
-                        "reject-revert",
-                        &restored.slug,
-                        &stoke_git::GitAuthor::new(&user.name, &user.email),
-                    )
-                    .await;
-                broadcast_entry_saved(&restored, &restored_title).await;
-            }
-        }
-    } else if let Some(current_entry) = existing_entry {
-        // Brand-new AI draft with no prior saved baseline -> discard cleanly from disk.
-        let before_hash = current_entry.content_hash.clone();
-        let rel = current_entry.source_path.to_string_lossy().replace('\\', "/");
-        state
-            .content_store
-            .delete_entry(&current_entry.id, None)
-            .await
-            .map_err(|err| io::Error::other(format!("failed to discard AI draft: {err}")))?;
-
-        delete_all_autosaves_for_entry(&current_entry.id).await;
-        let _ =
-            cancel_active_schedule_for_entry(&current_entry.id, &current_entry.site, "ai_rejected")
-                .await;
-        delete_localization_states_for_entry(&current_entry.id).await;
-
-        state
-            .html_cache
-            .invalidate_tag(&format!("entry:{}", current_entry.id));
-        state
-            .html_cache
-            .invalidate_tag(&format!("collection:{}", current_entry.collection));
-        if let Ok(mut guard) = state.sitemap_cache.write() {
-            guard.clear();
-        }
-
-        action_taken = "discarded";
-        record_cp_audit(
-            &user,
-            "cp.ai_inbox.review_rejected",
-            Some(rel.clone()),
-            Some(format!(
-                "Rejected and discarded AI draft '{title}' (review #{review_id}){}",
-                reason
-                    .as_deref()
-                    .map(|r| format!(": {r}"))
-                    .unwrap_or_default()
-            )),
-            Some(before_hash),
-            None,
-        )
-        .await;
-
-        state
-            .auto_commit_if_enabled(
-                &[rel],
-                &current_entry.collection,
-                "reject-discard",
-                &current_entry.slug,
-                &stoke_git::GitAuthor::new(&user.name, &user.email),
-            )
-            .await;
-    } else {
-        record_cp_audit(
-            &user,
-            "cp.ai_inbox.review_rejected",
-            None,
-            Some(format!("Marked review #{review_id} rejected (entry absent)")),
-            None,
-            None,
-        )
-        .await;
-    }
-
-    broadcast_review_updated(
-        review_id,
-        &review.entry_id,
-        &review.collection,
-        &review.site,
-        "rejected",
-        Some(user.id),
-    )
-    .await;
+    let post_outcome = result_slot
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    let action_taken = match post_outcome {
+        Some(Ok(action)) => action,
+        Some(Err(err_msg)) => return Err(io::Error::other(err_msg).into()),
+        None => "rejected",
+    };
 
     let msg = match action_taken {
         "discarded" => format!("Rejected and discarded \"{title}\"."),
@@ -1546,128 +2077,22 @@ pub async fn tokens_index(
 pub async fn tokens_store(
     Authenticated(user): Authenticated<User>,
     state: Inject<AppState>,
-    mut request: Request,
+    validated: ValidatedTokenCreate,
 ) -> laravel::Result<Response> {
     let config = state.content_store.config();
     let cp_prefix = config.brand.cp_prefix.trim_end_matches('/').to_owned();
-
-    let payload: CreateTokenPayload = read_json_payload(&mut request).await?;
-    let mut errors = Vec::new();
-
-    let clean_name = payload.name.trim();
-    if clean_name.is_empty()
-        || clean_name.chars().count() > MAX_TOKEN_NAME_CHARS
-        || clean_name.chars().any(char::is_control)
-    {
-        errors.push(FieldError::new(
-            "name",
-            format!("Token name must be 1–{MAX_TOKEN_NAME_CHARS} printable characters."),
-        ));
-    }
-
-    // Validate scopes strictly against canonical Stoke MCP scopes.
-    let mut canonical_scopes: Vec<String> = Vec::new();
-    if payload.scopes.len() > 16 {
-        errors.push(FieldError::new("scopes", "Too many scopes specified."));
-    } else {
-        for raw_scope in &payload.scopes {
-            match raw_scope.trim().parse::<McpScope>() {
-                Ok(parsed) => {
-                    let s = parsed.as_str().to_owned();
-                    if !canonical_scopes.contains(&s) {
-                        canonical_scopes.push(s);
-                    }
-                }
-                Err(_) => {
-                    errors.push(FieldError::new(
-                        "scopes",
-                        format!(
-                            "Invalid scope '{}'. Allowed scopes: mcp:read, mcp:schema, mcp:write, mcp:publish.",
-                            raw_scope.trim()
-                        ),
-                    ));
-                }
-            }
-        }
-    }
-    if canonical_scopes.is_empty() {
-        errors.push(FieldError::new(
-            "scopes",
-            "Select at least one MCP scope (for example mcp:read).",
-        ));
-    }
-    // Sort scopes into deterministic canonical display order.
-    let order = ["mcp:read", "mcp:schema", "mcp:write", "mcp:publish"];
-    canonical_scopes.sort_by_key(|s| order.iter().position(|o| o == s).unwrap_or(99));
-
-    let rate_limit_rpm = payload
-        .rate_limit_rpm
-        .unwrap_or_else(|| i32::try_from(config.mcp.rate_limit_rpm.max(1)).unwrap_or(60));
-    if !(1..=MAX_RATE_LIMIT_RPM).contains(&rate_limit_rpm) {
-        errors.push(FieldError::new(
-            "rateLimitRpm",
-            format!("Rate limit must be between 1 and {MAX_RATE_LIMIT_RPM} requests per minute."),
-        ));
-    }
-
-    let now = Utc::now();
-    let expires_dt: Option<DateTime<Utc>> = if let Some(raw_exp) = payload
-        .expires_at
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let parsed = DateTime::parse_from_rfc3339(raw_exp)
-            .map(|dt| dt.with_timezone(&Utc))
-            .or_else(|_| {
-                NaiveDate::parse_from_str(raw_exp, "%Y-%m-%d").map(|d| {
-                    d.and_hms_opt(23, 59, 59)
-                        .expect("23:59:59 is valid")
-                        .and_utc()
-                })
-            });
-        match parsed {
-            Ok(dt) if dt > now => Some(dt),
-            Ok(_) => {
-                errors.push(FieldError::new(
-                    "expiresAt",
-                    "Expiration date must be in the future.",
-                ));
-                None
-            }
-            Err(_) => {
-                errors.push(FieldError::new(
-                    "expiresAt",
-                    "Expiration date must be YYYY-MM-DD or RFC 3339.",
-                ));
-                None
-            }
-        }
-    } else if let Some(days) = payload.expires_in_days {
-        if !(1..=MAX_EXPIRY_DAYS).contains(&days) {
-            errors.push(FieldError::new(
-                "expiresInDays",
-                format!("Expiration must be between 1 and {MAX_EXPIRY_DAYS} days."),
-            ));
-            None
-        } else {
-            Some(now + Duration::days(days))
-        }
-    } else {
-        None
-    };
-
-    if !errors.is_empty() {
-        return handle_validation_error(
-            &request,
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "validation_failed",
-            errors,
-        );
-    }
+    let ValidatedTokenCreate {
+        clean_name,
+        canonical_scopes,
+        draft_only,
+        rate_limit_rpm,
+        expires_dt,
+        now,
+        request,
+    } = validated;
 
     let site_draft_only = resolve_live_draft_only_policy(&state).await;
-    let effective_draft_only = payload.draft_only || site_draft_only;
+    let effective_draft_only = draft_only || site_draft_only;
 
     let generated = generate_pat().map_err(io::Error::other)?;
     let expires_ts = match expires_dt {
@@ -1677,7 +2102,7 @@ pub async fn tokens_store(
 
     let created = create!(McpToken {
         user_id: Some(user.id),
-        name: clean_name.to_owned(),
+        name: clean_name,
         token_hash: generated.token_hash,
         token_prefix: generated.token_prefix,
         scopes: json!(canonical_scopes),

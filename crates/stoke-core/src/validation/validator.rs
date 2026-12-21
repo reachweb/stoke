@@ -2614,13 +2614,13 @@ sections:
             "tags": ["rust"],
             "external_link": {
                 "kind": "url",
-                "url": "https://stoke.dev",
+                "url": "https://stoke.rs",
                 "label": "Website",
                 "new_tab": true
             },
             "accent_color": "#C84E1D",
             "seo_noindex": false,
-            "seo_canonical_url": "https://stoke.dev/articles/hello-stoke"
+            "seo_canonical_url": "https://stoke.rs/articles/hello-stoke"
         }))
         .unwrap();
         map

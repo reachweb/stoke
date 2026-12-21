@@ -1,4 +1,4 @@
-//! Compile-verified integration smoke tests for `laravel-rust` v0.1.5 APIs and Stoke's
+//! Compile-verified integration smoke tests for `laravel-rust` v0.4.0 APIs and Stoke's
 //! `src/compat/` adapters (`inertia`, `workflow`, `storage`).
 
 use std::fs;
@@ -138,7 +138,7 @@ struct SmokeBearerGuard;
 impl RequestGuard for SmokeBearerGuard {
     type User = SmokeUser;
 
-    async fn user(&self, request: &Request) -> laravel::Result<Option<SmokeUser>> {
+    async fn user(&self, request: &mut Request) -> laravel::Result<Option<SmokeUser>> {
         if request.bearer_token() == Some("smoke-pat-secret") {
             Ok(Some(SmokeUser {
                 id: 99,
@@ -969,6 +969,25 @@ fn workflow_status_mapping_and_chrono_jiff_roundtrip() -> laravel::Result<()> {
     assert_eq!(WorkflowRunStatus::from(Status::Failed), WorkflowRunStatus::Failed);
     assert_eq!(WorkflowRunStatus::from(Status::Cancelled), WorkflowRunStatus::Cancelled);
 
+    assert_eq!(
+        <WorkflowRunStatus as laravel::Enum>::VARIANTS,
+        &[
+            WorkflowRunStatus::Pending,
+            WorkflowRunStatus::Running,
+            WorkflowRunStatus::Waiting,
+            WorkflowRunStatus::Completed,
+            WorkflowRunStatus::Failed,
+            WorkflowRunStatus::Cancelled,
+            WorkflowRunStatus::Unknown,
+        ]
+    );
+    for &variant in <WorkflowRunStatus as laravel::Enum>::VARIANTS {
+        let json = serde_json::to_string(&variant)?;
+        assert_eq!(json, format!("\"{}\"", variant.as_str()));
+        let decoded: WorkflowRunStatus = serde_json::from_str(&json)?;
+        assert_eq!(decoded, variant);
+    }
+
     assert!(!WorkflowRunStatus::Waiting.is_terminal());
     assert!(WorkflowRunStatus::Completed.is_terminal());
     assert!(WorkflowRunStatus::Cancelled.is_terminal());
@@ -1054,6 +1073,24 @@ async fn workflow_step_sleep_wait_resume_and_cancel_via_compat_controller(
     )
     .await?;
     assert!(!after_cancel);
+
+    // 3. Verify `WorkflowController::list_runs` and non-failed `WorkflowController::retry`.
+    let completed_runs = WorkflowController::list_runs(
+        app::compat::workflow::WorkflowRunFilter::new()
+            .workflow("smoke.editorial_approval")
+            .status(WorkflowRunStatus::Completed)
+            .limit(10),
+    )
+    .await?;
+    assert!(
+        completed_runs.iter().any(|item| item.id == run.id().to_string()),
+        "expected completed run in WorkflowController::list_runs: {completed_runs:#?}"
+    );
+    assert!(
+        !WorkflowController::retry(run.id()).await?,
+        "completed run must not be retried"
+    );
+    assert_eq!(WorkflowController::retry_by_id_str("malformed-id").await?, None);
 
     Ok(())
 }

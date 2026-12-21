@@ -24,7 +24,6 @@ import {
     Tags,
     X,
 } from 'lucide-react';
-import { toast } from 'sonner';
 import { CommandPalette } from '@/components/studio/CommandPalette';
 import { StokeLogo, shouldUseStokeLogo } from '@/components/studio/StokeLogo';
 import {
@@ -38,6 +37,7 @@ import {
 import { Kbd } from '@/components/ui/kbd';
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { useFlashToasts } from '@/hooks/useFlashToasts';
 import { useHotkeys } from '@/hooks/useHotkeys';
 import { useTheme, type ThemePreference } from '@/hooks/useTheme';
 import { cn } from '@/lib/utils';
@@ -171,7 +171,7 @@ export function StudioLayout({
         name: 'Stoke',
         accentHex: '',
         cpPrefix: '/cp',
-        version: '0.1.0',
+        version: '0.2.0',
     };
     const cpPrefix = brand.cpPrefix || '/cp';
     const user = page.props.auth?.user ?? null;
@@ -222,50 +222,7 @@ export function StudioLayout({
 
     // Bridge both Inertia v3 top-level `page.flash` (`inertia.flash(...)`) and session-shared
     // `page.props.flash` into Sonner toasts once per unique payload.
-    const lastFlashRef = React.useRef<string>('');
-    React.useEffect(() => {
-        const nativeFlash = page.flash;
-        const propFlash = page.props.flash;
-        const merged = {
-            success: nativeFlash?.success ?? propFlash?.success ?? null,
-            error: nativeFlash?.error ?? propFlash?.error ?? null,
-            warning: nativeFlash?.warning ?? propFlash?.warning ?? null,
-            info: nativeFlash?.info ?? propFlash?.info ?? null,
-            toast: nativeFlash?.toast ?? propFlash?.toast ?? null,
-        };
-        if (
-            !merged.success &&
-            !merged.error &&
-            !merged.warning &&
-            !merged.info &&
-            !merged.toast
-        ) {
-            return;
-        }
-        const signature = JSON.stringify(merged);
-        if (signature === lastFlashRef.current) return;
-        lastFlashRef.current = signature;
-
-        if (merged.toast?.title) {
-            const opts = merged.toast.description
-                ? { description: merged.toast.description }
-                : undefined;
-            if (merged.toast.variant === 'error') {
-                toast.error(merged.toast.title, opts);
-            } else if (merged.toast.variant === 'warning') {
-                toast.warning(merged.toast.title, opts);
-            } else if (merged.toast.variant === 'success') {
-                toast.success(merged.toast.title, opts);
-            } else {
-                toast(merged.toast.title, opts);
-            }
-            return;
-        }
-        if (merged.success) toast.success(merged.success);
-        if (merged.error) toast.error(merged.error);
-        if (merged.warning) toast.warning(merged.warning);
-        if (merged.info) toast(merged.info);
-    }, [page.flash, page.props.flash]);
+    useFlashToasts(page.flash, page.props.flash);
 
     const firstCollectionUrl =
         nav.collections.length > 0
@@ -373,7 +330,7 @@ export function StudioLayout({
 
     const brandInitial = brand.name.trim().charAt(0).toUpperCase() || 'S';
     const useStokeLogo = shouldUseStokeLogo(brand);
-    const version = brand.version ?? '0.1.0';
+    const version = brand.version ?? '0.2.0';
     const currentTitle = breadcrumbs[breadcrumbs.length - 1]?.label ?? 'Home';
 
     const handleSwitchSite = (site: SharedSite): void => {

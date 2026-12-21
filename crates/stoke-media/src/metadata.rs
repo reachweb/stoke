@@ -255,7 +255,7 @@ pub fn is_sidecar_path(rel_path: &str) -> bool {
 /// Validates and normalizes an asset-relative POSIX path, rejecting `.meta` segments,
 /// traversal, leading/trailing slashes, backslashes, Windows prefixes, control chars,
 /// and reserved temporary file prefixes.
-pub(crate) fn normalize_asset_rel_path(raw: &str) -> Result<String, MediaError> {
+pub fn normalize_asset_rel_path(raw: &str) -> Result<String, MediaError> {
     if raw.is_empty() {
         return Err(MediaError::InvalidPath("asset path must not be empty".to_owned()));
     }

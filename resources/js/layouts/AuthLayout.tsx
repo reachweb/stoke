@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import { usePage } from '@inertiajs/react';
 import { StokeLogo, shouldUseStokeLogo } from '@/components/studio/StokeLogo';
+import { useFlashToasts } from '@/hooks/useFlashToasts';
 import type { SharedPageProps } from '@/types/inertia';
 
 export interface AuthLayoutProps {
@@ -32,11 +33,12 @@ export function AuthLayout({
     children,
 }: AuthLayoutProps) {
     const page = usePage<SharedPageProps>();
+    useFlashToasts(page.flash, page.props.flash);
     const brand = page.props.brand ?? {
         name: 'Stoke',
         accentHex: '',
         cpPrefix: '/cp',
-        version: '0.1.0',
+        version: '0.2.0',
     };
     const activeSite = page.props.activeSite;
 
@@ -54,7 +56,7 @@ export function AuthLayout({
             .padEnd(1, 'S');
     const brandInitial = brand.name.trim().charAt(0).toUpperCase() || 'S';
     const useStokeLogo = shouldUseStokeLogo(brand);
-    const version = brand.version ?? '0.1.0';
+    const version = brand.version ?? '0.2.0';
 
     if (variant === 'setup') {
         return (

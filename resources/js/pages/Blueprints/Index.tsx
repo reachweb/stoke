@@ -25,7 +25,7 @@ import {
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { StudioLayout } from '@/layouts/StudioLayout';
-import { buildJsonHeaders } from '@/lib/csrf';
+import { buildJsonHeaders, cpFetch } from '@/lib/csrf';
 import { cn } from '@/lib/utils';
 import type { SharedPageProps } from '@/types/inertia';
 import type { BlueprintsIndexPayload } from '@/types/schemaBuilder';
@@ -146,7 +146,7 @@ export default function BlueprintsIndexPage() {
         setCreating(true);
         setCreateError(null);
         try {
-            const resp = await fetch(props.createUrl, {
+            const resp = await cpFetch(props.createUrl, {
                 method: 'POST',
                 credentials: 'same-origin',
                 headers: buildJsonHeaders(),

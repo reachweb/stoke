@@ -225,6 +225,17 @@ pub enum StoreEvent {
     },
 }
 
+/// Internal result of preparing and validating an [`UpsertEntryInput`] against a graph snapshot.
+struct PreparedEntryCandidate {
+    existing: Option<Arc<Entry>>,
+    blueprint_opt: Option<Arc<Blueprint>>,
+    candidate_entry: Entry,
+    write_path: PathBuf,
+    final_rel_path: PathBuf,
+    canonical_rel: String,
+    blocking_errors: Vec<ValidationDiagnostic>,
+}
+
 /// Input payload for [`ContentStore::upsert_entry`].
 #[derive(Debug, Clone)]
 pub struct UpsertEntryInput {
@@ -416,22 +427,41 @@ impl EchoSuppressionRing {
     }
 }
 
+/// Synchronous observer callback invoked on the mutating task/thread immediately after
+/// [`ContentStore`] swaps a new [`ContentGraph`] snapshot into its `ArcSwap`.
+///
+/// Hooks must be non-blocking and must not acquire `ContentStore`'s internal write lock.
+pub type StoreEventHook = Arc<dyn Fn(&StoreEvent, &ContentGraph) + Send + Sync>;
+
 /// Thread-safe handle to the in-memory [`ContentGraph`] and serialized atomic flat-file writer.
 ///
 /// - **Reads (`load`, `config`):** Completely lock-free via `ArcSwap`.
 /// - **Writes (`upsert_entry`, `delete_entry`, `save_*`, `reload_*`):** Serialized by an async
 ///   `tokio::sync::Mutex<()>`, validated before touching disk, persisted atomically via
-///   [`atomic_write_string`], published via atomic `ArcSwap::store`, and announced over a
-///   `tokio::sync::broadcast` channel.
-#[derive(Debug)]
+///   [`atomic_write_string`], published via atomic `ArcSwap::store`, and announced to synchronous
+///   event hooks plus a `tokio::sync::broadcast` channel.
 pub struct ContentStore {
     root: PathBuf,
     config: ArcSwap<StokeConfig>,
     graph: ArcSwap<ContentGraph>,
     write_lock: AsyncMutex<()>,
     events: broadcast::Sender<StoreEvent>,
+    event_hooks: std::sync::RwLock<Vec<StoreEventHook>>,
     echo_ring: std::sync::Mutex<EchoSuppressionRing>,
     has_disk_config: AtomicBool,
+}
+
+impl std::fmt::Debug for ContentStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContentStore")
+            .field("root", &self.root)
+            .field("generation", &self.graph.load().generation)
+            .field(
+                "event_hooks",
+                &self.event_hooks.read().map(|h| h.len()).unwrap_or(0),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 impl ContentStore {
@@ -450,6 +480,7 @@ impl ContentStore {
             graph: ArcSwap::from_pointee(graph),
             write_lock: AsyncMutex::new(()),
             events,
+            event_hooks: std::sync::RwLock::new(Vec::new()),
             echo_ring: std::sync::Mutex::new(EchoSuppressionRing::default()),
             has_disk_config: AtomicBool::new(has_disk_cfg),
         })
@@ -471,6 +502,7 @@ impl ContentStore {
             graph: ArcSwap::from_pointee(graph),
             write_lock: AsyncMutex::new(()),
             events,
+            event_hooks: std::sync::RwLock::new(Vec::new()),
             echo_ring: std::sync::Mutex::new(EchoSuppressionRing::default()),
             has_disk_config: AtomicBool::new(has_disk_cfg),
         })
@@ -511,6 +543,28 @@ impl ContentStore {
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<StoreEvent> {
         self.events.subscribe()
+    }
+
+    /// Registers a synchronous [`StoreEventHook`] invoked on the mutating caller's task/thread
+    /// immediately after each [`ContentGraph`] swap and before broadcast fan-out.
+    pub fn register_event_hook(&self, hook: StoreEventHook) {
+        if let Ok(mut hooks) = self.event_hooks.write() {
+            hooks.push(hook);
+        }
+    }
+
+    fn publish_graph_and_emit(&self, next: ContentGraph, event: StoreEvent) {
+        let next_arc = Arc::new(next);
+        self.graph.store(Arc::clone(&next_arc));
+        let hooks: Vec<StoreEventHook> = self
+            .event_hooks
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        for hook in hooks {
+            hook(&event, next_arc.as_ref());
+        }
+        let _ = self.events.send(event);
     }
 
     /// Records a self-initiated write in the echo-suppression ring.
@@ -575,16 +629,26 @@ impl ContentStore {
     // Serialized Atomic Write APIs
     // =========================================================================
 
-    /// Creates or updates a flat-file content entry atomically.
+    /// Validates a candidate entry mutation purely in memory against the current [`ContentGraph`]
+    /// snapshot without acquiring `write_lock`, writing to disk, or mutating any indexes.
     ///
-    /// Performs optimistic locking (`expected_etag`), Tier-2 Blueprint coercion, full runtime +
-    /// referential + lineage + URI-collision validation BEFORE touching disk, writes atomically
-    /// with deterministic frontmatter ordering, cleans up the previous file on slug/date rename,
-    /// swaps the immutable [`ContentGraph`] snapshot, and emits [`StoreEvent::EntryUpserted`].
-    pub async fn upsert_entry(&self, input: UpsertEntryInput) -> Result<Arc<Entry>, StoreError> {
-        let _guard = self.write_lock.lock().await;
+    /// Shares the same candidate preparation and validation pipeline as [`Self::upsert_entry`]
+    /// while collecting all field diagnostics in one pass for Laravel Precognition live validation.
+    pub fn validate_entry_input(
+        &self,
+        input: &UpsertEntryInput,
+    ) -> Result<Vec<ValidationDiagnostic>, StoreError> {
         let current = self.graph.load_full();
+        let prepared = self.prepare_entry_candidate(&current, input, true)?;
+        Ok(prepared.blocking_errors)
+    }
 
+    fn prepare_entry_candidate(
+        &self,
+        current: &Arc<ContentGraph>,
+        input: &UpsertEntryInput,
+        collect_all_errors: bool,
+    ) -> Result<PreparedEntryCandidate, StoreError> {
         let collection_cfg =
             current
                 .collections
@@ -594,32 +658,13 @@ impl ContentStore {
                     id: input.collection.clone(),
                 })?;
 
-        validate_safe_slug(&input.slug)?;
-
         let existing = input
             .id
             .as_deref()
-            .and_then(|id| current.entries_by_id.get(id));
+            .and_then(|id| current.entries_by_id.get(id))
+            .cloned();
 
-        // 1. Optimistic concurrency check against live on-disk bytes (closes both stale-memory
-        //    stdio sessions and pre-watcher-debounce races over HTTP).
-        if let Some(expected) = input.expected_etag.as_deref() {
-            match existing {
-                Some(prev) => {
-                    let prev_rel = posix_path(&prev.source_path);
-                    let prev_safe = SafePath::resolve(&self.root, &prev_rel)?;
-                    verify_file_etag(prev_safe.as_path(), Some(expected)).await?;
-                }
-                None => {
-                    return Err(StoreError::EtagMismatch {
-                        expected: expected.to_owned(),
-                        actual: None,
-                    });
-                }
-            }
-        }
-
-        if let Some(prev) = existing
+        if let Some(ref prev) = existing
             && prev.collection != input.collection
         {
             return Err(StoreError::InvalidInput {
@@ -630,23 +675,23 @@ impl ContentStore {
             });
         }
 
-        let entry_id = match input.id {
+        let entry_id = match input.id.as_deref() {
             Some(id) => {
                 if id.trim().is_empty() {
                     return Err(StoreError::InvalidInput {
                         message: "entry id must not be empty".to_owned(),
                     });
                 }
-                id
+                id.to_owned()
             }
-            None => ulid::Ulid::new().to_string(),
+            None => ulid::Ulid::generate().to_string(),
         };
 
         let default_site = default_site_handle(&current.config);
         let site = input
             .site
             .clone()
-            .or_else(|| existing.map(|e| e.site.clone()))
+            .or_else(|| existing.as_ref().map(|e| e.site.clone()))
             .unwrap_or_else(|| {
                 infer_root_fallback_site(&current.config, Some(collection_cfg), &default_site)
             });
@@ -666,7 +711,7 @@ impl ContentStore {
             });
         }
 
-        if let Some(prev) = existing
+        if let Some(ref prev) = existing
             && prev.site != site
         {
             return Err(StoreError::InvalidInput {
@@ -680,7 +725,7 @@ impl ContentStore {
         let blueprint_key = input
             .blueprint
             .clone()
-            .or_else(|| existing.map(|e| e.blueprint.clone()))
+            .or_else(|| existing.as_ref().map(|e| e.blueprint.clone()))
             .or_else(|| collection_cfg.default_blueprint.clone())
             .unwrap_or_else(|| {
                 format!(
@@ -691,15 +736,55 @@ impl ContentStore {
 
         let normalized_body = normalize_body_for_storage(input.body_markdown.as_deref());
 
-        // 2. Compute target file path (handling dated prefix, multi-site subfolder, and extension).
+        let mut all_diagnostics = Vec::new();
+        let slug_valid = if !collect_all_errors {
+            validate_safe_slug(&input.slug)?;
+            true
+        } else if input.slug.trim().is_empty() {
+            all_diagnostics.push(ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                category: DiagnosticCategory::Schema,
+                file: format!("content/collections/{}/", collection_cfg.handle),
+                field_path: Some("meta.slug".to_owned()),
+                rule: "required".to_owned(),
+                expected: "Non-empty URL-safe slug".to_owned(),
+                actual: String::new(),
+                message: "Slug is required.".to_owned(),
+                fix_hint: "Enter a lowercase URL-safe slug.".to_owned(),
+            });
+            false
+        } else if let Err(err) = validate_safe_slug(&input.slug) {
+            all_diagnostics.push(ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                category: DiagnosticCategory::Schema,
+                file: format!("content/collections/{}/", collection_cfg.handle),
+                field_path: Some("meta.slug".to_owned()),
+                rule: "slug".to_owned(),
+                expected: "URL-safe slug without path separators".to_owned(),
+                actual: truncate_actual(&input.slug),
+                message: err.to_string(),
+                fix_hint: "Use lowercase letters, digits, hyphens, or underscores.".to_owned(),
+            });
+            false
+        } else {
+            true
+        };
+
+        let effective_slug = if slug_valid {
+            input.slug.as_str()
+        } else {
+            "_precognition_placeholder"
+        };
+
+        // Compute target file path (handling dated prefix, multi-site subfolder, and extension).
         let target_rel_path = compute_entry_rel_path(
             collection_cfg,
             &current.config,
             &site,
             &default_site,
-            &input.slug,
+            effective_slug,
             input.published_at,
-            existing.map(Arc::as_ref),
+            existing.as_deref(),
             normalized_body.is_some(),
         );
         let safe_target = SafePath::resolve(&self.root, &target_rel_path)?;
@@ -733,19 +818,44 @@ impl ContentStore {
 
         // Reject accidental overwrite of a DIFFERENT entry's source file (case-insensitive to
         // prevent clobbering across macOS APFS / Windows NTFS).
-        if let Some(conflict) = current.entries_by_id.values().find(|e| {
-            e.id != entry_id && posix_path(&e.source_path).eq_ignore_ascii_case(&canonical_rel)
-        }) {
-            return Err(StoreError::AlreadyExists {
-                kind: "entry_path",
-                id: format!("{canonical_rel} (owned by '{}')", conflict.id),
+        let mut slug_collision_recorded = false;
+        if slug_valid
+            && let Some(conflict) = current.entries_by_id.values().find(|e| {
+                e.id != entry_id && posix_path(&e.source_path).eq_ignore_ascii_case(&canonical_rel)
+            })
+        {
+            if !collect_all_errors {
+                return Err(StoreError::AlreadyExists {
+                    kind: "entry_path",
+                    id: format!("{canonical_rel} (owned by '{}')", conflict.id),
+                });
+            }
+            slug_collision_recorded = true;
+            all_diagnostics.push(ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                category: DiagnosticCategory::Reference,
+                file: canonical_rel.clone(),
+                field_path: Some("meta.slug".to_owned()),
+                rule: "duplicate_uri".to_owned(),
+                expected: format!("Unique slug in collection '{}'", collection_cfg.handle),
+                actual: truncate_actual(&input.slug),
+                message: format!(
+                    "Entry path '{canonical_rel}' collides with existing entry '{}'.",
+                    conflict.id
+                ),
+                fix_hint: format!(
+                    "Choose a different slug so it does not collide with '{}'.",
+                    conflict.id
+                ),
             });
         }
 
-        // 3. Coerce data against resolved Blueprint (if registered).
-        let blueprint_opt =
-            current.resolve_collection_blueprint(&blueprint_key, &collection_cfg.handle);
-        let mut coerced_data = if let Some(bp) = blueprint_opt {
+        // Coerce data against resolved Blueprint (if registered).
+        let blueprint_opt = current
+            .resolve_collection_blueprint(&blueprint_key, &collection_cfg.handle)
+            .cloned();
+        let mut coerced_error_paths: HashSet<String> = HashSet::new();
+        let mut coerced_data = if let Some(ref bp) = blueprint_opt {
             let mut raw_json = field_map_to_json_map(&input.data)
                 .map_err(|msg| StoreError::InvalidInput { message: msg })?;
 
@@ -763,11 +873,19 @@ impl ContentStore {
                 input.coercion_options,
             );
             if !coercion_errs.is_empty() {
-                let diagnostics = coercion_errs
+                let diagnostics: Vec<ValidationDiagnostic> = coercion_errs
                     .iter()
                     .map(|err| ValidationDiagnostic::from_coercion_error(&canonical_rel, err))
                     .collect();
-                return Err(StoreError::ValidationFailed { diagnostics });
+                if !collect_all_errors {
+                    return Err(StoreError::ValidationFailed { diagnostics });
+                }
+                for diag in diagnostics {
+                    if let Some(ref fp) = diag.field_path {
+                        coerced_error_paths.insert(fp.clone());
+                    }
+                    all_diagnostics.push(diag);
+                }
             }
 
             // Per R1.1 §1.3, strip local overrides on non-localizable fields when saving a
@@ -793,32 +911,29 @@ impl ContentStore {
             coerced_data.insert("slug".to_owned(), FieldValue::String(input.slug.clone()));
         }
 
-        let updated_at_mem = input.updated_at.unwrap_or_else(Utc::now);
-
         let candidate_entry = Entry {
             id: entry_id.clone(),
             collection: collection_cfg.handle.clone(),
-            blueprint: blueprint_key.clone(),
+            blueprint: blueprint_key,
             site: site.clone(),
             origin_id: input.origin_id.clone(),
             slug: input.slug.clone(),
             uri: None,
             status: input.status,
             published_at: input.published_at,
-            updated_at: updated_at_mem,
+            updated_at: input.updated_at.unwrap_or_else(Utc::now),
             updated_by: input.updated_by.clone(),
-            data: coerced_data.clone(),
+            data: coerced_data,
             body_markdown: normalized_body,
             source_path: final_rel_path.clone(),
             content_hash: String::new(),
         };
 
-        // 4. Validate lineage, Blueprint rules, referential integrity, and URI collisions BEFORE disk write.
-        let mut all_diagnostics = Vec::new();
+        // Validate lineage, Blueprint rules, referential integrity, and URI collisions BEFORE disk write.
         let lineage_has_errors =
             current.validate_entry_lineage(&candidate_entry, &mut all_diagnostics);
 
-        if let Some(bp) = blueprint_opt {
+        if let Some(ref bp) = blueprint_opt {
             let ctx = ValidationContext::new(&current.fieldsets, &current.blocks)
                 .with_file(&canonical_rel)
                 .with_site(&site)
@@ -826,21 +941,30 @@ impl ContentStore {
                 .with_entry_id(&entry_id)
                 .with_referential(current.as_ref());
 
-            if candidate_entry.origin_id.is_some() && !lineage_has_errors {
+            let bp_diagnostics = if candidate_entry.origin_id.is_some() && !lineage_has_errors {
                 let effective = current.build_effective_data_for_validation(&candidate_entry, bp);
-                all_diagnostics
-                    .extend(current.validate_entry_data_against_blueprint(bp, &effective, &ctx));
+                current.validate_entry_data_against_blueprint(bp, &effective, &ctx)
             } else {
-                all_diagnostics.extend(current.validate_entry_data_against_blueprint(
-                    bp,
-                    &candidate_entry.data,
-                    &ctx,
-                ));
+                current.validate_entry_data_against_blueprint(bp, &candidate_entry.data, &ctx)
+            };
+
+            // Avoid emitting spurious secondary Blueprint errors (e.g. `required`) on fields that
+            // already emitted a coercion error in this pass.
+            for diag in bp_diagnostics {
+                let shadowed_by_coercion = diag
+                    .field_path
+                    .as_deref()
+                    .is_some_and(|fp| coerced_error_paths.contains(fp));
+                if !shadowed_by_coercion {
+                    all_diagnostics.push(diag);
+                }
             }
         }
 
         // Check URI collision against other entries in the same site.
-        if let Some(candidate_uri) = compute_candidate_entry_uri(&current, &candidate_entry)
+        if slug_valid
+            && !slug_collision_recorded
+            && let Some(candidate_uri) = compute_candidate_entry_uri(current, &candidate_entry)
             && let Some(existing_owner) = current
                 .entries_by_uri
                 .get(&(site.clone(), candidate_uri.clone()))
@@ -867,18 +991,84 @@ impl ContentStore {
             .into_iter()
             .filter(|d| d.severity == DiagnosticSeverity::Error)
             .collect();
-        if !blocking_errors.is_empty() {
+
+        if !collect_all_errors && !blocking_errors.is_empty() {
             return Err(StoreError::ValidationFailed {
                 diagnostics: blocking_errors,
             });
         }
 
+        Ok(PreparedEntryCandidate {
+            existing,
+            blueprint_opt,
+            candidate_entry,
+            write_path,
+            final_rel_path,
+            canonical_rel,
+            blocking_errors,
+        })
+    }
+
+    /// Creates or updates a flat-file content entry atomically.
+    ///
+    /// Performs optimistic locking (`expected_etag`), Tier-2 Blueprint coercion, full runtime +
+    /// referential + lineage + URI-collision validation BEFORE touching disk, writes atomically
+    /// with deterministic frontmatter ordering, cleans up the previous file on slug/date rename,
+    /// swaps the immutable [`ContentGraph`] snapshot, and emits [`StoreEvent::EntryUpserted`].
+    pub async fn upsert_entry(&self, input: UpsertEntryInput) -> Result<Arc<Entry>, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let current = self.graph.load_full();
+
+        if !current.collections.contains_key(&input.collection) {
+            return Err(StoreError::NotFound {
+                kind: "collection",
+                id: input.collection.clone(),
+            });
+        }
+
+        validate_safe_slug(&input.slug)?;
+
+        let existing_for_etag = input
+            .id
+            .as_deref()
+            .and_then(|id| current.entries_by_id.get(id));
+
+        // 1. Optimistic concurrency check against live on-disk bytes (closes both stale-memory
+        //    stdio sessions and pre-watcher-debounce races over HTTP).
+        if let Some(expected) = input.expected_etag.as_deref() {
+            match existing_for_etag {
+                Some(prev) => {
+                    let prev_rel = posix_path(&prev.source_path);
+                    let prev_safe = SafePath::resolve(&self.root, &prev_rel)?;
+                    verify_file_etag(prev_safe.as_path(), Some(expected)).await?;
+                }
+                None => {
+                    return Err(StoreError::EtagMismatch {
+                        expected: expected.to_owned(),
+                        actual: None,
+                    });
+                }
+            }
+        }
+
+        // 2–4. Prepare target path, coerce data, and validate lineage/Blueprint/URI collisions.
+        let PreparedEntryCandidate {
+            existing,
+            blueprint_opt,
+            candidate_entry,
+            write_path,
+            final_rel_path,
+            canonical_rel,
+            ..
+        } = self.prepare_entry_candidate(&current, &input, false)?;
+
         // 5. Serialize deterministically (ordered by SYSTEM_KEYS -> Blueprint fields -> unknown keys).
+        let entry_id = candidate_entry.id.clone();
         let is_yaml_entry = canonical_rel.ends_with(".yaml");
         let serialized = serialize_entry_document(
             &candidate_entry,
             input.updated_at,
-            blueprint_opt.map(Arc::as_ref),
+            blueprint_opt.as_deref(),
             &current,
             is_yaml_entry,
         )?;
@@ -964,13 +1154,15 @@ impl ContentStore {
                 .expect("inserted entry must exist after rebuild"),
         );
 
-        self.graph.store(Arc::new(next));
-        let _ = self.events.send(StoreEvent::EntryUpserted {
-            entry_id,
-            collection: stored_entry.collection.clone(),
-            site: stored_entry.site.clone(),
-            generation: new_generation,
-        });
+        self.publish_graph_and_emit(
+            next,
+            StoreEvent::EntryUpserted {
+                entry_id,
+                collection: stored_entry.collection.clone(),
+                site: stored_entry.site.clone(),
+                generation: new_generation,
+            },
+        );
 
         Ok(stored_entry)
     }
@@ -1010,13 +1202,15 @@ impl ContentStore {
         next.generation = current.generation + 1;
         let new_generation = next.generation;
 
-        self.graph.store(Arc::new(next));
-        let _ = self.events.send(StoreEvent::EntryDeleted {
-            entry_id: deleted.id.clone(),
-            collection: deleted.collection.clone(),
-            site: deleted.site.clone(),
-            generation: new_generation,
-        });
+        self.publish_graph_and_emit(
+            next,
+            StoreEvent::EntryDeleted {
+                entry_id: deleted.id.clone(),
+                collection: deleted.collection.clone(),
+                site: deleted.site.clone(),
+                generation: new_generation,
+            },
+        );
 
         Ok(deleted)
     }
@@ -1081,11 +1275,13 @@ impl ContentStore {
         next.generation = current.generation + 1;
         let new_generation = next.generation;
 
-        self.graph.store(Arc::new(next));
-        let _ = self.events.send(StoreEvent::BlueprintSaved {
-            key,
-            generation: new_generation,
-        });
+        self.publish_graph_and_emit(
+            next,
+            StoreEvent::BlueprintSaved {
+                key,
+                generation: new_generation,
+            },
+        );
 
         Ok(bp_arc)
     }
@@ -1156,11 +1352,13 @@ impl ContentStore {
         next.generation = current.generation + 1;
         let new_generation = next.generation;
 
-        self.graph.store(Arc::new(next));
-        let _ = self.events.send(StoreEvent::BlueprintSaved {
-            key,
-            generation: new_generation,
-        });
+        self.publish_graph_and_emit(
+            next,
+            StoreEvent::BlueprintSaved {
+                key,
+                generation: new_generation,
+            },
+        );
 
         Ok(fs_arc)
     }
@@ -1199,11 +1397,13 @@ impl ContentStore {
         next.generation = current.generation + 1;
         let new_generation = next.generation;
 
-        self.graph.store(Arc::new(next));
-        let _ = self.events.send(StoreEvent::CollectionSaved {
-            handle,
-            generation: new_generation,
-        });
+        self.publish_graph_and_emit(
+            next,
+            StoreEvent::CollectionSaved {
+                handle,
+                generation: new_generation,
+            },
+        );
 
         Ok(cfg_arc)
     }
@@ -1298,12 +1498,14 @@ impl ContentStore {
         next.generation = current.generation + 1;
         let new_generation = next.generation;
 
-        self.graph.store(Arc::new(next));
-        let _ = self.events.send(StoreEvent::GlobalSaved {
-            handle: global_arc.handle.clone(),
-            site: global_arc.site.clone(),
-            generation: new_generation,
-        });
+        self.publish_graph_and_emit(
+            next,
+            StoreEvent::GlobalSaved {
+                handle: global_arc.handle.clone(),
+                site: global_arc.site.clone(),
+                generation: new_generation,
+            },
+        );
 
         Ok(global_arc)
     }
@@ -1373,12 +1575,14 @@ impl ContentStore {
         next.generation = current.generation + 1;
         let new_generation = next.generation;
 
-        self.graph.store(Arc::new(next));
-        let _ = self.events.send(StoreEvent::NavigationSaved {
-            handle: nav_arc.handle.clone(),
-            site: nav_arc.site.clone(),
-            generation: new_generation,
-        });
+        self.publish_graph_and_emit(
+            next,
+            StoreEvent::NavigationSaved {
+                handle: nav_arc.handle.clone(),
+                site: nav_arc.site.clone(),
+                generation: new_generation,
+            },
+        );
 
         Ok(nav_arc)
     }
@@ -1455,12 +1659,14 @@ impl ContentStore {
         next.generation = current.generation + 1;
         let new_generation = next.generation;
 
-        self.graph.store(Arc::new(next));
-        let _ = self.events.send(StoreEvent::TreeSaved {
-            collection: tree_arc.collection.clone(),
-            site: tree_arc.site.clone(),
-            generation: new_generation,
-        });
+        self.publish_graph_and_emit(
+            next,
+            StoreEvent::TreeSaved {
+                collection: tree_arc.collection.clone(),
+                site: tree_arc.site.clone(),
+                generation: new_generation,
+            },
+        );
 
         Ok(tree_arc)
     }
@@ -1550,14 +1756,13 @@ impl ContentStore {
             next.generation = current.generation + 1;
             let generation = next.generation;
 
-            self.graph.store(Arc::new(next));
             let event = StoreEvent::EntryUpserted {
                 entry_id,
                 collection,
                 site,
                 generation,
             };
-            let _ = self.events.send(event.clone());
+            self.publish_graph_and_emit(next, event.clone());
             Ok(Some(event))
         } else {
             let matching = current
@@ -1588,14 +1793,13 @@ impl ContentStore {
             next.generation = current.generation + 1;
             let generation = next.generation;
 
-            self.graph.store(Arc::new(next));
             let event = StoreEvent::EntryDeleted {
                 entry_id: removed.id.clone(),
                 collection: removed.collection.clone(),
                 site: removed.site.clone(),
                 generation,
             };
-            let _ = self.events.send(event.clone());
+            self.publish_graph_and_emit(next, event.clone());
             Ok(Some(event))
         }
     }
@@ -1628,8 +1832,7 @@ impl ContentStore {
         self.has_disk_config
             .store(next_has_disk_config, Ordering::Release);
         self.config.store(Arc::new(next_config));
-        self.graph.store(Arc::new(next));
-        let _ = self.events.send(StoreEvent::GraphReloaded { generation });
+        self.publish_graph_and_emit(next, StoreEvent::GraphReloaded { generation });
         Ok(generation)
     }
 
@@ -2373,7 +2576,7 @@ fn ensure_case_rename_on_disk(old_abs: &Path, desired_abs: &Path) -> Result<(), 
             ),
         });
     };
-    let tmp = parent.join(format!(".tmp.case.{}", ulid::Ulid::new()));
+    let tmp = parent.join(format!(".tmp.case.{}", ulid::Ulid::generate()));
     std::fs::rename(old_abs, &tmp).map_err(|source| StoreError::Io {
         path: old_abs.to_path_buf(),
         source,

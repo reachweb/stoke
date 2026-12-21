@@ -1053,7 +1053,7 @@ fn coerce_replicator(
                 let item_path = format!("{field_path}[{idx}]");
                 let id = if block.id.trim().is_empty() {
                     if options.generate_missing_block_ids {
-                        ulid::Ulid::new().to_string()
+                        ulid::Ulid::generate().to_string()
                     } else {
                         errors.push(missing_block_id_error(&item_path));
                         block.id
@@ -1155,7 +1155,7 @@ fn coerce_replicator(
                     Some(FieldValue::String(s)) if !s.trim().is_empty() => Some(s),
                     Some(FieldValue::String(_)) | Some(FieldValue::Null) | None => {
                         if options.generate_missing_block_ids {
-                            Some(ulid::Ulid::new().to_string())
+                            Some(ulid::Ulid::generate().to_string())
                         } else {
                             errors.push(missing_block_id_error(&item_path));
                             None
@@ -1255,7 +1255,7 @@ fn coerce_aesop(
                     } => {
                         let id = if id.trim().is_empty() {
                             if options.generate_missing_block_ids {
-                                ulid::Ulid::new().to_string()
+                                ulid::Ulid::generate().to_string()
                             } else {
                                 errors.push(missing_block_id_error(&item_path));
                                 id
@@ -1436,7 +1436,7 @@ fn coerce_aesop(
                             Some(FieldValue::String(s)) if !s.trim().is_empty() => Some(s),
                             Some(FieldValue::String(_)) | Some(FieldValue::Null) | None => {
                                 if options.generate_missing_block_ids {
-                                    Some(ulid::Ulid::new().to_string())
+                                    Some(ulid::Ulid::generate().to_string())
                                 } else {
                                     errors.push(missing_block_id_error(&item_path));
                                     None
@@ -2580,7 +2580,7 @@ actual_float: 1.5
                     link.insert("kind".into(), FieldValue::String("url".into()));
                     link.insert(
                         "url".into(),
-                        FieldValue::String("https://stoke.dev".into()),
+                        FieldValue::String("https://stoke.rs".into()),
                     );
                     link.insert("label".into(), FieldValue::String("Homepage".into()));
                     link.insert("new_tab".into(), FieldValue::Bool(true));
@@ -2591,7 +2591,7 @@ actual_float: 1.5
         ]);
         assert_eq!(
             rich_aesop.as_plain_text(),
-            "Line 1 Line 2 unbelievable Stoke Logo CMS https://stoke.dev Homepage"
+            "Line 1 Line 2 unbelievable Stoke Logo CMS https://stoke.rs Homepage"
         );
 
         // Plain Markdown convenience conversion when enabled.
@@ -2743,11 +2743,11 @@ actual_float: 1.5
         // Link maps skip structural `kind` for url/entry/email, but keep non-link `kind`.
         let mut email_link = IndexMap::new();
         email_link.insert("kind".into(), FieldValue::String("email".into()));
-        email_link.insert("email".into(), FieldValue::String("hi@stoke.dev".into()));
+        email_link.insert("email".into(), FieldValue::String("hi@stoke.rs".into()));
         email_link.insert("label".into(), FieldValue::String("Contact".into()));
         assert_eq!(
             FieldValue::Map(email_link).as_plain_text(),
-            "hi@stoke.dev Contact"
+            "hi@stoke.rs Contact"
         );
 
         let mut custom_map = IndexMap::new();

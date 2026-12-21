@@ -287,10 +287,9 @@ async fn renders_homepage_entry_collection_archive_and_taxonomy_term_with_etag_3
 
     // 1a. Homepage `/` (even when client sends `X-Inertia: true`)
     let home = fixture.app.get("/").header("X-Inertia", "true").await;
-    home.assert_ok();
+    home.assert_ok()
+        .assert_see_text_in_order(&["Welcome to Stoke", "Fast flat-file publishing."]);
     assert_stateless_zero_js_headers_and_body(&home);
-    assert!(home.text().contains("<h1>Welcome to Stoke</h1>"));
-    assert!(home.text().contains("Fast flat-file publishing."));
     assert!(
         home.text().contains(r#"data-preview="false""#),
         "got home html:\n{}",
@@ -299,9 +298,10 @@ async fn renders_homepage_entry_collection_archive_and_taxonomy_term_with_etag_3
 
     // 1b. Published entry `/articles/hello-stoke`
     let entry = fixture.app.get("/articles/hello-stoke").await;
-    entry.assert_ok();
+    entry
+        .assert_ok()
+        .assert_see_text_in_order(&["Hello Stoke", "Published Rust CMS article."]);
     assert_stateless_zero_js_headers_and_body(&entry);
-    assert!(entry.text().contains("<h1>Hello Stoke</h1>"));
     assert!(entry.text().contains("<strong>Rust</strong>"));
     assert!(
         entry.header("x-robots-tag").is_none(),
@@ -390,29 +390,21 @@ async fn renders_homepage_entry_collection_archive_and_taxonomy_term_with_etag_3
 
     // 1c. Collection archive `/articles` (draft & future entries MUST be excluded)
     let archive = fixture.app.get("/articles").await;
-    archive.assert_ok();
+    archive
+        .assert_ok()
+        .assert_see_text_in_order(&["Articles", "Hello Stoke"])
+        .assert_dont_see_text("Secret Draft Post")
+        .assert_dont_see_text("Future Launch Announcement");
     assert_stateless_zero_js_headers_and_body(&archive);
-    let archive_html = archive.text();
-    assert!(archive_html.contains("<h1>Articles</h1>"));
-    assert!(archive_html.contains("Hello Stoke"));
-    assert!(
-        !archive_html.contains("Secret Draft Post"),
-        "public archive must not leak draft entries"
-    );
-    assert!(
-        !archive_html.contains("Future Launch Announcement"),
-        "public archive must not leak future-dated entries"
-    );
 
     // 1d. Taxonomy term archive `/tags/rust`
     let tag_page = fixture.app.get("/tags/rust").await;
-    tag_page.assert_ok();
+    tag_page
+        .assert_ok()
+        .assert_see_text("Tag: Rust | Tags")
+        .assert_see_text_in_order(&["Tag: Rust", "1", "Hello Stoke"]);
     assert_stateless_zero_js_headers_and_body(&tag_page);
-    let tag_html = tag_page.text();
-    assert!(tag_html.contains("<h1>Tag: Rust</h1>"));
-    assert!(tag_html.contains("Tag: Rust | Tags"));
-    assert!(tag_html.contains(r#"<p class="tax-count">1</p>"#));
-    assert!(tag_html.contains("Hello Stoke"));
+    assert!(tag_page.text().contains(r#"<p class="tax-count">1</p>"#));
 }
 
 // =============================================================================
@@ -429,19 +421,17 @@ async fn returns_404_with_custom_template_for_unknown_draft_and_future_entries()
         "/articles/future-launch",
     ] {
         let resp = fixture.app.get(path).await;
-        resp.assert_not_found();
+        resp.assert_not_found()
+            .assert_see_text_in_order(&["Custom Missing Page", &format!("Requested path: {path}")])
+            .assert_dont_see_text("Secret Draft Post")
+            .assert_dont_see_text("Future Launch");
         assert_stateless_zero_js_headers_and_body(&resp);
         assert_eq!(resp.header("x-robots-tag"), Some("noindex, nofollow"));
         assert_eq!(resp.header("cache-control"), Some("no-store"));
 
         let html = resp.text();
         assert!(html.contains("Custom 404 (404)"), "path {path}: {html}");
-        assert!(html.contains("<h1>Custom Missing Page</h1>"));
         assert!(html.contains(r#"data-noindex="true""#));
-        assert!(
-            !html.contains("Secret Draft Post") && !html.contains("Future Launch"),
-            "404 must never leak unpublished entry titles"
-        );
     }
 }
 
@@ -450,14 +440,15 @@ async fn returns_404_with_builtin_semantic_html_when_error_template_is_absent() 
     let fixture = PublicFixture::build(false);
 
     let resp = fixture.app.get("/articles/secret-draft").await;
-    resp.assert_not_found();
+    resp.assert_not_found()
+        .assert_see_text("404 Not Found")
+        .assert_dont_see_text("Secret Draft Post");
     assert_stateless_zero_js_headers_and_body(&resp);
     assert_eq!(resp.header("x-robots-tag"), Some("noindex, nofollow"));
     assert_eq!(resp.header("cache-control"), Some("no-store"));
 
     let html = resp.text();
     assert!(html.contains("<!doctype html>"));
-    assert!(html.contains("<h1>404 Not Found</h1>"));
     assert!(html.contains(r#"name="robots" content="noindex, nofollow""#));
 
     // `HEAD` on 404 returns 404 with headers and empty body.
@@ -846,11 +837,11 @@ async fn transient_preview_overlay_renders_unsaved_edits_without_touching_disk_o
 }
 
 // =============================================================================
-// 6. Non-GET/HEAD Methods -> 405 Method Not Allowed
+// 6. Non-GET/HEAD Fallback Methods -> 404, Static Public Files & API 404/405
 // =============================================================================
 
 #[tokio::test]
-async fn non_get_head_methods_return_405_with_allow_header() {
+async fn non_get_head_methods_on_public_fallback_return_404() {
     let fixture = PublicFixture::build(true);
 
     for resp in [
@@ -858,12 +849,74 @@ async fn non_get_head_methods_return_405_with_allow_header() {
         fixture.app.put("/articles/hello-stoke").await,
         fixture.app.delete("/articles/hello-stoke").await,
     ] {
-        resp.assert_status(405);
-        assert_eq!(resp.header("allow"), Some("GET, HEAD"));
-        assert_eq!(
-            resp.header("content-type"),
-            Some("text/plain; charset=utf-8")
-        );
-        assert_eq!(resp.header("x-content-type-options"), Some("nosniff"));
+        resp.assert_status(404);
     }
+}
+
+#[tokio::test]
+async fn public_static_files_still_serve_and_api_returns_json_404_and_405() {
+    let fixture = PublicFixture::build(true);
+    let root = fixture.dir.path();
+    write_fixture(root, "public/hello-static.txt", "stoke-static-asset-ok");
+    write_fixture(root, "public/assets/site.css", "body { color: #1b1b1f; }\n");
+
+    let app = app::app::configure_with_root(root)
+        .for_testing(root)
+        .with_env("APP_ENV", "testing")
+        .with_env("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+        .with_env("DB_CONNECTION", "sqlite")
+        .with_env("DATABASE_URL", "sqlite::memory:")
+        .with_env("SESSION_DRIVER", "cookie")
+        .with_env("CACHE_STORE", "memory")
+        .with_env("BROADCAST_CONNECTION", "discard")
+        .create();
+
+    // (a) Static files under `public/` continue to serve cleanly ahead of `public::resolve`.
+    let static_txt = app.get("/hello-static.txt").await;
+    static_txt.assert_ok();
+    assert_eq!(static_txt.text(), "stoke-static-asset-ok");
+
+    let static_css = app.get("/assets/site.css").await;
+    static_css.assert_ok();
+    assert!(static_css.text().contains("color: #1b1b1f"));
+
+    // Public CMS pages still resolve through `.fallback(public::resolve)`.
+    let article = app.get("/articles/hello-stoke").await;
+    article.assert_ok();
+    assert!(article.text().contains("Hello Stoke"));
+
+    // (b) Unknown `/api/*` paths return JSON `404` instead of falling through to public HTML 404.
+    let api_missing = app.get("/api/v1/does-not-exist").await;
+    api_missing.assert_status(404);
+    assert!(
+        api_missing
+            .header("content-type")
+            .is_some_and(|ct| ct.contains("application/json")),
+        "expected JSON content-type on unknown /api/* path, got: {:?}",
+        api_missing.header("content-type")
+    );
+    let missing_body: serde_json::Value = api_missing.json();
+    assert!(
+        missing_body.get("message").and_then(|v| v.as_str()).is_some(),
+        "expected JSON message payload, got: {missing_body}"
+    );
+
+    // (c) Wrong HTTP method on `/api/v1/content/*` returns JSON `405 Method Not Allowed`.
+    let api_wrong_method = app.post("/api/v1/content/collections/articles").await;
+    api_wrong_method.assert_status(405);
+    assert!(
+        api_wrong_method
+            .header("content-type")
+            .is_some_and(|ct| ct.contains("application/json")),
+        "expected JSON content-type on 405 /api/v1/content/*, got: {:?}",
+        api_wrong_method.header("content-type")
+    );
+    let wrong_method_body: serde_json::Value = api_wrong_method.json();
+    assert!(
+        wrong_method_body
+            .get("message")
+            .and_then(|v| v.as_str())
+            .is_some(),
+        "expected JSON message payload on 405, got: {wrong_method_body}"
+    );
 }

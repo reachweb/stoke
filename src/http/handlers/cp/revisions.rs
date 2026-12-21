@@ -14,8 +14,6 @@
 //! - `DELETE /cp/entries/{id}/autosave`                    — Discard caller's provisional draft scratchpad
 //! - `POST   /cp/entries/{id}/revisions/{rev_id}/restore`  — Restore revision content (preserving current status & publish date)
 
-use std::collections::HashMap;
-
 use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
 use laravel::auth::Authenticated;
@@ -393,35 +391,42 @@ pub async fn index(
         roles_allow_permission(&user, &roles, "entries.publish", Some(&entry.collection));
     let can_restore = can_edit && (entry.status != EntryStatus::Published || can_publish);
 
-    // Fetch chronological revisions so ordinal numbers (`Rev #1..#N`) are strictly monotonic.
-    let mut rows = Revision::query()
+    // Fetch only the newest `MAX_REVISIONS_RETURNED` rows with eager-loaded authors first, then
+    // compute the exact ordinal of the newest returned row (`id <= newest.id`) so revision numbers
+    // stay mathematically exact even if a concurrent save inserts a newer revision mid-request.
+    let rows = Revision::query()
         .filter(Revision::entry_id.eq(&entry.id))
         .filter(Revision::collection.eq(&entry.collection))
         .filter(Revision::site.eq(&entry.site))
+        .with(Revision::author)
+        .order_by(Revision::id.desc())
+        .limit(MAX_REVISIONS_RETURNED as u64)
         .get()
         .await?;
-    rows.sort_by_key(|rev| rev.id);
 
-    let total_snapshots = rows.len();
+    let total_snapshots = if let Some(newest) = rows.first() {
+        let newest_ordinal_u64 = Revision::query()
+            .filter(Revision::entry_id.eq(&entry.id))
+            .filter(Revision::collection.eq(&entry.collection))
+            .filter(Revision::site.eq(&entry.site))
+            .filter(Revision::id.le(newest.id))
+            .count()
+            .await?;
+        usize::try_from(newest_ordinal_u64)
+            .unwrap_or(rows.len())
+            .max(rows.len())
+    } else {
+        0
+    };
     let next_revision_number = total_snapshots + 1;
 
-    // Resolve author names in a compact map to avoid N+1 queries.
-    let mut author_cache: HashMap<i64, String> = HashMap::new();
-    for rev in &rows {
-        if let Some(aid) = rev.author_id
-            && !author_cache.contains_key(&aid)
-            && let Ok(Some(author)) = User::find(aid).await
-        {
-            author_cache.insert(aid, author.name);
-        }
-    }
-
     let now = Utc::now();
-    let mut projected: Vec<RevisionItemDto> = rows
+    // Rows are already ordered newest-first (`Rev #N` down to `Rev #(N - len + 1)`).
+    let projected: Vec<RevisionItemDto> = rows
         .iter()
         .enumerate()
         .map(|(idx, rev)| {
-            let number = idx + 1;
+            let number = total_snapshots.saturating_sub(idx);
             let parsed = parse_entry_snapshot(&rev.yaml_snapshot).ok();
             let created_dt = jiff_to_chrono(rev.created_at).unwrap_or(now);
 
@@ -436,8 +441,10 @@ pub async fn index(
                         .is_some_and(|m| m.to_ascii_lowercase().contains("mcp")));
 
             let author_name = rev
-                .author_id
-                .and_then(|aid| author_cache.get(&aid).cloned())
+                .author
+                .try_loaded()
+                .and_then(|u| u.as_ref())
+                .map(|u| u.name.clone())
                 .or(snapshot_updated_by)
                 .unwrap_or_else(|| {
                     if is_mcp {
@@ -489,12 +496,6 @@ pub async fn index(
         })
         .collect();
 
-    // Return newest-first (`Rev #N` down to `Rev #1`), bounded for UI responsiveness.
-    projected.reverse();
-    if projected.len() > MAX_REVISIONS_RETURNED {
-        projected.truncate(MAX_REVISIONS_RETURNED);
-    }
-
     let autosave = DraftAutosave::query()
         .filter(DraftAutosave::entry_id.eq(&entry.id))
         .filter(DraftAutosave::user_id.eq(user.id))
@@ -502,10 +503,10 @@ pub async fn index(
         .await?
         .and_then(|row| project_autosave_dto(&row, now));
 
-    let site_domain = state
-        .config
+    let live_config = state.content_store.config();
+    let site_domain = live_config
         .site(&entry.site)
-        .or_else(|| state.config.default_site())
+        .or_else(|| live_config.default_site())
         .map(extract_site_domain)
         .unwrap_or_else(|| "localhost".to_owned());
 
@@ -848,19 +849,23 @@ pub async fn restore(
             .unwrap_or_default()
     };
 
-    // Determine the chronological ordinal of the source revision (`Rev #N`) for audit & message copy.
-    let mut all_revs = Revision::query()
+    // Determine the chronological ordinal of the source revision (`Rev #N`) using lightweight
+    // SQL `COUNT(*)` queries instead of loading every historical YAML snapshot into memory.
+    let source_rev_count = Revision::query()
         .filter(Revision::entry_id.eq(&existing.id))
         .filter(Revision::collection.eq(&existing.collection))
         .filter(Revision::site.eq(&existing.site))
-        .get()
+        .filter(Revision::id.le(target_rev.id))
+        .count()
         .await?;
-    all_revs.sort_by_key(|r| r.id);
-    let source_rev_number = all_revs
-        .iter()
-        .position(|r| r.id == target_rev.id)
-        .map_or(1, |idx| idx + 1);
-    let new_rev_number = all_revs.len() + 1;
+    let total_rev_count = Revision::query()
+        .filter(Revision::entry_id.eq(&existing.id))
+        .filter(Revision::collection.eq(&existing.collection))
+        .filter(Revision::site.eq(&existing.site))
+        .count()
+        .await?;
+    let source_rev_number = usize::try_from(source_rev_count).unwrap_or(1).max(1);
+    let new_rev_number = usize::try_from(total_rev_count).unwrap_or(0) + 1;
 
     let parsed = parse_entry_snapshot(&target_rev.yaml_snapshot).map_err(|err| {
         to_invalid_input(

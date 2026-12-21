@@ -20,14 +20,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration as StdDuration;
 
 use app::http::handlers::public::sign_draft_preview_token;
-use app::http::middleware::html_cache::{
-    compute_cache_expiry, spawn_store_invalidation_listener,
-};
+use app::http::middleware::html_cache::{compute_cache_expiry, spawn_store_invalidation_listener};
+use app::models::WebhookDelivery;
 use app::routes;
 use app::services::webhooks::{
-    HEADER_WEBHOOK_DELIVERY, HEADER_WEBHOOK_EVENT, HEADER_WEBHOOK_SIGNATURE,
-    HEADER_WEBHOOK_TIMESTAMP, WebhookDispatcher, WebhookDispatcherConfig, WebhookEndpoint,
-    WebhookError, verify_webhook_signature,
+    DeliverDeployWebhookJob, DeliverWebhookJob, HEADER_WEBHOOK_DELIVERY, HEADER_WEBHOOK_EVENT,
+    HEADER_WEBHOOK_SIGNATURE, HEADER_WEBHOOK_TIMESTAMP, WebhookDeliveryRecorded, WebhookDispatched,
+    WebhookDispatcher, WebhookDispatcherConfig, WebhookEndpoint, WebhookError,
+    verify_webhook_signature,
 };
 use app::state::AppState;
 use chrono::{Duration, Utc};
@@ -279,11 +279,8 @@ tree:
         config.cache.enabled = cache_enabled;
         config.cache.ttl_seconds = 3600;
 
-        let state = AppState::from_config_with_signing_key(
-            root,
-            config,
-            Arc::from(TEST_SIGNING_KEY),
-        );
+        let state =
+            AppState::from_config_with_signing_key(root, config, Arc::from(TEST_SIGNING_KEY));
         let state_for_container = state.clone();
         let media_state = state.media_transform_state.clone();
 
@@ -371,7 +368,10 @@ async fn static_html_cache_hit_etag_304_invalidation_and_strict_bypass() {
     assert!(not_modified.text().is_empty());
 
     // 4. Query string bypasses cache completely (never serves stale HIT)
-    let with_query = fixture.app.get("/articles/hello-stoke?utm_source=test").await;
+    let with_query = fixture
+        .app
+        .get("/articles/hello-stoke?utm_source=test")
+        .await;
     with_query.assert_ok();
     with_query.assert_header("x-cache", "BYPASS");
 
@@ -569,7 +569,10 @@ async fn content_api_collections_single_entry_globals_navs_search_and_isolation(
     assert_eq!(tax_json["meta"]["total"], 2);
 
     // Unknown collection -> 404 JSON
-    let missing_col = fixture.app.get("/api/v1/content/collections/nonexistent").await;
+    let missing_col = fixture
+        .app
+        .get("/api/v1/content/collections/nonexistent")
+        .await;
     missing_col.assert_not_found();
     let missing_col_json: Value = missing_col.json();
     assert_eq!(missing_col_json["error"], "collection_not_found");
@@ -662,7 +665,10 @@ async fn content_api_collections_single_entry_globals_navs_search_and_isolation(
             "hidden_secret",
             "bp_secret_val",
         ] {
-            assert!(!body.contains(secret_val), "private global leaked '{secret_val}': {body}");
+            assert!(
+                !body.contains(secret_val),
+                "private global leaked '{secret_val}': {body}"
+            );
         }
     }
 
@@ -717,7 +723,10 @@ async fn content_api_collections_single_entry_globals_navs_search_and_isolation(
     let hit = &search_json["data"][0];
     assert_eq!(hit["id"], "art_hello");
     let snippet = hit["snippet"].as_str().expect("snippet string");
-    assert!(snippet.contains("<mark>"), "expected <mark> highlight: {snippet}");
+    assert!(
+        snippet.contains("<mark>"),
+        "expected <mark> highlight: {snippet}"
+    );
     assert!(
         !snippet.contains("<script>"),
         "XSS payload was not escaped in search snippet: {snippet}"
@@ -887,6 +896,7 @@ async fn webhook_dispatcher_enforces_ssrf_blocklist_on_all_cidrs() {
             enabled: true,
             timeout_ms: Some(1000),
             max_retries: Some(2),
+            coalesce_seconds: None,
         };
         let err = default_dispatcher
             .deliver_to_endpoint(&ep, "entry.published", &json!({ "entry_id": "e1" }))
@@ -916,6 +926,7 @@ async fn webhook_dispatcher_enforces_ssrf_blocklist_on_all_cidrs() {
             enabled: true,
             timeout_ms: Some(1000),
             max_retries: Some(0),
+            coalesce_seconds: None,
         };
         let err = loopback_dispatcher
             .deliver_to_endpoint(&ep, "entry.published", &json!({ "entry_id": "e1" }))
@@ -944,6 +955,7 @@ async fn webhook_dispatcher_delivers_signed_store_event_and_retries_503_with_bac
         enabled: true,
         timeout_ms: Some(3000),
         max_retries: Some(2),
+        coalesce_seconds: None,
     };
     let dispatcher = Arc::new(WebhookDispatcher::new(
         vec![endpoint],
@@ -1013,7 +1025,10 @@ async fn webhook_dispatcher_delivers_signed_store_event_and_retries_503_with_bac
     );
 
     let body_str = String::from_utf8(req.body.clone()).expect("utf8 body");
-    assert!(!body_str.contains("source_path"), "webhook leaked source_path: {body_str}");
+    assert!(
+        !body_str.contains("source_path"),
+        "webhook leaked source_path: {body_str}"
+    );
     let payload: Value = serde_json::from_str(&body_str).expect("valid json payload");
     assert_eq!(payload["event"], "entry.published");
     assert_eq!(payload["delivery_id"], delivery_id.as_str());
@@ -1033,6 +1048,7 @@ async fn webhook_dispatcher_delivers_signed_store_event_and_retries_503_with_bac
         enabled: true,
         timeout_ms: Some(3000),
         max_retries: Some(3),
+        coalesce_seconds: None,
     };
     let retry_dispatcher = WebhookDispatcher::new(
         vec![retry_ep.clone()],
@@ -1043,7 +1059,11 @@ async fn webhook_dispatcher_delivers_signed_store_event_and_retries_503_with_bac
 
     let started = std::time::Instant::now();
     let outcome = retry_dispatcher
-        .deliver_to_endpoint(&retry_ep, "entry.published", &json!({ "entry_id": "e_retry" }))
+        .deliver_to_endpoint(
+            &retry_ep,
+            "entry.published",
+            &json!({ "entry_id": "e_retry" }),
+        )
         .await
         .expect("delivery should succeed on 3rd attempt");
     let elapsed = started.elapsed();
@@ -1067,9 +1087,11 @@ async fn webhook_dispatcher_delivers_signed_store_event_and_retries_503_with_bac
     assert_eq!(d1, d2);
 
     // --- 3c. Non-retryable 400 and 302 redirect to metadata IP (never retried, never followed) ---
-    let (url_redirect, _rec_redir, hits_redir, server_redir) =
-        spawn_mock_webhook_server(vec![(302, Some("http://169.254.169.254/latest/meta-data/"))])
-            .await;
+    let (url_redirect, _rec_redir, hits_redir, server_redir) = spawn_mock_webhook_server(vec![(
+        302,
+        Some("http://169.254.169.254/latest/meta-data/"),
+    )])
+    .await;
     let redir_ep = WebhookEndpoint {
         id: "redirect-receiver".to_owned(),
         url: url_redirect,
@@ -1078,9 +1100,14 @@ async fn webhook_dispatcher_delivers_signed_store_event_and_retries_503_with_bac
         enabled: true,
         timeout_ms: Some(2000),
         max_retries: Some(3),
+        coalesce_seconds: None,
     };
     let redir_err = retry_dispatcher
-        .deliver_to_endpoint(&redir_ep, "entry.published", &json!({ "entry_id": "e_redir" }))
+        .deliver_to_endpoint(
+            &redir_ep,
+            "entry.published",
+            &json!({ "entry_id": "e_redir" }),
+        )
         .await
         .expect_err("302 redirect must fail without following or retrying");
     server_redir.await.expect("redirect mock server finished");
@@ -1093,4 +1120,758 @@ async fn webhook_dispatcher_delivers_signed_store_event_and_retries_503_with_bac
             ..
         }
     ));
+}
+
+#[tokio::test]
+async fn queued_webhooks_deduplicate_deploy_hooks_and_coalesce_via_on_finish_for() {
+    let dir = TempDir::new().expect("temp workspace");
+    fs::create_dir_all(dir.path().join("content/collections/articles")).unwrap();
+    fs::write(
+        dir.path()
+            .join("content/collections/articles/collection.yaml"),
+        "title: Articles\nhandle: articles\nroute: \"/articles/{slug}\"\n",
+    )
+    .unwrap();
+    let endpoints = vec![
+        WebhookEndpoint {
+            id: "audit-hook".to_owned(),
+            url: "https://hooks.example.com/audit".to_owned(),
+            secret: "whsec_do_not_serialize_audit".to_owned(),
+            events: vec!["entry.published".to_owned()],
+            enabled: true,
+            timeout_ms: Some(3000),
+            max_retries: Some(2),
+            coalesce_seconds: None,
+        },
+        WebhookEndpoint {
+            id: "vercel-rebuild".to_owned(),
+            url: "https://hooks.example.com/deploy".to_owned(),
+            secret: "whsec_do_not_serialize_deploy".to_owned(),
+            events: vec!["entry.*".to_owned()],
+            enabled: true,
+            timeout_ms: Some(5000),
+            max_retries: Some(2),
+            coalesce_seconds: Some(30),
+        },
+        WebhookEndpoint {
+            id: "disabled-hook".to_owned(),
+            url: "https://hooks.example.com/off".to_owned(),
+            secret: "whsec_disabled".to_owned(),
+            events: vec!["*".to_owned()],
+            enabled: false,
+            timeout_ms: None,
+            max_retries: None,
+            coalesce_seconds: None,
+        },
+    ];
+    let dispatcher = WebhookDispatcher::new(endpoints, WebhookDispatcherConfig::default());
+    let dispatched_deploy_ids: Arc<tokio::sync::Mutex<Vec<String>>> =
+        Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let dispatched_deploy_ids_listener = Arc::clone(&dispatched_deploy_ids);
+
+    let app = app::app::configure_with_root(dir.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("APP_ENV", "testing"),
+            ("APP_KEY", "base64:dGVzdC1zdG9rZS13ZWJob29rLXF1ZXVlLWtleS0zMmI="),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+        ])
+        .with_services({
+            let disp = dispatcher.clone();
+            move |services| {
+                services.instance(disp);
+            }
+        })
+        .with_events(move |events, _| {
+            let captured = Arc::clone(&dispatched_deploy_ids_listener);
+            events.listen(move |evt: laravel::event::Event<WebhookDispatched>| {
+                let captured = Arc::clone(&captured);
+                async move {
+                    captured.lock().await.extend(evt.delivery_ids.clone());
+                }
+            });
+        })
+        .with_routing(|routing, _| {
+            routing.routes(|route| {
+                route.post(
+                    "/test/bulk-webhooks",
+                    async |disp: laravel::container::Inject<WebhookDispatcher>| -> laravel::Result<String> {
+                        let mut deferred_count = 0usize;
+                        for generation in 1..=4 {
+                            let res = disp
+                                .enqueue_event(
+                                    "entry.published",
+                                    json!({ "generation": generation }),
+                                )
+                                .await?;
+                            deferred_count += res.iter().filter(|d| d.deferred_to_finish).count();
+                        }
+                        Ok(deferred_count.to_string())
+                    },
+                );
+                route.post(
+                    "/test/store-bulk-saves",
+                    async |state: laravel::container::Inject<AppState>| -> laravel::Result<String> {
+                        for idx in 1..=3 {
+                            state
+                                .content_store
+                                .upsert_entry(UpsertEntryInput {
+                                    id: None,
+                                    collection: "articles".to_owned(),
+                                    blueprint: None,
+                                    site: None,
+                                    origin_id: None,
+                                    slug: format!("batch-post-{idx}"),
+                                    status: EntryStatus::Published,
+                                    published_at: None,
+                                    updated_at: None,
+                                    updated_by: None,
+                                    data: IndexMap::from([(
+                                        "title".to_owned(),
+                                        FieldValue::String(format!("Batch Post {idx}")),
+                                    )]),
+                                    body_markdown: Some(format!("Body {idx}")),
+                                    expected_etag: None,
+                                    coercion_options: Default::default(),
+                                })
+                                .await
+                                .map_err(|err| std::io::Error::other(err.to_string()))?;
+                        }
+                        Ok("ok".to_owned())
+                    },
+                );
+            });
+        })
+        .create();
+
+    // 1. Burst enqueue inside `app.scope` deduplicates `DeliverDeployWebhookJob` via `unique_for`.
+    app.scope(async || {
+        let fake = laravel::queue::fake();
+        let disp = laravel::resolve::<WebhookDispatcher>()
+            .await
+            .expect("dispatcher");
+
+        // Unmatched event dispatches nothing.
+        let none = disp
+            .enqueue_event("taxonomy.unknown", json!({}))
+            .await
+            .expect("unmatched event");
+        assert!(none.is_empty());
+
+        for idx in 1..=5 {
+            disp.enqueue_event("entry.published", json!({ "seq": idx }))
+                .await
+                .expect("enqueue published");
+        }
+
+        // Standard endpoint receives all 5 jobs; deploy hook collapses to 1 unique delayed job.
+        fake.assert_pushed_times::<DeliverWebhookJob>(5);
+        fake.assert_pushed_times::<DeliverDeployWebhookJob>(1);
+
+        let std_jobs = fake.pushed::<DeliverWebhookJob>();
+        assert!(
+            std_jobs
+                .iter()
+                .all(|j| j.queue() == "webhooks" && j.endpoint_id == "audit-hook")
+        );
+
+        let deploy_jobs = fake.pushed::<DeliverDeployWebhookJob>();
+        assert_eq!(deploy_jobs[0].queue(), "webhooks");
+        assert_eq!(deploy_jobs[0].endpoint_id, "vercel-rebuild");
+        assert_eq!(deploy_jobs[0].delay(), StdDuration::from_secs(30));
+
+        // Verify secrets are NEVER present on queued job structs.
+        let debug_std = format!("{:?}", *std_jobs[0]);
+        let debug_deploy = format!("{:?}", *deploy_jobs[0]);
+        assert!(!debug_std.contains("whsec_do_not_serialize_audit"));
+        assert!(!debug_deploy.contains("whsec_do_not_serialize_deploy"));
+    })
+    .await;
+
+    // 2. Multiple mutations inside one HTTP request coalesce deploy dispatch via `context::on_finish_for`
+    //    so only the final payload (`generation = 4`) is flushed once the request completes, and
+    //    `WebhookDispatched` emits ONLY the winning delivery_id (4 standard + 1 deploy = 5 total).
+    app.scope(async || {
+        dispatched_deploy_ids.lock().await.clear();
+        let fake = laravel::queue::fake();
+        let resp = app.post("/test/bulk-webhooks").await;
+        resp.assert_ok();
+        assert_eq!(resp.text(), "4");
+
+        fake.assert_pushed_times::<DeliverWebhookJob>(4);
+        fake.assert_pushed_times::<DeliverDeployWebhookJob>(1);
+        let deploy = fake.pushed::<DeliverDeployWebhookJob>();
+        assert_eq!(deploy[0].data["generation"], 4);
+
+        let emitted_ids = dispatched_deploy_ids.lock().await.clone();
+        assert_eq!(
+            emitted_ids.len(),
+            5,
+            "WebhookDispatched must omit superseded on_finish_for deploy callbacks"
+        );
+        assert!(emitted_ids.contains(&deploy[0].delivery_id));
+    })
+    .await;
+
+    // 3. Real production `ContentStore::upsert_entry` inside an HTTP request routes through
+    //    `attach_store_hook` -> `context::on_finish_for`, coalescing 3 saves into 1 deploy job
+    //    carrying the final entry (`batch-post-3`) while dispatching all 3 standard jobs.
+    app.scope(async || {
+        let fake = laravel::queue::fake();
+        let resp = app.post("/test/store-bulk-saves").await;
+        resp.assert_ok();
+
+        fake.assert_pushed_times::<DeliverWebhookJob>(3);
+        fake.assert_pushed_times::<DeliverDeployWebhookJob>(1);
+        let deploy = fake.pushed::<DeliverDeployWebhookJob>();
+        assert_eq!(deploy[0].data["slug"], "batch-post-3");
+    })
+    .await;
+
+    // 4. Dropping `app` must release `ContentStore` cleanly (zero `Context` Arc reference cycle).
+    let weak_store = app
+        .scope(async || {
+            let state = laravel::resolve::<AppState>().await.expect("state");
+            Arc::downgrade(&state.content_store)
+        })
+        .await;
+    drop(app);
+    tokio::task::yield_now().await;
+    assert!(
+        weak_store.upgrade().is_none(),
+        "active webhook hook must not form a Context -> ContentStore Arc leak cycle"
+    );
+}
+
+#[tokio::test]
+async fn queued_webhook_worker_persists_job_processed_delivery_telemetry_and_blocks_ssrf() {
+    let dir = TempDir::new().expect("temp workspace");
+    let secret = "whsec_super_secret_worker_key";
+
+    let (ok_url, recorded, _hits, server_ok) = spawn_mock_webhook_server(vec![(200, None)]).await;
+    let (retry_url, retry_recorded, _retry_hits, server_retry) =
+        spawn_mock_webhook_server(vec![(503, None), (200, None)]).await;
+    let endpoints = vec![
+        WebhookEndpoint {
+            id: "loopback-ok".to_owned(),
+            url: ok_url,
+            secret: secret.to_owned(),
+            events: vec!["entry.published".to_owned()],
+            enabled: true,
+            timeout_ms: Some(3000),
+            max_retries: Some(2),
+            coalesce_seconds: None,
+        },
+        WebhookEndpoint {
+            id: "loopback-retry".to_owned(),
+            url: retry_url,
+            secret: secret.to_owned(),
+            events: vec!["global.saved".to_owned()],
+            enabled: true,
+            timeout_ms: Some(3000),
+            max_retries: Some(3),
+            coalesce_seconds: None,
+        },
+        WebhookEndpoint {
+            id: "ssrf-metadata".to_owned(),
+            url: "http://169.254.169.254/latest/meta-data/".to_owned(),
+            secret: secret.to_owned(),
+            events: vec!["entry.deleted".to_owned()],
+            enabled: true,
+            timeout_ms: Some(2000),
+            max_retries: Some(3),
+            coalesce_seconds: None,
+        },
+    ];
+    let dispatcher = WebhookDispatcher::new(
+        endpoints,
+        WebhookDispatcherConfig::default().with_allow_loopback_for_tests(true),
+    );
+    let recorded_events = Arc::new(AtomicUsize::new(0));
+    let recorded_events_listener = Arc::clone(&recorded_events);
+
+    let app = app::app::configure_with_root(dir.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("APP_ENV", "testing"),
+            (
+                "APP_KEY",
+                "base64:dGVzdC1zdG9rZS13ZWJob29rLXdvcmtlci1rZXktMzI=",
+            ),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("QUEUE_CONNECTION", "database"),
+            ("CACHE_STORE", "database"),
+        ])
+        .with_services(move |services| {
+            services.instance(dispatcher);
+        })
+        .with_events(move |events, _| {
+            let counter = Arc::clone(&recorded_events_listener);
+            events.listen(
+                move |_evt: laravel::event::Event<WebhookDeliveryRecorded>| {
+                    let counter = Arc::clone(&counter);
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }
+                },
+            );
+        })
+        .create();
+    app.command("migrate --force").await.assert_successful();
+
+    // 1. Enqueue successful webhook to `database` queue, verify secret is absent from `jobs` SQL table.
+    let ok_delivery_id = app
+        .scope(async || {
+            let disp = laravel::resolve::<WebhookDispatcher>()
+                .await
+                .expect("dispatcher");
+            let dispatches = disp
+                .enqueue_event("entry.published", json!({ "slug": "queued-post" }))
+                .await
+                .expect("enqueue ok webhook");
+            assert_eq!(dispatches.len(), 1);
+
+            let payloads: Vec<String> = laravel::db::query!("SELECT payload FROM jobs")
+                .select_as::<(String,)>()
+                .await
+                .expect("read jobs")
+                .into_iter()
+                .map(|(p,)| p)
+                .collect();
+            assert_eq!(payloads.len(), 1);
+            assert!(
+                !payloads[0].contains(secret),
+                "webhook HMAC secret MUST NEVER be serialized into the SQL jobs table"
+            );
+
+            dispatches[0].delivery_id.clone()
+        })
+        .await;
+
+    // Run real queue worker (`--once`) to execute `DeliverWebhookJob` and fire `JobProcessed`.
+    app.command("queue:work --queue=webhooks --max-jobs=1 --stop-when-empty")
+        .await
+        .assert_successful();
+
+    tokio::time::timeout(StdDuration::from_secs(5), server_ok)
+        .await
+        .expect("mock server received queued webhook")
+        .expect("server completed");
+
+    {
+        let reqs = recorded.lock().await;
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(
+            reqs[0].headers[&HEADER_WEBHOOK_DELIVERY.to_ascii_lowercase()],
+            ok_delivery_id
+        );
+    }
+
+    // Confirm `JobProcessed` listener recorded `webhook_deliveries` row with HTTP 200.
+    app.scope(async || {
+        let row = WebhookDelivery::query()
+            .filter(WebhookDelivery::delivery_id.eq(&ok_delivery_id))
+            .first()
+            .await
+            .expect("query webhook_deliveries")
+            .expect("delivery row recorded by JobProcessed");
+        assert_eq!(row.endpoint_id, "loopback-ok");
+        assert_eq!(row.event, "entry.published");
+        assert_eq!(row.status, "delivered");
+        assert_eq!(row.http_status, Some(200));
+        assert_eq!(row.attempts, 1);
+        assert!(row.error_message.is_none());
+        assert!(row.completed_at.is_some());
+        assert!(row.job_id.is_some());
+    })
+    .await;
+
+    // 2. Enqueue SSRF-blocked webhook -> worker fails immediately without retrying and records error.
+    let ssrf_delivery_id = app
+        .scope(async || {
+            let disp = laravel::resolve::<WebhookDispatcher>()
+                .await
+                .expect("dispatcher");
+            let dispatches = disp
+                .enqueue_event("entry.deleted", json!({ "slug": "blocked" }))
+                .await
+                .expect("enqueue ssrf webhook");
+            assert_eq!(dispatches.len(), 1);
+            dispatches[0].delivery_id.clone()
+        })
+        .await;
+
+    app.command("queue:work --queue=webhooks --max-jobs=1 --stop-when-empty")
+        .await
+        .assert_successful();
+
+    app.scope(async || {
+        let row = WebhookDelivery::query()
+            .filter(WebhookDelivery::delivery_id.eq(&ssrf_delivery_id))
+            .first()
+            .await
+            .expect("query ssrf delivery")
+            .expect("ssrf failure row recorded by JobProcessed");
+        assert_eq!(row.endpoint_id, "ssrf-metadata");
+        assert_eq!(row.status, "failed");
+        assert_eq!(
+            row.attempts, 1,
+            "SSRF rejection must fail immediately without retry"
+        );
+        assert!(row.completed_at.is_some());
+        let err = row.error_message.as_deref().unwrap_or_default();
+        assert!(
+            err.contains("SSRF") || err.contains("blocked"),
+            "expected SSRF error message, got: {err}"
+        );
+        assert!(!err.contains(secret));
+
+        // Zero remaining pending jobs on the queue (SSRF job was failed permanently, not released).
+        let remaining_jobs: i64 = laravel::db::query!("SELECT COUNT(*) FROM jobs")
+            .scalar()
+            .await
+            .expect("count jobs")
+            .unwrap_or(0);
+        assert_eq!(remaining_jobs, 0);
+    })
+    .await;
+
+    // 3. Transient HTTP 503 transitions `webhook_deliveries` from `retrying` (attempt 1) to
+    //    `delivered` (attempt 2) after backoff, clearing `error_message` and updating `http_status`.
+    let retry_delivery_id = app
+        .scope(async || {
+            let disp = laravel::resolve::<WebhookDispatcher>()
+                .await
+                .expect("dispatcher");
+            let dispatches = disp
+                .enqueue_event("global.saved", json!({ "handle": "site_settings" }))
+                .await
+                .expect("enqueue retry webhook");
+            assert_eq!(dispatches.len(), 1);
+            dispatches[0].delivery_id.clone()
+        })
+        .await;
+
+    // Attempt 1 -> HTTP 503 -> released for retry.
+    app.command("queue:work --queue=webhooks --max-jobs=1 --stop-when-empty")
+        .await
+        .assert_successful();
+
+    app.scope(async || {
+        let row = WebhookDelivery::query()
+            .filter(WebhookDelivery::delivery_id.eq(&retry_delivery_id))
+            .first()
+            .await
+            .expect("query retry delivery")
+            .expect("retrying row recorded by JobProcessed");
+        assert_eq!(row.endpoint_id, "loopback-retry");
+        assert_eq!(row.status, "retrying");
+        assert_eq!(row.http_status, Some(503));
+        assert_eq!(row.attempts, 1);
+        assert!(row.completed_at.is_none());
+        assert!(
+            row.error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("503")
+        );
+    })
+    .await;
+
+    // Advance clock past the 5s first backoff and execute attempt 2 -> HTTP 200.
+    app.travel(laravel::time::ToSpan::seconds(10));
+    app.command("queue:work --queue=webhooks --max-jobs=1 --stop-when-empty")
+        .await
+        .assert_successful();
+
+    tokio::time::timeout(StdDuration::from_secs(5), server_retry)
+        .await
+        .expect("mock retry server completed both attempts")
+        .expect("retry server task finished");
+
+    {
+        let reqs = retry_recorded.lock().await;
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(
+            reqs[0].headers[&HEADER_WEBHOOK_DELIVERY.to_ascii_lowercase()],
+            retry_delivery_id
+        );
+        assert_eq!(
+            reqs[1].headers[&HEADER_WEBHOOK_DELIVERY.to_ascii_lowercase()],
+            retry_delivery_id
+        );
+    }
+
+    app.scope(async || {
+        let row = WebhookDelivery::query()
+            .filter(WebhookDelivery::delivery_id.eq(&retry_delivery_id))
+            .first()
+            .await
+            .expect("query delivered retry row")
+            .expect("updated delivered row");
+        assert_eq!(row.status, "delivered");
+        assert_eq!(row.http_status, Some(200));
+        assert_eq!(row.attempts, 2);
+        assert!(row.completed_at.is_some());
+        assert!(row.error_message.is_none());
+    })
+    .await;
+
+    assert_eq!(
+        recorded_events.load(Ordering::SeqCst),
+        4,
+        "WebhookDeliveryRecorded listener should have fired for all 4 processed job attempts"
+    );
+}
+
+#[tokio::test]
+async fn queued_deploy_webhook_retains_trailing_edge_edit_during_in_flight_delivery_and_flushes_scope_hooks()
+ {
+    let dir = TempDir::new().expect("temp workspace");
+    fs::create_dir_all(dir.path().join("content/collections/articles")).unwrap();
+    fs::write(
+        dir.path()
+            .join("content/collections/articles/collection.yaml"),
+        "title: Articles\nhandle: articles\nroute: \"/articles/{slug}\"\n",
+    )
+    .unwrap();
+
+    // Controlled mock server: holds the 1st deploy POST open until signaled so we can trigger a
+    // 2nd edit deterministically while the 1st deploy job is in-flight, then accepts the 2nd POST.
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind trailing-edge mock listener");
+    let addr = listener.local_addr().expect("mock addr");
+    let received_bodies: Arc<AsyncMutex<Vec<Value>>> = Arc::new(AsyncMutex::new(Vec::new()));
+    let received_bodies_srv = Arc::clone(&received_bodies);
+    let (in_flight_tx, in_flight_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server_task = tokio::spawn(async move {
+        let mut in_flight_tx = Some(in_flight_tx);
+        let mut release_rx = Some(release_rx);
+        for req_idx in 0..2 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_length = 0usize;
+            loop {
+                let n = stream.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let header_str = String::from_utf8_lossy(&buf[..pos]);
+                    for line in header_str.lines().skip(1) {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = v.trim().parse::<usize>().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && buf.len() >= end + content_length
+                {
+                    break;
+                }
+            }
+            if let Some(end) = header_end {
+                let body = &buf[end..buf.len().min(end + content_length)];
+                if let Ok(parsed) = serde_json::from_slice::<Value>(body) {
+                    received_bodies_srv.lock().await.push(parsed);
+                }
+            }
+
+            if req_idx == 0 {
+                if let Some(tx) = in_flight_tx.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.take() {
+                    let _ = rx.await;
+                }
+            }
+
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    let endpoints = vec![WebhookEndpoint {
+        id: "vercel-deploy".to_owned(),
+        url: format!("http://127.0.0.1:{}/deploy", addr.port()),
+        secret: "whsec_trailing_edge_secret".to_owned(),
+        events: vec!["entry.published".to_owned()],
+        enabled: true,
+        timeout_ms: Some(3000),
+        max_retries: Some(1),
+        coalesce_seconds: Some(2),
+    }];
+    let dispatcher = WebhookDispatcher::new(
+        endpoints,
+        WebhookDispatcherConfig::default().with_allow_loopback_for_tests(true),
+    );
+    let dispatched_ids: Arc<AsyncMutex<Vec<String>>> = Arc::new(AsyncMutex::new(Vec::new()));
+    let dispatched_ids_listener = Arc::clone(&dispatched_ids);
+
+    let app = app::app::configure_with_root(dir.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("APP_ENV", "testing"),
+            (
+                "APP_KEY",
+                "base64:dGVzdC1zdG9rZS10cmFpbGluZy1lZGdlLWtleS0zMmI=",
+            ),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("QUEUE_CONNECTION", "database"),
+            ("CACHE_STORE", "database"),
+        ])
+        .with_services(move |services| {
+            services.instance(dispatcher);
+        })
+        .with_events(move |events, _| {
+            let captured = Arc::clone(&dispatched_ids_listener);
+            events.listen(move |evt: laravel::event::Event<WebhookDispatched>| {
+                let captured = Arc::clone(&captured);
+                async move {
+                    captured.lock().await.extend(evt.delivery_ids.clone());
+                }
+            });
+        })
+        .create();
+    app.command("migrate --force").await.assert_successful();
+
+    // 1. Trigger Edit #1 via non-request `app.scope` `ContentStore::upsert_entry` to verify
+    //    `attach_store_hook` flushes synchronously via `on_finish_for` before the scope exits.
+    app.scope(async || {
+        let state = laravel::resolve::<AppState>().await.expect("state");
+        state
+            .content_store
+            .upsert_entry(UpsertEntryInput {
+                id: None,
+                collection: "articles".to_owned(),
+                blueprint: None,
+                site: None,
+                origin_id: None,
+                slug: "edit-1".to_owned(),
+                status: EntryStatus::Published,
+                published_at: None,
+                updated_at: None,
+                updated_by: None,
+                data: IndexMap::from([(
+                    "title".to_owned(),
+                    FieldValue::String("Edit One".to_owned()),
+                )]),
+                body_markdown: Some("First body".to_owned()),
+                expected_etag: None,
+                coercion_options: Default::default(),
+            })
+            .await
+            .expect("upsert edit-1");
+    })
+    .await;
+
+    // Immediately after `app.scope` returns (zero sleep!), Job #1 MUST already be in `jobs`.
+    app.scope(async || {
+        let count: i64 = laravel::db::query!("SELECT COUNT(*) FROM jobs")
+            .scalar()
+            .await
+            .expect("count jobs")
+            .unwrap_or(0);
+        assert_eq!(
+            count, 1,
+            "non-request scope mutation must flush webhook enqueue via on_finish_for before exiting"
+        );
+    })
+    .await;
+    assert_eq!(dispatched_ids.lock().await.len(), 1);
+
+    // 2. Advance past coalesce delay and start worker for Job #1.
+    app.travel(laravel::time::ToSpan::seconds(5));
+    let app_for_worker = app.clone();
+    let worker_task = tokio::spawn(async move {
+        app_for_worker
+            .command("queue:work --queue=webhooks --max-jobs=1 --stop-when-empty")
+            .await
+            .assert_successful();
+    });
+
+    // Wait until Job #1's HTTP POST reaches the mock server (confirmed in-flight).
+    tokio::time::timeout(StdDuration::from_secs(5), in_flight_rx)
+        .await
+        .expect("Job #1 should start HTTP delivery")
+        .expect("in-flight signal");
+
+    // 3. Publish Edit #2 WHILE Job #1 is in-flight -> retained without phantom `WebhookDispatched`.
+    app.scope(async || {
+        let disp = laravel::resolve::<WebhookDispatcher>()
+            .await
+            .expect("dispatcher");
+        let res = disp
+            .enqueue_event("entry.published", json!({ "slug": "edit-2" }))
+            .await
+            .expect("enqueue edit-2 while in-flight");
+        assert_eq!(res.len(), 1);
+        assert!(res[0].coalesced);
+        assert!(
+            res[0].job_id.is_none(),
+            "in-flight deploy trigger must defer to trailing-edge re-dispatch"
+        );
+    })
+    .await;
+    assert_eq!(
+        dispatched_ids.lock().await.len(),
+        1,
+        "in-flight coalesced edit must not emit a phantom WebhookDispatched"
+    );
+
+    // 4. Release Job #1 HTTP response -> worker settles Job #1, releases unique lock, and
+    //    `on_webhook_job_processed` re-dispatches the trailing-edge follow-up job for `edit-2`!
+    let _ = release_tx.send(());
+    tokio::time::timeout(StdDuration::from_secs(5), worker_task)
+        .await
+        .expect("worker #1 finishes promptly")
+        .expect("worker #1 task succeeded");
+    assert_eq!(
+        dispatched_ids.lock().await.len(),
+        2,
+        "trailing-edge follow-up job must emit a truthful WebhookDispatched"
+    );
+
+    // 5. Advance past coalesce delay and run worker #2 -> delivers `edit-2` cleanly!
+    app.travel(laravel::time::ToSpan::seconds(5));
+    app.command("queue:work --queue=webhooks --max-jobs=1 --stop-when-empty")
+        .await
+        .assert_successful();
+
+    tokio::time::timeout(StdDuration::from_secs(5), server_task)
+        .await
+        .expect("mock server should receive both deploy deliveries")
+        .expect("mock server task finished");
+
+    let payloads = received_bodies.lock().await;
+    assert_eq!(payloads.len(), 2);
+    assert_eq!(payloads[0]["data"]["slug"], "edit-1");
+    assert_eq!(payloads[1]["data"]["slug"], "edit-2");
+
+    app.scope(async || {
+        let remaining: i64 = laravel::db::query!("SELECT COUNT(*) FROM jobs")
+            .scalar()
+            .await
+            .expect("count remaining jobs")
+            .unwrap_or(0);
+        assert_eq!(remaining, 0);
+    })
+    .await;
 }

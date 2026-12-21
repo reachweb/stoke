@@ -12,9 +12,8 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use laravel::config::database::ConnectionConfig as DbConnectionConfig;
+use laravel::config::database::{ConnectionConfig as DbConnectionConfig, SqliteOptions};
 use laravel::console::{Console, clap};
-use laravel::db::sqlx::sqlite::SqliteConnectOptions;
 use stoke_core::search::{SearchIndex, SqliteFts5Search};
 use stoke_core::store::ContentWatcher;
 use stoke_mcp::{
@@ -178,14 +177,17 @@ pub async fn build_mcp_server_from_state(
         );
     }
 
+    if let Some(ctx) = laravel::context::Context::current() {
+        state.attach_storage_context(ctx);
+    }
+
     let fts = Arc::new(
         SqliteFts5Search::in_memory()
             .await
             .map_err(|err| format!("failed to initialize in-memory FTS5 search index: {err}"))?,
     );
-    let _sync_task = Arc::clone(&fts).spawn_sync_listener(Arc::clone(&state.content_store));
-    let graph = state.content_store.load();
-    fts.rebuild_all(&graph)
+    let _sync_task = Arc::clone(&fts)
+        .hydrate_and_spawn_sync_listener(Arc::clone(&state.content_store))
         .await
         .map_err(|err| format!("failed to hydrate FTS5 search index from content graph: {err}"))?;
 
@@ -285,7 +287,7 @@ async fn resolve_stdio_sql_connection(root: &Path) -> Option<Option<String>> {
     None
 }
 
-async fn has_mcp_tables(conn: &laravel::db::AnyConnection) -> bool {
+async fn has_mcp_tables(conn: &laravel::db::Connection) -> bool {
     let has_reviews = conn
         .schema()
         .has_table("editorial_reviews")
@@ -334,7 +336,7 @@ fn resolve_existing_sqlite_db_config(raw: &str, root: &Path) -> Option<DbConnect
         return None;
     }
     let canonical = std::fs::canonicalize(&resolved).unwrap_or(resolved);
-    let opts = SqliteConnectOptions::new()
+    let opts = SqliteOptions::new()
         .filename(canonical)
         .create_if_missing(false);
     Some(DbConnectionConfig::sqlite(opts))
@@ -725,9 +727,9 @@ mod tests {
         match cfg.source {
             laravel::config::database::Source::Sqlite(opts) => {
                 let expected = fs::canonicalize(dir_a.path().join("storage/stoke.sqlite")).unwrap();
-                assert_eq!(opts.get_filename(), expected);
+                assert_eq!(opts.filename, expected);
             }
-            other => panic!("expected typed SqliteConnectOptions, got: {other:?}"),
+            other => panic!("expected typed SqliteOptions, got: {other:?}"),
         }
 
         // Distinct roots receive distinct connection names so concurrent workspaces never collide.

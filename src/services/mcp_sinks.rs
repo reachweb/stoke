@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use laravel::model::create;
-use stoke_core::search::{SearchIndex, SqliteFts5Search};
+use stoke_core::search::SearchIndex;
 use stoke_mcp::{
     BoxFuture, CompositeAuditSink, EditorialReviewReceipt, EditorialReviewRequest,
     EditorialReviewSink, LocalSessionManager, McpAuditRecord, McpAuditSink, McpEventHook,
@@ -15,7 +15,8 @@ use stoke_mcp::{
 use tokio::sync::OnceCell;
 
 use crate::compat::workflow::chrono_to_jiff;
-use crate::events::{EditorialReviewUpdated, McpActionLogged};
+use crate::events::{EditorialReviewUpdated, EntrySaved, McpActionLogged};
+use crate::http::handlers::cp::entries::{broadcast_entry_saved, entry_display_title};
 use crate::http::middleware::mcp_auth::McpAuthState;
 use crate::models::{AuditLog, EditorialReview, McpToken, Revision};
 use crate::state::AppState;
@@ -183,15 +184,79 @@ impl ReverbMcpEventHook {
     }
 }
 
+fn collection_handle_from_target_path(target_path: &str) -> Option<&str> {
+    let trimmed = target_path.trim().trim_start_matches('/');
+    let rest = trimmed.strip_prefix("content/collections/")?;
+    let handle = rest.split('/').next()?;
+    if handle.is_empty() || handle.contains('.') {
+        None
+    } else {
+        Some(handle)
+    }
+}
+
 impl McpEventHook for ReverbMcpEventHook {
     fn emit<'a>(&'a self, event: McpInboxEvent) -> BoxFuture<'a, Result<(), String>> {
         let ctx = self.ctx.clone();
         Box::pin(async move {
             ctx.scope(async move {
+                let tool_name = event
+                    .action
+                    .strip_prefix("mcp.tool.")
+                    .unwrap_or(event.action.as_str())
+                    .to_owned();
+                let outcome_ok = event.outcome == "ok";
+                let target_path = event.target_path.clone();
+                let actor_id = event.actor_id.clone();
+
                 let broadcast_event = McpActionLogged::from(event);
                 laravel::event::dispatch(broadcast_event)
                     .await
                     .map_err(|err| format!("failed to dispatch McpActionLogged event: {err}"))?;
+
+                // Mirror successful MCP entry mutations onto `private-cp.collection.{handle}`
+                // so open `Entries/Index` live tables refresh immediately alongside human saves.
+                if outcome_ok
+                    && matches!(tool_name.as_str(), "upsert_entry" | "delete_entry")
+                    && let Some(ref rel_path) = target_path
+                {
+                    let normalized = rel_path.trim().trim_start_matches('/').replace('\\', "/");
+                    if let Some(handle) = collection_handle_from_target_path(&normalized) {
+                        if tool_name == "upsert_entry"
+                            && let Ok(state) = laravel::resolve::<AppState>().await
+                        {
+                            let graph = state.content_store.load();
+                            if let Some(entry) = graph.entries_by_id.values().find(|e| {
+                                e.collection == handle
+                                    && e.source_path.to_string_lossy().replace('\\', "/")
+                                        == normalized
+                            }) {
+                                let title = entry_display_title(entry);
+                                broadcast_entry_saved(entry, &title).await;
+                            }
+                        } else if tool_name == "delete_entry" {
+                            let deleted_event = EntrySaved {
+                                handle: handle.to_owned(),
+                                entry_id: String::new(),
+                                site: String::new(),
+                                slug: String::new(),
+                                title: normalized.clone(),
+                                status: "deleted".to_owned(),
+                                etag: String::new(),
+                                updated_by: actor_id.or_else(|| Some("MCP Agent".to_owned())),
+                                updated_at: chrono::Utc::now().to_rfc3339(),
+                            };
+                            if let Err(err) = laravel::broadcast::event(deleted_event).await {
+                                tracing::warn!(
+                                    target: "stoke::broadcast",
+                                    collection = %handle,
+                                    error = %err,
+                                    "failed to broadcast EntrySaved after MCP delete"
+                                );
+                            }
+                        }
+                    }
+                }
                 Ok(())
             })
             .await
@@ -326,12 +391,6 @@ impl EditorialReviewSink for SqlEditorialReviewSink {
     }
 }
 
-/// Builds a Streamable HTTP [`StokeMcpServer`] wired to [`SqlAuditSink`], [`ReverbMcpEventHook`],
-/// [`SqlEditorialReviewSink`], and an auto-synced in-memory [`SqliteFts5Search`] index.
-pub async fn build_http_mcp_server(state: &AppState) -> Result<StokeMcpServer, String> {
-    build_http_mcp_server_with_policy_flag(state, None).await
-}
-
 /// Builds a Streamable HTTP [`StokeMcpServer`] optionally linked to a live atomic
 /// `draft_only_policy` flag from [`McpAuthState`].
 pub async fn build_http_mcp_server_with_policy_flag(
@@ -341,16 +400,16 @@ pub async fn build_http_mcp_server_with_policy_flag(
     let ctx = laravel::context::Context::current()
         .ok_or_else(|| "cannot initialize HTTP MCP server outside laravel::context::Context".to_owned())?;
 
-    let fts = Arc::new(
-        SqliteFts5Search::in_memory()
-            .await
-            .map_err(|err| format!("failed to initialize MCP FTS5 search index: {err}"))?,
-    );
-    let _sync_task = Arc::clone(&fts).spawn_sync_listener(Arc::clone(&state.content_store));
-    let graph = state.content_store.load();
-    fts.rebuild_all(&graph)
+    // Ensure non-local storage adapters (e.g. S3) retain a fallback Context when invoked from
+    // `rmcp::LocalSessionManager` tasks spawned via `tokio::spawn`.
+    state.attach_storage_context(ctx.clone());
+
+    // Reuse the shared auto-synced FTS5 index from `AppState` instead of spawning a duplicate
+    // in-memory SQLite index and sync listener on first `/mcp` request.
+    let fts = state
+        .search_index()
         .await
-        .map_err(|err| format!("failed to hydrate MCP FTS5 search index: {err}"))?;
+        .map_err(|err| format!("failed to initialize MCP FTS5 search index: {err}"))?;
 
     let search_index: Arc<dyn SearchIndex> = fts;
     let policy = McpPolicy::from_config(&state.config.mcp, false, false);

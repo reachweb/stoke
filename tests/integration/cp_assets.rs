@@ -626,3 +626,431 @@ async fn asset_security_enforces_rbac_traversal_mime_spoof_pixel_cap_and_svg_san
     })
     .await
 }
+
+#[laravel::test]
+async fn cp_shared_assets_count_uses_cache_and_invalidates_on_upload_and_delete()
+-> laravel::Result<()> {
+    let dir = build_assets_workspace(false);
+    let app = app_for_workspace(&dir);
+
+    app.scope(async || {
+        let admin = create_user_with_perms(
+            "Admin",
+            "admin-cache@fieldnotes.dev",
+            "super-admin-cache",
+            json!(["*"]),
+        )
+        .await?;
+
+        // 1. Initial CP request populates the cached asset count with 0.
+        let initial_settings = app
+            .get("/cp/settings")
+            .header("Accept", "application/json")
+            .acting_as(&admin)
+            .await;
+        initial_settings.assert_ok();
+        assert_eq!(initial_settings.json()["maintenance"]["assetsCount"], 0);
+
+        // Confirm cached counter returns 0 cleanly.
+        let state = laravel::resolve::<app::state::AppState>().await?;
+        assert_eq!(state.assets_count_cached().await, 0);
+
+        // 2. Upload an asset -> cache invalidates immediately and CP reflects count = 1.
+        let png = build_solid_png(32, 32, [20, 40, 80]);
+        let upload_resp = app
+            .post("/cp/assets/upload")
+            .header("Accept", "application/json")
+            .attach(
+                "file",
+                Attachment::from_data(png, "cached-check.png").mime("image/png"),
+            )
+            .acting_as(&admin)
+            .await;
+        upload_resp.assert_status(201);
+        let uploaded_path = upload_resp.json()["path"].as_str().unwrap().to_owned();
+
+        assert_eq!(state.assets_count_cached().await, 1);
+        let after_upload = app
+            .get("/cp/settings")
+            .header("Accept", "application/json")
+            .acting_as(&admin)
+            .await;
+        after_upload.assert_ok();
+        assert_eq!(after_upload.json()["maintenance"]["assetsCount"], 1);
+
+        // 3. Delete the asset -> cache invalidates immediately and CP reflects count = 0.
+        let del_resp = app
+            .delete("/cp/assets")
+            .header("Accept", "application/json")
+            .json(json!({ "path": uploaded_path }))
+            .acting_as(&admin)
+            .await;
+        del_resp.assert_ok();
+
+        assert_eq!(state.assets_count_cached().await, 0);
+        let after_delete = app
+            .get("/cp/settings")
+            .header("Accept", "application/json")
+            .acting_as(&admin)
+            .await;
+        after_delete.assert_ok();
+        assert_eq!(after_delete.json()["maintenance"]["assetsCount"], 0);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn cp_assets_and_transforms_work_end_to_end_over_s3_via_storage_fake_and_stoke_disk_adapter()
+-> laravel::Result<()> {
+    let dir = TempDir::new().expect("temp workspace");
+    let root = dir.path();
+
+    fs::create_dir_all(root.join("config")).unwrap();
+    fs::create_dir_all(root.join("blueprints/collections/articles")).unwrap();
+    fs::create_dir_all(root.join("content/collections/articles")).unwrap();
+    fs::create_dir_all(root.join("templates")).unwrap();
+
+    fs::write(
+        root.join("config/stoke.yaml"),
+        r##"
+brand:
+  name: Stoke S3
+  accent_hex: "#1B1B1F"
+  cp_prefix: /cp
+sites:
+  - handle: default
+    name: Fieldnotes S3
+    locale: en
+    url_prefix: /
+    url: https://fieldnotes.dev
+    default: true
+storage:
+  default_disk: s3
+  asset_root: storage/app/public/assets
+  image_cache_dir: storage/cache/images
+  html_cache_dir: storage/cache/html
+  disks:
+    s3:
+      driver: s3
+      bucket: fieldnotes-media
+      region: eu-west-1
+      prefix: media
+      url: https://cdn.fieldnotes.dev
+      connect_timeout_ms: 2000
+      timeout_ms: 15000
+      visibility: public
+media:
+  max_width: 4096
+  max_height: 4096
+  max_upload_bytes: 5242880
+  allowed_mime_types:
+    - image/png
+    - image/jpeg
+    - image/webp
+"##,
+    )
+    .unwrap();
+    fs::write(
+        root.join("content/collections/articles/collection.yaml"),
+        "title: Articles\nhandle: articles\nroute: \"/articles/{slug}\"\ndefault_blueprint: collections/articles/article\ntemplate: pic.html\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("blueprints/collections/articles/article.yaml"),
+        r##"handle: article
+namespace: collections/articles
+title: Article
+sections:
+  main:
+    display: Main
+    placement: main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+      - handle: cover
+        display: Cover
+        type: asset
+"##,
+    )
+    .unwrap();
+    fs::write(
+        root.join("content/collections/articles/s3-story.md"),
+        r##"---
+id: 01JS3VALIDASSET00000000001
+blueprint: collections/articles/article
+slug: s3-story
+status: published
+title: S3 Hosted Hero Story
+cover: editorial/s3-hero.png
+---
+"##,
+    )
+    .unwrap();
+    fs::write(
+        root.join("templates/pic.html"),
+        "{{ picture('editorial/s3-hero.png', preset='card') }}",
+    )
+    .unwrap();
+
+    let app = app_for_workspace(&dir);
+
+    app.scope(async || {
+        // Fake Laravel's configured `"s3"` disk before the first asset operation.
+        let fake_s3 = laravel::storage::fake("s3")?;
+
+        let state = laravel::resolve::<app::state::AppState>().await?;
+        assert_eq!(state.media_service.disk_name(), "s3");
+
+        let admin = create_user_with_perms(
+            "S3 Admin",
+            "s3-admin@fieldnotes.dev",
+            "s3-admin-role",
+            json!(["*"]),
+        )
+        .await?;
+
+        // 1. Create folder over `MediaDisk::create_directory` -> hits fake S3 (not local `asset_root`).
+        let folder_resp = app
+            .post("/cp/assets/folders")
+            .header("Accept", "application/json")
+            .json(json!({ "name": "editorial" }))
+            .acting_as(&admin)
+            .await;
+        folder_resp.assert_status(201);
+        assert!(
+            !root.join("storage/app/public/assets/editorial").exists(),
+            "S3 disk must NOT write folders into local storage/app/public/assets"
+        );
+
+        // 2. Upload PNG into `editorial` -> stored + sidecar written on `fake_s3`.
+        let png = build_solid_png(96, 64, [30, 140, 220]);
+        let upload_resp = app
+            .post("/cp/assets/upload")
+            .header("Accept", "application/json")
+            .attach(
+                "file",
+                Attachment::from_data(png.clone(), "s3-hero.png").mime("image/png"),
+            )
+            .form([("folder", "editorial"), ("alt", "Cloud hero")])
+            .acting_as(&admin)
+            .await;
+        upload_resp.assert_status(201);
+        assert_eq!(upload_resp.json()["path"], "editorial/s3-hero.png");
+
+        fake_s3.assert_exists("editorial/s3-hero.png").await;
+        fake_s3.assert_exists("editorial/.meta/s3-hero.png.yaml").await;
+        assert!(
+            !root.join("storage/app/public/assets/editorial/s3-hero.png").exists(),
+            "S3 upload must live on Laravel storage disk, not local asset_root"
+        );
+
+        // 3. `GET /cp/assets?format=json` lists both the folder and asset from `fake_s3`.
+        let list_resp = app
+            .get("/cp/assets?format=json")
+            .header("Accept", "application/json")
+            .acting_as(&admin)
+            .await;
+        list_resp.assert_ok();
+        let list_json = list_resp.json();
+        assert_eq!(list_json["assets"].as_array().unwrap().len(), 1);
+        assert_eq!(list_json["assets"][0]["disk"], "s3");
+        assert_eq!(list_json["assets"][0]["alt"], "Cloud hero");
+        assert!(
+            list_json["folders"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["path"] == "editorial")
+        );
+
+        // 4. `GET /cp/assets/file/...` streams raw bytes directly from `fake_s3`.
+        let raw_resp = app
+            .get("/cp/assets/file/editorial/s3-hero.png")
+            .acting_as(&admin)
+            .await;
+        raw_resp.assert_ok();
+        assert_eq!(raw_resp.header("content-type"), Some("image/png"));
+
+        // 5. `GET /img/thumb/...` transforms the S3-stored PNG into WebP.
+        let img_resp = app.get("/img/thumb/editorial/s3-hero.png").await;
+        img_resp.assert_ok();
+        assert_eq!(img_resp.header("content-type"), Some("image/webp"));
+
+        // 6. Template `picture(...)` resolves sidecar alt text through `SignedMediaUrlResolver` on S3 disk,
+        //    and updating metadata invalidates any cached remote sidecar entry immediately.
+        let rendered = state
+            .templates
+            .render_template("pic.html", json!({}))
+            .expect("render picture from s3 sidecar");
+        assert!(
+            rendered.contains(r#"alt="Cloud hero""#),
+            "expected sidecar alt resolved via MediaDisk, got: {rendered}"
+        );
+
+        app.put("/cp/assets/meta")
+            .header("Accept", "application/json")
+            .json(json!({
+                "path": "editorial/s3-hero.png",
+                "alt": "Updated cloud hero",
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_ok();
+
+        let rendered_updated = state
+            .templates
+            .render_template("pic.html", json!({}))
+            .expect("render picture after S3 sidecar metadata update");
+        assert!(
+            rendered_updated.contains(r#"alt="Updated cloud hero""#),
+            "expected remote sidecar cache invalidation after PUT /cp/assets/meta, got: {rendered_updated}"
+        );
+
+        // 6b. `POST /cp/settings/validate` validates referenced S3 assets against the S3 disk
+        //     (never falling back to empty local `storage/app/public/assets`).
+        let validate_resp = app
+            .post("/cp/settings/validate")
+            .header("Accept", "application/json")
+            .acting_as(&admin)
+            .await;
+        validate_resp.assert_ok();
+        let validate_json = validate_resp.json();
+        assert_eq!(
+            validate_json["errorCount"], 0,
+            "S3-backed validate_project must not report false missing-asset errors: {validate_json}"
+        );
+        assert_eq!(validate_json["valid"], true);
+
+        // 7. Delete asset (`force: true` since `s3-story.md` references it) removes both object and sidecar from `fake_s3`.
+        app.delete("/cp/assets")
+            .header("Accept", "application/json")
+            .json(json!({ "path": "editorial/s3-hero.png", "force": true }))
+            .acting_as(&admin)
+            .await
+            .assert_ok();
+        fake_s3.assert_missing("editorial/s3-hero.png").await;
+        fake_s3.assert_missing("editorial/.meta/s3-hero.png.yaml").await;
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn cp_assets_upload_enforces_dynamic_limit_uploads_from_config() -> laravel::Result<()> {
+    let dir = TempDir::new().expect("temp workspace");
+    let root = dir.path();
+
+    fs::create_dir_all(root.join("config")).unwrap();
+    fs::create_dir_all(root.join("storage/app/public/assets")).unwrap();
+    fs::create_dir_all(root.join("templates")).unwrap();
+
+    // Configure a tight 2 KiB `media.max_upload_bytes` ceiling (far below the old hardcoded 32 MiB).
+    fs::write(
+        root.join("config/stoke.yaml"),
+        r##"
+brand:
+  name: Stoke Upload Limit
+  accent_hex: "#1B1B1F"
+  cp_prefix: /cp
+sites:
+  - handle: default
+    name: Fieldnotes
+    locale: en
+    url_prefix: /
+    url: https://fieldnotes.dev
+    default: true
+storage:
+  default_disk: public
+  asset_root: storage/app/public/assets
+  image_cache_dir: storage/cache/images
+  html_cache_dir: storage/cache/html
+  disks:
+    public:
+      driver: local
+      root: storage/app/public/assets
+      url: /assets
+      visibility: public
+media:
+  max_width: 4096
+  max_height: 4096
+  max_upload_bytes: 2048
+  allowed_mime_types:
+    - image/png
+"##,
+    )
+    .unwrap();
+
+    let app = app_for_workspace(&dir);
+
+    app.scope(async || {
+        let admin = create_user_with_perms(
+            "Limit Admin",
+            "limit-admin@fieldnotes.dev",
+            "limit-admin-role",
+            json!(["*"]),
+        )
+        .await?;
+
+        // 1. Small valid PNG (~120 bytes <= 2048) succeeds.
+        let small_png = build_solid_png(8, 8, [10, 20, 30]);
+        assert!(small_png.len() < 2048);
+        app.post("/cp/assets/upload")
+            .header("Accept", "application/json")
+            .attach(
+                "file",
+                Attachment::from_data(small_png, "tiny.png").mime("image/png"),
+            )
+            .acting_as(&admin)
+            .await
+            .assert_status(201);
+
+        // 2. Payload exceeding `max_upload_bytes + 64 KiB` multipart headroom is rejected early by
+        //    dynamic `LimitUploads` with HTTP 413 Content Too Large.
+        let huge_payload = vec![b'A'; 96 * 1024];
+        app.post("/cp/assets/upload")
+            .header("Accept", "application/json")
+            .attach(
+                "file",
+                Attachment::from_data(huge_payload, "oversized.png").mime("image/png"),
+            )
+            .acting_as(&admin)
+            .await
+            .assert_status(413);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn cp_assets_serve_file_returns_413_for_files_exceeding_max_bytes() -> laravel::Result<()> {
+    let dir = build_assets_workspace(false);
+    let oversized_path = dir
+        .path()
+        .join("storage/app/public/assets/oversized-preview.bin");
+    // Sparse file exceeding the 64 MiB serve_file ceiling (zero real disk blocks allocated).
+    let file = fs::File::create(&oversized_path)?;
+    file.set_len(64 * 1024 * 1024 + 1024)?;
+
+    let app = app_for_workspace(&dir);
+
+    app.scope(async || {
+        let admin = create_admin().await?;
+
+        let resp = app
+            .get("/cp/assets/file/oversized-preview.bin")
+            .acting_as(&admin)
+            .await;
+        resp.assert_status(413);
+        let body: Value = resp.json();
+        assert_eq!(body["error"], "file_too_large");
+
+        Ok(())
+    })
+    .await
+}

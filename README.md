@@ -4,9 +4,9 @@
 [![Release](https://github.com/reachweb/stoke/actions/workflows/release.yml/badge.svg)](https://github.com/reachweb/stoke/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**Content as code. Editing as craft.**
+**Content as code. Editing as craft.** · [stoke.rs](https://stoke.rs)
 
-The flat-file CMS that agents and editors both understand — shipped as a single compiled Rust binary built on [`laravel-rust`](https://github.com/laravel/rust-framework) (`v0.1.5`, public beta).
+The flat-file CMS that agents and editors both understand — shipped as a single compiled Rust binary built on [`laravel-rust`](https://github.com/laravel/rust-framework) (`v0.4.0`, public beta).
 
 ---
 
@@ -29,7 +29,7 @@ Stoke gives developers, editors, and coding agents one content system with plain
 Tagged releases publish self-contained, stripped `stoke` binaries (with the compiled Control Panel embedded) for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin`, alongside multi-arch GHCR container images (`ghcr.io/reachweb/stoke`).
 
 ```bash
-VERSION="v0.1.0"
+VERSION="v0.2.0"
 TARGET="aarch64-apple-darwin" # or x86_64-unknown-linux-gnu / aarch64-unknown-linux-gnu
 
 # 1. Download, verify SHA-256 checksum, and install the binary
@@ -105,14 +105,14 @@ Recorded on an Apple M4 Pro (12 cores, 24 GiB RAM, `rustc 1.100.1`, release prof
 
 | Benchmark (2,050-entry corpus) | Median | `p99` | Target |
 | :--- | :---: | :---: | :---: |
-| Cold boot (`ContentGraph::build`) | **666.6 ms** | 875.7 ms | — |
-| Uncached rich article SSR (relations + `<picture>` + Replicator + `seo_head()`) | **797 µs** | **1.11 ms** | `< 2.0 ms` |
-| Uncached nested structured page SSR | **328 µs** | **0.38 ms** | `< 2.0 ms` |
-| Uncached articles archive (1,200 entries) | **247 µs** | **0.27 ms** | `< 2.0 ms` |
-| `StaticHtmlCache` HIT (`200 OK` & `304 Not Modified`) | **171 ns** | **< 0.001 ms** | `< 0.3 ms` |
-| SQLite FTS5 BM25 search + `<mark>` snippets | **1.79 ms** | **2.02 ms** | `< 5.0 ms` |
-| Image transform (`1600×900 -> 800×500` Lanczos3 WebP) | **33.95 ms** (cold) / **221 µs** (cache hit) | 32.60 ms | — |
-| Steady-state memory (2,050 entries + FTS5 + caches) | **58.5 MiB** (`phys_footprint`) / **73.0 MiB** RSS | — | — |
+| Cold boot (`ContentGraph::build`) | **646.9 ms** | 892.2 ms | — |
+| Uncached rich article SSR (relations + `<picture>` + Replicator + `seo_head()`) | **778.6 µs** | **0.923 ms** | `< 2.0 ms` |
+| Uncached nested structured page SSR | **324.5 µs** | **0.350 ms** | `< 2.0 ms` |
+| Uncached articles archive (1,200 entries) | **246.6 µs** | **0.320 ms** | `< 2.0 ms` |
+| `StaticHtmlCache` HIT (`200 OK` & `304 Not Modified`) | **164.8 ns** | **< 0.001 ms** | `< 0.3 ms` |
+| SQLite FTS5 BM25 search (`rusqlite`) + `<mark>` snippets | **1.673 ms** | **2.111 ms** | `< 5.0 ms` |
+| Image transform (`1600×900 -> 800×500` Lanczos3 WebP) | **32.59 ms** (cold) / **231 µs** (cache hit) | 33.78 ms | — |
+| Memory footprint (2,050 entries + FTS5 + caches + 1-shot WebP/AVIF) | **84.7 MiB** peak `phys_footprint` / **100.2 MiB** RSS | — | — |
 
 ---
 
@@ -128,7 +128,7 @@ Recorded on an Apple M4 Pro (12 cores, 24 GiB RAM, `rustc 1.100.1`, release prof
 | [`docs/DESIGN_SYSTEM.md`](docs/DESIGN_SYSTEM.md) | Control Panel Ink & Coral three-layer CSS token architecture, white-label accent overrides, status semantics, `shadcn/ui` primitives, keyboard shortcuts, and custom fieldtype extensions |
 | [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) | Single-binary VPS (`systemd` + Caddy/Nginx + Reverb + SQLite WAL backups), Docker & Compose, Laravel Cloud notes, and static export workflows |
 | [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) | Reproducible Criterion benchmarks (`benches/content_engine.rs`) and live HTTP load script (`scripts/bench_http.sh`) |
-| [`docs/LARAVEL_RUST_COMPAT.md`](docs/LARAVEL_RUST_COMPAT.md) | Verified `laravel-rust v0.1.5` contracts and `src/compat/` adapters |
+| [`docs/LARAVEL_RUST_COMPAT.md`](docs/LARAVEL_RUST_COMPAT.md) | Verified `laravel-rust v0.4.0` contracts and `src/compat/` adapters |
 | [`CHANGELOG.md`](CHANGELOG.md) | Release notes and unreleased changes |
 
 ---

@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { Head, router } from '@inertiajs/react';
+import { Head, router, usePage } from '@inertiajs/react';
 import {
     AlertCircle,
     BookOpen,
@@ -49,6 +49,7 @@ import { Switch } from '@/components/ui/switch';
 import { useSaveScope } from '@/hooks/useHotkeys';
 import { StudioLayout } from '@/layouts/StudioLayout';
 import { isSafeLinkHref } from '@/lib/aesopCodec';
+import { resolveCpPrefixFromDom, sanitizeRelativeCpPrefix } from '@/lib/csrf';
 import {
     appendTreeChild,
     findAncestorChain,
@@ -64,6 +65,7 @@ import type {
     NavigationEditPayload,
     NavItemDto,
 } from '@/types/blueprint';
+import type { SharedPageProps } from '@/types/inertia';
 
 interface NavNodeMeta {
     entryId: string | null;
@@ -167,6 +169,10 @@ export default function NavigationsEdit({
     navigations,
     canEdit,
 }: NavigationEditPayload) {
+    const page = usePage<SharedPageProps>();
+    const cpPrefix = page.props.brand?.cpPrefix
+        ? sanitizeRelativeCpPrefix(page.props.brand.cpPrefix)
+        : resolveCpPrefixFromDom();
     const [tree, setTree] = React.useState<TreeItemNode<NavNodeMeta>[]>(() =>
         dtoToTreeNodes(initialTreeDto),
     );
@@ -237,7 +243,7 @@ export default function NavigationsEdit({
         if (entryQuery.trim()) params.set('q', entryQuery.trim());
         params.set('site', navigation.site);
 
-        fetch(`/cp/api/relations/entries?${params.toString()}`, {
+        fetch(`${cpPrefix}/api/relations/entries?${params.toString()}`, {
             credentials: 'same-origin',
             headers: { Accept: 'application/json' },
             signal: controller.signal,
@@ -249,7 +255,7 @@ export default function NavigationsEdit({
             .catch(() => {});
 
         return () => controller.abort();
-    }, [entryPickerOpen, entryQuery, navigation.site]);
+    }, [cpPrefix, entryPickerOpen, entryQuery, navigation.site]);
 
     // Unsaved changes navigation guard (`R4.1 §5.4`).
     React.useEffect(() => {
@@ -411,7 +417,7 @@ export default function NavigationsEdit({
         <StudioLayout
             activeSection="navigations"
             breadcrumbs={[
-                { label: 'Navigations', href: '/cp/navigations' },
+                { label: 'Navigations', href: `${cpPrefix}/navigations` },
                 { label: navigation.title },
             ]}
             contentClassName="px-4 pb-16 pt-5 lg:px-8 lg:pt-7"

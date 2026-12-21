@@ -12,7 +12,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
-use std::fs;
 use std::io;
 use std::path::{Component, Path};
 
@@ -27,20 +26,21 @@ use laravel::http::{IntoResponse, Redirect, Request, Response, StatusCode, Uploa
 use laravel::inertia::props;
 use laravel::routing::Params;
 use laravel::session::Session;
+use laravel::validation::{Field, Rule, RuleError, Rules, ValidRequest, ValidationRule};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use stoke_core::config::MediaFit;
-use stoke_core::fs::SafePath;
 use stoke_core::models::{Entry, NavNode};
 use stoke_core::schema::{AesopNode, EntryStatus, FieldValue};
 use stoke_core::store::ContentGraph;
 use stoke_media::{
     AssetItem, AssetMetaUpdate, DEFAULT_FOCAL_POINT, HARD_MAX_DECODE_PIXELS, MediaError,
     OutputFormat, SIDECAR_DIR_NAME, TransformParams, find_asset_backlinks, mime_matches_allowlist,
-    preset_url, signed_custom_url,
+    normalize_asset_rel_path, preset_url, signed_custom_url,
 };
 
 use crate::compat::inertia::{FieldError, render_cp, to_invalid_input};
+use crate::http::errors::cp_json_error;
 use crate::http::handlers::cp::entries::{
     json_no_store, load_user_roles, not_found_response, parse_query_map, read_json_payload,
     record_cp_audit, roles_allow_any, wants_json_api,
@@ -218,12 +218,44 @@ struct UpdateAssetMetaPayload {
     focal_point: Option<IncomingFocalPoint>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CreateFolderPayload {
+/// Validated folder creation payload (`POST /cp/assets/folders`, Precognition-enabled).
+#[laravel::input]
+#[validate(authenticated, rules = Self::rules)]
+pub struct CreateFolderInput {
     #[serde(default)]
-    parent: Option<String>,
-    name: String,
+    pub parent: Option<String>,
+    #[validate(required)]
+    pub name: String,
+}
+
+struct ValidFolderNameRule;
+
+impl ValidationRule for ValidFolderNameRule {
+    async fn validate(&self, field: &Field<'_>) -> Result<(), RuleError> {
+        let raw = field.value.and_then(|v| v.as_str()).unwrap_or("");
+        sanitize_folder_name(raw)
+            .map(|_| ())
+            .map_err(|msg| field.reject(msg))
+    }
+}
+
+struct ValidFolderParentRule;
+
+impl ValidationRule for ValidFolderParentRule {
+    async fn validate(&self, field: &Field<'_>) -> Result<(), RuleError> {
+        let raw = field.value.and_then(|v| v.as_str()).unwrap_or("");
+        sanitize_folder_rel_path(raw)
+            .map(|_| ())
+            .map_err(|msg| field.reject(msg))
+    }
+}
+
+impl CreateFolderInput {
+    async fn rules(&self, _request: &Request, rules: Rules) -> laravel::Result<Rules> {
+        Ok(rules
+            .field("name", [Rule::custom(ValidFolderNameRule)])
+            .field("parent", [Rule::custom(ValidFolderParentRule)]))
+    }
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -861,28 +893,46 @@ pub(crate) fn build_asset_dto(
     }
 }
 
-/// Scans physical directories under `asset_root` (ignoring `.meta`, hidden dotfiles, and symlinks)
-/// and combines them with asset file paths to produce a deterministic hierarchical folder tree.
-fn build_folder_tree(asset_root: &Path, all_assets: &[AssetItemDto]) -> Vec<AssetFolderDto> {
+/// Combines directories reported by the active [`stoke_media::MediaDisk`] (ignoring `.meta` and
+/// hidden dot-segments) with asset file paths to produce a deterministic hierarchical folder tree
+/// across both local filesystem and S3-compatible storage backends.
+fn build_folder_tree(disk_dirs: &[String], all_assets: &[AssetItemDto]) -> Vec<AssetFolderDto> {
     let mut direct_counts: HashMap<String, usize> = HashMap::new();
     let mut folder_paths: BTreeMap<String, ()> = BTreeMap::new();
 
     for asset in all_assets {
         *direct_counts.entry(asset.folder.clone()).or_insert(0) += 1;
-        if !asset.folder.is_empty() {
-            let mut acc = String::new();
-            for seg in asset.folder.split('/') {
-                if !acc.is_empty() {
-                    acc.push('/');
-                }
-                acc.push_str(seg);
-                folder_paths.insert(acc.clone(), ());
-            }
-        }
+        insert_folder_ancestors(&asset.folder, &mut folder_paths);
     }
 
-    if asset_root.is_dir() {
-        scan_disk_folders(asset_root, "", 0, &mut folder_paths);
+    for dir in disk_dirs {
+        let trimmed = dir.trim().trim_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let segments: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+        if segments.len() > MAX_FOLDER_SCAN_DEPTH
+            || segments
+                .iter()
+                .any(|seg| seg.starts_with('.') || *seg == SIDECAR_DIR_NAME)
+        {
+            continue;
+        }
+        insert_folder_ancestors(&segments.join("/"), &mut folder_paths);
+    }
+
+    fn insert_folder_ancestors(folder: &str, out: &mut BTreeMap<String, ()>) {
+        if folder.is_empty() {
+            return;
+        }
+        let mut acc = String::new();
+        for seg in folder.split('/') {
+            if !acc.is_empty() {
+                acc.push('/');
+            }
+            acc.push_str(seg);
+            out.insert(acc.clone(), ());
+        }
     }
 
     fn build_children(
@@ -915,41 +965,6 @@ fn build_folder_tree(asset_root: &Path, all_assets: &[AssetItemDto]) -> Vec<Asse
     }
 
     build_children("", 0, &folder_paths, &direct_counts)
-}
-
-fn scan_disk_folders(
-    dir: &Path,
-    prefix: &str,
-    depth: usize,
-    out: &mut BTreeMap<String, ()>,
-) {
-    if depth >= MAX_FOLDER_SCAN_DEPTH {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if !ft.is_dir() || ft.is_symlink() {
-            continue;
-        }
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        if name.starts_with('.') || name == SIDECAR_DIR_NAME {
-            continue;
-        }
-        let rel = if prefix.is_empty() {
-            name
-        } else {
-            format!("{prefix}/{name}")
-        };
-        out.insert(rel.clone(), ());
-        scan_disk_folders(&entry.path(), &rel, depth + 1, out);
-    }
 }
 
 fn asset_matches_mime_filter(asset: &AssetItemDto, filter: &str) -> bool {
@@ -1002,14 +1017,16 @@ fn build_limits(state: &AppState) -> AssetLimitsDto {
     }
 }
 
-fn map_media_error_to_http(err: MediaError) -> (StatusCode, String, &'static str) {
+fn map_media_error_to_http(
+    err: MediaError,
+) -> laravel::Result<(StatusCode, String, &'static str)> {
     match err {
-        MediaError::EmptyUpload => (
+        MediaError::EmptyUpload => Ok((
             StatusCode::UNPROCESSABLE_ENTITY,
             "Uploaded file is empty.".to_owned(),
             "empty_upload",
-        ),
-        MediaError::FileTooLarge { size, max_bytes } => (
+        )),
+        MediaError::FileTooLarge { size, max_bytes } => Ok((
             StatusCode::PAYLOAD_TOO_LARGE,
             format!(
                 "File size ({}) exceeds the {} limit.",
@@ -1017,22 +1034,22 @@ fn map_media_error_to_http(err: MediaError) -> (StatusCode, String, &'static str
                 format_bytes(max_bytes)
             ),
             "file_too_large",
-        ),
-        MediaError::DisallowedMimeType { mime } => (
+        )),
+        MediaError::DisallowedMimeType { mime } => Ok((
             StatusCode::UNPROCESSABLE_ENTITY,
             format!("File type '{mime}' is not allowed."),
             "disallowed_mime",
-        ),
-        MediaError::MimeMismatch { declared, detected } => (
+        )),
+        MediaError::MimeMismatch { declared, detected } => Ok((
             StatusCode::UNPROCESSABLE_ENTITY,
             format!("File content ({detected}) does not match declared type ({declared})."),
             "mime_mismatch",
-        ),
-        MediaError::UnsafeSvg(reason) => (
+        )),
+        MediaError::UnsafeSvg(reason) => Ok((
             StatusCode::UNPROCESSABLE_ENTITY,
             format!("Unsafe SVG rejected: {reason}"),
             "unsafe_svg",
-        ),
+        )),
         MediaError::DimensionsExceeded {
             width,
             height,
@@ -1046,50 +1063,53 @@ fn map_media_error_to_http(err: MediaError) -> (StatusCode, String, &'static str
                 .saturating_mul(u64::from(max_height))
                 .min(HARD_MAX_DECODE_PIXELS) as f64)
                 / 1_000_000.0;
-            (
+            Ok((
                 StatusCode::UNPROCESSABLE_ENTITY,
                 format!(
                     "Over the {max_mp:.1} MP / {max_width}×{max_height} limit ({width}×{height}, {mp:.1} MP)."
                 ),
                 "dimensions_exceeded",
-            )
+            ))
         }
-        MediaError::UnsupportedImageDimensions(reason) => (
+        MediaError::UnsupportedImageDimensions(_) => Ok((
             StatusCode::UNPROCESSABLE_ENTITY,
-            format!("Could not read image dimensions: {reason}"),
+            "Could not read image dimensions. Ensure the file is a valid image.".to_owned(),
             "invalid_image",
-        ),
-        MediaError::InvalidPath(reason) => (
+        )),
+        MediaError::InvalidPath(_) => Ok((
             StatusCode::BAD_REQUEST,
-            format!("Invalid asset path: {reason}"),
+            "Invalid asset path.".to_owned(),
             "invalid_path",
-        ),
-        MediaError::InvalidFocalPoint { .. } => (
+        )),
+        MediaError::InvalidFocalPoint { .. } => Ok((
             StatusCode::UNPROCESSABLE_ENTITY,
             "Focal point coordinates must be within 0..=100.".to_owned(),
             "invalid_focal_point",
-        ),
-        MediaError::AssetNotFound(path) => (
+        )),
+        MediaError::AssetNotFound(path) => Ok((
             StatusCode::NOT_FOUND,
             format!("Asset '{path}' was not found."),
             "not_found",
-        ),
+        )),
+        MediaError::AssetAlreadyExists(path) => Ok((
+            StatusCode::CONFLICT,
+            format!("Asset '{path}' already exists."),
+            "asset_already_exists",
+        )),
         MediaError::AssetReferenced {
             path,
             referencing_entries,
-        } => (
+        } => Ok((
             StatusCode::CONFLICT,
             format!(
                 "Asset '{path}' is still referenced by {} item(s).",
                 referencing_entries.len()
             ),
             "asset_referenced",
-        ),
-        other => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Media operation failed: {other}"),
-            "media_error",
-        ),
+        )),
+        // Internal storage, filesystem I/O, or sidecar codec failures propagate as 5xx errors so
+        // Laravel's error handler reports stack frames and sanitizes messages via `public_message`.
+        other => Err(other.into()),
     }
 }
 
@@ -1141,7 +1161,7 @@ async fn resolve_unique_upload_path(
         }
     }
 
-    let suffix = ulid::Ulid::new().to_string().to_ascii_lowercase();
+    let suffix = ulid::Ulid::generate().to_string().to_ascii_lowercase();
     let fallback_name = match ext {
         Some(e) => format!("{stem}-{suffix}.{e}"),
         None => format!("{stem}-{suffix}"),
@@ -1256,19 +1276,26 @@ pub async fn index(
     };
 
     let graph = state.content_store.load();
+    let count_epoch = state.assets_count_epoch();
     let raw_items = state
         .media_service
         .list_folder("", true)
         .await
         .map_err(|err| io::Error::other(format!("failed to list assets: {err}")))?;
+    state.set_assets_count_cache_if_epoch(raw_items.len(), count_epoch);
 
     let all_assets: Vec<AssetItemDto> = raw_items
         .iter()
         .map(|item| build_asset_dto(&state, &graph, item, cp_prefix))
         .collect();
 
-    let asset_root = state.root().join(&config.storage.asset_root);
-    let folders = build_folder_tree(&asset_root, &all_assets);
+    let disk_dirs = state
+        .media_service
+        .disk()
+        .list_directories("", true)
+        .await
+        .unwrap_or_default();
+    let folders = build_folder_tree(&disk_dirs, &all_assets);
 
     let total_files = all_assets.len();
     let total_bytes: u64 = all_assets.iter().map(|a| a.size).sum();
@@ -1420,6 +1447,17 @@ pub async fn serve_file(
         Err(MediaError::InvalidPath(_)) => {
             return Ok((StatusCode::BAD_REQUEST, "Invalid asset path.").into_response());
         }
+        Err(MediaError::FileTooLarge { size, max_bytes }) => {
+            return Ok(cp_json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "file_too_large",
+                format!(
+                    "Asset size ({}) exceeds the {} limit.",
+                    format_bytes(size),
+                    format_bytes(max_bytes)
+                ),
+            ));
+        }
         Err(err) => {
             tracing::error!(error = %err, path = %trimmed, "failed reading CP asset file");
             return Ok((StatusCode::INTERNAL_SERVER_ERROR, "Failed to read asset.").into_response());
@@ -1537,20 +1575,23 @@ pub async fn upload(
         }
 
         let clean = raw_replace.trim_start_matches('/');
-        let asset_root = state.root().join(&config.storage.asset_root);
-        if stoke_media::is_sidecar_path(clean)
-            || stoke_media::sidecar_path_for(clean).is_err()
-            || SafePath::resolve(&asset_root, clean).is_err()
-        {
-            return Ok(json_no_store(
-                StatusCode::BAD_REQUEST,
-                json!({
-                    "error": "invalid_path",
-                    "message": "Invalid target replacement path.",
-                }),
-            ));
+        match normalize_asset_rel_path(clean) {
+            Ok(path)
+                if !stoke_media::is_sidecar_path(&path)
+                    && stoke_media::sidecar_path_for(&path).is_ok() =>
+            {
+                path
+            }
+            _ => {
+                return Ok(json_no_store(
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "error": "invalid_path",
+                        "message": "Invalid target replacement path.",
+                    }),
+                ));
+            }
         }
-        clean.to_owned()
     } else {
         let folder = match sanitize_folder_rel_path(input.folder.as_deref().unwrap_or("")) {
             Ok(f) => f,
@@ -1599,16 +1640,13 @@ pub async fn upload(
         .upload(&target_rel_path, bytes, declared_mime)
         .await
     {
-        Ok(item) => item,
+        Ok(item) => {
+            state.invalidate_assets_count_cache();
+            item
+        }
         Err(err) => {
-            let (status, message, code) = map_media_error_to_http(err);
-            return Ok(json_no_store(
-                status,
-                json!({
-                    "error": code,
-                    "message": message,
-                }),
-            ));
+            let (status, message, code) = map_media_error_to_http(err)?;
+            return Ok(cp_json_error(status, code, message));
         }
     };
 
@@ -1644,6 +1682,7 @@ pub async fn upload(
             patch = patch.with_credit(Some(cr));
         }
         if let Ok(updated_meta) = state.media_service.update_meta(&uploaded.path, patch).await {
+            state.invalidate_media_metadata_cache(Some(&uploaded.path));
             uploaded.meta = Some(updated_meta);
         }
     }
@@ -1680,11 +1719,11 @@ pub async fn create_folder(
     Authenticated(user): Authenticated<User>,
     state: Inject<AppState>,
     session: Session,
-    mut request: Request,
+    input: ValidRequest<CreateFolderInput>,
 ) -> laravel::Result<Response> {
     let config = state.content_store.config();
     let cp_prefix = config.brand.cp_prefix.trim_end_matches('/');
-    let payload: CreateFolderPayload = read_json_payload(&mut request).await?;
+    let (payload, request) = input.into_parts();
 
     let parent = match sanitize_folder_rel_path(payload.parent.as_deref().unwrap_or("")) {
         Ok(p) => p,
@@ -1701,20 +1740,22 @@ pub async fn create_folder(
         format!("{parent}/{name}")
     };
 
-    let asset_root = state.root().join(&config.storage.asset_root);
-    let abs_root = asset_root.clone();
-    let rel_clone = rel_folder.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
-        fs::create_dir_all(&abs_root).map_err(|e| format!("failed to prepare asset root: {e}"))?;
-        let safe = SafePath::resolve(&abs_root, &rel_clone)
-            .map_err(|e| format!("invalid folder path: {e}"))?;
-        fs::create_dir_all(safe.as_path())
-            .map_err(|e| format!("failed to create folder: {e}"))?;
-        Ok(())
-    })
-    .await
-    .map_err(|err| io::Error::other(format!("folder task failed: {err}")))?
-    .map_err(|msg| to_invalid_input(&[FieldError::new("name", msg)], None))?;
+    match state
+        .media_service
+        .disk()
+        .create_directory(&rel_folder)
+        .await
+    {
+        Ok(()) => {}
+        Err(MediaError::InvalidPath(_)) => {
+            return Err(to_invalid_input(
+                &[FieldError::new("name", "Invalid folder path.")],
+                None,
+            )
+            .into());
+        }
+        Err(err) => return Err(err.into()),
+    }
 
     record_cp_audit(
         &user,
@@ -1835,16 +1876,13 @@ pub async fn update_meta(
     }
 
     let updated_meta = match state.media_service.update_meta(clean_path, patch).await {
-        Ok(meta) => meta,
+        Ok(meta) => {
+            state.invalidate_media_metadata_cache(Some(clean_path));
+            meta
+        }
         Err(err) => {
-            let (status, message, code) = map_media_error_to_http(err);
-            return Ok(json_no_store(
-                status,
-                json!({
-                    "error": code,
-                    "message": message,
-                }),
-            ));
+            let (status, message, code) = map_media_error_to_http(err)?;
+            return Ok(cp_json_error(status, code, message));
         }
     };
 
@@ -1961,15 +1999,10 @@ pub async fn destroy(
         .delete(clean_path, Some(&graph), force)
         .await
     {
-        let (status, message, code) = map_media_error_to_http(err);
-        return Ok(json_no_store(
-            status,
-            json!({
-                "error": code,
-                "message": message,
-            }),
-        ));
+        let (status, message, code) = map_media_error_to_http(err)?;
+        return Ok(cp_json_error(status, code, message));
     }
+    state.invalidate_assets_count_cache();
 
     record_cp_audit(
         &user,

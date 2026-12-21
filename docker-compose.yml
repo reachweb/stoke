@@ -12,10 +12,12 @@
 #      REVERB_HOST=reverb for internal publishing and STOKE_REVERB_PUBLIC_URL=ws://127.0.0.1:8080
 #      or wss://cms.example.com for browser WebSockets):
 #        BROADCAST_CONNECTION=reverb docker compose --profile reverb up -d --build
-#   4. With PostgreSQL operational database (and Reverb):
+#   4. With background queue worker (required for durable webhooks & scheduled publishing):
+#        docker compose --profile worker up -d --build
+#   5. With PostgreSQL operational database (and Reverb / worker):
 #        DB_CONNECTION=pgsql DATABASE_URL=postgres://stoke:change-me@postgres:5432/stoke \
-#          docker compose --profile postgres --profile reverb up -d --build
-#   5. Run migrations once against a fresh database:
+#          docker compose --profile postgres --profile reverb --profile worker up -d --build
+#   6. Run migrations once against a fresh database:
 #        docker compose exec stoke stoke migrate --force
 
 services:
@@ -89,7 +91,11 @@ services:
       - "${REVERB_PUBLIC_PORT:-8080}:8080"
     environment:
       APP_ENV: "${APP_ENV:-production}"
+      APP_URL: "${APP_URL:-http://127.0.0.1:8000}"
       APP_KEY: "${APP_KEY:?Set APP_KEY in .env before starting Reverb}"
+      DB_CONNECTION: "${DB_CONNECTION:-sqlite}"
+      DB_DATABASE: "${DB_DATABASE:-/app/storage/stoke.sqlite}"
+      CACHE_STORE: "${CACHE_STORE:-database}"
       BROADCAST_CONNECTION: "reverb"
       REVERB_APP_ID: "${REVERB_APP_ID:?Set REVERB_APP_ID when running the reverb profile}"
       REVERB_APP_KEY: "${REVERB_APP_KEY:?Set REVERB_APP_KEY when running the reverb profile}"
@@ -97,6 +103,43 @@ services:
       REVERB_SERVER_HOST: "0.0.0.0"
       REVERB_SERVER_PORT: "8080"
       REVERB_SCHEME: "${REVERB_SCHEME:-http}"
+      # Optional origin & proxy hardening overrides read from `.env`:
+      #   REVERB_APP_ALLOWED_ORIGINS, STOKE_REVERB_ALLOWED_ORIGINS,
+      #   STOKE_REVERB_UPGRADE_RPM, STOKE_REVERB_API_RPM, STOKE_TRUSTED_PROXIES, DATABASE_URL
+    volumes:
+      - ./config:/app/config:ro
+      - stoke_storage:/app/storage
+
+  worker:
+    image: stoke-cms:local
+    profiles: ["worker"]
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    depends_on:
+      stoke:
+        condition: service_healthy
+    command: ["queue:work", "--queue=default,webhooks"]
+    environment:
+      APP_NAME: "${APP_NAME:-Stoke}"
+      APP_ENV: "${APP_ENV:-production}"
+      APP_DEBUG: "${APP_DEBUG:-false}"
+      APP_URL: "${APP_URL:-http://127.0.0.1:8000}"
+      APP_KEY: "${APP_KEY:?Set APP_KEY in .env before starting Stoke worker}"
+      DB_CONNECTION: "${DB_CONNECTION:-sqlite}"
+      DB_DATABASE: "${DB_DATABASE:-/app/storage/stoke.sqlite}"
+      CACHE_STORE: "${CACHE_STORE:-database}"
+      QUEUE_CONNECTION: "${QUEUE_CONNECTION:-database}"
+      BROADCAST_CONNECTION: "${BROADCAST_CONNECTION:-discard}"
+    volumes:
+      - ./config:/app/config
+      - ./blueprints:/app/blueprints
+      - ./fieldsets:/app/fieldsets
+      - ./blocks:/app/blocks
+      - ./content:/app/content
+      - ./templates:/app/templates
+      - stoke_storage:/app/storage
 
   postgres:
     image: postgres:16-alpine

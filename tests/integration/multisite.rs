@@ -492,3 +492,184 @@ async fn multisite_rbac_and_invalid_site_enforced_fail_closed() -> laravel::Resu
     })
     .await
 }
+
+#[laravel::test]
+async fn multisite_outdated_counts_batch_across_multiple_locales_without_n_plus_one()
+-> laravel::Result<()> {
+    use std::sync::{Arc, Mutex};
+
+    let dir = build_multisite_workspace();
+    let app = multisite_app(dir.path());
+
+    app.scope(async || {
+        let admin = create!(User {
+            name: "Admin User",
+            email: "admin-batch@fieldnotes.dev",
+            password: "password-secret-123",
+            is_super_admin: true,
+        })
+        .await?;
+
+        // Localize origin entry into BOTH `fr` and `de`.
+        let fr_res = app
+            .post(format!("/cp/entries/{ORIGIN_EN_ID}/localize/fr"))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        fr_res.assert_created();
+        let fr_id = fr_res.json()["id"].as_str().unwrap().to_owned();
+
+        let de_res = app
+            .post(format!("/cp/entries/{ORIGIN_EN_ID}/localize/de"))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        de_res.assert_created();
+        let de_id = de_res.json()["id"].as_str().unwrap().to_owned();
+
+        // Update 2 localizable fields (`title` and `summary`) on the `en` origin entry so both
+        // `fr` and `de` record 2 outdated fields atomically inside a single transaction.
+        let update_origin = app
+            .put(format!("/cp/collections/articles/entries/{ORIGIN_EN_ID}"))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({
+                "slug": "zero-js-delivery",
+                "status": "published",
+                "blueprint": "collections/articles/article",
+                "site": "en",
+                "data": {
+                    "title": "Zero-JS Static Delivery v2",
+                    "summary": "Updated summary across all locales.",
+                    "reading_time": 6,
+                    "featured_image": "/assets/hero.jpg"
+                },
+                "bodyMarkdown": "Original English body copy."
+            }))
+            .await;
+        update_origin.assert_ok();
+
+        // Record SQL during `GET /cp/collections/articles/entries/{ORIGIN_EN_ID}` and verify
+        // outdated counts for `en`, `fr`, and `de` execute in 1 grouped query (zero N+1, no `= 1`).
+        let executed_sql: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sql_log = Arc::clone(&executed_sql);
+        db::listen(move |info| {
+            sql_log.lock().unwrap().push(info.sql.clone());
+        });
+
+        let edit_resp = app
+            .get(format!("/cp/collections/articles/entries/{ORIGIN_EN_ID}"))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .await;
+        edit_resp.assert_ok();
+        let edit_json: Value = edit_resp.json();
+        let localizations = edit_json["locales"]
+            .as_array()
+            .expect("locales array");
+
+        let fr_loc = localizations
+            .iter()
+            .find(|l| l["entryId"].as_str() == Some(fr_id.as_str()))
+            .expect("fr localization present");
+        let de_loc = localizations
+            .iter()
+            .find(|l| l["entryId"].as_str() == Some(de_id.as_str()))
+            .expect("de localization present");
+        assert_eq!(fr_loc["outdatedCount"], 2);
+        assert_eq!(de_loc["outdatedCount"], 2);
+
+        let state_queries: Vec<String> = executed_sql
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|q| q.contains("entry_localization_field_states"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            state_queries.len(),
+            1,
+            "outdated counts across locales must run in a single grouped SQL query: {state_queries:#?}"
+        );
+        assert!(
+            state_queries[0].to_ascii_uppercase().contains("GROUP BY"),
+            "expected GROUP BY query, got: {}",
+            state_queries[0]
+        );
+        assert!(
+            !state_queries[0].contains("is_outdated = 1"),
+            "query must use typed boolean binding, not SQLite integer literal `= 1`: {}",
+            state_queries[0]
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn production_trust_hosts_accepts_distinct_multisite_domains_and_blocks_untrusted_hosts() {
+    let dir = build_multisite_workspace();
+    // Configure distinct production domains for `en` and `fr`.
+    fs::write(
+        dir.path().join("config/stoke.yaml"),
+        r##"
+brand:
+  name: Stoke
+  accent_hex: "#1B1B1F"
+  cp_prefix: /cp
+sites:
+  - handle: en
+    name: Fieldnotes
+    locale: en-US
+    url_prefix: /
+    url: https://fieldnotes.dev
+    default: true
+  - handle: fr
+    name: Carnets
+    locale: fr-FR
+    url_prefix: /
+    url: https://carnets.fr
+"##,
+    )
+    .unwrap();
+
+    let prod_app = app::app::configure_with_root(dir.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("APP_ENV", "production"),
+            ("APP_DEBUG", "false"),
+            ("APP_URL", "https://fieldnotes.dev"),
+            (
+                "STOKE_MEDIA_SIGNING_KEY",
+                "multisite-prod-signing-key-32-bytes-min",
+            ),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("BROADCAST_CONNECTION", "discard"),
+        ])
+        .create();
+
+    // Primary APP_URL domain -> 200 OK.
+    let en_resp = prod_app
+        .get("/articles/zero-js-static-delivery")
+        .header("Host", "fieldnotes.dev")
+        .await;
+    en_resp.assert_ok();
+
+    // Distinct second site domain -> 200 OK on /robots.txt (NOT 400 Bad Request from TrustHosts).
+    let fr_robots = prod_app
+        .get("/robots.txt")
+        .header("Host", "carnets.fr")
+        .await;
+    fr_robots.assert_ok();
+
+    // Untrusted external Host header MUST still fail closed with 400 Bad Request.
+    let untrusted = prod_app
+        .get("/robots.txt")
+        .header("Host", "attacker.invalid")
+        .await;
+    untrusted.assert_status(400);
+}

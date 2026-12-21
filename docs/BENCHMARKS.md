@@ -1,8 +1,9 @@
-# Stoke CMS — Performance Benchmarks & Baseline Metrics (`T6.2`)
+# Stoke CMS — Performance Benchmarks & Baseline Metrics (`T6.2` / `R7.1` Wave 6)
 
-> **Date Recorded:** 2026-12-19  
-> **Suite:** [`benches/content_engine.rs`](../benches/content_engine.rs) (Criterion `0.8.2`) & [`scripts/bench_http.sh`](../scripts/bench_http.sh)  
-> **Result Summary:** Every latency and memory budget defined in `CMS_IMPLEMENTATION_PLAN.md` (`T6.2`) passes with substantial headroom on a zero-validation-error **2,050-entry** multi-collection corpus.
+> **Date Recorded:** 2026-12-20  
+> **Baseline Stack:** `laravel-rust v0.4.0`, bundled `rusqlite 0.43.0` (`prepare_cached`, zero `sqlx`), `aws-lc-rs 1.20.0`, `minijinja 2.24`  
+> **Suites:** [`benches/content_engine.rs`](../benches/content_engine.rs) (Criterion `0.8.2`), [`tests/agent_benchmark/zero_to_site.rs`](../tests/agent_benchmark/zero_to_site.rs) (`R6.1` scorecard), & [`scripts/bench_http.sh`](../scripts/bench_http.sh)  
+> **Result Summary:** Every latency, memory, and agent-benchmark budget passes with substantial headroom on a zero-validation-error **2,050-entry** multi-collection corpus, with SQLite FTS5 search running **6.4%–8.1% faster** than the `v0.1.5` `sqlx` baseline.
 
 ---
 
@@ -14,6 +15,7 @@
 | **Memory** | 24 GiB unified RAM |
 | **OS** | macOS 27.0.1 (`Build 26A434`) |
 | **Rust Toolchain** | `rustc 1.100.1` / `cargo 1.100.1` (Rust Edition `2024`) |
+| **Framework & Drivers** | `laravel-rust 0.4.0`, `rusqlite 0.43.0` (`bundled`, `cache`), `aws-lc-rs 1.20.0` |
 | **Build Profile** | `bench` (`--release` optimizations enabled) |
 | **Benchmark Harness** | `criterion 0.8.2` (`async_tokio`, `html_reports`) + `/usr/bin/time -l` |
 
@@ -39,47 +41,70 @@ All Criterion timings report the bootstrapped 95% confidence interval (`[low, me
 
 | Subsystem & Benchmark | Target Budget | Criterion Median (95% CI) | Empirical `p50` | Empirical `p95` | Empirical `p99` | Throughput | Status |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Cold Boot** — `ContentGraph::build` (2,050 entries) | Fast cold boot | **666.6 ms** `[660.4, 672.7]` | 668.1 ms | 875.7 ms | 875.7 ms | 3,075 entries/s | **PASS** |
-| **Cold Boot** — `ContentStore::open` (2,050 entries) | Fast cold boot | **660.8 ms** `[655.6, 667.4]` | — | — | — | 3,102 entries/s | **PASS** |
-| **Uncached SSR** — Rich Article Show (`author` + `related` + `tags` + `<picture>` + Replicator + `seo_head()` + BLAKE3 ETag) | **p99 < 2.0 ms** | **797.0 µs** `[790.2, 804.1]` | 0.778 ms | 0.983 ms | **1.113 ms** | 1,255 pages/s (1 core) | **PASS** |
-| **Uncached SSR** — Nested Structured Page (ancestor cascade + 3 Replicator blocks + Markdown) | **p99 < 2.0 ms** | **328.4 µs** `[326.7, 330.4]` | 0.320 ms | 0.363 ms | **0.378 ms** | 3,045 pages/s (1 core) | **PASS** |
-| **Uncached SSR** — Articles Archive Index (`collection('articles', sort='published_at:desc', limit=20)` over 1,200 articles) | **p99 < 2.0 ms** | **246.9 µs** `[246.5, 247.3]` | 0.245 ms | 0.257 ms | **0.269 ms** | 4,050 pages/s (1 core) | **PASS** |
-| **Cached HTML** — `StaticHtmlCache` HIT (200 OK body lookup + ETag mismatch check) | **< 0.3 ms** | **170.9 ns** `[170.3, 171.5]` | < 0.001 ms | < 0.001 ms | **< 0.001 ms** | 5.85M hits/s | **PASS** |
-| **Cached HTML** — `StaticHtmlCache` HIT (`If-None-Match` -> 304 Not Modified) | **< 0.3 ms** | **170.2 ns** `[169.6, 170.7]` | < 0.001 ms | < 0.001 ms | **< 0.001 ms** | 5.88M hits/s | **PASS** |
-| **Cached HTML** — Reverse Tag Invalidation (`invalidate_tag` + re-insert) | Sub-millisecond | **781.5 ns** `[778.4, 786.1]` | — | — | — | 1.28M ops/s | **PASS** |
-| **SQLite FTS5 Search** — Global BM25 + `<mark>` Snippets (2,050 entries, limit 20) | **< 5.0 ms** | **1.787 ms** `[1.783, 1.791]` | 1.789 ms | 1.913 ms | **2.020 ms** | 560 queries/s | **PASS** |
-| **SQLite FTS5 Search** — Collection-Scoped Prefix Query (`articles`, limit 20) | **< 5.0 ms** | **1.523 ms** `[1.519, 1.527]` | — | — | — | 657 queries/s | **PASS** |
-| **Media Transform** — Uncached Decode + `fast_image_resize` Lanczos3 Linear-u16 SIMD + WebP `q=82` (`1600×900 -> 800×500`) | Native SIMD | **33.95 ms** `[32.31, 36.88]` | 32.52 ms | 32.60 ms | 32.60 ms | 44.5 MiB/s (~29.5 img/s) | **PASS** |
-| **Media Transform** — Uncached Decode + `fast_image_resize` Lanczos3 Linear-u16 SIMD + AVIF `q=70` (`1600×900 -> 800×500`) | Pure-Rust `ravif` | **253.44 ms** `[251.70, 256.86]` | 254.88 ms | 265.41 ms | 265.41 ms | 5.96 MiB/s (~4.0 img/s) | **PASS** |
-| **Media Transform** — `ImageTransformer::transform_preset("card")` Warm BLAKE3 Disk Cache HIT | Sub-millisecond | **220.8 µs** `[219.7, 222.3]` | — | — | — | 4,528 hits/s | **PASS** |
+| **Cold Boot** — `ContentGraph::build` (2,050 entries) | Fast cold boot | **646.9 ms** `[641.3, 652.1]` | 632.8 ms | 892.2 ms | 892.2 ms | 3,169 entries/s | **PASS** |
+| **Cold Boot** — `ContentStore::open` (2,050 entries) | Fast cold boot | **634.5 ms** `[630.4, 638.2]` | — | — | — | 3,231 entries/s | **PASS** |
+| **Uncached SSR** — Rich Article Show (`author` + `related` + `tags` + `<picture>` + Replicator + `seo_head()` + BLAKE3 ETag) | **p99 < 2.0 ms** | **778.6 µs** `[776.5, 780.8]` | 0.758 ms | 0.865 ms | **0.923 ms** | 1,284 pages/s (1 core) | **PASS** |
+| **Uncached SSR** — Nested Structured Page (ancestor cascade + 3 Replicator blocks + Markdown) | **p99 < 2.0 ms** | **324.5 µs** `[323.3, 325.7]` | 0.318 ms | 0.329 ms | **0.350 ms** | 3,082 pages/s (1 core) | **PASS** |
+| **Uncached SSR** — Articles Archive Index (`collection('articles', sort='published_at:desc', limit=20)` over 1,200 articles) | **p99 < 2.0 ms** | **246.6 µs** `[245.9, 247.3]` | 0.245 ms | 0.258 ms | **0.320 ms** | 4,056 pages/s (1 core) | **PASS** |
+| **Cached HTML** — `StaticHtmlCache` HIT (200 OK body lookup + ETag mismatch check) | **< 0.3 ms** | **164.8 ns** `[164.1, 165.9]` | < 0.001 ms | < 0.001 ms | **< 0.001 ms** | 6.07M hits/s | **PASS** |
+| **Cached HTML** — `StaticHtmlCache` HIT (`If-None-Match` -> 304 Not Modified) | **< 0.3 ms** | **166.1 ns** `[165.5, 166.7]` | < 0.001 ms | < 0.001 ms | **< 0.001 ms** | 6.02M hits/s | **PASS** |
+| **Cached HTML** — Reverse Tag Invalidation (`invalidate_tag` + re-insert) | Sub-millisecond | **783.1 ns** `[780.9, 785.7]` | — | — | — | 1.28M ops/s | **PASS** |
+| **SQLite FTS5 Search (`rusqlite`)** — Global BM25 + `<mark>` Snippets (2,050 entries, limit 20) | **< 5.0 ms** | **1.673 ms** `[1.662, 1.689]` | 1.688 ms | 1.815 ms | **2.111 ms** | 598 queries/s | **PASS** |
+| **SQLite FTS5 Search (`rusqlite`)** — Collection-Scoped Prefix Query (`articles`, limit 20) | **< 5.0 ms** | **1.399 ms** `[1.397, 1.402]` | — | — | — | 715 queries/s | **PASS** |
+| **Media Transform** — Uncached Decode + `fast_image_resize` Lanczos3 Linear-u16 SIMD + WebP `q=82` (`1600×900 -> 800×500`) | Native SIMD | **32.59 ms** `[32.45, 32.77]` | 32.49 ms | 33.78 ms | 33.78 ms | 46.4 MiB/s (~30.7 img/s) | **PASS** |
+| **Media Transform** — Uncached Decode + `fast_image_resize` Lanczos3 Linear-u16 SIMD + AVIF `q=70` (`1600×900 -> 800×500`) | Pure-Rust `ravif` | **255.01 ms** `[253.63, 255.86]` | 254.65 ms | 255.48 ms | 255.48 ms | 5.93 MiB/s (~3.9 img/s) | **PASS** |
+| **Media Transform** — `ImageTransformer::transform_preset("card")` Warm BLAKE3 Disk Cache HIT | Sub-millisecond | **231.3 µs** `[226.7, 235.6]` | — | — | — | 4,324 hits/s | **PASS** |
 
 ### Key Takeaways
 
-- **Uncached SSR stays well under 2 ms at p99 even on rich relational articles:** Lock-free `ArcSwap<ContentGraph>` snapshots paired with `DataCascade::assemble_lazy_base_with_options` + `LazyEntry` hydrate author relations, related articles, taxonomy terms, responsive `<picture>` sidecars, Replicator blocks, Markdown, `seo_head()` JSON-LD, and BLAKE3 ETags in **0.78 ms median / 1.11 ms p99** on a single core.
-- **Static HTML cache hits operate at sub-microsecond latency:** Lookup plus `If-None-Match` validation completes in **~170 ns** (more than 1,700× under the 0.3 ms target), and reverse-tag invalidation evicts affected routes in **~781 ns**.
-- **SQLite FTS5 BM25 search with Porter stemming and XSS-safe `<mark>` snippets** finishes in **1.79 ms median / 2.02 ms p99** across all 2,050 entries — 60% below the 5.0 ms target.
-- **On-the-fly image transforms** achieve ~34 ms for full color-correct linear-light Lanczos3 WebP resizing (`1600×900 -> 800×500`), while subsequent warm requests hit the content-addressed BLAKE3 disk cache in **221 µs**.
+- **Uncached SSR stays sub-millisecond even at p99 on rich relational articles:** Lock-free `ArcSwap<ContentGraph>` snapshots paired with `DataCascade::assemble_lazy_base_with_options` + `LazyEntry` hydrate author relations, related articles, taxonomy terms, responsive `<picture>` sidecars, Replicator blocks, Markdown, `seo_head()` JSON-LD, and BLAKE3 ETags in **0.78 ms median / 0.92 ms p99** on a single core (more than 2× under the 2.0 ms target).
+- **Static HTML cache hits operate at sub-microsecond latency:** Lookup plus `If-None-Match` validation completes in **~165 ns** (more than 1,800× under the 0.3 ms target), and reverse-tag invalidation evicts affected routes in **~783 ns**.
+- **Native `rusqlite` SQLite FTS5 BM25 search with Porter stemming and XSS-safe `<mark>` snippets** completes in **1.67 ms median** (global) and **1.40 ms median** (collection-scoped prefix) across all 2,050 entries — **6.4%–8.1% faster** than the previous `sqlx` backend while removing `sqlx`, `sqlx-core`, `sqlx-macros`, and `sqlx-sqlite` completely from the workspace dependency tree.
+- **On-the-fly image transforms** achieve ~32.6 ms for full color-correct linear-light Lanczos3 WebP resizing (`1600×900 -> 800×500`), while subsequent warm requests hit the content-addressed BLAKE3 disk cache in **231 µs**.
 
 ---
 
 ## 4. Memory Footprint (2,050-Entry Live Graph + FTS5 + Cache)
 
-Measured directly against the compiled release benchmark binary via `/usr/bin/time -l` after constructing the full 2,050-entry `ContentStore` (`ArcSwap<ContentGraph>`), `TemplateEngine`, in-memory `SqliteFts5Search` index across all 2,050 entries, 36-route `StaticHtmlCache`, and `ImageTransformer` (including initial 1600×900 procedural JPEG + WebP encode buffers):
+Measured directly against the compiled release benchmark binary via `/usr/bin/time -l` after constructing the full 2,050-entry `ContentStore` (`ArcSwap<ContentGraph>`), `TemplateEngine`, in-memory `SqliteFts5Search` (`rusqlite`) index across all 2,050 entries, 36-route `StaticHtmlCache`, and `ImageTransformer` (including initial 1600×900 procedural JPEG, WebP, and AVIF encode buffers exercised by every benchmark group):
 
-| Measurement Mode | Max Resident Set Size (RSS) | macOS `phys_footprint` | Effective Footprint / Entry (2,050 entries) |
+| Measurement Mode | Max Resident Set Size (RSS) | macOS Peak `phys_footprint` | Effective Footprint / Entry (2,050 entries) |
 | :--- | :---: | :---: | :---: |
-| **Post-boot steady state** (`--test` single-pass verification) | **73.0 MiB** (`76,562,432 B`) | **58.5 MiB** (`61,309,576 B`) | ~29.2 KiB (`phys_footprint`) / ~36.5 KiB (RSS) |
-| **Sustained Criterion load** (`--bench`, 5.9M iterations) | **86.0 MiB** (`90,144,768 B`) | **70.8 MiB** (`74,203,784 B`) | Includes Criterion sample arrays & plotters buffers |
+| **Single-pass verification** (`--test`, includes 1-shot WebP + AVIF encode) | **100.2 MiB** (`105,070,592 B`) | **84.7 MiB** (`88,801,952 B`) | ~42.3 KiB (`phys_footprint`) / ~50.1 KiB (RSS) |
+| **Sustained Criterion load** (`--bench`, 30M+ cache & full-suite iterations) | **139.3 MiB** (`146,096,128 B`) | **81.7 MiB** (`85,623,456 B`) | Includes Criterion sample arrays & plotters buffers |
 
-> **Note:** On small/starter workspaces (< 50 entries), baseline RSS stays in the ~15–30 MiB range; at 2,050 rich multi-collection entries with a full in-memory SQLite FTS5 index, total physical footprint remains under 60 MiB.
+> **Note:** On small/starter workspaces (< 50 entries) without in-process AVIF encoding, baseline RSS stays in the ~15–30 MiB range; at 2,050 rich multi-collection entries with a full in-memory SQLite FTS5 index and active media transforms, peak physical footprint stays under 85 MiB.
 
 ---
 
-## 5. Reproducing Benchmarks
+## 5. Automated "Zero-to-Site" MCP Agent Benchmark (`R6.1` Scorecard)
+
+Verified via [`tests/agent_benchmark/zero_to_site.rs`](../tests/agent_benchmark/zero_to_site.rs) against the compiled `stoke` binary (`stoke init` + real `stdio` `stoke mcp` subprocess + live `laravel-rust v0.4.0` HTTP server across 9 public routes, 1 draft route, `/sitemap.xml`, `/robots.txt`, and `/rss/articles.xml`):
+
+| Check | Actual (`v0.4.0` + `rusqlite`) | Threshold | Status |
+| :--- | :---: | :---: | :---: |
+| **Stdio stdout JSON-RPC purity** (with `LOG_CHANNEL=stdout`, `RUST_LOG=info`) | `0 bytes` | `== 0` | **PASS** |
+| **First-pass Blueprint schema validity** (`20/20` authoring mutations) | `100.0%` | `>= 95.0%` | **PASS** |
+| **Validation error 1-turn self-repair** (`BLUEPRINT_VALIDATION_FAILED` + `schema_resource`) | `1 turn` | `== 1` | **PASS** |
+| **Total MCP tool call efficiency** | `30 calls` | `<= 30` | **PASS** |
+| **JSON-RPC payload tokens per rendered page** (`86,198 B` across 9 routes) | `2,394.4 tokens/page` | `<= 2,500.0` | **PASS** |
+| **Zero broken internal links & local images** | `0 links` | `== 0` | **PASS** |
+| **Zero missing image `alt` attributes** | `0 images` | `== 0` | **PASS** |
+| **HTML5, SEO, JSON-LD `@graph` & Zero-JS validity** (8 assertions × 9 routes) | `100.0%` | `== 100.0%` | **PASS** |
+| **End-to-end Zero-to-Site wall-clock latency** | **`622 ms`** | `< 10,000 ms` | **PASS** |
+| **Draft entry isolation from public HTTP & feeds** | `true` | `== true` | **PASS** |
+| **Sitemap, `robots.txt` & dated RSS feed validity** | `true` | `== true` | **PASS** |
+
+---
+
+## 6. Reproducing Benchmarks
 
 ### Criterion Micro & Engine Suite
 
 ```bash
+# Fast single-pass smoke verification (no statistical sampling)
+cargo bench --bench content_engine -- --test
+
 # Run all 5 Criterion benchmark groups with HTML reports under target/criterion/
 cargo bench --bench content_engine
 
@@ -89,6 +114,14 @@ STOKE_BENCH_PERCENTILES=1 cargo bench --bench content_engine
 # Run a single benchmark group
 cargo bench --bench content_engine -- uncached_ssr
 cargo bench --bench content_engine -- sqlite_fts5_search
+```
+
+### Automated "Zero-to-Site" MCP Agent Benchmark
+
+```bash
+# Run full stdio MCP replay + live HTTP verification and emit R6.1 JSON scorecard
+STOKE_BENCHMARK_OUT=target/benchmark/zero-to-site-scorecard.json \
+  cargo test --test zero_to_site -- --nocapture
 ```
 
 ### Live HTTP Throughput & p99 Measurement

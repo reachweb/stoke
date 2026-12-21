@@ -1,4 +1,4 @@
-//! Operational database models (users, roles, MCP tokens, editorial reviews, schedules, revisions, audit logs, localization states).
+//! Operational database models (users, roles, MCP tokens, editorial reviews, schedules, revisions, audit logs, localization states, webhook deliveries).
 
 pub mod audit_log;
 pub mod draft_autosave;
@@ -9,6 +9,7 @@ pub mod mcp_token;
 pub mod revision;
 pub mod role;
 pub mod user;
+pub mod webhook_delivery;
 
 pub use audit_log::AuditLog;
 pub use draft_autosave::DraftAutosave;
@@ -19,3 +20,4 @@ pub use mcp_token::{McpToken, TokenHash};
 pub use revision::Revision;
 pub use role::Role;
 pub use user::User;
+pub use webhook_delivery::WebhookDelivery;

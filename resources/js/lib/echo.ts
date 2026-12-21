@@ -12,7 +12,7 @@
  *   `"connected"`).
  * - Uses `pusher-js` v8 `channelAuthorization.customHandler` with live CSRF headers
  *   (`X-XSRF-TOKEN` preferred over `<meta name="csrf-token">`) and `credentials: 'same-origin'`
- *   so `/broadcasting/auth` succeeds across SPA login/session rotations without 419s.
+ *   so `/broadcasting/auth` succeeds across SPA login/session rotations without CSRF `403` mismatches.
  * - Uses `namespace: false`; dotted event names must be prefixed with `.` (see `STOKE_EVENTS`).
  */
 
@@ -27,7 +27,7 @@ import {
 } from '@laravel/echo-react';
 import type Echo from 'laravel-echo';
 import Pusher from 'pusher-js';
-import { buildJsonHeaders } from '@/lib/csrf';
+import { buildJsonHeaders, cpFetch } from '@/lib/csrf';
 import type { SharedReverbConfig } from '@/types/inertia';
 
 /** Canonical Stoke real-time connection status (`'disabled'` when Reverb is off). */
@@ -114,8 +114,27 @@ function emitStatus(next: RealtimeStatus): void {
 /** Sanitizes `authEndpoint` so credentials/CSRF headers are strictly restricted to same-origin paths. */
 export function resolveSafeAuthEndpoint(raw?: string | null): string {
     const trimmed = raw?.trim() ?? '';
-    if (trimmed.startsWith('/') && !trimmed.startsWith('//') && !trimmed.includes('://')) {
-        return trimmed;
+    if (
+        trimmed.startsWith('/') &&
+        !trimmed.startsWith('//') &&
+        !trimmed.includes('\\') &&
+        !trimmed.includes('://') &&
+        !/[\u0000-\u001f\u007f]/.test(trimmed)
+    ) {
+        if (
+            typeof window === 'undefined' ||
+            !window.location?.origin ||
+            window.location.origin === 'null'
+        ) {
+            return trimmed;
+        }
+        try {
+            if (new URL(trimmed, window.location.origin).origin === window.location.origin) {
+                return trimmed;
+            }
+        } catch {
+            return DEFAULT_AUTH_ENDPOINT;
+        }
     }
     return DEFAULT_AUTH_ENDPOINT;
 }
@@ -165,15 +184,22 @@ export function createBroadcastAuthHandler(
             return;
         }
 
-        void doFetch(endpoint, {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers: buildJsonHeaders(),
-            body: JSON.stringify({
-                socket_id: socketId,
-                channel_name: channelName,
-            }),
-        })
+        void cpFetch(
+            endpoint,
+            {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: buildJsonHeaders(),
+                body: JSON.stringify({
+                    socket_id: socketId,
+                    channel_name: channelName,
+                }),
+            },
+            {
+                fetchImpl,
+                notifyOnFailure: false,
+            },
+        )
             .then(async (response) => {
                 if (!response.ok) {
                     throw new Error(

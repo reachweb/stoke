@@ -3,6 +3,7 @@ use std::fs::File;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -10,17 +11,16 @@ use chrono::{DateTime, Utc};
 use laravel::config::app::Environment;
 use laravel::config::{Config, Env};
 use sha2::{Digest as _, Sha256};
-use stoke_core::config::{ConfigError, MediaConfig, MediaFit, StokeConfig};
-use stoke_core::fs::SafePath;
+use stoke_core::config::{ConfigError, MediaConfig, MediaFit, StokeConfig, StorageConfig};
 use stoke_core::models::Entry;
-use stoke_core::search::{SearchError, SearchIndex, SqliteFts5Search};
+use stoke_core::search::{SearchError, SqliteFts5Search};
 use stoke_core::store::{ContentStore, StoreError};
 use stoke_git::{GitAuthor, GitService, GitSummary};
 use subtle::ConstantTimeEq;
 use tokio::sync::OnceCell;
 use stoke_media::{
-    DEFAULT_TRANSFORM_QUALITY, ImageTransformer, LocalMediaDisk, MAX_SIDECAR_BYTES, MediaService,
-    OutputFormat, SvgUploadPolicy, TransformParams, parse_sidecar_yaml, preset_url,
+    DEFAULT_TRANSFORM_QUALITY, ImageTransformer, LocalMediaDisk, MAX_SIDECAR_BYTES, MediaDisk,
+    MediaService, OutputFormat, SvgUploadPolicy, TransformParams, parse_sidecar_yaml, preset_url,
     sidecar_path_for, signed_custom_url,
 };
 use stoke_templates::{
@@ -28,6 +28,7 @@ use stoke_templates::{
     TemplateEngineConfig,
 };
 
+use crate::compat::storage::{LaravelStorageDisk, LocalFsDisk, StokeDisk, into_media_disk};
 use crate::http::handlers::media::MediaTransformState;
 use crate::http::middleware::html_cache::StaticHtmlCache;
 use crate::services::preview_store::PreviewStore;
@@ -120,7 +121,7 @@ impl PreviewOverlayStore {
         entry: Option<Arc<Entry>>,
         ttl: chrono::Duration,
     ) -> String {
-        let token_id = ulid::Ulid::new().to_string();
+        let token_id = ulid::Ulid::generate().to_string();
         let effective_collection = collection
             .or_else(|| entry.as_ref().map(|item| item.collection.clone()));
         let effective_site = site.or_else(|| entry.as_ref().map(|item| item.site.clone()));
@@ -356,7 +357,7 @@ pub fn generate_ephemeral_signing_key() -> Arc<[u8]> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"stoke-ephemeral-media-signing-key-v1");
     for _ in 0..4 {
-        hasher.update(&ulid::Ulid::new().to_bytes());
+        hasher.update(&ulid::Ulid::generate().to_bytes());
     }
     Arc::from(hasher.finalize().as_bytes().as_slice())
 }
@@ -440,27 +441,81 @@ pub fn resolve_media_signing_key() -> Arc<[u8]> {
     }
 }
 
+/// Maximum cached remote sidecar entries retained by [`SignedMediaUrlResolver`].
+const MAX_REMOTE_SIDECAR_CACHE_ENTRIES: usize = 2_048;
+
+/// TTL for remote (e.g. S3) sidecar metadata cached by [`SignedMediaUrlResolver`].
+///
+/// Entries are also invalidated immediately on asset upload, metadata edit, or delete via
+/// [`AppState::invalidate_media_metadata_cache`].
+const REMOTE_SIDECAR_CACHE_TTL: Duration = Duration::from_secs(60);
+
+type RemoteSidecarCache = Arc<RwLock<HashMap<String, (Instant, Option<ResolvedImageMeta>)>>>;
+
 /// Decoupled [`MediaUrlResolver`] implementation bridging `stoke-media` HMAC signing and sidecar
 /// metadata lookups into `stoke-templates` without coupling the two crates directly.
-#[derive(Debug, Clone)]
+///
+/// Uses `MediaDisk::local_path` (backed by `laravel::storage::Disk::path` on local/fake disks) as
+/// a zero-overhead local fast path when `Some(path)`, falling back seamlessly to a bounded,
+/// TTL-cached `MediaDisk::get_bytes` lookup for remote object stores such as S3.
+#[derive(Clone)]
 pub struct SignedMediaUrlResolver {
-    asset_root: PathBuf,
+    disk: Arc<dyn MediaDisk>,
     media_config: Arc<MediaConfig>,
     signing_key: Arc<[u8]>,
+    remote_sidecar_cache: RemoteSidecarCache,
+}
+
+impl std::fmt::Debug for SignedMediaUrlResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignedMediaUrlResolver")
+            .field("media_config", &self.media_config)
+            .field("signing_key", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
 }
 
 impl SignedMediaUrlResolver {
-    /// Creates a new [`SignedMediaUrlResolver`].
+    /// Creates a new [`SignedMediaUrlResolver`] backed by a local filesystem `asset_root`.
     #[must_use]
     pub fn new(
         asset_root: impl Into<PathBuf>,
         media_config: Arc<MediaConfig>,
         signing_key: Arc<[u8]>,
     ) -> Self {
-        Self {
-            asset_root: asset_root.into(),
+        Self::with_disk(
+            Arc::new(LocalMediaDisk::new(asset_root)),
             media_config,
             signing_key,
+        )
+    }
+
+    /// Creates a new [`SignedMediaUrlResolver`] backed by any [`MediaDisk`] (local or S3 via
+    /// [`crate::compat::storage::StokeDiskMediaAdapter`]).
+    #[must_use]
+    pub fn with_disk(
+        disk: Arc<dyn MediaDisk>,
+        media_config: Arc<MediaConfig>,
+        signing_key: Arc<[u8]>,
+    ) -> Self {
+        Self {
+            disk,
+            media_config,
+            signing_key,
+            remote_sidecar_cache: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    /// Invalidates cached remote sidecar metadata for a single normalized `asset_path`, or clears
+    /// the entire remote sidecar cache when `asset_path` is `None`.
+    pub fn invalidate_sidecar_cache(&self, asset_path: Option<&str>) {
+        if let Ok(mut guard) = self.remote_sidecar_cache.write() {
+            match asset_path.and_then(sanitize_asset_rel_path) {
+                Some(clean) => {
+                    guard.remove(&clean);
+                }
+                None => guard.clear(),
+            }
         }
     }
 }
@@ -567,29 +622,51 @@ impl MediaUrlResolver for SignedMediaUrlResolver {
     fn resolve_metadata(&self, asset_path: &str) -> Option<ResolvedImageMeta> {
         let clean = sanitize_asset_rel_path(asset_path)?;
         let sidecar_rel = sidecar_path_for(&clean).ok()?;
-        let resolved = SafePath::resolve(&self.asset_root, &sidecar_rel).ok()?;
 
-        // Read bounded bytes directly from the open file handle (closes metadata-to-read TOCTOU).
-        let file = File::open(resolved.as_path()).ok()?;
-        let meta_fs = file.metadata().ok()?;
-        if !meta_fs.is_file() || meta_fs.len() > MAX_SIDECAR_BYTES as u64 {
-            return None;
+        // Prefer `Disk::path()` as an optional local fast path when `Some(path)`, falling back
+        // to cached `MediaDisk::get_bytes` for remote object stores (S3 / Laravel Cloud).
+        if let Some(local_path) = self.disk.local_path(&sidecar_rel) {
+            let buf = read_bounded_local_file(&local_path, MAX_SIDECAR_BYTES)?;
+            return parse_resolved_sidecar(&buf);
         }
-        let mut buf = Vec::with_capacity(usize::try_from(meta_fs.len()).unwrap_or(0).min(MAX_SIDECAR_BYTES));
-        file.take((MAX_SIDECAR_BYTES + 1) as u64)
-            .read_to_end(&mut buf)
-            .ok()?;
-        if buf.len() > MAX_SIDECAR_BYTES {
-            return None;
+
+        let now = Instant::now();
+        if let Ok(guard) = self.remote_sidecar_cache.read()
+            && let Some((cached_at, cached_meta)) = guard.get(&clean)
+            && now.saturating_duration_since(*cached_at) < REMOTE_SIDECAR_CACHE_TTL
+        {
+            return cached_meta.clone();
         }
-        let raw_yaml = String::from_utf8(buf).ok()?;
-        let asset_meta = parse_sidecar_yaml(&raw_yaml).ok()?;
-        Some(ResolvedImageMeta {
-            width: asset_meta.width,
-            height: asset_meta.height,
-            alt: asset_meta.alt,
-            focal_point: Some(asset_meta.focal_point),
-        })
+
+        let resolved = match read_disk_bytes_sync(&self.disk, &sidecar_rel, MAX_SIDECAR_BYTES as u64)
+        {
+            Ok(Some(buf)) => parse_resolved_sidecar(&buf),
+            Ok(None) => None,
+            Err(err) => {
+                tracing::warn!(
+                    asset_path = %clean,
+                    sidecar_path = %sidecar_rel,
+                    error = %err,
+                    "failed to read remote media sidecar metadata"
+                );
+                // Do not cache transient storage errors.
+                return None;
+            }
+        };
+
+        if let Ok(mut guard) = self.remote_sidecar_cache.write() {
+            if guard.len() >= MAX_REMOTE_SIDECAR_CACHE_ENTRIES {
+                guard.retain(|_, (ts, _)| {
+                    now.saturating_duration_since(*ts) < REMOTE_SIDECAR_CACHE_TTL
+                });
+                if guard.len() >= MAX_REMOTE_SIDECAR_CACHE_ENTRIES {
+                    guard.clear();
+                }
+            }
+            guard.insert(clean, (now, resolved.clone()));
+        }
+
+        resolved
     }
 
     fn preset_dimensions(&self, preset: &str) -> Option<(Option<u32>, Option<u32>)> {
@@ -597,6 +674,69 @@ impl MediaUrlResolver for SignedMediaUrlResolver {
             .presets
             .get(preset)
             .map(|p| (p.width, p.height))
+    }
+}
+
+fn parse_resolved_sidecar(buf: &[u8]) -> Option<ResolvedImageMeta> {
+    let raw_yaml = std::str::from_utf8(buf).ok()?;
+    let asset_meta = parse_sidecar_yaml(raw_yaml).ok()?;
+    Some(ResolvedImageMeta {
+        width: asset_meta.width,
+        height: asset_meta.height,
+        alt: asset_meta.alt,
+        focal_point: Some(asset_meta.focal_point),
+    })
+}
+
+fn read_bounded_local_file(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    // Read bounded bytes directly from the open file handle (closes metadata-to-read TOCTOU).
+    let file = File::open(path).ok()?;
+    let meta_fs = file.metadata().ok()?;
+    if !meta_fs.is_file() || meta_fs.len() > max_bytes as u64 {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(usize::try_from(meta_fs.len()).unwrap_or(0).min(max_bytes));
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    (buf.len() <= max_bytes).then_some(buf)
+}
+
+fn read_disk_bytes_sync(
+    disk: &Arc<dyn MediaDisk>,
+    rel_path: &str,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>, String> {
+    let disk = Arc::clone(disk);
+    let path = rel_path.to_owned();
+    let ctx = laravel::context::Context::current();
+
+    let run_in_ctx = move || async move {
+        match ctx {
+            Some(c) => c.scope(disk.get_bytes(&path, max_bytes)).await,
+            None => disk.get_bytes(&path, max_bytes).await,
+        }
+    };
+
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| handle.block_on(run_in_ctx()))
+                .map_err(|err| err.to_string())
+        }
+        _ => {
+            let join = std::thread::Builder::new()
+                .name("stoke-media-sidecar-read".to_owned())
+                .spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|err| format!("failed to build sidecar read runtime: {err}"))?;
+                    rt.block_on(run_in_ctx()).map_err(|err| err.to_string())
+                })
+                .map_err(|err| format!("failed to spawn sidecar read thread: {err}"))?;
+            join.join()
+                .map_err(|_| "sidecar read thread panicked".to_owned())?
+        }
     }
 }
 
@@ -682,6 +822,9 @@ pub struct AppState {
     pub image_transformer: Arc<ImageTransformer>,
     /// Stateless `/img/{preset}/{*path}` HTTP handler state (transformer + HMAC key).
     pub media_transform_state: MediaTransformState,
+    /// Media URL & sidecar metadata resolver shared with [`TemplateEngine`] (supports remote
+    /// sidecar cache invalidation on asset mutations).
+    media_resolver: Arc<SignedMediaUrlResolver>,
     /// CMS-owned MiniJinja template engine wired with [`SignedMediaUrlResolver`].
     pub templates: Arc<TemplateEngine>,
     /// Generation- and host-keyed in-memory cache for `/sitemap.xml` responses.
@@ -692,6 +835,13 @@ pub struct AppState {
     pub git_service: Arc<GitService>,
     /// Short-TTL cached Git sidebar summary so every CP navigation stays sub-millisecond.
     git_summary_cache: Arc<RwLock<Option<(Instant, GitSummary)>>>,
+    /// Cached recursive asset count for CP sidebar & settings (invalidated on asset mutations).
+    assets_count_cache: Arc<RwLock<Option<(Instant, usize)>>>,
+    /// Monotonic invalidation epoch preventing in-flight directory scans from writing stale counts.
+    assets_count_epoch: Arc<AtomicU64>,
+    /// Optional fallback `laravel::context::Context` cell shared with [`LaravelStorageDisk`] so
+    /// S3-backed media operations succeed inside spawned tasks (e.g. `rmcp::LocalSessionManager`).
+    storage_fallback_context: Arc<OnceLock<laravel::context::Context>>,
     /// Lazily initialized, auto-synced SQLite FTS5 search index backing `/cp/api/search`.
     search_index: Arc<OnceCell<Arc<SqliteFts5Search>>>,
 }
@@ -752,20 +902,45 @@ impl AppState {
         let root_dir = root_dir.into();
         let brand_name: Arc<str> = Arc::from(config.brand.name.as_str());
 
-        let asset_root = root_dir.join(&config.storage.asset_root);
         let cache_dir = root_dir.join(&config.storage.image_cache_dir);
-        let url_prefix = config
-            .storage
-            .disks
-            .get(&config.storage.default_disk)
-            .and_then(|d| d.url.clone())
-            .unwrap_or_else(|| "/assets".to_owned());
+        let storage_fallback_context = Arc::new(OnceLock::new());
+        let active_disk_settings = config.storage.disks.get(&config.storage.default_disk);
+        let stoke_disk: Arc<dyn StokeDisk> = if active_disk_settings
+            .is_some_and(|disk| disk.driver != "local")
+        {
+            // Non-local disks (e.g. `driver: s3`) resolve lazily through Laravel's configured
+            // storage manager (`LaravelStorageDisk` -> `StokeDiskMediaAdapter`), with a fallback
+            // `Context` cell populated at boot for spawned MCP tasks.
+            Arc::new(LaravelStorageDisk::with_fallback_context(
+                &config.storage.default_disk,
+                Arc::clone(&storage_fallback_context),
+            ))
+        } else {
+            let default_asset_root = StorageConfig::default().asset_root;
+            let local_root_rel = active_disk_settings
+                .and_then(|d| d.root.as_deref())
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .filter(|&r| {
+                    config.storage.asset_root == default_asset_root || r != default_asset_root
+                })
+                .unwrap_or(&config.storage.asset_root);
+            let asset_root = if Path::new(local_root_rel).is_absolute() {
+                PathBuf::from(local_root_rel)
+            } else {
+                root_dir.join(local_root_rel)
+            };
+            let url_prefix = active_disk_settings
+                .and_then(|d| d.url.clone())
+                .unwrap_or_else(|| "/assets".to_owned());
+            Arc::new(LocalFsDisk::new(&asset_root).with_url_prefix(url_prefix))
+        };
 
-        let disk = Arc::new(LocalMediaDisk::new(&asset_root).with_url_prefix(url_prefix));
+        let disk = into_media_disk(stoke_disk);
         let media_service = Arc::new(
             MediaService::new(
                 config.storage.default_disk.clone(),
-                disk,
+                Arc::clone(&disk),
                 config.media.clone(),
             )
             .with_svg_policy(SvgUploadPolicy::Sanitize),
@@ -778,13 +953,13 @@ impl AppState {
         let media_transform_state =
             MediaTransformState::new(Arc::clone(&image_transformer), signing_key.as_ref());
 
-        let media_resolver = Arc::new(SignedMediaUrlResolver::new(
-            asset_root,
+        let media_resolver = Arc::new(SignedMediaUrlResolver::with_disk(
+            disk,
             Arc::new(config.media.clone()),
             signing_key,
         ));
         let template_config = TemplateEngineConfig::default()
-            .with_media_resolver(media_resolver)
+            .with_media_resolver(Arc::clone(&media_resolver) as Arc<dyn MediaUrlResolver>)
             .with_public_dir(root_dir.join("public"))
             .with_vite_hmr(allow_vite_hmr);
         let templates = Arc::new(
@@ -801,6 +976,8 @@ impl AppState {
         let html_cache = Arc::new(StaticHtmlCache::from_config(&config.cache));
         let git_service = Arc::new(GitService::new(root_dir.clone()));
         let git_summary_cache = Arc::new(RwLock::new(None));
+        let assets_count_cache = Arc::new(RwLock::new(None));
+        let assets_count_epoch = Arc::new(AtomicU64::new(0));
         let search_index = Arc::new(OnceCell::new());
 
         Ok(Self {
@@ -814,13 +991,37 @@ impl AppState {
             media_service,
             image_transformer,
             media_transform_state,
+            media_resolver,
             templates,
             sitemap_cache,
             html_cache,
             git_service,
             git_summary_cache,
+            assets_count_cache,
+            assets_count_epoch,
+            storage_fallback_context,
             search_index,
         })
+    }
+
+    /// Returns `true` when the active default media disk uses a non-local storage driver (e.g. S3).
+    #[must_use]
+    pub fn uses_remote_storage(&self) -> bool {
+        self.config
+            .storage
+            .disks
+            .get(&self.config.storage.default_disk)
+            .is_some_and(|disk| disk.driver != "local")
+    }
+
+    /// Attaches a booted [`laravel::context::Context`] fallback for non-local storage adapters
+    /// (such as S3) invoked from spawned tasks that do not inherit task-local request context.
+    ///
+    /// No-op on local disks so `AppState` never retains an unnecessary `Context` reference.
+    pub fn attach_storage_context(&self, ctx: laravel::context::Context) {
+        if self.uses_remote_storage() {
+            let _ = self.storage_fallback_context.set(ctx);
+        }
     }
 
     /// Build application state with an explicit workspace root directory and brand name (tests).
@@ -855,16 +1056,16 @@ impl AppState {
     }
 
     /// Returns the shared, auto-synced [`SqliteFts5Search`] index for Control Panel search
-    /// (`GET /cp/api/search`), initializing and hydrating it on first use.
+    /// (`GET /cp/api/search`), initializing and hydrating it atomically on first use.
     pub async fn search_index(&self) -> Result<Arc<SqliteFts5Search>, SearchError> {
         let store = Arc::clone(&self.content_store);
         let fts = self
             .search_index
             .get_or_try_init(|| async move {
                 let index = Arc::new(SqliteFts5Search::in_memory().await?);
-                let _sync_task = Arc::clone(&index).spawn_sync_listener(Arc::clone(&store));
-                let graph = store.load();
-                index.rebuild_all(&graph).await?;
+                let _sync_task = Arc::clone(&index)
+                    .hydrate_and_spawn_sync_listener(Arc::clone(&store))
+                    .await?;
                 Ok::<_, SearchError>(index)
             })
             .await?;
@@ -907,6 +1108,81 @@ impl AppState {
         if let Ok(mut guard) = self.git_summary_cache.write() {
             *guard = None;
         }
+    }
+
+    /// Returns the current asset-count invalidation epoch so callers performing an explicit full
+    /// listing can safely populate the cache via [`Self::set_assets_count_cache_if_epoch`].
+    #[must_use]
+    pub fn assets_count_epoch(&self) -> u64 {
+        self.assets_count_epoch.load(Ordering::Acquire)
+    }
+
+    /// Returns a cached recursive asset count for fast CP sidebar and settings rendering,
+    /// avoiding a recursive filesystem traversal on every `/cp/*` request.
+    ///
+    /// Cache entries expire after 30 seconds (catching external disk changes) and are invalidated
+    /// immediately on asset upload, deletion, move, or rename via
+    /// [`Self::invalidate_assets_count_cache`]. Uses [`Self::assets_count_epoch`] so an in-flight
+    /// directory scan cannot overwrite a concurrent invalidation with a stale count.
+    pub async fn assets_count_cached(&self) -> usize {
+        const ASSETS_COUNT_CACHE_TTL: Duration = Duration::from_secs(30);
+        let now = Instant::now();
+        if let Ok(guard) = self.assets_count_cache.read()
+            && let Some((cached_at, count)) = *guard
+            && now.saturating_duration_since(cached_at) < ASSETS_COUNT_CACHE_TTL
+        {
+            return count;
+        }
+
+        let epoch_before = self.assets_count_epoch();
+        match self.media_service.disk().list_files("", true).await {
+            Ok(files) => {
+                let count = files
+                    .iter()
+                    .filter(|path| {
+                        !path.is_empty()
+                            && !path.ends_with('/')
+                            && !stoke_media::is_sidecar_path(path)
+                    })
+                    .count();
+                self.set_assets_count_cache_if_epoch(count, epoch_before);
+                count
+            }
+            Err(err) => {
+                // Never poison the 30s sidebar cache with `0` on transient S3/storage failures.
+                tracing::warn!(
+                    error = %err,
+                    "failed to count media assets for CP sidebar (skipping cache write)"
+                );
+                0
+            }
+        }
+    }
+
+    /// Updates the cached recursive asset count only if no invalidation occurred since
+    /// `expected_epoch` was observed (preventing stale cache poisoning from concurrent writes).
+    pub fn set_assets_count_cache_if_epoch(&self, count: usize, expected_epoch: u64) {
+        if let Ok(mut guard) = self.assets_count_cache.write()
+            && self.assets_count_epoch.load(Ordering::Acquire) == expected_epoch
+        {
+            *guard = Some((Instant::now(), count));
+        }
+    }
+
+    /// Invalidates cached remote sidecar metadata for `asset_path` (or all cached sidecars when
+    /// `None`) after metadata edits, uploads, replacements, or deletions.
+    pub fn invalidate_media_metadata_cache(&self, asset_path: Option<&str>) {
+        self.media_resolver.invalidate_sidecar_cache(asset_path);
+    }
+
+    /// Invalidates the cached recursive asset count (and remote sidecar metadata cache) after
+    /// upload, delete, move, or rename.
+    pub fn invalidate_assets_count_cache(&self) {
+        if let Ok(mut guard) = self.assets_count_cache.write() {
+            self.assets_count_epoch.fetch_add(1, Ordering::AcqRel);
+            *guard = None;
+        }
+        self.media_resolver.invalidate_sidecar_cache(None);
     }
 
     /// Triggers a best-effort `git.auto_commit` for `paths` when enabled in `config/stoke.yaml`.
@@ -1033,11 +1309,8 @@ mod tests {
         let from_app_key = resolve_media_signing_key_from_config(&prod_cfg, &empty_env).unwrap();
         assert_eq!(from_app_key.as_ref(), b"base64:prod-app-key-secret");
 
-        let mut env_with_dedicated = Env::default();
-        env_with_dedicated.set(vec![(
-            "STOKE_MEDIA_SIGNING_KEY".to_owned(),
-            "dedicated-media-secret".to_owned(),
-        )]);
+        let env_with_dedicated =
+            Env::from_iter([("STOKE_MEDIA_SIGNING_KEY", "dedicated-media-secret")]);
         let from_dedicated =
             resolve_media_signing_key_from_config(&prod_cfg, &env_with_dedicated).unwrap();
         assert_eq!(from_dedicated.as_ref(), b"dedicated-media-secret");
@@ -1047,5 +1320,215 @@ mod tests {
         local_cfg.app.key = None;
         let ephemeral = resolve_media_signing_key_from_config(&local_cfg, &empty_env).unwrap();
         assert_eq!(ephemeral.len(), 32);
+    }
+
+    #[tokio::test]
+    async fn assets_count_cache_epoch_rejects_stale_write_after_invalidation() {
+        let dir = TempDir::new().unwrap();
+        let asset_root = dir.path().join("storage/app/public/assets");
+        fs::create_dir_all(&asset_root).unwrap();
+
+        let state = AppState::with_root(dir.path(), "Stoke");
+        // Capture epoch before a simulated slow listing, then simulate a concurrent upload/delete
+        // invalidating the cache while the slow listing was in flight.
+        let stale_epoch = state.assets_count_epoch();
+        state.invalidate_assets_count_cache();
+        assert_ne!(state.assets_count_epoch(), stale_epoch);
+
+        // Stale writer attempting to store `99` under the pre-invalidation epoch MUST be rejected.
+        state.set_assets_count_cache_if_epoch(99, stale_epoch);
+        assert_eq!(
+            state.assets_count_cached().await,
+            0,
+            "stale epoch write must not poison assets_count_cache"
+        );
+
+        // A fresh write matching the current epoch succeeds until invalidated again.
+        let current_epoch = state.assets_count_epoch();
+        state.set_assets_count_cache_if_epoch(7, current_epoch);
+        assert_eq!(state.assets_count_cached().await, 7);
+
+        state.invalidate_assets_count_cache();
+        assert_eq!(state.assets_count_cached().await, 0);
+    }
+
+    /// Mock remote [`MediaDisk`] whose `local_path()` always returns `None` (matching real S3)
+    /// to verify [`SignedMediaUrlResolver::resolve_metadata`] bridges async sidecar reads cleanly
+    /// on both current-thread and multi-threaded Tokio runtimes.
+    struct RemoteOnlySidecarDisk {
+        sidecar_rel: String,
+        sidecar_bytes: std::sync::RwLock<Vec<u8>>,
+        reads: std::sync::atomic::AtomicUsize,
+        fail_reads: std::sync::atomic::AtomicBool,
+    }
+
+    impl MediaDisk for RemoteOnlySidecarDisk {
+        fn put<'a>(
+            &'a self,
+            _path: &'a str,
+            _bytes: Vec<u8>,
+        ) -> stoke_media::BoxFuture<'a, Result<(), stoke_media::MediaError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn get_bytes<'a>(
+            &'a self,
+            path: &'a str,
+            _max_bytes: u64,
+        ) -> stoke_media::BoxFuture<'a, Result<Option<Vec<u8>>, stoke_media::MediaError>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            if self.fail_reads.load(Ordering::SeqCst) {
+                return Box::pin(async {
+                    Err(stoke_media::MediaError::Storage(
+                        "transient S3 timeout".to_owned(),
+                    ))
+                });
+            }
+            let result = (path == self.sidecar_rel)
+                .then(|| self.sidecar_bytes.read().expect("read bytes").clone());
+            Box::pin(async move { Ok(result) })
+        }
+
+        fn exists<'a>(
+            &'a self,
+            path: &'a str,
+        ) -> stoke_media::BoxFuture<'a, Result<bool, stoke_media::MediaError>> {
+            let found = path == self.sidecar_rel;
+            Box::pin(async move { Ok(found) })
+        }
+
+        fn delete<'a>(
+            &'a self,
+            _path: &'a str,
+        ) -> stoke_media::BoxFuture<'a, Result<(), stoke_media::MediaError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn list_files<'a>(
+            &'a self,
+            _dir: &'a str,
+            _recursive: bool,
+        ) -> stoke_media::BoxFuture<'a, Result<Vec<String>, stoke_media::MediaError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn metadata<'a>(
+            &'a self,
+            _path: &'a str,
+        ) -> stoke_media::BoxFuture<'a, Result<Option<stoke_media::StoredObjectMeta>, stoke_media::MediaError>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn public_url<'a>(
+            &'a self,
+            path: &'a str,
+        ) -> stoke_media::BoxFuture<'a, Result<String, stoke_media::MediaError>> {
+            let url = format!("https://cdn.example.com/{path}");
+            Box::pin(async move { Ok(url) })
+        }
+    }
+
+    fn remote_sidecar_resolver_with_disk() -> (SignedMediaUrlResolver, Arc<RemoteOnlySidecarDisk>) {
+        let meta = AssetMeta {
+            alt: Some("Remote S3 sunrise".to_owned()),
+            caption: None,
+            credit: None,
+            focal_point: [0.3, 0.7],
+            width: Some(1200),
+            height: Some(800),
+            mime: "image/jpeg".to_owned(),
+            bytes: 4096,
+            content_hash: None,
+            updated_at: None,
+            custom: Default::default(),
+        };
+        let disk = Arc::new(RemoteOnlySidecarDisk {
+            sidecar_rel: sidecar_path_for("heroes/remote.jpg").unwrap(),
+            sidecar_bytes: std::sync::RwLock::new(
+                serialize_sidecar_yaml(&meta).unwrap().into_bytes(),
+            ),
+            reads: std::sync::atomic::AtomicUsize::new(0),
+            fail_reads: std::sync::atomic::AtomicBool::new(false),
+        });
+        assert!(disk.local_path("heroes/remote.jpg").is_none());
+        let resolver = SignedMediaUrlResolver::with_disk(
+            Arc::clone(&disk) as Arc<dyn MediaDisk>,
+            Arc::new(MediaConfig::default()),
+            Arc::from(&b"remote-s3-test-signing-key-32byte"[..]),
+        );
+        (resolver, disk)
+    }
+
+    fn remote_sidecar_resolver() -> SignedMediaUrlResolver {
+        remote_sidecar_resolver_with_disk().0
+    }
+
+    #[tokio::test]
+    async fn signed_media_url_resolver_reads_remote_s3_sidecar_on_current_thread_runtime() {
+        let resolver = remote_sidecar_resolver();
+        let meta = resolver
+            .resolve_metadata("heroes/remote.jpg")
+            .expect("remote sidecar metadata");
+        assert_eq!(meta.alt.as_deref(), Some("Remote S3 sunrise"));
+        assert_eq!(meta.width, Some(1200));
+        assert_eq!(meta.height, Some(800));
+        assert_eq!(meta.focal_point, Some([0.3, 0.7]));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn signed_media_url_resolver_reads_remote_s3_sidecar_on_multi_thread_runtime() {
+        let (resolver, disk) = remote_sidecar_resolver_with_disk();
+
+        // Repeated lookups within TTL hit the remote sidecar cache instead of re-fetching S3.
+        for _ in 0..3 {
+            let meta = resolver
+                .resolve_metadata("heroes/remote.jpg")
+                .expect("remote sidecar metadata on multi-thread runtime");
+            assert_eq!(meta.alt.as_deref(), Some("Remote S3 sunrise"));
+            assert_eq!(meta.width, Some(1200));
+            assert_eq!(meta.height, Some(800));
+        }
+        assert_eq!(
+            disk.reads.load(Ordering::SeqCst),
+            1,
+            "expected remote sidecar cache to coalesce repeated reads to 1 fetch"
+        );
+
+        // Invalidation forces the next lookup to re-read updated metadata.
+        let updated = AssetMeta {
+            alt: Some("Updated S3 sunset".to_owned()),
+            caption: None,
+            credit: None,
+            focal_point: [0.5, 0.5],
+            width: Some(1200),
+            height: Some(800),
+            mime: "image/jpeg".to_owned(),
+            bytes: 4096,
+            content_hash: None,
+            updated_at: None,
+            custom: Default::default(),
+        };
+        *disk.sidecar_bytes.write().expect("write bytes") =
+            serialize_sidecar_yaml(&updated).unwrap().into_bytes();
+        resolver.invalidate_sidecar_cache(Some("heroes/remote.jpg"));
+
+        let refreshed = resolver
+            .resolve_metadata("heroes/remote.jpg")
+            .expect("refreshed remote sidecar");
+        assert_eq!(refreshed.alt.as_deref(), Some("Updated S3 sunset"));
+        assert_eq!(disk.reads.load(Ordering::SeqCst), 2);
+
+        // Transient storage errors must NOT be cached.
+        resolver.invalidate_sidecar_cache(None);
+        disk.fail_reads.store(true, Ordering::SeqCst);
+        assert!(resolver.resolve_metadata("heroes/remote.jpg").is_none());
+        assert_eq!(disk.reads.load(Ordering::SeqCst), 3);
+
+        disk.fail_reads.store(false, Ordering::SeqCst);
+        let recovered = resolver
+            .resolve_metadata("heroes/remote.jpg")
+            .expect("recovered after transient error");
+        assert_eq!(recovered.alt.as_deref(), Some("Updated S3 sunset"));
+        assert_eq!(disk.reads.load(Ordering::SeqCst), 4);
     }
 }

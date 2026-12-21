@@ -27,7 +27,8 @@ import { Kbd } from '@/components/ui/kbd';
 import { Label } from '@/components/ui/label';
 import { useSaveScope } from '@/hooks/useHotkeys';
 import { StudioLayout } from '@/layouts/StudioLayout';
-import { buildJsonHeaders } from '@/lib/csrf';
+import { buildJsonHeaders, cpFetch } from '@/lib/csrf';
+import { normalizeValidationErrors } from '@/lib/precognition';
 import { applyBrandAccent, evaluateAccentContrast } from '@/lib/theme';
 import { cn } from '@/lib/utils';
 import type { SharedPageProps } from '@/types/inertia';
@@ -155,7 +156,7 @@ export default function SettingsIndexPage() {
         setSaving(true);
         setFieldErrors({});
         try {
-            const resp = await fetch(props.saveUrl, {
+            const resp = await cpFetch(props.saveUrl, {
                 method: 'PUT',
                 credentials: 'same-origin',
                 headers: buildJsonHeaders(),
@@ -176,11 +177,11 @@ export default function SettingsIndexPage() {
             const body = (await resp.json().catch(() => ({}))) as {
                 ok?: boolean;
                 message?: string;
-                errors?: Record<string, string>;
+                errors?: Record<string, unknown>;
             };
             if (!resp.ok) {
                 if (body.errors) {
-                    setFieldErrors(body.errors);
+                    setFieldErrors(normalizeValidationErrors(body.errors));
                 }
                 toast.error(body.message || `Failed to save settings (${resp.status}).`);
                 return;
@@ -210,7 +211,7 @@ export default function SettingsIndexPage() {
         if (validating) return;
         setValidating(true);
         try {
-            const resp = await fetch(props.maintenance.validateUrl, {
+            const resp = await cpFetch(props.maintenance.validateUrl, {
                 method: 'POST',
                 credentials: 'same-origin',
                 headers: buildJsonHeaders(),
@@ -246,7 +247,7 @@ export default function SettingsIndexPage() {
         if (reindexing) return;
         setReindexing(true);
         try {
-            const resp = await fetch(props.maintenance.reindexUrl, {
+            const resp = await cpFetch(props.maintenance.reindexUrl, {
                 method: 'POST',
                 credentials: 'same-origin',
                 headers: buildJsonHeaders(),

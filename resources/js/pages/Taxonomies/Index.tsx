@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { Head, Link, router } from '@inertiajs/react';
+import { Head, Link, router, usePage } from '@inertiajs/react';
 import type { RowSelectionState } from '@tanstack/react-table';
 import {
     ArrowUpDown,
@@ -37,7 +37,12 @@ import { Input } from '@/components/ui/input';
 import { Kbd } from '@/components/ui/kbd';
 import { Label } from '@/components/ui/label';
 import { StudioLayout } from '@/layouts/StudioLayout';
-import { buildJsonHeaders } from '@/lib/csrf';
+import {
+    buildJsonHeaders,
+    cpFetch,
+    resolveCpPrefixFromDom,
+    sanitizeRelativeCpPrefix,
+} from '@/lib/csrf';
 import { cn } from '@/lib/utils';
 import type {
     PaginatedTerms,
@@ -45,6 +50,7 @@ import type {
     TaxonomyMeta,
     TaxonomyTermRow,
 } from '@/types/blueprint';
+import type { SharedPageProps } from '@/types/inertia';
 
 export interface TaxonomiesIndexProps {
     taxonomy: TaxonomyMeta;
@@ -85,6 +91,10 @@ export default function TaxonomiesIndex({
     filters,
     totalInTaxonomy,
 }: TaxonomiesIndexProps) {
+    const page = usePage<SharedPageProps>();
+    const cpPrefix = page.props.brand?.cpPrefix
+        ? sanitizeRelativeCpPrefix(page.props.brand.cpPrefix)
+        : resolveCpPrefixFromDom();
     const [searchText, setSearchText] = React.useState(filters.q);
     const [rowSelection, setRowSelection] = React.useState<RowSelectionState>({});
     const [createOpen, setCreateOpen] = React.useState(false);
@@ -153,7 +163,7 @@ export default function TaxonomiesIndex({
         setCreating(true);
         setCreateError(null);
         try {
-            const resp = await fetch(taxonomy.createTermUrl, {
+            const resp = await cpFetch(taxonomy.createTermUrl, {
                 method: 'POST',
                 credentials: 'same-origin',
                 headers: buildJsonHeaders(),
@@ -250,7 +260,7 @@ export default function TaxonomiesIndex({
                             {term.usedIn.map((col) => (
                                 <Link
                                     key={col.handle}
-                                    href={`/cp/collections/${col.handle}`}
+                                    href={`${cpPrefix}/collections/${col.handle}`}
                                     onClick={(e) => e.stopPropagation()}
                                     className="inline-flex items-center gap-1 rounded-sm border border-border bg-subtle px-2 py-0.5 text-xs font-medium text-ink-secondary transition-colors hover:border-border-strong hover:text-ink"
                                 >
@@ -288,7 +298,7 @@ export default function TaxonomiesIndex({
                                         <DropdownMenuItem
                                             onSelect={() =>
                                                 router.visit(
-                                                    `/cp/collections/${term.usedIn[0].handle}?q=${encodeURIComponent(term.slug)}`,
+                                                    `${cpPrefix}/collections/${term.usedIn[0].handle}?q=${encodeURIComponent(term.slug)}`,
                                                 )
                                             }
                                         >
@@ -310,7 +320,7 @@ export default function TaxonomiesIndex({
                 },
             },
         ],
-        [],
+        [cpPrefix],
     );
 
     return (
@@ -352,7 +362,7 @@ export default function TaxonomiesIndex({
 
                     <div className="flex items-center gap-2 pt-2">
                         <Button asChild variant="outline" size="default" className="gap-1.5">
-                            <Link href="/cp/blueprints">
+                            <Link href={`${cpPrefix}/blueprints`}>
                                 <SlidersHorizontal className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
                                 <span>Configure</span>
                             </Link>

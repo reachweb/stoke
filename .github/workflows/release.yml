@@ -191,26 +191,40 @@ jobs:
           sha256sum stoke-*.tar.gz | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Extract release notes from CHANGELOG.md
+      - name: Verify release tag matches Cargo.toml & extract CHANGELOG.md notes
         run: |
           python3 - <<'PY'
           import os
           import pathlib
           import re
+          import sys
+          import tomllib
 
           tag = os.environ["RELEASE_TAG"]
           version = tag.removeprefix("v")
-          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
 
+          cargo = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          cargo_version = cargo["workspace"]["package"]["version"]
+          if cargo_version != version:
+              sys.exit(
+                  f"ERROR: Release tag {tag!r} (version {version!r}) does not match "
+                  f"[workspace.package].version ({cargo_version!r}) in Cargo.toml."
+              )
+
+          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
           pattern = re.compile(
               rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
               re.MULTILINE | re.DOTALL,
           )
           match = pattern.search(changelog)
-          if match:
-              body = re.sub(r"\n+---\s*$", "", match.group(1)).strip()
-          else:
-              body = f"Release `{tag}`. See `CHANGELOG.md` for full details."
+          if not match:
+              sys.exit(
+                  f"ERROR: CHANGELOG.md is missing a '## [{version}]' section for release {tag!r}."
+              )
+
+          body = re.sub(r"\n+---\s*$", "", match.group(1)).strip()
+          if not body:
+              sys.exit(f"ERROR: CHANGELOG.md section '## [{version}]' is empty.")
 
           pathlib.Path("dist/RELEASE_NOTES.md").write_text(body + "\n", encoding="utf-8")
           PY
@@ -419,6 +433,7 @@ jobs:
 
             docker buildx imagetools create \
               --annotation "index:org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+              --annotation "index:org.opencontainers.image.url=https://stoke.rs" \
               --annotation "index:org.opencontainers.image.version=${VERSION}" \
               --annotation "index:org.opencontainers.image.licenses=MIT" \
               "${tag_args[@]}" \

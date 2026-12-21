@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::models::Entry;
 use crate::store::{ContentGraph, MAX_LINEAGE_HOPS};
 
-pub use sqlite_fts5::SqliteFts5Search;
+pub use sqlite_fts5::{SqliteFts5Search, sqlite_file_has_table};
 
 /// Object-safe boxed future alias for async [`SearchIndex`] methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -45,9 +45,13 @@ pub struct SearchHit {
 /// Errors emitted by [`SearchIndex`] backends.
 #[derive(Debug, thiserror::Error)]
 pub enum SearchError {
-    /// Underlying SQLx database error.
+    /// Underlying SQLite database error.
     #[error("search database error: {0}")]
-    Sqlx(#[from] sqlx::Error),
+    Sqlite(#[from] rusqlite::Error),
+
+    /// Search backend configuration, connection, or worker task error.
+    #[error("search backend error: {0}")]
+    Backend(String),
 
     /// Caller-supplied search query could not be processed.
     #[error("invalid search query: {0}")]

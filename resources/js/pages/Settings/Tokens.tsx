@@ -54,7 +54,8 @@ import { Kbd } from '@/components/ui/kbd';
 import { Label } from '@/components/ui/label';
 import { Switch } from '@/components/ui/switch';
 import { StudioLayout } from '@/layouts/StudioLayout';
-import { buildJsonHeaders } from '@/lib/csrf';
+import { buildJsonHeaders, cpFetch } from '@/lib/csrf';
+import { normalizeValidationErrors } from '@/lib/precognition';
 import { cn } from '@/lib/utils';
 import type { SharedPageProps } from '@/types/inertia';
 
@@ -275,7 +276,7 @@ export default function SettingsTokensPage() {
         setDraftOnlyPolicy(nextValue);
 
         try {
-            const resp = await fetch(policyUrl, {
+            const resp = await cpFetch(policyUrl, {
                 method: 'PUT',
                 credentials: 'same-origin',
                 headers: buildJsonHeaders(),
@@ -342,7 +343,7 @@ export default function SettingsTokensPage() {
         }
 
         try {
-            const resp = await fetch(createUrl, {
+            const resp = await cpFetch(createUrl, {
                 method: 'POST',
                 credentials: 'same-origin',
                 headers: buildJsonHeaders(),
@@ -354,12 +355,13 @@ export default function SettingsTokensPage() {
                 record?: McpTokenRowDto;
                 snippets?: McpClientSnippetsDto;
                 message?: string;
-                errors?: Record<string, string>;
+                errors?: Record<string, unknown>;
             };
             if (!resp.ok || !body.ok || !body.token || !body.record || !body.snippets) {
+                const flatErrors = normalizeValidationErrors(body.errors);
                 const msg =
                     body.message ||
-                    Object.values(body.errors ?? {})[0] ||
+                    Object.values(flatErrors)[0] ||
                     `Could not create token (HTTP ${resp.status}).`;
                 setCreateError(msg);
                 toast.error(msg);
@@ -397,7 +399,7 @@ export default function SettingsTokensPage() {
         if (!revokeTarget || revoking) return;
         setRevoking(true);
         try {
-            const resp = await fetch(revokeTarget.revokeUrl, {
+            const resp = await cpFetch(revokeTarget.revokeUrl, {
                 method: 'DELETE',
                 credentials: 'same-origin',
                 headers: buildJsonHeaders(),

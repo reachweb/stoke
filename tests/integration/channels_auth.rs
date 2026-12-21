@@ -16,6 +16,7 @@ use std::fs;
 use std::path::Path;
 
 use app::events::{EditorialReviewUpdated, EntrySaved, McpActionLogged, PreviewUpdated};
+use app::http::middleware::reverb_hardening::{ReverbHardeningEnv, ReverbHardeningMiddleware};
 use app::models::{Role, User};
 use app::state::{AppState, PreviewOverlay};
 use chrono::{Duration, Utc};
@@ -768,7 +769,7 @@ async fn broadcasting_auth_enforces_csrf_on_cross_site_requests_and_accepts_xsrf
             .await;
         login_resp.assert_redirect();
 
-        // A cross-site POST without any CSRF token MUST fail with 419.
+        // A cross-site POST without any CSRF token MUST fail with 403 + X-CSRF-Error: token-mismatch.
         let csrf_rejected = app
             .post("/broadcasting/auth")
             .with_cookies_from(&login_resp)
@@ -780,9 +781,10 @@ async fn broadcasting_auth_enforces_csrf_on_cross_site_requests_and_accepts_xsrf
             .await;
         assert_eq!(
             csrf_rejected.status(),
-            419,
-            "expected 419 CSRF rejection on /broadcasting/auth without token"
+            403,
+            "expected 403 CSRF rejection on /broadcasting/auth without token"
         );
+        assert_eq!(csrf_rejected.header("x-csrf-error"), Some("token-mismatch"));
 
         // 1. Plaintext session CSRF token (e.g. `<meta name="csrf-token">`) passes via `X-CSRF-TOKEN`.
         let plaintext_csrf_token = login_resp
@@ -840,7 +842,11 @@ async fn broadcasting_auth_enforces_csrf_on_cross_site_requests_and_accepts_xsrf
                 "channel_name": "private-cp.ai.inbox",
             }))
             .await;
-        assert_eq!(stale_meta_rejected.status(), 419);
+        assert_eq!(stale_meta_rejected.status(), 403);
+        assert_eq!(
+            stale_meta_rejected.header("x-csrf-error"),
+            Some("token-mismatch")
+        );
 
         // 4. Session-bound preview tokens authorize ONLY inside the session that minted them,
         //    failing closed even for the same user in a second distinct login session.
@@ -1154,4 +1160,205 @@ async fn reverb_public_url_separates_internal_publish_host_from_browser_props_an
             Ok(())
         })
         .await
+}
+
+// ---------------------------------------------------------------------------
+// 5. Wave 3: Reverb Upgrade-Hardening Middleware (`with_reverb`)
+// ---------------------------------------------------------------------------
+
+#[laravel::test]
+async fn reverb_hardening_middleware_blocks_disallowed_origins_throttles_upgrades_and_sets_headers()
+-> laravel::Result<()> {
+    let workspace = build_realtime_workspace();
+    let stoke_cfg = stoke_core::config::StokeConfig::load_from_file(
+        workspace.path().join("config/stoke.yaml"),
+    )
+    .expect("load workspace config");
+
+    // Simulate production Reverb config with Laravel's permissive default `allowed_origins: ["*"]`.
+    let mut framework_cfg = laravel::config::Config::default();
+    framework_cfg.app.env = laravel::config::app::Environment::Production;
+    framework_cfg
+        .reverb
+        .apps
+        .push(laravel::config::reverb::App::new(
+            TEST_REVERB_APP_ID,
+            TEST_REVERB_APP_KEY,
+            TEST_REVERB_APP_SECRET,
+        ));
+
+    let hardening = ReverbHardeningMiddleware::from_config(
+        &stoke_cfg,
+        &framework_cfg,
+        &ReverbHardeningEnv {
+            explicit_app_url: Some("https://fieldnotes.dev".to_owned()),
+            extra_allowed_origins: None,
+            upgrade_rpm: Some(2),
+            api_rpm: Some(10),
+            ..ReverbHardeningEnv::default()
+        },
+    );
+
+    let app = laravel::Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_routing(move |routing, _| {
+            routing.routes(move |route| {
+                route.middleware(hardening).group(|route| {
+                    route.get("/app/{key}", async || "ws-upgrade-ready");
+                    route.post("/apps/{app}/events", async || "broadcast-accepted");
+                    route.get("/up", async || "ok");
+                });
+            });
+        })
+        .create();
+
+    // 1. Missing Origin on `/app/{key}` -> 403 Forbidden + baseline security headers.
+    let missing = app.get(format!("/app/{TEST_REVERB_APP_KEY}")).await;
+    missing.assert_forbidden();
+    assert_eq!(missing.json()["error"], "forbidden_origin");
+    assert_eq!(missing.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(missing.header("x-frame-options"), Some("DENY"));
+    assert_eq!(missing.header("referrer-policy"), Some("no-referrer"));
+    assert_eq!(missing.header("cache-control"), Some("no-store"));
+
+    // 2. Disallowed origins (evil host, null, HTTP scheme downgrade) -> 403 Forbidden.
+    for bad_origin in [
+        "https://evil.attacker.test",
+        "null",
+        "http://fieldnotes.dev",
+        "https://fieldnotes.dev.evil.test",
+    ] {
+        let resp = app
+            .get(format!("/app/{TEST_REVERB_APP_KEY}"))
+            .header("Origin", bad_origin)
+            .await;
+        resp.assert_forbidden();
+        assert_eq!(resp.json()["error"], "forbidden_origin");
+    }
+
+    // 3. Server-to-server `/apps/{app}/events` and `/up` succeed without Origin,
+    //    while rejecting cross-origin browser requests carrying disallowed Origin.
+    let api_ok = app.post(format!("/apps/{TEST_REVERB_APP_ID}/events")).await;
+    api_ok.assert_ok();
+    assert_eq!(api_ok.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(api_ok.header("x-frame-options"), Some("DENY"));
+
+    let api_evil = app
+        .post(format!("/apps/{TEST_REVERB_APP_ID}/events"))
+        .header("Origin", "https://evil.attacker.test")
+        .await;
+    api_evil.assert_forbidden();
+
+    let health = app.get("/up").await;
+    health.assert_ok();
+    assert_eq!(health.header("cache-control"), Some("no-store"));
+
+    // 4. Allowed Origin on `/app/{key}` passes up to `upgrade_rpm` (2), then 429 with
+    //    `Retry-After` and security headers via `Throttle::by`.
+    let ok1 = app
+        .get(format!("/app/{TEST_REVERB_APP_KEY}"))
+        .header("Origin", "https://fieldnotes.dev")
+        .await;
+    ok1.assert_ok();
+    assert_eq!(ok1.header("x-ratelimit-limit"), Some("2"));
+    assert_eq!(ok1.header("x-ratelimit-remaining"), Some("1"));
+    assert_eq!(ok1.header("x-frame-options"), Some("DENY"));
+
+    let ok2 = app
+        .get(format!("/app/{TEST_REVERB_APP_KEY}"))
+        .header("Origin", "https://fieldnotes.dev")
+        .await;
+    ok2.assert_ok();
+    assert_eq!(ok2.header("x-ratelimit-remaining"), Some("0"));
+
+    let limited = app
+        .get(format!("/app/{TEST_REVERB_APP_KEY}"))
+        .header("Origin", "https://fieldnotes.dev")
+        .await;
+    limited.assert_status(429);
+    assert!(limited.header("retry-after").is_some());
+    assert_eq!(limited.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(limited.header("x-frame-options"), Some("DENY"));
+    assert_eq!(limited.header("referrer-policy"), Some("no-referrer"));
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn reverb_hardening_enforces_origin_and_throttling_across_cli_path_overrides_and_unknown_routes()
+-> laravel::Result<()> {
+    let workspace = build_realtime_workspace();
+    let stoke_cfg = stoke_core::config::StokeConfig::load_from_file(
+        workspace.path().join("config/stoke.yaml"),
+    )
+    .expect("load workspace config");
+
+    // `config.reverb.path` is empty, simulating an operator overriding `--path /custom-ws` at CLI runtime.
+    let mut framework_cfg = laravel::config::Config::default();
+    framework_cfg.app.env = laravel::config::app::Environment::Production;
+    framework_cfg.reverb.path = String::new();
+
+    let hardening = ReverbHardeningMiddleware::from_config(
+        &stoke_cfg,
+        &framework_cfg,
+        &ReverbHardeningEnv {
+            explicit_app_url: Some("https://fieldnotes.dev".to_owned()),
+            extra_allowed_origins: None,
+            upgrade_rpm: Some(2),
+            api_rpm: Some(10),
+            ..ReverbHardeningEnv::default()
+        },
+    );
+
+    let app = laravel::Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_routing(move |routing, _| {
+            routing.routes(move |route| {
+                route.middleware(hardening).group(|route| {
+                    route.get("/custom-ws/app/{key}", async || "override-ws-ok");
+                    route.get("/arbitrary-upgrade", async || "header-ws-ok");
+                    route.get("/unknown-probe", async || "probe-ok");
+                });
+            });
+        })
+        .create();
+
+    // 1. CLI `--path` override `/custom-ws/app/{key}` still requires an allowed Origin!
+    app.get(format!("/custom-ws/app/{TEST_REVERB_APP_KEY}"))
+        .await
+        .assert_forbidden();
+
+    // 2. Any route carrying WebSocket upgrade headers (`Upgrade: websocket` / `Sec-WebSocket-Key`)
+    //    is treated as WebSocketUpgrade regardless of path prefix -> requires Origin + throttled.
+    app.get("/arbitrary-upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .await
+        .assert_forbidden();
+
+    for _ in 0..2 {
+        app.get("/arbitrary-upgrade")
+            .header("Upgrade", "websocket")
+            .header("Origin", "https://fieldnotes.dev")
+            .await
+            .assert_ok();
+    }
+    app.get("/arbitrary-upgrade")
+        .header("Upgrade", "websocket")
+        .header("Origin", "https://fieldnotes.dev")
+        .await
+        .assert_status(429);
+
+    // 3. Unknown non-health fallback paths (`ReverbRouteKind::Other`) are still rate-limited per IP.
+    for _ in 0..2 {
+        app.get("/unknown-probe").await.assert_ok();
+    }
+    let throttled_probe = app.get("/unknown-probe").await;
+    throttled_probe.assert_status(429);
+    assert_eq!(
+        throttled_probe.header("x-content-type-options"),
+        Some("nosniff")
+    );
+
+    Ok(())
 }

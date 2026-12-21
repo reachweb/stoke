@@ -1,10 +1,11 @@
 //! Control Panel Authentication, First-Run Setup, CLI `user:create`, Shared Props & RBAC Tests (`T4.3`).
 
-use app::models::{Role, User};
+use app::models::{AuditLog, Role, User};
 use laravel::Application;
 use laravel::db;
 use laravel::model::create;
 use laravel::testing::prelude::*;
+use laravel::time::ToSpan;
 use serde_json::Value;
 
 fn cp_auth_app() -> Application {
@@ -575,4 +576,964 @@ async fn env_cp_prefix_override_aligns_routes_redirects_csp_and_503() -> laravel
     unmigrated_resp.assert_see("stoke migrate --force");
 
     Ok(())
+}
+
+#[laravel::test]
+async fn concurrent_store_setup_creates_strictly_one_super_admin_atomically() -> laravel::Result<()>
+{
+    let workspace = tempfile::TempDir::new().expect("temp workspace");
+    let opts = stoke_core::scaffold::ScaffoldOptions {
+        name: "Concurrent Setup Site".to_owned(),
+        preset: stoke_core::scaffold::ScaffoldPreset::Minimal,
+        frontend: stoke_core::scaffold::ScaffoldFrontend::default(),
+        force: false,
+    };
+    stoke_core::scaffold::init_workspace(workspace.path(), &opts).expect("init workspace");
+
+    let db_path = workspace.path().join("storage/concurrent_setup.sqlite");
+    std::fs::create_dir_all(db_path.parent().unwrap())?;
+    let db_url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+    let app = app::app::configure_with_root(workspace.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", db_url.as_str()),
+            ("SESSION_DRIVER", "cookie"),
+        ])
+        .create();
+
+    app.scope(async || db::migrate().await).await?;
+
+    // Fire 5 concurrent first-run setup requests with distinct emails to contend directly on
+    // SQLite's `BEGIN IMMEDIATE` write transaction.
+    let submit = |idx: usize| {
+        let email = format!("founder{idx}@fieldnotes.dev");
+        let name = format!("Founder {idx}");
+        app.post("/cp/setup").form([
+            ("name", name),
+            ("email", email),
+            ("password", "CalmStudioPass2026!".to_owned()),
+            ("password_confirmation", "CalmStudioPass2026!".to_owned()),
+        ])
+    };
+
+    let (r0, r1, r2, r3, r4) = tokio::join!(submit(0), submit(1), submit(2), submit(3), submit(4));
+    let responses = [r0, r1, r2, r3, r4];
+
+    let mut succeeded_to_cp = 0usize;
+    let mut rejected_to_login = 0usize;
+    for resp in &responses {
+        resp.assert_redirect();
+        let loc = resp.header("location").unwrap_or_default();
+        if loc.ends_with("/cp") {
+            resp.assert_authenticated();
+            succeeded_to_cp += 1;
+        } else if loc.ends_with("/cp/login") {
+            resp.assert_guest();
+            rejected_to_login += 1;
+        } else {
+            panic!("unexpected redirect location from concurrent /cp/setup: {loc}");
+        }
+    }
+
+    assert_eq!(
+        succeeded_to_cp, 1,
+        "strictly one concurrent /cp/setup request must succeed"
+    );
+    assert_eq!(
+        rejected_to_login, 4,
+        "all losing concurrent /cp/setup requests must redirect to /cp/login"
+    );
+
+    app.scope(async || {
+        let users = User::query().get().await?;
+        assert_eq!(
+            users.len(),
+            1,
+            "BEGIN IMMEDIATE transaction must create strictly 1 user, found {}",
+            users.len()
+        );
+        assert!(users[0].is_super_admin);
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    Ok(())
+}
+
+#[laravel::test(app = cp_auth_app)]
+async fn dashboard_defers_project_validation_and_resolves_health_on_partial_reload(
+    app: Application,
+) -> laravel::Result<()> {
+    let admin = create!(User {
+        name: "Theo Brennan",
+        email: "theo-dash@fieldnotes.dev",
+        password: "CorrectHorseBattery2026!",
+        is_super_admin: true,
+    })
+    .await?;
+
+    // 1. Initial GET /cp defers `health` so ProjectValidator does not block initial SSR/JSON.
+    let initial = app.get("/cp").acting_as(&admin).await;
+    initial.assert_ok();
+    let page = initial.assert_inertia();
+    page.component("Dashboard")
+        .missing("health")
+        .deferred("default", &["health"]);
+    let version = page.page().version.clone();
+
+    // 2. Partial reload requesting `health` resolves the deferred prop cleanly via spawn_blocking.
+    let partial = app
+        .get("/cp")
+        .acting_as(&admin)
+        .header("X-Inertia", "true")
+        .header("X-Inertia-Version", &version)
+        .header("X-Inertia-Partial-Component", "Dashboard")
+        .header("X-Inertia-Partial-Data", "health")
+        .await;
+    partial.assert_ok();
+
+    let partial_body: Value = partial.json();
+    assert!(
+        partial_body["props"]["health"]["errors"].is_u64(),
+        "expected deferred health.errors, got: {partial_body}"
+    );
+    assert!(partial_body["props"]["health"]["warnings"].is_u64());
+    assert!(partial_body["props"]["health"]["brokenLinks"].is_u64());
+    assert_eq!(partial_body["props"]["health"]["checkedLabel"], "just now");
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 6. Wave 3: Auth Events -> AuditLog, logout_current_device & remember_for
+// ---------------------------------------------------------------------------
+
+#[laravel::test(app = cp_auth_app)]
+async fn auth_events_write_audit_logs_for_setup_login_failure_throttle_and_logout(
+    app: Application,
+) -> laravel::Result<()> {
+    // 1. First-run setup dispatches `Registered<User>` (`auth.setup_registered`) + `LoggedIn<User>` (`auth.login`).
+    let setup_resp = app
+        .post("/cp/setup")
+        .form([
+            ("name", "Theo Brennan"),
+            ("email", "theo-audit@fieldnotes.dev"),
+            ("password", "AuditEventPass2026!"),
+            ("password_confirmation", "AuditEventPass2026!"),
+        ])
+        .await;
+    setup_resp.assert_redirect().assert_authenticated();
+
+    let admin = User::query()
+        .filter(User::email.eq("theo-audit@fieldnotes.dev"))
+        .first()
+        .await?
+        .expect("admin created");
+
+    let setup_audits = AuditLog::query()
+        .filter(AuditLog::action.eq("auth.setup_registered"))
+        .get()
+        .await?;
+    assert_eq!(setup_audits.len(), 1);
+    assert_eq!(setup_audits[0].actor_type, "human");
+    assert_eq!(
+        setup_audits[0].actor_id.as_deref(),
+        Some(admin.id.to_string().as_str())
+    );
+    assert_eq!(setup_audits[0].outcome, "ok");
+
+    // 2. Logout dispatches `CurrentDeviceLoggedOut<User>` (`auth.logout`).
+    let logout_resp = app.post("/cp/logout").with_cookies_from(&setup_resp).await;
+    logout_resp.assert_redirect();
+
+    let logout_audits = AuditLog::query()
+        .filter(AuditLog::action.eq("auth.logout"))
+        .get()
+        .await?;
+    assert_eq!(logout_audits.len(), 1);
+    assert!(
+        logout_audits[0]
+            .diff_summary
+            .as_deref()
+            .unwrap_or_default()
+            .contains("current device"),
+        "default logout must use logout_current_device, got: {:?}",
+        logout_audits[0].diff_summary
+    );
+
+    // 3. Failed logins dispatch `LoginFailed<User>` (`auth.login_failed`) and never log plaintext password.
+    for idx in 1..=5 {
+        let secret_attempt = format!("WrongSecretAttempt-{idx}!");
+        let resp = app
+            .post("/cp/login")
+            .from("/cp/login")
+            .form([
+                ("email", "theo-audit@fieldnotes.dev"),
+                ("password", secret_attempt.as_str()),
+            ])
+            .await;
+        resp.assert_redirect().assert_guest();
+    }
+
+    let failed_audits = AuditLog::query()
+        .filter(AuditLog::action.eq("auth.login_failed"))
+        .get()
+        .await?;
+    assert_eq!(failed_audits.len(), 5);
+    for row in &failed_audits {
+        assert_eq!(row.outcome, "denied");
+        let summary = row.diff_summary.as_deref().unwrap_or_default();
+        assert!(summary.contains("theo-audit@fieldnotes.dev"));
+        assert!(
+            !summary.contains("WrongSecretAttempt"),
+            "audit summary must NEVER log plaintext passwords: {summary}"
+        );
+    }
+
+    // 4. 6th attempt triggers lockout and dispatches `LoginThrottled` (`auth.login_throttled`).
+    let throttled = app
+        .post("/cp/login")
+        .from("/cp/login")
+        .form([
+            ("email", "theo-audit@fieldnotes.dev"),
+            ("password", "AuditEventPass2026!"),
+        ])
+        .await;
+    throttled.assert_redirect().assert_guest();
+
+    let throttled_audits = AuditLog::query()
+        .filter(AuditLog::action.eq("auth.login_throttled"))
+        .get()
+        .await?;
+    assert_eq!(throttled_audits.len(), 1);
+    assert_eq!(throttled_audits[0].outcome, "throttled");
+    assert!(
+        throttled_audits[0]
+            .diff_summary
+            .as_deref()
+            .unwrap_or_default()
+            .contains("retry_after="),
+        "throttled audit must include retry_after metadata"
+    );
+
+    // 5. After lockout expires, valid sign-in writes another `auth.login` audit row.
+    app.travel(16.minutes());
+    let signed_in = app
+        .post("/cp/login")
+        .form([
+            ("email", "theo-audit@fieldnotes.dev"),
+            ("password", "AuditEventPass2026!"),
+            ("remember", "true"),
+        ])
+        .await;
+    signed_in.assert_redirect().assert_authenticated_as(&admin);
+
+    let login_audits = AuditLog::query()
+        .filter(AuditLog::action.eq("auth.login"))
+        .get()
+        .await?;
+    assert_eq!(
+        login_audits.len(),
+        2,
+        "expected auth.login rows from both setup auto-login and explicit login"
+    );
+    assert!(
+        login_audits.iter().any(|row| {
+            row.diff_summary
+                .as_deref()
+                .is_some_and(|s| s.contains("remember=true"))
+        }),
+        "expected remember=true login audit row, got: {login_audits:?}"
+    );
+
+    Ok(())
+}
+
+#[laravel::test(app = cp_auth_app)]
+async fn logout_current_device_preserves_other_devices_while_all_devices_revokes_all(
+    app: Application,
+) -> laravel::Result<()> {
+    let user = create!(User {
+        name: "Multi Device Editor",
+        email: "devices@fieldnotes.dev",
+        password: "MultiDevicePassword2026!",
+        is_super_admin: true,
+    })
+    .await?;
+
+    // Sign in from Device A and Device B with remember-me enabled.
+    let device_a = app
+        .post("/cp/login")
+        .form([
+            ("email", "devices@fieldnotes.dev"),
+            ("password", "MultiDevicePassword2026!"),
+            ("remember", "true"),
+        ])
+        .await;
+    device_a.assert_redirect().assert_authenticated_as(&user);
+    let remember_a = device_a
+        .cookie("remember_web")
+        .expect("device A remember_web cookie");
+
+    let device_b = app
+        .post("/cp/login")
+        .form([
+            ("email", "devices@fieldnotes.dev"),
+            ("password", "MultiDevicePassword2026!"),
+            ("remember", "true"),
+        ])
+        .await;
+    device_b.assert_redirect().assert_authenticated_as(&user);
+    let remember_b = device_b
+        .cookie("remember_web")
+        .expect("device B remember_web cookie");
+
+    // Default `POST /cp/logout` on Device A uses `logout_current_device()`:
+    // Device A's session ends, while Device B's remember cookie remains valid!
+    let logout_a = app.post("/cp/logout").with_cookies_from(&device_a).await;
+    logout_a.assert_redirect();
+
+    let device_a_after = app.get("/cp").with_cookies_from(&logout_a).await;
+    device_a_after.assert_redirect();
+    assert!(
+        device_a_after
+            .header("location")
+            .unwrap_or_default()
+            .ends_with("/cp/login")
+    );
+
+    // Device B (presenting only its remember cookie after a simulated browser restart) still authenticates!
+    let device_b_remembered = app.get("/cp").cookie("remember_web", &remember_b).await;
+    device_b_remembered.assert_ok().assert_authenticated_as(&user);
+
+    // `POST /cp/logout?all_devices=1` rotates `remember_token`, invalidating BOTH devices' remember cookies!
+    let logout_all = app
+        .post("/cp/logout?all_devices=1")
+        .with_cookies_from(&device_b_remembered)
+        .await;
+    logout_all.assert_redirect();
+
+    let replay_a = app.get("/cp").cookie("remember_web", &remember_a).await;
+    replay_a.assert_redirect();
+    assert!(
+        replay_a
+            .header("location")
+            .unwrap_or_default()
+            .ends_with("/cp/login")
+    );
+
+    let replay_b = app.get("/cp").cookie("remember_web", &remember_b).await;
+    replay_b.assert_redirect();
+    assert!(
+        replay_b
+            .header("location")
+            .unwrap_or_default()
+            .ends_with("/cp/login")
+    );
+
+    let all_device_audits = AuditLog::query()
+        .filter(AuditLog::action.eq("auth.logout"))
+        .get()
+        .await?;
+    assert!(
+        all_device_audits.iter().any(|row| {
+            row.diff_summary
+                .as_deref()
+                .is_some_and(|s| s.contains("all devices"))
+        }),
+        "expected all-devices logout audit row, got: {all_device_audits:?}"
+    );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn remember_for_config_enforces_remember_cookie_lifetime() -> laravel::Result<()> {
+    let workspace = tempfile::TempDir::new().expect("temp workspace");
+    let opts = stoke_core::scaffold::ScaffoldOptions {
+        name: "Remember Lifetime Site".to_owned(),
+        preset: stoke_core::scaffold::ScaffoldPreset::Minimal,
+        frontend: stoke_core::scaffold::ScaffoldFrontend::default(),
+        force: false,
+    };
+    stoke_core::scaffold::init_workspace(workspace.path(), &opts).expect("init workspace");
+
+    let app = app::app::configure_with_root(workspace.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("STOKE_AUTH_REMEMBER_DAYS", "7"),
+        ])
+        .refresh_database()
+        .create();
+
+    app.scope(async || {
+        let user = create!(User {
+            name: "Remember User",
+            email: "remember@fieldnotes.dev",
+            password: "RememberLifetime2026!",
+            is_super_admin: true,
+        })
+        .await?;
+
+        let login = app
+            .post("/cp/login")
+            .form([
+                ("email", "remember@fieldnotes.dev"),
+                ("password", "RememberLifetime2026!"),
+                ("remember", "true"),
+            ])
+            .await;
+        login.assert_redirect().assert_authenticated_as(&user);
+        let remember_cookie = login
+            .cookie("remember_web")
+            .expect("remember_web cookie must be issued");
+
+        // Within 7-day window (day 6): remember cookie still authenticates cleanly.
+        app.travel(6.days());
+        let still_valid = app.get("/cp").cookie("remember_web", &remember_cookie).await;
+        still_valid.assert_ok().assert_authenticated_as(&user);
+
+        // Past 7-day window (day 8): remember cookie is rejected server-side even if replayed.
+        app.travel(2.days());
+        let expired = app.get("/cp").cookie("remember_web", &remember_cookie).await;
+        expired.assert_redirect();
+        assert!(
+            expired
+                .header("location")
+                .unwrap_or_default()
+                .ends_with("/cp/login"),
+            "expired remember_web cookie must redirect to /cp/login"
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test(app = cp_auth_app)]
+async fn concurrent_login_attempts_enforce_atomic_limit_and_coalesce_throttled_audit_rows(
+    app: Application,
+) -> laravel::Result<()> {
+    create!(User {
+        name: "Concurrent Guard User",
+        email: "burst@fieldnotes.dev",
+        password: "AtomicThrottlePassword2026!",
+        is_super_admin: true,
+    })
+    .await?;
+
+    // Fire 10 concurrent wrong-password sign-in attempts for the same account.
+    // Atomic `rate_limit::attempt` must cap credential checks at strictly 5 (zero TOCTOU bypass),
+    // and `auth_audit::on_login_throttled` must coalesce throttled DB rows to 1 per minute.
+    let attempt = |idx: usize| {
+        let pw = format!("WrongBurstPass-{idx}!");
+        app.post("/cp/login")
+            .from("/cp/login")
+            .form([("email", "burst@fieldnotes.dev"), ("password", pw.as_str())])
+    };
+    let (r0, r1, r2, r3, r4, r5, r6, r7, r8, r9) = tokio::join!(
+        attempt(0),
+        attempt(1),
+        attempt(2),
+        attempt(3),
+        attempt(4),
+        attempt(5),
+        attempt(6),
+        attempt(7),
+        attempt(8),
+        attempt(9),
+    );
+    for resp in [r0, r1, r2, r3, r4, r5, r6, r7, r8, r9] {
+        resp.assert_redirect().assert_guest();
+    }
+
+    let failed_rows = AuditLog::query()
+        .filter(AuditLog::action.eq("auth.login_failed"))
+        .get()
+        .await?;
+    assert_eq!(
+        failed_rows.len(),
+        5,
+        "atomic rate_limit::attempt must prevent more than 5 concurrent failed attempts, got {}",
+        failed_rows.len()
+    );
+
+    // Additional throttled attempts within the same minute must NOT amplify audit_logs rows.
+    for _ in 0..3 {
+        app.post("/cp/login")
+            .from("/cp/login")
+            .form([
+                ("email", "burst@fieldnotes.dev"),
+                ("password", "AtomicThrottlePassword2026!"),
+            ])
+            .await
+            .assert_redirect()
+            .assert_guest();
+    }
+
+    let throttled_rows = AuditLog::query()
+        .filter(AuditLog::action.eq("auth.login_throttled"))
+        .get()
+        .await?;
+    assert_eq!(
+        throttled_rows.len(),
+        1,
+        "throttled login audit rows must be coalesced to at most 1 per minute per (login, ip)"
+    );
+
+    // After 61 seconds (still inside the 15-minute lockout), the next throttled attempt persists
+    // one fresh audit row while subsequent attempts in that minute remain coalesced.
+    app.travel(61.seconds());
+    for _ in 0..2 {
+        app.post("/cp/login")
+            .from("/cp/login")
+            .form([
+                ("email", "burst@fieldnotes.dev"),
+                ("password", "AtomicThrottlePassword2026!"),
+            ])
+            .await
+            .assert_redirect()
+            .assert_guest();
+    }
+
+    let throttled_after_minute = AuditLog::query()
+        .filter(AuditLog::action.eq("auth.login_throttled"))
+        .get()
+        .await?;
+    assert_eq!(throttled_after_minute.len(), 2);
+
+    Ok(())
+}
+
+#[laravel::test(app = cp_auth_app)]
+async fn logout_accepts_all_devices_flag_in_json_and_form_bodies(
+    app: Application,
+) -> laravel::Result<()> {
+    let user = create!(User {
+        name: "Body Logout User",
+        email: "body-logout@fieldnotes.dev",
+        password: "BodyLogoutPassword2026!",
+        is_super_admin: true,
+    })
+    .await?;
+
+    // 1. JSON body `{"all_devices": true}` (Inertia router.post('/cp/logout', { all_devices: true })).
+    let dev_a = app
+        .post("/cp/login")
+        .form([
+            ("email", "body-logout@fieldnotes.dev"),
+            ("password", "BodyLogoutPassword2026!"),
+            ("remember", "true"),
+        ])
+        .await;
+    dev_a.assert_redirect().assert_authenticated_as(&user);
+
+    let dev_b = app
+        .post("/cp/login")
+        .form([
+            ("email", "body-logout@fieldnotes.dev"),
+            ("password", "BodyLogoutPassword2026!"),
+            ("remember", "true"),
+        ])
+        .await;
+    dev_b.assert_redirect().assert_authenticated_as(&user);
+    let remember_b = dev_b.cookie("remember_web").expect("dev B remember cookie");
+
+    let json_logout = app
+        .post("/cp/logout")
+        .with_cookies_from(&dev_a)
+        .json(json!({ "all_devices": true }))
+        .await;
+    json_logout.assert_redirect();
+
+    let dev_b_replay = app.get("/cp").cookie("remember_web", &remember_b).await;
+    dev_b_replay.assert_redirect();
+    assert!(
+        dev_b_replay
+            .header("location")
+            .unwrap_or_default()
+            .ends_with("/cp/login"),
+        "JSON body all_devices=true must revoke other devices' remember cookies"
+    );
+
+    // 2. Form body `all_devices=1` (HTML form POST).
+    let dev_c = app
+        .post("/cp/login")
+        .form([
+            ("email", "body-logout@fieldnotes.dev"),
+            ("password", "BodyLogoutPassword2026!"),
+            ("remember", "true"),
+        ])
+        .await;
+    dev_c.assert_redirect().assert_authenticated_as(&user);
+
+    let dev_d = app
+        .post("/cp/login")
+        .form([
+            ("email", "body-logout@fieldnotes.dev"),
+            ("password", "BodyLogoutPassword2026!"),
+            ("remember", "true"),
+        ])
+        .await;
+    dev_d.assert_redirect().assert_authenticated_as(&user);
+    let remember_d = dev_d.cookie("remember_web").expect("dev D remember cookie");
+
+    let form_logout = app
+        .post("/cp/logout")
+        .with_cookies_from(&dev_c)
+        .form([("all_devices", "1")])
+        .await;
+    form_logout.assert_redirect();
+
+    let dev_d_replay = app.get("/cp").cookie("remember_web", &remember_d).await;
+    dev_d_replay.assert_redirect();
+    assert!(
+        dev_d_replay
+            .header("location")
+            .unwrap_or_default()
+            .ends_with("/cp/login"),
+        "form body all_devices=1 must revoke other devices' remember cookies"
+    );
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 10. Interactive CLI Password Prompts (`user:create`) & `console.search` (`user:role`)
+// ---------------------------------------------------------------------------
+
+#[laravel::test(app = cp_auth_app)]
+async fn cli_user_create_secret_password_prompt_and_user_role_console_search(
+    app: Application,
+) -> laravel::Result<()> {
+    // Seed two RBAC roles.
+    let _editor = create!(Role {
+        handle: "editor",
+        title: "Editor",
+        permissions: json!(["entries.view", "entries.edit"]),
+    })
+    .await?;
+    let _author = create!(Role {
+        handle: "author",
+        title: "Author",
+        permissions: json!(["entries.view"]),
+    })
+    .await?;
+
+    // 1. `user:create` without `--password` prompts via masked `console.password` and attaches
+    //    roles chosen via `console.multiselect`.
+    let created_cmd = app
+        .command(
+            "user:create --name \"Prompted Editor\" --email \"prompted@fieldnotes.dev\" --select-roles --json",
+        )
+        .expects_password("Password", "MaskedSecretPass2026!")
+        .expects_multiselect("Assign RBAC roles", ["editor"])
+        .await;
+    created_cmd.assert_successful();
+
+    let created_json: Value = serde_json::from_str(created_cmd.output()).expect("parse user json");
+    let user_id = created_json["id"].as_i64().expect("created user id");
+    assert_eq!(created_json["email"], "prompted@fieldnotes.dev");
+    assert_eq!(created_json["is_super_admin"], false);
+    assert_eq!(created_json["roles"], json!(["editor"]));
+
+    // Verify masked password was hashed and works for CP login immediately.
+    app.post("/cp/login")
+        .form([
+            ("email", "prompted@fieldnotes.dev"),
+            ("password", "MaskedSecretPass2026!"),
+        ])
+        .await
+        .assert_redirect()
+        .assert_authenticated();
+
+    // 2. `user:role` without `--user` or `--role` uses `console.search` + `console.multiselect`
+    //    to locate the user and replace their RBAC roles atomically.
+    let role_cmd = app
+        .command("user:role --json")
+        .expects_search("Select a user", "prompted", user_id)
+        .expects_multiselect("Select RBAC roles", ["author"])
+        .await;
+    role_cmd.assert_successful();
+
+    let role_json: Value = serde_json::from_str(role_cmd.output()).expect("parse user:role json");
+    assert_eq!(role_json["id"], user_id);
+    assert_eq!(role_json["roles"], json!(["author"]));
+
+    let reloaded = User::query()
+        .filter(User::id.eq(user_id))
+        .with(User::roles)
+        .first()
+        .await?
+        .expect("reloaded user");
+    let handles: Vec<&str> = reloaded.roles.iter().map(|r| r.handle.as_str()).collect();
+    assert_eq!(handles, vec!["author"]);
+
+    // Verify `cli.user.create` and `cli.user.role.update` audit log entries were persisted
+    // with `actor_id = None` (CLI operator, never attributed to the target user) and zero password leakage.
+    let create_audit = AuditLog::query()
+        .filter(AuditLog::action.eq("cli.user.create"))
+        .first()
+        .await?
+        .expect("cli.user.create audit log");
+    assert_eq!(create_audit.actor_type, "cli");
+    assert!(create_audit.actor_id.is_none());
+    assert_eq!(create_audit.target_path.as_deref(), Some(format!("users/{user_id}").as_str()));
+    assert!(
+        !create_audit
+            .diff_summary
+            .as_deref()
+            .unwrap_or_default()
+            .contains("MaskedSecretPass2026!"),
+        "cli.user.create audit log must never contain plaintext password"
+    );
+
+    let audit = AuditLog::query()
+        .filter(AuditLog::action.eq("cli.user.role.update"))
+        .first()
+        .await?
+        .expect("cli.user.role.update audit log");
+    assert_eq!(audit.actor_type, "cli");
+    assert!(
+        audit.actor_id.is_none(),
+        "CLI privilege updates must record actor_id=None rather than blaming the target user"
+    );
+    assert_eq!(audit.target_path.as_deref(), Some(format!("users/{user_id}").as_str()));
+    assert_eq!(audit.outcome, "ok");
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 9. Wave 5: Laravel Precognition on `/cp/setup`, `/cp/csrf` Cookie Refresh & Inertia DevTools
+// ---------------------------------------------------------------------------
+
+#[laravel::test(app = cp_auth_app)]
+async fn precognition_validates_setup_refreshes_csrf_and_fails_closed_after_first_admin(
+    app: Application,
+) -> laravel::Result<()> {
+    // 1. Lightweight GET /cp/csrf refreshes the XSRF-TOKEN cookie with strict private no-store headers.
+    let csrf_resp = app.get("/cp/csrf").await;
+    csrf_resp.assert_status(204);
+    assert!(
+        csrf_resp
+            .header("cache-control")
+            .is_some_and(|v| v.contains("no-store")),
+        "GET /cp/csrf must be non-cacheable, got: {:?}",
+        csrf_resp.header("cache-control")
+    );
+    assert!(
+        csrf_resp.cookie("XSRF-TOKEN").is_some(),
+        "GET /cp/csrf must issue a fresh XSRF-TOKEN cookie"
+    );
+
+    // 2. While 0 users exist, Precognition validates only the requested field without creating a user.
+    let bad_email = app
+        .post("/cp/setup")
+        .precognitive()
+        .header("Precognition-Validate-Only", "email")
+        .json(json!({
+            "name": "",
+            "email": "not-an-email",
+            "password": "short",
+            "password_confirmation": "mismatch"
+        }))
+        .await;
+    bad_email.assert_unprocessable();
+    assert_eq!(bad_email.header("precognition"), Some("true"));
+    let bad_email_json: Value = bad_email.json();
+    assert!(
+        bad_email_json["errors"]["email"].is_array(),
+        "expected email error: {bad_email_json}"
+    );
+    assert!(
+        bad_email_json["errors"]["name"].is_null() && bad_email_json["errors"]["password"].is_null(),
+        "Precognition-Validate-Only: email must suppress sibling field errors: {bad_email_json}"
+    );
+    assert_eq!(User::query().count().await?, 0);
+
+    // 3. Valid email passes partial Precognition (`204` + `Precognition-Success: true`) even while
+    //    other fields are still blank, and creates ZERO users.
+    let valid_email = app
+        .post("/cp/setup")
+        .precognitive()
+        .header("Precognition-Validate-Only", "email")
+        .json(json!({
+            "name": "",
+            "email": "theo@fieldnotes.dev",
+            "password": "",
+            "password_confirmation": ""
+        }))
+        .await;
+    valid_email.assert_successful_precognition();
+    assert_eq!(User::query().count().await?, 0);
+
+    // 4. Full valid Precognition check returns 204 without writing to DB.
+    let valid_full = app
+        .post("/cp/setup")
+        .precognitive()
+        .json(json!({
+            "name": "Theo Brennan",
+            "email": "theo@fieldnotes.dev",
+            "password": "CalmStudioPass2026!",
+            "password_confirmation": "CalmStudioPass2026!"
+        }))
+        .await;
+    valid_full.assert_successful_precognition();
+    assert_eq!(User::query().count().await?, 0);
+
+    // 5. Complete actual first-run setup.
+    app.post("/cp/setup")
+        .form([
+            ("name", "Theo Brennan"),
+            ("email", "theo@fieldnotes.dev"),
+            ("password", "CalmStudioPass2026!"),
+            ("password_confirmation", "CalmStudioPass2026!"),
+        ])
+        .await
+        .assert_redirect();
+    assert_eq!(User::query().count().await?, 1);
+
+    // 6. Fail-closed after setup completes: Precognition probes MUST return 403 (zero email enumeration).
+    let probe_after_setup = app
+        .post("/cp/setup")
+        .precognitive()
+        .header("Precognition-Validate-Only", "email")
+        .json(json!({
+            "email": "theo@fieldnotes.dev"
+        }))
+        .await;
+    probe_after_setup.assert_forbidden();
+    let probe_json: Value = probe_after_setup.json();
+    assert_eq!(probe_json["error"], "setup_closed");
+
+    Ok(())
+}
+
+fn devtools_local_app() -> Application {
+    app::app::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("APP_ENV", "local"),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("INERTIA_DEVTOOLS_ENABLED", "true"),
+            ("INERTIA_DEVTOOLS_HOSTS", "localhost"),
+        ])
+        .create()
+}
+
+#[laravel::test(app = devtools_local_app)]
+async fn inertia_devtools_enabled_in_local_env_records_cp_entries(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    create!(User {
+        name: "DevTools Admin",
+        email: "devtools@fieldnotes.dev",
+        password: "DevToolsPassword2026!",
+        is_super_admin: true,
+    })
+    .await?;
+
+    let login_resp = app
+        .get("/cp/login")
+        .header("Host", "localhost")
+        .await;
+    login_resp.assert_ok();
+    let devtools_id = login_resp
+        .header("x-inertia-devtools-id")
+        .expect("INERTIA_DEVTOOLS_ENABLED=true in local env must emit x-inertia-devtools-id")
+        .to_owned();
+
+    let entry_resp = app
+        .get(format!("/_inertia/devtools/entries/{devtools_id}"))
+        .header("Host", "localhost")
+        .await;
+    entry_resp.assert_ok();
+    let entry_json: Value = entry_resp.json();
+    assert_eq!(entry_json["__meta"]["component"], "Auth/Login");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn logout_all_devices_revokes_other_active_database_sessions() -> laravel::Result<()> {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let db_app = app::app::configure_with_root(dir.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("APP_ENV", "testing"),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("SESSION_DRIVER", "database"),
+        ])
+        .create();
+    db_app.command("migrate --force").await.assert_successful();
+
+    db_app
+        .scope(async || {
+            let user = create!(User {
+                name: "Multi Device Admin",
+                email: "multi-device@fieldnotes.dev",
+                password: "MultiDevicePassword2026!",
+                is_super_admin: true,
+            })
+            .await?;
+
+            // Sign in from Device A.
+            let login_a_page = db_app.get("/cp/login").await;
+            login_a_page.assert_ok();
+            let login_a = db_app
+                .post("/cp/login")
+                .with_cookies_from(&login_a_page)
+                .form([
+                    ("email", user.email.as_str()),
+                    ("password", "MultiDevicePassword2026!"),
+                ])
+                .await;
+            login_a.assert_redirect();
+
+            // Sign in from Device B (separate session row in `sessions`).
+            let login_b_page = db_app.get("/cp/login").await;
+            login_b_page.assert_ok();
+            let login_b = db_app
+                .post("/cp/login")
+                .with_cookies_from(&login_b_page)
+                .form([
+                    ("email", user.email.as_str()),
+                    ("password", "MultiDevicePassword2026!"),
+                ])
+                .await;
+            login_b.assert_redirect();
+
+            // Confirm Device B is authenticated before all-devices logout.
+            let b_before = db_app.get("/cp").with_cookies_from(&login_b).await;
+            b_before.assert_ok();
+
+            // Device A triggers `POST /cp/logout?all_devices=1`.
+            let logout_all = db_app
+                .post("/cp/logout?all_devices=1")
+                .with_cookies_from(&login_a)
+                .await;
+            logout_all.assert_redirect();
+
+            // Device B's database session MUST now be revoked (redirected to /cp/login).
+            let b_after = db_app.get("/cp").with_cookies_from(&login_b).await;
+            b_after.assert_redirect();
+            assert!(
+                b_after
+                    .header("location")
+                    .is_some_and(|loc| loc.contains("/cp/login")),
+                "Device B must be logged out after all_devices=1, got {:?}",
+                b_after.header("location")
+            );
+
+            Ok(())
+        })
+        .await
 }

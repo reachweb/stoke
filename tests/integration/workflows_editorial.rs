@@ -861,3 +861,717 @@ async fn workflow_rbac_and_validation_enforced_fail_closed() -> laravel::Result<
     })
     .await
 }
+
+#[laravel::test]
+async fn observed_transaction_runs_post_commit_hooks_strictly_on_commit_and_skips_on_rollback()
+-> laravel::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = build_workflows_workspace();
+    let app = workflows_app(dir.path());
+
+    app.scope(async || {
+        let committed_hits = Arc::new(AtomicUsize::new(0));
+        let rolled_back_hits = Arc::new(AtomicUsize::new(0));
+        let nested_rolled_back_hits = Arc::new(AtomicUsize::new(0));
+
+        // 1. Committed transaction runs `on_commit` strictly after commit and persists SQL.
+        let hits_ok = Arc::clone(&committed_hits);
+        app::http::handlers::cp::workflows::run_observed_transaction(
+            async |_tx| {
+                create!(AuditLog {
+                    actor_type: "system",
+                    actor_id: None,
+                    transport: Some("test".to_owned()),
+                    action: "test.tx.committed",
+                    target_path: None,
+                    diff_summary: None,
+                    before_hash: None,
+                    after_hash: None,
+                    outcome: "ok",
+                    duration_ms: None,
+                })
+                .await?;
+                Ok(((), ()))
+            },
+            move |()| async move {
+                hits_ok.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await?;
+        assert_eq!(committed_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            AuditLog::query()
+                .filter(AuditLog::action.eq("test.tx.committed"))
+                .count()
+                .await?,
+            1
+        );
+
+        // 2. Rolled-back transaction discards SQL writes AND never invokes `on_commit`.
+        let hits_err = Arc::clone(&rolled_back_hits);
+        let err_res: laravel::Result<()> =
+            app::http::handlers::cp::workflows::run_observed_transaction(
+                async |_tx| {
+                    create!(AuditLog {
+                        actor_type: "system",
+                        actor_id: None,
+                        transport: Some("test".to_owned()),
+                        action: "test.tx.rolled_back",
+                        target_path: None,
+                        diff_summary: None,
+                        before_hash: None,
+                        after_hash: None,
+                        outcome: "ok",
+                        duration_ms: None,
+                    })
+                    .await?;
+                    Err::<((), ()), _>(laravel::Error::msg("intentional rollback"))
+                },
+                move |()| async move {
+                    hits_err.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await;
+        assert!(err_res.is_err());
+        assert_eq!(rolled_back_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            AuditLog::query()
+                .filter(AuditLog::action.eq("test.tx.rolled_back"))
+                .count()
+                .await?,
+            0
+        );
+
+        // 3. Savepoint nested inside an outer transaction that rolls back MUST NOT deadlock and
+        //    MUST NOT fire `on_commit`.
+        let hits_nested = Arc::clone(&nested_rolled_back_hits);
+        let nested_res: laravel::Result<()> = db::transaction(async move |_outer_tx| {
+            app::http::handlers::cp::workflows::run_observed_transaction(
+                async |_inner_tx| {
+                    create!(AuditLog {
+                        actor_type: "system",
+                        actor_id: None,
+                        transport: Some("test".to_owned()),
+                        action: "test.tx.nested_rolled_back",
+                        target_path: None,
+                        diff_summary: None,
+                        before_hash: None,
+                        after_hash: None,
+                        outcome: "ok",
+                        duration_ms: None,
+                    })
+                    .await?;
+                    Ok(((), ()))
+                },
+                move |()| async move {
+                    hits_nested.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await?;
+
+            Err(laravel::Error::msg("outer rollback"))
+        })
+        .await;
+        assert!(nested_res.is_err());
+        assert_eq!(nested_rolled_back_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            AuditLog::query()
+                .filter(AuditLog::action.eq("test.tx.nested_rolled_back"))
+                .count()
+                .await?,
+            0
+        );
+
+        // 4. When `db::transaction` returns an `AfterCommitError` AFTER SQL committed,
+        //    `run_observed_transaction` MUST still run `on_commit` before propagating `Err`.
+        let after_commit_err_hits = Arc::new(AtomicUsize::new(0));
+        let hits_ac = Arc::clone(&after_commit_err_hits);
+        let ac_res: laravel::Result<()> =
+            app::http::handlers::cp::workflows::run_observed_transaction(
+                async |_tx| {
+                    create!(AuditLog {
+                        actor_type: "system",
+                        actor_id: None,
+                        transport: Some("test".to_owned()),
+                        action: "test.tx.after_commit_err",
+                        target_path: None,
+                        diff_summary: None,
+                        before_hash: None,
+                        after_hash: None,
+                        outcome: "ok",
+                        duration_ms: None,
+                    })
+                    .await?;
+                    db::after_commit(|| async {
+                        Err::<(), _>(laravel::Error::msg("simulated after_commit hook failure"))
+                    })
+                    .await?;
+                    Ok(((), ()))
+                },
+                move |()| async move {
+                    hits_ac.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await;
+        assert!(ac_res.is_err());
+        assert_eq!(
+            after_commit_err_hits.load(Ordering::SeqCst),
+            1,
+            "on_commit must still run when SQL committed prior to AfterCommitError"
+        );
+        assert_eq!(
+            AuditLog::query()
+                .filter(AuditLog::action.eq("test.tx.after_commit_err"))
+                .count()
+                .await?,
+            1
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+static FAIL_RECOVERABLE_WORKFLOW: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+#[derive(Debug, Clone, laravel::queue::Queueable)]
+struct RecoverableTestWorkflow {
+    entry_id: String,
+}
+
+#[laravel::workflow::workflow(name = "stoke.test.recoverable", queue = "workflows")]
+impl RecoverableTestWorkflow {
+    async fn handle(self, run: &laravel::workflow::Run) -> laravel::Result<String> {
+        run.step("recoverable_step", async {
+            if FAIL_RECOVERABLE_WORKFLOW.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(laravel::workflow::fatal(laravel::Error::msg(
+                    "simulated transient failure",
+                )));
+            }
+            Ok(format!("recovered:{}", self.entry_id))
+        })
+        .await
+    }
+}
+
+#[laravel::test]
+async fn workflow_runs_introspection_and_retry_endpoint_recover_failed_runs_with_rbac_and_audit()
+-> laravel::Result<()> {
+    use std::sync::atomic::Ordering;
+    use app::compat::workflow::WorkflowRunFilter;
+
+    let dir = build_workflows_workspace();
+    let app = workflows_app(dir.path());
+
+    app.scope(async || {
+        let admin = create!(User {
+            name: "Admin Operator",
+            email: "admin-retry@fieldnotes.dev",
+            password: "password-secret-123",
+            is_super_admin: true,
+        })
+        .await?;
+        let author_role = create!(Role {
+            handle: "author_only",
+            title: "Author",
+            permissions: json!(["entries.view:articles", "entries.edit:articles"]),
+        })
+        .await?;
+        let pages_pub_role = create!(Role {
+            handle: "pages_publisher",
+            title: "Pages Publisher",
+            permissions: json!(["entries.publish:pages"]),
+        })
+        .await?;
+        let articles_pub_role = create!(Role {
+            handle: "articles_publisher",
+            title: "Articles Publisher",
+            permissions: json!(["entries.publish:articles"]),
+        })
+        .await?;
+
+        let author = create!(User {
+            name: "Author Only",
+            email: "author-retry@fieldnotes.dev",
+            password: "password-secret-123",
+        })
+        .await?;
+        let pages_pub = create!(User {
+            name: "Pages Publisher",
+            email: "pages-pub@fieldnotes.dev",
+            password: "password-secret-123",
+        })
+        .await?;
+        let articles_pub = create!(User {
+            name: "Articles Publisher",
+            email: "articles-pub@fieldnotes.dev",
+            password: "password-secret-123",
+        })
+        .await?;
+        assign_role(&author, &author_role).await?;
+        assign_role(&pages_pub, &pages_pub_role).await?;
+        assign_role(&articles_pub, &articles_pub_role).await?;
+
+        // 1. Start a recoverable workflow that fails on its first advance.
+        FAIL_RECOVERABLE_WORKFLOW.store(true, Ordering::SeqCst);
+        let failed_run_id = RecoverableTestWorkflow {
+            entry_id: ARTICLE_ID.to_owned(),
+        }
+        .start()
+        .attribute("entry_id", ARTICLE_ID)
+        .await?;
+        assert_eq!(
+            WorkflowController::status(failed_run_id).await?,
+            Some(WorkflowRunStatus::Failed)
+        );
+
+        // Also start a purged failed run to verify 409 rejection for purged payloads.
+        let purged_run_id = RecoverableTestWorkflow {
+            entry_id: ARTICLE_ID.to_owned(),
+        }
+        .start()
+        .attribute("entry_id", ARTICLE_ID)
+        .purge_when_finished()
+        .await?;
+        assert_eq!(
+            WorkflowController::status(purged_run_id).await?,
+            Some(WorkflowRunStatus::Failed)
+        );
+
+        // 2. Verify `WorkflowController::list_runs` filters by workflow, status, attribute, limit.
+        let failed_runs = WorkflowController::list_runs(
+            WorkflowRunFilter::new()
+                .workflow("stoke.test.recoverable")
+                .status(WorkflowRunStatus::Failed)
+                .attribute("entry_id", ARTICLE_ID)
+                .limit(10),
+        )
+        .await?;
+        assert!(
+            failed_runs.iter().any(|r| r.id == failed_run_id.to_string()),
+            "expected failed run {failed_run_id} in list_runs: {failed_runs:#?}"
+        );
+        assert!(
+            failed_runs
+                .iter()
+                .all(|r| r.status == WorkflowRunStatus::Failed && r.workflow == "stoke.test.recoverable")
+        );
+
+        // 3. Fail-closed RBAC: unprivileged author gets 403 even on a bogus run ID (no enumeration).
+        app.post("/cp/workflows/not-a-real-run-id/retry")
+            .acting_as(&author)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await
+            .assert_forbidden();
+
+        // Publisher scoped only to `pages` cannot retry an `articles` entry workflow run -> 403,
+        // and MUST NOT receive the target collection handle (`articles`) or a 404 existence oracle
+        // when probing missing or malformed run IDs.
+        let cross_scope_resp = app
+            .post(format!("/cp/workflows/{failed_run_id}/retry"))
+            .acting_as(&pages_pub)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        cross_scope_resp.assert_forbidden();
+        let cross_scope_body = cross_scope_resp.text();
+        assert!(
+            !cross_scope_body.contains("articles"),
+            "cross-collection 403 must not disclose target collection scope: {cross_scope_body}"
+        );
+
+        app.post("/cp/workflows/00000000-0000-0000-0000-000000000000/retry")
+            .acting_as(&pages_pub)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await
+            .assert_forbidden();
+        app.post("/cp/workflows/not-a-real-run-id/retry")
+            .acting_as(&pages_pub)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await
+            .assert_forbidden();
+
+        // 4. Malformed & missing run IDs return 404 for authorized operators.
+        app.post("/cp/workflows/not-a-valid-run-id/retry")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await
+            .assert_not_found();
+
+        // 5. Purged failed run cannot be retried -> 409 Conflict.
+        let purged_resp = app
+            .post(format!("/cp/workflows/{purged_run_id}/retry"))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        purged_resp.assert_status(409);
+        assert_eq!(purged_resp.json()["error"], "workflow_not_retryable");
+        assert_eq!(purged_resp.json()["purged"], true);
+
+        // 6. Flip failure condition to false and retry via collection-scoped publisher -> 200 OK,
+        //    run completes cleanly, and an `AuditLog` entry is recorded!
+        FAIL_RECOVERABLE_WORKFLOW.store(false, Ordering::SeqCst);
+        let retry_resp = app
+            .post(format!("/cp/workflows/{failed_run_id}/retry"))
+            .acting_as(&articles_pub)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        retry_resp.assert_ok();
+        let retry_json: Value = retry_resp.json();
+        assert_eq!(retry_json["ok"], true);
+        assert_eq!(retry_json["runId"], failed_run_id.to_string());
+        assert_eq!(retry_json["previousStatus"], "failed");
+        assert_eq!(
+            WorkflowController::status(failed_run_id).await?,
+            Some(WorkflowRunStatus::Completed)
+        );
+
+        let audit = AuditLog::query()
+            .filter(AuditLog::action.eq("cp.workflows.retry"))
+            .filter(AuditLog::target_path.eq(format!("workflow:{failed_run_id}")))
+            .first()
+            .await?
+            .expect("cp.workflows.retry audit log recorded");
+        assert_eq!(audit.actor_id.as_deref(), Some(articles_pub.id.to_string().as_str()));
+
+        // 7. Retrying the now-Completed run returns 409 Conflict (`workflow_not_retryable`).
+        let completed_retry = app
+            .post(format!("/cp/workflows/{failed_run_id}/retry"))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        completed_retry.assert_status(409);
+        assert_eq!(completed_retry.json()["error"], "workflow_not_retryable");
+        assert_eq!(completed_retry.json()["status"], "completed");
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn scheduled_publish_preserves_schedule_row_until_upsert_succeeds_and_handles_published_replay()
+-> laravel::Result<()> {
+    let dir = build_workflows_workspace();
+    let app = workflows_app(dir.path());
+
+    app.scope(async || {
+        let admin = create!(User {
+            name: "Elena Vance",
+            email: "elena-sched-order@fieldnotes.dev",
+            password: "password-secret-123",
+            is_super_admin: true,
+        })
+        .await?;
+
+        let state = laravel::resolve::<AppState>().await?;
+        let now_chrono = app::compat::workflow::jiff_to_chrono(laravel::now().timestamp())?;
+        let publish_at = now_chrono + ChronoDuration::hours(2);
+
+        // 1. Schedule the article.
+        let sched_res = app
+            .post(format!("/cp/collections/articles/entries/{ARTICLE_ID}/schedule"))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "publishAt": publish_at.to_rfc3339() }))
+            .await;
+        sched_res.assert_ok();
+        let nonce = sched_res.json()["scheduleNonce"]
+            .as_str()
+            .expect("scheduleNonce")
+            .to_owned();
+
+        let run = app
+            .workflow(ScheduledPublishWorkflow {
+                entry_id: ARTICLE_ID.to_owned(),
+                collection: "articles".to_owned(),
+                site: "default".to_owned(),
+                publish_at_rfc3339: publish_at.to_rfc3339(),
+                schedule_nonce: nonce.clone(),
+            })
+            .await;
+        run.assert_sleeping();
+
+        // 2. Corrupt the required `title` on disk while leaving `status: scheduled` so
+        //    `upsert_entry` fails during the scheduled publish step.
+        fs::write(
+            dir.path().join("content/collections/articles/winter-notes.md"),
+            format!(
+                r#"---
+id: {ARTICLE_ID}
+blueprint: collections/articles/article
+title: ""
+slug: winter-notes
+status: scheduled
+published_at: {}
+updated_at: 2026-12-18T10:00:00Z
+summary: Temporarily broken required field.
+---
+Draft body content.
+"#,
+                publish_at.to_rfc3339()
+            ),
+        )?;
+        state.content_store.reload_full().await?;
+
+        // Wake the workflow past `publish_at`: `upsert_entry` fails, so `entry_schedules` MUST
+        // remain intact (NOT prematurely deleted before `upsert_entry`).
+        app.travel(3.hours());
+        let _ = run.advance().await;
+
+        let intact_row = EntrySchedule::query()
+            .filter(EntrySchedule::entry_id.eq(ARTICLE_ID))
+            .filter(EntrySchedule::site.eq("default"))
+            .first()
+            .await?
+            .expect("entry_schedules row must remain intact when upsert_entry fails");
+        assert_eq!(intact_row.schedule_nonce, nonce);
+        assert_eq!(
+            state
+                .content_store
+                .load()
+                .entries_by_id
+                .get(ARTICLE_ID)
+                .unwrap()
+                .status,
+            EntryStatus::Scheduled
+        );
+
+        // 3. Fix the entry on disk and retry -> publishes cleanly and ONLY THEN deletes row.
+        fs::write(
+            dir.path().join("content/collections/articles/winter-notes.md"),
+            format!(
+                r#"---
+id: {ARTICLE_ID}
+blueprint: collections/articles/article
+title: Recovered Scheduled Notes
+slug: winter-notes
+status: scheduled
+published_at: {}
+updated_at: 2026-12-18T10:00:00Z
+summary: Fixed before retry.
+---
+Draft body content.
+"#,
+                publish_at.to_rfc3339()
+            ),
+        )?;
+        state.content_store.reload_full().await?;
+
+        match WorkflowController::status(run.id()).await? {
+            Some(WorkflowRunStatus::Failed) => {
+                assert!(WorkflowController::retry(run.id()).await?);
+                if WorkflowController::status(run.id()).await? != Some(WorkflowRunStatus::Completed)
+                {
+                    let _ = run.advance().await;
+                }
+            }
+            _ => {
+                app.travel(2.minutes());
+                run.advance()
+                    .await
+                    .assert_completed_with(ScheduledPublishOutcome::Published);
+            }
+        }
+
+        assert_eq!(
+            WorkflowController::status(run.id()).await?,
+            Some(WorkflowRunStatus::Completed)
+        );
+        assert_eq!(
+            state
+                .content_store
+                .load()
+                .entries_by_id
+                .get(ARTICLE_ID)
+                .unwrap()
+                .status,
+            EntryStatus::Published
+        );
+        assert_eq!(EntrySchedule::query().count().await?, 0);
+
+        // 4. Benign concurrent-edit / replay case: if a stale schedule row exists for an entry
+        //    that is already `Published`, replay deletes the stale row and returns
+        //    `SkippedStatusChanged`.
+        let replay_now = app::compat::workflow::jiff_to_chrono(laravel::now().timestamp())?;
+        let replay_at = replay_now + ChronoDuration::hours(1);
+        let replay_ts = app::compat::workflow::chrono_to_jiff(replay_at)?;
+        create!(EntrySchedule {
+            entry_id: ARTICLE_ID,
+            collection: "articles",
+            site: "default",
+            schedule_nonce: "stale-published-replay-nonce",
+            workflow_run_id: None::<String>,
+            scheduled_at: replay_ts,
+            created_by: Some(admin.id),
+        })
+        .await?;
+
+        let replay_run = app
+            .workflow(ScheduledPublishWorkflow {
+                entry_id: ARTICLE_ID.to_owned(),
+                collection: "articles".to_owned(),
+                site: "default".to_owned(),
+                publish_at_rfc3339: replay_at.to_rfc3339(),
+                schedule_nonce: "stale-published-replay-nonce".to_owned(),
+            })
+            .await;
+        app.travel(2.hours());
+        replay_run
+            .advance()
+            .await
+            .assert_completed_with(ScheduledPublishOutcome::SkippedStatusChanged);
+        assert_eq!(EntrySchedule::query().count().await?, 0);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn decide_review_prevalidates_before_claim_and_idempotent_retry_cleans_up_side_effects()
+-> laravel::Result<()> {
+    let dir = build_workflows_workspace();
+    let app = workflows_app(dir.path());
+
+    app.scope(async || {
+        let admin = create!(User {
+            name: "Elena Vance",
+            email: "elena-approval-fix@fieldnotes.dev",
+            password: "password-secret-123",
+            is_super_admin: true,
+        })
+        .await?;
+
+        let state = laravel::resolve::<AppState>().await?;
+
+        // 1. Submit entry for review.
+        let submit = app
+            .post(format!(
+                "/cp/collections/articles/entries/{ARTICLE_ID}/submit-review"
+            ))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "reviewerId": admin.id }))
+            .await;
+        submit.assert_created();
+        let review_id = submit.json()["reviewId"].as_i64().unwrap();
+
+        // 2. Corrupt required `title` on disk -> `POST /cp/reviews/{id}/decide` MUST return 422
+        //    WITHOUT claiming `editorial_reviews` as `approved`.
+        fs::write(
+            dir.path().join("content/collections/articles/winter-notes.md"),
+            format!(
+                r#"---
+id: {ARTICLE_ID}
+blueprint: collections/articles/article
+title: ""
+slug: winter-notes
+status: in_review
+updated_at: 2026-12-18T10:00:00Z
+summary: Missing title.
+---
+Draft body content.
+"#
+            ),
+        )?;
+        state.content_store.reload_full().await?;
+
+        app.post(format!("/cp/reviews/{review_id}/decide"))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "decision": "approved" }))
+            .await
+            .assert_unprocessable();
+        assert_eq!(
+            EditorialReview::find_or_fail(review_id).await?.status,
+            "in_review",
+            "blueprint validation failure must not commit editorial_reviews as approved"
+        );
+
+        // 3. Simulate a step retry where disk is already `Published`, `editorial_reviews` is still
+        //    `in_review`, and a lingering schedule + cached HTML still exist -> idempotent replay
+        //    MUST still sync review status, delete the schedule, invalidate cache, and broadcast!
+        fs::write(
+            dir.path().join("content/collections/articles/winter-notes.md"),
+            format!(
+                r#"---
+id: {ARTICLE_ID}
+blueprint: collections/articles/article
+title: Published Before Step Retry
+slug: winter-notes
+status: published
+published_at: 2026-12-18T12:00:00Z
+updated_at: 2026-12-18T12:00:00Z
+summary: Already persisted to disk.
+---
+Published body.
+"#
+            ),
+        )?;
+        state.content_store.reload_full().await?;
+
+        let future_ts = app::compat::workflow::chrono_to_jiff(Utc::now() + ChronoDuration::hours(4))?;
+        create!(EntrySchedule {
+            entry_id: ARTICLE_ID,
+            collection: "articles",
+            site: "default",
+            schedule_nonce: "lingering-schedule-before-retry",
+            workflow_run_id: None::<String>,
+            scheduled_at: future_ts,
+            created_by: Some(admin.id),
+        })
+        .await?;
+
+        let now_real = Utc::now();
+        let tags: HashSet<String> = [format!("entry:{ARTICLE_ID}"), "collection:articles".to_owned()]
+            .into_iter()
+            .collect();
+        state.html_cache.insert(
+            "default",
+            "/articles/winter-notes",
+            CachedHtmlResponse::new(
+                Arc::from(b"<html>stale-before-retry</html>".as_slice()),
+                Arc::from("etag-stale-retry"),
+                Arc::from("text/html; charset=utf-8"),
+                now_real,
+                now_real + ChronoDuration::hours(24),
+                tags,
+            ),
+        );
+
+        let broadcasts = broadcast::fake();
+        let outcome = app::workflows::apply_review_decision_idempotent(
+            &state,
+            review_id,
+            Some(ReviewDecision::Approved {
+                reviewer_id: admin.id,
+                feedback: None,
+            }),
+        )
+        .await?;
+        assert_eq!(outcome, EditorialApprovalOutcome::Published);
+        assert_eq!(EditorialReview::find_or_fail(review_id).await?.status, "approved");
+        assert_eq!(EntrySchedule::query().count().await?, 0);
+        assert!(
+            state
+                .html_cache
+                .get("default", "/articles/winter-notes")
+                .is_none(),
+            "idempotent retry must still invalidate html_cache"
+        );
+        broadcasts.assert_broadcasted::<EditorialReviewUpdated>();
+
+        Ok(())
+    })
+    .await
+}

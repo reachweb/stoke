@@ -12,6 +12,9 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use laravel::auth::Authenticated;
+use laravel::axum::body::Body;
+use laravel::axum::extract::FromRequest;
+use laravel::axum::response::Response as AxumResponse;
 use laravel::container::Inject;
 use laravel::http::header::{CACHE_CONTROL, HeaderValue, X_CONTENT_TYPE_OPTIONS};
 use laravel::http::{IntoResponse, Json, Request, Response, StatusCode};
@@ -27,6 +30,9 @@ use stoke_core::store::ContentGraph;
 
 use crate::compat::inertia::{FieldError, render_cp, to_invalid_input};
 use crate::http::handlers::cp::shared::{ACTIVE_SITE_SESSION_KEY, project_shared_user};
+use crate::http::precognition::{
+    error_to_axum_response, precognitive_rejection_for_errors, response_to_axum,
+};
 use crate::models::{AuditLog, Role, User};
 use crate::state::AppState;
 
@@ -129,14 +135,149 @@ pub struct RelationTermItemDto {
     pub entry_count: usize,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct CreateTermPayload {
+    #[serde(default)]
     title: String,
     #[serde(default)]
     slug: Option<String>,
     #[serde(default)]
     site: Option<String>,
+}
+
+/// Precognition-aware validated payload for `POST /cp/api/taxonomies/{handle}/terms`.
+pub struct ValidatedTermCreate {
+    handle: String,
+    taxonomy_title: String,
+    default_blueprint: Option<String>,
+    title: String,
+    slug: String,
+    site: String,
+}
+
+impl<S: Send + Sync> FromRequest<S> for ValidatedTermCreate {
+    type Rejection = AxumResponse;
+
+    async fn from_request(
+        http_req: laravel::axum::http::Request<Body>,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let mut request = Request::from_request(http_req, state)
+            .await
+            .map_err(error_to_axum_response)?;
+        let app_state = laravel::resolve::<AppState>()
+            .await
+            .map_err(error_to_axum_response)?;
+        let Some(user): Option<User> = request.user().await.map_err(error_to_axum_response)? else {
+            return Err(response_to_axum(json_no_store(
+                StatusCode::UNAUTHORIZED,
+                json!({ "error": "unauthenticated", "message": "Authentication is required." }),
+            )));
+        };
+        let session = request.session().map_err(error_to_axum_response)?.clone();
+        let handle = request.route("handle").unwrap_or_default().to_owned();
+
+        let graph = app_state.content_store.load();
+        let Some(taxonomy_cfg) = graph.taxonomies.get(&handle) else {
+            return Err(response_to_axum(json_no_store(
+                StatusCode::NOT_FOUND,
+                json!({ "error": "not_found", "message": format!("Taxonomy '{handle}' not found.") }),
+            )));
+        };
+
+        let roles = load_user_roles(&user).await;
+        if !user_can_manage_taxonomy(&user, &roles, &graph, &handle) {
+            return Err(response_to_axum(json_no_store(
+                StatusCode::FORBIDDEN,
+                json!({
+                    "error": "forbidden",
+                    "message": format!("You do not have permission to create terms in {}.", taxonomy_cfg.title),
+                }),
+            )));
+        }
+
+        request.load_input().await.map_err(error_to_axum_response)?;
+        let bytes = request.content().map(|b| b.as_ref()).unwrap_or(&[]);
+        let payload: CreateTermPayload = serde_json::from_slice(bytes).map_err(|err| {
+            error_to_axum_response(
+                to_invalid_input(
+                    &[FieldError::new("payload", format!("Invalid JSON payload: {err}"))],
+                    None,
+                )
+                .into(),
+            )
+        })?;
+
+        let mut errors = Vec::new();
+        let title = payload.title.trim().to_owned();
+        if title.is_empty() || title.len() > 160 {
+            errors.push(FieldError::new(
+                "title",
+                "Term title must be between 1 and 160 characters.",
+            ));
+        }
+
+        let explicit_slug = payload
+            .slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let slug = explicit_slug
+            .map(slugify_term)
+            .unwrap_or_else(|| slugify_term(&title));
+        let site = resolve_site(&app_state, &session, payload.site.as_deref());
+
+        if !is_valid_slug(&slug) {
+            errors.push(FieldError::new(
+                "slug",
+                "Slug must contain only lowercase letters, numbers, and single hyphens.",
+            ));
+        } else if RESERVED_TERM_SLUGS.contains(&slug.as_str()) {
+            errors.push(FieldError::new(
+                "slug",
+                format!("Slug '{slug}' is reserved and cannot be used for a term."),
+            ));
+        } else if graph
+            .terms_by_id
+            .values()
+            .any(|t| t.taxonomy == handle && t.site == site && t.slug == slug)
+        {
+            errors.push(FieldError::new(
+                "slug",
+                format!("Term '{slug}' already exists in {}.", taxonomy_cfg.title),
+            ));
+        }
+
+        if request.is_precognitive() {
+            if let Some(rejection) = precognitive_rejection_for_errors(&request, errors) {
+                return Err(rejection);
+            }
+            return Ok(Self {
+                handle,
+                taxonomy_title: taxonomy_cfg.title.clone(),
+                default_blueprint: taxonomy_cfg.default_blueprint.clone(),
+                title,
+                slug,
+                site,
+            });
+        }
+
+        if !errors.is_empty() {
+            return Err(error_to_axum_response(
+                to_invalid_input(&errors, None).into(),
+            ));
+        }
+
+        Ok(Self {
+            handle,
+            taxonomy_title: taxonomy_cfg.title.clone(),
+            default_blueprint: taxonomy_cfg.default_blueprint.clone(),
+            title,
+            slug,
+            site,
+        })
+    }
 }
 
 // ============================================================================
@@ -229,18 +370,18 @@ fn parse_query_map(request: &Request) -> HashMap<String, String> {
 }
 
 fn resolve_site(state: &AppState, session: &Session, requested: Option<&str>) -> String {
+    let config = state.content_store.config();
     if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty())
-        && state.config.sites.iter().any(|s| s.handle == req)
+        && config.sites.iter().any(|s| s.handle == req)
     {
         return req.to_owned();
     }
     if let Some(sess) = session.get::<String>(ACTIVE_SITE_SESSION_KEY)
-        && state.config.sites.iter().any(|s| s.handle == sess)
+        && config.sites.iter().any(|s| s.handle == sess)
     {
         return sess;
     }
-    state
-        .config
+    config
         .default_site()
         .map_or_else(|| "default".to_owned(), |s| s.handle.clone())
 }
@@ -789,84 +930,22 @@ pub async fn search_relations(
 
 /// `POST /cp/api/taxonomies/{handle}/terms` — Create a new flat-file term YAML atomically (`T4.7`).
 pub async fn store_term(
-    Params(handle): Params<String>,
     Authenticated(user): Authenticated<User>,
     state: Inject<AppState>,
-    session: Session,
-    mut request: Request,
+    validated: ValidatedTermCreate,
 ) -> laravel::Result<Response> {
-    let graph = state.content_store.load();
-    let Some(taxonomy_cfg) = graph.taxonomies.get(&handle) else {
-        return Ok(json_no_store(
-            StatusCode::NOT_FOUND,
-            json!({ "error": "not_found", "message": format!("Taxonomy '{handle}' not found.") }),
-        ));
-    };
+    let ValidatedTermCreate {
+        handle,
+        taxonomy_title,
+        default_blueprint,
+        title,
+        slug,
+        site,
+    } = validated;
 
-    let roles = load_user_roles(&user).await;
-    if !user_can_manage_taxonomy(&user, &roles, &graph, &handle) {
-        return Ok(json_no_store(
-            StatusCode::FORBIDDEN,
-            json!({
-                "error": "forbidden",
-                "message": format!("You do not have permission to create terms in {}.", taxonomy_cfg.title),
-            }),
-        ));
-    }
-
-    request.load_input().await?;
-    let bytes = request.content().map(|b| b.as_ref()).unwrap_or(&[]);
-    let payload: CreateTermPayload = serde_json::from_slice(bytes).map_err(|err| {
-        laravel::Error::from(to_invalid_input(
-            &[FieldError::new("payload", format!("Invalid JSON payload: {err}"))],
-            None,
-        ))
-    })?;
-
-    let title = payload.title.trim().to_owned();
-    if title.is_empty() || title.len() > 160 {
-        return Err(to_invalid_input(
-            &[FieldError::new(
-                "title",
-                "Term title must be between 1 and 160 characters.",
-            )],
-            None,
-        )
-        .into());
-    }
-
-    let slug = payload
-        .slug
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(slugify_term)
-        .unwrap_or_else(|| slugify_term(&title));
-    if !is_valid_slug(&slug) {
-        return Err(to_invalid_input(
-            &[FieldError::new(
-                "slug",
-                "Slug must contain only lowercase letters, numbers, and single hyphens.",
-            )],
-            None,
-        )
-        .into());
-    }
-    if RESERVED_TERM_SLUGS.contains(&slug.as_str()) {
-        return Err(to_invalid_input(
-            &[FieldError::new(
-                "slug",
-                format!("Slug '{slug}' is reserved and cannot be used for a term."),
-            )],
-            None,
-        )
-        .into());
-    }
-
-    let site = resolve_site(&state, &session, payload.site.as_deref());
-    let multi_site = state.config.sites.len() > 1;
-    let default_site = state
-        .config
+    let config = state.content_store.config();
+    let multi_site = config.sites.len() > 1;
+    let default_site = config
         .default_site()
         .map_or_else(|| "default".to_owned(), |s| s.handle.clone());
 
@@ -876,28 +955,13 @@ pub async fn store_term(
         format!("content/taxonomies/{handle}/{slug}.yaml")
     };
 
-    if graph
-        .terms_by_id
-        .values()
-        .any(|t| t.taxonomy == handle && t.site == site && t.slug == slug)
-    {
-        return Err(to_invalid_input(
-            &[FieldError::new(
-                "slug",
-                format!("Term '{slug}' already exists in {}.", taxonomy_cfg.title),
-            )],
-            None,
-        )
-        .into());
-    }
-
     let safe_path = SafePath::resolve(state.root(), &rel_path)
         .map_err(|err| std::io::Error::other(err.to_string()))?;
     let term_id = format!("{handle}:{site}:{slug}");
     let mut map = serde_json::Map::new();
     map.insert("id".to_owned(), Value::String(term_id.clone()));
     map.insert("title".to_owned(), Value::String(title.clone()));
-    if let Some(bp) = &taxonomy_cfg.default_blueprint {
+    if let Some(bp) = &default_blueprint {
         map.insert("blueprint".to_owned(), Value::String(bp.clone()));
     }
     let yaml = serde_saphyr::to_string(&map)
@@ -927,7 +991,7 @@ pub async fn store_term(
         transport: Some("cp".to_owned()),
         action: "cp.terms.create",
         target_path: Some(rel_path),
-        diff_summary: Some(format!("Created term '{title}' ({slug}) in {}", taxonomy_cfg.title)),
+        diff_summary: Some(format!("Created term '{title}' ({slug}) in {taxonomy_title}")),
         before_hash: None,
         after_hash: None,
         outcome: "ok",
@@ -940,7 +1004,7 @@ pub async fn store_term(
         slug,
         title,
         taxonomy: handle,
-        taxonomy_title: taxonomy_cfg.title.clone(),
+        taxonomy_title,
         entry_count: 0,
     };
 

@@ -14,7 +14,8 @@ import type {
 } from '@/types/blueprint';
 
 /**
- * Resolves a dot-notation error path (e.g. `data.seo.meta_title`) from `formState.errors`.
+ * Resolves a dot-notation error path (e.g. `data.seo.meta_title` or indexed relation arrays
+ * like `data.related.0`) from `formState.errors`.
  */
 export function getErrorMessageAtPath(errors: unknown, dotPath: string): string | undefined {
     if (!errors || typeof errors !== 'object' || !dotPath) return undefined;
@@ -27,6 +28,16 @@ export function getErrorMessageAtPath(errors: unknown, dotPath: string): string 
     if (cursor && typeof cursor === 'object' && 'message' in cursor) {
         const msg = (cursor as { message?: unknown }).message;
         return typeof msg === 'string' && msg.length > 0 ? msg : undefined;
+    }
+    if (Array.isArray(cursor)) {
+        for (const item of cursor) {
+            if (item && typeof item === 'object' && 'message' in item) {
+                const msg = (item as { message?: unknown }).message;
+                if (typeof msg === 'string' && msg.length > 0) {
+                    return msg;
+                }
+            }
+        }
     }
     return undefined;
 }

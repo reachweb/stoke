@@ -4,7 +4,9 @@ use laravel::http::middleware::LimitUploads;
 use laravel::inertia;
 use laravel::prelude::*;
 use laravel::routing::Params;
+use stoke_core::config::DEFAULT_MAX_UPLOAD_BYTES;
 
+use crate::http::errors::JsonErrorEnvelope;
 use crate::http::handlers::cp::{
     ai_inbox as cp_ai_inbox, assets as cp_assets, auth as cp_auth, blueprints as cp_blueprints,
     dashboard as cp_dashboard, entries as cp_entries, git as cp_git, globals as cp_globals,
@@ -44,13 +46,42 @@ pub fn public_routes(route: &mut Router) {
         .middleware(StaticHtmlCacheMiddleware::new());
 }
 
+/// Headroom reserved above `config.media.max_upload_bytes` for multipart boundary headers and
+/// accompanying text form fields (`folder`, `alt`, `caption`, `credit`, `replace_path`).
+///
+/// Ensures a file whose raw payload equals `max_upload_bytes` is never falsely rejected by HTTP
+/// framing overhead, while payloads exceeding `max_upload_bytes + 64 KiB` are rejected early by
+/// `LimitUploads` before streaming to disk.
+pub const MULTIPART_UPLOAD_FRAMING_OVERHEAD_BYTES: usize = 64 * 1024;
+
+/// Computes the `LimitUploads` byte ceiling derived from `config.media.max_upload_bytes`.
+#[must_use]
+pub fn effective_upload_limit_bytes(max_upload_bytes: u64) -> usize {
+    usize::try_from(max_upload_bytes)
+        .unwrap_or(usize::MAX)
+        .saturating_add(MULTIPART_UPLOAD_FRAMING_OVERHEAD_BYTES)
+}
+
 /// Register Control Panel routes under `cp_prefix` inside `routing.web(...)` with
 /// CP-scoped Inertia v3 middleware, session auth, and RBAC guards (`T4.2`, `T4.3`, `T4.4`).
 pub fn cp_routes(route: &mut Router, cp_prefix: &str) {
+    cp_routes_with_upload_limit(route, cp_prefix, DEFAULT_MAX_UPLOAD_BYTES);
+}
+
+/// Register Control Panel routes under `cp_prefix` with an explicit `config.media.max_upload_bytes`
+/// ceiling wired into `LimitUploads`.
+pub fn cp_routes_with_upload_limit(
+    route: &mut Router,
+    cp_prefix: &str,
+    max_upload_bytes: u64,
+) {
+    let upload_limit = LimitUploads::bytes(effective_upload_limit_bytes(max_upload_bytes));
     route.prefix(cp_prefix).group(|route| {
         route.get("/favicon.svg", cp_shared::serve_favicon);
+        route.get("/csrf", cp_auth::csrf_cookie);
 
         route
+            .middleware(JsonErrorEnvelope::cp())
             .middleware(inertia::middleware(HandleInertiaRequests))
             .group(|route| {
             // Guest-only auth & first-run setup routes.
@@ -58,19 +89,24 @@ pub fn cp_routes(route: &mut Router, cp_prefix: &str) {
                 route.get("/login", cp_auth::show_login);
                 route.post("/login", cp_auth::login);
                 route.get("/setup", cp_auth::show_setup);
-                route.post("/setup", cp_auth::store_setup);
+                route
+                    .post("/setup", cp_auth::store_setup)
+                    .middleware(cp_auth::CpSetupGuard)
+                    .precognitive();
             });
 
             // Authenticated Control Panel routes.
             route.middleware(CpAuthenticate).group(|route| {
                 route.get("/", cp_dashboard::index);
                 route.post("/logout", cp_auth::logout);
-                route.post("/site", cp_auth::switch_site);
+                route.post("/site", cp_sites::switch_site);
                 route.post("/sites/switch", cp_sites::switch_site);
                 route.get("/api/search", cp_search::search);
                 route.get("/api/relations/entries", cp_entries::search_relations);
                 route.get("/api/relations/terms", cp_taxonomies::search_relations);
-                route.post("/api/taxonomies/{handle}/terms", cp_taxonomies::store_term);
+                route
+                    .post("/api/taxonomies/{handle}/terms", cp_taxonomies::store_term)
+                    .precognitive();
 
                 // Split-Screen Live Preview (`T5.2`).
                 route.post("/preview/session", cp_preview::create_session);
@@ -115,6 +151,7 @@ pub fn cp_routes(route: &mut Router, cp_prefix: &str) {
                     cp_workflows::submit_for_review,
                 );
                 route.post("/reviews/{id}/decide", cp_workflows::decide_review);
+                route.post("/workflows/{run_id}/retry", cp_workflows::retry_run);
 
                 // Collections, Entry Editor & Structured Trees (`T4.5`, `T4.6`, `T4.7`, `T4.9`).
                 route.get("/collections/{handle}", cp_entries::index);
@@ -122,9 +159,11 @@ pub fn cp_routes(route: &mut Router, cp_prefix: &str) {
                 route.get("/collections/{handle}/tree", cp_entries::tree);
                 route.put("/collections/{handle}/tree", cp_entries::update_tree);
                 route.get("/collections/{handle}/create", cp_entries::create);
-                route.post("/collections/{handle}", cp_entries::store);
+                route.post("/collections/{handle}", cp_entries::store).precognitive();
                 route.get("/collections/{handle}/entries/{id}", cp_entries::edit);
-                route.put("/collections/{handle}/entries/{id}", cp_entries::update);
+                route
+                    .put("/collections/{handle}/entries/{id}", cp_entries::update)
+                    .precognitive();
                 route.delete("/collections/{handle}/entries/{id}", cp_entries::destroy);
 
                 // Taxonomies (`T4.5`).
@@ -156,7 +195,7 @@ pub fn cp_routes(route: &mut Router, cp_prefix: &str) {
                     );
                 route
                     .post("/assets/upload", cp_assets::upload)
-                    .middleware(LimitUploads::megabytes(32))
+                    .middleware(upload_limit)
                     .middleware(
                         RequirePermission::new("assets.upload")
                             .or_permissions(&["assets.manage"])
@@ -166,6 +205,7 @@ pub fn cp_routes(route: &mut Router, cp_prefix: &str) {
                     );
                 route
                     .post("/assets/folders", cp_assets::create_folder)
+                    .precognitive()
                     .middleware(
                         RequirePermission::new("assets.upload")
                             .or_permissions(&["assets.manage"])
@@ -207,10 +247,10 @@ pub fn cp_routes(route: &mut Router, cp_prefix: &str) {
                     )
                     .group(|route| {
                         route.get("/blueprints", cp_blueprints::index);
-                        route.post("/blueprints", cp_blueprints::store);
+                        route.post("/blueprints", cp_blueprints::store).precognitive();
                         route.post("/blueprints/preview", cp_blueprints::preview);
                         route.get("/blueprints/{*key}", cp_blueprints::edit);
-                        route.put("/blueprints/{*key}", cp_blueprints::update);
+                        route.put("/blueprints/{*key}", cp_blueprints::update).precognitive();
                     });
 
                 // Git Status, Diff & Safe Commit Viewer (`T5.6`).
@@ -268,7 +308,7 @@ pub fn cp_routes(route: &mut Router, cp_prefix: &str) {
                     )
                     .group(|route| {
                         route.get("/settings/tokens", cp_ai_inbox::tokens_index);
-                        route.post("/settings/tokens", cp_ai_inbox::tokens_store);
+                        route.post("/settings/tokens", cp_ai_inbox::tokens_store).precognitive();
                         route.delete("/settings/tokens/{id}", cp_ai_inbox::tokens_destroy);
                         route.put("/settings/tokens/policy", cp_ai_inbox::tokens_update_policy);
                     });
@@ -283,7 +323,7 @@ pub fn cp_routes(route: &mut Router, cp_prefix: &str) {
                     )
                     .group(|route| {
                         route.get("/settings", cp_settings::index);
-                        route.put("/settings", cp_settings::update);
+                        route.put("/settings", cp_settings::update).precognitive();
                         route.post("/settings/validate", cp_settings::validate_project);
                         route.post("/settings/reindex", cp_settings::reindex_search);
                     });

@@ -1,6 +1,6 @@
 //! Durable workflow compatibility adapter for Stoke editorial approvals and scheduled tasks.
 //!
-//! Isolates Stoke from `laravel::workflow` 0.1.x churn:
+//! Isolates Stoke from `laravel::workflow` 0.x churn:
 //! - Maps `#[non_exhaustive] laravel::workflow::Status` into Stoke's own [`WorkflowRunStatus`].
 //! - Provides lossless nanosecond-precision conversion between `chrono::DateTime<Utc>` (used in
 //!   pure `stoke-core` domain structs) and `laravel::time::Timestamp` (`jiff`, used by `Run` and
@@ -8,16 +8,18 @@
 //! - Standardizes typed editorial review tokens ([`review_token`]) and run control operations
 //!   ([`WorkflowController`]).
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use laravel::time::Timestamp;
-use laravel::workflow::{self, Resumed, RunId, RunInfo, Status, Token};
+use laravel::workflow::{self, Resumed, RunId, RunInfo, RunSummary, Status, Token};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 const NANOS_PER_SECOND: i128 = 1_000_000_000;
 
 /// Stoke-owned workflow run status enum decoupled from `#[non_exhaustive] laravel::workflow::Status`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, laravel::Enum)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkflowRunStatus {
     /// Run has been created and is waiting for its first advance.
@@ -41,6 +43,112 @@ impl WorkflowRunStatus {
     #[must_use]
     pub const fn is_terminal(self) -> bool {
         matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+
+    /// Convert into `laravel::workflow::Status`, returning `None` for [`Self::Unknown`].
+    #[must_use]
+    pub const fn to_laravel_status(self) -> Option<Status> {
+        match self {
+            Self::Pending => Some(Status::Pending),
+            Self::Running => Some(Status::Running),
+            Self::Waiting => Some(Status::Waiting),
+            Self::Completed => Some(Status::Completed),
+            Self::Failed => Some(Status::Failed),
+            Self::Cancelled => Some(Status::Cancelled),
+            Self::Unknown => None,
+        }
+    }
+
+    /// Canonical snake_case wire label matching JSON serialization.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Waiting => "waiting",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Filter options for [`WorkflowController::list_runs`] decoupled from `laravel::workflow::PendingRuns`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkflowRunFilter {
+    /// Restrict results to a single registered workflow name (e.g. `"stoke.scheduled_publish"`).
+    pub workflow: Option<String>,
+    /// Restrict results to runs in this status.
+    pub status: Option<WorkflowRunStatus>,
+    /// Require every `(key, value)` attribute pair on matching runs.
+    pub attributes: BTreeMap<String, String>,
+    /// Maximum number of runs to return (defaults to `laravel::workflow::runs()`'s 50).
+    pub limit: Option<usize>,
+}
+
+impl WorkflowRunFilter {
+    /// Create an empty filter returning the newest workflow runs.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Filter runs by registered workflow name.
+    #[must_use]
+    pub fn workflow(mut self, name: impl Into<String>) -> Self {
+        self.workflow = Some(name.into());
+        self
+    }
+
+    /// Filter runs by [`WorkflowRunStatus`].
+    #[must_use]
+    pub const fn status(mut self, status: WorkflowRunStatus) -> Self {
+        self.status = Some(status);
+        self
+    }
+
+    /// Require a specific workflow attribute key/value pair.
+    #[must_use]
+    pub fn attribute(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.attributes.insert(name.into(), value.into());
+        self
+    }
+
+    /// Cap the number of returned runs.
+    #[must_use]
+    pub const fn limit(mut self, limit: usize) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+}
+
+/// Stoke-owned summary of a durable workflow run mapped from `laravel::workflow::RunSummary`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowRunSummary {
+    pub id: String,
+    pub workflow: String,
+    pub status: WorkflowRunStatus,
+    pub attributes: BTreeMap<String, String>,
+    pub wake_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+impl TryFrom<RunSummary> for WorkflowRunSummary {
+    type Error = laravel::Error;
+
+    fn try_from(summary: RunSummary) -> laravel::Result<Self> {
+        Ok(Self {
+            id: summary.id.to_string(),
+            workflow: summary.workflow,
+            status: summary.status.into(),
+            attributes: summary.attributes,
+            wake_at: summary.wake_at.map(jiff_to_chrono).transpose()?,
+            created_at: jiff_to_chrono(summary.created_at)?,
+            finished_at: summary.finished_at.map(jiff_to_chrono).transpose()?,
+        })
     }
 }
 
@@ -94,16 +202,69 @@ pub fn review_token<T: Serialize + DeserializeOwned>(review_id: i64) -> Token<T>
     Token::new(format!("stoke.editorial_review.{review_id}"))
 }
 
-/// Thin async controller over `laravel::workflow::{find, waiting_for, resume, cancel}`.
+/// Thin async controller over `laravel::workflow::{find, runs, retry, waiting_for, resume, cancel}`.
 ///
-/// Keeps HTTP handlers, MCP tools, and editorial services decoupled from raw 0.1.x workflow store
+/// Keeps HTTP handlers, MCP tools, and editorial services decoupled from raw 0.x workflow store
 /// APIs.
 pub struct WorkflowController;
 
 impl WorkflowController {
+    /// Look up full [`RunInfo`] for `run_id`, or `Ok(None)` if no run exists.
+    pub async fn find(run_id: RunId) -> laravel::Result<Option<RunInfo>> {
+        workflow::find(run_id).await
+    }
+
     /// Look up the current [`WorkflowRunStatus`] for `run_id`, or `Ok(None)` if no run exists.
     pub async fn status(run_id: RunId) -> laravel::Result<Option<WorkflowRunStatus>> {
         Ok(workflow::find(run_id).await?.map(|info| info.status().into()))
+    }
+
+    /// List durable workflow run summaries matching `filter`, newest first (`workflow::runs()`).
+    pub async fn list_runs(filter: WorkflowRunFilter) -> laravel::Result<Vec<WorkflowRunSummary>> {
+        let mut query = workflow::runs();
+        if let Some(workflow_name) = filter.workflow {
+            query = query.workflow(workflow_name);
+        }
+        if let Some(status) = filter.status {
+            let Some(laravel_status) = status.to_laravel_status() else {
+                // Fail closed: an unrecognized status can never match a stored run.
+                return Ok(Vec::new());
+            };
+            query = query.status(laravel_status);
+        }
+        for (key, value) in filter.attributes {
+            query = query.attribute(key, value);
+        }
+        if let Some(limit) = filter.limit {
+            query = query.limit(limit);
+        }
+
+        let runs = query.await?;
+        runs.into_iter().map(WorkflowRunSummary::try_from).collect()
+    }
+
+    /// Requeue a failed workflow run (`workflow::retry`), keeping completed steps and resetting
+    /// failed steps' attempts.
+    ///
+    /// Returns `Ok(true)` if requeued, or `Ok(false)` if the run does not exist, is not in
+    /// `Failed` state, or was purged on completion/failure.
+    pub async fn retry(run_id: RunId) -> laravel::Result<bool> {
+        workflow::retry(run_id).await
+    }
+
+    /// Parses a workflow run ID string and requeues it via [`Self::retry`].
+    ///
+    /// Returns `Ok(None)` if `raw_run_id` is empty or malformed, `Ok(Some(true))` if requeued,
+    /// or `Ok(Some(false))` if missing, non-failed, or purged.
+    pub async fn retry_by_id_str(raw_run_id: &str) -> laravel::Result<Option<bool>> {
+        let trimmed = raw_run_id.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let Ok(run_id) = trimmed.parse::<RunId>() else {
+            return Ok(None);
+        };
+        Self::retry(run_id).await.map(Some)
     }
 
     /// Find the active run currently waiting on `token`, if any.

@@ -8,7 +8,7 @@
 //! - SSRF blocklist (IPv4/IPv6/mapped/metadata/schemes/credentials/redirect hops)
 //! - Streamable HTTP `/mcp` DNS rebinding (`Origin`/`Host`), PAT expiry/revocation, session hijack,
 //!   scope escalation, and `draft_only_policy` downgrade
-//! - CSRF (`419`) on cross-site `/cp/*` & `/broadcasting/auth` mutations
+//! - CSRF (`403` + `X-CSRF-Error: token-mismatch`) on cross-site `/cp/*` & `/broadcasting/auth` mutations
 //! - Global baseline security headers & per-request rotating CSP nonce alignment
 //! - YAML 1.2 alias/anchor billion-laughs bombs & deep nesting caps
 //! - Image decompression/pixel-count bombs before decode, MIME spoofing, and `/img/custom/*` HMAC
@@ -1359,6 +1359,7 @@ async fn tm14_webhook_ssrf_blocks_private_cidrs_ipv6_schemes_creds_and_redirects
         enabled: true,
         timeout_ms: Some(2000),
         max_retries: Some(2),
+        coalesce_seconds: None,
     };
 
     let err = dispatcher
@@ -1448,9 +1449,11 @@ async fn tm15_mcp_http_blocks_dns_rebinding_origin_and_host_spoofing() -> larave
 }
 
 /// `TM-16`: Cross-site mutations against `/cp/*` and `/broadcasting/auth` without a valid CSRF
-/// token are rejected with HTTP `419`, while supplying the session's `X-CSRF-TOKEN` succeeds.
+/// token are rejected with HTTP `403` + `X-CSRF-Error: token-mismatch` (while `X-Inertia: true`
+/// CP visits redirect back with `303` and a session-expired flash without mutating state), and
+/// supplying the session's `X-CSRF-TOKEN` succeeds.
 #[laravel::test]
-async fn tm16_csrf_rejects_cross_site_cp_and_broadcasting_mutations_with_419()
+async fn tm16_csrf_rejects_cross_site_cp_and_broadcasting_mutations_with_403()
 -> laravel::Result<()> {
     let dir = build_security_workspace();
     let app = security_app(dir.path());
@@ -1477,7 +1480,7 @@ async fn tm16_csrf_rejects_cross_site_cp_and_broadcasting_mutations_with_419()
             .await;
         login_resp.assert_redirect();
 
-        // 1. Cross-site POST /cp/assets/folders without CSRF token -> 419
+        // 1. Cross-site POST /cp/assets/folders without CSRF token -> 403 + X-CSRF-Error + unified JSON envelope
         let csrf_folder = app
             .post("/cp/assets/folders")
             .with_cookies_from(&login_resp)
@@ -1485,9 +1488,13 @@ async fn tm16_csrf_rejects_cross_site_cp_and_broadcasting_mutations_with_419()
             .header("accept", "application/json")
             .json(json!({ "name": "csrf-folder" }))
             .await;
-        assert_eq!(csrf_folder.status(), 419);
+        assert_eq!(csrf_folder.status(), 403);
+        assert_eq!(csrf_folder.header("x-csrf-error"), Some("token-mismatch"));
+        assert_eq!(csrf_folder.header("cache-control"), Some("private, no-store"));
+        let csrf_folder_json: Value = csrf_folder.json();
+        assert_eq!(csrf_folder_json["error"], "csrf_token_mismatch");
 
-        // 2. Cross-site POST /cp/collections/articles without CSRF token -> 419
+        // 2. Cross-site POST /cp/collections/articles without CSRF token -> 403 + X-CSRF-Error
         let csrf_entry = app
             .post("/cp/collections/articles")
             .with_cookies_from(&login_resp)
@@ -1499,9 +1506,10 @@ async fn tm16_csrf_rejects_cross_site_cp_and_broadcasting_mutations_with_419()
                 "data": { "title": "CSRF Attempt" }
             }))
             .await;
-        assert_eq!(csrf_entry.status(), 419);
+        assert_eq!(csrf_entry.status(), 403);
+        assert_eq!(csrf_entry.header("x-csrf-error"), Some("token-mismatch"));
 
-        // 3. Cross-site POST /cp/git/commit without CSRF token -> 419
+        // 3. Cross-site POST /cp/git/commit without CSRF token -> 403 + X-CSRF-Error
         let csrf_git = app
             .post("/cp/git/commit")
             .with_cookies_from(&login_resp)
@@ -1509,9 +1517,10 @@ async fn tm16_csrf_rejects_cross_site_cp_and_broadcasting_mutations_with_419()
             .header("accept", "application/json")
             .json(json!({ "message": "csrf", "paths": ["content/collections/articles/welcome.md"] }))
             .await;
-        assert_eq!(csrf_git.status(), 419);
+        assert_eq!(csrf_git.status(), 403);
+        assert_eq!(csrf_git.header("x-csrf-error"), Some("token-mismatch"));
 
-        // 4. Cross-site POST /broadcasting/auth without CSRF token -> 419
+        // 4. Cross-site POST /broadcasting/auth without CSRF token -> 403 + X-CSRF-Error
         let csrf_broadcast = app
             .post("/broadcasting/auth")
             .with_cookies_from(&login_resp)
@@ -1521,9 +1530,152 @@ async fn tm16_csrf_rejects_cross_site_cp_and_broadcasting_mutations_with_419()
                 "channel_name": "private-cp.ai.inbox"
             }))
             .await;
-        assert_eq!(csrf_broadcast.status(), 419);
+        assert_eq!(csrf_broadcast.status(), 403);
+        assert_eq!(csrf_broadcast.header("x-csrf-error"), Some("token-mismatch"));
 
-        // 5. Same request WITH valid X-CSRF-TOKEN succeeds!
+        // 5. Expired/mismatched Inertia CP visit redirects back with 303 + flash error and does
+        //    NOT mutate state (honoring same-origin CP Referer and ignoring cross-origin Referer).
+        let inertia_version = login_page.assert_inertia().page().version.clone();
+        let csrf_inertia_same_origin = app
+            .post("/cp/collections/articles")
+            .with_cookies_from(&login_resp)
+            .header("sec-fetch-site", "cross-site")
+            .header("x-inertia", "true")
+            .header("referer", "http://localhost:8000/cp/collections/articles")
+            .json(json!({
+                "slug": "inertia-csrf-article",
+                "status": "draft",
+                "data": { "title": "Inertia CSRF Attempt" }
+            }))
+            .await;
+        csrf_inertia_same_origin.assert_status(303);
+        assert_eq!(
+            csrf_inertia_same_origin.header("x-csrf-error"),
+            Some("token-mismatch")
+        );
+        assert!(
+            csrf_inertia_same_origin
+                .header("location")
+                .is_some_and(|loc| loc.ends_with("/cp/collections/articles")),
+            "expected redirect back to same-origin CP Referer, got: {:?}",
+            csrf_inertia_same_origin.header("location")
+        );
+
+        let csrf_inertia = app
+            .post("/cp/collections/articles")
+            .with_cookies_from(&login_resp)
+            .header("sec-fetch-site", "cross-site")
+            .header("x-inertia", "true")
+            .header("referer", "https://evil.example/phish")
+            .json(json!({
+                "slug": "inertia-csrf-article",
+                "status": "draft",
+                "data": { "title": "Inertia CSRF Attempt" }
+            }))
+            .await;
+        csrf_inertia.assert_status(303);
+        assert_eq!(csrf_inertia.header("x-csrf-error"), Some("token-mismatch"));
+        let redirect_loc = csrf_inertia
+            .header("location")
+            .expect("303 redirect sets Location");
+        assert!(
+            redirect_loc.contains("/cp"),
+            "expected CP redirect target, got: {redirect_loc}"
+        );
+        assert!(
+            !redirect_loc.contains("evil.example"),
+            "cross-origin Referer must never be followed: {redirect_loc}"
+        );
+        assert!(
+            !dir.path()
+                .join("content/collections/articles/inertia-csrf-article.md")
+                .exists(),
+            "blocked Inertia CSRF request must not create any content file"
+        );
+        // Following the 303 with the returned session cookie exposes the flashed error and
+        // refreshes the XSRF-TOKEN cookie.
+        let after_redirect = app
+            .get("/cp")
+            .with_cookies_from(&csrf_inertia)
+            .header("x-inertia", "true")
+            .header("x-inertia-version", &inertia_version)
+            .await;
+        after_redirect.assert_ok();
+        assert!(
+            after_redirect.cookie("XSRF-TOKEN").is_some(),
+            "following 303 redirect must issue a fresh XSRF-TOKEN cookie"
+        );
+        let after_json: serde_json::Value = after_redirect.json();
+        assert!(
+            after_json["props"]["flash"]["error"]
+                .as_str()
+                .is_some_and(|msg| msg.to_ascii_lowercase().contains("session expired")),
+            "expected flashed session-expired error after 303 redirect, got: {}",
+            after_json["props"]["flash"]
+        );
+
+        // Fresh/expired session with no Referer falls back to `/cp` (never public `/`), and
+        // following `303 /cp -> 302 /cp/login -> 200 Auth/Login` preserves `props.flash.error`
+        // across the `CpAuthenticate` redirect via `session.reflash()`.
+        let csrf_inertia_no_session = app
+            .post("/cp/collections/articles")
+            .header("sec-fetch-site", "cross-site")
+            .header("x-inertia", "true")
+            .json(json!({
+                "slug": "inertia-csrf-expired",
+                "status": "draft",
+                "data": { "title": "Expired Session CSRF" }
+            }))
+            .await;
+        csrf_inertia_no_session.assert_status(303);
+        assert_eq!(
+            csrf_inertia_no_session.header("x-csrf-error"),
+            Some("token-mismatch")
+        );
+        assert_eq!(csrf_inertia_no_session.header("location"), Some("/cp"));
+        assert_eq!(
+            csrf_inertia_no_session.header("cache-control"),
+            Some("private, no-store")
+        );
+
+        let cp_auth_redirect = app
+            .get("/cp")
+            .with_cookies_from(&csrf_inertia_no_session)
+            .header("x-inertia", "true")
+            .header("x-inertia-version", &inertia_version)
+            .await;
+        cp_auth_redirect.assert_redirect_to("/cp/login");
+
+        let login_after_expired = app
+            .get("/cp/login")
+            .with_cookies_from(&cp_auth_redirect)
+            .header("x-inertia", "true")
+            .header("x-inertia-version", &inertia_version)
+            .await;
+        login_after_expired.assert_ok();
+        let login_after_json: serde_json::Value = login_after_expired.json();
+        assert_eq!(login_after_json["component"], "Auth/Login");
+        assert!(
+            login_after_json["props"]["flash"]["error"]
+                .as_str()
+                .is_some_and(|msg| msg.to_ascii_lowercase().contains("session expired")),
+            "expected flashed session-expired error to survive 303 -> 302 -> /cp/login, got: {}",
+            login_after_json["props"]["flash"]
+        );
+
+        // Non-Inertia CP sub-endpoints (`/cp/api/*`, `/cp/preview/*`) still return 403 +
+        // `X-CSRF-Error: token-mismatch` even if a caller attaches `X-Inertia: true`.
+        let csrf_cp_preview = app
+            .post("/cp/preview/session")
+            .with_cookies_from(&login_resp)
+            .header("sec-fetch-site", "cross-site")
+            .header("x-inertia", "true")
+            .json(json!({ "collection": "articles", "site": "default" }))
+            .await;
+        assert_eq!(csrf_cp_preview.status(), 403);
+        assert_eq!(csrf_cp_preview.header("x-csrf-error"), Some("token-mismatch"));
+
+        // 6. Same request WITH valid X-CSRF-TOKEN succeeds!
         let csrf_token = login_resp
             .cookie("XSRF-TOKEN")
             .expect("login sets XSRF-TOKEN cookie");
@@ -2590,6 +2742,243 @@ async fn tm27_git_staging_blocks_secrets_symlinks_pathspec_globs_and_flag_inject
         assert!(!tracked.contains(".env"));
         assert!(!tracked.contains("stoke.sqlite"));
         assert!(!tracked.contains("symlink-env.md"));
+
+        Ok(())
+    })
+    .await
+}
+
+// =============================================================================
+// TM-28: Unified JSON Errors, Zero Internal Leak on APP_DEBUG=false & Backtraces
+// =============================================================================
+
+#[laravel::test]
+async fn tm28_json_errors_hide_internal_details_when_debug_off_and_capture_backtraces()
+-> laravel::Result<()> {
+    let dir = build_security_workspace();
+    let root = dir.path();
+    let abs_root = root.to_string_lossy().to_string();
+    let canonical_root = fs::canonicalize(root)
+        .unwrap_or_else(|_| root.to_path_buf())
+        .to_string_lossy()
+        .to_string();
+
+    // Initialize a real Git repo with an initial commit, then corrupt its object store / HEAD ref
+    // target so `gix` opens the repository and fails internally with `GitError::Gix` / `CommandFailed`.
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Stoke Test")
+            .env("GIT_AUTHOR_EMAIL", "test@fieldnotes.dev")
+            .env("GIT_COMMITTER_NAME", "Stoke Test")
+            .env("GIT_COMMITTER_EMAIL", "test@fieldnotes.dev")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.name", "Stoke Test"]);
+    run_git(&["config", "user.email", "test@fieldnotes.dev"]);
+    run_git(&["add", "config/stoke.yaml", "content/", "blueprints/", "templates/"]);
+    run_git(&["commit", "-m", "initial seed"]);
+
+    // Create an allowlisted directory path so `diff_file` triggers a real internal `GitError::Io`
+    // (`EISDIR`) and corrupt HEAD ref so `stage_and_commit` triggers `GitError::CommandFailed`.
+    fs::create_dir_all(root.join("config/nested-dir")).unwrap();
+    write_file(
+        root,
+        ".git/refs/heads/main",
+        "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n",
+    );
+
+    let captured_frames = std::sync::Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+    let captured_for_reporter = std::sync::Arc::clone(&captured_frames);
+
+    let app = app::app::configure_with_root(root)
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("APP_DEBUG", "false"),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("APP_URL", "http://localhost:8000"),
+        ])
+        .with_errors(move |errors, _| {
+            errors.report_all(move |error| {
+                captured_for_reporter
+                    .lock()
+                    .unwrap()
+                    .push(error.frames().len());
+            });
+        })
+        .refresh_database()
+        .create();
+
+    app.scope(async || {
+        let admin = create!(User {
+            name: "Theo Brennan",
+            email: "theo-tm28@fieldnotes.dev",
+            password: "ErrorHardeningPass2026!",
+            is_super_admin: true,
+        })
+        .await?;
+
+        // 1. Internal Git diff failure (`GitError::Io` on directory path) under APP_DEBUG=false
+        //    returns unified 500 JSON with "Server Error" and ZERO leak of OS error or abs paths.
+        let diff_resp = app
+            .get("/cp/git/diff?path=config/nested-dir")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .await;
+        diff_resp.assert_status(500);
+        let diff_raw = diff_resp.text();
+        let diff_json: Value = diff_resp.json();
+        assert_eq!(diff_json["error"], "internal_error");
+        assert_eq!(diff_json["message"], "Server Error");
+        assert!(!diff_raw.contains(&abs_root), "leaked abs_root: {diff_raw}");
+        assert!(
+            !diff_raw.contains(&canonical_root),
+            "leaked canonical_root: {diff_raw}"
+        );
+        assert!(
+            !diff_raw.contains("os error") && !diff_raw.contains("directory"),
+            "leaked raw OS I/O error: {diff_raw}"
+        );
+
+        // 2. Verify `errors.capture_backtraces(true)` captured non-empty stack frames on the 5xx
+        //    failure even though APP_DEBUG=false!
+        let frame_counts = captured_frames.lock().unwrap().clone();
+        assert!(
+            !frame_counts.is_empty() && frame_counts.iter().all(|&n| n > 0),
+            "expected non-empty captured error.frames() with APP_DEBUG=false, got: {frame_counts:?}"
+        );
+
+        // 3. Internal Git commit failure under APP_DEBUG=false also returns 500 "Server Error"
+        //    and hides raw git stderr & filesystem paths.
+        write_file(
+            root,
+            "content/collections/articles/welcome.md",
+            format!(
+                "---\nid: {ARTICLE_PUB_ID}\nblueprint: collections/articles/article\nslug: welcome\nstatus: published\npublished_at: 2026-12-10T10:00:00Z\nupdated_at: 2026-12-19T10:00:00Z\ntitle: Modified For Broken Repo\n---\nChanged.\n"
+            )
+            .as_str(),
+        );
+        let commit_resp = app
+            .post("/cp/git/commit")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({
+                "message": "test commit on broken repo",
+                "paths": ["content/collections/articles/welcome.md"]
+            }))
+            .await;
+        commit_resp.assert_status(500);
+        let commit_raw = commit_resp.text();
+        let commit_json: Value = commit_resp.json();
+        assert_eq!(commit_json["error"], "internal_error");
+        assert_eq!(commit_json["message"], "Server Error");
+        assert!(
+            !commit_raw.contains(&abs_root) && !commit_raw.contains(&canonical_root),
+            "POST /cp/git/commit leaked workspace filesystem path: {commit_raw}"
+        );
+        assert!(
+            !commit_raw.contains("fatal:") && !commit_raw.contains("deadbeef"),
+            "POST /cp/git/commit leaked raw git stderr: {commit_raw}"
+        );
+
+        // 3b. Non-JSON Inertia `POST /cp/git/commit` on broken repo redirects 303 to `/cp/git`
+        //     with a sanitized flashed `error` message (never misreporting a 5xx as 422 validation
+        //     and never leaking paths or git stderr).
+        let git_page = app.get("/cp/git").acting_as(&admin).await;
+        git_page.assert_ok();
+        let inertia_version = git_page.assert_inertia().page().version.clone();
+
+        let inertia_commit = app
+            .post("/cp/git/commit")
+            .acting_as(&admin)
+            .with_cookies_from(&git_page)
+            .header("X-Inertia", "true")
+            .header("X-Inertia-Version", &inertia_version)
+            .json(json!({
+                "message": "inertia commit on broken repo",
+                "paths": ["content/collections/articles/welcome.md"]
+            }))
+            .await;
+        inertia_commit.assert_status(303);
+        assert!(
+            inertia_commit
+                .header("location")
+                .unwrap_or_default()
+                .ends_with("/cp/git"),
+            "expected 303 redirect to /cp/git, got: {:?}",
+            inertia_commit.header("location")
+        );
+
+        let after_redirect = app
+            .get("/cp/git")
+            .acting_as(&admin)
+            .with_cookies_from(&inertia_commit)
+            .header("X-Inertia", "true")
+            .header("X-Inertia-Version", &inertia_version)
+            .await;
+        after_redirect.assert_ok();
+        let redirect_raw = after_redirect.text();
+        let redirect_json: Value = after_redirect.json();
+        let flashed_error = redirect_json["flash"]["error"]
+            .as_str()
+            .or_else(|| redirect_json["props"]["flash"]["error"].as_str());
+        assert_eq!(
+            flashed_error,
+            Some("Server Error"),
+            "expected sanitized flashed error on /cp/git, got: {redirect_json}"
+        );
+        assert!(
+            !redirect_raw.contains(&abs_root)
+                && !redirect_raw.contains(&canonical_root)
+                && !redirect_raw.contains("fatal:")
+                && !redirect_raw.contains("deadbeef"),
+            "Inertia git error flash leaked internal details: {redirect_raw}"
+        );
+
+        // 4. Symlink rejection in `/cp/git/diff` never leaks canonical server path.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym_path = root.join("config/symlink-leak-check.yaml");
+            symlink(root.join(".env"), &sym_path).unwrap();
+            let sym_resp = app
+                .get("/cp/git/diff?path=config/symlink-leak-check.yaml")
+                .acting_as(&admin)
+                .header("accept", "application/json")
+                .await;
+            sym_resp.assert_status(422);
+            let sym_raw = sym_resp.text();
+            assert!(
+                !sym_raw.contains(&abs_root) && !sym_raw.contains(&canonical_root),
+                "symlink rejection leaked canonical server path: {sym_raw}"
+            );
+            let _ = fs::remove_file(&sym_path);
+        }
+
+        // 5. Public API 404 & 405 share the unified `{ error, message }` contract and preserve Allow.
+        let api_404 = app.get("/api/v1/nonexistent-endpoint").await;
+        api_404.assert_status(404);
+        assert_eq!(api_404.header("cache-control"), Some("no-store"));
+        let api_404_json: Value = api_404.json();
+        assert_eq!(api_404_json["error"], "not_found");
+        assert!(api_404_json["message"].is_string());
+
+        let api_405 = app.post("/api/v1/content/collections/articles").await;
+        api_405.assert_status(405);
+        assert_eq!(api_405.header("cache-control"), Some("no-store"));
+        let api_405_json: Value = api_405.json();
+        assert_eq!(api_405_json["error"], "method_not_allowed");
+        assert!(api_405_json["message"].is_string());
 
         Ok(())
     })

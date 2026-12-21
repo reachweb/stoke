@@ -1,29 +1,35 @@
-//! Control Panel Authentication, First-Run Setup & Site Switcher Handlers (`T4.3`).
+//! Control Panel Authentication & First-Run Setup Handlers (`T4.3`).
 //!
 //! - `GET /cp/login` (`show_login`) — redirects to `/cp/setup` when zero users exist
 //! - `POST /cp/login` (`login`) — rate-limited (`5 attempts / 15 minutes`), constant-message credential validation
-//! - `POST /cp/logout` (`logout`) — clears session, invalidates remember tokens, clears Inertia history
+//! - `POST /cp/logout` (`logout`) — clears session, invalidates remember tokens (and other DB sessions on `all_devices`), clears Inertia history
 //! - `GET /cp/setup` (`show_setup`) & `POST /cp/setup` (`store_setup`) — fail-closed first-run super-admin creation
-//! - `POST /cp/site` (`switch_site`) — validated multi-site switcher stored in session
 
 use laravel::auth::Auth;
-use laravel::container::Inject;
+use laravel::auth::events::{LoginFailed, LoginThrottled, Registered};
+use laravel::config::session::Driver as SessionDriver;
+use laravel::db;
+use laravel::event;
 use laravel::hash::Password;
-use laravel::http::{IntoResponse, Redirect, Response};
+use laravel::http::header::{CACHE_CONTROL, PRAGMA};
+use laravel::http::{IntoResponse, Middleware, Next, Redirect, Request, Response, StatusCode};
 use laravel::inertia::{Inertia, props};
 use laravel::model::create;
 use laravel::rate_limit::{self, Limit};
 use laravel::session::Session;
+use laravel::str::Str as _;
 use laravel::time::ToSpan;
 use laravel::validation::{Valid, ValidRequest, invalid};
 
+use crate::app::is_inertia_request;
 use crate::compat::inertia::render_cp;
-use crate::http::handlers::cp::shared::{ACTIVE_SITE_SESSION_KEY, resolve_stoke_config};
+use crate::http::errors::cp_json_error;
+use crate::http::handlers::cp::shared::resolve_stoke_config;
+use crate::http::handlers::cp::workflows::execute_observed_transaction;
 use crate::http::middleware::require_permission::{
     CP_INTENDED_SESSION_KEY, sanitize_cp_intended_url,
 };
 use crate::models::User;
-use crate::state::AppState;
 
 /// Maximum failed login attempts allowed per `(email, ip)` within [`LOGIN_LOCKOUT_MINUTES`].
 const LOGIN_MAX_ATTEMPTS: u32 = 5;
@@ -57,14 +63,6 @@ pub struct SetupInput {
     pub password: Password,
 }
 
-/// Validated site switcher payload (`POST /cp/site`).
-#[laravel::input]
-#[validate(authenticated)]
-pub struct SwitchSiteInput {
-    #[validate(required, max_length(64))]
-    pub site: String,
-}
-
 fn cp_url(cp_prefix: &str, suffix: &str) -> String {
     let base = cp_prefix.trim_end_matches('/');
     if suffix.is_empty() || suffix == "/" {
@@ -78,6 +76,46 @@ fn cp_url(cp_prefix: &str, suffix: &str) -> String {
     }
 }
 
+/// Fail-closed guard for first-run `/cp/setup` routes (`R7.1` Wave 5).
+///
+/// Runs BEFORE `Valid<SetupInput>` so once any user exists in the database:
+/// - Precognition and JSON API probes immediately receive `403 Forbidden` (preventing email
+///   enumeration via `SetupInput`'s `unique(User::email)` rule).
+/// - Browser / Inertia requests redirect cleanly to `{cp_prefix}/login`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CpSetupGuard;
+
+impl Middleware for CpSetupGuard {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        if !User::query().exists().await? {
+            return Ok(next.run(request).await);
+        }
+
+        let is_inertia = is_inertia_request(&request);
+        if request.is_precognitive()
+            || ((request.wants_json() || request.expects_json()) && !is_inertia)
+        {
+            return Ok(cp_json_error(
+                StatusCode::FORBIDDEN,
+                "setup_closed",
+                "Initial administrator setup is already complete.",
+            ));
+        }
+
+        let config = resolve_stoke_config().await;
+        Ok(Redirect::to(cp_url(&config.brand.cp_prefix, "login")).into_response())
+    }
+}
+
+/// `GET /cp/csrf` — Lightweight non-cacheable `204 No Content` endpoint inside `routing.web`
+/// whose `PreventRequestForgery` middleware refreshes the `XSRF-TOKEN` cookie for frontend
+/// CSRF-expiry recovery without triggering auth redirects or database queries.
+pub async fn csrf_cookie() -> Response {
+    Response::new(StatusCode::NO_CONTENT)
+        .with_header(CACHE_CONTROL, "private, no-store, max-age=0")
+        .with_header(PRAGMA, "no-cache")
+}
+
 /// `GET /cp/login` — renders `Auth/Login`, or redirects to `/cp/setup` when zero users exist.
 pub async fn show_login() -> laravel::Result<Response> {
     let has_users = User::query().exists().await?;
@@ -89,38 +127,75 @@ pub async fn show_login() -> laravel::Result<Response> {
     Ok(render_cp("Auth/Login", props! {}).into_response())
 }
 
-/// `POST /cp/login` — rate-limited session login with remaining-attempt lockout feedback.
+/// `POST /cp/login` — rate-limited session login with remaining-attempt lockout feedback
+/// and `laravel::auth::events` audit dispatching.
+///
+/// Atomically consumes a rate-limit slot via `rate_limit::attempt` BEFORE password verification
+/// (preventing concurrent brute-force TOCTOU bursts past the 5-attempt cap) while preserving the
+/// Paraframe `frame:z4z0csskqi` remaining-attempts countdown on the `password` field and emitting
+/// `LoginThrottled`, `LoginFailed`, and `LoggedIn` events.
 pub async fn login(
     auth: Auth<User>,
     session: Session,
     login: ValidRequest<LoginInput>,
 ) -> laravel::Result<Redirect> {
     let limit = Limit::per(LOGIN_MAX_ATTEMPTS, LOGIN_LOCKOUT_MINUTES.minutes());
-    let key = format!("cp:login:{}|{}", login.email.trim(), login.request().ip());
+    let client_ip = login.request().ip();
+    let normalized_login = login.email.trim().ascii().to_lowercase();
+    let key = format!("cp:login:{normalized_login}|{client_ip}");
 
-    if let Err(too_many) = rate_limit::check(&key, limit).await? {
-        let retry_mins = too_many.retry_after().as_secs().div_ceil(60).max(1);
-        let unit = if retry_mins == 1 { "minute" } else { "minutes" };
-        invalid!(
-            password => format!(
-                "Too many failed sign-in attempts. Try again in {retry_mins} {unit}."
-            )
-        );
-    }
+    let quota = match rate_limit::attempt(&key, limit).await? {
+        Ok(quota) => quota,
+        Err(too_many) => {
+            if let Err(err) = event::dispatch(LoginThrottled {
+                login: login.email.clone(),
+                ip: client_ip,
+                retry_after: too_many.retry_after(),
+            })
+            .await
+            {
+                tracing::warn!(
+                    target: "stoke::auth",
+                    error = %err,
+                    "failed to dispatch LoginThrottled event"
+                );
+            }
+
+            let retry_mins = too_many.retry_after().as_secs().div_ceil(60).max(1);
+            let unit = if retry_mins == 1 { "minute" } else { "minutes" };
+            invalid!(
+                password => format!(
+                    "Too many failed sign-in attempts. Try again in {retry_mins} {unit}."
+                )
+            );
+        }
+    };
 
     let Some(user) = auth.validate(&login.email, &login.password).await? else {
-        rate_limit::hit(&key, limit).await?;
-        let message = match rate_limit::check(&key, limit).await? {
-            Ok(quota) if quota.remaining() > 0 => {
-                let remaining = quota.remaining();
-                let unit = if remaining == 1 { "attempt" } else { "attempts" };
-                format!(
-                    "That email and password don't match. {remaining} {unit} left before a {LOGIN_LOCKOUT_MINUTES}-minute lockout."
-                )
-            }
-            _ => format!(
+        // Pass `user: None` to preserve constant-time non-enumeration on failed logins.
+        if let Err(err) = event::dispatch(LoginFailed::<User> {
+            user: None,
+            login: login.email.clone(),
+        })
+        .await
+        {
+            tracing::warn!(
+                target: "stoke::auth",
+                error = %err,
+                "failed to dispatch LoginFailed event"
+            );
+        }
+
+        let remaining = quota.remaining();
+        let message = if remaining > 0 {
+            let unit = if remaining == 1 { "attempt" } else { "attempts" };
+            format!(
+                "That email and password don't match. {remaining} {unit} left before a {LOGIN_LOCKOUT_MINUTES}-minute lockout."
+            )
+        } else {
+            format!(
                 "That email and password don't match. Sign-in is locked for {LOGIN_LOCKOUT_MINUTES} minutes."
-            ),
+            )
         };
         invalid!(password => message);
     };
@@ -137,9 +212,97 @@ pub async fn login(
     Ok(Redirect::to(target))
 }
 
-/// `POST /cp/logout` — logs out the user, regenerates session/CSRF tokens, and clears Inertia history.
-pub async fn logout(auth: Auth<User>, inertia: Inertia) -> laravel::Result<Redirect> {
-    auth.logout().await?;
+fn is_truthy_flag(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes"
+    )
+}
+
+async fn requested_all_devices_logout(request: &mut Request) -> bool {
+    if request.uri().query().is_some_and(|raw| {
+        url::form_urlencoded::parse(raw.as_bytes()).any(|(k, v)| {
+            matches!(k.as_ref(), "all_devices" | "allDevices") && is_truthy_flag(&v)
+        })
+    }) {
+        return true;
+    }
+
+    if request.load_input().await.is_err() {
+        return false;
+    }
+    let Some(bytes) = request.content() else {
+        return false;
+    };
+    if bytes.is_empty() {
+        return false;
+    }
+
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes)
+        && let Some(obj) = value.as_object()
+    {
+        for key in ["all_devices", "allDevices"] {
+            if let Some(flag) = obj.get(key) {
+                match flag {
+                    serde_json::Value::Bool(true) => return true,
+                    serde_json::Value::Number(n) if n.as_i64() == Some(1) => return true,
+                    serde_json::Value::String(s) if is_truthy_flag(s) => return true,
+                    _ => {}
+                }
+            }
+        }
+        return false;
+    }
+
+    url::form_urlencoded::parse(bytes)
+        .any(|(k, v)| matches!(k.as_ref(), "all_devices" | "allDevices") && is_truthy_flag(&v))
+}
+
+/// `POST /cp/logout` — logs out the user from the current device (or all devices when
+/// `all_devices=1`/`true` is passed in the query string or POST JSON/form body), revokes other
+/// stored database sessions when `all_devices=true`, regenerates session/CSRF tokens, and clears
+/// Inertia history.
+pub async fn logout(
+    auth: Auth<User>,
+    session: Session,
+    inertia: Inertia,
+    mut request: Request,
+) -> laravel::Result<Redirect> {
+    if requested_all_devices_logout(&mut request).await {
+        let user_id = auth.user().await?.map(|user| user.id);
+        let current_session_id = session.id();
+        auth.logout().await?;
+
+        if let Some(uid) = user_id {
+            let session_cfg = &laravel::config().session;
+            if session_cfg.driver == SessionDriver::Database {
+                let delete_others = async move {
+                    db::query!(
+                        "DELETE FROM sessions WHERE user_id = {uid} AND id != {current_session_id}"
+                    )
+                    .delete()
+                    .await
+                };
+                let res = if let Some(ref conn_name) = session_cfg.connection {
+                    db::manager()
+                        .using_connection(conn_name, delete_others)
+                        .await
+                } else {
+                    delete_others.await
+                };
+                if let Err(err) = res {
+                    tracing::warn!(
+                        target: "stoke::auth",
+                        user_id = uid,
+                        error = %err,
+                        "failed to revoke other stored database sessions during all-devices logout"
+                    );
+                }
+            }
+        }
+    } else {
+        auth.logout_current_device().await?;
+    }
     inertia.clear_history();
 
     let config = resolve_stoke_config().await;
@@ -157,6 +320,10 @@ pub async fn show_setup() -> laravel::Result<Response> {
 }
 
 /// `POST /cp/setup` — creates the initial super-admin user strictly when the `users` table is empty.
+///
+/// Executes the emptiness check and insert inside an explicit database transaction (`BEGIN IMMEDIATE`
+/// on SQLite; `LOCK TABLE users IN EXCLUSIVE MODE` on PostgreSQL) and observes commit via
+/// [`db::observe_transaction`] before logging the user in or flashing session state.
 pub async fn store_setup(
     auth: Auth<User>,
     inertia: Inertia,
@@ -164,48 +331,45 @@ pub async fn store_setup(
 ) -> laravel::Result<Redirect> {
     let config = resolve_stoke_config().await;
 
-    // Fail closed if any user already exists.
-    if User::query().exists().await? {
-        return Ok(Redirect::to(cp_url(&config.brand.cp_prefix, "login")));
-    }
+    let (created_user, tx_outcome) = execute_observed_transaction(async move |tx| {
+        if tx.driver() == db::Driver::Postgres {
+            tx.query("LOCK TABLE users IN EXCLUSIVE MODE")
+                .statement()
+                .await?;
+        }
 
-    let user = create!(User {
-        name: input.name.trim(),
-        email: &input.email,
-        password: &input.password,
-        is_super_admin: true,
+        // Fail closed atomically inside the write transaction if any user already exists.
+        if User::query().exists().await? {
+            return Ok(None);
+        }
+
+        let user = create!(User {
+            name: input.name.trim(),
+            email: &input.email,
+            password: &input.password,
+            is_super_admin: true,
+        })
+        .await?;
+
+        Ok(Some(user))
     })
     .await?;
 
-    // Defense-in-depth against concurrent first-run setup race: if another super-admin was
-    // inserted concurrently before us (lower id), remove our duplicate and fail closed.
-    let first_id: Option<i64> = User::query()
-        .order_by(User::id.asc())
-        .first()
-        .await?
-        .map(|u| u.id);
-    if first_id != Some(user.id) {
-        let _ = user.delete().await;
-        return Ok(Redirect::to(cp_url(&config.brand.cp_prefix, "login")));
-    }
+    let committed = tx_outcome == Some(db::TransactionOutcome::Committed);
 
+    let (Some(user), true) = (created_user, committed) else {
+        return Ok(Redirect::to(cp_url(&config.brand.cp_prefix, "login")));
+    };
+
+    if let Err(err) = event::dispatch(Registered { user: user.clone() }).await {
+        tracing::warn!(
+            target: "stoke::auth",
+            error = %err,
+            "failed to dispatch Registered event"
+        );
+    }
     auth.login(&user).await?;
     inertia.flash("success", format!("Welcome to {}, {}!", config.brand.name, user.name));
 
     Ok(Redirect::to(cp_url(&config.brand.cp_prefix, "")))
-}
-
-/// `POST /cp/site` — switches the Control Panel's active site handle in session after validation.
-pub async fn switch_site(
-    state: Inject<AppState>,
-    session: Session,
-    Valid(input): Valid<SwitchSiteInput>,
-) -> laravel::Result<Redirect> {
-    let requested = input.site.trim();
-    if !state.config.sites.iter().any(|s| s.handle == requested) {
-        invalid!(site => format!("Unknown site handle '{requested}'."));
-    }
-
-    session.put(ACTIVE_SITE_SESSION_KEY, requested);
-    Ok(Redirect::back())
 }

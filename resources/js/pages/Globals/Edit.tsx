@@ -29,7 +29,7 @@ import {
     createBlueprintAjvResolver,
     flattenFormErrors,
 } from '@/lib/blueprintResolver';
-import { buildJsonHeaders } from '@/lib/csrf';
+import { buildJsonHeaders, cpFetch } from '@/lib/csrf';
 import { cn } from '@/lib/utils';
 import type {
     ElementSummary,
@@ -202,7 +202,7 @@ function GlobalsEditContent() {
         await form.handleSubmit(async (validValues) => {
             setSaving(true);
             try {
-                const resp = await fetch(globalMeta.saveUrl, {
+                const resp = await cpFetch(globalMeta.saveUrl, {
                     method: 'PUT',
                     credentials: 'same-origin',
                     headers: buildJsonHeaders(),

@@ -146,18 +146,23 @@ pub async fn serve_image(
 
 fn map_transform_error(err: TransformError) -> Response {
     match err {
-        TransformError::UnknownPreset(_) | TransformError::AssetNotFound(_) => {
-            error_response(StatusCode::NOT_FOUND, &err.to_string())
+        TransformError::UnknownPreset(preset) => {
+            error_response(StatusCode::NOT_FOUND, &format!("unknown media preset `{preset}`"))
         }
-        TransformError::InvalidParams(_)
-        | TransformError::InvalidPath(_)
-        | TransformError::AvifDimensionsExceeded { .. } => {
+        TransformError::AssetNotFound(_) => {
+            error_response(StatusCode::NOT_FOUND, "asset not found")
+        }
+        TransformError::InvalidPath(_) => {
+            error_response(StatusCode::BAD_REQUEST, "invalid asset path")
+        }
+        TransformError::InvalidParams(_) | TransformError::AvifDimensionsExceeded { .. } => {
             error_response(StatusCode::BAD_REQUEST, &err.to_string())
         }
-        TransformError::DecompressionBomb(_)
-        | TransformError::DecodeFailed(_)
-        | TransformError::UnsupportedSourceCodec(_) => {
+        TransformError::DecompressionBomb(_) | TransformError::UnsupportedSourceCodec(_) => {
             error_response(StatusCode::UNPROCESSABLE_ENTITY, &err.to_string())
+        }
+        TransformError::DecodeFailed(_) => {
+            error_response(StatusCode::UNPROCESSABLE_ENTITY, "failed to decode source image")
         }
         TransformError::Busy => {
             let mut resp = error_response(StatusCode::SERVICE_UNAVAILABLE, &err.to_string());

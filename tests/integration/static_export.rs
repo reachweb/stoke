@@ -17,7 +17,10 @@ fn build_cli_app(root: &Path) -> Application {
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_envs([
             ("APP_ENV", "testing"),
-            ("APP_KEY", "base64:dGVzdC1zdG9rZS1zdGF0aWMtZXhwb3J0LWtleS0zMmI="),
+            (
+                "APP_KEY",
+                "base64:dGVzdC1zdG9rZS1zdGF0aWMtZXhwb3J0LWtleS0zMmI=",
+            ),
             ("DB_CONNECTION", "sqlite"),
             ("DATABASE_URL", "sqlite::memory:"),
             ("APP_URL", "https://fieldnotes.test"),
@@ -38,7 +41,10 @@ fn generate_test_png(width: u32, height: u32) -> Vec<u8> {
     let mut bytes = Vec::new();
     let dyn_img = image::DynamicImage::ImageRgb8(img);
     dyn_img
-        .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
         .expect("encode test PNG");
     bytes
 }
@@ -245,9 +251,18 @@ Do not leak before 2099.
         "expected zero broken links inside dist/: {:#?}",
         export.broken_links
     );
-    assert!(export.pages_written >= 6, "expected home, about, articles archive, articles, tags, 404.html");
-    assert!(export.seo_files_written >= 3, "expected sitemap.xml, robots.txt, rss/articles.xml");
-    assert!(export.images_written >= 4, "expected thumb preset, card preset, and responsive custom widths");
+    assert!(
+        export.pages_written >= 6,
+        "expected home, about, articles archive, articles, tags, 404.html"
+    );
+    assert!(
+        export.seo_files_written >= 3,
+        "expected sitemap.xml, robots.txt, rss/articles.xml"
+    );
+    assert!(
+        export.images_written >= 4,
+        "expected thumb preset, card preset, and responsive custom widths"
+    );
     assert!(export.bytes_written > 0);
 
     // Stale file was wiped by `--clean`.
@@ -367,19 +382,16 @@ async fn stoke_build_fails_closed_without_static_flag_and_on_traversal_attempts(
 
     // 1. Omitting `--static` exits 1 with clear JSON/human error.
     let missing_flag = app
-        .command(&format!("build --json --path {}", workspace.path().display()))
+        .command(&format!(
+            "build --json --path {}",
+            workspace.path().display()
+        ))
         .await;
     missing_flag.assert_exit_code(1);
     let parsed: BuildCommandReport =
         serde_json::from_str(missing_flag.output()).expect("valid JSON error");
     assert!(!parsed.ok);
-    assert!(
-        parsed
-            .error
-            .as_deref()
-            .unwrap_or("")
-            .contains("--static")
-    );
+    assert!(parsed.error.as_deref().unwrap_or("").contains("--static"));
 
     // 2. Relative path traversal in `--out` (`../escaped`) fails closed with exit code 1.
     let rel_traversal = app
@@ -392,13 +404,7 @@ async fn stoke_build_fails_closed_without_static_flag_and_on_traversal_attempts(
     let rel_report: BuildCommandReport =
         serde_json::from_str(rel_traversal.output()).expect("valid JSON error");
     assert!(!rel_report.ok);
-    assert!(
-        rel_report
-            .error
-            .as_deref()
-            .unwrap_or("")
-            .contains("..")
-    );
+    assert!(rel_report.error.as_deref().unwrap_or("").contains(".."));
 
     // 3. Exporting directly over workspace root (`--out .`) fails closed.
     let clobber_ws = app
@@ -619,10 +625,7 @@ async fn static_exporter_copies_public_vite_bundle_ignores_hot_and_excludes_cp_v
     assert!(dist.join("fonts/custom.woff2").is_file());
     assert!(dist.join("about/index.html").is_file());
     assert!(
-        report
-            .warnings
-            .iter()
-            .any(|w| w.contains("public/about")),
+        report.warnings.iter().any(|w| w.contains("public/about")),
         "expected collision warning for public/about, got: {:#?}",
         report.warnings
     );
@@ -641,4 +644,112 @@ async fn static_exporter_copies_public_vite_bundle_ignores_hot_and_excludes_cp_v
         !index_html.contains("5173") && !index_html.contains("@vite/client"),
         "static export must never leak local Vite HMR URLs into exported HTML"
     );
+}
+
+#[tokio::test]
+async fn build_command_enforces_isolation_lock_when_output_dir_lock_is_held() {
+    use laravel::time::ToSpan;
+
+    let host_dir = TempDir::new().expect("host dir");
+    let app = build_cli_app(host_dir.path());
+    let workspace = TempDir::new().expect("workspace dir");
+    let out_dir = TempDir::new().expect("out dir");
+    let dist = out_dir.path().join("dist");
+
+    app.command(&format!(
+        "init --name \"Isolated Export\" --preset minimal --path {}",
+        workspace.path().display()
+    ))
+    .await
+    .assert_successful();
+
+    // Compute the normalized cache isolation lock key used by `BuildCommand` (`isolated_exit_code = 1`).
+    // Using a canonical parent path proves aliases like `./dist/` share the exact same lock key.
+    let canonical_dist = fs::canonicalize(out_dir.path())
+        .expect("canonical out_dir")
+        .join("dist");
+    let digest = blake3::hash(canonical_dist.to_string_lossy().as_bytes()).to_hex();
+    let lock_key = format!("framework/command:5:build:{}", &digest[..16]);
+
+    // Hold the isolation lock to simulate a concurrent `stoke build --static --out <dist>` run.
+    let (owner_tx, owner_rx) = tokio::sync::oneshot::channel::<()>();
+    let (acquired_tx, acquired_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let app_for_lock = app.clone();
+    let lock_key_clone = lock_key.clone();
+    let holder = tokio::spawn(async move {
+        app_for_lock
+            .scope(async move || {
+                let lock =
+                    laravel::cache::lock(&lock_key_clone, 5.minutes()).expect("create cache lock");
+                let acquired = lock.acquire().await.expect("acquire cache lock");
+                assert!(acquired, "test must acquire build isolation lock");
+                let _ = acquired_tx.send(());
+                let _ = owner_rx.await;
+                let _ = lock.release().await;
+            })
+            .await;
+    });
+
+    acquired_rx.await.expect("lock acquired");
+
+    // 1. While lock is held, `stoke build` (even via an alias like `./dist/`) MUST fail closed
+    //    with exit code 1 and not touch `dist/`.
+    let alias_dist = format!("{}/./dist/", out_dir.path().display());
+    let blocked = app
+        .command(&format!(
+            "build --static --path {} --out {} --clean",
+            workspace.path().display(),
+            alias_dist
+        ))
+        .await;
+    blocked
+        .assert_exit_code(1)
+        .assert_output_contains("The [build] command is already running.");
+    assert!(
+        !dist.join("index.html").exists(),
+        "blocked isolated build must not write into dist/"
+    );
+
+    // 1b. While lock is held with `--json`, stdout MUST remain strictly valid JSON with exit 1.
+    let blocked_json = app
+        .command(&format!(
+            "build --static --path {} --out {} --clean --json",
+            workspace.path().display(),
+            alias_dist
+        ))
+        .await;
+    blocked_json.assert_exit_code(1);
+    assert!(
+        blocked_json.error_output().is_empty(),
+        "expected empty stderr for contended build --json, got: {:?}",
+        blocked_json.error_output()
+    );
+    let blocked_report: BuildCommandReport = serde_json::from_str(blocked_json.output())
+        .expect("contended build --json must emit valid JSON");
+    assert!(!blocked_report.ok);
+    assert!(
+        blocked_report
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("already running")
+    );
+    assert!(!dist.join("index.html").exists());
+
+    // 2. Release lock -> build now runs and succeeds cleanly.
+    let _ = owner_tx.send(());
+    holder.await.expect("lock holder finished");
+
+    let ok = app
+        .command(&format!(
+            "build --static --path {} --out {} --clean --json",
+            workspace.path().display(),
+            dist.display()
+        ))
+        .await;
+    ok.assert_successful();
+    let parsed: BuildCommandReport = serde_json::from_str(ok.output()).expect("valid json report");
+    assert!(parsed.ok);
+    assert!(dist.join("index.html").is_file());
 }

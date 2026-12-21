@@ -24,6 +24,7 @@ import {
 import { Button } from '@/components/ui/button';
 import { Kbd } from '@/components/ui/kbd';
 import { isSafeLinkHref } from '@/lib/aesopCodec';
+import { resolveCpPrefixFromDom } from '@/lib/csrf';
 import { cn } from '@/lib/utils';
 import type { ElementSummary } from '@/types/blueprint';
 
@@ -127,7 +128,8 @@ export function BubbleToolbar({
         if (site) params.set('site', site);
 
         setSearchingEntries(true);
-        fetch(`/cp/api/relations/entries?${params.toString()}`, {
+        const cpPrefix = resolveCpPrefixFromDom();
+        fetch(`${cpPrefix}/api/relations/entries?${params.toString()}`, {
             credentials: 'same-origin',
             headers: { Accept: 'application/json' },
             signal: controller.signal,

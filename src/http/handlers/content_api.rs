@@ -38,6 +38,7 @@ use stoke_core::search::{
 };
 use stoke_core::store::ContentGraph;
 
+use crate::http::errors::api_error_response;
 use crate::state::AppState;
 
 /// Default `Cache-Control` directive for read-only public Content API responses.
@@ -715,21 +716,6 @@ fn api_json_response(status: StatusCode, payload: Value) -> Response {
         CACHE_CONTROL,
         HeaderValue::from_static(CONTENT_API_CACHE_CONTROL),
     );
-    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    resp
-}
-
-fn api_error_response(status: StatusCode, code: &str, message: String) -> Response {
-    let mut resp = (
-        status,
-        Json(json!({
-            "error": code,
-            "message": message,
-        })),
-    )
-        .into_response();
-    let headers = resp.headers_mut();
-    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     resp
 }

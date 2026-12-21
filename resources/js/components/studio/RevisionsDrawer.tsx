@@ -30,7 +30,7 @@ import {
 import { Button } from '@/components/ui/button';
 import { Kbd } from '@/components/ui/kbd';
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet';
-import { buildCsrfHeaders, buildJsonHeaders } from '@/lib/csrf';
+import { buildCsrfHeaders, buildJsonHeaders, cpFetch, resolveCpPrefixFromDom } from '@/lib/csrf';
 import { cn } from '@/lib/utils';
 import type { ProvisionalAutosave, ResolvedFieldDef } from '@/types/blueprint';
 
@@ -158,7 +158,7 @@ export function RevisionsDrawer({
     onOpenChange,
     entryId,
     blueprintFields,
-    cpPrefix = '/cp',
+    cpPrefix = resolveCpPrefixFromDom(),
     initialResponse = null,
     fetchImpl,
     onRestored,
@@ -300,7 +300,7 @@ export function RevisionsDrawer({
         if (!entryId || discardingAutosave) return;
         setDiscardingAutosave(true);
         try {
-            const res = await doFetch(
+            const res = await cpFetch(
                 `${normalizedPrefix}/entries/${encodeURIComponent(entryId)}/autosave`,
                 {
                     method: 'DELETE',
@@ -311,6 +311,7 @@ export function RevisionsDrawer({
                         ...buildCsrfHeaders(),
                     },
                 },
+                { fetchImpl, cpPrefix: normalizedPrefix },
             );
             if (!res.ok) {
                 throw new Error(`Failed to discard auto-save (HTTP ${res.status}).`);
@@ -331,7 +332,7 @@ export function RevisionsDrawer({
         if (!entryId || !selectedRevision || !currentSnapshot || restoring) return;
         setRestoring(true);
         try {
-            const res = await doFetch(
+            const res = await cpFetch(
                 `${normalizedPrefix}/entries/${encodeURIComponent(entryId)}/revisions/${selectedRevision.id}/restore`,
                 {
                     method: 'POST',
@@ -341,6 +342,7 @@ export function RevisionsDrawer({
                         expectedEtag: currentSnapshot.etag,
                     }),
                 },
+                { fetchImpl, cpPrefix: normalizedPrefix },
             );
             const body = (await res.json().catch(() => null)) as
                 | RestoredEntryPayload

@@ -21,6 +21,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { fetchAssetsList, updateAssetMeta, uploadAssetFile } from '@/lib/assetApi';
+import { resolveCpPrefixFromDom } from '@/lib/csrf';
 import { focalToObjectPosition, formatFocalLabel } from '@/lib/focalPoint';
 import { cn } from '@/lib/utils';
 import type { AssetFolderNode, AssetItemDto } from '@/types/media';
@@ -83,9 +84,9 @@ export function MediaPickerModal({
     title = mode === 'multiple' ? 'Select assets' : 'Insert image',
     subtitle = 'Choose from your media library or upload a new file',
     confirmLabel,
-    assetsUrl = '/cp/assets',
-    uploadUrl = '/cp/assets/upload',
-    metaUrl = '/cp/assets/meta',
+    assetsUrl = `${resolveCpPrefixFromDom()}/assets`,
+    uploadUrl = `${resolveCpPrefixFromDom()}/assets/upload`,
+    metaUrl = `${resolveCpPrefixFromDom()}/assets/meta`,
     onSelect,
 }: MediaPickerModalProps) {
     const [portalContainer, setPortalContainer] = React.useState<HTMLDivElement | null>(null);

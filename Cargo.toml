@@ -10,10 +10,12 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
+homepage = "https://stoke.rs"
+repository = "https://github.com/reachweb/stoke"
 
 [workspace.dependencies]
 ammonia = "4.2"
@@ -33,7 +35,7 @@ image-webp = "0.2"
 imagesize = { version = "0.15", default-features = false, features = ["jpeg", "png", "gif", "webp", "heif", "ico", "bmp"] }
 indexmap = { version = "2", features = ["serde"] }
 jsonschema = { version = "0.64", default-features = false, features = ["idna"] }
-laravel-rust = { version = "0.1.5", default-features = false, features = [
+laravel-rust = { version = "0.4.0", default-features = false, features = [
     "inertia",
     "minijinja",
     "database-sqlite",
@@ -48,21 +50,21 @@ pulldown-cmark = { version = "0.13", default-features = false, features = ["html
 ravif = { version = "0.13", default-features = false, features = ["asm", "threading"] }
 regex = "1.13"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
-rmcp = { version = "3.12", default-features = false, features = ["server", "macros", "transport-io", "transport-streamable-http-server", "base64", "chrono"] }
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+rmcp = { version = "3.15", default-features = false, features = ["server", "macros", "transport-io", "transport-streamable-http-server", "base64", "chrono"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "cache"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }
 schemars = { version = "1.2", features = ["derive", "chrono04", "indexmap2", "preserve_order"] }
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize", "serialize"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.11"
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
 subtle = "2.6"
 tempfile = "3.27"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-ulid = { version = "1", features = ["serde"] }
+ulid = { version = "3", features = ["serde"] }
 url = "2"
 
 stoke-core = { path = "crates/stoke-core" }
@@ -77,6 +79,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
 default-run = "stoke"
 
 [lib]

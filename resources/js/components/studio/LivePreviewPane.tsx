@@ -17,7 +17,14 @@ import { toast } from 'sonner';
 import { PreviewClickToEditOverlay } from '@/components/studio/PreviewClickToEditOverlay';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import { buildCsrfHeaders, buildJsonHeaders } from '@/lib/csrf';
+import {
+    buildCsrfHeaders,
+    buildJsonHeaders,
+    cpFetch,
+    isCsrfMismatchResponse,
+    notifyCsrfMismatchToast,
+    resolveCpPrefixFromDom,
+} from '@/lib/csrf';
 import {
     getRealtimeEcho,
     getRealtimeSocketId,
@@ -184,6 +191,24 @@ function buildPreviewHeaders(): Record<string, string> {
     return buildJsonHeaders(socketId ? { 'X-Socket-ID': socketId } : {});
 }
 
+async function extractForbiddenMessage(res: Response): Promise<string | null> {
+    const body = (await res.json().catch(() => null)) as {
+        message?: unknown;
+        error?: unknown;
+    } | null;
+    if (typeof body?.message === 'string' && body.message.trim().length > 0) {
+        return body.message.trim();
+    }
+    if (
+        typeof body?.error === 'string' &&
+        body.error.trim().length > 0 &&
+        body.error.trim().toLowerCase() !== 'forbidden'
+    ) {
+        return body.error.trim();
+    }
+    return null;
+}
+
 async function copyTextToClipboard(text: string): Promise<boolean> {
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
         try {
@@ -238,7 +263,7 @@ export function LivePreviewPane({
     bodyMarkdown,
     isDirty,
     fallbackUri,
-    cpPrefix = '/cp',
+    cpPrefix = resolveCpPrefixFromDom(),
     debounceMs = 150,
     pollIntervalMs = 1500,
     fetchImpl,
@@ -504,31 +529,63 @@ export function LivePreviewPane({
 
             setIsPushing(true);
             try {
-                const res = await doFetch(`${normalizedPrefix}/preview/${encodeURIComponent(token)}`, {
-                    method: 'POST',
-                    credentials: 'same-origin',
-                    headers: buildPreviewHeaders(),
-                    body: JSON.stringify({
-                        collection: draft.collection,
-                        entryId: draft.entryId,
-                        site: draft.site,
-                        blueprint: draft.blueprint,
-                        slug: draft.slug,
-                        status: draft.status,
-                        publishedAt: draft.publishedAt,
-                        originId: draft.originId,
-                        data: draft.data,
-                        bodyMarkdown: draft.bodyMarkdown,
-                        isDirty: draft.isDirty,
-                        retry: Boolean(options?.retry),
-                    }),
-                    signal: controller.signal,
-                });
+                const res = await cpFetch(
+                    `${normalizedPrefix}/preview/${encodeURIComponent(token)}`,
+                    {
+                        method: 'POST',
+                        credentials: 'same-origin',
+                        headers: buildPreviewHeaders(),
+                        body: JSON.stringify({
+                            collection: draft.collection,
+                            entryId: draft.entryId,
+                            site: draft.site,
+                            blueprint: draft.blueprint,
+                            slug: draft.slug,
+                            status: draft.status,
+                            publishedAt: draft.publishedAt,
+                            originId: draft.originId,
+                            data: draft.data,
+                            bodyMarkdown: draft.bodyMarkdown,
+                            isDirty: draft.isDirty,
+                            retry: Boolean(options?.retry),
+                        }),
+                        signal: controller.signal,
+                    },
+                    {
+                        fetchImpl,
+                        cpPrefix: normalizedPrefix,
+                        notifyOnFailure: false,
+                    },
+                );
 
                 if (!res.ok) {
-                    if (res.status === 403 && mountedRef.current && seq === pushSeqRef.current) {
-                        sessionTokenRef.current = null;
-                        setBootError('Preview session expired. Try again to start a new preview.');
+                    if (
+                        mountedRef.current &&
+                        !controller.signal.aborted &&
+                        seq === pushSeqRef.current
+                    ) {
+                        if (isCsrfMismatchResponse(res) || res.status === 401) {
+                            notifyCsrfMismatchToast({ refreshed: false });
+                            setBootError(
+                                res.status === 401
+                                    ? 'Session expired. Reload to sign back in and resume live preview.'
+                                    : 'Session security token expired. Reload to refresh your session and resume live preview.',
+                            );
+                        } else if (res.status === 403) {
+                            sessionTokenRef.current = null;
+                            const serverMessage = await extractForbiddenMessage(res);
+                            if (
+                                !mountedRef.current ||
+                                controller.signal.aborted ||
+                                seq !== pushSeqRef.current
+                            ) {
+                                return;
+                            }
+                            setBootError(
+                                serverMessage ??
+                                    'Preview session expired. Try again to start a new preview.',
+                            );
+                        }
                     }
                     return;
                 }
@@ -562,7 +619,7 @@ export function LivePreviewPane({
                 }
             }
         },
-        [applyHtmlVersion, doFetch, normalizedPrefix],
+        [applyHtmlVersion, fetchImpl, normalizedPrefix],
     );
 
     // Mint a session- & user-bound Live Preview session when opening or switching entries.
@@ -593,16 +650,41 @@ export function LivePreviewPane({
 
         void (async () => {
             try {
-                const res = await doFetch(`${normalizedPrefix}/preview/session`, {
-                    method: 'POST',
-                    credentials: 'same-origin',
-                    headers: buildPreviewHeaders(),
-                    body: JSON.stringify(initialDraft),
-                    signal: controller.signal,
-                });
+                const res = await cpFetch(
+                    `${normalizedPrefix}/preview/session`,
+                    {
+                        method: 'POST',
+                        credentials: 'same-origin',
+                        headers: buildPreviewHeaders(),
+                        body: JSON.stringify(initialDraft),
+                        signal: controller.signal,
+                    },
+                    {
+                        fetchImpl,
+                        cpPrefix: normalizedPrefix,
+                        notifyOnFailure: false,
+                    },
+                );
                 if (!res.ok) {
                     if (mountedRef.current && !controller.signal.aborted) {
-                        setBootError(`Could not start live preview (HTTP ${res.status}).`);
+                        if (isCsrfMismatchResponse(res) || res.status === 401) {
+                            notifyCsrfMismatchToast({ refreshed: false });
+                            setBootError(
+                                res.status === 401
+                                    ? 'Session expired. Reload to sign back in and resume live preview.'
+                                    : 'Session security token expired. Reload to refresh your session and start live preview.',
+                            );
+                        } else if (res.status === 403) {
+                            const serverMessage = await extractForbiddenMessage(res);
+                            if (!mountedRef.current || controller.signal.aborted) {
+                                return;
+                            }
+                            setBootError(
+                                serverMessage ?? `Could not start live preview (HTTP ${res.status}).`,
+                            );
+                        } else {
+                            setBootError(`Could not start live preview (HTTP ${res.status}).`);
+                        }
                     }
                     return;
                 }
@@ -647,7 +729,7 @@ export function LivePreviewPane({
                 }).catch(() => {});
             }
         };
-    }, [collection, doFetch, entryId, normalizedPrefix, sessionResetCounter, site]);
+    }, [collection, doFetch, entryId, fetchImpl, normalizedPrefix, sessionResetCounter, site]);
 
     // Debounced (150ms) transient draft pushes whenever form fields change.
     React.useEffect(() => {
@@ -998,8 +1080,14 @@ export function LivePreviewPane({
                             <button
                                 type="button"
                                 aria-label="Refresh preview"
-                                disabled={!sessionState?.token || isPushing}
-                                onClick={() => void pushDraftToSession({ retry: true, forceHtml: false })}
+                                disabled={(!sessionState?.token && !bootError) || isPushing}
+                                onClick={() => {
+                                    if (!sessionTokenRef.current) {
+                                        setSessionResetCounter((c) => c + 1);
+                                    } else {
+                                        void pushDraftToSession({ retry: true, forceHtml: false });
+                                    }
+                                }}
                                 className="inline-flex h-7 w-7 items-center justify-center rounded-sm text-ink-muted transition-colors hover:bg-subtle hover:text-ink disabled:opacity-50 cursor-pointer"
                             >
                                 <RotateCw

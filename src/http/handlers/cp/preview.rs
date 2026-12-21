@@ -855,7 +855,7 @@ fn build_transient_entry(
         .existing
         .map(|e| e.id.clone())
         .or_else(|| input.fallback_entry_id.map(str::to_owned))
-        .unwrap_or_else(|| format!("preview_{}", ulid::Ulid::new()));
+        .unwrap_or_else(|| format!("preview_{}", ulid::Ulid::generate()));
 
     let slug = input
         .slug
@@ -1051,7 +1051,14 @@ async fn render_and_store_snapshot(
                     render_error: PreviewRenderError {
                         template: None,
                         line: None,
-                        message: format!("Transient graph overlay task failed: {err}"),
+                        message: {
+                            tracing::error!(
+                                target: "stoke::cp::preview",
+                                error = %err,
+                                "transient graph overlay task failed"
+                            );
+                            "Transient preview render failed.".to_owned()
+                        },
                         occurred_at: args.now.to_rfc3339(),
                     },
                     is_unsaved_overlay: args.is_unsaved_overlay,

@@ -114,7 +114,8 @@ import {
     createBlueprintAjvResolver,
     flattenFormErrors,
 } from '@/lib/blueprintResolver';
-import { buildCsrfHeaders, buildJsonHeaders } from '@/lib/csrf';
+import { buildCsrfHeaders, buildJsonHeaders, cpFetch } from '@/lib/csrf';
+import { precognitiveValidate } from '@/lib/precognition';
 import {
     applyBlockActionToList,
     resolveBlockTarget,
@@ -340,6 +341,8 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
     const [deleteDialogOpen, setDeleteDialogOpen] = React.useState(false);
     const [deleting, setDeleting] = React.useState(false);
     const [saving, setSaving] = React.useState(false);
+    const savingRef = React.useRef(false);
+    savingRef.current = saving;
 
     // T5.3: Optimistic concurrency ETag + 409 conflict modal / field review drawer state.
     const [currentEtag, setCurrentEtag] = React.useState<string | null>(entry.etag ?? null);
@@ -350,6 +353,8 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
 
     // T5.4: Durable publishing / editorial review action state.
     const [workflowBusy, setWorkflowBusy] = React.useState(false);
+    const workflowBusyRef = React.useRef(false);
+    workflowBusyRef.current = workflowBusy;
     const [publishPopoverOpen, setPublishPopoverOpen] = React.useState(false);
 
     // T5.8: Multi-site localization creation + translation changes review drawer state.
@@ -503,9 +508,35 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
     const bypassLeaveGuardRef = React.useRef(false);
     const autosaveAbortRef = React.useRef<AbortController | null>(null);
     const autosaveSeqRef = React.useRef(0);
+    const precognitionRequestsRef = React.useRef<
+        Map<string, { controller: AbortController; seq: number }>
+    >(new Map());
+    const precognitionErrorFieldsRef = React.useRef<Set<string>>(new Set());
+    const precognitionSeqCounterRef = React.useRef(0);
+    const abortAllPrecognitionRequests = React.useCallback(() => {
+        const activePrecognition = precognitionRequestsRef.current;
+        for (const entryReq of activePrecognition.values()) {
+            entryReq.controller.abort();
+        }
+        activePrecognition.clear();
+        precognitionErrorFieldsRef.current.clear();
+    }, []);
+    const abortPrecognitionField = React.useCallback((fieldKey: string) => {
+        const activePrecognition = precognitionRequestsRef.current;
+        const existing = activePrecognition.get(fieldKey);
+        if (existing) {
+            existing.controller.abort();
+            activePrecognition.delete(fieldKey);
+        }
+    }, []);
     React.useEffect(() => {
+        const activePrecognition = precognitionRequestsRef.current;
         return () => {
             autosaveAbortRef.current?.abort();
+            for (const entryReq of activePrecognition.values()) {
+                entryReq.controller.abort();
+            }
+            activePrecognition.clear();
         };
     }, []);
     const [pendingNavigationUrl, setPendingNavigationUrl] = React.useState<string | null>(null);
@@ -837,6 +868,207 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
         [clickToEditEnabled, previewHasMarkers, splitPreviewOpen],
     );
 
+    // Server-side Precognition check on blur for slug (`duplicate_uri`), `unique_in_collection`,
+    // and relation (`entries`/`terms`) fields — writing directly into existing field error slots.
+    const precognitiveFieldPaths = React.useMemo(() => {
+        const paths = new Set<string>();
+        const walk = (fields: readonly ResolvedFieldDef[], prefix: string) => {
+            for (const field of fields) {
+                const path = `${prefix}.${field.handle}`;
+                const hasUniqueRule = Boolean(
+                    field.validate?.some((rule) => rule.rule === 'unique_in_collection'),
+                );
+                if (
+                    field.type === 'slug' ||
+                    field.type === 'entries' ||
+                    field.type === 'terms' ||
+                    hasUniqueRule
+                ) {
+                    paths.add(path);
+                }
+                if (field.type === 'group' && field.fields?.length) {
+                    walk(field.fields, path);
+                }
+            }
+        };
+        walk(allFields, 'data');
+        return paths;
+    }, [allFields]);
+
+    const snapshotPrecognitionFields = React.useCallback(
+        (values: EntryFormValues, fields: readonly string[], slugOverride?: string): string => {
+            const snapshot: Record<string, unknown> = {};
+            for (const field of fields) {
+                if (field === 'slug') {
+                    snapshot[field] = (slugOverride ?? values.slug ?? '').trim();
+                    continue;
+                }
+                const parts = field.split('.');
+                let current: unknown = values;
+                for (const part of parts) {
+                    if (current === null || current === undefined || typeof current !== 'object') {
+                        current = undefined;
+                        break;
+                    }
+                    current = (current as Record<string, unknown>)[part];
+                }
+                snapshot[field] = current;
+            }
+            return JSON.stringify(snapshot);
+        },
+        [],
+    );
+
+    // Abort in-flight Precognition checks and clear stale precognitive errors when validated fields change.
+    React.useEffect(() => {
+        const subscription = form.watch((_values, { name }) => {
+            if (!name) return;
+            for (const activeKey of Array.from(precognitionRequestsRef.current.keys())) {
+                if (name === activeKey || name.startsWith(`${activeKey}.`)) {
+                    abortPrecognitionField(activeKey);
+                }
+            }
+            for (const errField of Array.from(precognitionErrorFieldsRef.current)) {
+                if (name === errField || name.startsWith(`${errField}.`)) {
+                    precognitionErrorFieldsRef.current.delete(errField);
+                    form.clearErrors(errField as Path<EntryFormValues>);
+                }
+            }
+        });
+        return () => subscription.unsubscribe();
+    }, [abortPrecognitionField, form]);
+
+    const runPrecognitiveCheck = React.useCallback(
+        async (fields: string[], slugOverride?: string) => {
+            if (savingRef.current || workflowBusyRef.current || !submitUrl || fields.length === 0) {
+                return;
+            }
+            const writable =
+                mode === 'create'
+                    ? collection.permissions.canCreate
+                    : collection.permissions.canEdit;
+            if (!writable) return;
+
+            const values = form.getValues();
+            const effectiveSlug = (slugOverride ?? values.slug ?? '').trim();
+            if (fields.length === 1 && fields[0] === 'slug' && !effectiveSlug) {
+                abortPrecognitionField('slug');
+                precognitionErrorFieldsRef.current.delete('slug');
+                form.clearErrors('slug');
+                return;
+            }
+
+            const valueSnapshot = snapshotPrecognitionFields(values, fields, slugOverride);
+            const requestKey = fields.join(',');
+            const activeRequests = precognitionRequestsRef.current;
+            activeRequests.get(requestKey)?.controller.abort();
+            const controller = new AbortController();
+            const seq = ++precognitionSeqCounterRef.current;
+            activeRequests.set(requestKey, { controller, seq });
+
+            try {
+                const result = await precognitiveValidate({
+                    url: submitUrl,
+                    method: mode === 'create' ? 'POST' : 'PUT',
+                    payload: {
+                        slug: effectiveSlug,
+                        status: values.status || entry.status,
+                        publishedAt: values.publishedAt ?? null,
+                        blueprint: values.blueprint || entry.blueprint,
+                        site: values.site || entry.site,
+                        originId: values.originId ?? null,
+                        data: values.data ?? {},
+                        bodyMarkdown: values.bodyMarkdown ?? '',
+                    },
+                    validateOnly: fields,
+                    signal: controller.signal,
+                    cpPrefix,
+                });
+
+                const latest = activeRequests.get(requestKey);
+                if (
+                    controller.signal.aborted ||
+                    savingRef.current ||
+                    workflowBusyRef.current ||
+                    !latest ||
+                    latest.seq !== seq
+                ) {
+                    return;
+                }
+
+                // Discard stale Precognition results if any validated field value changed while in flight.
+                const currentSnapshot = snapshotPrecognitionFields(form.getValues(), fields);
+                if (currentSnapshot !== valueSnapshot) {
+                    return;
+                }
+
+                if (result.ok) {
+                    for (const field of fields) {
+                        precognitionErrorFieldsRef.current.delete(field);
+                        form.clearErrors(field as Path<EntryFormValues>);
+                    }
+                } else if (result.status === 422) {
+                    // Clear each validated field (including stale indexed entries like `data.related.0`)
+                    // before hydrating the latest server errors for that field or its descendants.
+                    for (const field of fields) {
+                        form.clearErrors(field as Path<EntryFormValues>);
+                    }
+                    applyServerErrorsToForm(result.errors, form.setError);
+                    for (const field of fields) {
+                        precognitionErrorFieldsRef.current.add(field);
+                    }
+                }
+            } catch {
+                // Ignore transient abort/network errors during background blur checks.
+            } finally {
+                if (activeRequests.get(requestKey)?.seq === seq) {
+                    activeRequests.delete(requestKey);
+                }
+            }
+        },
+        [
+            abortPrecognitionField,
+            collection.permissions.canCreate,
+            collection.permissions.canEdit,
+            cpPrefix,
+            entry.blueprint,
+            entry.site,
+            entry.status,
+            form,
+            mode,
+            snapshotPrecognitionFields,
+            submitUrl,
+        ],
+    );
+
+    const handleEditorBlurCapture = React.useCallback(
+        (event: React.FocusEvent<HTMLElement>) => {
+            const target = event.target instanceof Element ? event.target : null;
+            if (!target) return;
+            const fieldWrap = target.closest<HTMLElement>('[data-field-path]');
+            if (!fieldWrap) return;
+            if (event.relatedTarget instanceof Node && fieldWrap.contains(event.relatedTarget)) {
+                return;
+            }
+            if (
+                event.relatedTarget instanceof Element &&
+                event.relatedTarget.closest(
+                    '[data-radix-popper-content-wrapper], [data-stoke-floating-overlay]',
+                )
+            ) {
+                return;
+            }
+            const rhfPath = fieldWrap.getAttribute('data-field-path')?.trim();
+            if (!rhfPath || rhfPath === 'slug') {
+                return;
+            }
+            if (precognitiveFieldPaths.has(rhfPath)) {
+                void runPrecognitiveCheck([rhfPath]);
+            }
+        },
+        [precognitiveFieldPaths, runPrecognitiveCheck],
+    );
+
     const handleMarkersAvailableChange = React.useCallback((hasMarkers: boolean) => {
         setPreviewHasMarkers(hasMarkers);
         if (!hasMarkers) {
@@ -915,7 +1147,15 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
             etagOverride?: string | null,
         ): Promise<boolean> => {
             if (saving) return Promise.resolve(false);
+            abortAllPrecognitionRequests();
             return new Promise<boolean>((resolve) => {
+                let settled = false;
+                const finish = (outcome: boolean) => {
+                    if (!settled) {
+                        settled = true;
+                        resolve(outcome);
+                    }
+                };
                 const finalStatus = overrideStatus ?? validValues.status;
                 const submittedValues: EntryFormValues = {
                     ...validValues,
@@ -924,6 +1164,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                 const effectiveEtag =
                     etagOverride !== undefined ? etagOverride : currentEtag;
 
+                savingRef.current = true;
                 setSaving(true);
                 isOwnSaveVisitRef.current = true;
 
@@ -954,7 +1195,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                         setConflictDrawerOpen(false);
                         setConflictState(null);
                         setRevisionCount((c) => c + 1);
-                        resolve(true);
+                        finish(true);
                     },
                     onError: (errors: Record<string, string>) => {
                         const { firstErrorPath, count } = applyServerErrorsToForm(
@@ -962,7 +1203,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                             form.setError,
                         );
                         notifyValidationErrors(firstErrorPath, Math.max(1, count));
-                        resolve(false);
+                        finish(false);
                     },
                     onHttpException: (response: { status?: number; data?: unknown }) => {
                         if (response?.status === 409) {
@@ -971,15 +1212,17 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                                 setConflictState(parsed);
                                 setConflictDrawerOpen(false);
                                 setConflictModalOpen(true);
-                                resolve(false);
+                                finish(false);
                                 return false;
                             }
                         }
                         return undefined;
                     },
                     onFinish: () => {
+                        savingRef.current = false;
                         setSaving(false);
                         isOwnSaveVisitRef.current = false;
+                        finish(false);
                     },
                 };
 
@@ -991,12 +1234,23 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                 }
             });
         },
-        [currentEtag, entry.blueprint, entry.site, form, mode, notifyValidationErrors, saving, submitUrl],
+        [
+            abortAllPrecognitionRequests,
+            currentEtag,
+            entry.blueprint,
+            entry.site,
+            form,
+            mode,
+            notifyValidationErrors,
+            saving,
+            submitUrl,
+        ],
     );
 
     const submitEntry = React.useCallback(
         (overrideStatus?: string): Promise<boolean> => {
             if (saving) return Promise.resolve(false);
+            abortAllPrecognitionRequests();
             if (typeof window !== 'undefined') {
                 window.dispatchEvent(new CustomEvent('stoke:flush-editors'));
             }
@@ -1018,7 +1272,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                 )();
             });
         },
-        [form, notifyValidationErrors, saving, submitEntryValues],
+        [abortAllPrecognitionRequests, form, notifyValidationErrors, saving, submitEntryValues],
     );
 
     // T5.3 Conflict Resolution actions (`frame:5gdd8s0umz` & `frame:o2iajxn4qe`).
@@ -1129,6 +1383,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
             fallbackStatus?: string,
         ): Promise<boolean> => {
             if (workflowBusy || saving) return false;
+            abortAllPrecognitionRequests();
             if (mode === 'create' || !entry.id) {
                 return submitEntry(fallbackStatus);
             }
@@ -1139,6 +1394,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
             autosaveSeqRef.current += 1;
 
             const currentValues = form.getValues();
+            workflowBusyRef.current = true;
             setWorkflowBusy(true);
             try {
                 const headers: Record<string, string> = {
@@ -1146,7 +1402,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                     ...(currentEtag ? { 'If-Match': `"${currentEtag}"` } : {}),
                 };
                 const url = `${cpPrefix}/collections/${encodeURIComponent(collection.handle)}/entries/${encodeURIComponent(entry.id)}/${endpointSuffix}`;
-                const response = await fetch(url, {
+                const response = await cpFetch(url, {
                     method: 'POST',
                     credentials: 'same-origin',
                     headers,
@@ -1158,7 +1414,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                         expectedEtag: currentEtag ?? undefined,
                         ...extraBody,
                     }),
-                });
+                }, { cpPrefix });
                 const payload = (await response.json().catch(() => ({}))) as Record<
                     string,
                     unknown
@@ -1244,10 +1500,12 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                 toast.error('Network error while updating publishing workflow.');
                 return false;
             } finally {
+                workflowBusyRef.current = false;
                 setWorkflowBusy(false);
             }
         },
         [
+            abortAllPrecognitionRequests,
             collection.handle,
             cpPrefix,
             currentEtag,
@@ -1268,7 +1526,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
             if (!activeReview || workflowBusy) return;
             setWorkflowBusy(true);
             try {
-                const response = await fetch(
+                const response = await cpFetch(
                     `${cpPrefix}/reviews/${encodeURIComponent(String(activeReview.id))}/decide`,
                     {
                         method: 'POST',
@@ -1279,6 +1537,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                             feedback: feedback?.trim() || undefined,
                         }),
                     },
+                    { cpPrefix },
                 );
                 const payload = (await response.json().catch(() => ({}))) as Record<
                     string,
@@ -1327,7 +1586,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
             if (!entry.id || localizingSite) return;
             setLocalizingSite(targetSite);
             try {
-                const response = await fetch(
+                const response = await cpFetch(
                     `${cpPrefix}/entries/${encodeURIComponent(entry.id)}/localize/${encodeURIComponent(targetSite)}`,
                     {
                         method: 'POST',
@@ -1335,6 +1594,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                         headers: buildJsonHeaders(),
                         body: JSON.stringify({}),
                     },
+                    { cpPrefix },
                 );
                 const payload = (await response.json().catch(() => ({}))) as Record<
                     string,
@@ -1409,7 +1669,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                         }
                     }
 
-                    const putRes = await fetch(submitUrl, {
+                    const putRes = await cpFetch(submitUrl, {
                         method: 'PUT',
                         credentials: 'same-origin',
                         headers: {
@@ -1427,7 +1687,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                             bodyMarkdown: nextBody,
                             expectedEtag: currentEtag ?? undefined,
                         }),
-                    });
+                    }, { cpPrefix });
 
                     const putPayload = (await putRes.json().catch(() => ({}))) as Record<
                         string,
@@ -1471,7 +1731,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
 
                 // 2. Acknowledge explicitly checked outdated fields in SQL (without touching untouched ones).
                 if (acknowledgedFields.length > 0) {
-                    const ackRes = await fetch(
+                    const ackRes = await cpFetch(
                         `${cpPrefix}/entries/${encodeURIComponent(entry.id)}/localization/acknowledge`,
                         {
                             method: 'POST',
@@ -1479,6 +1739,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                             headers: buildJsonHeaders(),
                             body: JSON.stringify({ fields: acknowledgedFields }),
                         },
+                        { cpPrefix },
                     );
                     const ackPayload = (await ackRes.json().catch(() => ({}))) as Record<
                         string,
@@ -1594,21 +1855,25 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
             const seq = ++autosaveSeqRef.current;
 
             const currentValues = form.getValues();
-            void fetch(`${cpPrefix}/entries/${encodeURIComponent(entryIdForSave)}/autosave`, {
-                method: 'PUT',
-                credentials: 'same-origin',
-                headers: buildJsonHeaders(),
-                body: JSON.stringify({
-                    slug: currentValues.slug.trim(),
-                    status: currentValues.status,
-                    publishedAt: currentValues.publishedAt,
-                    blueprint: currentValues.blueprint || entry.blueprint,
-                    data: currentValues.data,
-                    bodyMarkdown: currentValues.bodyMarkdown,
-                    baseEtag: baseEtagForSave,
-                }),
-                signal: controller.signal,
-            })
+            void cpFetch(
+                `${cpPrefix}/entries/${encodeURIComponent(entryIdForSave)}/autosave`,
+                {
+                    method: 'PUT',
+                    credentials: 'same-origin',
+                    headers: buildJsonHeaders(),
+                    body: JSON.stringify({
+                        slug: currentValues.slug.trim(),
+                        status: currentValues.status,
+                        publishedAt: currentValues.publishedAt,
+                        blueprint: currentValues.blueprint || entry.blueprint,
+                        data: currentValues.data,
+                        bodyMarkdown: currentValues.bodyMarkdown,
+                        baseEtag: baseEtagForSave,
+                    }),
+                    signal: controller.signal,
+                },
+                { cpPrefix, notifyOnFailure: false },
+            )
                 .then((res) => (res.ok ? res.json() : null))
                 .then((payload: { autosave?: ProvisionalAutosave | null } | null) => {
                     if (seq !== autosaveSeqRef.current || controller.signal.aborted) return;
@@ -1663,15 +1928,19 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
         autosaveAbortRef.current?.abort();
         autosaveSeqRef.current += 1;
         try {
-            const res = await fetch(`${cpPrefix}/entries/${encodeURIComponent(entry.id)}/autosave`, {
-                method: 'DELETE',
-                credentials: 'same-origin',
-                headers: {
-                    Accept: 'application/json',
-                    'X-Requested-With': 'XMLHttpRequest',
-                    ...buildCsrfHeaders(),
+            const res = await cpFetch(
+                `${cpPrefix}/entries/${encodeURIComponent(entry.id)}/autosave`,
+                {
+                    method: 'DELETE',
+                    credentials: 'same-origin',
+                    headers: {
+                        Accept: 'application/json',
+                        'X-Requested-With': 'XMLHttpRequest',
+                        ...buildCsrfHeaders(),
+                    },
                 },
-            });
+                { cpPrefix },
+            );
             if (!res.ok) {
                 throw new Error(`HTTP ${res.status}`);
             }
@@ -2032,7 +2301,10 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
 
     // Shared Meta Inspector contents (rendered inside 336px desktop panel & `<1024px` bottom Sheet).
     const renderInspectorBody = (mobile: boolean) => (
-        <div className="space-y-5 p-4 lg:p-5">
+        <div
+            onBlurCapture={handleEditorBlurCapture}
+            className="space-y-5 p-4 lg:p-5"
+        >
             {/* Editorial Review Card (`T5.4`, `frame:gsalcuvja8`) */}
             {mode === 'edit' && activeReview?.status === 'in_review' && (
                 <ReviewInspectorCard
@@ -2125,8 +2397,16 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                         name="slug"
                         id={mobile ? 'mobile-entry-slug' : 'entry-slug'}
                         value={rhfField.value}
-                        onChange={(nextVal) => rhfField.onChange(nextVal ?? '')}
-                        onBlur={rhfField.onBlur}
+                        onChange={(nextVal) => {
+                            abortPrecognitionField('slug');
+                            precognitionErrorFieldsRef.current.delete('slug');
+                            form.clearErrors('slug');
+                            rhfField.onChange(nextVal ?? '');
+                        }}
+                        onBlur={() => {
+                            rhfField.onBlur();
+                            void runPrecognitiveCheck(['slug']);
+                        }}
                         error={getErrorMessageAtPath(form.formState.errors, 'slug')}
                         disabled={!canWrite || saving}
                         rootData={watchedData}
@@ -2352,6 +2632,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
     const editorColumn = (
         <div
             onFocusCapture={handleEditorFocusCapture}
+            onBlurCapture={handleEditorBlurCapture}
             className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-canvas"
         >
             {/* Sticky Horizontal Section Tabs + Locale Switcher */}

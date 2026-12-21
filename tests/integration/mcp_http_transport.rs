@@ -7,14 +7,16 @@ use std::path::Path;
 use std::time::Duration;
 
 use app::events::McpActionLogged;
-use app::http::middleware::mcp_auth::generate_pat;
+use app::http::middleware::mcp_auth::{McpAuthState, McpBearerAuth, generate_pat};
 use app::models::{AuditLog, EditorialReview, McpToken};
 use laravel::Application;
 use laravel::broadcast;
 use laravel::model::create;
+use laravel::prelude::Router;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
 use serde_json::{Value, json};
+use stoke_core::config::StokeConfig;
 use tempfile::TempDir;
 
 fn write_file(root: &Path, rel: &str, content: &str) {
@@ -679,4 +681,301 @@ sites:
         .header("Authorization", format!("Bearer {pat}"))
         .await;
     resp.assert_not_found();
+}
+
+#[tokio::test]
+async fn shared_store_rate_limit_persists_across_middleware_reinstantiation_with_database_cache() {
+    let dir = TempDir::new().expect("temp workspace");
+    write_file(
+        dir.path(),
+        "config/stoke.yaml",
+        r#"
+brand:
+  name: Distributed MCP Rate Limit Test
+mcp:
+  enabled: true
+  http_path: /mcp
+  allowed_origins:
+    - http://localhost:8000
+  draft_only_policy: false
+  rate_limit_rpm: 2
+sites:
+  - handle: default
+    name: Default
+    locale: en
+    url_prefix: /
+    url: http://localhost:8000
+    default: true
+"#,
+    );
+
+    let cfg = StokeConfig::load_from_file(dir.path().join("config/stoke.yaml"))
+        .expect("load stoke config");
+
+    // Mount two SEPARATE `McpBearerAuth::with_state(...)` middleware instances on two routes
+    // backed by Laravel's shared `CACHE_STORE=database` SQL table (simulating restart / replica).
+    let state_node_a = std::sync::Arc::new(McpAuthState::from_config(
+        &cfg,
+        Some("http://localhost:8000"),
+        true,
+    ));
+    let state_node_b = std::sync::Arc::new(McpAuthState::from_config(
+        &cfg,
+        Some("http://localhost:8000"),
+        true,
+    ));
+
+    let app = app::app::configure_with_root(dir.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("CACHE_STORE", "database"),
+            ("APP_URL", "http://localhost:8000"),
+        ])
+        .with_routing(move |routing, _| {
+            routing.routes(move |route: &mut Router| {
+                route
+                    .post("/mcp-node-a", async || "ok-a")
+                    .middleware(McpBearerAuth::with_state(std::sync::Arc::clone(&state_node_a)));
+                route
+                    .post("/mcp-node-b", async || "ok-b")
+                    .middleware(McpBearerAuth::with_state(std::sync::Arc::clone(&state_node_b)));
+            });
+        })
+        .refresh_database()
+        .create();
+
+    let (pat, _) = app
+        .scope(async || insert_pat("distributed-rl", json!(["mcp:read"]), false, 2, false, false).await)
+        .await;
+
+    // Request 1 hits Node A -> remaining 1.
+    let r1 = app
+        .post("/mcp-node-a")
+        .header("Host", "localhost:8000")
+        .header("Origin", "http://localhost:8000")
+        .header("Authorization", format!("Bearer {pat}"))
+        .await;
+    r1.assert_ok();
+    assert_eq!(r1.header("x-ratelimit-limit"), Some("2"));
+    assert_eq!(r1.header("x-ratelimit-remaining"), Some("1"));
+
+    // Request 2 hits Node B (brand-new McpAuthState!) -> sees shared DB cache state -> remaining 0.
+    let r2 = app
+        .post("/mcp-node-b")
+        .header("Host", "localhost:8000")
+        .header("Origin", "http://localhost:8000")
+        .header("Authorization", format!("Bearer {pat}"))
+        .await;
+    r2.assert_ok();
+    assert_eq!(r2.header("x-ratelimit-remaining"), Some("0"));
+
+    // Request 3 hits Node B -> 429 RATE_LIMITED with Retry-After, X-RateLimit-Reset, and MCP JSON envelope.
+    let r3 = app
+        .post("/mcp-node-b")
+        .header("Host", "localhost:8000")
+        .header("Origin", "http://localhost:8000")
+        .header("Authorization", format!("Bearer {pat}"))
+        .await;
+    assert_eq!(r3.status().as_u16(), 429);
+    assert!(r3.header("retry-after").is_some());
+    assert!(r3.header("x-ratelimit-reset").is_some());
+    assert_eq!(r3.header("x-ratelimit-limit"), Some("2"));
+    assert_eq!(r3.header("x-ratelimit-remaining"), Some("0"));
+    assert_eq!(r3.header("cache-control"), Some("no-store"));
+    let body: Value = r3.json();
+    assert_eq!(body["error"]["code"], "RATE_LIMITED");
+
+    // Advance Laravel's clock past the 60s rate-limit window -> quota refills cleanly.
+    app.travel(61.seconds());
+    let r4 = app
+        .post("/mcp-node-a")
+        .header("Host", "localhost:8000")
+        .header("Origin", "http://localhost:8000")
+        .header("Authorization", format!("Bearer {pat}"))
+        .await;
+    r4.assert_ok();
+    assert_eq!(r4.header("x-ratelimit-remaining"), Some("1"));
+}
+
+#[tokio::test]
+async fn mcp_disallowed_http_method_returns_mcp_json_envelope_with_allow_header() {
+    let fixture = build_mcp_http_fixture();
+    let app = &fixture.app;
+
+    // `PUT /mcp` and `PATCH /mcp` hit router 405 before `mcp_routes` middleware runs;
+    // `errors.respond` must still return the MCP JSON envelope and preserve `Allow`.
+    for resp in [
+        app.put("/mcp")
+            .header("Host", "localhost:8000")
+            .header("Accept", "text/html")
+            .await,
+        app.patch("/mcp")
+            .header("Host", "localhost:8000")
+            .header("Accept", "application/json")
+            .await,
+    ] {
+        resp.assert_status(405);
+        assert!(
+            resp.header("allow").is_some(),
+            "405 on /mcp must preserve the Allow header"
+        );
+        assert_eq!(resp.header("cache-control"), Some("no-store"));
+        assert_eq!(resp.header("x-content-type-options"), Some("nosniff"));
+        let body: Value = resp.json();
+        assert_eq!(body["error"]["code"], "METHOD_NOT_ALLOWED");
+        assert_eq!(body["error"]["message"], "Method Not Allowed");
+    }
+}
+
+#[tokio::test]
+async fn cli_token_create_and_token_revoke_support_console_search_and_revoke_http_access() {
+    use app::models::User;
+
+    let fx = build_mcp_http_fixture();
+
+    let user = fx
+        .app
+        .scope(async || {
+            create!(User {
+                name: "Theo Brennan",
+                email: "theo@fieldnotes.dev",
+                password: "StrongTheoPassword2026!",
+                is_super_admin: true,
+            })
+            .await
+            .expect("create user")
+        })
+        .await;
+
+    // 1. `token:create` without `--user-id` resolves owner via `console.search`.
+    let create_cmd = fx
+        .app
+        .command("token:create --name interactive-agent --scopes mcp:read,mcp:write --json")
+        .expects_search("Assign token to a user", "theo", Some(user.id))
+        .await;
+    create_cmd.assert_successful();
+
+    let created: Value = serde_json::from_str(create_cmd.output()).expect("parse token json");
+    let token_id = created["id"].as_i64().expect("token id");
+    let plaintext = created["token"].as_str().expect("plaintext pat").to_owned();
+    assert_eq!(created["user_id"], user.id);
+
+    // Token works against `/mcp` before revocation.
+    let (session_id, _) = initialize_http_session(&fx.app, &plaintext).await;
+    assert!(!session_id.is_empty());
+
+    // 2. `token:revoke` without `--id`/`--prefix` uses `console.search` to select active token.
+    let revoke_cmd = fx
+        .app
+        .command("token:revoke --json")
+        .expects_search("Select an MCP token to revoke", "interactive", token_id)
+        .await;
+    revoke_cmd.assert_successful();
+
+    let revoked_json: Value = serde_json::from_str(revoke_cmd.output()).expect("parse revoke json");
+    assert_eq!(revoked_json["id"], token_id);
+    assert!(revoked_json["revoked_at"].is_string());
+
+    // 3. Revoked token is immediately rejected with 401 on Streamable HTTP `/mcp` and audited.
+    let denied = mcp_post(&fx.app, &initialize_payload())
+        .header("Authorization", format!("Bearer {plaintext}"))
+        .await;
+    assert_eq!(denied.status().as_u16(), 401);
+
+    fx.app
+        .scope(async || {
+            let token = McpToken::find(token_id)
+                .await
+                .expect("find token")
+                .expect("token row");
+            assert!(token.revoked_at.is_some());
+
+            let create_audit = AuditLog::query()
+                .filter(AuditLog::action.eq("cli.mcp.token.create"))
+                .first()
+                .await
+                .expect("query create audit")
+                .expect("cli.mcp.token.create audit log");
+            assert_eq!(create_audit.actor_type, "cli");
+            assert!(create_audit.actor_id.is_none());
+            assert_eq!(create_audit.outcome, "ok");
+            assert!(
+                !create_audit
+                    .diff_summary
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(&plaintext),
+                "cli.mcp.token.create audit log must never record the plaintext token"
+            );
+
+            let audit = AuditLog::query()
+                .filter(AuditLog::action.eq("cli.mcp.token.revoke"))
+                .first()
+                .await
+                .expect("query audit")
+                .expect("cli.mcp.token.revoke audit log");
+            assert_eq!(audit.outcome, "ok");
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn mcp_http_rejects_bracket_spoofed_host_and_origin_and_accepts_ipv6_loopback() {
+    let fx = build_mcp_http_fixture();
+    let (token, _) = fx
+        .app
+        .scope(async || insert_pat("ipv6-pat", json!(["mcp:read"]), false, 60, false, false).await)
+        .await;
+
+    // 1. Valid bracketed IPv6 loopback Host MUST be accepted (200 OK).
+    let ipv6_resp = fx
+        .app
+        .post("/mcp")
+        .json(initialize_payload())
+        .header("Host", "[::1]:8000")
+        .header("Origin", "http://127.0.0.1:8000")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Authorization", format!("Bearer {token}"))
+        .await;
+    assert_eq!(
+        ipv6_resp.status().as_u16(),
+        200,
+        "valid IPv6 loopback Host must succeed: {}",
+        ipv6_resp.text()
+    );
+
+    // 2. Bracketed host-prefix spoof `[localhost]evil.com` MUST be rejected (400 INVALID_HOST).
+    let spoof_host = fx
+        .app
+        .post("/mcp")
+        .json(initialize_payload())
+        .header("Host", "[localhost]evil.com")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Authorization", format!("Bearer {token}"))
+        .await;
+    assert_eq!(spoof_host.status().as_u16(), 400);
+
+    // 3. Overflowing port `localhost:99999` and bracket-spoofed Origin MUST be rejected.
+    let bad_port_host = fx
+        .app
+        .post("/mcp")
+        .json(initialize_payload())
+        .header("Host", "localhost:99999")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Authorization", format!("Bearer {token}"))
+        .await;
+    assert_eq!(bad_port_host.status().as_u16(), 400);
+
+    let spoof_origin = fx
+        .app
+        .post("/mcp")
+        .json(initialize_payload())
+        .header("Host", "127.0.0.1:8000")
+        .header("Origin", "http://[127.0.0.1]evil.com:8000")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Authorization", format!("Bearer {token}"))
+        .await;
+    assert_eq!(spoof_origin.status().as_u16(), 403);
 }

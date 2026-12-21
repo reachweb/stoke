@@ -12,7 +12,7 @@ import {
     CommandList,
 } from '@/components/ui/command';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
-import { buildJsonHeaders } from '@/lib/csrf';
+import { buildJsonHeaders, cpFetch, resolveCpPrefixFromDom } from '@/lib/csrf';
 import { cn } from '@/lib/utils';
 import type { TermSummary } from '@/types/blueprint';
 
@@ -76,7 +76,8 @@ export function TermsRelationField({
             params.set('site', context.site);
         }
 
-        fetch(`/cp/api/relations/terms?${params.toString()}`, {
+        const cpPrefix = resolveCpPrefixFromDom();
+        fetch(`${cpPrefix}/api/relations/terms?${params.toString()}`, {
             credentials: 'same-origin',
             headers: { Accept: 'application/json' },
             signal: controller.signal,
@@ -135,15 +136,20 @@ export function TermsRelationField({
         if (!trimmed || !targetTax || creating) return;
         setCreating(true);
         try {
-            const resp = await fetch(`/cp/api/taxonomies/${encodeURIComponent(targetTax)}/terms`, {
-                method: 'POST',
-                credentials: 'same-origin',
-                headers: buildJsonHeaders(),
-                body: JSON.stringify({
-                    title: trimmed,
-                    site: context?.site,
-                }),
-            });
+            const cpPrefix = resolveCpPrefixFromDom();
+            const resp = await cpFetch(
+                `${cpPrefix}/api/taxonomies/${encodeURIComponent(targetTax)}/terms`,
+                {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: buildJsonHeaders(),
+                    body: JSON.stringify({
+                        title: trimmed,
+                        site: context?.site,
+                    }),
+                },
+                { cpPrefix },
+            );
             const body = (await resp.json().catch(() => ({}))) as {
                 term?: TermSummary;
                 message?: string;

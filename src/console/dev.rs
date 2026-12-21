@@ -11,13 +11,17 @@ use std::process::Stdio;
 use std::str::FromStr;
 use std::time::Duration;
 
+use laravel::Enum as _;
 use laravel::console::{Console, clap};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 
 /// Supported package/toolchain runners for the workspace frontend dev script.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, laravel::Enum,
+)]
+#[serde(rename_all = "lowercase")]
 pub enum FrontendPm {
     /// Auto-detect (`node_modules/.bin/vp` -> `pnpm` -> `bun` -> `npm`).
     #[default]
@@ -54,9 +58,16 @@ impl FromStr for FrontendPm {
             "npm" => Ok(Self::Npm),
             "pnpm" => Ok(Self::Pnpm),
             "bun" => Ok(Self::Bun),
-            other => Err(format!(
-                "invalid package manager '{other}': expected one of auto, vp, npm, pnpm, bun"
-            )),
+            other => {
+                let expected = Self::VARIANTS
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Err(format!(
+                    "invalid package manager '{other}': expected one of {expected}"
+                ))
+            }
         }
     }
 }
@@ -486,13 +497,15 @@ mod tests {
 
     #[test]
     fn frontend_pm_parses_all_supported_variants() {
-        assert_eq!("auto".parse::<FrontendPm>().unwrap(), FrontendPm::Auto);
-        assert_eq!("vp".parse::<FrontendPm>().unwrap(), FrontendPm::Vp);
+        for &variant in FrontendPm::VARIANTS {
+            let label = variant.to_string();
+            assert_eq!(label.parse::<FrontendPm>().unwrap(), variant);
+        }
         assert_eq!("vite-plus".parse::<FrontendPm>().unwrap(), FrontendPm::Vp);
-        assert_eq!("npm".parse::<FrontendPm>().unwrap(), FrontendPm::Npm);
-        assert_eq!("pnpm".parse::<FrontendPm>().unwrap(), FrontendPm::Pnpm);
-        assert_eq!("bun".parse::<FrontendPm>().unwrap(), FrontendPm::Bun);
-        assert!("yarn-invalid".parse::<FrontendPm>().is_err());
+        let err = "yarn-invalid".parse::<FrontendPm>().unwrap_err();
+        for &variant in FrontendPm::VARIANTS {
+            assert!(err.contains(&variant.to_string()), "error '{err}' should mention {variant}");
+        }
     }
 
     #[test]

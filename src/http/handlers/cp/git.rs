@@ -7,7 +7,7 @@
 //! - `POST /cp/git/commit` — Hardened non-interactive commit of selected allowlisted flat files
 //!   attributed to the authenticated editor (`Name <email>`)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -25,6 +25,7 @@ use stoke_git::{
 
 use crate::compat::inertia::{FieldError, render_cp, to_invalid_input};
 use crate::compat::workflow::jiff_to_chrono;
+use crate::http::errors::report_and_public_message;
 use crate::http::handlers::cp::entries::{
     format_relative_time, json_no_store, load_user_roles, parse_query_map, read_json_payload,
     record_cp_audit, roles_allow_any, wants_json_api,
@@ -191,26 +192,49 @@ fn project_commits(records: Vec<CommitRecord>) -> Vec<GitCommitRowDto> {
         .collect()
 }
 
+/// Maximum recent MCP audit rows inspected when attributing changed Git files.
+const MAX_MCP_ACTOR_AUDIT_ROWS: u64 = 250;
+
 /// Builds a map of relative file path -> MCP actor label for recently MCP-modified files
 /// so `Git/Index.tsx` can display the signature AI Violet `MCP` badge (`frame:up1fxjped7`).
 async fn load_recent_mcp_file_actors() -> HashMap<String, String> {
     let Ok(logs) = AuditLog::query()
         .filter(AuditLog::actor_type.eq("mcp_agent"))
         .filter(AuditLog::outcome.eq("ok"))
+        .filter(AuditLog::target_path.is_not_null())
+        .order_by(AuditLog::id.desc())
+        .limit(MAX_MCP_ACTOR_AUDIT_ROWS)
         .get()
         .await
     else {
         return HashMap::new();
     };
 
-    // Build token_id -> token name map for friendly labels (e.g. `editorial-bot`).
-    let token_names: HashMap<String, String> = McpToken::query()
-        .get()
-        .await
-        .unwrap_or_default()
+    // Resolve ONLY the `mcp_tokens` rows actually referenced by these bounded audit rows.
+    let referenced_token_ids: Vec<i64> = logs
+        .iter()
+        .filter_map(|log| {
+            log.actor_id
+                .as_deref()
+                .and_then(|raw| raw.trim().strip_prefix("mcp_token:"))
+                .and_then(|id| id.trim().parse::<i64>().ok())
+        })
+        .collect::<HashSet<i64>>()
         .into_iter()
-        .map(|t| (format!("mcp_token:{}", t.id), t.name))
         .collect();
+
+    let token_names: HashMap<String, String> = if referenced_token_ids.is_empty() {
+        HashMap::new()
+    } else {
+        McpToken::query()
+            .filter(McpToken::id.is_in(referenced_token_ids))
+            .get()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| (format!("mcp_token:{}", t.id), t.name))
+            .collect()
+    };
 
     let mut latest_by_path: HashMap<String, (chrono::DateTime<Utc>, String)> = HashMap::new();
     for log in logs {
@@ -231,7 +255,7 @@ async fn load_recent_mcp_file_actors() -> HashMap<String, String> {
             None => "MCP".to_owned(),
         };
         match latest_by_path.get(&norm) {
-            Some((prev_ts, _)) if *prev_ts > ts => {}
+            Some((prev_ts, _)) if *prev_ts >= ts => {}
             _ => {
                 latest_by_path.insert(norm, (ts, actor_label));
             }
@@ -449,14 +473,25 @@ pub async fn diff(
     }
 
     if let Err(err) = validate_allowlisted_path(state.root(), raw_path) {
-        return Ok(json_no_store(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            json!({
-                "ok": false,
-                "error": "disallowed_path",
-                "message": err.to_string(),
-            }),
-        ));
+        return match err {
+            GitError::DisallowedPath { reason, .. } => Ok(json_no_store(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({
+                    "ok": false,
+                    "error": "disallowed_path",
+                    "message": reason,
+                }),
+            )),
+            GitError::NotARepository { .. } => Ok(json_no_store(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({
+                    "ok": false,
+                    "error": "not_a_repository",
+                    "message": "Workspace is not a Git repository.",
+                }),
+            )),
+            other => Err(other.into()),
+        };
     }
 
     match state.git_service.diff_file(raw_path).await {
@@ -483,14 +518,7 @@ pub async fn diff(
                 "message": "Workspace is not a Git repository.",
             }),
         )),
-        Err(err) => Ok(json_no_store(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            json!({
-                "ok": false,
-                "error": "diff_failed",
-                "message": err.to_string(),
-            }),
-        )),
+        Err(err) => Err(err.into()),
     }
 }
 
@@ -603,11 +631,11 @@ pub async fn commit(
             "invalid_commit_message",
             vec![FieldError::new("message", reason)],
         ),
-        Err(err @ GitError::DisallowedPath { .. }) => handle_git_error(
+        Err(GitError::DisallowedPath { reason, .. }) => handle_git_error(
             &request,
             StatusCode::UNPROCESSABLE_ENTITY,
             "disallowed_path",
-            vec![FieldError::new("paths", err.to_string())],
+            vec![FieldError::new("paths", reason)],
         ),
         Err(GitError::NothingToCommit) => handle_git_error(
             &request,
@@ -618,24 +646,36 @@ pub async fn commit(
                 "Nothing to commit for the selected files.",
             )],
         ),
-        Err(err @ GitError::IndexLocked { .. }) => handle_git_error(
+        Err(GitError::IndexLocked { attempts, .. }) => handle_git_error(
             &request,
             StatusCode::CONFLICT,
             "index_locked",
-            vec![FieldError::new("commit", err.to_string())],
+            vec![FieldError::new(
+                "commit",
+                format!(
+                    "Git index remained locked after {attempts} attempts; wait for any external Git command to finish and retry."
+                ),
+            )],
         ),
-        Err(err @ GitError::NotARepository { .. }) => handle_git_error(
+        Err(GitError::NotARepository { .. }) => handle_git_error(
             &request,
             StatusCode::UNPROCESSABLE_ENTITY,
             "not_a_repository",
-            vec![FieldError::new("commit", err.to_string())],
+            vec![FieldError::new(
+                "commit",
+                "Workspace is not a Git repository.",
+            )],
         ),
-        Err(err) => handle_git_error(
-            &request,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "git_commit_failed",
-            vec![FieldError::new("commit", err.to_string())],
-        ),
+        Err(err) => {
+            if wants_json_api(&request) {
+                return Err(err.into());
+            }
+            let safe_message = report_and_public_message(err);
+            inertia.flash("error", safe_message);
+            Ok(Redirect::to(format!("{cp_prefix_clean}/git"))
+                .status(StatusCode::SEE_OTHER)
+                .into_response())
+        }
     }
 }
 

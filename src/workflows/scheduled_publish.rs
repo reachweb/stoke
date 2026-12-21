@@ -27,7 +27,7 @@ use crate::models::{AuditLog, EntrySchedule};
 use crate::state::AppState;
 
 /// Deterministic completion outcome recorded by [`ScheduledPublishWorkflow`].
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, laravel::Enum)]
 #[serde(rename_all = "snake_case")]
 pub enum ScheduledPublishOutcome {
     /// Entry matched the active `schedule_nonce` and was atomically published.
@@ -125,6 +125,9 @@ async fn execute_scheduled_publish_step(
         return Ok(ScheduledPublishOutcome::SkippedEntryMissing);
     }
 
+    // If the entry was already published (e.g. benign concurrent edit or step replay after a
+    // previous attempt wrote disk before deleting the schedule row) or transitioned away from
+    // `Scheduled`, clean up the stale schedule row and exit cleanly.
     if existing.status != EntryStatus::Scheduled {
         let _ = db::query!(
             "DELETE FROM entry_schedules WHERE entry_id = {entry_id} AND site = {site} AND schedule_nonce = {schedule_nonce}"
@@ -134,14 +137,18 @@ async fn execute_scheduled_publish_step(
         return Ok(ScheduledPublishOutcome::SkippedStatusChanged);
     }
 
-    // 3. Re-verify nonce right before mutating disk and atomically claim the schedule row first
-    //    so concurrent cancellation/rescheduling wins cleanly.
-    let deleted_rows = db::query!(
-        "DELETE FROM entry_schedules WHERE entry_id = {entry_id} AND site = {site} AND schedule_nonce = {schedule_nonce}"
-    )
-    .delete()
-    .await?;
-    if deleted_rows == 0 {
+    // 3. Re-verify active `schedule_nonce` immediately before mutating disk, run `upsert_entry`
+    //    first, and ONLY THEN delete the `entry_schedules` row. Leaving the row intact on
+    //    transient or `EtagMismatch` errors ensures step retries and manual workflow retries
+    //    succeed instead of falsely returning `SkippedStaleNonce` and stranding the entry.
+    let nonce_still_active = EntrySchedule::query()
+        .filter(EntrySchedule::entry_id.eq(entry_id))
+        .filter(EntrySchedule::site.eq(site))
+        .filter(EntrySchedule::schedule_nonce.eq(schedule_nonce))
+        .first()
+        .await?
+        .is_some();
+    if !nonce_still_active {
         return Ok(ScheduledPublishOutcome::SkippedStaleNonce);
     }
 
@@ -168,6 +175,12 @@ async fn execute_scheduled_publish_step(
         .upsert_entry(input)
         .await
         .map_err(|err| laravel::Error::msg(format!("failed to publish scheduled entry: {err}")))?;
+
+    db::query!(
+        "DELETE FROM entry_schedules WHERE entry_id = {entry_id} AND site = {site} AND schedule_nonce = {schedule_nonce}"
+    )
+    .delete()
+    .await?;
 
     // 4. Record immutable revision + audit log + lineage sync + cache invalidation + broadcast.
     let title = entry_display_title(&saved);
@@ -208,13 +221,13 @@ async fn execute_scheduled_publish_step(
     Ok(ScheduledPublishOutcome::Published)
 }
 
-/// Removes any active `entry_schedules` row for `(entry_id, site)` BEFORE status changes and
-/// best-effort cancels its linked workflow run via [`WorkflowController`].
-pub async fn cancel_active_schedule_for_entry(
+/// Deletes any active `entry_schedules` row for `(entry_id, site)` inside the caller's active
+/// database transaction and returns its prior `workflow_run_id` (if any) so the caller can
+/// best-effort cancel the workflow strictly after [`laravel::db::TransactionOutcome::Committed`].
+pub async fn delete_active_schedule_in_tx(
     entry_id: &str,
     site: &str,
-    reason: &str,
-) -> laravel::Result<bool> {
+) -> laravel::Result<Option<Option<String>>> {
     let existing = EntrySchedule::query()
         .filter(EntrySchedule::entry_id.eq(entry_id))
         .filter(EntrySchedule::site.eq(site))
@@ -222,11 +235,24 @@ pub async fn cancel_active_schedule_for_entry(
         .await?;
 
     let Some(row) = existing else {
-        return Ok(false);
+        return Ok(None);
     };
 
     let run_id = row.workflow_run_id.clone();
-    let _ = row.delete().await;
+    row.delete().await?;
+    Ok(Some(run_id))
+}
+
+/// Removes any active `entry_schedules` row for `(entry_id, site)` BEFORE status changes and
+/// best-effort cancels its linked workflow run via [`WorkflowController`].
+pub async fn cancel_active_schedule_for_entry(
+    entry_id: &str,
+    site: &str,
+    reason: &str,
+) -> laravel::Result<bool> {
+    let Some(run_id) = delete_active_schedule_in_tx(entry_id, site).await? else {
+        return Ok(false);
+    };
 
     if let Err(err) = WorkflowController::cancel_by_id_str(run_id.as_deref(), reason).await {
         tracing::warn!(

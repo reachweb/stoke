@@ -19,7 +19,7 @@ import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Kbd } from '@/components/ui/kbd';
 import { StudioLayout } from '@/layouts/StudioLayout';
-import { buildJsonHeaders } from '@/lib/csrf';
+import { buildJsonHeaders, cpFetch } from '@/lib/csrf';
 import { cn } from '@/lib/utils';
 import type { SharedPageProps } from '@/types/inertia';
 
@@ -406,7 +406,7 @@ export default function GitIndexPage() {
         setCommitError(null);
 
         try {
-            const resp = await fetch(commitUrl, {
+            const resp = await cpFetch(commitUrl, {
                 method: 'POST',
                 credentials: 'same-origin',
                 headers: buildJsonHeaders(),

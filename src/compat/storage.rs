@@ -13,9 +13,10 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use laravel::storage::{self, Bytes, Disk, NotFound, TooLarge};
+use laravel::context::Context;
+use laravel::storage::{self, Bytes, Disk, InvalidPath, NotFound, TooLarge};
 use laravel::stream::TryStreamExt;
 use stoke_media::{
     BoxFuture as MediaBoxFuture, LocalMediaDisk, MediaDisk, MediaError,
@@ -34,7 +35,7 @@ pub struct StoredObjectMeta {
     pub content_type: Option<String>,
 }
 
-/// Object-safe async storage trait insulating Stoke media services from `laravel::storage` 0.1.x
+/// Object-safe async storage trait insulating Stoke media services from `laravel::storage` 0.x
 /// churn and `Context`-scoped panics.
 pub trait StokeDisk: Send + Sync {
     /// Store `bytes` at relative `path`, creating parent directories as needed.
@@ -61,6 +62,20 @@ pub trait StokeDisk: Send + Sync {
         recursive: bool,
     ) -> BoxFuture<'a, laravel::Result<Vec<String>>>;
 
+    /// List relative subdirectory paths under `dir` (pass `""` for the disk root).
+    fn list_directories<'a>(
+        &'a self,
+        dir: &'a str,
+        recursive: bool,
+    ) -> BoxFuture<'a, laravel::Result<Vec<String>>>;
+
+    /// Create a directory (or S3 prefix marker) at relative `path`.
+    fn create_directory<'a>(&'a self, path: &'a str) -> BoxFuture<'a, laravel::Result<()>>;
+
+    /// Optional local host filesystem path for `path` (`""` for disk root), returning `Ok(None)`
+    /// for remote object stores (e.g. S3) or outside an active application context.
+    fn local_path(&self, path: &str) -> laravel::Result<Option<PathBuf>>;
+
     /// Inspect object metadata at `path`, returning `Ok(None)` if the object does not exist.
     fn metadata<'a>(
         &'a self,
@@ -74,11 +89,14 @@ pub trait StokeDisk: Send + Sync {
 /// Production [`StokeDisk`] adapter backed by a named `laravel::storage::Disk` (e.g. `"public"`
 /// or `"s3"`).
 ///
-/// Requires an active `laravel::context::Context` (HTTP request, queue job, console command, or
-/// `Application::scope`).
+/// Prefers the active task-local [`laravel::context::Context::current()`] (so per-request contexts
+/// and `storage::fake(...)` test scopes always win) and falls back to an optional application
+/// [`Context`] attached during boot/MCP initialization so spawned background tasks (such as
+/// `rmcp::LocalSessionManager` Streamable HTTP sessions) can access S3 cleanly.
 #[derive(Debug, Clone)]
 pub struct LaravelStorageDisk {
     disk_name: String,
+    fallback_context: Arc<OnceLock<Context>>,
 }
 
 impl LaravelStorageDisk {
@@ -87,7 +105,26 @@ impl LaravelStorageDisk {
     pub fn new(disk_name: impl Into<String>) -> Self {
         Self {
             disk_name: disk_name.into(),
+            fallback_context: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// Create an adapter sharing an external fallback [`Context`] cell populated once the
+    /// application boots.
+    #[must_use]
+    pub fn with_fallback_context(
+        disk_name: impl Into<String>,
+        fallback_context: Arc<OnceLock<Context>>,
+    ) -> Self {
+        Self {
+            disk_name: disk_name.into(),
+            fallback_context,
+        }
+    }
+
+    /// Attaches a fallback [`Context`] for spawned tasks lacking task-local context propagation.
+    pub fn attach_fallback_context(&self, ctx: Context) {
+        let _ = self.fallback_context.set(ctx);
     }
 
     /// The configured `laravel::storage` disk name.
@@ -96,14 +133,42 @@ impl LaravelStorageDisk {
         &self.disk_name
     }
 
-    fn resolve(&self) -> laravel::Result<Disk> {
+    fn resolve_in_current_context(&self) -> laravel::Result<Disk> {
         storage::disk(&self.disk_name)
+    }
+
+    async fn run_in_context<T, F, Fut>(&self, op: F) -> laravel::Result<T>
+    where
+        F: FnOnce(Disk) -> Fut,
+        Fut: Future<Output = laravel::Result<T>>,
+    {
+        if Context::current().is_some() {
+            let disk = self.resolve_in_current_context()?;
+            return op(disk).await;
+        }
+        if let Some(fallback) = self.fallback_context.get().cloned() {
+            let disk_name = self.disk_name.clone();
+            return fallback
+                .scope(async move {
+                    let disk = storage::disk(&disk_name)?;
+                    op(disk).await
+                })
+                .await;
+        }
+        Err(std::io::Error::other(format!(
+            "Laravel storage disk '{}' requires an active application Context",
+            self.disk_name
+        ))
+        .into())
     }
 }
 
 impl StokeDisk for LaravelStorageDisk {
     fn put<'a>(&'a self, path: &'a str, bytes: Vec<u8>) -> BoxFuture<'a, laravel::Result<()>> {
-        Box::pin(async move { self.resolve()?.put(path, bytes).await })
+        Box::pin(async move {
+            self.run_in_context(|disk| async move { disk.put(path, bytes).await })
+                .await
+        })
     }
 
     fn get_bytes<'a>(
@@ -112,20 +177,29 @@ impl StokeDisk for LaravelStorageDisk {
         max_bytes: u64,
     ) -> BoxFuture<'a, laravel::Result<Option<Bytes>>> {
         Box::pin(async move {
-            match self.resolve()?.get_with_limit(path, max_bytes).await {
-                Ok(bytes) => Ok(Some(bytes)),
-                Err(err) if err.is::<NotFound>() => Ok(None),
-                Err(err) => Err(err),
-            }
+            self.run_in_context(|disk| async move {
+                match disk.get_with_limit(path, max_bytes).await {
+                    Ok(bytes) => Ok(Some(bytes)),
+                    Err(err) if err.is::<NotFound>() => Ok(None),
+                    Err(err) => Err(err),
+                }
+            })
+            .await
         })
     }
 
     fn exists<'a>(&'a self, path: &'a str) -> BoxFuture<'a, laravel::Result<bool>> {
-        Box::pin(async move { self.resolve()?.exists(path).await })
+        Box::pin(async move {
+            self.run_in_context(|disk| async move { disk.exists(path).await })
+                .await
+        })
     }
 
     fn delete<'a>(&'a self, path: &'a str) -> BoxFuture<'a, laravel::Result<()>> {
-        Box::pin(async move { self.resolve()?.delete(path).await })
+        Box::pin(async move {
+            self.run_in_context(|disk| async move { disk.delete(path).await })
+                .await
+        })
     }
 
     fn list_files<'a>(
@@ -134,16 +208,55 @@ impl StokeDisk for LaravelStorageDisk {
         recursive: bool,
     ) -> BoxFuture<'a, laravel::Result<Vec<String>>> {
         Box::pin(async move {
-            let disk = self.resolve()?;
-            let stream = if recursive {
-                disk.all_files(dir)
-            } else {
-                disk.files(dir)
-            };
-            let mut files: Vec<String> = stream.try_collect().await?;
-            files.sort();
-            Ok(files)
+            self.run_in_context(|disk| async move {
+                let stream = if recursive {
+                    disk.all_files(dir)
+                } else {
+                    disk.files(dir)
+                };
+                let mut files: Vec<String> = stream.try_collect().await?;
+                // Exclude S3 directory-marker objects (trailing `/`) so folder creation markers
+                // never surface as zero-byte assets.
+                files.retain(|path| !path.is_empty() && !path.ends_with('/'));
+                files.sort();
+                Ok(files)
+            })
+            .await
         })
+    }
+
+    fn list_directories<'a>(
+        &'a self,
+        dir: &'a str,
+        recursive: bool,
+    ) -> BoxFuture<'a, laravel::Result<Vec<String>>> {
+        Box::pin(async move {
+            self.run_in_context(|disk| async move {
+                let stream = if recursive {
+                    disk.all_directories(dir)
+                } else {
+                    disk.directories(dir)
+                };
+                let mut dirs: Vec<String> = stream.try_collect().await?;
+                dirs.sort();
+                Ok(dirs)
+            })
+            .await
+        })
+    }
+
+    fn create_directory<'a>(&'a self, path: &'a str) -> BoxFuture<'a, laravel::Result<()>> {
+        Box::pin(async move {
+            self.run_in_context(|disk| async move { disk.make_directory(path).await })
+                .await
+        })
+    }
+
+    fn local_path(&self, path: &str) -> laravel::Result<Option<PathBuf>> {
+        if Context::current().is_some() {
+            return self.resolve_in_current_context()?.path(path);
+        }
+        Ok(None)
     }
 
     fn metadata<'a>(
@@ -151,19 +264,25 @@ impl StokeDisk for LaravelStorageDisk {
         path: &'a str,
     ) -> BoxFuture<'a, laravel::Result<Option<StoredObjectMeta>>> {
         Box::pin(async move {
-            match self.resolve()?.metadata(path).await {
-                Ok(meta) => Ok(Some(StoredObjectMeta {
-                    size: meta.size,
-                    content_type: meta.content_type,
-                })),
-                Err(err) if err.is::<NotFound>() => Ok(None),
-                Err(err) => Err(err),
-            }
+            self.run_in_context(|disk| async move {
+                match disk.metadata(path).await {
+                    Ok(meta) => Ok(Some(StoredObjectMeta {
+                        size: meta.size,
+                        content_type: meta.content_type,
+                    })),
+                    Err(err) if err.is::<NotFound>() => Ok(None),
+                    Err(err) => Err(err),
+                }
+            })
+            .await
         })
     }
 
     fn public_url<'a>(&'a self, path: &'a str) -> BoxFuture<'a, laravel::Result<String>> {
-        Box::pin(async move { self.resolve()?.url(path).await })
+        Box::pin(async move {
+            self.run_in_context(|disk| async move { disk.url(path).await })
+                .await
+        })
     }
 }
 
@@ -244,6 +363,32 @@ impl StokeDisk for LocalFsDisk {
         })
     }
 
+    fn list_directories<'a>(
+        &'a self,
+        dir: &'a str,
+        recursive: bool,
+    ) -> BoxFuture<'a, laravel::Result<Vec<String>>> {
+        Box::pin(async move {
+            self.inner
+                .list_directories(dir, recursive)
+                .await
+                .map_err(map_media_err)
+        })
+    }
+
+    fn create_directory<'a>(&'a self, path: &'a str) -> BoxFuture<'a, laravel::Result<()>> {
+        Box::pin(async move {
+            self.inner
+                .create_directory(path)
+                .await
+                .map_err(map_media_err)
+        })
+    }
+
+    fn local_path(&self, path: &str) -> laravel::Result<Option<PathBuf>> {
+        Ok(self.inner.local_path(path))
+    }
+
     fn metadata<'a>(
         &'a self,
         path: &'a str,
@@ -286,12 +431,6 @@ impl StokeDiskMediaAdapter {
     pub fn new(inner: Arc<dyn StokeDisk>) -> Self {
         Self { inner }
     }
-
-    /// Returns a shared reference to the underlying [`StokeDisk`].
-    #[must_use]
-    pub fn inner(&self) -> &Arc<dyn StokeDisk> {
-        &self.inner
-    }
 }
 
 /// Convenience helper converting an `Arc<dyn StokeDisk>` into an `Arc<dyn MediaDisk>` for
@@ -302,6 +441,9 @@ pub fn into_media_disk(disk: Arc<dyn StokeDisk>) -> Arc<dyn MediaDisk> {
 }
 
 fn map_storage_err(err: laravel::Error) -> MediaError {
+    if err.is::<InvalidPath>() {
+        return MediaError::InvalidPath(err.to_string());
+    }
     if let Some(media_err) = err.downcast_ref::<MediaError>() {
         match media_err {
             MediaError::InvalidPath(msg) => return MediaError::InvalidPath(msg.clone()),
@@ -365,6 +507,32 @@ impl MediaDisk for StokeDiskMediaAdapter {
                 .await
                 .map_err(map_storage_err)
         })
+    }
+
+    fn list_directories<'a>(
+        &'a self,
+        dir: &'a str,
+        recursive: bool,
+    ) -> MediaBoxFuture<'a, Result<Vec<String>, MediaError>> {
+        Box::pin(async move {
+            self.inner
+                .list_directories(dir, recursive)
+                .await
+                .map_err(map_storage_err)
+        })
+    }
+
+    fn create_directory<'a>(&'a self, path: &'a str) -> MediaBoxFuture<'a, Result<(), MediaError>> {
+        Box::pin(async move {
+            self.inner
+                .create_directory(path)
+                .await
+                .map_err(map_storage_err)
+        })
+    }
+
+    fn local_path(&self, path: &str) -> Option<PathBuf> {
+        self.inner.local_path(path).ok().flatten()
     }
 
     fn metadata<'a>(
@@ -474,5 +642,72 @@ mod tests {
                 .expect("get_meta after delete")
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn laravel_storage_disk_returns_error_instead_of_panicking_outside_context() {
+        let disk = LaravelStorageDisk::new("s3");
+        assert!(disk.local_path("heroes/a.jpg").expect("local_path").is_none());
+
+        let exists_err = disk
+            .exists("heroes/a.jpg")
+            .await
+            .expect_err("exists outside Context must return Err, not panic");
+        assert!(
+            exists_err.to_string().contains("Context"),
+            "unexpected error: {exists_err}"
+        );
+
+        let get_err = disk
+            .get_bytes("heroes/a.jpg", 1024)
+            .await
+            .expect_err("get_bytes outside Context must return Err, not panic");
+        assert!(get_err.to_string().contains("Context"));
+
+        let list_err = disk
+            .list_files("", true)
+            .await
+            .expect_err("list_files outside Context must return Err, not panic");
+        assert!(list_err.to_string().contains("Context"));
+    }
+
+    #[tokio::test]
+    async fn laravel_storage_disk_uses_fallback_context_inside_spawned_tasks() {
+        let app = laravel::Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .create();
+
+        app.scope(async || {
+            let fake = laravel::storage::fake("s3").expect("fake s3");
+            fake.put("heroes/pixel.png", TINY_PNG.to_vec())
+                .await
+                .expect("seed fake s3");
+
+            let ctx = laravel::context::Context::current().expect("active context");
+            let disk = LaravelStorageDisk::new("s3");
+            disk.attach_fallback_context(ctx);
+
+            // `tokio::spawn` drops the task-local Context (just like `rmcp::LocalSessionManager`);
+            // the attached fallback Context keeps S3 operations working cleanly.
+            let disk_for_task = disk.clone();
+            let listed = tokio::spawn(async move {
+                assert!(laravel::context::Context::current().is_none());
+                disk_for_task.list_files("", true).await
+            })
+            .await
+            .expect("spawned task joined")
+            .expect("list_files via fallback context");
+            assert_eq!(listed, vec!["heroes/pixel.png".to_owned()]);
+
+            let disk_for_read = disk.clone();
+            let read_bytes = tokio::spawn(async move {
+                disk_for_read.get_bytes("heroes/pixel.png", 4096).await
+            })
+            .await
+            .expect("spawned read joined")
+            .expect("get_bytes via fallback context");
+            assert_eq!(read_bytes.as_deref(), Some(TINY_PNG));
+        })
+        .await;
     }
 }

@@ -36,6 +36,7 @@ import { MediaPickerModal } from '@/components/media/MediaPickerModal';
 import { useOptionalSlideoutStack } from '@/components/studio/SlideoutStackContext';
 import { Button } from '@/components/ui/button';
 import { uploadAssetFile } from '@/lib/assetApi';
+import { resolveCpPrefixFromDom } from '@/lib/csrf';
 import {
     DEFAULT_FOCAL_POINT_PERCENT,
     focalToObjectPosition,
@@ -61,7 +62,7 @@ function buildFallbackAsset(path: string): AssetItemDto {
     const isRaster = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'avif'].includes(ext);
     const isImage = isSvg || isRaster;
     const encoded = encodePathSegments(clean);
-    const cpFileUrl = `/cp/assets/file/${encoded}`;
+    const cpFileUrl = `${resolveCpPrefixFromDom()}/assets/file/${encoded}`;
     const thumbUrl = isRaster ? `/img/thumb/${encoded}` : isSvg ? cpFileUrl : null;
 
     return {

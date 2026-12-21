@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use laravel::console::{Console, clap};
+use laravel::time::ToSpan;
 use serde::{Deserialize, Serialize};
 use stoke_core::config::StokeConfig;
 use stoke_core::validation::{DiagnosticSeverity, ValidationDiagnostic};
@@ -72,41 +73,79 @@ pub struct BuildCommand {
 #[laravel::console::command]
 impl BuildCommand {
     async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
-        if !self.static_export {
-            let msg = "Missing required flag '--static'. Run `stoke build --static --out dist` to export a static site.";
-            return emit_result(
+        let workspace = self
+            .path
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let target = if self.out.is_absolute() {
+            self.out.clone()
+        } else {
+            workspace.join(&self.out)
+        };
+        let lock_key = format!(
+            "framework/command:5:build:{}",
+            crate::console::normalized_lock_id(&target)
+        );
+        let as_json = self.json;
+        let lock = laravel::cache::lock(&lock_key, 15.minutes())?;
+        if let Some(code) = lock.get(|| execute_build(self, console)).await? {
+            return Ok(code);
+        }
+
+        let msg = "The [build] command is already running.";
+        if as_json {
+            emit_result(
                 console,
-                self.json,
+                true,
                 BuildCommandReport {
                     ok: false,
                     error: Some(msg.to_owned()),
                     export: None,
                     validation_errors: Vec::new(),
                 },
-            );
+            )
+        } else {
+            console.line(msg);
+            Ok(1)
         }
-
-        let workspace_root = match &self.path {
-            Some(explicit) => explicit.clone(),
-            None => {
-                if let Ok(state) = laravel::resolve::<AppState>().await {
-                    state.root().to_path_buf()
-                } else {
-                    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-                }
-            }
-        };
-
-        let report = run_static_build(
-            &workspace_root,
-            &self.out,
-            self.clean,
-            self.base_url.as_deref(),
-        )
-        .await;
-
-        emit_result(console, self.json, report)
     }
+}
+
+async fn execute_build(cmd: BuildCommand, console: &mut Console) -> laravel::Result<u8> {
+    if !cmd.static_export {
+        let msg = "Missing required flag '--static'. Run `stoke build --static --out dist` to export a static site.";
+        return emit_result(
+            console,
+            cmd.json,
+            BuildCommandReport {
+                ok: false,
+                error: Some(msg.to_owned()),
+                export: None,
+                validation_errors: Vec::new(),
+            },
+        );
+    }
+
+    let workspace_root = match &cmd.path {
+        Some(explicit) => explicit.clone(),
+        None => {
+            if let Ok(state) = laravel::resolve::<AppState>().await {
+                state.root().to_path_buf()
+            } else {
+                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+            }
+        }
+    };
+
+    let report = run_static_build(
+        &workspace_root,
+        &cmd.out,
+        cmd.clean,
+        cmd.base_url.as_deref(),
+    )
+    .await;
+
+    emit_result(console, cmd.json, report)
 }
 
 /// Executes a standalone static build for `workspace_root` into `out_arg`.
@@ -163,8 +202,12 @@ pub async fn run_static_build(
     };
 
     // Fail loudly if schemas, content, or templates have static validation errors.
-    let validation =
-        ProjectValidator::validate_all_with_options(&state.content_store, &state.templates, None, false);
+    let validation = ProjectValidator::validate_all_with_options(
+        &state.content_store,
+        &state.templates,
+        None,
+        false,
+    );
     if validation.error_count > 0 {
         let errors: Vec<ValidationDiagnostic> = validation
             .diagnostics
@@ -284,8 +327,9 @@ fn emit_result(
     report: BuildCommandReport,
 ) -> laravel::Result<u8> {
     if as_json {
-        let payload = serde_json::to_string_pretty(&report)
-            .map_err(|err| std::io::Error::other(format!("failed to serialize build report: {err}")))?;
+        let payload = serde_json::to_string_pretty(&report).map_err(|err| {
+            std::io::Error::other(format!("failed to serialize build report: {err}"))
+        })?;
         console.line(payload);
     } else {
         if let Some(export) = &report.export {
@@ -320,7 +364,10 @@ fn emit_result(
                 Some(fp) => format!("{} ({fp})", diag.file),
                 None => diag.file.clone(),
             };
-            console.error(format!("[ERROR] [{}] {location}: {}", diag.rule, diag.message));
+            console.error(format!(
+                "[ERROR] [{}] {location}: {}",
+                diag.rule, diag.message
+            ));
         }
 
         if let Some(err) = &report.error {
@@ -389,10 +436,14 @@ impl StaticImageRenderer for MediaImageRenderer {
                             .map_err(|err| err.to_string())?;
 
                     let Some(sig) = sig.filter(|s| !s.is_empty()) else {
-                        return Err("missing HMAC transform signature on /img/custom/ URL".to_owned());
+                        return Err(
+                            "missing HMAC transform signature on /img/custom/ URL".to_owned()
+                        );
                     };
                     if !verify_transform(&self.signing_key, asset_path, &params, &sig) {
-                        return Err("invalid HMAC transform signature on /img/custom/ URL".to_owned());
+                        return Err(
+                            "invalid HMAC transform signature on /img/custom/ URL".to_owned()
+                        );
                     }
 
                     let ext = params.fm.extension().to_owned();

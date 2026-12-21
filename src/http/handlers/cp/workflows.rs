@@ -6,6 +6,12 @@
 //! - `POST /cp/collections/{handle}/entries/{id}/draft`         — Revert to draft / cancel schedule & review (`entries.edit` or `entries.publish`)
 //! - `POST /cp/collections/{handle}/entries/{id}/submit-review` — Assign reviewer & start `EditorialApprovalWorkflow` (`entries.edit`)
 //! - `POST /cp/reviews/{id}/decide`                             — Approve & publish or request changes with required feedback (fail-closed reviewer/RBAC check)
+//! - `POST /cp/workflows/{run_id}/retry`                        — Requeue a failed durable workflow run (fail-closed RBAC + `AuditLog`)
+
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::{DateTime, Utc};
 use laravel::auth::Authenticated;
@@ -15,10 +21,12 @@ use laravel::http::{IntoResponse, Redirect, Request, Response, StatusCode};
 use laravel::inertia::Inertia;
 use laravel::model::{create, update};
 use laravel::routing::Params;
+use laravel::time::Timestamp;
+use laravel::workflow::RunId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use stoke_core::schema::{CoercionOptions, EntryStatus};
-use stoke_core::store::{StoreError, UpsertEntryInput};
+use stoke_core::store::{ContentGraph, StoreError, UpsertEntryInput};
 
 use crate::compat::inertia::{FieldError, to_invalid_input};
 use crate::compat::workflow::{
@@ -28,7 +36,8 @@ use crate::http::handlers::cp::entries::{
     broadcast_entry_saved, build_etag_conflict_response, entry_display_title, forbidden_response,
     format_relative_time, json_map_to_field_values, json_no_store, load_user_roles,
     map_store_error_to_field_errors, not_found_response, record_cp_audit, resolve_expected_etag,
-    roles_allow_any, roles_allow_permission, status_slug, wants_json_api,
+    resolve_explicit_blueprint_for_collection, roles_allow_any, roles_allow_permission,
+    status_slug, wants_json_api,
 };
 use crate::http::handlers::cp::revisions::{
     delete_user_autosave, record_entry_revision_best_effort,
@@ -40,6 +49,7 @@ use crate::state::AppState;
 use crate::workflows::{
     EditorialApprovalWorkflow, ReviewDecision, ScheduledPublishWorkflow,
     apply_review_decision_idempotent, broadcast_review_updated, cancel_active_schedule_for_entry,
+    delete_active_schedule_in_tx,
 };
 
 const MAX_NOTE_CHARS: usize = 500;
@@ -170,10 +180,13 @@ pub(crate) fn format_schedule_banner_label(dt: DateTime<Utc>) -> String {
 
 /// Checks whether `user` (with `roles`) is authorized to decide `review` fail-closed.
 ///
-/// Requires `entries.publish` on `review.collection` (or super-admin), AND one of:
-/// - `user` is the explicitly assigned reviewer (`review.reviewer_id == Some(user.id)`), OR
-/// - `user` is a super-admin or holds `reviews.approve` / `reviews.manage`, OR
-/// - the review has no specific assignee (`review.reviewer_id.is_none()`, e.g. MCP draft review).
+/// Requires super-admin, OR `entries.publish` on `review.collection` PLUS:
+/// - For MCP-authored reviews (`review.author_id.is_none()`): explicit assignment
+///   (`review.reviewer_id == Some(user.id)`) OR one of `reviews.approve`, `reviews.manage`,
+///   `ai.manage`, `settings.manage` (matching `user_can_decide_ai_review` in `ai_inbox.rs`).
+/// - For human-authored reviews (`review.author_id.is_some()`): explicit assignment
+///   (`review.reviewer_id == Some(user.id)`), OR `reviews.approve` / `reviews.manage`, OR no
+///   specific assignee (`review.reviewer_id.is_none()`).
 pub(crate) fn user_can_decide_review(user: &User, roles: &[Role], review: &EditorialReview) -> bool {
     if user.is_super_admin {
         return true;
@@ -183,6 +196,15 @@ pub(crate) fn user_can_decide_review(user: &User, roles: &[Role], review: &Edito
         return false;
     }
     let is_assigned = review.reviewer_id == Some(user.id);
+    if review.author_id.is_none() || review.workflow_run_id.is_none() {
+        let can_decide_ai = roles_allow_any(
+            user,
+            roles,
+            &["reviews.approve", "reviews.manage", "ai.manage", "settings.manage"],
+            None,
+        );
+        return is_assigned || can_decide_ai;
+    }
     let can_approve_any = roles_allow_any(user, roles, &["reviews.approve", "reviews.manage"], None);
     is_assigned || can_approve_any || review.reviewer_id.is_none()
 }
@@ -236,10 +258,54 @@ pub(crate) async fn load_eligible_reviewers(collection: &str) -> Vec<ReviewerOpt
     out
 }
 
-async fn project_review_summary(
+#[derive(db::FromRow)]
+struct RevisionCreatedAtRow {
+    id: i64,
+    created_at: Timestamp,
+}
+
+fn entry_reviews_query(
+    entry_id: &str,
+    site: &str,
+    status: Option<&str>,
+    statuses: Option<&[&str]>,
+) -> laravel::db::Builder<EditorialReview> {
+    let status_filter = db::any_present([
+        EditorialReview::status.eq_if_some(status),
+        statuses.map(|list| EditorialReview::status.is_in(list.iter().copied())),
+    ]);
+
+    EditorialReview::query()
+        .filter(EditorialReview::entry_id.eq(entry_id))
+        .filter(EditorialReview::site.eq(site))
+        .filter(status_filter)
+        .with(EditorialReview::author)
+        .with(EditorialReview::reviewer)
+        .order_by(EditorialReview::id.desc())
+}
+
+async fn load_revision_timestamps(ids: &[i64]) -> HashMap<i64, Timestamp> {
+    let unique: Vec<i64> = ids.iter().copied().collect::<HashSet<i64>>().into_iter().collect();
+    if unique.is_empty() {
+        return HashMap::new();
+    }
+
+    db::table("revisions")
+        .select((Revision::id, Revision::created_at))
+        .filter(Revision::id.is_in(unique))
+        .get::<RevisionCreatedAtRow>()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|row| (row.id, row.created_at))
+        .collect()
+}
+
+fn project_review_summary(
     review: &EditorialReview,
     current_user: &User,
     current_roles: &[Role],
+    revision_timestamps: &HashMap<i64, Timestamp>,
 ) -> EditorialReviewSummaryDto {
     let now = Utc::now();
     let created_dt = jiff_to_chrono(review.created_at).unwrap_or(now);
@@ -249,28 +315,25 @@ async fn project_review_summary(
         .map(|dt| dt.to_rfc3339());
 
     let author_name = match review.author_id {
-        Some(aid) => User::find(aid)
-            .await
-            .ok()
-            .flatten()
-            .map(|u| u.name)
+        Some(_) => review
+            .author
+            .try_loaded()
+            .and_then(|u| u.as_ref())
+            .map(|u| u.name.clone())
             .unwrap_or_else(|| "Editor".to_owned()),
         None => "MCP Agent".to_owned(),
     };
 
-    let reviewer_name = match review.reviewer_id {
-        Some(rid) => User::find(rid).await.ok().flatten().map(|u| u.name),
-        None => None,
-    };
+    let reviewer_name = review
+        .reviewer_id
+        .and_then(|_| review.reviewer.try_loaded().and_then(|u| u.as_ref()))
+        .map(|u| u.name.clone());
 
-    let since_label = if let Some(rev_id) = review.base_revision_id
-        && let Ok(Some(rev)) = Revision::find(rev_id).await
-        && let Ok(dt) = jiff_to_chrono(rev.created_at)
-    {
-        Some(format!("since {} snapshot", dt.format("%b %d")))
-    } else {
-        None
-    };
+    let since_label = review
+        .base_revision_id
+        .and_then(|rev_id| revision_timestamps.get(&rev_id).copied())
+        .and_then(|ts| jiff_to_chrono(ts).ok())
+        .map(|dt| format!("since {} snapshot", dt.format("%b %d")));
 
     EditorialReviewSummaryDto {
         id: review.id,
@@ -325,38 +388,173 @@ pub(crate) async fn load_entry_workflow_context(
             }
         });
 
-    let mut reviews = EditorialReview::query()
-        .filter(EditorialReview::entry_id.eq(entry_id))
-        .filter(EditorialReview::site.eq(site))
+    // Push `in_review` and `rejected` + non-empty feedback filtering, ordering, limits, and
+    // eager-loaded `author`/`reviewer` relations directly into SQL (zero full scans or N+1s).
+    let active_row = entry_reviews_query(entry_id, site, Some("in_review"), None)
+        .first()
+        .await
+        .ok()
+        .flatten();
+
+    let feedback_row = entry_reviews_query(entry_id, site, Some("rejected"), None)
+        .filter(EditorialReview::feedback.is_not_null() & EditorialReview::feedback.ne(""))
+        .limit(10)
         .get()
         .await
-        .unwrap_or_default();
-    reviews.sort_by_key(|r| r.id);
+        .ok()
+        .and_then(|rows| {
+            rows.into_iter()
+                .find(|r| r.feedback.as_deref().is_some_and(|f| !f.trim().is_empty()))
+        });
 
-    let active_review = match reviews.iter().rev().find(|r| r.status == "in_review") {
-        Some(row) => Some(project_review_summary(row, user, roles).await),
-        None => None,
-    };
+    let rev_ids: Vec<i64> = [active_row.as_ref(), feedback_row.as_ref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|row| row.base_revision_id)
+        .collect();
+    let revision_timestamps = load_revision_timestamps(&rev_ids).await;
 
-    let latest_feedback_review = match reviews
-        .iter()
-        .rev()
-        .find(|r| r.status == "rejected" && r.feedback.as_deref().is_some_and(|f| !f.trim().is_empty()))
-    {
-        Some(row) => Some(project_review_summary(row, user, roles).await),
-        None => None,
-    };
+    let active_review = active_row
+        .as_ref()
+        .map(|row| project_review_summary(row, user, roles, &revision_timestamps));
+    let latest_feedback_review = feedback_row
+        .as_ref()
+        .map(|row| project_review_summary(row, user, roles, &revision_timestamps));
 
     (active_schedule, active_review, latest_feedback_review)
 }
 
-/// Cancels any currently pending `in_review` rows for `(entry_id, site)` when an entry is
-/// published directly, scheduled, reverted to draft, or superseded by a fresh review request.
-pub(crate) async fn cancel_open_reviews_for_entry(
+/// Metadata for an `editorial_reviews` row cancelled inside a database transaction so workflow
+/// cancellation and Reverb broadcast run strictly after commit.
+#[derive(Debug, Clone)]
+pub(crate) struct CancelledReviewNotice {
+    pub review_id: i64,
+    pub entry_id: String,
+    pub collection: String,
+    pub site: String,
+    pub reviewer_id: Option<i64>,
+    pub workflow_run_id: Option<String>,
+}
+
+/// Executes `tx_body` inside a `BEGIN IMMEDIATE` transaction (on SQLite) observed via
+/// [`db::observe_transaction`] / [`db::Transaction::observe`], returning both the closure output
+/// and the observed [`db::TransactionOutcome`] (`None` only when nested inside an outer savepoint).
+pub async fn execute_observed_transaction<T, F>(
+    tx_body: F,
+) -> laravel::Result<(T, Option<db::TransactionOutcome>)>
+where
+    F: AsyncFnOnce(&mut db::Transaction<'_>) -> laravel::Result<T>,
+{
+    let observer_slot: Arc<Mutex<Option<db::TransactionObserver>>> = Arc::new(Mutex::new(None));
+    let slot_for_tx = Arc::clone(&observer_slot);
+
+    let result = Box::pin(db::transaction(async move |tx| {
+        let observer = db::observe_transaction().unwrap_or_else(|| tx.observe());
+        *slot_for_tx.lock().unwrap_or_else(PoisonError::into_inner) = Some(observer);
+        Box::pin(tx_body(tx)).await
+    }))
+    .await?;
+
+    let outcome = observer_slot
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+        .and_then(|observer| observer.outcome());
+
+    Ok((result, outcome))
+}
+
+/// Runs `tx_body` inside a `BEGIN IMMEDIATE` transaction (on SQLite) observed via
+/// [`db::observe_transaction`] / [`db::Transaction::observe`], invoking `on_commit` strictly
+/// after [`db::TransactionOutcome::Committed`].
+///
+/// - For root transactions (including `refresh_database()` test runs), `observer.outcome()` is
+///   already `Some(Committed)` when `db::transaction` returns, so `on_commit` completes
+///   synchronously before the caller returns.
+/// - When nested inside an enclosing transaction savepoint (`observer.outcome()` is `None`),
+///   defers `on_commit` through [`db::after_commit`] gated on
+///   `observer.wait().await == TransactionOutcome::Committed` so it never deadlocks and is
+///   discarded cleanly if the outer transaction rolls back.
+/// - On rollback or error, `on_commit` is never called.
+pub async fn run_observed_transaction<T, P, F, C, CFut>(
+    tx_body: F,
+    on_commit: C,
+) -> laravel::Result<T>
+where
+    P: Send + 'static,
+    F: AsyncFnOnce(&mut db::Transaction<'_>) -> laravel::Result<(T, P)>,
+    C: FnOnce(P) -> CFut + Send + 'static,
+    CFut: Future<Output = ()> + Send + 'static,
+{
+    let observer_slot: Arc<Mutex<Option<db::TransactionObserver>>> = Arc::new(Mutex::new(None));
+    let payload_slot: Arc<Mutex<Option<P>>> = Arc::new(Mutex::new(None));
+    let slot_for_tx = Arc::clone(&observer_slot);
+    let payload_for_tx = Arc::clone(&payload_slot);
+
+    let tx_result = Box::pin(db::transaction(async move |tx| {
+        let observer = db::observe_transaction().unwrap_or_else(|| tx.observe());
+        *slot_for_tx.lock().unwrap_or_else(PoisonError::into_inner) = Some(observer);
+        let (value, post_commit_payload) = Box::pin(tx_body(tx)).await?;
+        *payload_for_tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(post_commit_payload);
+        Ok::<T, laravel::Error>(value)
+    }))
+    .await;
+
+    let observer = observer_slot
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    let post_commit_payload = payload_slot
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+
+    match tx_result {
+        Ok(result) => {
+            if let Some(payload) = post_commit_payload {
+                match observer.as_ref().and_then(db::TransactionObserver::outcome) {
+                    Some(db::TransactionOutcome::Committed) => {
+                        Box::pin(on_commit(payload)).await;
+                    }
+                    None => {
+                        if let Some(observer) = observer {
+                            db::after_commit(move || async move {
+                                if observer.wait().await == db::TransactionOutcome::Committed {
+                                    Box::pin(on_commit(payload)).await;
+                                }
+                                Ok(())
+                            })
+                            .await?;
+                        }
+                    }
+                    Some(db::TransactionOutcome::RolledBack | db::TransactionOutcome::Unknown) => {}
+                }
+            }
+            Ok(result)
+        }
+        Err(err) => {
+            // If `db::transaction` returned an error AFTER the underlying SQL transaction already
+            // committed (for example `db::AfterCommitError` from a registered `after_commit` hook),
+            // still execute `on_commit` before propagating `err`.
+            if observer.as_ref().and_then(db::TransactionObserver::outcome)
+                == Some(db::TransactionOutcome::Committed)
+                && let Some(payload) = post_commit_payload
+            {
+                Box::pin(on_commit(payload)).await;
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Marks all currently open `in_review` rows for `(entry_id, site)` as `cancelled` inside the
+/// active database transaction, returning notices for post-commit workflow cancel and broadcast.
+pub(crate) async fn cancel_open_reviews_in_tx(
     entry_id: &str,
     site: &str,
-    reason: &str,
-) -> laravel::Result<usize> {
+) -> laravel::Result<Vec<CancelledReviewNotice>> {
     let open_reviews = EditorialReview::query()
         .filter(EditorialReview::entry_id.eq(entry_id))
         .filter(EditorialReview::site.eq(site))
@@ -365,30 +563,71 @@ pub(crate) async fn cancel_open_reviews_for_entry(
         .await?;
 
     let now_ts = chrono_to_jiff(Utc::now()).unwrap_or_else(|_| laravel::now().timestamp());
-    let mut cancelled_count = 0usize;
+    let mut cancelled = Vec::with_capacity(open_reviews.len());
 
     for mut row in open_reviews {
-        let run_id = row.workflow_run_id.clone();
+        let notice = CancelledReviewNotice {
+            review_id: row.id,
+            entry_id: row.entry_id.clone(),
+            collection: row.collection.clone(),
+            site: row.site.clone(),
+            reviewer_id: row.reviewer_id,
+            workflow_run_id: row.workflow_run_id.clone(),
+        };
         update!(row {
             status: "cancelled",
             decided_at: Some(now_ts),
         })
         .await?;
-
-        let _ = WorkflowController::cancel_by_id_str(run_id.as_deref(), reason).await;
-        broadcast_review_updated(
-            row.id,
-            &row.entry_id,
-            &row.collection,
-            &row.site,
-            "cancelled",
-            row.reviewer_id,
-        )
-        .await;
-        cancelled_count += 1;
+        cancelled.push(notice);
     }
 
-    Ok(cancelled_count)
+    Ok(cancelled)
+}
+
+/// Best-effort cancels superseded workflow runs and broadcasts `EditorialReviewUpdated` strictly
+/// after a transaction commits.
+pub(crate) async fn finalize_cancelled_reviews_post_commit(
+    notices: Vec<CancelledReviewNotice>,
+    reason: &str,
+) {
+    for notice in notices {
+        let _ =
+            WorkflowController::cancel_by_id_str(notice.workflow_run_id.as_deref(), reason).await;
+        broadcast_review_updated(
+            notice.review_id,
+            &notice.entry_id,
+            &notice.collection,
+            &notice.site,
+            "cancelled",
+            notice.reviewer_id,
+        )
+        .await;
+    }
+}
+
+/// Cancels any currently pending `in_review` rows for `(entry_id, site)` inside an observed
+/// transaction so broadcasts and workflow cancellations run strictly after commit.
+pub(crate) async fn cancel_open_reviews_for_entry(
+    entry_id: &str,
+    site: &str,
+    reason: &str,
+) -> laravel::Result<usize> {
+    let entry_id_owned = entry_id.to_owned();
+    let site_owned = site.to_owned();
+    let reason_owned = reason.to_owned();
+
+    run_observed_transaction(
+        async move |_tx| {
+            let notices = cancel_open_reviews_in_tx(&entry_id_owned, &site_owned).await?;
+            let count = notices.len();
+            Ok((count, notices))
+        },
+        move |notices| async move {
+            finalize_cancelled_reviews_post_commit(notices, &reason_owned).await;
+        },
+    )
+    .await
 }
 
 fn current_wall_utc() -> DateTime<Utc> {
@@ -412,6 +651,7 @@ fn read_optional_json_body<T: for<'de> Deserialize<'de> + Default>(
 }
 
 fn build_transition_upsert(
+    graph: &ContentGraph,
     existing: &stoke_core::models::Entry,
     overrides: &OptionalEntryUpdateFields,
     next_status: EntryStatus,
@@ -419,6 +659,7 @@ fn build_transition_upsert(
     expected_etag: Option<String>,
     actor_name: &str,
 ) -> Result<UpsertEntryInput, Vec<FieldError>> {
+    let mut errors = Vec::new();
     let slug = match overrides
         .slug
         .as_deref()
@@ -428,10 +669,35 @@ fn build_transition_upsert(
         Some(s) => s.to_owned(),
         None => existing.slug.clone(),
     };
+    let blueprint = match graph.collections.get(&existing.collection) {
+        Some(collection_cfg) => match resolve_explicit_blueprint_for_collection(
+            graph,
+            collection_cfg,
+            overrides.blueprint.as_deref(),
+            Some(&existing.blueprint),
+        ) {
+            Ok(Some(bp_key)) => bp_key,
+            Ok(None) => existing.blueprint.clone(),
+            Err(fe) => {
+                errors.push(fe);
+                existing.blueprint.clone()
+            }
+        },
+        None => existing.blueprint.clone(),
+    };
     let data = match &overrides.data {
-        Some(raw) => json_map_to_field_values(raw)?,
+        Some(raw) => match json_map_to_field_values(raw) {
+            Ok(values) => values,
+            Err(errs) => {
+                errors.extend(errs);
+                existing.data.clone()
+            }
+        },
         None => existing.data.clone(),
     };
+    if !errors.is_empty() {
+        return Err(errors);
+    }
     let body_markdown = match &overrides.body_markdown {
         Some(body) => Some(body.clone()),
         None => existing.body_markdown.clone(),
@@ -440,11 +706,7 @@ fn build_transition_upsert(
     Ok(UpsertEntryInput {
         id: Some(existing.id.clone()),
         collection: existing.collection.clone(),
-        blueprint: overrides
-            .blueprint
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| Some(existing.blueprint.clone())),
+        blueprint: Some(blueprint),
         site: Some(existing.site.clone()),
         origin_id: existing.origin_id.clone(),
         slug,
@@ -457,6 +719,45 @@ fn build_transition_upsert(
         expected_etag,
         coercion_options: CoercionOptions::default(),
     })
+}
+
+/// Best-effort compensating restore of an entry's prior on-disk state if the follow-up SQL
+/// transaction rolls back after `upsert_entry` already wrote to disk.
+///
+/// Guarded by `expected_etag: Some(written_etag)` so a concurrent legitimate edit made after our
+/// disk write is never overwritten.
+async fn restore_entry_after_tx_failure(
+    state: &AppState,
+    prior: &stoke_core::models::Entry,
+    written_etag: &str,
+    operation: &str,
+) {
+    let restore_input = UpsertEntryInput {
+        id: Some(prior.id.clone()),
+        collection: prior.collection.clone(),
+        blueprint: Some(prior.blueprint.clone()),
+        site: Some(prior.site.clone()),
+        origin_id: prior.origin_id.clone(),
+        slug: prior.slug.clone(),
+        status: prior.status,
+        published_at: prior.published_at,
+        updated_at: Some(prior.updated_at),
+        updated_by: prior.updated_by.clone(),
+        data: prior.data.clone(),
+        body_markdown: prior.body_markdown.clone(),
+        expected_etag: Some(written_etag.to_owned()),
+        coercion_options: CoercionOptions::default(),
+    };
+
+    if let Err(restore_err) = state.content_store.upsert_entry(restore_input).await {
+        tracing::error!(
+            target: "stoke::workflows",
+            entry_id = %prior.id,
+            operation = %operation,
+            error = %restore_err,
+            "failed compensating disk restore after workflow database transaction failure"
+        );
+    }
 }
 
 // ============================================================================
@@ -553,6 +854,7 @@ pub async fn publish_now(
     };
 
     let input = build_transition_upsert(
+        &graph,
         &existing,
         &payload.entry_fields,
         EntryStatus::Published,
@@ -763,6 +1065,7 @@ pub async fn schedule_entry(
     };
 
     let input = build_transition_upsert(
+        &graph,
         &existing,
         &payload.entry_fields,
         EntryStatus::Scheduled,
@@ -802,76 +1105,12 @@ pub async fn schedule_entry(
         }
     };
 
-    // 2. Rotate `schedule_nonce` in `entry_schedules` and cancel any prior sleeping run.
-    let new_nonce = ulid::Ulid::new().to_string();
+    // 2. Atomically rotate `schedule_nonce` in `entry_schedules`, supersede open reviews, enqueue
+    //    `ScheduledPublishWorkflow` (deferred to after-commit by `laravel::workflow`), and record
+    //    revision + audit inside a `BEGIN IMMEDIATE` transaction. Post-commit cancellations,
+    //    auto-commit, and Reverb broadcasts execute strictly after `TransactionOutcome::Committed`.
+    let new_nonce = ulid::Ulid::generate().to_string();
     let scheduled_ts = chrono_to_jiff(publish_dt)?;
-
-    let previous_run_id = if let Some(mut prev_row) = EntrySchedule::query()
-        .filter(EntrySchedule::entry_id.eq(&saved.id))
-        .filter(EntrySchedule::site.eq(&saved.site))
-        .first()
-        .await?
-    {
-        let old_id = prev_row.workflow_run_id.clone();
-        update!(prev_row {
-            collection: saved.collection.clone(),
-            schedule_nonce: new_nonce.clone(),
-            workflow_run_id: None,
-            scheduled_at: scheduled_ts,
-            created_by: Some(user.id),
-        })
-        .await?;
-        old_id
-    } else {
-        create!(EntrySchedule {
-            entry_id: saved.id.clone(),
-            collection: saved.collection.clone(),
-            site: saved.site.clone(),
-            schedule_nonce: new_nonce.clone(),
-            workflow_run_id: None,
-            scheduled_at: scheduled_ts,
-            created_by: Some(user.id),
-        })
-        .await?;
-        None
-    };
-
-    if let Err(err) = WorkflowController::cancel_by_id_str(previous_run_id.as_deref(), "rescheduled").await {
-        tracing::warn!(
-            target: "stoke::workflows",
-            entry_id = %saved.id,
-            error = %err,
-            "best-effort cancel of previous ScheduledPublishWorkflow failed (nonce already rotated)"
-        );
-    }
-
-    // Cancel any open `in_review` request when an authorized publisher schedules the entry.
-    let _ = cancel_open_reviews_for_entry(&saved.id, &saved.site, "scheduled").await;
-
-    // 3. Start new durable `ScheduledPublishWorkflow` and persist its `workflow_run_id`.
-    let started = ScheduledPublishWorkflow {
-        entry_id: saved.id.clone(),
-        collection: saved.collection.clone(),
-        site: saved.site.clone(),
-        publish_at_rfc3339: publish_dt.to_rfc3339(),
-        schedule_nonce: new_nonce.clone(),
-    }
-    .start()
-    .attribute("entry_id", &saved.id)
-    .attribute("schedule_nonce", &new_nonce)
-    .await?;
-    let run_id_str = started.to_string();
-
-    let entry_id_ref = saved.id.as_str();
-    let site_ref = saved.site.as_str();
-    let nonce_ref = new_nonce.as_str();
-    let run_id_ref = run_id_str.as_str();
-    let _ = db::query!(
-        "UPDATE entry_schedules SET workflow_run_id = {run_id_ref} WHERE entry_id = {entry_id_ref} AND site = {site_ref} AND schedule_nonce = {nonce_ref}"
-    )
-    .update()
-    .await;
-
     let title = entry_display_title(&saved);
     let label = format_schedule_banner_label(publish_dt);
     let action_msg = if was_reschedule {
@@ -879,33 +1118,213 @@ pub async fn schedule_entry(
     } else {
         format!("Scheduled \"{title}\" for {label}.")
     };
-
-    record_entry_revision_best_effort(&state, &saved, Some(user.id), Some(action_msg.clone())).await;
-    let _ = delete_user_autosave(&saved.id, user.id).await;
     let saved_rel = saved.source_path.to_string_lossy().replace('\\', "/");
-    record_cp_audit(
-        &user,
-        if was_reschedule {
-            "cp.entries.reschedule"
-        } else {
-            "cp.entries.schedule"
+
+    struct SchedulePostCommit {
+        state: AppState,
+        user: User,
+        saved: Arc<stoke_core::models::Entry>,
+        saved_rel: String,
+        title: String,
+        action_msg: String,
+        before_hash: String,
+        was_reschedule: bool,
+        previous_run_id: Option<String>,
+        cancelled_reviews: Vec<CancelledReviewNotice>,
+    }
+
+    let tx_state = (*state).clone();
+    let tx_saved = saved.clone();
+    let tx_user = user.clone();
+    let tx_nonce = new_nonce.clone();
+    let tx_action_msg = action_msg.clone();
+    let tx_saved_rel = saved_rel.clone();
+    let tx_title = title.clone();
+    let tx_before_hash = before_hash.clone();
+    let tx_committed = Arc::new(AtomicBool::new(false));
+    let committed_for_post = Arc::clone(&tx_committed);
+
+    let run_id_str = match run_observed_transaction(
+        async move |tx| {
+            let started = ScheduledPublishWorkflow {
+                entry_id: tx_saved.id.clone(),
+                collection: tx_saved.collection.clone(),
+                site: tx_saved.site.clone(),
+                publish_at_rfc3339: publish_dt.to_rfc3339(),
+                schedule_nonce: tx_nonce.clone(),
+            }
+            .start()
+            .attribute("entry_id", &tx_saved.id)
+            .attribute("schedule_nonce", &tx_nonce)
+            .await?;
+            let run_id_str = started.to_string();
+
+            let previous_run_id = if let Some(mut prev_row) = EntrySchedule::query()
+                .filter(EntrySchedule::entry_id.eq(&tx_saved.id))
+                .filter(EntrySchedule::site.eq(&tx_saved.site))
+                .lock_for_update()
+                .first()
+                .await?
+            {
+                let old_id = prev_row.workflow_run_id.clone();
+                update!(prev_row {
+                    collection: tx_saved.collection.clone(),
+                    schedule_nonce: tx_nonce.clone(),
+                    workflow_run_id: Some(run_id_str.clone()),
+                    scheduled_at: scheduled_ts,
+                    created_by: Some(tx_user.id),
+                })
+                .await?;
+                old_id
+            } else {
+                // Run insert inside a savepoint so a PostgreSQL concurrent-insert unique
+                // violation on `(entry_id, site)` rolls back only the savepoint
+                // (preventing SQLSTATE 25P02) and converges via locked update.
+                let insert_result = {
+                    let mut savepoint = tx.begin().await?;
+                    let res = savepoint
+                        .scope(async |_sp| {
+                            create!(EntrySchedule {
+                                entry_id: tx_saved.id.clone(),
+                                collection: tx_saved.collection.clone(),
+                                site: tx_saved.site.clone(),
+                                schedule_nonce: tx_nonce.clone(),
+                                workflow_run_id: Some(run_id_str.clone()),
+                                scheduled_at: scheduled_ts,
+                                created_by: Some(tx_user.id),
+                            })
+                            .await
+                        })
+                        .await;
+                    match res {
+                        Ok(_) => {
+                            savepoint.commit().await?;
+                            Ok(())
+                        }
+                        Err(err) => {
+                            savepoint.rollback().await?;
+                            Err(err)
+                        }
+                    }
+                };
+
+                match insert_result {
+                    Ok(()) => None,
+                    Err(err) => {
+                        if !db::is_unique_violation(&err) {
+                            return Err(err);
+                        }
+                        if let Some(mut prev_row) = EntrySchedule::query()
+                            .filter(EntrySchedule::entry_id.eq(&tx_saved.id))
+                            .filter(EntrySchedule::site.eq(&tx_saved.site))
+                            .lock_for_update()
+                            .first()
+                            .await?
+                        {
+                            let old_id = prev_row.workflow_run_id.clone();
+                            update!(prev_row {
+                                collection: tx_saved.collection.clone(),
+                                schedule_nonce: tx_nonce.clone(),
+                                workflow_run_id: Some(run_id_str.clone()),
+                                scheduled_at: scheduled_ts,
+                                created_by: Some(tx_user.id),
+                            })
+                            .await?;
+                            old_id
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                }
+            };
+
+            let cancelled_reviews =
+                cancel_open_reviews_in_tx(&tx_saved.id, &tx_saved.site).await?;
+
+            let post = SchedulePostCommit {
+                state: tx_state,
+                user: tx_user,
+                saved: tx_saved,
+                saved_rel: tx_saved_rel,
+                title: tx_title,
+                action_msg: tx_action_msg,
+                before_hash: tx_before_hash,
+                was_reschedule,
+                previous_run_id,
+                cancelled_reviews,
+            };
+            Ok((run_id_str, post))
         },
-        Some(saved_rel.clone()),
-        Some(action_msg.clone()),
-        Some(before_hash),
-        Some(saved.content_hash.clone()),
+        move |post| async move {
+            committed_for_post.store(true, Ordering::SeqCst);
+            // Best-effort revision, autosave cleanup, and audit writes run post-commit so a
+            // secondary-table error can never abort the primary PostgreSQL transaction (`25P02`).
+            record_entry_revision_best_effort(
+                &post.state,
+                &post.saved,
+                Some(post.user.id),
+                Some(post.action_msg.clone()),
+            )
+            .await;
+            let _ = delete_user_autosave(&post.saved.id, post.user.id).await;
+            record_cp_audit(
+                &post.user,
+                if post.was_reschedule {
+                    "cp.entries.reschedule"
+                } else {
+                    "cp.entries.schedule"
+                },
+                Some(post.saved_rel.clone()),
+                Some(post.action_msg),
+                Some(post.before_hash),
+                Some(post.saved.content_hash.clone()),
+            )
+            .await;
+
+            if let Err(err) =
+                WorkflowController::cancel_by_id_str(post.previous_run_id.as_deref(), "rescheduled")
+                    .await
+            {
+                tracing::warn!(
+                    target: "stoke::workflows",
+                    entry_id = %post.saved.id,
+                    error = %err,
+                    "best-effort cancel of previous ScheduledPublishWorkflow failed (nonce already rotated)"
+                );
+            }
+            finalize_cancelled_reviews_post_commit(post.cancelled_reviews, "scheduled").await;
+            post.state
+                .auto_commit_if_enabled(
+                    &[post.saved_rel],
+                    &post.saved.collection,
+                    if post.was_reschedule {
+                        "reschedule"
+                    } else {
+                        "schedule"
+                    },
+                    &post.saved.slug,
+                    &stoke_git::GitAuthor::new(&post.user.name, &post.user.email),
+                )
+                .await;
+            broadcast_entry_saved(&post.saved, &post.title).await;
+        },
     )
-    .await;
-    state
-        .auto_commit_if_enabled(
-            &[saved_rel],
-            &saved.collection,
-            if was_reschedule { "reschedule" } else { "schedule" },
-            &saved.slug,
-            &stoke_git::GitAuthor::new(&user.name, &user.email),
-        )
-        .await;
-    broadcast_entry_saved(&saved, &title).await;
+    .await
+    {
+        Ok(id) => id,
+        Err(err) => {
+            if !tx_committed.load(Ordering::SeqCst) {
+                restore_entry_after_tx_failure(
+                    &state,
+                    &existing,
+                    &saved.content_hash,
+                    "schedule_entry",
+                )
+                .await;
+            }
+            return Err(err);
+        }
+    };
 
     if wants_json_api(&request) {
         return Ok(json_no_store(
@@ -1025,6 +1444,7 @@ pub async fn revert_to_draft(
     };
 
     let input = build_transition_upsert(
+        &graph,
         &existing,
         &payload.entry_fields,
         EntryStatus::Draft,
@@ -1248,6 +1668,7 @@ pub async fn submit_for_review(
     };
 
     let input = build_transition_upsert(
+        &graph,
         &existing,
         &payload.entry_fields,
         EntryStatus::InReview,
@@ -1285,85 +1706,162 @@ pub async fn submit_for_review(
         }
     };
 
-    // Cancel any active schedule or prior open review so at most one active review exists per entry.
-    let _ = cancel_active_schedule_for_entry(&saved.id, &saved.site, "submitted_for_review").await;
-    let _ = cancel_open_reviews_for_entry(&saved.id, &saved.site, "superseded").await;
-
-    // Capture the latest prior revision ID as baseline for reviewer diff comparisons.
-    let prior_rev_id = Revision::query()
-        .filter(Revision::entry_id.eq(&saved.id))
-        .filter(Revision::collection.eq(&saved.collection))
-        .filter(Revision::site.eq(&saved.site))
-        .get()
-        .await
-        .ok()
-        .and_then(|mut list| {
-            list.sort_by_key(|r| r.id);
-            list.last().map(|r| r.id)
-        });
-
-    let mut review_row = create!(EditorialReview {
-        entry_id: saved.id.clone(),
-        collection: saved.collection.clone(),
-        site: saved.site.clone(),
-        status: "in_review",
-        author_id: Some(user.id),
-        reviewer_id: assigned_reviewer.as_ref().map(|r| r.id),
-        notes: note.clone(),
-        base_etag: Some(before_hash.clone()),
-        base_revision_id: prior_rev_id,
-    })
-    .await?;
-
-    // Start durable `EditorialApprovalWorkflow` claiming its typed resume token atomically
-    // at start time (`R5.1 §2.3`) so immediate approvals buffer safely in `workflow_resumes`.
-    let token = review_token::<ReviewDecision>(review_row.id);
-    let started = EditorialApprovalWorkflow {
-        review_id: review_row.id,
-        entry_id: saved.id.clone(),
-        collection: saved.collection.clone(),
-        site: saved.site.clone(),
-    }
-    .start()
-    .unique(format!("stoke.review.{}", review_row.id))
-    .claim(token)
-    .attribute("entry_id", &saved.id)
-    .await?;
-    let run_id_str = started.id().to_string();
-
-    update!(review_row {
-        workflow_run_id: Some(run_id_str.clone()),
-    })
-    .await?;
-
     let title = entry_display_title(&saved);
     let message = match assigned_reviewer.as_ref() {
         Some(reviewer) => format!("Submitted \"{title}\" to {} for review.", reviewer.name),
         None => format!("Submitted \"{title}\" for editorial review."),
     };
+    let assigned_reviewer_id = assigned_reviewer.as_ref().map(|r| r.id);
 
-    record_entry_revision_best_effort(&state, &saved, Some(user.id), Some(message.clone())).await;
-    let _ = delete_user_autosave(&saved.id, user.id).await;
-    record_cp_audit(
-        &user,
-        "cp.entries.submit_review",
-        Some(saved.source_path.to_string_lossy().replace('\\', "/")),
-        Some(message.clone()),
-        Some(before_hash),
-        Some(saved.content_hash.clone()),
-    )
-    .await;
+    struct SubmitReviewPostCommit {
+        state: AppState,
+        user: User,
+        saved: Arc<stoke_core::models::Entry>,
+        title: String,
+        message: String,
+        before_hash: String,
+        review_id: i64,
+        reviewer_id: Option<i64>,
+        superseded_schedule_run_id: Option<String>,
+        cancelled_reviews: Vec<CancelledReviewNotice>,
+    }
 
-    broadcast_review_updated(
-        review_row.id,
-        &saved.id,
-        &saved.collection,
-        &saved.site,
-        "in_review",
-        review_row.reviewer_id,
+    let tx_state = (*state).clone();
+    let tx_saved = saved.clone();
+    let tx_user = user.clone();
+    let tx_title = title.clone();
+    let tx_message = message.clone();
+    let tx_note = note.clone();
+    let tx_before_hash = before_hash.clone();
+    let tx_committed = Arc::new(AtomicBool::new(false));
+    let committed_for_post = Arc::clone(&tx_committed);
+
+    let (review_row, run_id_str) = match run_observed_transaction(
+        async move |_tx| {
+            // Atomically clear any active schedule and supersede prior open reviews inside the
+            // `BEGIN IMMEDIATE` transaction so at most one active review exists per entry.
+            let superseded_schedule_run_id =
+                delete_active_schedule_in_tx(&tx_saved.id, &tx_saved.site)
+                    .await?
+                    .flatten();
+            let cancelled_reviews =
+                cancel_open_reviews_in_tx(&tx_saved.id, &tx_saved.site).await?;
+
+            // Capture the latest prior revision ID via SQL `ORDER BY id DESC LIMIT 1` without
+            // scanning historical revision YAML snapshots into RAM.
+            let prior_rev_id: Option<i64> = db::table("revisions")
+                .select([Revision::id])
+                .filter(Revision::entry_id.eq(&tx_saved.id))
+                .filter(Revision::collection.eq(&tx_saved.collection))
+                .filter(Revision::site.eq(&tx_saved.site))
+                .order_by(Revision::id.desc())
+                .first::<i64>()
+                .await?;
+
+            let mut review_row = create!(EditorialReview {
+                entry_id: tx_saved.id.clone(),
+                collection: tx_saved.collection.clone(),
+                site: tx_saved.site.clone(),
+                status: "in_review",
+                author_id: Some(tx_user.id),
+                reviewer_id: assigned_reviewer_id,
+                notes: tx_note,
+                base_etag: Some(tx_before_hash.clone()),
+                base_revision_id: prior_rev_id,
+            })
+            .await?;
+
+            // Start durable `EditorialApprovalWorkflow` claiming its typed resume token atomically
+            // at start time (`R5.1 §2.3`); `laravel::workflow` defers creation to after-commit.
+            let token = review_token::<ReviewDecision>(review_row.id);
+            let started = EditorialApprovalWorkflow {
+                review_id: review_row.id,
+                entry_id: tx_saved.id.clone(),
+                collection: tx_saved.collection.clone(),
+                site: tx_saved.site.clone(),
+            }
+            .start()
+            .unique(format!("stoke.review.{}", review_row.id))
+            .claim(token)
+            .attribute("entry_id", &tx_saved.id)
+            .await?;
+            let run_id_str = started.id().to_string();
+
+            update!(review_row {
+                workflow_run_id: Some(run_id_str.clone()),
+            })
+            .await?;
+
+            let post = SubmitReviewPostCommit {
+                state: tx_state,
+                user: tx_user,
+                saved: tx_saved,
+                title: tx_title,
+                message: tx_message,
+                before_hash: tx_before_hash,
+                review_id: review_row.id,
+                reviewer_id: review_row.reviewer_id,
+                superseded_schedule_run_id,
+                cancelled_reviews,
+            };
+            Ok(((review_row, run_id_str), post))
+        },
+        move |post| async move {
+            committed_for_post.store(true, Ordering::SeqCst);
+            // Best-effort revision, autosave cleanup, and audit writes run post-commit so a
+            // secondary-table error can never abort the primary PostgreSQL transaction (`25P02`).
+            record_entry_revision_best_effort(
+                &post.state,
+                &post.saved,
+                Some(post.user.id),
+                Some(post.message.clone()),
+            )
+            .await;
+            let _ = delete_user_autosave(&post.saved.id, post.user.id).await;
+            record_cp_audit(
+                &post.user,
+                "cp.entries.submit_review",
+                Some(post.saved.source_path.to_string_lossy().replace('\\', "/")),
+                Some(post.message),
+                Some(post.before_hash),
+                Some(post.saved.content_hash.clone()),
+            )
+            .await;
+
+            let _ = WorkflowController::cancel_by_id_str(
+                post.superseded_schedule_run_id.as_deref(),
+                "submitted_for_review",
+            )
+            .await;
+            finalize_cancelled_reviews_post_commit(post.cancelled_reviews, "superseded").await;
+            broadcast_review_updated(
+                post.review_id,
+                &post.saved.id,
+                &post.saved.collection,
+                &post.saved.site,
+                "in_review",
+                post.reviewer_id,
+            )
+            .await;
+            broadcast_entry_saved(&post.saved, &post.title).await;
+        },
     )
-    .await;
-    broadcast_entry_saved(&saved, &title).await;
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            if !tx_committed.load(Ordering::SeqCst) {
+                restore_entry_after_tx_failure(
+                    &state,
+                    &existing,
+                    &saved.content_hash,
+                    "submit_for_review",
+                )
+                .await;
+            }
+            return Err(err);
+        }
+    };
 
     if wants_json_api(&request) {
         return Ok(json_no_store(
@@ -1506,17 +2004,7 @@ pub async fn decide_review(
         }
     };
 
-    // Atomic guarded transition prevents duplicate approvals or racing double-clicks.
-    let now_ts = chrono_to_jiff(current_wall_utc()).unwrap_or_else(|_| laravel::now().timestamp());
-    let reviewer_id = user.id;
-    let feedback_ref = feedback.as_deref();
-    let updated_rows = db::query!(
-        "UPDATE editorial_reviews SET status = {next_review_status}, reviewer_id = {reviewer_id}, feedback = {feedback_ref}, decided_at = {now_ts}, updated_at = {now_ts} WHERE id = {review_id} AND status = 'in_review'"
-    )
-    .update()
-    .await?;
-
-    if updated_rows == 0 {
+    if review.status != "in_review" {
         return Ok(json_no_store(
             StatusCode::CONFLICT,
             json!({
@@ -1526,21 +2014,122 @@ pub async fn decide_review(
         ));
     }
 
-    // Resume durable `EditorialApprovalWorkflow` via `src/compat/workflow.rs`.
-    let token = review_token::<ReviewDecision>(review_id);
-    let resumed_workflow = WorkflowController::resume_typed(token, typed_decision.clone()).await?;
+    // Pre-validate the target entry against its Blueprint before claiming `editorial_reviews` on
+    // approval so validation errors return `422` cleanly without leaving the review committed as
+    // `'approved'` while the flat file stays unpublished.
+    if next_review_status == "approved" {
+        let graph = state.content_store.load();
+        if let Some(existing) = graph
+            .entries_by_id
+            .get(&review.entry_id)
+            .filter(|e| e.collection == review.collection && e.site == review.site)
+            && existing.status != EntryStatus::Published
+        {
+            let collection_title = graph
+                .collections
+                .get(&existing.collection)
+                .map_or(existing.collection.as_str(), |c| c.title.as_str());
+            let validate_input = UpsertEntryInput {
+                id: Some(existing.id.clone()),
+                collection: existing.collection.clone(),
+                blueprint: Some(existing.blueprint.clone()),
+                site: Some(existing.site.clone()),
+                origin_id: existing.origin_id.clone(),
+                slug: existing.slug.clone(),
+                status: EntryStatus::Published,
+                published_at: existing.published_at.or_else(|| Some(current_wall_utc())),
+                updated_at: None,
+                updated_by: Some(user.name.clone()),
+                data: existing.data.clone(),
+                body_markdown: existing.body_markdown.clone(),
+                expected_etag: None,
+                coercion_options: CoercionOptions::default(),
+            };
+            match state.content_store.validate_entry_input(&validate_input) {
+                Ok(diagnostics) if !diagnostics.is_empty() => {
+                    let errs = map_store_error_to_field_errors(
+                        &StoreError::ValidationFailed { diagnostics },
+                        collection_title,
+                        &existing.slug,
+                    )
+                    .unwrap_or_else(|| {
+                        vec![FieldError::new(
+                            "data",
+                            "Entry failed blueprint validation.",
+                        )]
+                    });
+                    return Err(to_invalid_input(&errs, None).into());
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    if let Some(errs) =
+                        map_store_error_to_field_errors(&err, collection_title, &existing.slug)
+                    {
+                        return Err(to_invalid_input(&errs, None).into());
+                    }
+                    return Err(std::io::Error::other(err.to_string()).into());
+                }
+            }
+        }
+    }
 
-    // Apply the flat-file state transition idempotently if no synchronous worker has already
-    // completed the workflow run (keeps single-process CP & MCP reviews instantaneous while
-    // allowing async workers to complete idempotently later with zero duplicate revisions).
+    // Atomic guarded transition inside a `BEGIN IMMEDIATE` transaction observed via
+    // `db::observe_transaction` prevents duplicate approvals or racing double-clicks and defers
+    // workflow resume & post-commit disk/cache/broadcast effects strictly until commit.
+    let now_ts = chrono_to_jiff(current_wall_utc()).unwrap_or_else(|_| laravel::now().timestamp());
+    let reviewer_id = user.id;
+    let feedback_for_tx = feedback.clone();
+    let decision_for_tx = typed_decision.clone();
+
+    let (claimed_resumed, tx_outcome) = execute_observed_transaction(async move |_tx| {
+        let feedback_ref = feedback_for_tx.as_deref();
+        let updated_rows = db::query!(
+            "UPDATE editorial_reviews SET status = {next_review_status}, reviewer_id = {reviewer_id}, feedback = {feedback_ref}, decided_at = {now_ts}, updated_at = {now_ts} WHERE id = {review_id} AND status = 'in_review'"
+        )
+        .update()
+        .await?;
+
+        if updated_rows == 0 {
+            return Ok(None);
+        }
+
+        // Resume durable `EditorialApprovalWorkflow` via `src/compat/workflow.rs`
+        // (automatically deferred to after-commit by `laravel::workflow`).
+        let token = review_token::<ReviewDecision>(review_id);
+        let resumed_workflow = WorkflowController::resume_typed(token, decision_for_tx).await?;
+        Ok(Some(resumed_workflow))
+    })
+    .await?;
+
+    let committed = tx_outcome == Some(db::TransactionOutcome::Committed);
+
+    let Some(resumed_workflow) = claimed_resumed else {
+        return Ok(json_no_store(
+            StatusCode::CONFLICT,
+            json!({
+                "error": "review_already_decided",
+                "message": "This review has already been decided.",
+            }),
+        ));
+    };
+
+    // Apply the flat-file state transition, cache invalidations, and Reverb broadcasts strictly
+    // after `TransactionOutcome::Committed` if a synchronous worker hasn't already completed it.
     let workflow_completed = WorkflowController::status_by_id_str(review.workflow_run_id.as_deref())
         .await
         .ok()
         .flatten()
         == Some(WorkflowRunStatus::Completed);
 
-    let outcome = if !resumed_workflow || !workflow_completed {
-        Some(apply_review_decision_idempotent(&state, review_id, Some(typed_decision)).await?)
+    let outcome = if committed && (!resumed_workflow || !workflow_completed) {
+        Some(
+            Box::pin(apply_review_decision_idempotent(
+                &state,
+                review_id,
+                Some(typed_decision),
+            ))
+            .await?,
+        )
     } else {
         None
     };
@@ -1588,6 +2177,214 @@ pub async fn decide_review(
         review.collection, review.entry_id
     ))
     .into_response())
+}
+
+/// Global permissions authorizing retry of any failed workflow run.
+pub const WORKFLOW_RETRY_GLOBAL_PERMISSIONS: &[&str] =
+    &["workflows.manage", "settings.manage", "reviews.manage"];
+
+async fn resolve_workflow_run_collection(
+    state: &AppState,
+    run_info: &laravel::workflow::RunInfo,
+    run_id_str: &str,
+) -> Option<String> {
+    if let Some(entry_id) = run_info.attributes().get("entry_id")
+        && let Some(entry) = state.content_store.load().entries_by_id.get(entry_id)
+    {
+        return Some(entry.collection.clone());
+    }
+
+    if let Ok(Some(schedule)) = EntrySchedule::query()
+        .filter(EntrySchedule::workflow_run_id.eq(run_id_str))
+        .first()
+        .await
+    {
+        return Some(schedule.collection);
+    }
+
+    if let Ok(Some(review)) = EditorialReview::query()
+        .filter(EditorialReview::workflow_run_id.eq(run_id_str))
+        .first()
+        .await
+    {
+        return Some(review.collection);
+    }
+
+    None
+}
+
+/// `POST /cp/workflows/{run_id}/retry` — Requeue a failed durable workflow run (`workflow::retry`).
+///
+/// Enforces fail-closed RBAC (global `workflows.manage` / `settings.manage` / `reviews.manage`, or
+/// collection-scoped `entries.publish` for entry workflows), returns `404` for missing/malformed
+/// run IDs, `409 Conflict` if the run is not in `Failed` status or has been purged, and records
+/// an `AuditLog` entry upon requeue.
+pub async fn retry_run(
+    Params(raw_run_id): Params<String>,
+    Authenticated(user): Authenticated<User>,
+    state: Inject<AppState>,
+    inertia: Inertia,
+    request: Request,
+) -> laravel::Result<Response> {
+    let cp_prefix = state
+        .content_store
+        .config()
+        .brand
+        .cp_prefix
+        .trim_end_matches('/')
+        .to_owned();
+    let roles = load_user_roles(&user).await;
+    let has_global_access =
+        roles_allow_any(&user, &roles, WORKFLOW_RETRY_GLOBAL_PERMISSIONS, None);
+
+    // Fail closed before inspecting workflow store so unprivileged users cannot enumerate run IDs.
+    if !has_global_access {
+        let graph = state.content_store.load();
+        let has_any_collection_publish = graph.collections.keys().any(|handle| {
+            roles_allow_permission(&user, &roles, "entries.publish", Some(handle))
+        });
+        if !has_any_collection_publish {
+            return Ok(forbidden_response(
+                &user,
+                &request,
+                &cp_prefix,
+                "workflows.manage",
+                None,
+                "Workflows",
+                "retry failed workflow runs",
+                Some("ai-inbox"),
+            )
+            .await);
+        }
+    }
+
+    let trimmed = raw_run_id.trim();
+    let parsed_run_id = trimmed.parse::<RunId>().ok();
+    let run_info_opt = match parsed_run_id {
+        Some(run_id) => WorkflowController::find(run_id).await?,
+        None => None,
+    };
+
+    // For callers without global workflow permissions, return a uniform `403 Forbidden` without
+    // disclosing the unauthorized collection handle or distinguishing missing vs other-collection
+    // run IDs (`404` vs `403` existence oracle).
+    if !has_global_access {
+        let authorized_run = match (parsed_run_id, run_info_opt.as_ref()) {
+            (Some(run_id), Some(run_info)) => {
+                let run_id_str = run_id.to_string();
+                resolve_workflow_run_collection(&state, run_info, &run_id_str)
+                    .await
+                    .as_deref()
+                    .is_some_and(|collection| {
+                        roles_allow_permission(&user, &roles, "entries.publish", Some(collection))
+                    })
+            }
+            _ => false,
+        };
+        if !authorized_run {
+            return Ok(forbidden_response(
+                &user,
+                &request,
+                &cp_prefix,
+                "workflows.manage",
+                None,
+                "Workflows",
+                "retry this workflow run",
+                Some("ai-inbox"),
+            )
+            .await);
+        }
+    }
+
+    let Some(run_id) = parsed_run_id else {
+        return Ok(not_found_response(
+            &request,
+            &format!("Workflow run '{trimmed}' not found."),
+        ));
+    };
+
+    let Some(run_info) = run_info_opt else {
+        return Ok(not_found_response(
+            &request,
+            &format!("Workflow run '{run_id}' not found."),
+        ));
+    };
+
+    let run_id_str = run_id.to_string();
+
+    let current_status = WorkflowRunStatus::from(run_info.status());
+    if current_status != WorkflowRunStatus::Failed || run_info.purged() {
+        let message = if run_info.purged() {
+            "This workflow run's payload was purged and cannot be retried."
+        } else {
+            "Only failed workflow runs can be retried."
+        };
+        return Ok(json_no_store(
+            StatusCode::CONFLICT,
+            json!({
+                "ok": false,
+                "error": "workflow_not_retryable",
+                "runId": run_id_str,
+                "workflow": run_info.workflow(),
+                "status": current_status.as_str(),
+                "purged": run_info.purged(),
+                "message": message,
+            }),
+        ));
+    }
+
+    let retried = WorkflowController::retry(run_id).await?;
+    if !retried {
+        return Ok(json_no_store(
+            StatusCode::CONFLICT,
+            json!({
+                "ok": false,
+                "error": "workflow_not_retryable",
+                "runId": run_id_str,
+                "workflow": run_info.workflow(),
+                "status": current_status.as_str(),
+                "purged": run_info.purged(),
+                "message": "This workflow run can no longer be retried.",
+            }),
+        ));
+    }
+
+    let next_status = WorkflowController::status(run_id)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(WorkflowRunStatus::Pending);
+
+    record_cp_audit(
+        &user,
+        "cp.workflows.retry",
+        Some(format!("workflow:{run_id_str}")),
+        Some(format!(
+            "Retried failed workflow '{}' ({run_id_str})",
+            run_info.workflow()
+        )),
+        None,
+        None,
+    )
+    .await;
+
+    let message = format!("Requeued failed workflow run {run_id_str}.");
+    if wants_json_api(&request) {
+        return Ok(json_no_store(
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "runId": run_id_str,
+                "workflow": run_info.workflow(),
+                "previousStatus": current_status.as_str(),
+                "status": next_status.as_str(),
+                "message": message,
+            }),
+        ));
+    }
+
+    inertia.flash("success", message);
+    Ok(Redirect::back().into_response())
 }
 
 /// Ensures active schedules and open reviews are cleaned up when an entry is deleted.

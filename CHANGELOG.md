@@ -8,6 +8,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+---
+
+## [0.2.0] — 2026-12-21
+
+Major feature and framework release upgrading Stoke CMS to `laravel-rust v0.4.0` (zero `sqlx`, bundled `rusqlite 0.43`, `aws-lc-rs`), shipping Public Frontend Kickstart (`stoke dev` + Vite+ / Tailwind v4), Visual Click-to-Edit Live Preview overlays, Control Panel hot-path query optimizations, Precognition & CSRF recovery, durable queued webhooks, S3 multi-disk storage, and interactive/isolated CLI operations.
+
 ### Added
 
 - **Public Frontend Kickstart (Vite+ & Tailwind CSS v4):**
@@ -26,6 +32,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
+- **Framework Upgrade (`laravel-rust v0.1.5` → `v0.4.0`):**
+  - Upgraded `laravel-rust` to `v0.4.0` (`inertia-laravel-rust v0.1.2`, native `rusqlite`/`tokio-postgres` DB drivers, SQLite `BEGIN IMMEDIATE` writable transactions), aligned `rustls` to `aws_lc_rs` + `prefer-post-quantum`, and upgraded `ulid` to `3` (`Ulid::generate()`).
+  - Migrated module-level `laravel::db::migrations!`, `Transaction`, `Connection`, `SqliteOptions`, `RequestGuard::user(&mut Request)`, removed redundant manual `sqlx` impls on `TokenHash` (covered by `#[derive(laravel::Newtype)]`), and added idempotent forward-only migration `2026_12_20_000011_add_jobs_queue_id_index` for deployments upgraded from `v0.1.5`.
+  - Adopted `v0.3+` CSRF `403 Forbidden` + `X-CSRF-Error: token-mismatch` (`TokenMismatch`) with an Inertia `errors.render` handler that redirects expired `X-Inertia: true` CP visits back (`303 See Other`, ignoring cross-origin `Referer`) with a session-expired flash while keeping JSON/AJAX & `/broadcasting/auth` rejections on `403`.
+  - Preserved `Router::fallback(public::resolve)` (`GET`/`HEAD`-only in `v0.3+`, keeping `public/` static file serving ahead of public SSR) and verified automatic JSON `404`/`405` on `/api/*`.
+  - Refreshed `docs/LARAVEL_RUST_COMPAT.md`, `docs/DEPLOYMENT.md` (`SERVER_IDLE_TIMEOUT=75`, `STOKE_TRUSTED_PROXIES`, `queue:work --queue=default,webhooks`, `schedule:run`, remember-me & `queue:clear --force` rollout notes, `aws-lc-rs`/`cmake` build prerequisites), `docs/QUICKSTART.md`, `docs/BENCHMARKS.md` (updated 2,050-entry Criterion & `zero_to_site` baselines), `README.md`, `AGENTS.md`, and embedded Agent Skills.
+  - Migrated `crates/stoke-core/src/search/sqlite_fts5.rs` from `sqlx` to bundled `rusqlite 0.43` (`prepare_cached`, async mutex gating before `spawn_blocking`, `BEGIN IMMEDIATE` transactions, atomic `hydrate_and_spawn_sync_listener`), removing `sqlx` completely from the workspace and `Cargo.lock`, adopted `#[derive(laravel::Enum)]` on operational enums (`WorkflowRunStatus`, `ScheduledPublishOutcome`, `EditorialApprovalOutcome`, `FrontendPm`), and added `cmake` alongside `nasm` in `Dockerfile`'s `rust-builder` stage for `aws-lc-rs`.
+- **Control Panel Hot-Path Performance, Transactions & Workflow Recovery (`R7.1` Wave 2):**
+  - Eliminated O(N) full-table scans and N+1 queries across `cp/ai_inbox.rs`, `cp/revisions.rs`, `cp/settings.rs` (also fixing `activeTokenCount` to exclude revoked/expired tokens), `cp/workflows.rs`, `cp/git.rs`, and `cp/sites.rs` (including PostgreSQL-safe boolean bindings and batched locale counts).
+  - Replaced per-request asset directory scans in `cp/shared.rs` with an epoch-guarded cached counter (`AppState::assets_count_cached`) and moved `ProjectValidator::validate_all` on `GET /cp` into `inertia::defer` + `tokio::task::spawn_blocking`.
+  - Wrapped first-run `store_setup` and multi-step editorial/AI-inbox state transitions in explicit `BEGIN IMMEDIATE` / `LOCK TABLE` observed transactions (`db::observe_transaction`) so post-commit broadcasts and cache invalidations fire strictly after commit.
+  - Added `WorkflowController::list_runs(...)` (`workflow::runs()`), `WorkflowController::retry(...)` (`workflow::retry(RunId)`), and RBAC-guarded `POST /cp/workflows/{run_id}/retry` recovery endpoint.
+- **Security, Auth Audit, Distributed MCP Throttling, Reverb Hardening & Unified JSON Errors (`R7.1` Wave 3):**
+  - Wired `laravel::auth::events` (`LoggedIn`, `LoginFailed`, `LoginThrottled`, `LoggedOut`, `CurrentDeviceLoggedOut`, `Registered`) to `AuditLog`, switched `POST /cp/logout` to `logout_current_device()` by default (with `all_devices=1` revoking remember tokens and other database sessions), and added configurable `auth.remember_days` / `STOKE_AUTH_REMEMBER_DAYS` (default `30` days).
+  - Replaced process-local MCP rate limiting with shared-store `laravel::rate_limit` (`mcp:token:{id}`), added fail-closed `ReverbHardeningMiddleware` via `.with_reverb(...)` (strict RFC 6454 `Origin` validation ignoring bare `*`, per-IP `Throttle::by`, and baseline security headers), added multi-site `TrustHosts` wiring and fail-closed opt-in `STOKE_TRUSTED_PROXIES`, and hardened `Origin`/`Host` authority parsing against `http::uri::Authority` bracket-spoofing and invalid-port quirks.
+  - Unified `/mcp`, `/api/*`, and CP JSON error envelopes via `JsonErrorEnvelope` + `errors.respond` (`Response::error()`, `errors::public_message()`, zero internal `err.to_string()` leaks when `APP_DEBUG=false`, and `errors.capture_backtraces(true)` server-side frame logging).
+- **Durable Unique Webhooks, S3 Multi-Disk Storage, Scheduled Pruning & Interactive CLI (`R7.1` Wave 4):**
+  - Activated durable queued webhooks on `queue = "webhooks"` (`DeliverWebhookJob` + unique coalesced `DeliverDeployWebhookJob` with `coalesce_seconds`, trailing-edge dirty re-dispatch, multi-address DNS pinning, expanded IPv6 SSRF blocking, URL redaction, and `2026_12_20_000012_create_webhook_deliveries` telemetry via `JobProcessed`).
+  - Wired `LaravelStorageDisk` / `StokeDiskMediaAdapter` into `AppState` for `driver: s3` disks (mapping `prefix`, `path_style`, `connect_timeout_ms`, `timeout_ms`, and `AWS_*` env fallbacks with spawned-task `Context` fallback for MCP), replaced direct local filesystem calls in `cp/assets.rs`, and bound `LimitUploads` dynamically to `config.media.max_upload_bytes`.
+  - Added isolated CLI locking (`#[command(isolated)]`) to `stoke build --static`, `stoke skills:sync`, `stoke search:reindex`, and daily scheduled `stoke maintenance:prune` (`with_schedule` + `chunk_by_id` + `STOKE_PRUNE_*_DAYS`), plus interactive `console.secret`/`console.search` prompts on `user:create`/`token:create` and new `stoke user:role`, `stoke token:revoke`, `stoke search:reindex`, and `stoke maintenance:prune` commands.
+- **Control Panel Live UX: Precognition, CSRF Recovery & Live `Entries/Index` (`R7.1` Wave 5):**
+  - Enabled Laravel Precognition (`.precognitive()`) across `/cp/setup`, `/cp/settings`, `/cp/settings/tokens`, `/cp/assets/folders`, `/cp/blueprints`, `/cp/api/taxonomies/{handle}/terms`, and `/cp/collections/{handle}` create/update routes with blur validation in `Auth/Setup` and `Entries/Edit`.
+  - Added `GET /cp/csrf` refresh endpoint, centralized `cpFetch` single-flight `X-CSRF-Error: token-mismatch` recovery, Inertia `httpException` interception, `LivePreviewPane` session/CSRF expiry handling, `useFlashToasts` deduplication, and `live_on_private::<EntrySaved>` real-time collection updates on `Entries/Index` plus `INERTIA_DEVTOOLS_ENABLED=true` documentation.
 - **Control Panel Asset Isolation (`/vendor/stoke-cp/`):**
   - Moved Control Panel Vite output and HMR hot file to `public/vendor/stoke-cp/` (URL prefix `/vendor/stoke-cp/`, hot file `public/vendor/stoke-cp/hot`) across `vite.config.ts`, `build.rs`, `src/embedded_cp.rs` (with mtime-cached on-disk manifest reads), `HandleInertiaRequests`, `StokeSecurityHeaders`, `Dockerfile`, and CI/release workflows so site developers completely own `public/build/` and `public/hot`.
 - **Validation, Live Preview & Static Export:**
@@ -40,6 +69,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Fixed `HtmlLinkSink` (`crates/stoke-templates/src/links.rs`) where duplicated tag arms inside the `<img>` attribute match could enter `Rawtext`/`Rcdata` mode on `<img style="..." title="...">` and skip validating the rest of the page.
 - Hardened `STOKE_CP_PREFIX` / `STOKE_MCP_HTTP_PATH` env resolution, `stdio` MCP workspace SQLite DB resolution, on-disk ETag verification, and CP Markdown body editing.
 - Hardened Click-to-Edit Live Preview overlays and root-tag parser: split iframe `load` vs. `Idiomorph` morph revisions to avoid listener teardown/cursor flicker on keystrokes, keyed pill width measurement by target to prevent right-edge clamping glitches, routed sidebar-placed block jumps into `Details` with post-mount cross-tab auto-expand, guarded `Details` `Esc` dismissal against nested modals/alertdialogs, added clipboard `execCommand` fallback with honest failure toasts, prevented unintended clicks on unannotated preview links while Click-to-Edit is ON, upgraded `find_tag_end` for unquoted HTML5 attributes ending in `/`, and suppressed unresolvable `_stoke_field` handles on nested sub-blocks.
+- Hardened pre-release security, durability, storage, CLI, and Control Panel UX: replaced `http::uri::Authority` parsing with strict RFC 6454/9110 authority validation across `/mcp` and Reverb, wired multi-site `TrustHosts` and opt-in `STOKE_TRUSTED_PROXIES`, fixed IPv6 `/mcp` hosts and CP JSON error envelopes (`403 TokenMismatch`, `413`, `405`), unified unassigned MCP draft review RBAC and explicit Blueprint validation on entry updates/transitions, eliminated `ScheduledPublishWorkflow` and `ai_inbox::reject_review` disk-before-SQL split-brain windows, added spawned-task S3 `Context` fallback for MCP and sidecar-free asset counting, hardened webhook trailing-edge coalescing/DNS pinning/IPv6 SSRF/conflict-safe telemetry, guarded `search:reindex --path` isolation and `user:role --no-super` last-super-admin protection, updated `docker-compose.yml` Reverb mounts and worker profile, and resolved frontend CSRF dedupe, abort/`401` expiry, `useFlashToasts`, Precognition cancellation, and custom `STOKE_CP_PREFIX` edge cases.
 
 ---
 

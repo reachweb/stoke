@@ -9,9 +9,9 @@ The Control Panel (`/cp/*`) is a React 19 + TypeScript + Tailwind CSS v4 + `shad
 
 ## Strict Route & Middleware Isolation
 
-- **Control Panel (`/cp/*`):** Mounted inside `routing.web(...)` with session, CSRF (`PreventRequestForgery`), auth/RBAC middleware, and `inertia::Middleware`.
+- **Control Panel (`/cp/*`):** Mounted inside `routing.web(...)` with session, CSRF (`PreventRequestForgery`, returning `403` + `X-CSRF-Error: token-mismatch`, or `303` redirect-back + flash on `X-Inertia: true` CP visits), auth/RBAC middleware, and `inertia::Middleware`.
 - **Stateless routes (public delivery, `/img/*`, `/sitemap.xml`, `/robots.txt`, `/rss/*`, `/api/v1/content/*`, `/mcp`):** Mounted inside `routing.routes(...)` with **zero** session, CSRF, or Inertia overhead.
-- **Routing syntax (`laravel-rust v0.1.5`):** Use `{*path}` for catch-all wildcards; path params must terminate their segment; `Router` has no `nest_service` (use `route.on(&[Method::GET, Method::POST, Method::DELETE], path, handler)`).
+- **Routing syntax (`laravel-rust v0.4.0`):** Use `{*path}` for catch-all wildcards; path params must terminate their segment; `Router` has no `nest_service` (use `route.on(&[Method::GET, Method::POST, Method::DELETE], path, handler)`); keep `.fallback(public::resolve)` (`GET`/`HEAD`-only in `v0.3+`, preserving `public/` static file serving).
 
 ## Three-Layer Design Token Architecture (`resources/css/app.css`)
 
@@ -24,14 +24,14 @@ Stoke follows the **"Quiet Studio" (Ink and Coral)** visual system: cool Graphit
 
 **Token rule:** Never hardcode hex/RGB colors inside `resources/js/` React components. Always reference semantic Tailwind classes backed by Layer 2/3 tokens. Never use coral for buttons, small text, badges, neutral notices, or focus outlines.
 
-## Mandatory `src/compat/` Adapters (`laravel-rust v0.1.5`)
+## Mandatory `src/compat/` Adapters (`laravel-rust v0.4.0`)
 
-Isolate CP handlers and services from `0.1.x` beta framework churn by routing through `src/compat/`:
+Isolate CP handlers and services from `0.x` beta framework churn by routing through `src/compat/`:
 
 | Adapter | Purpose & Key Symbols |
 | :--- | :--- |
 | `src/compat/inertia.rs` | `FieldError`, `normalize_field_path` (converts `data.blocks[1].cta_url` -> `data.blocks.1.cta_url` for Inertia error bags), page rendering, `defer`, and Reverb live props (`live_on_private`, `live_on_event`). |
-| `src/compat/workflow.rs` | `WorkflowRunStatus`, nanosecond-exact `chrono_to_jiff` / `jiff_to_chrono` (`chrono::DateTime<Utc>` <-> `laravel::time::Timestamp`), `review_token`, and `WorkflowController`. |
+| `src/compat/workflow.rs` | `WorkflowRunStatus` (`#[derive(laravel::Enum)]`), nanosecond-exact `chrono_to_jiff` / `jiff_to_chrono`, `review_token`, and `WorkflowController` (`WorkflowController::find`, `WorkflowController::list_runs`, `WorkflowController::resume`, `WorkflowController::cancel`, `WorkflowController::retry`). |
 | `src/compat/storage.rs` | `StokeDisk` async trait, `LaravelStorageDisk` (uses `get_with_limit`, bypassing `Disk::get()`'s 8 MiB cap), and `LocalFsDisk` (context-free for `stoke-media` & `stoke mcp`). |
 
 ### Critical Inertia & Context Invariants
@@ -45,16 +45,22 @@ Isolate CP handlers and services from `0.1.x` beta framework churn by routing th
 | Channel | Type | Purpose / Event |
 | :--- | :--- | :--- |
 | `cp.ai.inbox` | Private | Broadcasts `McpActionLogged` (event name `mcp.action.logged`, `immediately`) whenever an MCP tool or resource call completes, powering `.live()` AI/MCP Inbox props. |
+| `cp.collection.{handle}` | Private | Broadcasts `EntrySaved` (`entry.saved`) whenever an entry is created, updated, or deleted, powering `live_on_private::<EntrySaved>` real-time collection tables on `Entries/Index`. |
 | `cp.preview.{token}` | Private | Pushes instant split-screen Live Preview HTML/reload notifications from editor drafts without writing to disk. |
 | `cp.entry.{collection}.{id}` | Presence | Tracks active editors and soft-lock indicators on open entries. |
 
-Authorize private and presence channels in `src/routes/channels.rs` checking authenticated CP user permissions before returning `true`.
+Authorize private and presence channels in `src/routes/channels.rs` checking authenticated CP user permissions before returning `true`. All Reverb upgrades (`/app/{key}`) and `/apps/*` API endpoints are additionally guarded by `ReverbHardeningMiddleware` (`.with_reverb(...)`), enforcing strict RFC 6454 `Origin` checks and per-IP `Throttle::by`.
+
+## Precognition & CSRF Recovery
+
+- Mutating CP forms (`/cp/setup`, `/cp/settings`, `/cp/settings/tokens`, `/cp/assets/folders`, `/cp/blueprints`, `/cp/api/taxonomies/{handle}/terms`, `/cp/collections/{handle}` store/update) support Laravel Precognition (`.precognitive()`), executing validation inside `FromRequest` extractors with zero disk/DB/broadcast side effects.
+- Frontend fetch helpers (`resources/js/lib/csrf.ts` `cpFetch`, `resources/js/lib/precognition.ts`) handle `403` + `X-CSRF-Error: token-mismatch` via single-flight `GET {cpPrefix}/csrf` refresh and graceful retry without clearing unsaved editor state.
 
 ## Durable Editorial Workflows
 
 - Persist editorial approval state (`in_review`, `approved`, `rejected`, `notes`, `author_id`) in the SQL `editorial_reviews` table (never in flat-file frontmatter).
 - Use `src/compat/workflow.rs` (`chrono_to_jiff`) whenever passing scheduled `published_at` timestamps into `#[workflow]` `run.sleep_until(...)` or `#[model]` columns.
-- Keep workflow steps idempotent: approval endpoints update `editorial_reviews` in SQL and resume or advance workflow runs through `WorkflowController`.
+- Keep workflow steps idempotent: approval endpoints update `editorial_reviews` in SQL and resume or advance workflow runs through `WorkflowController`; failed runs can be retried via `POST /cp/workflows/{run_id}/retry` (`WorkflowController::retry`).
 
 ## Custom CP Fieldtype & Form Binding Pattern
 

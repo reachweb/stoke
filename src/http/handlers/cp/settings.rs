@@ -16,13 +16,16 @@ use std::time::Instant;
 
 use chrono::Utc;
 use laravel::auth::Authenticated;
+use laravel::axum::body::Body;
+use laravel::axum::extract::FromRequest;
+use laravel::axum::response::Response as AxumResponse;
 use laravel::container::Inject;
 use laravel::http::{IntoResponse, Redirect, Request, Response, StatusCode};
 use laravel::inertia::{Inertia, props};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use stoke_core::codec::frontmatter_serializer_options;
-use stoke_core::config::{ConfigError, SiteConfig};
+use stoke_core::config::{ConfigError, SiteConfig, StokeConfig};
 use stoke_core::fs::{SafePath, atomic_write_string};
 use stoke_core::search::SearchIndex;
 use stoke_templates::{FilesystemAssetChecker, ProjectValidator};
@@ -32,6 +35,9 @@ use crate::http::handlers::cp::entries::{
     color_presets_from_config, json_no_store, read_json_payload, record_cp_audit, wants_json_api,
 };
 use crate::http::handlers::cp::shared::{extract_site_domain, initials_for_name};
+use crate::http::precognition::{
+    error_to_axum_response, precognitive_rejection_for_errors, response_to_axum,
+};
 use crate::models::{McpToken, Role, User};
 use crate::state::AppState;
 
@@ -119,15 +125,134 @@ struct UpdateSiteInput {
     fallback_site: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct UpdateSettingsPayload {
-    #[serde(default)]
+    #[serde(default, alias = "brand_name")]
     brand_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "accent_hex")]
     accent_hex: Option<String>,
     #[serde(default)]
     sites: Option<Vec<UpdateSiteInput>>,
+}
+
+/// Precognition-aware validated payload for `PUT /cp/settings`.
+pub struct ValidatedSettingsUpdate {
+    updated: StokeConfig,
+    original_cp_prefix: String,
+    request: Request,
+}
+
+impl<S: Send + Sync> FromRequest<S> for ValidatedSettingsUpdate {
+    type Rejection = AxumResponse;
+
+    async fn from_request(
+        http_req: laravel::axum::http::Request<Body>,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let mut request = Request::from_request(http_req, state)
+            .await
+            .map_err(error_to_axum_response)?;
+        let app_state = laravel::resolve::<AppState>()
+            .await
+            .map_err(error_to_axum_response)?;
+
+        let payload: UpdateSettingsPayload = read_json_payload(&mut request)
+            .await
+            .map_err(error_to_axum_response)?;
+        let mut updated = (*app_state.content_store.config()).clone();
+        let original_cp_prefix = updated.brand.cp_prefix.clone();
+        let mut errors = Vec::new();
+
+        if let Some(name) = payload.brand_name {
+            let trimmed = name.trim();
+            if trimmed.is_empty()
+                || trimmed.chars().count() > 120
+                || trimmed.chars().any(char::is_control)
+            {
+                errors.push(FieldError::new(
+                    "brandName",
+                    "Brand name must be 1–120 printable characters.",
+                ));
+            } else {
+                updated.brand.name = trimmed.to_owned();
+            }
+        }
+
+        if let Some(hex) = payload.accent_hex {
+            updated.brand.accent_hex = hex.trim().to_owned();
+        }
+
+        if let Some(incoming_sites) = payload.sites {
+            if incoming_sites.is_empty() || incoming_sites.len() > 50 {
+                errors.push(FieldError::new(
+                    "sites",
+                    "Between 1 and 50 sites must be configured.",
+                ));
+            } else {
+                let mut next_sites = Vec::with_capacity(incoming_sites.len());
+                for s in incoming_sites {
+                    let handle = s.handle.trim().to_ascii_lowercase();
+                    let name = s.name.trim().to_owned();
+                    let locale = s.locale.trim().to_owned();
+                    let url_prefix = s.url_prefix.trim().to_owned();
+                    next_sites.push(SiteConfig {
+                        handle,
+                        name,
+                        locale,
+                        url_prefix,
+                        url: s
+                            .url
+                            .as_deref()
+                            .map(str::trim)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        default: s.is_default,
+                        fallback_site: s
+                            .fallback_site
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|v| !v.is_empty())
+                            .map(str::to_owned),
+                    });
+                }
+                updated.sites = next_sites;
+            }
+        }
+
+        // Security & routing invariant: `brand.cp_prefix` is boot-time only and cannot be altered via CP UI.
+        updated.brand.cp_prefix = original_cp_prefix.clone();
+
+        for err in updated.validate_all() {
+            let mapped = map_config_error(&err);
+            if !errors.iter().any(|e| e.field_path == mapped.field_path) {
+                errors.push(mapped);
+            }
+        }
+
+        if request.is_precognitive() {
+            if let Some(rejection) = precognitive_rejection_for_errors(&request, errors) {
+                return Err(rejection);
+            }
+            return Ok(Self {
+                updated,
+                original_cp_prefix,
+                request,
+            });
+        }
+
+        if !errors.is_empty() {
+            let resp = handle_settings_validation_error(&request, errors)
+                .map_err(error_to_axum_response)?;
+            return Err(response_to_axum(resp));
+        }
+
+        Ok(Self {
+            updated,
+            original_cp_prefix,
+            request,
+        })
+    }
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -156,14 +281,21 @@ fn map_config_error(err: &ConfigError) -> FieldError {
             let key = match *field {
                 "brand.name" => "brandName",
                 "brand.accent_hex" => "accentHex",
+                f if f.starts_with("sites") => "sites",
                 other => other,
             };
             FieldError::new(key, message.clone())
+        }
+        ConfigError::InvalidPathPrefix { field, .. } if field.starts_with("sites") => {
+            FieldError::new("sites", err.to_string())
         }
         ConfigError::NoSitesConfigured
         | ConfigError::DuplicateSiteHandle { .. }
         | ConfigError::InvalidDefaultSiteCount { .. }
         | ConfigError::InvalidFallbackSite { .. } => FieldError::new("sites", err.to_string()),
+        ConfigError::Io { .. } => {
+            FieldError::new("settings", "Unable to access site configuration file.")
+        }
         _ => FieldError::new("settings", err.to_string()),
     }
 }
@@ -235,7 +367,10 @@ pub async fn index(
         "commitTemplate": config.git.commit_template,
     });
 
+    let now_ts = laravel::now().timestamp();
     let active_token_count: u64 = McpToken::query()
+        .filter(McpToken::revoked_at.is_null())
+        .filter(McpToken::expires_at.is_null() | McpToken::expires_at.gt(now_ts))
         .count()
         .await
         .unwrap_or(0);
@@ -248,12 +383,21 @@ pub async fn index(
         "activeTokenCount": active_token_count,
     });
 
-    // Operational Users & Roles summary (gracefully empty if DB unavailable in minimal tests).
-    let raw_users = User::query().get().await.unwrap_or_default();
+    // Operational Users & Roles summary with eager-loaded roles (zero N+1 queries; gracefully
+    // empty if DB unavailable in minimal tests).
+    let raw_users = User::query()
+        .with(User::roles)
+        .order_by(User::id.asc())
+        .get()
+        .await
+        .unwrap_or_default();
     let mut users = Vec::with_capacity(raw_users.len());
     for u in raw_users {
-        let user_roles = u.roles().get().await.unwrap_or_default();
-        let role_titles: Vec<String> = user_roles.into_iter().map(|r| r.title).collect();
+        let role_titles: Vec<String> = u
+            .roles
+            .try_loaded()
+            .map(|loaded| loaded.iter().map(|r| r.title.clone()).collect())
+            .unwrap_or_default();
         users.push(SettingsUserRowDto {
             id: u.id,
             initials: initials_for_name(&u.name),
@@ -275,12 +419,7 @@ pub async fn index(
         })
         .collect();
 
-    let assets_count = state
-        .media_service
-        .list_folder("", true)
-        .await
-        .map(|items| items.len())
-        .unwrap_or(0);
+    let assets_count = state.assets_count_cached().await;
 
     let maintenance = json!({
         "entriesCount": graph.entries_by_id.len(),
@@ -335,78 +474,13 @@ pub async fn update(
     Authenticated(user): Authenticated<User>,
     state: Inject<AppState>,
     inertia: Inertia,
-    mut request: Request,
+    validated: ValidatedSettingsUpdate,
 ) -> laravel::Result<Response> {
-    let payload: UpdateSettingsPayload = read_json_payload(&mut request).await?;
-    let mut updated = (*state.content_store.config()).clone();
-    let original_cp_prefix = updated.brand.cp_prefix.clone();
-
-    if let Some(name) = payload.brand_name {
-        let trimmed = name.trim();
-        if trimmed.is_empty()
-            || trimmed.chars().count() > 120
-            || trimmed.chars().any(char::is_control)
-        {
-            return handle_settings_validation_error(
-                &request,
-                vec![FieldError::new(
-                    "brandName",
-                    "Brand name must be 1–120 printable characters.",
-                )],
-            );
-        }
-        updated.brand.name = trimmed.to_owned();
-    }
-
-    if let Some(hex) = payload.accent_hex {
-        updated.brand.accent_hex = hex.trim().to_owned();
-    }
-
-    if let Some(incoming_sites) = payload.sites {
-        if incoming_sites.is_empty() || incoming_sites.len() > 50 {
-            return handle_settings_validation_error(
-                &request,
-                vec![FieldError::new(
-                    "sites",
-                    "Between 1 and 50 sites must be configured.",
-                )],
-            );
-        }
-        let mut next_sites = Vec::with_capacity(incoming_sites.len());
-        for s in incoming_sites {
-            let handle = s.handle.trim().to_ascii_lowercase();
-            let name = s.name.trim().to_owned();
-            let locale = s.locale.trim().to_owned();
-            let url_prefix = s.url_prefix.trim().to_owned();
-            next_sites.push(SiteConfig {
-                handle,
-                name,
-                locale,
-                url_prefix,
-                url: s
-                    .url
-                    .as_deref()
-                    .map(str::trim)
-                    .unwrap_or_default()
-                    .to_owned(),
-                default: s.is_default,
-                fallback_site: s
-                    .fallback_site
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-                    .map(str::to_owned),
-            });
-        }
-        updated.sites = next_sites;
-    }
-
-    // Security & routing invariant: `brand.cp_prefix` is boot-time only and cannot be altered via CP UI.
-    updated.brand.cp_prefix = original_cp_prefix.clone();
-
-    if let Err(err) = updated.validate() {
-        return handle_settings_validation_error(&request, vec![map_config_error(&err)]);
-    }
+    let ValidatedSettingsUpdate {
+        updated,
+        original_cp_prefix,
+        request,
+    } = validated;
 
     let mut yaml =
         serde_saphyr::to_string_with_options(&updated, frontmatter_serializer_options())
@@ -464,6 +538,26 @@ pub async fn update(
     Ok(Redirect::to(format!("{cp_prefix}/settings")).into_response())
 }
 
+/// In-memory [`stoke_templates::AssetChecker`] built from a prefetched remote disk listing
+/// (e.g. S3) so `ProjectValidator::validate_all` never falls back to checking an empty local
+/// `storage/app/public/assets` directory on remote object-store deployments.
+struct PrefetchedAssetChecker {
+    existing_paths: std::collections::HashSet<String>,
+}
+
+impl stoke_templates::AssetChecker for PrefetchedAssetChecker {
+    fn asset_exists(&self, rel_path: &str) -> bool {
+        let trimmed = rel_path.trim();
+        if trimmed.starts_with("//") {
+            return false;
+        }
+        let clean = trimmed.strip_prefix('/').unwrap_or(trimmed);
+        stoke_media::normalize_asset_rel_path(clean)
+            .ok()
+            .is_some_and(|normalized| self.existing_paths.contains(&normalized))
+    }
+}
+
 /// `POST /cp/settings/validate` — Runs `ProjectValidator::validate_all` on demand.
 pub async fn validate_project(
     Authenticated(user): Authenticated<User>,
@@ -472,12 +566,39 @@ pub async fn validate_project(
     let started = Instant::now();
     let store = Arc::clone(&state.content_store);
     let templates = Arc::clone(&state.templates);
-    let config = store.config();
-    let asset_root = state.root().join(&config.storage.asset_root);
+    let local_asset_root = state.media_service.disk().local_path("");
+
+    let prefetched_remote_paths: Option<std::collections::HashSet<String>> = if local_asset_root.is_some()
+    {
+        None
+    } else {
+        let keys = state
+            .media_service
+            .disk()
+            .list_files("", true)
+            .await
+            .map_err(|err| io::Error::other(format!("Failed to list remote media assets: {err}")))?;
+        let existing_paths = keys
+            .into_iter()
+            .filter(|k| !k.is_empty() && !k.ends_with('/') && !stoke_media::is_sidecar_path(k))
+            .filter_map(|k| {
+                let clean = k.trim().trim_start_matches('/');
+                stoke_media::normalize_asset_rel_path(clean).ok()
+            })
+            .collect();
+        Some(existing_paths)
+    };
 
     let report = tokio::task::spawn_blocking(move || {
-        let checker = FilesystemAssetChecker::new(asset_root);
-        ProjectValidator::validate_all(&store, &templates, Some(&checker))
+        if let Some(asset_root) = local_asset_root {
+            let checker = FilesystemAssetChecker::new(asset_root);
+            ProjectValidator::validate_all(&store, &templates, Some(&checker))
+        } else {
+            let checker = PrefetchedAssetChecker {
+                existing_paths: prefetched_remote_paths.unwrap_or_default(),
+            };
+            ProjectValidator::validate_all(&store, &templates, Some(&checker))
+        }
     })
     .await
     .map_err(|err| io::Error::other(format!("Project validation task failed: {err}")))?;

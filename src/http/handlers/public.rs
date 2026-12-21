@@ -20,7 +20,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use indexmap::IndexMap;
 use laravel::container::Inject;
 use laravel::http::header::{
-    ALLOW, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ETAG, HeaderName, HeaderValue,
+    CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ETAG, HeaderName, HeaderValue,
     X_CONTENT_TYPE_OPTIONS,
 };
 use laravel::http::{IntoResponse, Method, Request, Response, StatusCode};
@@ -208,7 +208,7 @@ pub fn verify_preview_overlay_token<'a>(
 /// `<token_id>.<exp>.<sig_hex>` token valid for `ttl`.
 #[must_use]
 pub fn register_preview_overlay(state: &AppState, entry: Entry, ttl: Duration) -> String {
-    let token_id = ulid::Ulid::new().to_string();
+    let token_id = ulid::Ulid::generate().to_string();
     let expires_at = Utc::now() + ttl;
     let collection = Some(entry.collection.clone());
     let site = Some(entry.site.clone());
@@ -276,15 +276,16 @@ fn is_valid_token_id(token_id: &str) -> bool {
 
 /// Stateless catch-all HTTP handler for public CMS delivery (`route.fallback(public::resolve)`).
 ///
-/// Serves server-rendered HTML with zero session/CSRF/Inertia overhead, constant-time signed
-/// draft preview & transient in-memory overlay support, strong BLAKE3 `ETag`/`304 Not Modified`,
-/// and safe custom/built-in 404 & 500 responses.
+/// Mounted via `Router::fallback` (which in `laravel-rust v0.3+` restricts dispatch to `GET` and
+/// `HEAD`, returning `404 Not Found` for other methods while preserving `public/` static file
+/// serving ahead of the fallback handler). Serves server-rendered HTML with zero
+/// session/CSRF/Inertia overhead, constant-time signed draft preview & transient in-memory overlay
+/// support, strong BLAKE3 `ETag`/`304 Not Modified`, and safe custom/built-in 404 & 500 responses.
 pub async fn resolve(state: Inject<AppState>, request: Request) -> Response {
-    let method = request.method();
-    if *method != Method::GET && *method != Method::HEAD {
-        return method_not_allowed_response();
+    if !matches!(*request.method(), Method::GET | Method::HEAD) {
+        return StatusCode::NOT_FOUND.into_response();
     }
-    let is_head = *method == Method::HEAD;
+    let is_head = *request.method() == Method::HEAD;
 
     let now = crate::compat::workflow::jiff_to_chrono(laravel::now().timestamp())
         .unwrap_or_else(|_| Utc::now());
@@ -796,18 +797,6 @@ fn build_error_html_response(status: StatusCode, html: String, is_head: bool) ->
         HeaderValue::from_static("noindex, nofollow"),
     );
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    resp
-}
-
-fn method_not_allowed_response() -> Response {
-    let mut resp = (StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed").into_response();
-    let headers = resp.headers_mut();
-    headers.insert(ALLOW, HeaderValue::from_static("GET, HEAD"));
-    headers.insert(
-        CONTENT_TYPE,
-        HeaderValue::from_static("text/plain; charset=utf-8"),
-    );
-    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     resp
 }
 

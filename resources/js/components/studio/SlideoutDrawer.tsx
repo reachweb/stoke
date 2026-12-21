@@ -27,7 +27,7 @@ import {
     applyServerErrorsToForm,
     createBlueprintAjvResolver,
 } from '@/lib/blueprintResolver';
-import { buildJsonHeaders } from '@/lib/csrf';
+import { buildJsonHeaders, cpFetch } from '@/lib/csrf';
 import { cn } from '@/lib/utils';
 import type {
     ElementSummary,
@@ -174,7 +174,7 @@ function EntrySlideoutBody({
         await form.handleSubmit(async (validValues) => {
             setSaving(true);
             try {
-                const resp = await fetch(layer.jsonUrl!, {
+                const resp = await cpFetch(layer.jsonUrl!, {
                     method: 'PUT',
                     credentials: 'same-origin',
                     headers: buildJsonHeaders(),

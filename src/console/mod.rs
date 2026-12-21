@@ -1,12 +1,16 @@
-//! Stoke CLI console commands (`stoke init`, `stoke dev`, `stoke validate`, `stoke build`, `stoke mcp`, `stoke skills:sync`, `stoke token:create`, `stoke user:create`).
+//! Stoke CLI console commands (`stoke init`, `stoke dev`, `stoke validate`, `stoke build`, `stoke mcp`, `stoke skills:sync`, `stoke search:reindex`, `stoke maintenance:prune`, `stoke token:create`, `stoke token:revoke`, `stoke user:create`, `stoke user:role`).
 
 pub mod build;
 pub mod dev;
 pub mod init;
 pub mod mcp;
+pub mod prune;
+pub mod reindex;
 pub mod skills;
 pub mod token;
+pub mod token_revoke;
 pub mod user;
+pub mod user_role;
 pub mod validate;
 
 pub use build::{BuildCommand, BuildCommandReport, MediaImageRenderer, run_static_build};
@@ -16,29 +20,116 @@ pub use mcp::{
     McpCommand, build_mcp_server_for_workspace, build_mcp_server_from_state, init_stderr_tracing,
     is_mcp_stdio_invocation,
 };
+pub use prune::{
+    MaintenancePruneCommand, MaintenancePruneReport, PruneRetentionConfig, PruneTableSummary,
+};
+pub use reindex::{SearchReindexCommand, SearchReindexReport};
 pub use skills::SkillsSyncCommand;
 pub use token::TokenCreateCommand;
+pub use token_revoke::TokenRevokeCommand;
 pub use user::UserCreateCommand;
+pub use user_role::UserRoleCommand;
 pub use validate::{ValidateCommand, ValidateCommandReport, run_workspace_validation};
+
+/// Computes a deterministic 16-hex-character isolation lock identifier for a filesystem target
+/// path, resolving relative paths against the current working directory, lexically collapsing `.`
+/// and `..` components, stripping trailing slashes, and canonicalizing the longest existing
+/// ancestor so aliases like `dist`, `./dist/`, `foo/../dist`, and `/private/tmp/...` vs `/tmp/...`
+/// always share the exact same isolation lock key.
+#[must_use]
+pub(crate) fn normalized_lock_id(path: &std::path::Path) -> String {
+    use std::path::{Component, PathBuf};
+
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+
+    // Lexically normalize `.` and `..` before walking existing ancestors so non-existent
+    // intermediate segments like `a/b/../dist` resolve cleanly without stopping `file_name()`.
+    let mut cleaned = PathBuf::new();
+    for comp in absolute.components() {
+        match comp {
+            Component::Prefix(prefix) => cleaned.push(prefix.as_os_str()),
+            Component::RootDir => cleaned.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(cleaned.components().next_back(), Some(Component::Normal(_))) {
+                    cleaned.pop();
+                }
+            }
+            Component::Normal(seg) => cleaned.push(seg),
+        }
+    }
+
+    // Walk up until we find an existing ancestor that can be canonicalized, keeping trailing
+    // non-existent components normalized cleanly.
+    let mut existing = cleaned;
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name().map(std::ffi::OsStr::to_os_string) else {
+            break;
+        };
+        let Some(parent) = existing.parent().map(std::path::Path::to_path_buf) else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            tail.push(name);
+            existing = PathBuf::from(".");
+            break;
+        }
+        tail.push(name);
+        existing = parent;
+    }
+
+    let base = std::fs::canonicalize(&existing).unwrap_or(existing);
+    let mut normalized = PathBuf::new();
+    for comp in base.components() {
+        if !matches!(comp, Component::CurDir) {
+            normalized.push(comp.as_os_str());
+        }
+    }
+    for segment in tail.into_iter().rev() {
+        if segment != "." {
+            normalized.push(segment);
+        }
+    }
+
+    let digest = blake3::hash(normalized.to_string_lossy().as_bytes()).to_hex();
+    digest[..16].to_owned()
+}
 
 /// Returns `true` when CLI arguments explicitly invoke help/version output or an offline Stoke
 /// command that does not serve HTTP requests (`init`, `validate`, `build`, `mcp`, `skills:sync`,
-/// `key:generate`, `help`, `list`).
+/// `key:generate`, `route:list`, `help`, `list`).
 ///
 /// Used by `StokeCoreProvider::boot` so release binaries (`APP_ENV=production` by default when no
-/// `.env` exists yet) can run `stoke --help`, `stoke init`, `stoke key:generate`, `stoke validate`,
-/// `stoke build --static`, `stoke mcp`, and `stoke skills:sync` cleanly before an `APP_KEY` is
-/// configured, while `stoke serve`, `stoke reverb:start`, `stoke queue:work`, and test/HTTP
-/// runtimes remain strictly fail-closed.
+/// `.env` exists yet) can run `stoke --help`, `stoke init`, `stoke key:generate`, `stoke route:list`,
+/// `stoke validate`, `stoke build --static`, `stoke mcp`, and `stoke skills:sync` cleanly before an
+/// `APP_KEY` is configured, while `stoke serve`, `stoke reverb:start`, `stoke queue:work`, and
+/// test/HTTP runtimes remain strictly fail-closed.
 #[must_use]
 pub fn is_keyless_cli_invocation<I, T>(args: I) -> bool
 where
     I: IntoIterator<Item = T>,
     T: AsRef<std::ffi::OsStr>,
 {
-    let mut first_subcommand: Option<String> = None;
+    let mut iter = args.into_iter().skip(1);
+    let Some(first_raw) = iter.next() else {
+        return false;
+    };
+    let Some(first) = first_raw.as_ref().to_str() else {
+        return false;
+    };
 
-    for raw in args.into_iter().skip(1) {
+    // Help / version flags anywhere before `--` exit before serving HTTP traffic.
+    if matches!(first, "-h" | "--help" | "-V" | "--version") {
+        return true;
+    }
+    for raw in iter {
         let Some(arg) = raw.as_ref().to_str() else {
             continue;
         };
@@ -48,30 +139,28 @@ where
         if matches!(arg, "-h" | "--help" | "-V" | "--version") {
             return true;
         }
-        if first_subcommand.is_none() && !arg.starts_with('-') {
-            first_subcommand = Some(arg.to_owned());
-        }
     }
 
+    // Only check the immediate first argument so a value passed to a leading flag
+    // (e.g. `--config route:list serve`) can never misclassify a server invocation as keyless.
     matches!(
-        first_subcommand.as_deref(),
-        Some(
-            "help"
-                | "list"
-                | "init"
-                | "stoke:init"
-                | "dev"
-                | "stoke:dev"
-                | "validate"
-                | "stoke:validate"
-                | "build"
-                | "stoke:build"
-                | "mcp"
-                | "stoke:mcp"
-                | "skills:sync"
-                | "stoke:skills:sync"
-                | "key:generate"
-        )
+        first,
+        "help"
+            | "list"
+            | "init"
+            | "stoke:init"
+            | "dev"
+            | "stoke:dev"
+            | "validate"
+            | "stoke:validate"
+            | "build"
+            | "stoke:build"
+            | "mcp"
+            | "stoke:mcp"
+            | "skills:sync"
+            | "stoke:skills:sync"
+            | "key:generate"
+            | "route:list"
     )
 }
 
@@ -121,6 +210,7 @@ mod tests {
         assert!(is_keyless_cli_invocation(["stoke", "mcp", "--draft-only"]));
         assert!(is_keyless_cli_invocation(["stoke", "skills:sync", "--check"]));
         assert!(is_keyless_cli_invocation(["stoke", "key:generate"]));
+        assert!(is_keyless_cli_invocation(["stoke", "route:list"]));
 
         // Runtime servers and bare invocations (including integration test binaries) must stay fail-closed.
         assert!(!is_keyless_cli_invocation(["stoke"]));
@@ -130,6 +220,9 @@ mod tests {
         assert!(!is_keyless_cli_invocation(["stoke", "queue:work"]));
         assert!(!is_keyless_cli_invocation(["stoke", "token:create", "--name", "ci"]));
         assert!(!is_keyless_cli_invocation(["stoke", "user:create", "--name", "Admin"]));
+        // Leading flags with values matching keyless command names must fail closed.
+        assert!(!is_keyless_cli_invocation(["stoke", "--config", "route:list", "serve"]));
+        assert!(!is_keyless_cli_invocation(["stoke", "--env", "init", "serve"]));
     }
 
     #[test]
@@ -140,5 +233,34 @@ mod tests {
         assert!(!is_serve_invocation(["stoke", "reverb:start"]));
         assert!(!is_serve_invocation(["stoke", "migrate", "--force"]));
         assert!(!is_serve_invocation(["stoke"]));
+    }
+
+    #[test]
+    fn normalized_lock_id_collapses_curdir_parent_relative_and_trailing_slashes() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let plain = dir.path().join("dist");
+        let with_curdir = dir.path().join("./dist/");
+        let with_parent = dir.path().join("missing-sub/../dist");
+        let canonical_parent = std::fs::canonicalize(dir.path()).unwrap().join("dist");
+
+        let id_plain = super::normalized_lock_id(&plain);
+        assert_eq!(id_plain.len(), 16);
+        assert_eq!(id_plain, super::normalized_lock_id(&with_curdir));
+        assert_eq!(id_plain, super::normalized_lock_id(&with_parent));
+        assert_eq!(id_plain, super::normalized_lock_id(&canonical_parent));
+
+        // Relative non-existent paths with or without leading `./` must match `cwd.join(...)`.
+        let unique = format!("nonexistent-stoke-lock-target-{}", std::process::id());
+        let rel_bare = std::path::PathBuf::from(&unique);
+        let rel_dot = std::path::PathBuf::from(format!("./{unique}/"));
+        let abs_cwd = std::env::current_dir().expect("cwd").join(&unique);
+        assert_eq!(
+            super::normalized_lock_id(&rel_bare),
+            super::normalized_lock_id(&rel_dot)
+        );
+        assert_eq!(
+            super::normalized_lock_id(&rel_bare),
+            super::normalized_lock_id(&abs_cwd)
+        );
     }
 }

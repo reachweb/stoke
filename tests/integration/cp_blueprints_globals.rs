@@ -733,3 +733,593 @@ async fn globals_editor_and_settings_validate_save_reload_and_enforce_rbac() -> 
     })
     .await
 }
+
+#[laravel::test]
+async fn settings_counts_only_active_mcp_tokens_and_eager_loads_user_roles() -> laravel::Result<()>
+{
+    use std::sync::{Arc, Mutex};
+
+    let dir = build_workspace();
+    let app = app_for_workspace(&dir);
+
+    app.scope(async || {
+        let admin = create_admin().await?;
+        let editor_role = create!(Role {
+            handle: "editor",
+            title: "Managing Editor",
+            permissions: json!(["entries.*"]),
+        })
+        .await?;
+
+        // Seed 6 additional users with roles to confirm eager loading (zero N+1 queries).
+        for i in 0..6 {
+            let user = create!(User {
+                name: format!("Editor {i}"),
+                email: format!("editor{i}@fieldnotes.dev"),
+                password: "password-secret-123",
+            })
+            .await?;
+            let uid = user.id;
+            let rid = editor_role.id;
+            db::query!("INSERT INTO user_roles (user_id, role_id) VALUES ({uid}, {rid})")
+                .insert()
+                .await?;
+        }
+
+        // Seed 4 MCP tokens: 1 non-expiring active, 1 future-expiring active, 1 revoked, 1 expired.
+        let now_utc = chrono::Utc::now();
+        let future_ts = app::compat::workflow::chrono_to_jiff(now_utc + chrono::Duration::days(30))?;
+        let past_ts = app::compat::workflow::chrono_to_jiff(now_utc - chrono::Duration::days(1))?;
+
+        create!(app::models::McpToken {
+            user_id: Some(admin.id),
+            name: "Active Forever",
+            token_hash: "hash-active-forever",
+            token_prefix: "stk_act1",
+            scopes: json!(["mcp:read"]),
+        })
+        .await?;
+        create!(app::models::McpToken {
+            user_id: Some(admin.id),
+            name: "Active Future",
+            token_hash: "hash-active-future",
+            token_prefix: "stk_act2",
+            scopes: json!(["mcp:read"]),
+            expires_at: Some(future_ts),
+        })
+        .await?;
+        create!(app::models::McpToken {
+            user_id: Some(admin.id),
+            name: "Revoked Token",
+            token_hash: "hash-revoked",
+            token_prefix: "stk_rev1",
+            scopes: json!(["mcp:read"]),
+            revoked_at: Some(past_ts),
+        })
+        .await?;
+        create!(app::models::McpToken {
+            user_id: Some(admin.id),
+            name: "Expired Token",
+            token_hash: "hash-expired",
+            token_prefix: "stk_exp1",
+            scopes: json!(["mcp:read"]),
+            expires_at: Some(past_ts),
+        })
+        .await?;
+
+        let executed_sql: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sql_log = Arc::clone(&executed_sql);
+        db::listen(move |info| {
+            sql_log.lock().unwrap().push(info.sql.clone());
+        });
+
+        let resp = app
+            .get("/cp/settings")
+            .header("Accept", "application/json")
+            .acting_as(&admin)
+            .await;
+        resp.assert_ok();
+        let body: Value = resp.json();
+
+        assert_eq!(
+            body["mcp"]["activeTokenCount"], 2,
+            "activeTokenCount must exclude revoked and expired tokens"
+        );
+        let users = body["users"].as_array().expect("users array");
+        assert_eq!(users.len(), 7);
+        let editors_with_role = users
+            .iter()
+            .filter(|u| {
+                u["roles"]
+                    .as_array()
+                    .is_some_and(|r| r.iter().any(|t| t == "Managing Editor"))
+            })
+            .count();
+        assert_eq!(editors_with_role, 6);
+
+        let role_queries: Vec<String> = executed_sql
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|q| q.contains("user_roles"))
+            .cloned()
+            .collect();
+        assert!(
+            role_queries.len() <= 2,
+            "User roles on /cp/settings must be eager-loaded (no N+1 per user): {role_queries:#?}"
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn precognition_validates_blueprints_settings_tokens_and_folders_without_side_effects()
+-> laravel::Result<()> {
+    let dir = build_workspace();
+    let root = dir.path().to_path_buf();
+    let app = app_for_workspace(&dir);
+
+    app.scope(async || {
+        let admin = create_admin().await?;
+
+        // 1. POST /cp/blueprints Precognition validates handle & namespace without writing files.
+        let bad_bp_create = app
+            .post("/cp/blueprints")
+            .precognitive()
+            .header("Precognition-Validate-Only", "handle")
+            .json(json!({
+                "kind": "blueprint",
+                "namespace": "collections/articles",
+                "handle": "Bad-Handle",
+                "title": ""
+            }))
+            .acting_as(&admin)
+            .await;
+        bad_bp_create.assert_unprocessable();
+        let bad_bp_json: Value = bad_bp_create.json();
+        assert!(bad_bp_json["errors"]["handle"].is_array());
+        assert!(bad_bp_json["errors"]["title"].is_null());
+
+        app.post("/cp/blueprints")
+            .precognitive()
+            .json(json!({
+                "kind": "blueprint",
+                "namespace": "collections/articles",
+                "handle": "case_study",
+                "title": "Case Study"
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_successful_precognition();
+        assert!(
+            !root.join("blueprints/collections/articles/case_study.yaml").exists(),
+            "Precognition blueprint create must not write YAML to disk"
+        );
+
+        // 2. PUT /cp/blueprints/blocks/callout Precognition enforces reserved block handles (`type`)
+        //    and leaves blocks/callout.yaml untouched on disk.
+        let before_callout = fs::read_to_string(root.join("blocks/callout.yaml")).unwrap();
+        let bad_block = app
+            .put("/cp/blueprints/blocks/callout")
+            .precognitive()
+            .json(json!({
+                "kind": "block",
+                "handle": "callout",
+                "namespace": "blocks",
+                "title": "Callout",
+                "sections": [
+                    {
+                        "key": "main",
+                        "display": "Content",
+                        "placement": "main",
+                        "fields": [
+                            {
+                                "handle": "type",
+                                "display": "Type",
+                                "type": "text",
+                                "width": 100
+                            }
+                        ]
+                    }
+                ]
+            }))
+            .acting_as(&admin)
+            .await;
+        bad_block.assert_unprocessable();
+        assert!(bad_block.json()["errors"]["fields.type"].is_array());
+
+        app.put("/cp/blueprints/blocks/callout")
+            .precognitive()
+            .json(json!({
+                "kind": "block",
+                "handle": "callout",
+                "namespace": "blocks",
+                "title": "Updated Callout",
+                "sections": [
+                    {
+                        "key": "main",
+                        "display": "Content",
+                        "placement": "main",
+                        "fields": [
+                            {
+                                "handle": "heading",
+                                "display": "Heading",
+                                "type": "text",
+                                "required": true,
+                                "width": 100
+                            }
+                        ]
+                    }
+                ]
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_successful_precognition();
+        assert_eq!(
+            before_callout,
+            fs::read_to_string(root.join("blocks/callout.yaml")).unwrap(),
+            "Precognition blueprint update must not mutate disk"
+        );
+
+        // 3. PUT /cp/settings Precognition validates accentHex & sites independently without
+        //    short-circuiting sibling fields or mutating config/stoke.yaml.
+        let before_config = fs::read_to_string(root.join("config/stoke.yaml")).unwrap();
+        let bad_accent = app
+            .put("/cp/settings")
+            .precognitive()
+            .header("Precognition-Validate-Only", "accentHex")
+            .json(json!({
+                "brandName": "",
+                "accentHex": "not-a-hex"
+            }))
+            .acting_as(&admin)
+            .await;
+        bad_accent.assert_unprocessable();
+        let bad_accent_json: Value = bad_accent.json();
+        assert!(bad_accent_json["errors"]["accentHex"].is_array());
+        assert!(bad_accent_json["errors"]["brandName"].is_null());
+
+        // Regression: invalid accentHex must NOT mask invalid sites under `Precognition-Validate-Only: sites`.
+        let bad_sites_with_bad_accent = app
+            .put("/cp/settings")
+            .precognitive()
+            .header("Precognition-Validate-Only", "sites")
+            .json(json!({
+                "accentHex": "not-a-hex",
+                "sites": [
+                    { "handle": "default", "name": "EN", "locale": "en", "urlPrefix": "/", "url": "http://127.0.0.1:8000", "isDefault": true },
+                    { "handle": "default", "name": "Dup", "locale": "de", "urlPrefix": "/de", "url": "http://127.0.0.1:8000", "isDefault": false }
+                ]
+            }))
+            .acting_as(&admin)
+            .await;
+        bad_sites_with_bad_accent.assert_unprocessable();
+        let bad_sites_json: Value = bad_sites_with_bad_accent.json();
+        assert!(bad_sites_json["errors"]["sites"].is_array());
+        assert!(bad_sites_json["errors"]["accentHex"].is_null());
+
+        // Regression: blank `Precognition-Validate-Only` validates all fields instead of silently passing.
+        app.put("/cp/settings")
+            .precognitive()
+            .header("Precognition-Validate-Only", "   ")
+            .json(json!({ "accentHex": "not-a-hex" }))
+            .acting_as(&admin)
+            .await
+            .assert_unprocessable();
+
+        app.put("/cp/settings")
+            .precognitive()
+            .header("Precognition-Validate-Only", "accentHex")
+            .json(json!({
+                "brandName": "",
+                "accentHex": "#1D4ED8"
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_successful_precognition();
+        assert_eq!(
+            before_config,
+            fs::read_to_string(root.join("config/stoke.yaml")).unwrap(),
+            "Precognition settings update must not mutate config/stoke.yaml"
+        );
+
+        // 4. POST /cp/settings/tokens Precognition validates scopes & name without minting any token row.
+        let bad_scope = app
+            .post("/cp/settings/tokens")
+            .precognitive()
+            .header("Precognition-Validate-Only", "scopes")
+            .json(json!({
+                "name": "",
+                "scopes": ["mcp:root"]
+            }))
+            .acting_as(&admin)
+            .await;
+        bad_scope.assert_unprocessable();
+        let bad_scope_json: Value = bad_scope.json();
+        assert!(bad_scope_json["errors"]["scopes"].is_array());
+        assert!(bad_scope_json["errors"]["name"].is_null());
+
+        app.post("/cp/settings/tokens")
+            .precognitive()
+            .json(json!({
+                "name": "precog-bot",
+                "scopes": ["mcp:read"],
+                "rateLimitRpm": 30
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_successful_precognition();
+        assert_eq!(
+            app::models::McpToken::query().count().await?,
+            0,
+            "Precognition token check must never persist an MCP token"
+        );
+
+        // 5. POST /cp/assets/folders Precognition validates folder & parent names without creating directories.
+        let bad_folder = app
+            .post("/cp/assets/folders")
+            .precognitive()
+            .header("Precognition-Validate-Only", "name")
+            .json(json!({ "name": ".hidden" }))
+            .acting_as(&admin)
+            .await;
+        bad_folder.assert_unprocessable();
+        assert!(bad_folder.json()["errors"]["name"].is_array());
+
+        app.post("/cp/assets/folders")
+            .precognitive()
+            .json(json!({ "name": "editorial-2026" }))
+            .acting_as(&admin)
+            .await
+            .assert_successful_precognition();
+        assert!(
+            !root.join("storage/app/public/assets/editorial-2026").exists(),
+            "Precognition folder validation must not create directories on disk"
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn blueprint_precognition_and_preview_report_field_and_cross_schema_errors_without_false_positives()
+-> laravel::Result<()> {
+    let dir = build_workspace();
+    let app = app_for_workspace(&dir);
+
+    app.scope(async || {
+        let admin = create_admin().await?;
+
+        // 1. Blank `title` + invalid section key/display MUST NOT abort AST validation early:
+        //    `Precognition-Validate-Only: fields.*` MUST still return 422 on reserved block field
+        //    handle `type` instead of falsely returning 204!
+        let bad_meta_and_field_payload = json!({
+            "kind": "block",
+            "handle": "callout",
+            "namespace": "blocks",
+            "title": "",
+            "sections": [
+                {
+                    "key": "Bad Key",
+                    "display": "",
+                    "placement": "main",
+                    "fields": [
+                        {
+                            "handle": "type",
+                            "display": "Type",
+                            "type": "text",
+                            "width": 100
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let precog_fields = app
+            .put("/cp/blueprints/blocks/callout")
+            .precognitive()
+            .header("Precognition-Validate-Only", "fields.*")
+            .json(bad_meta_and_field_payload.clone())
+            .acting_as(&admin)
+            .await;
+        precog_fields.assert_unprocessable();
+        let precog_fields_json: Value = precog_fields.json();
+        assert!(
+            precog_fields_json["errors"]["fields.type"].is_array(),
+            "fields.* Precognition must still surface field errors when title/section key are invalid: {precog_fields_json}"
+        );
+        assert!(precog_fields_json["errors"]["title"].is_null());
+
+        let preview_bad = app
+            .post("/cp/blueprints/preview")
+            .header("Accept", "application/json")
+            .json(bad_meta_and_field_payload)
+            .acting_as(&admin)
+            .await;
+        preview_bad.assert_ok();
+        let preview_bad_json: Value = preview_bad.json();
+        assert_eq!(preview_bad_json["valid"], false);
+        let preview_paths: Vec<&str> = preview_bad_json["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["path"].as_str())
+            .collect();
+        assert!(preview_paths.contains(&"title"), "{preview_paths:?}");
+        assert!(preview_paths.contains(&"sections.0.key"), "{preview_paths:?}");
+        assert!(preview_paths.contains(&"sections.0.display"), "{preview_paths:?}");
+        assert!(preview_paths.contains(&"fields.type"), "{preview_paths:?}");
+
+        // 2. Cross-schema fieldset -> blueprint handle collision is caught by both preview and
+        //    Precognition BEFORE PUT!
+        //    First attach `import: seo` to `collections/articles/article` (which already declares `title`).
+        app.put("/cp/blueprints/collections/articles/article")
+            .header("Accept", "application/json")
+            .json(json!({
+                "kind": "blueprint",
+                "handle": "article",
+                "namespace": "collections/articles",
+                "title": "Article",
+                "sections": [
+                    {
+                        "key": "main",
+                        "display": "Content",
+                        "placement": "main",
+                        "fields": [
+                            {
+                                "handle": "title",
+                                "display": "Title",
+                                "type": "text",
+                                "required": true,
+                                "width": 100
+                            },
+                            { "import": "seo" }
+                        ]
+                    }
+                ]
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_ok();
+
+        let colliding_fieldset_payload = json!({
+            "kind": "fieldset",
+            "handle": "seo",
+            "namespace": "fieldsets",
+            "title": "SEO Metadata",
+            "sections": [
+                {
+                    "key": "fields",
+                    "display": "Fields",
+                    "placement": "main",
+                    "fields": [
+                        {
+                            "handle": "title",
+                            "display": "Colliding Title",
+                            "type": "text",
+                            "width": 100
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let preview_collision = app
+            .post("/cp/blueprints/preview")
+            .header("Accept", "application/json")
+            .json(colliding_fieldset_payload.clone())
+            .acting_as(&admin)
+            .await;
+        preview_collision.assert_ok();
+        let preview_collision_json: Value = preview_collision.json();
+        assert_eq!(
+            preview_collision_json["valid"], false,
+            "fieldset->blueprint collision must fail preview: {preview_collision_json}"
+        );
+        assert!(
+            preview_collision_json["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["path"] == "fields.title")
+        );
+
+        let precog_collision = app
+            .put("/cp/blueprints/fieldsets/seo")
+            .precognitive()
+            .json(colliding_fieldset_payload)
+            .acting_as(&admin)
+            .await;
+        precog_collision.assert_unprocessable();
+        assert!(precog_collision.json()["errors"]["fields.title"].is_array());
+
+        // 3. Mutual block cycle (`wrapper` -> `callout` and candidate `callout` -> `wrapper`) is
+        //    detected by both preview and Precognition BEFORE PUT!
+        app.post("/cp/blueprints")
+            .header("Accept", "application/json")
+            .json(json!({
+                "kind": "block",
+                "handle": "wrapper",
+                "title": "Wrapper Block"
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_status(201);
+
+        app.put("/cp/blueprints/blocks/wrapper")
+            .header("Accept", "application/json")
+            .json(json!({
+                "kind": "block",
+                "handle": "wrapper",
+                "namespace": "blocks",
+                "title": "Wrapper Block",
+                "sections": [
+                    {
+                        "key": "main",
+                        "display": "Content",
+                        "placement": "main",
+                        "fields": [
+                            {
+                                "handle": "nested",
+                                "display": "Nested",
+                                "type": "replicator",
+                                "width": 100,
+                                "config": { "blocks": ["callout"] }
+                            }
+                        ]
+                    }
+                ]
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_ok();
+
+        let cyclic_callout_payload = json!({
+            "kind": "block",
+            "handle": "callout",
+            "namespace": "blocks",
+            "title": "Callout",
+            "sections": [
+                {
+                    "key": "main",
+                    "display": "Content",
+                    "placement": "main",
+                    "fields": [
+                        {
+                            "handle": "children",
+                            "display": "Children",
+                            "type": "replicator",
+                            "width": 100,
+                            "config": { "blocks": ["wrapper"] }
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let preview_cycle = app
+            .post("/cp/blueprints/preview")
+            .header("Accept", "application/json")
+            .json(cyclic_callout_payload.clone())
+            .acting_as(&admin)
+            .await;
+        preview_cycle.assert_ok();
+        assert_eq!(
+            preview_cycle.json()["valid"], false,
+            "mutual block cycle must fail preview"
+        );
+
+        app.put("/cp/blueprints/blocks/callout")
+            .precognitive()
+            .json(cyclic_callout_payload)
+            .acting_as(&admin)
+            .await
+            .assert_unprocessable();
+
+        Ok(())
+    })
+    .await
+}

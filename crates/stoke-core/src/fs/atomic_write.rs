@@ -188,7 +188,7 @@ where
         source,
     })?;
 
-    let tmp_name = format!(".tmp.{}", ulid::Ulid::new());
+    let tmp_name = format!(".tmp.{}", ulid::Ulid::generate());
     let tmp_path = parent.join(tmp_name);
 
     // Declare guard before opening `File` and close `File` in an inner scope so
