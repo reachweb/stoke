@@ -503,10 +503,10 @@ pub async fn index(
         .await?
         .and_then(|row| project_autosave_dto(&row, now));
 
-    let site_domain = state
-        .config
+    let live_config = state.content_store.config();
+    let site_domain = live_config
         .site(&entry.site)
-        .or_else(|| state.config.default_site())
+        .or_else(|| live_config.default_site())
         .map(extract_site_domain)
         .unwrap_or_else(|| "localhost".to_owned());
 

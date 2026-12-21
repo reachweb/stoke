@@ -1322,3 +1322,184 @@ async fn ai_inbox_and_git_stay_bounded_without_n_plus_one_with_over_500_audit_ro
     })
     .await
 }
+
+#[laravel::test]
+async fn unassigned_mcp_draft_review_enforces_review_rbac_and_prevalidates_before_claim()
+-> laravel::Result<()> {
+    let dir = build_workspace(true);
+    let app = build_app(dir.path());
+
+    app.scope(async || {
+        let admin = create_super_admin().await?;
+
+        // Publisher with ONLY collection-level publish rights (no `reviews.approve`,
+        // `reviews.manage`, `ai.manage`, or `settings.manage`).
+        let publish_only_role = create!(Role {
+            handle: "articles_publish_only",
+            title: "Articles Publisher Only",
+            permissions: json!([
+                "entries.view:articles",
+                "entries.edit:articles",
+                "entries.publish:articles"
+            ]),
+        })
+        .await?;
+        let publish_only = create!(User {
+            name: "Publish Only User",
+            email: "pubonly@fieldnotes.dev",
+            password: "password-secret-123",
+        })
+        .await?;
+        assign_role(&publish_only, &publish_only_role).await?;
+
+        // Authorized reviewer holding both `entries.publish:articles` and `reviews.approve`.
+        let reviewer_role = create!(Role {
+            handle: "ai_reviewer",
+            title: "AI Reviewer",
+            permissions: json!(["entries.publish:articles", "reviews.approve"]),
+        })
+        .await?;
+        let ai_reviewer = create!(User {
+            name: "Authorized Reviewer",
+            email: "aireviewer@fieldnotes.dev",
+            password: "password-secret-123",
+        })
+        .await?;
+        assign_role(&ai_reviewer, &reviewer_role).await?;
+
+        // Mint PAT and create an unassigned MCP-authored draft review (`author_id = None`,
+        // `reviewer_id = None`).
+        let tok_res = app
+            .post("/cp/settings/tokens")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({
+                "name": "rbac-regression-bot",
+                "scopes": ["mcp:read", "mcp:write", "mcp:publish"]
+            }))
+            .await;
+        tok_res.assert_created();
+        let pat = tok_res.json()["token"].as_str().unwrap().to_owned();
+        let sid = initialize_mcp_session(&app, &pat).await;
+
+        let up = call_mcp_tool(
+            &app,
+            &pat,
+            &sid,
+            101,
+            "upsert_entry",
+            json!({
+                "collection": "articles",
+                "slug": "unassigned-mcp-draft",
+                "status": "published",
+                "data": {
+                    "title": "Unassigned MCP Draft",
+                    "summary": "Must require review/AI permission to approve."
+                }
+            }),
+        )
+        .await;
+        let review_id = up["editorial_review_id"].as_i64().unwrap();
+        let entry_id = up["id"].as_str().unwrap().to_owned();
+        let source_path = up["source_path"].as_str().unwrap().to_owned();
+
+        let seeded = EditorialReview::find_or_fail(review_id).await?;
+        assert!(seeded.workflow_run_id.is_none());
+        assert!(seeded.reviewer_id.is_none());
+
+        // 1. User with ONLY `entries.publish:articles` MUST get 403 on BOTH
+        //    `POST /cp/ai/reviews/{id}/approve` AND `POST /cp/reviews/{id}/decide` (plus `/reject`).
+        app.post(format!("/cp/ai/reviews/{review_id}/approve"))
+            .acting_as(&publish_only)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await
+            .assert_forbidden();
+
+        app.post(format!("/cp/ai/reviews/{review_id}/reject"))
+            .acting_as(&publish_only)
+            .header("accept", "application/json")
+            .json(json!({ "reason": "nope" }))
+            .await
+            .assert_forbidden();
+
+        app.post(format!("/cp/reviews/{review_id}/decide"))
+            .acting_as(&publish_only)
+            .header("accept", "application/json")
+            .json(json!({ "decision": "approved" }))
+            .await
+            .assert_forbidden();
+
+        let editor_json: Value = app
+            .get(format!("/cp/collections/articles/entries/{entry_id}"))
+            .acting_as(&publish_only)
+            .header("accept", "application/json")
+            .await
+            .json();
+        assert_eq!(editor_json["activeReview"]["canDecide"], false);
+        assert_eq!(EditorialReview::find_or_fail(review_id).await?.status, "in_review");
+
+        // 2. Pre-validation before claiming: corrupt required `title` on disk -> `approve` returns
+        //    422 WITHOUT flipping `editorial_reviews.status` to `approved`.
+        write_file(
+            dir.path(),
+            &source_path,
+            &format!(
+                r#"---
+id: {entry_id}
+blueprint: collections/articles/article
+slug: unassigned-mcp-draft
+status: in_review
+title: ""
+summary: Broken required title.
+---
+"#
+            ),
+        );
+        let state = laravel::resolve::<app::state::AppState>().await?;
+        state.content_store.reload_full().await?;
+
+        app.post(format!("/cp/ai/reviews/{review_id}/approve"))
+            .acting_as(&ai_reviewer)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await
+            .assert_unprocessable();
+        assert_eq!(
+            EditorialReview::find_or_fail(review_id).await?.status,
+            "in_review",
+            "failed pre-validation must not commit editorial_reviews as approved"
+        );
+
+        // 3. Restore valid title -> authorized reviewer succeeds cleanly via `/cp/reviews/{id}/decide`.
+        write_file(
+            dir.path(),
+            &source_path,
+            &format!(
+                r#"---
+id: {entry_id}
+blueprint: collections/articles/article
+slug: unassigned-mcp-draft
+status: in_review
+title: Unassigned MCP Draft Fixed
+summary: Ready to ship.
+---
+"#
+            ),
+        );
+        state.content_store.reload_full().await?;
+
+        let ok_decide = app
+            .post(format!("/cp/reviews/{review_id}/decide"))
+            .acting_as(&ai_reviewer)
+            .header("accept", "application/json")
+            .json(json!({ "decision": "approved" }))
+            .await;
+        ok_decide.assert_ok();
+        assert_eq!(ok_decide.json()["entryStatus"], "published");
+        assert_eq!(EditorialReview::find_or_fail(review_id).await?.status, "approved");
+
+        Ok(())
+    })
+    .await
+}

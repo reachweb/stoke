@@ -983,6 +983,51 @@ async fn observed_transaction_runs_post_commit_hooks_strictly_on_commit_and_skip
             0
         );
 
+        // 4. When `db::transaction` returns an `AfterCommitError` AFTER SQL committed,
+        //    `run_observed_transaction` MUST still run `on_commit` before propagating `Err`.
+        let after_commit_err_hits = Arc::new(AtomicUsize::new(0));
+        let hits_ac = Arc::clone(&after_commit_err_hits);
+        let ac_res: laravel::Result<()> =
+            app::http::handlers::cp::workflows::run_observed_transaction(
+                async |_tx| {
+                    create!(AuditLog {
+                        actor_type: "system",
+                        actor_id: None,
+                        transport: Some("test".to_owned()),
+                        action: "test.tx.after_commit_err",
+                        target_path: None,
+                        diff_summary: None,
+                        before_hash: None,
+                        after_hash: None,
+                        outcome: "ok",
+                        duration_ms: None,
+                    })
+                    .await?;
+                    db::after_commit(|| async {
+                        Err::<(), _>(laravel::Error::msg("simulated after_commit hook failure"))
+                    })
+                    .await?;
+                    Ok(((), ()))
+                },
+                move |()| async move {
+                    hits_ac.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await;
+        assert!(ac_res.is_err());
+        assert_eq!(
+            after_commit_err_hits.load(Ordering::SeqCst),
+            1,
+            "on_commit must still run when SQL committed prior to AfterCommitError"
+        );
+        assert_eq!(
+            AuditLog::query()
+                .filter(AuditLog::action.eq("test.tx.after_commit_err"))
+                .count()
+                .await?,
+            1
+        );
+
         Ok(())
     })
     .await
@@ -1207,6 +1252,324 @@ async fn workflow_runs_introspection_and_retry_endpoint_recover_failed_runs_with
         completed_retry.assert_status(409);
         assert_eq!(completed_retry.json()["error"], "workflow_not_retryable");
         assert_eq!(completed_retry.json()["status"], "completed");
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn scheduled_publish_preserves_schedule_row_until_upsert_succeeds_and_handles_published_replay()
+-> laravel::Result<()> {
+    let dir = build_workflows_workspace();
+    let app = workflows_app(dir.path());
+
+    app.scope(async || {
+        let admin = create!(User {
+            name: "Elena Vance",
+            email: "elena-sched-order@fieldnotes.dev",
+            password: "password-secret-123",
+            is_super_admin: true,
+        })
+        .await?;
+
+        let state = laravel::resolve::<AppState>().await?;
+        let now_chrono = app::compat::workflow::jiff_to_chrono(laravel::now().timestamp())?;
+        let publish_at = now_chrono + ChronoDuration::hours(2);
+
+        // 1. Schedule the article.
+        let sched_res = app
+            .post(format!("/cp/collections/articles/entries/{ARTICLE_ID}/schedule"))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "publishAt": publish_at.to_rfc3339() }))
+            .await;
+        sched_res.assert_ok();
+        let nonce = sched_res.json()["scheduleNonce"]
+            .as_str()
+            .expect("scheduleNonce")
+            .to_owned();
+
+        let run = app
+            .workflow(ScheduledPublishWorkflow {
+                entry_id: ARTICLE_ID.to_owned(),
+                collection: "articles".to_owned(),
+                site: "default".to_owned(),
+                publish_at_rfc3339: publish_at.to_rfc3339(),
+                schedule_nonce: nonce.clone(),
+            })
+            .await;
+        run.assert_sleeping();
+
+        // 2. Corrupt the required `title` on disk while leaving `status: scheduled` so
+        //    `upsert_entry` fails during the scheduled publish step.
+        fs::write(
+            dir.path().join("content/collections/articles/winter-notes.md"),
+            format!(
+                r#"---
+id: {ARTICLE_ID}
+blueprint: collections/articles/article
+title: ""
+slug: winter-notes
+status: scheduled
+published_at: {}
+updated_at: 2026-12-18T10:00:00Z
+summary: Temporarily broken required field.
+---
+Draft body content.
+"#,
+                publish_at.to_rfc3339()
+            ),
+        )?;
+        state.content_store.reload_full().await?;
+
+        // Wake the workflow past `publish_at`: `upsert_entry` fails, so `entry_schedules` MUST
+        // remain intact (NOT prematurely deleted before `upsert_entry`).
+        app.travel(3.hours());
+        let _ = run.advance().await;
+
+        let intact_row = EntrySchedule::query()
+            .filter(EntrySchedule::entry_id.eq(ARTICLE_ID))
+            .filter(EntrySchedule::site.eq("default"))
+            .first()
+            .await?
+            .expect("entry_schedules row must remain intact when upsert_entry fails");
+        assert_eq!(intact_row.schedule_nonce, nonce);
+        assert_eq!(
+            state
+                .content_store
+                .load()
+                .entries_by_id
+                .get(ARTICLE_ID)
+                .unwrap()
+                .status,
+            EntryStatus::Scheduled
+        );
+
+        // 3. Fix the entry on disk and retry -> publishes cleanly and ONLY THEN deletes row.
+        fs::write(
+            dir.path().join("content/collections/articles/winter-notes.md"),
+            format!(
+                r#"---
+id: {ARTICLE_ID}
+blueprint: collections/articles/article
+title: Recovered Scheduled Notes
+slug: winter-notes
+status: scheduled
+published_at: {}
+updated_at: 2026-12-18T10:00:00Z
+summary: Fixed before retry.
+---
+Draft body content.
+"#,
+                publish_at.to_rfc3339()
+            ),
+        )?;
+        state.content_store.reload_full().await?;
+
+        match WorkflowController::status(run.id()).await? {
+            Some(WorkflowRunStatus::Failed) => {
+                assert!(WorkflowController::retry(run.id()).await?);
+                if WorkflowController::status(run.id()).await? != Some(WorkflowRunStatus::Completed)
+                {
+                    let _ = run.advance().await;
+                }
+            }
+            _ => {
+                app.travel(2.minutes());
+                run.advance()
+                    .await
+                    .assert_completed_with(ScheduledPublishOutcome::Published);
+            }
+        }
+
+        assert_eq!(
+            WorkflowController::status(run.id()).await?,
+            Some(WorkflowRunStatus::Completed)
+        );
+        assert_eq!(
+            state
+                .content_store
+                .load()
+                .entries_by_id
+                .get(ARTICLE_ID)
+                .unwrap()
+                .status,
+            EntryStatus::Published
+        );
+        assert_eq!(EntrySchedule::query().count().await?, 0);
+
+        // 4. Benign concurrent-edit / replay case: if a stale schedule row exists for an entry
+        //    that is already `Published`, replay deletes the stale row and returns
+        //    `SkippedStatusChanged`.
+        let replay_now = app::compat::workflow::jiff_to_chrono(laravel::now().timestamp())?;
+        let replay_at = replay_now + ChronoDuration::hours(1);
+        let replay_ts = app::compat::workflow::chrono_to_jiff(replay_at)?;
+        create!(EntrySchedule {
+            entry_id: ARTICLE_ID,
+            collection: "articles",
+            site: "default",
+            schedule_nonce: "stale-published-replay-nonce",
+            workflow_run_id: None::<String>,
+            scheduled_at: replay_ts,
+            created_by: Some(admin.id),
+        })
+        .await?;
+
+        let replay_run = app
+            .workflow(ScheduledPublishWorkflow {
+                entry_id: ARTICLE_ID.to_owned(),
+                collection: "articles".to_owned(),
+                site: "default".to_owned(),
+                publish_at_rfc3339: replay_at.to_rfc3339(),
+                schedule_nonce: "stale-published-replay-nonce".to_owned(),
+            })
+            .await;
+        app.travel(2.hours());
+        replay_run
+            .advance()
+            .await
+            .assert_completed_with(ScheduledPublishOutcome::SkippedStatusChanged);
+        assert_eq!(EntrySchedule::query().count().await?, 0);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn decide_review_prevalidates_before_claim_and_idempotent_retry_cleans_up_side_effects()
+-> laravel::Result<()> {
+    let dir = build_workflows_workspace();
+    let app = workflows_app(dir.path());
+
+    app.scope(async || {
+        let admin = create!(User {
+            name: "Elena Vance",
+            email: "elena-approval-fix@fieldnotes.dev",
+            password: "password-secret-123",
+            is_super_admin: true,
+        })
+        .await?;
+
+        let state = laravel::resolve::<AppState>().await?;
+
+        // 1. Submit entry for review.
+        let submit = app
+            .post(format!(
+                "/cp/collections/articles/entries/{ARTICLE_ID}/submit-review"
+            ))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "reviewerId": admin.id }))
+            .await;
+        submit.assert_created();
+        let review_id = submit.json()["reviewId"].as_i64().unwrap();
+
+        // 2. Corrupt required `title` on disk -> `POST /cp/reviews/{id}/decide` MUST return 422
+        //    WITHOUT claiming `editorial_reviews` as `approved`.
+        fs::write(
+            dir.path().join("content/collections/articles/winter-notes.md"),
+            format!(
+                r#"---
+id: {ARTICLE_ID}
+blueprint: collections/articles/article
+title: ""
+slug: winter-notes
+status: in_review
+updated_at: 2026-12-18T10:00:00Z
+summary: Missing title.
+---
+Draft body content.
+"#
+            ),
+        )?;
+        state.content_store.reload_full().await?;
+
+        app.post(format!("/cp/reviews/{review_id}/decide"))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "decision": "approved" }))
+            .await
+            .assert_unprocessable();
+        assert_eq!(
+            EditorialReview::find_or_fail(review_id).await?.status,
+            "in_review",
+            "blueprint validation failure must not commit editorial_reviews as approved"
+        );
+
+        // 3. Simulate a step retry where disk is already `Published`, `editorial_reviews` is still
+        //    `in_review`, and a lingering schedule + cached HTML still exist -> idempotent replay
+        //    MUST still sync review status, delete the schedule, invalidate cache, and broadcast!
+        fs::write(
+            dir.path().join("content/collections/articles/winter-notes.md"),
+            format!(
+                r#"---
+id: {ARTICLE_ID}
+blueprint: collections/articles/article
+title: Published Before Step Retry
+slug: winter-notes
+status: published
+published_at: 2026-12-18T12:00:00Z
+updated_at: 2026-12-18T12:00:00Z
+summary: Already persisted to disk.
+---
+Published body.
+"#
+            ),
+        )?;
+        state.content_store.reload_full().await?;
+
+        let future_ts = app::compat::workflow::chrono_to_jiff(Utc::now() + ChronoDuration::hours(4))?;
+        create!(EntrySchedule {
+            entry_id: ARTICLE_ID,
+            collection: "articles",
+            site: "default",
+            schedule_nonce: "lingering-schedule-before-retry",
+            workflow_run_id: None::<String>,
+            scheduled_at: future_ts,
+            created_by: Some(admin.id),
+        })
+        .await?;
+
+        let now_real = Utc::now();
+        let tags: HashSet<String> = [format!("entry:{ARTICLE_ID}"), "collection:articles".to_owned()]
+            .into_iter()
+            .collect();
+        state.html_cache.insert(
+            "default",
+            "/articles/winter-notes",
+            CachedHtmlResponse::new(
+                Arc::from(b"<html>stale-before-retry</html>".as_slice()),
+                Arc::from("etag-stale-retry"),
+                Arc::from("text/html; charset=utf-8"),
+                now_real,
+                now_real + ChronoDuration::hours(24),
+                tags,
+            ),
+        );
+
+        let broadcasts = broadcast::fake();
+        let outcome = app::workflows::apply_review_decision_idempotent(
+            &state,
+            review_id,
+            Some(ReviewDecision::Approved {
+                reviewer_id: admin.id,
+                feedback: None,
+            }),
+        )
+        .await?;
+        assert_eq!(outcome, EditorialApprovalOutcome::Published);
+        assert_eq!(EditorialReview::find_or_fail(review_id).await?.status, "approved");
+        assert_eq!(EntrySchedule::query().count().await?, 0);
+        assert!(
+            state
+                .html_cache
+                .get("default", "/articles/winter-notes")
+                .is_none(),
+            "idempotent retry must still invalidate html_cache"
+        );
+        broadcasts.assert_broadcasted::<EditorialReviewUpdated>();
 
         Ok(())
     })

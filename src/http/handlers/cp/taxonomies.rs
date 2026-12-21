@@ -370,18 +370,18 @@ fn parse_query_map(request: &Request) -> HashMap<String, String> {
 }
 
 fn resolve_site(state: &AppState, session: &Session, requested: Option<&str>) -> String {
+    let config = state.content_store.config();
     if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty())
-        && state.config.sites.iter().any(|s| s.handle == req)
+        && config.sites.iter().any(|s| s.handle == req)
     {
         return req.to_owned();
     }
     if let Some(sess) = session.get::<String>(ACTIVE_SITE_SESSION_KEY)
-        && state.config.sites.iter().any(|s| s.handle == sess)
+        && config.sites.iter().any(|s| s.handle == sess)
     {
         return sess;
     }
-    state
-        .config
+    config
         .default_site()
         .map_or_else(|| "default".to_owned(), |s| s.handle.clone())
 }
@@ -943,9 +943,9 @@ pub async fn store_term(
         site,
     } = validated;
 
-    let multi_site = state.config.sites.len() > 1;
-    let default_site = state
-        .config
+    let config = state.content_store.config();
+    let multi_site = config.sites.len() > 1;
+    let default_site = config
         .default_site()
         .map_or_else(|| "default".to_owned(), |s| s.handle.clone());
 

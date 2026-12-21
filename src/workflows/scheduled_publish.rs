@@ -125,6 +125,9 @@ async fn execute_scheduled_publish_step(
         return Ok(ScheduledPublishOutcome::SkippedEntryMissing);
     }
 
+    // If the entry was already published (e.g. benign concurrent edit or step replay after a
+    // previous attempt wrote disk before deleting the schedule row) or transitioned away from
+    // `Scheduled`, clean up the stale schedule row and exit cleanly.
     if existing.status != EntryStatus::Scheduled {
         let _ = db::query!(
             "DELETE FROM entry_schedules WHERE entry_id = {entry_id} AND site = {site} AND schedule_nonce = {schedule_nonce}"
@@ -134,14 +137,18 @@ async fn execute_scheduled_publish_step(
         return Ok(ScheduledPublishOutcome::SkippedStatusChanged);
     }
 
-    // 3. Re-verify nonce right before mutating disk and atomically claim the schedule row first
-    //    so concurrent cancellation/rescheduling wins cleanly.
-    let deleted_rows = db::query!(
-        "DELETE FROM entry_schedules WHERE entry_id = {entry_id} AND site = {site} AND schedule_nonce = {schedule_nonce}"
-    )
-    .delete()
-    .await?;
-    if deleted_rows == 0 {
+    // 3. Re-verify active `schedule_nonce` immediately before mutating disk, run `upsert_entry`
+    //    first, and ONLY THEN delete the `entry_schedules` row. Leaving the row intact on
+    //    transient or `EtagMismatch` errors ensures step retries and manual workflow retries
+    //    succeed instead of falsely returning `SkippedStaleNonce` and stranding the entry.
+    let nonce_still_active = EntrySchedule::query()
+        .filter(EntrySchedule::entry_id.eq(entry_id))
+        .filter(EntrySchedule::site.eq(site))
+        .filter(EntrySchedule::schedule_nonce.eq(schedule_nonce))
+        .first()
+        .await?
+        .is_some();
+    if !nonce_still_active {
         return Ok(ScheduledPublishOutcome::SkippedStaleNonce);
     }
 
@@ -168,6 +175,12 @@ async fn execute_scheduled_publish_step(
         .upsert_entry(input)
         .await
         .map_err(|err| laravel::Error::msg(format!("failed to publish scheduled entry: {err}")))?;
+
+    db::query!(
+        "DELETE FROM entry_schedules WHERE entry_id = {entry_id} AND site = {site} AND schedule_nonce = {schedule_nonce}"
+    )
+    .delete()
+    .await?;
 
     // 4. Record immutable revision + audit log + lineage sync + cache invalidation + broadcast.
     let title = entry_display_title(&saved);

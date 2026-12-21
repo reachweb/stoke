@@ -18,7 +18,7 @@ use laravel::queue::Queueable;
 use laravel::time::ToSpan;
 use laravel::workflow::{Run, workflow};
 use stoke_core::schema::{CoercionOptions, EntryStatus};
-use stoke_core::store::UpsertEntryInput;
+use stoke_core::store::{StoreError, UpsertEntryInput};
 
 use crate::compat::workflow::{WorkflowController, chrono_to_jiff, review_token};
 use crate::events::EditorialReviewUpdated;
@@ -126,6 +126,107 @@ pub async fn broadcast_review_updated(
             "failed to broadcast EditorialReviewUpdated event"
         );
     }
+}
+
+struct IdempotentDecisionTarget {
+    entry_id: String,
+    collection: String,
+    site: String,
+    target_review_status: &'static str,
+    target_entry_status: EntryStatus,
+    reviewer_id: i64,
+    feedback: Option<String>,
+    now_ts: laravel::time::Timestamp,
+    cancel_reason: &'static str,
+}
+
+/// Ensures SQL review status, active schedule cleanup, cache invalidations, and
+/// `EditorialReviewUpdated` broadcast still complete cleanly when the target flat-file entry
+/// status was already persisted (either by a concurrent HTTP/worker caller or by a prior step
+/// attempt before retry), without writing duplicate revisions/audit/auto-commits.
+async fn finalize_already_applied_decision(
+    state: &AppState,
+    mut review: EditorialReview,
+    target: IdempotentDecisionTarget,
+) -> laravel::Result<()> {
+    struct IdempotentCleanupPostCommit {
+        state: AppState,
+        review_id: i64,
+        entry_id: String,
+        collection: String,
+        site: String,
+        target_review_status: &'static str,
+        target_entry_status: EntryStatus,
+        reviewer_id: i64,
+        cancel_reason: &'static str,
+        superseded_schedule_run_id: Option<String>,
+    }
+
+    let tx_state = state.clone();
+    let review_id_val = review.id;
+
+    run_observed_transaction(
+        async move |_tx| {
+            if review.status == "in_review" {
+                update!(review {
+                    status: target.target_review_status,
+                    reviewer_id: Some(target.reviewer_id),
+                    feedback: target.feedback.clone(),
+                    decided_at: Some(target.now_ts),
+                })
+                .await?;
+            }
+
+            let superseded_schedule_run_id =
+                delete_active_schedule_in_tx(&target.entry_id, &target.site)
+                    .await?
+                    .flatten();
+
+            let post = IdempotentCleanupPostCommit {
+                state: tx_state,
+                review_id: review_id_val,
+                entry_id: target.entry_id,
+                collection: target.collection,
+                site: target.site,
+                target_review_status: target.target_review_status,
+                target_entry_status: target.target_entry_status,
+                reviewer_id: target.reviewer_id,
+                cancel_reason: target.cancel_reason,
+                superseded_schedule_run_id,
+            };
+            Ok(((), post))
+        },
+        |post| async move {
+            let _ = WorkflowController::cancel_by_id_str(
+                post.superseded_schedule_run_id.as_deref(),
+                post.cancel_reason,
+            )
+            .await;
+
+            if post.target_entry_status == EntryStatus::Published {
+                post.state
+                    .html_cache
+                    .invalidate_tag(&format!("entry:{}", post.entry_id));
+                post.state
+                    .html_cache
+                    .invalidate_tag(&format!("collection:{}", post.collection));
+                if let Ok(mut guard) = post.state.sitemap_cache.write() {
+                    guard.clear();
+                }
+            }
+
+            broadcast_review_updated(
+                post.review_id,
+                &post.entry_id,
+                &post.collection,
+                &post.site,
+                post.target_review_status,
+                Some(post.reviewer_id),
+            )
+            .await;
+        },
+    )
+    .await
 }
 
 /// Applies an editorial approval or request-changes decision idempotently.
@@ -256,23 +357,38 @@ pub async fn apply_review_decision_idempotent(
         return Ok(EditorialApprovalOutcome::SkippedMissingEntry);
     };
 
+    let cancel_reason = match &decision {
+        ReviewDecision::Approved { .. } => "approved_and_published",
+        ReviewDecision::ChangesRequested { .. } => "changes_requested",
+    };
+    let outcome = match &decision {
+        ReviewDecision::Approved { .. } => EditorialApprovalOutcome::Published,
+        ReviewDecision::ChangesRequested { .. } => EditorialApprovalOutcome::ReturnedToDraft,
+    };
+
     // Idempotency guard: if the target entry status has already been persisted on disk (e.g.
-    // applied synchronously by the HTTP decision endpoint before a background worker ran), ensure
-    // SQL review status is synced and return without writing duplicate revisions/audit/broadcasts.
+    // applied synchronously by the HTTP decision endpoint before a background worker ran, or on
+    // step retry after a post-write DB failure), still run SQL status sync, active schedule
+    // deletion, cache invalidation, and `EditorialReviewUpdated` broadcast inside an observed
+    // transaction without writing duplicate revisions/audit/auto-commits.
     if existing.status == target_entry_status {
-        if review.status == "in_review" {
-            update!(review {
-                status: target_review_status,
-                reviewer_id: Some(reviewer_id),
-                feedback: feedback_opt.clone(),
-                decided_at: Some(now_ts),
-            })
-            .await?;
-        }
-        return Ok(match decision {
-            ReviewDecision::Approved { .. } => EditorialApprovalOutcome::Published,
-            ReviewDecision::ChangesRequested { .. } => EditorialApprovalOutcome::ReturnedToDraft,
-        });
+        finalize_already_applied_decision(
+            state,
+            review,
+            IdempotentDecisionTarget {
+                entry_id: existing.id.clone(),
+                collection: existing.collection.clone(),
+                site: existing.site.clone(),
+                target_review_status,
+                target_entry_status,
+                reviewer_id,
+                feedback: feedback_opt,
+                now_ts,
+                cancel_reason,
+            },
+        )
+        .await?;
+        return Ok(outcome);
     }
 
     let (reviewer_name, reviewer_email) = User::find(reviewer_id)
@@ -306,11 +422,50 @@ pub async fn apply_review_decision_idempotent(
         coercion_options: CoercionOptions::default(),
     };
 
-    let saved = state
-        .content_store
-        .upsert_entry(input)
-        .await
-        .map_err(|err| laravel::Error::msg(format!("failed to apply review decision: {err}")))?;
+    let saved = match state.content_store.upsert_entry(input).await {
+        Ok(saved) => saved,
+        Err(StoreError::EtagMismatch { .. }) => {
+            // Defeat HTTP-vs-worker concurrent `EtagMismatch` races: if another caller already
+            // transitioned this entry to `target_entry_status`, treat the disk write as already
+            // applied and complete idempotent cleanup cleanly instead of returning 500.
+            let latest_graph = state.content_store.load();
+            let already_at_target = latest_graph
+                .entries_by_id
+                .get(&existing.id)
+                .is_some_and(|entry| {
+                    entry.collection == existing.collection
+                        && entry.site == existing.site
+                        && entry.status == target_entry_status
+                });
+            if already_at_target {
+                finalize_already_applied_decision(
+                    state,
+                    review,
+                    IdempotentDecisionTarget {
+                        entry_id: existing.id.clone(),
+                        collection: existing.collection.clone(),
+                        site: existing.site.clone(),
+                        target_review_status,
+                        target_entry_status,
+                        reviewer_id,
+                        feedback: feedback_opt,
+                        now_ts,
+                        cancel_reason,
+                    },
+                )
+                .await?;
+                return Ok(outcome);
+            }
+            return Err(laravel::Error::msg(
+                "failed to apply review decision: entry was modified concurrently",
+            ));
+        }
+        Err(err) => {
+            return Err(laravel::Error::msg(format!(
+                "failed to apply review decision: {err}"
+            )));
+        }
+    };
 
     let title = entry_display_title(&saved);
     let rev_msg = match &decision {
@@ -325,17 +480,9 @@ pub async fn apply_review_decision_idempotent(
         ReviewDecision::Approved { .. } => "workflow.review_approved",
         ReviewDecision::ChangesRequested { .. } => "workflow.review_changes_requested",
     };
-    let cancel_reason = match &decision {
-        ReviewDecision::Approved { .. } => "approved_and_published",
-        ReviewDecision::ChangesRequested { .. } => "changes_requested",
-    };
     let git_action = match &decision {
         ReviewDecision::Approved { .. } => "approve-publish",
         ReviewDecision::ChangesRequested { .. } => "request-changes",
-    };
-    let outcome = match &decision {
-        ReviewDecision::Approved { .. } => EditorialApprovalOutcome::Published,
-        ReviewDecision::ChangesRequested { .. } => EditorialApprovalOutcome::ReturnedToDraft,
     };
 
     struct DecisionPostCommit {

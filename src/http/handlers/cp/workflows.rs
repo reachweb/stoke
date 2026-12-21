@@ -10,6 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::{DateTime, Utc};
@@ -25,7 +26,7 @@ use laravel::workflow::RunId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use stoke_core::schema::{CoercionOptions, EntryStatus};
-use stoke_core::store::{StoreError, UpsertEntryInput};
+use stoke_core::store::{ContentGraph, StoreError, UpsertEntryInput};
 
 use crate::compat::inertia::{FieldError, to_invalid_input};
 use crate::compat::workflow::{
@@ -35,7 +36,8 @@ use crate::http::handlers::cp::entries::{
     broadcast_entry_saved, build_etag_conflict_response, entry_display_title, forbidden_response,
     format_relative_time, json_map_to_field_values, json_no_store, load_user_roles,
     map_store_error_to_field_errors, not_found_response, record_cp_audit, resolve_expected_etag,
-    roles_allow_any, roles_allow_permission, status_slug, wants_json_api,
+    resolve_explicit_blueprint_for_collection, roles_allow_any, roles_allow_permission,
+    status_slug, wants_json_api,
 };
 use crate::http::handlers::cp::revisions::{
     delete_user_autosave, record_entry_revision_best_effort,
@@ -178,10 +180,13 @@ pub(crate) fn format_schedule_banner_label(dt: DateTime<Utc>) -> String {
 
 /// Checks whether `user` (with `roles`) is authorized to decide `review` fail-closed.
 ///
-/// Requires `entries.publish` on `review.collection` (or super-admin), AND one of:
-/// - `user` is the explicitly assigned reviewer (`review.reviewer_id == Some(user.id)`), OR
-/// - `user` is a super-admin or holds `reviews.approve` / `reviews.manage`, OR
-/// - the review has no specific assignee (`review.reviewer_id.is_none()`, e.g. MCP draft review).
+/// Requires super-admin, OR `entries.publish` on `review.collection` PLUS:
+/// - For MCP-authored reviews (`review.author_id.is_none()`): explicit assignment
+///   (`review.reviewer_id == Some(user.id)`) OR one of `reviews.approve`, `reviews.manage`,
+///   `ai.manage`, `settings.manage` (matching `user_can_decide_ai_review` in `ai_inbox.rs`).
+/// - For human-authored reviews (`review.author_id.is_some()`): explicit assignment
+///   (`review.reviewer_id == Some(user.id)`), OR `reviews.approve` / `reviews.manage`, OR no
+///   specific assignee (`review.reviewer_id.is_none()`).
 pub(crate) fn user_can_decide_review(user: &User, roles: &[Role], review: &EditorialReview) -> bool {
     if user.is_super_admin {
         return true;
@@ -191,6 +196,15 @@ pub(crate) fn user_can_decide_review(user: &User, roles: &[Role], review: &Edito
         return false;
     }
     let is_assigned = review.reviewer_id == Some(user.id);
+    if review.author_id.is_none() || review.workflow_run_id.is_none() {
+        let can_decide_ai = roles_allow_any(
+            user,
+            roles,
+            &["reviews.approve", "reviews.manage", "ai.manage", "settings.manage"],
+            None,
+        );
+        return is_assigned || can_decide_ai;
+    }
     let can_approve_any = roles_allow_any(user, roles, &["reviews.approve", "reviews.manage"], None);
     is_assigned || can_approve_any || review.reviewer_id.is_none()
 }
@@ -473,39 +487,66 @@ where
     CFut: Future<Output = ()> + Send + 'static,
 {
     let observer_slot: Arc<Mutex<Option<db::TransactionObserver>>> = Arc::new(Mutex::new(None));
+    let payload_slot: Arc<Mutex<Option<P>>> = Arc::new(Mutex::new(None));
     let slot_for_tx = Arc::clone(&observer_slot);
+    let payload_for_tx = Arc::clone(&payload_slot);
 
-    let (result, post_commit_payload) = Box::pin(db::transaction(async move |tx| {
+    let tx_result = Box::pin(db::transaction(async move |tx| {
         let observer = db::observe_transaction().unwrap_or_else(|| tx.observe());
         *slot_for_tx.lock().unwrap_or_else(PoisonError::into_inner) = Some(observer);
-        Box::pin(tx_body(tx)).await
+        let (value, post_commit_payload) = Box::pin(tx_body(tx)).await?;
+        *payload_for_tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(post_commit_payload);
+        Ok::<T, laravel::Error>(value)
     }))
-    .await?;
+    .await;
 
     let observer = observer_slot
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .take();
+    let post_commit_payload = payload_slot
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
 
-    match observer.as_ref().and_then(db::TransactionObserver::outcome) {
-        Some(db::TransactionOutcome::Committed) => {
-            Box::pin(on_commit(post_commit_payload)).await;
-        }
-        None => {
-            if let Some(observer) = observer {
-                db::after_commit(move || async move {
-                    if observer.wait().await == db::TransactionOutcome::Committed {
-                        Box::pin(on_commit(post_commit_payload)).await;
+    match tx_result {
+        Ok(result) => {
+            if let Some(payload) = post_commit_payload {
+                match observer.as_ref().and_then(db::TransactionObserver::outcome) {
+                    Some(db::TransactionOutcome::Committed) => {
+                        Box::pin(on_commit(payload)).await;
                     }
-                    Ok(())
-                })
-                .await?;
+                    None => {
+                        if let Some(observer) = observer {
+                            db::after_commit(move || async move {
+                                if observer.wait().await == db::TransactionOutcome::Committed {
+                                    Box::pin(on_commit(payload)).await;
+                                }
+                                Ok(())
+                            })
+                            .await?;
+                        }
+                    }
+                    Some(db::TransactionOutcome::RolledBack | db::TransactionOutcome::Unknown) => {}
+                }
             }
+            Ok(result)
         }
-        Some(db::TransactionOutcome::RolledBack | db::TransactionOutcome::Unknown) => {}
+        Err(err) => {
+            // If `db::transaction` returned an error AFTER the underlying SQL transaction already
+            // committed (for example `db::AfterCommitError` from a registered `after_commit` hook),
+            // still execute `on_commit` before propagating `err`.
+            if observer.as_ref().and_then(db::TransactionObserver::outcome)
+                == Some(db::TransactionOutcome::Committed)
+                && let Some(payload) = post_commit_payload
+            {
+                Box::pin(on_commit(payload)).await;
+            }
+            Err(err)
+        }
     }
-
-    Ok(result)
 }
 
 /// Marks all currently open `in_review` rows for `(entry_id, site)` as `cancelled` inside the
@@ -610,6 +651,7 @@ fn read_optional_json_body<T: for<'de> Deserialize<'de> + Default>(
 }
 
 fn build_transition_upsert(
+    graph: &ContentGraph,
     existing: &stoke_core::models::Entry,
     overrides: &OptionalEntryUpdateFields,
     next_status: EntryStatus,
@@ -617,6 +659,7 @@ fn build_transition_upsert(
     expected_etag: Option<String>,
     actor_name: &str,
 ) -> Result<UpsertEntryInput, Vec<FieldError>> {
+    let mut errors = Vec::new();
     let slug = match overrides
         .slug
         .as_deref()
@@ -626,10 +669,35 @@ fn build_transition_upsert(
         Some(s) => s.to_owned(),
         None => existing.slug.clone(),
     };
+    let blueprint = match graph.collections.get(&existing.collection) {
+        Some(collection_cfg) => match resolve_explicit_blueprint_for_collection(
+            graph,
+            collection_cfg,
+            overrides.blueprint.as_deref(),
+            Some(&existing.blueprint),
+        ) {
+            Ok(Some(bp_key)) => bp_key,
+            Ok(None) => existing.blueprint.clone(),
+            Err(fe) => {
+                errors.push(fe);
+                existing.blueprint.clone()
+            }
+        },
+        None => existing.blueprint.clone(),
+    };
     let data = match &overrides.data {
-        Some(raw) => json_map_to_field_values(raw)?,
+        Some(raw) => match json_map_to_field_values(raw) {
+            Ok(values) => values,
+            Err(errs) => {
+                errors.extend(errs);
+                existing.data.clone()
+            }
+        },
         None => existing.data.clone(),
     };
+    if !errors.is_empty() {
+        return Err(errors);
+    }
     let body_markdown = match &overrides.body_markdown {
         Some(body) => Some(body.clone()),
         None => existing.body_markdown.clone(),
@@ -638,11 +706,7 @@ fn build_transition_upsert(
     Ok(UpsertEntryInput {
         id: Some(existing.id.clone()),
         collection: existing.collection.clone(),
-        blueprint: overrides
-            .blueprint
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| Some(existing.blueprint.clone())),
+        blueprint: Some(blueprint),
         site: Some(existing.site.clone()),
         origin_id: existing.origin_id.clone(),
         slug,
@@ -655,6 +719,45 @@ fn build_transition_upsert(
         expected_etag,
         coercion_options: CoercionOptions::default(),
     })
+}
+
+/// Best-effort compensating restore of an entry's prior on-disk state if the follow-up SQL
+/// transaction rolls back after `upsert_entry` already wrote to disk.
+///
+/// Guarded by `expected_etag: Some(written_etag)` so a concurrent legitimate edit made after our
+/// disk write is never overwritten.
+async fn restore_entry_after_tx_failure(
+    state: &AppState,
+    prior: &stoke_core::models::Entry,
+    written_etag: &str,
+    operation: &str,
+) {
+    let restore_input = UpsertEntryInput {
+        id: Some(prior.id.clone()),
+        collection: prior.collection.clone(),
+        blueprint: Some(prior.blueprint.clone()),
+        site: Some(prior.site.clone()),
+        origin_id: prior.origin_id.clone(),
+        slug: prior.slug.clone(),
+        status: prior.status,
+        published_at: prior.published_at,
+        updated_at: Some(prior.updated_at),
+        updated_by: prior.updated_by.clone(),
+        data: prior.data.clone(),
+        body_markdown: prior.body_markdown.clone(),
+        expected_etag: Some(written_etag.to_owned()),
+        coercion_options: CoercionOptions::default(),
+    };
+
+    if let Err(restore_err) = state.content_store.upsert_entry(restore_input).await {
+        tracing::error!(
+            target: "stoke::workflows",
+            entry_id = %prior.id,
+            operation = %operation,
+            error = %restore_err,
+            "failed compensating disk restore after workflow database transaction failure"
+        );
+    }
 }
 
 // ============================================================================
@@ -751,6 +854,7 @@ pub async fn publish_now(
     };
 
     let input = build_transition_upsert(
+        &graph,
         &existing,
         &payload.entry_fields,
         EntryStatus::Published,
@@ -961,6 +1065,7 @@ pub async fn schedule_entry(
     };
 
     let input = build_transition_upsert(
+        &graph,
         &existing,
         &payload.entry_fields,
         EntryStatus::Scheduled,
@@ -1036,9 +1141,11 @@ pub async fn schedule_entry(
     let tx_saved_rel = saved_rel.clone();
     let tx_title = title.clone();
     let tx_before_hash = before_hash.clone();
+    let tx_committed = Arc::new(AtomicBool::new(false));
+    let committed_for_post = Arc::clone(&tx_committed);
 
-    let run_id_str = run_observed_transaction(
-        async move |_tx| {
+    let run_id_str = match run_observed_transaction(
+        async move |tx| {
             let started = ScheduledPublishWorkflow {
                 entry_id: tx_saved.id.clone(),
                 collection: tx_saved.collection.clone(),
@@ -1055,6 +1162,7 @@ pub async fn schedule_entry(
             let previous_run_id = if let Some(mut prev_row) = EntrySchedule::query()
                 .filter(EntrySchedule::entry_id.eq(&tx_saved.id))
                 .filter(EntrySchedule::site.eq(&tx_saved.site))
+                .lock_for_update()
                 .first()
                 .await?
             {
@@ -1069,17 +1177,65 @@ pub async fn schedule_entry(
                 .await?;
                 old_id
             } else {
-                create!(EntrySchedule {
-                    entry_id: tx_saved.id.clone(),
-                    collection: tx_saved.collection.clone(),
-                    site: tx_saved.site.clone(),
-                    schedule_nonce: tx_nonce.clone(),
-                    workflow_run_id: Some(run_id_str.clone()),
-                    scheduled_at: scheduled_ts,
-                    created_by: Some(tx_user.id),
-                })
-                .await?;
-                None
+                // Run insert inside a savepoint so a PostgreSQL concurrent-insert unique
+                // violation on `(entry_id, site)` rolls back only the savepoint
+                // (preventing SQLSTATE 25P02) and converges via locked update.
+                let insert_result = {
+                    let mut savepoint = tx.begin().await?;
+                    let res = savepoint
+                        .scope(async |_sp| {
+                            create!(EntrySchedule {
+                                entry_id: tx_saved.id.clone(),
+                                collection: tx_saved.collection.clone(),
+                                site: tx_saved.site.clone(),
+                                schedule_nonce: tx_nonce.clone(),
+                                workflow_run_id: Some(run_id_str.clone()),
+                                scheduled_at: scheduled_ts,
+                                created_by: Some(tx_user.id),
+                            })
+                            .await
+                        })
+                        .await;
+                    match res {
+                        Ok(_) => {
+                            savepoint.commit().await?;
+                            Ok(())
+                        }
+                        Err(err) => {
+                            savepoint.rollback().await?;
+                            Err(err)
+                        }
+                    }
+                };
+
+                match insert_result {
+                    Ok(()) => None,
+                    Err(err) => {
+                        if !db::is_unique_violation(&err) {
+                            return Err(err);
+                        }
+                        if let Some(mut prev_row) = EntrySchedule::query()
+                            .filter(EntrySchedule::entry_id.eq(&tx_saved.id))
+                            .filter(EntrySchedule::site.eq(&tx_saved.site))
+                            .lock_for_update()
+                            .first()
+                            .await?
+                        {
+                            let old_id = prev_row.workflow_run_id.clone();
+                            update!(prev_row {
+                                collection: tx_saved.collection.clone(),
+                                schedule_nonce: tx_nonce.clone(),
+                                workflow_run_id: Some(run_id_str.clone()),
+                                scheduled_at: scheduled_ts,
+                                created_by: Some(tx_user.id),
+                            })
+                            .await?;
+                            old_id
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                }
             };
 
             let cancelled_reviews =
@@ -1099,7 +1255,8 @@ pub async fn schedule_entry(
             };
             Ok((run_id_str, post))
         },
-        |post| async move {
+        move |post| async move {
+            committed_for_post.store(true, Ordering::SeqCst);
             // Best-effort revision, autosave cleanup, and audit writes run post-commit so a
             // secondary-table error can never abort the primary PostgreSQL transaction (`25P02`).
             record_entry_revision_best_effort(
@@ -1152,7 +1309,22 @@ pub async fn schedule_entry(
             broadcast_entry_saved(&post.saved, &post.title).await;
         },
     )
-    .await?;
+    .await
+    {
+        Ok(id) => id,
+        Err(err) => {
+            if !tx_committed.load(Ordering::SeqCst) {
+                restore_entry_after_tx_failure(
+                    &state,
+                    &existing,
+                    &saved.content_hash,
+                    "schedule_entry",
+                )
+                .await;
+            }
+            return Err(err);
+        }
+    };
 
     if wants_json_api(&request) {
         return Ok(json_no_store(
@@ -1272,6 +1444,7 @@ pub async fn revert_to_draft(
     };
 
     let input = build_transition_upsert(
+        &graph,
         &existing,
         &payload.entry_fields,
         EntryStatus::Draft,
@@ -1495,6 +1668,7 @@ pub async fn submit_for_review(
     };
 
     let input = build_transition_upsert(
+        &graph,
         &existing,
         &payload.entry_fields,
         EntryStatus::InReview,
@@ -1559,8 +1733,10 @@ pub async fn submit_for_review(
     let tx_message = message.clone();
     let tx_note = note.clone();
     let tx_before_hash = before_hash.clone();
+    let tx_committed = Arc::new(AtomicBool::new(false));
+    let committed_for_post = Arc::clone(&tx_committed);
 
-    let (review_row, run_id_str) = run_observed_transaction(
+    let (review_row, run_id_str) = match run_observed_transaction(
         async move |_tx| {
             // Atomically clear any active schedule and supersede prior open reviews inside the
             // `BEGIN IMMEDIATE` transaction so at most one active review exists per entry.
@@ -1630,7 +1806,8 @@ pub async fn submit_for_review(
             };
             Ok(((review_row, run_id_str), post))
         },
-        |post| async move {
+        move |post| async move {
+            committed_for_post.store(true, Ordering::SeqCst);
             // Best-effort revision, autosave cleanup, and audit writes run post-commit so a
             // secondary-table error can never abort the primary PostgreSQL transaction (`25P02`).
             record_entry_revision_best_effort(
@@ -1669,7 +1846,22 @@ pub async fn submit_for_review(
             broadcast_entry_saved(&post.saved, &post.title).await;
         },
     )
-    .await?;
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            if !tx_committed.load(Ordering::SeqCst) {
+                restore_entry_after_tx_failure(
+                    &state,
+                    &existing,
+                    &saved.content_hash,
+                    "submit_for_review",
+                )
+                .await;
+            }
+            return Err(err);
+        }
+    };
 
     if wants_json_api(&request) {
         return Ok(json_no_store(
@@ -1811,6 +2003,75 @@ pub async fn decide_review(
             .into());
         }
     };
+
+    if review.status != "in_review" {
+        return Ok(json_no_store(
+            StatusCode::CONFLICT,
+            json!({
+                "error": "review_already_decided",
+                "message": "This review has already been decided.",
+            }),
+        ));
+    }
+
+    // Pre-validate the target entry against its Blueprint before claiming `editorial_reviews` on
+    // approval so validation errors return `422` cleanly without leaving the review committed as
+    // `'approved'` while the flat file stays unpublished.
+    if next_review_status == "approved" {
+        let graph = state.content_store.load();
+        if let Some(existing) = graph
+            .entries_by_id
+            .get(&review.entry_id)
+            .filter(|e| e.collection == review.collection && e.site == review.site)
+            && existing.status != EntryStatus::Published
+        {
+            let collection_title = graph
+                .collections
+                .get(&existing.collection)
+                .map_or(existing.collection.as_str(), |c| c.title.as_str());
+            let validate_input = UpsertEntryInput {
+                id: Some(existing.id.clone()),
+                collection: existing.collection.clone(),
+                blueprint: Some(existing.blueprint.clone()),
+                site: Some(existing.site.clone()),
+                origin_id: existing.origin_id.clone(),
+                slug: existing.slug.clone(),
+                status: EntryStatus::Published,
+                published_at: existing.published_at.or_else(|| Some(current_wall_utc())),
+                updated_at: None,
+                updated_by: Some(user.name.clone()),
+                data: existing.data.clone(),
+                body_markdown: existing.body_markdown.clone(),
+                expected_etag: None,
+                coercion_options: CoercionOptions::default(),
+            };
+            match state.content_store.validate_entry_input(&validate_input) {
+                Ok(diagnostics) if !diagnostics.is_empty() => {
+                    let errs = map_store_error_to_field_errors(
+                        &StoreError::ValidationFailed { diagnostics },
+                        collection_title,
+                        &existing.slug,
+                    )
+                    .unwrap_or_else(|| {
+                        vec![FieldError::new(
+                            "data",
+                            "Entry failed blueprint validation.",
+                        )]
+                    });
+                    return Err(to_invalid_input(&errs, None).into());
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    if let Some(errs) =
+                        map_store_error_to_field_errors(&err, collection_title, &existing.slug)
+                    {
+                        return Err(to_invalid_input(&errs, None).into());
+                    }
+                    return Err(std::io::Error::other(err.to_string()).into());
+                }
+            }
+        }
+    }
 
     // Atomic guarded transition inside a `BEGIN IMMEDIATE` transaction observed via
     // `db::observe_transaction` prevents duplicate approvals or racing double-clicks and defers

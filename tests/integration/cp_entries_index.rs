@@ -1116,3 +1116,136 @@ async fn precognition_validates_entries_slug_uri_collisions_relations_and_terms_
     })
     .await
 }
+
+#[laravel::test]
+async fn entry_update_and_transitions_reject_unknown_blueprints_and_validate_empty_blueprint()
+-> laravel::Result<()> {
+    let workspace = build_cp_workspace();
+    let app = app_for_workspace(workspace.path());
+
+    app.scope(async || {
+        let admin = create!(User {
+            name: "Theo Brennan",
+            email: "theo-bp-guard@fieldnotes.dev",
+            password: "BlueprintGuardPass2026!",
+            is_super_admin: true,
+        })
+        .await?;
+
+        // 1. Normal PUT with empty `blueprint: ""` MUST fall back to `existing.blueprint` and
+        //    still enforce required/min_length Blueprint validation (never bypassing it).
+        let empty_bp_put = app
+            .put("/cp/collections/articles/entries/01JART00000000000000000002")
+            .header("Accept", "application/json")
+            .json(json!({
+                "slug": "blueprints-in-git",
+                "status": "draft",
+                "blueprint": "",
+                "data": { "title": "" }
+            }))
+            .acting_as(&admin)
+            .await;
+        empty_bp_put.assert_unprocessable();
+        let empty_bp_json: Value = empty_bp_put.json();
+        assert!(
+            empty_bp_json["errors"]["data.title"].is_array(),
+            "empty blueprint must still validate against existing.blueprint: {empty_bp_json}"
+        );
+
+        // 2. Precognition PUT with whitespace `blueprint: "   "` also validates against existing.blueprint.
+        let precog_empty_bp = app
+            .put("/cp/collections/articles/entries/01JART00000000000000000002")
+            .precognitive()
+            .json(json!({
+                "slug": "blueprints-in-git",
+                "status": "draft",
+                "blueprint": "   ",
+                "data": { "title": "Hi" }
+            }))
+            .acting_as(&admin)
+            .await;
+        precog_empty_bp.assert_unprocessable();
+        assert!(
+            precog_empty_bp.json()["errors"]["data.title"].is_array(),
+            "Precognition with blank blueprint must still validate fields"
+        );
+
+        // 3. Normal PUT with unknown `blueprint: "nonexistent"` returns 422 on `blueprint`.
+        let unknown_bp_put = app
+            .put("/cp/collections/articles/entries/01JART00000000000000000002")
+            .header("Accept", "application/json")
+            .json(json!({
+                "slug": "blueprints-in-git",
+                "status": "draft",
+                "blueprint": "nonexistent",
+                "data": { "title": "Valid Title Length" }
+            }))
+            .acting_as(&admin)
+            .await;
+        unknown_bp_put.assert_unprocessable();
+        let unknown_bp_json: Value = unknown_bp_put.json();
+        assert!(
+            unknown_bp_json["errors"]["blueprint"].is_array(),
+            "expected 422 blueprint error: {unknown_bp_json}"
+        );
+
+        // 4. Precognition PUT with unknown or cross-collection blueprint also returns 422 on `blueprint`.
+        let precog_unknown_bp = app
+            .put("/cp/collections/articles/entries/01JART00000000000000000002")
+            .precognitive()
+            .header("Precognition-Validate-Only", "blueprint")
+            .json(json!({
+                "slug": "blueprints-in-git",
+                "status": "draft",
+                "blueprint": "nonexistent",
+                "data": { "title": "Valid Title Length" }
+            }))
+            .acting_as(&admin)
+            .await;
+        precog_unknown_bp.assert_unprocessable();
+        assert!(precog_unknown_bp.json()["errors"]["blueprint"].is_array());
+
+        let cross_collection_bp = app
+            .put("/cp/collections/articles/entries/01JART00000000000000000002")
+            .header("Accept", "application/json")
+            .json(json!({
+                "slug": "blueprints-in-git",
+                "status": "draft",
+                "blueprint": "collections/authors/author",
+                "data": { "title": "Valid Title Length" }
+            }))
+            .acting_as(&admin)
+            .await;
+        cross_collection_bp.assert_unprocessable();
+        assert!(cross_collection_bp.json()["errors"]["blueprint"].is_array());
+
+        // 5. Workflow transitions (`POST .../publish`) also reject unknown blueprints and validate
+        //    against `existing.blueprint` when `blueprint` is blank.
+        let transition_unknown = app
+            .post("/cp/collections/articles/entries/01JART00000000000000000002/publish")
+            .header("Accept", "application/json")
+            .json(json!({
+                "blueprint": "nonexistent",
+                "data": { "title": "Valid Title Length" }
+            }))
+            .acting_as(&admin)
+            .await;
+        transition_unknown.assert_unprocessable();
+        assert!(transition_unknown.json()["errors"]["blueprint"].is_array());
+
+        let transition_blank = app
+            .post("/cp/collections/articles/entries/01JART00000000000000000002/publish")
+            .header("Accept", "application/json")
+            .json(json!({
+                "blueprint": "",
+                "data": { "title": "" }
+            }))
+            .acting_as(&admin)
+            .await;
+        transition_blank.assert_unprocessable();
+        assert!(transition_blank.json()["errors"]["data.title"].is_array());
+
+        Ok(())
+    })
+    .await
+}

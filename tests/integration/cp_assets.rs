@@ -1026,3 +1026,31 @@ media:
     })
     .await
 }
+
+#[laravel::test]
+async fn cp_assets_serve_file_returns_413_for_files_exceeding_max_bytes() -> laravel::Result<()> {
+    let dir = build_assets_workspace(false);
+    let oversized_path = dir
+        .path()
+        .join("storage/app/public/assets/oversized-preview.bin");
+    // Sparse file exceeding the 64 MiB serve_file ceiling (zero real disk blocks allocated).
+    let file = fs::File::create(&oversized_path)?;
+    file.set_len(64 * 1024 * 1024 + 1024)?;
+
+    let app = app_for_workspace(&dir);
+
+    app.scope(async || {
+        let admin = create_admin().await?;
+
+        let resp = app
+            .get("/cp/assets/file/oversized-preview.bin")
+            .acting_as(&admin)
+            .await;
+        resp.assert_status(413);
+        let body: Value = resp.json();
+        assert_eq!(body["error"], "file_too_large");
+
+        Ok(())
+    })
+    .await
+}

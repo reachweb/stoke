@@ -762,7 +762,13 @@ pub async fn update(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if !state.config.sites.iter().any(|s| s.handle == req_site) {
+        if !state
+            .content_store
+            .config()
+            .sites
+            .iter()
+            .any(|s| s.handle == req_site)
+        {
             return Err(to_invalid_input(
                 &[FieldError::new("site", format!("Unknown site '{req_site}'."))],
                 None,

@@ -791,18 +791,18 @@ pub(crate) fn parse_query_map(request: &Request) -> HashMap<String, String> {
 }
 
 pub(crate) fn resolve_site(state: &AppState, session: &Session, requested: Option<&str>) -> String {
+    let config = state.content_store.config();
     if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty())
-        && state.config.sites.iter().any(|s| s.handle == req)
+        && config.sites.iter().any(|s| s.handle == req)
     {
         return req.to_owned();
     }
     if let Some(sess) = session.get::<String>(ACTIVE_SITE_SESSION_KEY)
-        && state.config.sites.iter().any(|s| s.handle == sess)
+        && config.sites.iter().any(|s| s.handle == sess)
     {
         return sess;
     }
-    state
-        .config
+    config
         .default_site()
         .map_or_else(|| "default".to_owned(), |s| s.handle.clone())
 }
@@ -1079,9 +1079,9 @@ fn build_collection_meta(
     user: &User,
     roles: &[Role],
 ) -> CollectionMetaDto {
+    let config = state.content_store.config();
     let cp_prefix = state.config.brand.cp_prefix.trim_end_matches('/');
-    let sites: Vec<CollectionSiteOptionDto> = state
-        .config
+    let sites: Vec<CollectionSiteOptionDto> = config
         .sites
         .iter()
         .filter(|s| collection.sites.is_empty() || collection.sites.iter().any(|h| h == &s.handle))
@@ -1445,6 +1445,58 @@ pub(crate) fn resolve_blueprint_for_collection(
     }
 
     fallback_default_blueprint(collection)
+}
+
+/// Validates an explicitly requested `blueprint` key against blueprints registered for `collection`.
+///
+/// - Absent, empty, or whitespace-only values return `Ok(None)` so callers fall back to the
+///   existing entry's blueprint (on update/transition) or collection default (on create).
+/// - Non-empty values must resolve to a registered blueprint belonging to `collection` (or match
+///   the fallback blueprint when the collection has no registered blueprint files).
+/// - Unknown or cross-collection blueprint keys fail closed with a `blueprint` [`FieldError`].
+pub(crate) fn resolve_explicit_blueprint_for_collection(
+    graph: &ContentGraph,
+    collection: &CollectionConfig,
+    requested_key: Option<&str>,
+    existing_blueprint: Option<&str>,
+) -> Result<Option<String>, FieldError> {
+    let Some(trimmed) = requested_key.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+
+    let expected_ns = format!("collections/{}", collection.handle);
+    let belongs_to_collection = |bp: &Blueprint| {
+        let key = bp.key();
+        bp.namespace == expected_ns
+            || collection.default_blueprint.as_deref() == Some(key.as_str())
+            || collection.default_blueprint.as_deref() == Some(bp.handle.as_str())
+    };
+
+    if let Some(bp) = graph.resolve_collection_blueprint(trimmed, &collection.handle)
+        && belongs_to_collection(bp)
+    {
+        return Ok(Some(bp.key()));
+    }
+
+    if blueprints_for_collection(graph, collection).is_empty() {
+        if let Some(existing_bp) = existing_blueprint
+            && trimmed == existing_bp
+        {
+            return Ok(Some(existing_bp.to_owned()));
+        }
+        let fallback_key = format!("collections/{}/{}", collection.handle, collection.handle);
+        if trimmed == fallback_key || trimmed == collection.handle {
+            return Ok(Some(fallback_key));
+        }
+    }
+
+    Err(FieldError::new(
+        "blueprint",
+        format!(
+            "Blueprint '{trimmed}' is not registered for collection '{}'.",
+            collection.handle
+        ),
+    ))
 }
 
 pub(crate) fn build_graph_hints(state: &AppState, graph: &ContentGraph) -> GraphSchemaHints {
@@ -2617,12 +2669,24 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedEntryStore {
         }
 
         let site = resolve_site(&app_state, &session, payload.site.as_deref());
-        let bp = resolve_blueprint_for_collection(&graph, collection_cfg, payload.blueprint.as_deref());
+        let blueprint_key = match resolve_explicit_blueprint_for_collection(
+            &graph,
+            collection_cfg,
+            payload.blueprint.as_deref(),
+            None,
+        ) {
+            Ok(Some(bp_key)) => bp_key,
+            Ok(None) => resolve_blueprint_for_collection(&graph, collection_cfg, None).key(),
+            Err(fe) => {
+                errors.push(fe);
+                resolve_blueprint_for_collection(&graph, collection_cfg, None).key()
+            }
+        };
 
         let input = UpsertEntryInput {
             id: None,
             collection: handle.clone(),
-            blueprint: Some(bp.key()),
+            blueprint: Some(blueprint_key),
             site: Some(site),
             origin_id,
             slug: slug.clone(),
@@ -2843,10 +2907,24 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedEntryUpdate {
             }
         };
 
+        let blueprint_key = match resolve_explicit_blueprint_for_collection(
+            &graph,
+            &collection_cfg,
+            payload.blueprint.as_deref(),
+            Some(&existing.blueprint),
+        ) {
+            Ok(Some(bp_key)) => bp_key,
+            Ok(None) => existing.blueprint.clone(),
+            Err(fe) => {
+                errors.push(fe);
+                existing.blueprint.clone()
+            }
+        };
+
         let input = UpsertEntryInput {
             id: Some(existing.id.clone()),
             collection: handle.clone(),
-            blueprint: payload.blueprint.or_else(|| Some(existing.blueprint.clone())),
+            blueprint: Some(blueprint_key),
             site: Some(existing.site.clone()),
             origin_id: existing.origin_id.clone(),
             slug: slug.clone(),
@@ -4383,7 +4461,8 @@ pub async fn tree(
 
     let total_pages = count_tree_dto_nodes(&nodes);
     let site_domain = state
-        .config
+        .content_store
+        .config()
         .site(&site)
         .map(extract_site_domain)
         .unwrap_or_else(|| "localhost".to_owned());
@@ -4480,7 +4559,13 @@ pub async fn update_tree(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if !state.config.sites.iter().any(|s| s.handle == req_site) {
+        if !state
+            .content_store
+            .config()
+            .sites
+            .iter()
+            .any(|s| s.handle == req_site)
+        {
             return Err(to_invalid_input(
                 &[FieldError::new("site", format!("Unknown site '{req_site}'."))],
                 None,

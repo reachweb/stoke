@@ -850,18 +850,50 @@ fn fieldset_to_editable(state: &AppState, fs: &Fieldset) -> EditableSchemaDocDto
     }
 }
 
+fn unique_placeholder_section_key(seen_keys: &mut HashSet<String>, idx: usize) -> String {
+    let mut suffix = 0usize;
+    loop {
+        let candidate = if suffix == 0 {
+            format!("section_placeholder_{idx}")
+        } else {
+            format!("section_placeholder_{idx}_{suffix}")
+        };
+        if seen_keys.insert(candidate.clone()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+fn push_unique_field_errors(dst: &mut Vec<FieldError>, incoming: Vec<FieldError>) {
+    for err in incoming {
+        let exists = dst
+            .iter()
+            .any(|e| e.field_path == err.field_path && e.message == err.message);
+        if !exists {
+            dst.push(err);
+        }
+    }
+}
+
 fn build_blueprint_from_payload(
     parsed_key: &ParsedSchemaKey,
     payload: &UpdateSchemaPayload,
-) -> Result<Blueprint, Vec<FieldError>> {
+) -> (Blueprint, Vec<FieldError>) {
     let mut errors = Vec::new();
-    let title = payload.title.trim();
-    if title.is_empty() || title.chars().count() > 200 || title.chars().any(char::is_control) {
+    let raw_title = payload.title.trim();
+    let effective_title = if raw_title.is_empty()
+        || raw_title.chars().count() > 200
+        || raw_title.chars().any(char::is_control)
+    {
         errors.push(FieldError::new(
             "title",
             "Title is required (1–200 printable characters).",
         ));
-    }
+        "Untitled".to_owned()
+    } else {
+        raw_title.to_owned()
+    };
 
     if payload.sections.is_empty() {
         errors.push(FieldError::new(
@@ -874,20 +906,21 @@ fn build_blueprint_from_payload(
     let mut seen_keys = HashSet::new();
     for (idx, sec) in payload.sections.iter().enumerate() {
         let sec_key = sec.key.trim();
-        if !is_valid_snake_segment(sec_key) {
+        let effective_key = if !is_valid_snake_segment(sec_key) {
             errors.push(FieldError::new(
                 format!("sections.{idx}.key"),
                 format!("Section key '{sec_key}' must match ^[a-z0-9_]+$."),
             ));
-            continue;
-        }
-        if !seen_keys.insert(sec_key.to_owned()) {
+            unique_placeholder_section_key(&mut seen_keys, idx)
+        } else if !seen_keys.insert(sec_key.to_owned()) {
             errors.push(FieldError::new(
                 format!("sections.{idx}.key"),
                 format!("Duplicate section key '{sec_key}'."),
             ));
-            continue;
-        }
+            unique_placeholder_section_key(&mut seen_keys, idx)
+        } else {
+            sec_key.to_owned()
+        };
         let sec_display = sec.display.trim();
         if sec_display.is_empty() {
             errors.push(FieldError::new(
@@ -900,10 +933,10 @@ fn build_blueprint_from_payload(
             _ => SectionPlacement::Main,
         };
         sections.insert(
-            sec_key.to_owned(),
+            effective_key.clone(),
             BlueprintSection {
                 display: if sec_display.is_empty() {
-                    sec_key.to_owned()
+                    effective_key
                 } else {
                     sec_display.to_owned()
                 },
@@ -913,14 +946,10 @@ fn build_blueprint_from_payload(
         );
     }
 
-    if !errors.is_empty() {
-        return Err(errors);
-    }
-
-    Ok(Blueprint {
+    let bp = Blueprint {
         handle: parsed_key.handle().to_owned(),
         namespace: parsed_key.namespace().to_owned(),
-        title: title.to_owned(),
+        title: effective_title,
         description: payload
             .description
             .as_deref()
@@ -940,32 +969,37 @@ fn build_blueprint_from_payload(
             .filter(|s| !s.is_empty())
             .map(str::to_owned),
         sections,
-    })
+    };
+
+    (bp, errors)
 }
 
 fn build_fieldset_from_payload(
     handle: &str,
     payload: &UpdateSchemaPayload,
-) -> Result<Fieldset, Vec<FieldError>> {
+) -> (Fieldset, Vec<FieldError>) {
     let mut errors = Vec::new();
-    let title = payload.title.trim();
-    if title.is_empty() || title.chars().count() > 200 || title.chars().any(char::is_control) {
+    let raw_title = payload.title.trim();
+    let effective_title = if raw_title.is_empty()
+        || raw_title.chars().count() > 200
+        || raw_title.chars().any(char::is_control)
+    {
         errors.push(FieldError::new(
             "title",
             "Title is required (1–200 printable characters).",
         ));
-    }
-    if !errors.is_empty() {
-        return Err(errors);
-    }
+        "Untitled".to_owned()
+    } else {
+        raw_title.to_owned()
+    };
     let fields: Vec<BlueprintFieldEntry> = payload
         .sections
         .iter()
         .flat_map(|s| s.fields.iter().cloned())
         .collect();
-    Ok(Fieldset {
+    let fs = Fieldset {
         handle: handle.to_owned(),
-        title: title.to_owned(),
+        title: effective_title,
         description: payload
             .description
             .as_deref()
@@ -973,7 +1007,8 @@ fn build_fieldset_from_payload(
             .filter(|s| !s.is_empty())
             .map(str::to_owned),
         fields,
-    })
+    };
+    (fs, errors)
 }
 
 fn map_blueprint_error_to_field_errors(err: &BlueprintError) -> Vec<FieldError> {
@@ -1275,8 +1310,9 @@ fn build_builder_catalogs(state: &AppState, graph: &ContentGraph) -> BuilderCata
     }
 }
 
-/// Builds and validates a Fieldset/Block/Blueprint AST + YAML round-trip + resolved imports
-/// without compiling Draft 2020-12 JSON Schema (shared by `ValidatedBlueprintUpdate` and preview).
+/// Builds and validates a Fieldset/Block/Blueprint AST + YAML round-trip + resolved imports +
+/// cross-schema dependent resolution without compiling Draft 2020-12 JSON Schema (shared by
+/// `ValidatedBlueprintUpdate` and `POST /cp/blueprints/preview`).
 fn validate_schema_ast(
     graph: &ContentGraph,
     parsed_key: &ParsedSchemaKey,
@@ -1284,12 +1320,17 @@ fn validate_schema_ast(
 ) -> Result<(ValidatedSchemaAst, String), (String, Vec<FieldError>)> {
     match parsed_key {
         ParsedSchemaKey::Fieldset { handle } => {
-            let fs = build_fieldset_from_payload(handle, payload)
-                .map_err(|errors| (String::new(), errors))?;
-            let yaml = serialize_fieldset_yaml(&fs)
-                .map_err(|msg| (String::new(), vec![FieldError::new("schema", msg)]))?;
+            let (fs, mut errors) = build_fieldset_from_payload(handle, payload);
+            let had_meta_errors = !errors.is_empty();
+            let yaml = match serialize_fieldset_yaml(&fs) {
+                Ok(y) => y,
+                Err(msg) => {
+                    push_unique_field_errors(&mut errors, vec![FieldError::new("schema", msg)]);
+                    return Err((String::new(), errors));
+                }
+            };
             if let Err(err) = Fieldset::from_yaml_str(&yaml) {
-                return Err((yaml, map_blueprint_error_to_field_errors(&err)));
+                push_unique_field_errors(&mut errors, map_blueprint_error_to_field_errors(&err));
             }
             let mut candidate_fieldsets = graph.fieldsets.clone();
             candidate_fieldsets.insert(fs.handle.clone(), Arc::new(fs.clone()));
@@ -1313,24 +1354,94 @@ fn validate_schema_ast(
                 )]),
             };
             if let Err(err) = probe.resolve_fields(&candidate_fieldsets, &graph.blocks) {
-                return Err((yaml, map_blueprint_error_to_field_errors(&err)));
+                push_unique_field_errors(&mut errors, map_blueprint_error_to_field_errors(&err));
+            }
+            // Mirror `ContentStore::save_fieldset` cross-schema checks so fieldset->blueprint
+            // handle collisions and cycle errors are caught in preview & Precognition before PUT.
+            let mut block_keys: Vec<&String> = graph.blocks.keys().collect();
+            block_keys.sort();
+            for key in block_keys {
+                if let Some(blk) = graph.blocks.get(key)
+                    && let Err(err) = blk.resolve_fields(&candidate_fieldsets, &graph.blocks)
+                {
+                    push_unique_field_errors(
+                        &mut errors,
+                        map_blueprint_error_to_field_errors(&err),
+                    );
+                }
+            }
+            let mut bp_keys: Vec<&String> = graph.blueprints.keys().collect();
+            bp_keys.sort();
+            for key in bp_keys {
+                if let Some(bp) = graph.blueprints.get(key)
+                    && let Err(err) = bp.resolve_fields(&candidate_fieldsets, &graph.blocks)
+                {
+                    push_unique_field_errors(
+                        &mut errors,
+                        map_blueprint_error_to_field_errors(&err),
+                    );
+                }
+            }
+            if !errors.is_empty() {
+                return Err((if had_meta_errors { String::new() } else { yaml }, errors));
             }
             Ok((ValidatedSchemaAst::Fieldset(fs), yaml))
         }
         ParsedSchemaKey::Block { .. } | ParsedSchemaKey::Blueprint { .. } => {
-            let bp = build_blueprint_from_payload(parsed_key, payload)
-                .map_err(|errors| (String::new(), errors))?;
-            let yaml = serialize_blueprint_yaml(&bp)
-                .map_err(|msg| (String::new(), vec![FieldError::new("schema", msg)]))?;
+            let (bp, mut errors) = build_blueprint_from_payload(parsed_key, payload);
+            let had_meta_errors = !errors.is_empty();
+            let yaml = match serialize_blueprint_yaml(&bp) {
+                Ok(y) => y,
+                Err(msg) => {
+                    push_unique_field_errors(&mut errors, vec![FieldError::new("schema", msg)]);
+                    return Err((String::new(), errors));
+                }
+            };
             if let Err(err) = Blueprint::from_yaml_str(&yaml) {
-                return Err((yaml, map_blueprint_error_to_field_errors(&err)));
+                push_unique_field_errors(&mut errors, map_blueprint_error_to_field_errors(&err));
             }
+            let is_block = matches!(parsed_key, ParsedSchemaKey::Block { .. });
             let mut candidate_blocks = graph.blocks.clone();
-            if matches!(parsed_key, ParsedSchemaKey::Block { .. }) {
+            if is_block {
                 candidate_blocks.insert(bp.handle.clone(), Arc::new(bp.clone()));
             }
             if let Err(err) = bp.resolve_fields(&graph.fieldsets, &candidate_blocks) {
-                return Err((yaml, map_blueprint_error_to_field_errors(&err)));
+                push_unique_field_errors(&mut errors, map_blueprint_error_to_field_errors(&err));
+            }
+            // Mirror `ContentStore::save_blueprint` cross-schema checks for blocks so mutual
+            // block cycles and dependent collisions are caught in preview & Precognition.
+            if is_block {
+                let mut block_keys: Vec<&String> = candidate_blocks.keys().collect();
+                block_keys.sort();
+                for key in block_keys {
+                    if key == &bp.handle {
+                        continue;
+                    }
+                    if let Some(blk) = candidate_blocks.get(key)
+                        && let Err(err) = blk.resolve_fields(&graph.fieldsets, &candidate_blocks)
+                    {
+                        push_unique_field_errors(
+                            &mut errors,
+                            map_blueprint_error_to_field_errors(&err),
+                        );
+                    }
+                }
+                let mut bp_keys: Vec<&String> = graph.blueprints.keys().collect();
+                bp_keys.sort();
+                for key in bp_keys {
+                    if let Some(existing_bp) = graph.blueprints.get(key)
+                        && let Err(err) =
+                            existing_bp.resolve_fields(&graph.fieldsets, &candidate_blocks)
+                    {
+                        push_unique_field_errors(
+                            &mut errors,
+                            map_blueprint_error_to_field_errors(&err),
+                        );
+                    }
+                }
+            }
+            if !errors.is_empty() {
+                return Err((if had_meta_errors { String::new() } else { yaml }, errors));
             }
             Ok((ValidatedSchemaAst::Blueprint(bp), yaml))
         }

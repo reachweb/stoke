@@ -120,13 +120,13 @@ pub async fn index(
     session: Session,
 ) -> laravel::Result<Page> {
     let now = Utc::now();
+    let config = state.content_store.config();
     let cp_prefix = state.config.brand.cp_prefix.trim_end_matches('/');
     let active_site = session
         .get::<String>(ACTIVE_SITE_SESSION_KEY)
-        .filter(|handle| state.config.sites.iter().any(|s| s.handle == *handle))
+        .filter(|handle| config.sites.iter().any(|s| s.handle == *handle))
         .unwrap_or_else(|| {
-            state
-                .config
+            config
                 .default_site()
                 .map_or_else(|| "default".to_owned(), |s| s.handle.clone())
         });

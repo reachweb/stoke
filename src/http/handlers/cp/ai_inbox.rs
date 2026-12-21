@@ -17,7 +17,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use laravel::auth::Authenticated;
@@ -35,8 +35,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use stoke_core::codec::frontmatter_serializer_options;
 use stoke_core::fs::{SafePath, atomic_write_string};
-use stoke_core::schema::CoercionOptions;
-use stoke_core::store::{UpsertEntryInput, parse_entry_snapshot};
+use stoke_core::schema::{CoercionOptions, EntryStatus};
+use stoke_core::store::{StoreError, UpsertEntryInput, parse_entry_snapshot};
 use stoke_mcp::McpScope;
 use tokio::sync::OnceCell;
 
@@ -49,8 +49,9 @@ use crate::http::precognition::{
 use crate::http::handlers::cp::entries::{
     broadcast_entry_saved, collect_backlinks_for_targets, entry_display_title, forbidden_response,
     format_relative_time, format_table_timestamp, json_no_store, load_user_roles,
-    not_found_response, read_json_payload, record_cp_audit, resolve_blueprint_dto,
-    resolve_blueprint_for_collection, roles_allow_any, roles_allow_permission, wants_json_api,
+    map_store_error_to_field_errors, not_found_response, read_json_payload, record_cp_audit,
+    resolve_blueprint_dto, resolve_blueprint_for_collection, roles_allow_any,
+    roles_allow_permission, wants_json_api,
 };
 use crate::http::handlers::cp::revisions::{
     delete_all_autosaves_for_entry, field_map_to_json_value, record_entry_revision_best_effort,
@@ -1285,16 +1286,93 @@ pub async fn approve_review(
         );
     }
 
-    // Verify target entry still exists before claiming the review.
-    let graph = state.content_store.load();
-    if !graph.entries_by_id.contains_key(&review.entry_id) {
-        return Ok(not_found_response(
-            &request,
-            &format!(
-                "Entry '{}' referenced by review #{review_id} no longer exists on disk.",
-                review.entry_id
-            ),
+    if review.status != "in_review" {
+        return Ok(json_no_store_strict(
+            StatusCode::CONFLICT,
+            json!({
+                "ok": false,
+                "error": "review_already_decided",
+                "status": review.status,
+                "message": "This draft review has already been decided.",
+            }),
         ));
+    }
+
+    // Verify target entry still exists and passes Blueprint validation BEFORE claiming the review
+    // so validation errors return `422` cleanly without committing `editorial_reviews.status = 'approved'`.
+    {
+        let graph = state.content_store.load();
+        let Some(existing) = graph
+            .entries_by_id
+            .get(&review.entry_id)
+            .filter(|e| e.collection == review.collection && e.site == review.site)
+        else {
+            return Ok(not_found_response(
+                &request,
+                &format!(
+                    "Entry '{}' referenced by review #{review_id} no longer exists on disk.",
+                    review.entry_id
+                ),
+            ));
+        };
+
+        if existing.status != EntryStatus::Published {
+            let collection_title = graph
+                .collections
+                .get(&existing.collection)
+                .map_or(existing.collection.as_str(), |c| c.title.as_str());
+            let validate_input = UpsertEntryInput {
+                id: Some(existing.id.clone()),
+                collection: existing.collection.clone(),
+                blueprint: Some(existing.blueprint.clone()),
+                site: Some(existing.site.clone()),
+                origin_id: existing.origin_id.clone(),
+                slug: existing.slug.clone(),
+                status: EntryStatus::Published,
+                published_at: existing.published_at.or_else(|| Some(Utc::now())),
+                updated_at: None,
+                updated_by: Some(user.name.clone()),
+                data: existing.data.clone(),
+                body_markdown: existing.body_markdown.clone(),
+                expected_etag: None,
+                coercion_options: CoercionOptions::default(),
+            };
+            match state.content_store.validate_entry_input(&validate_input) {
+                Ok(diagnostics) if !diagnostics.is_empty() => {
+                    let errs = map_store_error_to_field_errors(
+                        &StoreError::ValidationFailed { diagnostics },
+                        collection_title,
+                        &existing.slug,
+                    )
+                    .unwrap_or_else(|| {
+                        vec![FieldError::new(
+                            "data",
+                            "Entry failed blueprint validation.",
+                        )]
+                    });
+                    return handle_validation_error(
+                        &request,
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "validation_failed",
+                        errs,
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    if let Some(errs) =
+                        map_store_error_to_field_errors(&err, collection_title, &existing.slug)
+                    {
+                        return handle_validation_error(
+                            &request,
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "validation_failed",
+                            errs,
+                        );
+                    }
+                    return Err(io::Error::other(err.to_string()).into());
+                }
+            }
+        }
     }
 
     // Atomically transition `in_review -> approved` inside a `BEGIN IMMEDIATE` transaction
@@ -1506,37 +1584,16 @@ pub async fn reject_review(
         }
     }
 
-    // Atomically transition review row `in_review -> rejected` and clear any active schedule
-    // inside a `BEGIN IMMEDIATE` transaction observed via `db::observe_transaction`. Best-effort
-    // revision/autosave/localization/audit writes, workflow cancellations, cache invalidations,
-    // auto-commit, and Reverb broadcasts run strictly after `TransactionOutcome::Committed` so a
-    // secondary-table error can never abort the PostgreSQL transaction (`25P02`).
+    // Keep the `BEGIN IMMEDIATE` transaction strictly SQL-only: claim `editorial_reviews`, load
+    // the baseline revision snapshot (if any), and delete any active `entry_schedules` row.
+    // Flat-file `upsert_entry` (revert) / `delete_entry` (discard), autosave/localization/audit
+    // cleanup, workflow cancellations, cache invalidations, auto-commit, and Reverb broadcasts run
+    // strictly after `TransactionOutcome::Committed` so disk I/O never runs inside an open DB tx.
     let now_ts = chrono_to_jiff(Utc::now()).unwrap_or_else(|_| laravel::now().timestamp());
     let title = existing_entry
         .as_deref()
         .map(entry_display_title)
         .unwrap_or_else(|| review.entry_id.clone());
-
-    enum RejectOutcome {
-        Reverted {
-            restored: Arc<stoke_core::models::Entry>,
-            restored_title: String,
-            rel: String,
-            base_rev_id: i64,
-            before_hash: String,
-        },
-        RevertFailed {
-            base_rev_id: i64,
-        },
-        Discarded {
-            entry_id: String,
-            collection: String,
-            slug: String,
-            rel: String,
-            before_hash: String,
-        },
-        EntryAbsent,
-    }
 
     struct RejectPostCommit {
         state: AppState,
@@ -1545,21 +1602,24 @@ pub async fn reject_review(
         review_entry_id: String,
         review_collection: String,
         review_site: String,
+        review_base_revision_id: Option<i64>,
         review_workflow_run_id: Option<String>,
         reason: Option<String>,
         title: String,
+        base_rev_snapshot: Option<String>,
         superseded_schedule_run_id: Option<String>,
-        outcome: RejectOutcome,
+        result_slot: Arc<Mutex<Option<Result<&'static str, String>>>>,
     }
 
+    let result_slot: Arc<Mutex<Option<Result<&'static str, String>>>> = Arc::new(Mutex::new(None));
     let tx_state = (*state).clone();
     let tx_user = user.clone();
     let tx_review = review.clone();
     let tx_reason = reason.clone();
-    let tx_existing_entry = existing_entry;
     let tx_title = title.clone();
+    let slot_for_post = Arc::clone(&result_slot);
 
-    let action_taken_opt: Option<&'static str> = run_observed_transaction(
+    let claimed: bool = run_observed_transaction(
         async move |_tx| {
             let reviewer_id = tx_user.id;
             let reason_ref = tx_reason.as_deref();
@@ -1570,99 +1630,19 @@ pub async fn reject_review(
             .await?;
 
             if claim == 0 {
-                return Ok((None, None));
+                return Ok((false, None));
             }
 
-            let mut action_taken: &'static str = "rejected";
-            let mut superseded_schedule_run_id: Option<String> = None;
-            let outcome: RejectOutcome;
-
-            if let Some(base_rev_id) = tx_review.base_revision_id {
-                // Restore prior baseline revision if the entry still exists.
-                let mut reverted_outcome: Option<RejectOutcome> = None;
-                if let Some(current_entry) = tx_existing_entry
-                    && let Some(base_rev) = Revision::find(base_rev_id).await?
-                    && let Ok(parsed) = parse_entry_snapshot(&base_rev.yaml_snapshot)
-                {
-                    let before_hash = current_entry.content_hash.clone();
-                    match tx_state
-                        .content_store
-                        .upsert_entry(UpsertEntryInput {
-                            id: Some(current_entry.id.clone()),
-                            collection: current_entry.collection.clone(),
-                            blueprint: parsed
-                                .blueprint
-                                .clone()
-                                .or_else(|| Some(current_entry.blueprint.clone())),
-                            site: Some(current_entry.site.clone()),
-                            origin_id: parsed.origin_id.clone(),
-                            slug: parsed
-                                .slug
-                                .clone()
-                                .unwrap_or_else(|| current_entry.slug.clone()),
-                            status: parsed.status.unwrap_or(current_entry.status),
-                            published_at: parsed.published_at,
-                            updated_at: None,
-                            updated_by: Some(tx_user.name.clone()),
-                            data: parsed.data,
-                            body_markdown: parsed.body_markdown,
-                            expected_etag: None,
-                            coercion_options: CoercionOptions::default(),
-                        })
-                        .await
-                    {
-                        Ok(restored) => {
-                            action_taken = "reverted";
-                            let restored_title = entry_display_title(&restored);
-                            let rel = restored.source_path.to_string_lossy().replace('\\', "/");
-                            reverted_outcome = Some(RejectOutcome::Reverted {
-                                restored,
-                                restored_title,
-                                rel,
-                                base_rev_id,
-                                before_hash,
-                            });
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                target: "stoke::ai_inbox",
-                                review_id,
-                                base_rev_id,
-                                error = %err,
-                                "failed to revert AI draft review to baseline revision"
-                            );
-                        }
-                    }
-                }
-                outcome = reverted_outcome.unwrap_or(RejectOutcome::RevertFailed { base_rev_id });
-            } else if let Some(current_entry) = tx_existing_entry {
-                // Brand-new AI draft with no prior saved baseline -> discard cleanly from disk.
-                let before_hash = current_entry.content_hash.clone();
-                let rel = current_entry.source_path.to_string_lossy().replace('\\', "/");
-                tx_state
-                    .content_store
-                    .delete_entry(&current_entry.id, None)
-                    .await
-                    .map_err(|err| {
-                        io::Error::other(format!("failed to discard AI draft: {err}"))
-                    })?;
-
-                superseded_schedule_run_id =
-                    delete_active_schedule_in_tx(&current_entry.id, &current_entry.site)
-                        .await?
-                        .flatten();
-
-                action_taken = "discarded";
-                outcome = RejectOutcome::Discarded {
-                    entry_id: current_entry.id.clone(),
-                    collection: current_entry.collection.clone(),
-                    slug: current_entry.slug.clone(),
-                    rel,
-                    before_hash,
-                };
+            let base_rev_snapshot = if let Some(base_rev_id) = tx_review.base_revision_id {
+                Revision::find(base_rev_id).await?.map(|rev| rev.yaml_snapshot)
             } else {
-                outcome = RejectOutcome::EntryAbsent;
-            }
+                None
+            };
+
+            let superseded_schedule_run_id =
+                delete_active_schedule_in_tx(&tx_review.entry_id, &tx_review.site)
+                    .await?
+                    .flatten();
 
             let post = RejectPostCommit {
                 state: tx_state,
@@ -1671,13 +1651,15 @@ pub async fn reject_review(
                 review_entry_id: tx_review.entry_id,
                 review_collection: tx_review.collection,
                 review_site: tx_review.site,
+                review_base_revision_id: tx_review.base_revision_id,
                 review_workflow_run_id: tx_review.workflow_run_id,
                 reason: tx_reason,
                 title: tx_title,
+                base_rev_snapshot,
                 superseded_schedule_run_id,
-                outcome,
+                result_slot: slot_for_post,
             };
-            Ok((Some(action_taken), Some(post)))
+            Ok((true, Some(post)))
         },
         |maybe_post| async move {
             let Some(post) = maybe_post else {
@@ -1695,62 +1677,117 @@ pub async fn reject_review(
             )
             .await;
 
-            match post.outcome {
-                RejectOutcome::Reverted {
-                    restored,
-                    restored_title,
-                    rel,
-                    base_rev_id,
-                    before_hash,
-                } => {
-                    record_entry_revision_best_effort(
-                        &post.state,
-                        &restored,
-                        Some(post.user.id),
-                        Some(format!(
-                            "Reverted AI draft review #{} to baseline revision #{base_rev_id}",
-                            post.review_id
-                        )),
-                    )
-                    .await;
-                    record_cp_audit(
-                        &post.user,
-                        "cp.ai_inbox.review_rejected",
-                        Some(rel.clone()),
-                        Some(format!(
-                            "Rejected review #{} and reverted '{restored_title}' to baseline{}",
-                            post.review_id,
-                            post.reason
-                                .as_deref()
-                                .map(|r| format!(": {r}"))
-                                .unwrap_or_default()
-                        )),
-                        Some(before_hash),
-                        Some(restored.content_hash.clone()),
-                    )
-                    .await;
+            let current_entry = post
+                .state
+                .content_store
+                .load()
+                .entries_by_id
+                .get(&post.review_entry_id)
+                .filter(|entry| {
+                    entry.collection == post.review_collection && entry.site == post.review_site
+                })
+                .cloned();
 
-                    post.state
-                        .html_cache
-                        .invalidate_tag(&format!("entry:{}", restored.id));
-                    post.state
-                        .html_cache
-                        .invalidate_tag(&format!("collection:{}", restored.collection));
-                    if let Ok(mut guard) = post.state.sitemap_cache.write() {
-                        guard.clear();
+            let mut action_taken: &'static str = "rejected";
+
+            if let Some(base_rev_id) = post.review_base_revision_id {
+                let mut reverted = false;
+                if let Some(current_entry) = current_entry
+                    && let Some(ref yaml_snapshot) = post.base_rev_snapshot
+                    && let Ok(parsed) = parse_entry_snapshot(yaml_snapshot)
+                {
+                    let before_hash = current_entry.content_hash.clone();
+                    match post
+                        .state
+                        .content_store
+                        .upsert_entry(UpsertEntryInput {
+                            id: Some(current_entry.id.clone()),
+                            collection: current_entry.collection.clone(),
+                            blueprint: parsed
+                                .blueprint
+                                .clone()
+                                .or_else(|| Some(current_entry.blueprint.clone())),
+                            site: Some(current_entry.site.clone()),
+                            origin_id: parsed.origin_id.clone(),
+                            slug: parsed
+                                .slug
+                                .clone()
+                                .unwrap_or_else(|| current_entry.slug.clone()),
+                            status: parsed.status.unwrap_or(current_entry.status),
+                            published_at: parsed.published_at,
+                            updated_at: None,
+                            updated_by: Some(post.user.name.clone()),
+                            data: parsed.data,
+                            body_markdown: parsed.body_markdown,
+                            expected_etag: None,
+                            coercion_options: CoercionOptions::default(),
+                        })
+                        .await
+                    {
+                        Ok(restored) => {
+                            reverted = true;
+                            action_taken = "reverted";
+                            let restored_title = entry_display_title(&restored);
+                            let rel = restored.source_path.to_string_lossy().replace('\\', "/");
+                            record_entry_revision_best_effort(
+                                &post.state,
+                                &restored,
+                                Some(post.user.id),
+                                Some(format!(
+                                    "Reverted AI draft review #{} to baseline revision #{base_rev_id}",
+                                    post.review_id
+                                )),
+                            )
+                            .await;
+                            record_cp_audit(
+                                &post.user,
+                                "cp.ai_inbox.review_rejected",
+                                Some(rel.clone()),
+                                Some(format!(
+                                    "Rejected review #{} and reverted '{restored_title}' to baseline{}",
+                                    post.review_id,
+                                    post.reason
+                                        .as_deref()
+                                        .map(|r| format!(": {r}"))
+                                        .unwrap_or_default()
+                                )),
+                                Some(before_hash),
+                                Some(restored.content_hash.clone()),
+                            )
+                            .await;
+
+                            post.state
+                                .html_cache
+                                .invalidate_tag(&format!("entry:{}", restored.id));
+                            post.state
+                                .html_cache
+                                .invalidate_tag(&format!("collection:{}", restored.collection));
+                            if let Ok(mut guard) = post.state.sitemap_cache.write() {
+                                guard.clear();
+                            }
+                            post.state
+                                .auto_commit_if_enabled(
+                                    &[rel],
+                                    &restored.collection,
+                                    "reject-revert",
+                                    &restored.slug,
+                                    &stoke_git::GitAuthor::new(&post.user.name, &post.user.email),
+                                )
+                                .await;
+                            broadcast_entry_saved(&restored, &restored_title).await;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                target: "stoke::ai_inbox",
+                                review_id = post.review_id,
+                                base_rev_id,
+                                error = %err,
+                                "failed to revert AI draft review to baseline revision"
+                            );
+                        }
                     }
-                    post.state
-                        .auto_commit_if_enabled(
-                            &[rel],
-                            &restored.collection,
-                            "reject-revert",
-                            &restored.slug,
-                            &stoke_git::GitAuthor::new(&post.user.name, &post.user.email),
-                        )
-                        .await;
-                    broadcast_entry_saved(&restored, &restored_title).await;
                 }
-                RejectOutcome::RevertFailed { base_rev_id } => {
+                if !reverted {
                     record_cp_audit(
                         &post.user,
                         "cp.ai_inbox.review_rejected",
@@ -1764,66 +1801,85 @@ pub async fn reject_review(
                     )
                     .await;
                 }
-                RejectOutcome::Discarded {
-                    entry_id,
-                    collection,
-                    slug,
-                    rel,
-                    before_hash,
-                } => {
-                    delete_all_autosaves_for_entry(&entry_id).await;
-                    delete_localization_states_for_entry(&entry_id).await;
-                    record_cp_audit(
-                        &post.user,
-                        "cp.ai_inbox.review_rejected",
-                        Some(rel.clone()),
-                        Some(format!(
-                            "Rejected and discarded AI draft '{}' (review #{}){}",
-                            post.title,
-                            post.review_id,
-                            post.reason
-                                .as_deref()
-                                .map(|r| format!(": {r}"))
-                                .unwrap_or_default()
-                        )),
-                        Some(before_hash),
-                        None,
+            } else if let Some(current_entry) = current_entry {
+                // Brand-new AI draft with no prior saved baseline -> discard cleanly from disk.
+                let before_hash = current_entry.content_hash.clone();
+                let rel = current_entry.source_path.to_string_lossy().replace('\\', "/");
+                if let Err(err) = post
+                    .state
+                    .content_store
+                    .delete_entry(&current_entry.id, None)
+                    .await
+                {
+                    *post
+                        .result_slot
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) =
+                        Some(Err(format!("failed to discard AI draft: {err}")));
+                    broadcast_review_updated(
+                        post.review_id,
+                        &post.review_entry_id,
+                        &post.review_collection,
+                        &post.review_site,
+                        "rejected",
+                        Some(post.user.id),
                     )
                     .await;
+                    return;
+                }
 
-                    post.state
-                        .html_cache
-                        .invalidate_tag(&format!("entry:{entry_id}"));
-                    post.state
-                        .html_cache
-                        .invalidate_tag(&format!("collection:{collection}"));
-                    if let Ok(mut guard) = post.state.sitemap_cache.write() {
-                        guard.clear();
-                    }
-                    post.state
-                        .auto_commit_if_enabled(
-                            &[rel],
-                            &collection,
-                            "reject-discard",
-                            &slug,
-                            &stoke_git::GitAuthor::new(&post.user.name, &post.user.email),
-                        )
-                        .await;
+                action_taken = "discarded";
+                delete_all_autosaves_for_entry(&current_entry.id).await;
+                delete_localization_states_for_entry(&current_entry.id).await;
+                record_cp_audit(
+                    &post.user,
+                    "cp.ai_inbox.review_rejected",
+                    Some(rel.clone()),
+                    Some(format!(
+                        "Rejected and discarded AI draft '{}' (review #{}){}",
+                        post.title,
+                        post.review_id,
+                        post.reason
+                            .as_deref()
+                            .map(|r| format!(": {r}"))
+                            .unwrap_or_default()
+                    )),
+                    Some(before_hash),
+                    None,
+                )
+                .await;
+
+                post.state
+                    .html_cache
+                    .invalidate_tag(&format!("entry:{}", current_entry.id));
+                post.state
+                    .html_cache
+                    .invalidate_tag(&format!("collection:{}", current_entry.collection));
+                if let Ok(mut guard) = post.state.sitemap_cache.write() {
+                    guard.clear();
                 }
-                RejectOutcome::EntryAbsent => {
-                    record_cp_audit(
-                        &post.user,
-                        "cp.ai_inbox.review_rejected",
-                        None,
-                        Some(format!(
-                            "Marked review #{} rejected (entry absent)",
-                            post.review_id
-                        )),
-                        None,
-                        None,
+                post.state
+                    .auto_commit_if_enabled(
+                        &[rel],
+                        &current_entry.collection,
+                        "reject-discard",
+                        &current_entry.slug,
+                        &stoke_git::GitAuthor::new(&post.user.name, &post.user.email),
                     )
                     .await;
-                }
+            } else {
+                record_cp_audit(
+                    &post.user,
+                    "cp.ai_inbox.review_rejected",
+                    None,
+                    Some(format!(
+                        "Marked review #{} rejected (entry absent)",
+                        post.review_id
+                    )),
+                    None,
+                    None,
+                )
+                .await;
             }
 
             broadcast_review_updated(
@@ -1835,11 +1891,16 @@ pub async fn reject_review(
                 Some(post.user.id),
             )
             .await;
+
+            *post
+                .result_slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(Ok(action_taken));
         },
     )
     .await?;
 
-    let Some(action_taken) = action_taken_opt else {
+    if !claimed {
         return Ok(json_no_store_strict(
             StatusCode::CONFLICT,
             json!({
@@ -1848,6 +1909,16 @@ pub async fn reject_review(
                 "message": "This draft review has already been decided.",
             }),
         ));
+    }
+
+    let post_outcome = result_slot
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    let action_taken = match post_outcome {
+        Some(Ok(action)) => action,
+        Some(Err(err_msg)) => return Err(io::Error::other(err_msg).into()),
+        None => "rejected",
     };
 
     let msg = match action_taken {

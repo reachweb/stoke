@@ -1083,3 +1083,243 @@ async fn precognition_validates_blueprints_settings_tokens_and_folders_without_s
     })
     .await
 }
+
+#[tokio::test]
+async fn blueprint_precognition_and_preview_report_field_and_cross_schema_errors_without_false_positives()
+-> laravel::Result<()> {
+    let dir = build_workspace();
+    let app = app_for_workspace(&dir);
+
+    app.scope(async || {
+        let admin = create_admin().await?;
+
+        // 1. Blank `title` + invalid section key/display MUST NOT abort AST validation early:
+        //    `Precognition-Validate-Only: fields.*` MUST still return 422 on reserved block field
+        //    handle `type` instead of falsely returning 204!
+        let bad_meta_and_field_payload = json!({
+            "kind": "block",
+            "handle": "callout",
+            "namespace": "blocks",
+            "title": "",
+            "sections": [
+                {
+                    "key": "Bad Key",
+                    "display": "",
+                    "placement": "main",
+                    "fields": [
+                        {
+                            "handle": "type",
+                            "display": "Type",
+                            "type": "text",
+                            "width": 100
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let precog_fields = app
+            .put("/cp/blueprints/blocks/callout")
+            .precognitive()
+            .header("Precognition-Validate-Only", "fields.*")
+            .json(bad_meta_and_field_payload.clone())
+            .acting_as(&admin)
+            .await;
+        precog_fields.assert_unprocessable();
+        let precog_fields_json: Value = precog_fields.json();
+        assert!(
+            precog_fields_json["errors"]["fields.type"].is_array(),
+            "fields.* Precognition must still surface field errors when title/section key are invalid: {precog_fields_json}"
+        );
+        assert!(precog_fields_json["errors"]["title"].is_null());
+
+        let preview_bad = app
+            .post("/cp/blueprints/preview")
+            .header("Accept", "application/json")
+            .json(bad_meta_and_field_payload)
+            .acting_as(&admin)
+            .await;
+        preview_bad.assert_ok();
+        let preview_bad_json: Value = preview_bad.json();
+        assert_eq!(preview_bad_json["valid"], false);
+        let preview_paths: Vec<&str> = preview_bad_json["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["path"].as_str())
+            .collect();
+        assert!(preview_paths.contains(&"title"), "{preview_paths:?}");
+        assert!(preview_paths.contains(&"sections.0.key"), "{preview_paths:?}");
+        assert!(preview_paths.contains(&"sections.0.display"), "{preview_paths:?}");
+        assert!(preview_paths.contains(&"fields.type"), "{preview_paths:?}");
+
+        // 2. Cross-schema fieldset -> blueprint handle collision is caught by both preview and
+        //    Precognition BEFORE PUT!
+        //    First attach `import: seo` to `collections/articles/article` (which already declares `title`).
+        app.put("/cp/blueprints/collections/articles/article")
+            .header("Accept", "application/json")
+            .json(json!({
+                "kind": "blueprint",
+                "handle": "article",
+                "namespace": "collections/articles",
+                "title": "Article",
+                "sections": [
+                    {
+                        "key": "main",
+                        "display": "Content",
+                        "placement": "main",
+                        "fields": [
+                            {
+                                "handle": "title",
+                                "display": "Title",
+                                "type": "text",
+                                "required": true,
+                                "width": 100
+                            },
+                            { "import": "seo" }
+                        ]
+                    }
+                ]
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_ok();
+
+        let colliding_fieldset_payload = json!({
+            "kind": "fieldset",
+            "handle": "seo",
+            "namespace": "fieldsets",
+            "title": "SEO Metadata",
+            "sections": [
+                {
+                    "key": "fields",
+                    "display": "Fields",
+                    "placement": "main",
+                    "fields": [
+                        {
+                            "handle": "title",
+                            "display": "Colliding Title",
+                            "type": "text",
+                            "width": 100
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let preview_collision = app
+            .post("/cp/blueprints/preview")
+            .header("Accept", "application/json")
+            .json(colliding_fieldset_payload.clone())
+            .acting_as(&admin)
+            .await;
+        preview_collision.assert_ok();
+        let preview_collision_json: Value = preview_collision.json();
+        assert_eq!(
+            preview_collision_json["valid"], false,
+            "fieldset->blueprint collision must fail preview: {preview_collision_json}"
+        );
+        assert!(
+            preview_collision_json["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["path"] == "fields.title")
+        );
+
+        let precog_collision = app
+            .put("/cp/blueprints/fieldsets/seo")
+            .precognitive()
+            .json(colliding_fieldset_payload)
+            .acting_as(&admin)
+            .await;
+        precog_collision.assert_unprocessable();
+        assert!(precog_collision.json()["errors"]["fields.title"].is_array());
+
+        // 3. Mutual block cycle (`wrapper` -> `callout` and candidate `callout` -> `wrapper`) is
+        //    detected by both preview and Precognition BEFORE PUT!
+        app.post("/cp/blueprints")
+            .header("Accept", "application/json")
+            .json(json!({
+                "kind": "block",
+                "handle": "wrapper",
+                "title": "Wrapper Block"
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_status(201);
+
+        app.put("/cp/blueprints/blocks/wrapper")
+            .header("Accept", "application/json")
+            .json(json!({
+                "kind": "block",
+                "handle": "wrapper",
+                "namespace": "blocks",
+                "title": "Wrapper Block",
+                "sections": [
+                    {
+                        "key": "main",
+                        "display": "Content",
+                        "placement": "main",
+                        "fields": [
+                            {
+                                "handle": "nested",
+                                "display": "Nested",
+                                "type": "replicator",
+                                "width": 100,
+                                "config": { "blocks": ["callout"] }
+                            }
+                        ]
+                    }
+                ]
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_ok();
+
+        let cyclic_callout_payload = json!({
+            "kind": "block",
+            "handle": "callout",
+            "namespace": "blocks",
+            "title": "Callout",
+            "sections": [
+                {
+                    "key": "main",
+                    "display": "Content",
+                    "placement": "main",
+                    "fields": [
+                        {
+                            "handle": "children",
+                            "display": "Children",
+                            "type": "replicator",
+                            "width": 100,
+                            "config": { "blocks": ["wrapper"] }
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let preview_cycle = app
+            .post("/cp/blueprints/preview")
+            .header("Accept", "application/json")
+            .json(cyclic_callout_payload.clone())
+            .acting_as(&admin)
+            .await;
+        preview_cycle.assert_ok();
+        assert_eq!(
+            preview_cycle.json()["valid"], false,
+            "mutual block cycle must fail preview"
+        );
+
+        app.put("/cp/blueprints/blocks/callout")
+            .precognitive()
+            .json(cyclic_callout_payload)
+            .acting_as(&admin)
+            .await
+            .assert_unprocessable();
+
+        Ok(())
+    })
+    .await
+}

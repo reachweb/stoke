@@ -1447,6 +1447,17 @@ pub async fn serve_file(
         Err(MediaError::InvalidPath(_)) => {
             return Ok((StatusCode::BAD_REQUEST, "Invalid asset path.").into_response());
         }
+        Err(MediaError::FileTooLarge { size, max_bytes }) => {
+            return Ok(cp_json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "file_too_large",
+                format!(
+                    "Asset size ({}) exceeds the {} limit.",
+                    format_bytes(size),
+                    format_bytes(max_bytes)
+                ),
+            ));
+        }
         Err(err) => {
             tracing::error!(error = %err, path = %trimmed, "failed reading CP asset file");
             return Ok((StatusCode::INTERNAL_SERVER_ERROR, "Failed to read asset.").into_response());
@@ -1671,6 +1682,7 @@ pub async fn upload(
             patch = patch.with_credit(Some(cr));
         }
         if let Ok(updated_meta) = state.media_service.update_meta(&uploaded.path, patch).await {
+            state.invalidate_media_metadata_cache(Some(&uploaded.path));
             uploaded.meta = Some(updated_meta);
         }
     }

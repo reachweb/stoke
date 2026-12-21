@@ -28,9 +28,10 @@ pub const MAX_VALIDATE_ONLY_PATTERNS: usize = 128;
 ///
 /// Supports comma-separated dotted field patterns where `*` matches one or more non-`.`
 /// characters within a single path segment (e.g. `slug`, `data.author`, `data.blocks.*.cta_url`).
-/// For concrete patterns without wildcards (e.g. `sections`, `sites`, `data.related`), descendant
-/// paths (`sections.0.key`, `data.related.0`) also match so validating a composite field reports
-/// nested item diagnostics cleanly while keeping sibling fields isolated.
+/// Both concrete and wildcard patterns (e.g. `sections`, `sections.*`, `data.blocks.*`,
+/// `data.related`) match exact paths and dot-separated descendant paths (`sections.0.key`,
+/// `data.blocks.0.cta_url`) while preventing partial segment prefix collisions (`slug` never
+/// matches `slug_extra`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidateOnlyMatcher(String);
 
@@ -117,16 +118,7 @@ fn matches_pattern(raw_pattern: &str, path: &str) -> bool {
     if pattern.is_empty() {
         return false;
     }
-    if matches_dotted_pattern(&pattern, path) {
-        return true;
-    }
-    // Concrete non-wildcard pattern matches direct/nested descendants separated by `.`
-    // (e.g., `sections` matches `sections.0.key`, `data.related` matches `data.related.0`,
-    // while `slug` never matches `slug_extra`).
-    !pattern.contains('*')
-        && path.len() > pattern.len()
-        && path.starts_with(&pattern)
-        && path.as_bytes()[pattern.len()] == b'.'
+    matches_dotted_pattern(&pattern, path)
 }
 
 fn matches_dotted_pattern(pattern: &str, path: &str) -> bool {
@@ -140,7 +132,13 @@ fn matches_dotted_pattern(pattern: &str, path: &str) -> bool {
                 }
             }
             (None, None) => return true,
-            _ => return false,
+            // Any matched segment prefix (concrete or wildcard, e.g. `sections`, `sections.*`,
+            // `data.blocks.*`, `fields.*`) matches dot-separated descendants while preventing
+            // partial segment prefix collisions (`slug` never matches `slug_extra`).
+            (None, Some(seg)) => {
+                return !seg.is_empty() && path_segments.all(|s| !s.is_empty());
+            }
+            (Some(_), None) => return false,
         }
     }
 }
@@ -247,6 +245,37 @@ mod tests {
         assert!(matcher.matches("sections"));
         assert!(matcher.matches("sections.0.key"));
         assert!(!matcher.matches("sections_extra"));
+    }
+
+    #[test]
+    fn validate_only_matcher_supports_descendants_of_wildcard_patterns_without_prefix_collisions() {
+        let matcher = ValidateOnlyMatcher::new("sections.*, data.blocks.*, fields.*, slug");
+
+        // Composite wildcard patterns match direct and deeply nested descendants.
+        assert!(matcher.matches("sections.0"));
+        assert!(matcher.matches("sections.0.key"));
+        assert!(matcher.matches("sections.0.fields.2.handle"));
+        assert!(matcher.matches("sections[0].display"));
+        assert!(!matcher.matches("sections"));
+        assert!(!matcher.matches("sections_extra.0.key"));
+
+        assert!(matcher.matches("data.blocks.0"));
+        assert!(matcher.matches("data.blocks.0.cta_url"));
+        assert!(matcher.matches("data.blocks[1].nested.href"));
+        assert!(!matcher.matches("data.blocks"));
+        assert!(!matcher.matches("data.blocks_extra.0.cta_url"));
+        assert!(!matcher.matches("data.title"));
+
+        assert!(matcher.matches("fields.type"));
+        assert!(matcher.matches("fields.title.width"));
+        assert!(matcher.matches("fields.seo_title.validate"));
+        assert!(!matcher.matches("fields"));
+        assert!(!matcher.matches("fields_extra.type"));
+
+        // Concrete patterns still block partial segment prefix collisions.
+        assert!(matcher.matches("slug"));
+        assert!(matcher.matches("meta.slug"));
+        assert!(!matcher.matches("slug_extra"));
     }
 
     #[test]
