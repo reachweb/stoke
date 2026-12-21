@@ -65,6 +65,8 @@ brand:
   name: Stoke Studio
   accent_hex: "#1B1B1F"
   cp_prefix: /cp
+auth:
+  remember_days: 30
 sites:
   - handle: default
     name: Default
@@ -77,6 +79,16 @@ storage:
   asset_root: storage/app/public/assets
   image_cache_dir: storage/cache/images
   html_cache_dir: storage/cache/html
+  # Optional S3/R2/MinIO disks (set `default_disk: s3` to activate LaravelStorageDisk):
+  # disks:
+  #   s3:
+  #     driver: s3
+  #     bucket: my-stoke-media
+  #     region: us-east-1
+  #     prefix: media
+  #     path_style: false
+  #     connect_timeout_ms: 3000
+  #     timeout_ms: 30000
 media:
   max_width: 4096
   max_height: 4096
@@ -130,8 +142,12 @@ mcp:
 | `stoke validate [--strict] [--json] [--skip-links] [--path <dir>]` | Validate YAML syntax, Blueprints, content, templates, partials, relations, assets, static `public/` assets, and rendered links/alt text. Exits `0` on pass, `1` on failure. |
 | `stoke build --static [--out <dir>] [--clean] [--base-url <url>] [--path <dir>] [--json]` | Export all published routes, `/sitemap.xml`, `/robots.txt`, `/rss/*.xml`, `404.html`, pre-rendered `/img/*` derivatives, and `public/` static assets into a static deployable bundle. |
 | `stoke mcp [--read-only] [--draft-only] [--path <dir>]` | Start the embedded `rmcp` server over `stdio` (all logs routed strictly to `stderr`; `stdout` carries only JSON-RPC). |
-| `stoke token:create --name "<name>" --scopes "<csv>" [--draft-only] [--rate-limit-rpm <rpm>] [--expires-in-days <n>] [--json]` | Mint a scoped Personal Access Token (`stoke_pat_...`) for Streamable HTTP `/mcp`; prints plaintext once to `stdout`. |
-| `stoke user:create --name "<name>" --email "<email>" --password "<pw>" [--super] [--role <handle>] [--json]` | Create a Control Panel user account in the operational database (minimum 12-character password). |
+| `stoke token:create --name "<name>" --scopes "<csv>" [--user-id <id>] [--draft-only] [--rate-limit-rpm <rpm>] [--expires-in-days <n>] [--json]` | Mint a scoped Personal Access Token (`stoke_pat_...`) for Streamable HTTP `/mcp` (supports interactive user lookup via `console.search`); prints plaintext once to `stdout`. |
+| `stoke token:revoke [--id <id> \| --prefix <prefix>] [--json]` | Revoke an active MCP Personal Access Token (interactive `console.search` when flags are omitted). |
+| `stoke user:create --name "<name>" --email "<email>" [--password "<pw>"] [--super] [--role <handle>] [--json]` | Create a Control Panel user account in the operational database (prompts secretly when `--password` is omitted; minimum 12-character password). |
+| `stoke user:role [--user <id\|email>] [--role <handle>...] [--clear-roles] [--super \| --no-super] [--json]` | Assign/clear RBAC roles or toggle super-admin status (guards against demoting the last super-admin; interactive search when omitted). |
+| `stoke search:reindex [--path <dir>] [--json]` | Rebuild the SQLite FTS5 `content_fts` search index from flat-file content (isolated lock). |
+| `stoke maintenance:prune [--autosaves-days <n>] [--webhooks-days <n>] [--audit-days <n>] [--chunk-size <n>] [--dry-run] [--json]` | Prune aged `draft_autosaves`, `webhook_deliveries`, and `audit_logs` via keyset `chunk_by_id` (scheduled daily via `with_schedule`; isolated lock). |
 | `stoke skills:sync [--check] [--no-overwrite] [--force] [--path <dir>]` | Refresh the 6 Stoke-managed `.agents/skills/stoke-*/SKILL.md` files from the binary after upgrades. |
 
 ## Embedded MCP Server (Tools, Resources & Security)

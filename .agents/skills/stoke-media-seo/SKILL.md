@@ -9,8 +9,8 @@ Stoke ships a pure-Rust responsive image transform pipeline (`fast_image_resize`
 
 ## Asset Storage & Sidecar `.meta/*.yaml` Contract
 
-- **Disk root:** Default public assets live in `storage/app/public/assets/` (configured via `storage.asset_root` in `config/stoke.yaml`).
-- **Upload security:** `MediaService` inspects magic bytes against `media.allowed_mime_types`, caps dimensions (`media.max_width` / `media.max_height`), enforces `media.max_upload_bytes`, and strips scripts/event handlers from SVGs via an allowlist sanitizer.
+- **Disk root & S3 multi-disk:** Default local public assets live in `storage/app/public/assets/` (`storage.asset_root`). Setting `storage.default_disk` to a `driver: s3` disk in `config/stoke.yaml` automatically wires `LaravelStorageDisk` / `StokeDiskMediaAdapter` (`S3Disk::{prefix, path_style, connect_timeout, timeout}`) for uploads, sidecars, responsive image transforms, and MCP asset discovery.
+- **Upload security:** `LimitUploads` dynamically tracks `media.max_upload_bytes` (plus multipart framing headroom), while `MediaService` inspects magic bytes against `media.allowed_mime_types`, caps dimensions (`media.max_width` / `media.max_height`), enforces `media.max_upload_bytes`, and strips scripts/event handlers from SVGs via an allowlist sanitizer.
 - **Sidecar metadata:** Stored next to each asset at `<dir>/.meta/<filename>.yaml` in Git-friendly YAML 1.2 (max 64 KiB).
 
 ### Valid Sidecar Metadata Example (`storage/app/public/assets/hero/.meta/studio.webp.yaml`)

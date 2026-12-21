@@ -27,6 +27,11 @@ Never commit `.env` or bake secrets into container images. Stoke fails closed ou
 | `BROADCAST_CONNECTION` | Optional | `reverb` for split-screen Live Preview, co-editor presence, and `.live()` AI Inbox; `discard` to degrade gracefully to HTTP polling. |
 | `REVERB_APP_ID`, `REVERB_APP_KEY`, `REVERB_APP_SECRET`, `REVERB_HOST`, `REVERB_PORT`, `REVERB_SCHEME`, `REVERB_APP_ALLOWED_ORIGINS` | When `BROADCAST_CONNECTION=reverb` | Reverb WebSocket credentials, internal server-to-Reverb publishing endpoint (`REVERB_HOST=127.0.0.1` behind a reverse proxy or `REVERB_HOST=reverb` in Docker Compose), and allowed browser origins (`reverb:start` defaults `REVERB_APP_ALLOWED_ORIGINS` to `*`, so restrict it to your Control Panel hostname in production). `REVERB_APP_SECRET` and `REVERB_APP_ID` are never sent to browsers. |
 | `STOKE_REVERB_PUBLIC_URL` | Optional (Recommended with proxy/Docker) | Browser-facing Reverb origin (`ws://` / `wss://` / `http://` / `https://`, e.g. `wss://cms.example.com` behind Caddy/Nginx or `ws://localhost:8080` in Docker Compose). Separates browser WebSockets and CP CSP `connect-src` from the internal `REVERB_HOST` publishing endpoint. Fails closed if malformed. |
+| `STOKE_REVERB_ALLOWED_ORIGINS`, `STOKE_REVERB_UPGRADE_RPM`, `STOKE_REVERB_API_RPM` | Optional | Extra comma-separated RFC 6454 origins for `ReverbHardeningMiddleware` (which ignores bare `*` in `REVERB_APP_ALLOWED_ORIGINS` and enforces strict Origin matching on `/app/{key}`), plus per-IP upgrade (default `60`/min) and `/apps/*` API (default `600`/min) rate limits. |
+| `STOKE_TRUSTED_PROXIES` | Recommended behind Caddy/Nginx | Fail-closed comma-separated proxy IPs/CIDRs (e.g. `127.0.0.1` or `10.0.0.0/8`) trusted for `X-Forwarded-For` / `X-Forwarded-Proto` across both HTTP (`TrustProxies`) and `ReverbHardeningMiddleware`. Unset by default (all `X-Forwarded-*` stripped). |
+| `STOKE_AUTH_REMEMBER_DAYS` | Optional | Override `auth.remember_days` (default `30` days, max `400`). |
+| `STOKE_PRUNE_AUTOSAVES_DAYS`, `STOKE_PRUNE_WEBHOOK_DELIVERIES_DAYS`, `STOKE_PRUNE_AUDIT_LOGS_DAYS` | Optional | Retention windows in days for daily `stoke maintenance:prune` (`30`, `30`, `90` by default; `0` disables pruning for that table). |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_DEFAULT_REGION`, `AWS_PREFIX`, `AWS_ENDPOINT`, `AWS_URL`, `AWS_USE_PATH_STYLE_ENDPOINT`, `AWS_CONNECT_TIMEOUT_MS`, `AWS_TIMEOUT_MS` | When `storage.disks.*.driver: s3` | S3/R2/MinIO credentials, prefix, path-style, and timeout fallbacks mapped into `S3Disk` alongside `config/stoke.yaml` (`STOKE_S3_CONNECT_TIMEOUT_MS` / `STOKE_S3_TIMEOUT_MS` also supported). |
 | `STOKE_CACHE_ENABLED` / `STOKE_CACHE_TTL_SECONDS` | Optional | Enable in-memory tag-invalidated static HTML response cache (`true`, default TTL `3600` seconds). |
 | `STOKE_MCP_ENABLED` | Optional | Enable/disable embedded MCP server (`true` / `false`). |
 | `STOKE_MCP_HTTP_PATH` | Optional | Streamable HTTP mount path (default `/mcp`). |
@@ -36,7 +41,10 @@ Never commit `.env` or bake secrets into container images. Stoke fails closed ou
 | `SERVER_IDLE_TIMEOUT` | Optional | HTTP keep-alive idle timeout in seconds (`laravel-rust v0.3+` defaults to `75`). Keep upstream reverse-proxy keep-alive timeouts shorter (e.g., `60s`) so proxies close idle pooled connections cleanly before Stoke closes them; active requests, `/mcp` SSE streams, and WebSockets are unaffected. |
 
 > **Upgrade rollout notes (`laravel-rust v0.1.5` -> `v0.4.0`):**
-> - Run `stoke migrate --force` on deploy to apply the idempotent `jobs(queue, id)` composite index upgrade migration (`2026_12_20_000011_add_jobs_queue_id_index`).
+> - Run `stoke migrate --force` on deploy to apply `2026_12_20_000011_add_jobs_queue_id_index` (`jobs(queue, id)` composite index) and `2026_12_20_000012_create_webhook_deliveries` (`webhook_deliveries` telemetry table).
+> - Outgoing webhooks now run on the dedicated `webhooks` queue (`DeliverWebhookJob` / `DeliverDeployWebhookJob`). Update worker units to `stoke queue:work --queue=default,webhooks` so webhooks drain alongside scheduled workflows.
+> - `ReverbHardeningMiddleware` ignores Reverb's permissive `*` default on `REVERB_APP_ALLOWED_ORIGINS` and validates browser upgrade `Origin` against `sites[].url`, `APP_URL`, `STOKE_REVERB_ALLOWED_ORIGINS`, and non-wildcard `REVERB_APP_ALLOWED_ORIGINS`. Ensure Reverb containers/units have access to `config/stoke.yaml` and the shared cache store (`storage/stoke.sqlite` or Postgres/Redis).
+> - Behind Caddy or Nginx, set `STOKE_TRUSTED_PROXIES=127.0.0.1` (or your proxy subnet CIDR) so per-IP rate limits (`cp:login`, Reverb upgrades) and `Redirect::back()` HTTPS origin checks see the real client IP and scheme.
 > - `laravel-rust v0.4.0` validates an `expires` timestamp on remember-me cookies; pre-`v0.4.0` remember-me cookies will prompt a one-time re-login once the current session expires.
 > - Unattended production invocations of `stoke queue:clear` now prompt for confirmation unless `--force` is passed.
 
@@ -159,10 +167,16 @@ PrivateTmp=true
 WantedBy=multi-user.target
 ```
 
-If you use durable scheduled publishing or queued jobs, run a worker unit alongside `stoke.service`:
+If you use durable scheduled publishing, editorial workflows, or outgoing webhooks, run a worker unit alongside `stoke.service` polling both `default` and `webhooks` queues:
 
 ```ini
-ExecStart=/srv/stoke/bin/stoke queue:work
+ExecStart=/srv/stoke/bin/stoke queue:work --queue=default,webhooks
+```
+
+To run Stoke's daily `maintenance:prune` schedule (cleaning expired `draft_autosaves`, old `webhook_deliveries`, and aged `audit_logs` per `STOKE_PRUNE_*_DAYS`), either run `stoke schedule:work` as a lightweight sidecar unit or invoke `stoke schedule:run` every minute via cron/systemd timer:
+
+```cron
+* * * * * stoke cd /srv/stoke && /srv/stoke/bin/stoke schedule:run >> /srv/stoke/storage/logs/schedule.log 2>&1
 ```
 
 Enable and verify:
@@ -376,3 +390,6 @@ What `stoke build --static` guarantees:
 ### Automated Rebuild Loop via Webhooks
 
 Pair a private Stoke CP instance with `config/webhooks.yaml` (`entry.published`, `entry.updated`, `entry.deleted`) pointing at your CI deploy hook (Cloudflare Pages Deploy Hook, Netlify Build Hook, or GitHub Actions `repository_dispatch`) so every editorial publish triggers `stoke validate --strict && stoke build --static --clean --out dist --base-url https://example.com` automatically.
+
+- Run a queue worker polling the `webhooks` queue (`stoke queue:work --queue=default,webhooks` or `docker compose --profile worker up -d`) so queued `DeliverWebhookJob` / `DeliverDeployWebhookJob` dispatches drain reliably with delivery history recorded in `webhook_deliveries`.
+- Set `coalesce_seconds` (e.g. `30`–`300`) on deploy-hook endpoints in `config/webhooks.yaml` to coalesce rapid multi-entry editorial or MCP batches into a single deploy trigger while automatically scheduling a follow-up rebuild if an edit lands mid-delivery.

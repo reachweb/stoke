@@ -105,14 +105,14 @@ Recorded on an Apple M4 Pro (12 cores, 24 GiB RAM, `rustc 1.100.1`, release prof
 
 | Benchmark (2,050-entry corpus) | Median | `p99` | Target |
 | :--- | :---: | :---: | :---: |
-| Cold boot (`ContentGraph::build`) | **666.6 ms** | 875.7 ms | — |
-| Uncached rich article SSR (relations + `<picture>` + Replicator + `seo_head()`) | **797 µs** | **1.11 ms** | `< 2.0 ms` |
-| Uncached nested structured page SSR | **328 µs** | **0.38 ms** | `< 2.0 ms` |
-| Uncached articles archive (1,200 entries) | **247 µs** | **0.27 ms** | `< 2.0 ms` |
-| `StaticHtmlCache` HIT (`200 OK` & `304 Not Modified`) | **171 ns** | **< 0.001 ms** | `< 0.3 ms` |
-| SQLite FTS5 BM25 search + `<mark>` snippets | **1.79 ms** | **2.02 ms** | `< 5.0 ms` |
-| Image transform (`1600×900 -> 800×500` Lanczos3 WebP) | **33.95 ms** (cold) / **221 µs** (cache hit) | 32.60 ms | — |
-| Steady-state memory (2,050 entries + FTS5 + caches) | **58.5 MiB** (`phys_footprint`) / **73.0 MiB** RSS | — | — |
+| Cold boot (`ContentGraph::build`) | **646.9 ms** | 892.2 ms | — |
+| Uncached rich article SSR (relations + `<picture>` + Replicator + `seo_head()`) | **778.6 µs** | **0.923 ms** | `< 2.0 ms` |
+| Uncached nested structured page SSR | **324.5 µs** | **0.350 ms** | `< 2.0 ms` |
+| Uncached articles archive (1,200 entries) | **246.6 µs** | **0.320 ms** | `< 2.0 ms` |
+| `StaticHtmlCache` HIT (`200 OK` & `304 Not Modified`) | **164.8 ns** | **< 0.001 ms** | `< 0.3 ms` |
+| SQLite FTS5 BM25 search (`rusqlite`) + `<mark>` snippets | **1.673 ms** | **2.111 ms** | `< 5.0 ms` |
+| Image transform (`1600×900 -> 800×500` Lanczos3 WebP) | **32.59 ms** (cold) / **231 µs** (cache hit) | 33.78 ms | — |
+| Memory footprint (2,050 entries + FTS5 + caches + 1-shot WebP/AVIF) | **84.7 MiB** peak `phys_footprint` / **100.2 MiB** RSS | — | — |
 
 ---
 
