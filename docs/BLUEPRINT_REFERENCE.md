@@ -1,22 +1,18 @@
-# Stoke CMS — Blueprint, Content Modeling & Templating Reference
+# Blueprint, Content Modeling & Templating Reference
 
-Authoritative reference for Stoke's YAML 1.2 content schemas, flat-file models, Draft 2020-12 JSON Schema compiler, and Zero-JS MiniJinja public templating engine.
+Reference for Stoke's YAML 1.2 schemas, flat-file content models, Draft 2020-12 JSON Schema output, and MiniJinja public templates.
 
----
+## 1. YAML 1.2 and naming rules
 
-## 1. Strict YAML 1.2 & Naming Rules
+Stoke parses schemas, configs, and frontmatter with `serde-saphyr` (YAML 1.2):
 
-Stoke parses all schemas, configs, and frontmatter with `serde-saphyr` (YAML 1.2):
-
-- **Strict booleans:** Only `true` and `false` are booleans. Unquoted `yes`, `no`, `on`, and `off` stay strings.
-- **Safety limits:** Duplicate mapping keys, merge keys (`<<`), non-finite floats, and files over 1 MiB are rejected. Blueprints, fieldsets, blocks, and entry frontmatter forbid YAML anchors/aliases (`max_anchors: 0`).
-- **Unknown keys rejected:** Schema structs use `deny_unknown_fields` so typos fail loudly at load time.
+- **Strict booleans:** Only `true` and `false` are booleans. Unquoted `yes`, `no`, `on`, and `off` remain strings.
+- **Safety limits:** Duplicate mapping keys, merge keys (`<<`), non-finite floats, and files over 1 MiB are rejected. Blueprints, fieldsets, blocks, and entry frontmatter disallow YAML anchors and aliases (`max_anchors: 0`).
+- **Unknown keys rejected:** Schema structs use `deny_unknown_fields` so typos fail at load time.
 - **Identifiers:** Blueprint, fieldset, block, section, field, and import `prefix` handles must match `^[a-z0-9_]+$` (lowercase snake_case, no hyphens).
-- **Nesting caps:** Maximum fieldset `import:` depth is `8`; maximum nested container depth (`group` / `replicator` / `aesop`) is `8`. Circular imports and circular block references fail load; diamond DAGs are permitted.
+- **Nesting caps:** Fieldset `import:` depth and nested container depth (`group` / `replicator` / `aesop`) cap at `8`. Circular imports and circular block references fail load; diamond DAGs are allowed.
 
----
-
-## 2. Information Architecture & Flat-File Layout
+## 2. Information architecture and flat-file layout
 
 | Primitive | Disk Path | Blueprint Path | Behavior |
 | :--- | :--- | :--- | :--- |
@@ -30,7 +26,7 @@ Stoke parses all schemas, configs, and frontmatter with `serde-saphyr` (YAML 1.2
 | **Fieldset** | `fieldsets/<handle>.yaml` | Reusable field group | Expanded via `- import: <handle>` with optional `prefix:` |
 | **Global Block** | `blocks/<handle>.yaml` | Namespace `blocks` | Shared by `replicator` and `aesop` sets; top-level `id`, `type`, `enabled` are reserved |
 
-### Collection Config (`collection.yaml`)
+### Collection config (`collection.yaml`)
 
 ```yaml
 title: Articles
@@ -48,7 +44,7 @@ sites: []                        # Empty = all configured sites
 revisions: true
 ```
 
-### Taxonomy Config (`taxonomy.yaml`)
+### Taxonomy config (`taxonomy.yaml`)
 
 ```yaml
 title: Tags
@@ -57,7 +53,7 @@ template: tags/term.html
 default_blueprint: taxonomies/tags/tag
 ```
 
-### Structured Collection Tree (`content/trees/collections/pages.yaml`)
+### Structured collection tree (`content/trees/collections/pages.yaml`)
 
 ```yaml
 tree:
@@ -65,7 +61,7 @@ tree:
     children: []
 ```
 
-### Navigation Tree (`content/trees/navigations/main.yaml`)
+### Navigation tree (`content/trees/navigations/main.yaml`)
 
 ```yaml
 title: Main Navigation
@@ -78,17 +74,15 @@ tree:
     children: []
 ```
 
-### Entry Frontmatter Format & Status Values
+### Entry frontmatter and status values
 
-Stoke writes Markdown entries with system keys first (`id`, `blueprint`, `title`, `slug`, `status`, `published_at`), then fields in exact Blueprint declaration order, followed by an LF-normalized Markdown body.
+Stoke writes Markdown entries with system keys first (`id`, `blueprint`, `title`, `slug`, `status`, `published_at`), then fields in Blueprint order, then an LF-normalized Markdown body.
 
 Valid `status` values: `draft`, `in_review`, `scheduled`, `published`, `archived`.
 
-For multi-site sites (`config/stoke.yaml` `sites:` with >1 site), store localized files under `content/collections/<col>/<site>/<slug>.md`, `content/globals/<site>/<handle>.yaml`, and `content/trees/navigations/<site>/<handle>.yaml`. Set `origin_id: <origin_entry_id>` to link translations; fields with `localizable: false` (default) inherit from the origin entry automatically.
+For multi-site projects (more than one site under `sites:` in `config/stoke.yaml`), store localized files under `content/collections/<col>/<site>/<slug>.md`, `content/globals/<site>/<handle>.yaml`, and `content/trees/navigations/<site>/<handle>.yaml`. Set `origin_id: <origin_entry_id>` to link translations; fields with `localizable: false` (default) inherit from the origin entry.
 
----
-
-## 3. Blueprint Structure, Sections & Fieldsets
+## 3. Blueprint structure, sections, and fieldsets
 
 ```yaml
 handle: article
@@ -128,7 +122,7 @@ sections:
         prefix: seo_             # Produces seo_title, seo_description, seo_noindex, ...
 ```
 
-### Reusable Fieldset (`fieldsets/seo.yaml`)
+### Reusable fieldset (`fieldsets/seo.yaml`)
 
 ```yaml
 handle: seo
@@ -164,7 +158,7 @@ fields:
       - rule: url
 ```
 
-### Global Block Schema (`blocks/hero.yaml`)
+### Global block schema (`blocks/hero.yaml`)
 
 ```yaml
 handle: hero
@@ -197,11 +191,9 @@ sections:
           - rule: url
 ```
 
-> **Reserved block keys:** Global blocks under `blocks/` must not declare top-level fields named `id`, `type`, or `enabled` (owned by the Replicator/Aesop block envelope).
+> **Reserved block keys:** Global blocks under `blocks/` cannot declare top-level fields named `id`, `type`, or `enabled` (those belong to the Replicator/Aesop block envelope).
 
----
-
-## 4. All 18 Native Fieldtypes
+## 4. All 18 fieldtypes
 
 | `type` | Rust `FieldValue` | Supported `config:` Keys |
 | :--- | :--- | :--- |
@@ -224,11 +216,9 @@ sections:
 | `color` | `String` (`#RGB`, `#RRGGBB`, `#RRGGBBAA`) | `presets: ["#1B1B1F", "#FF5A4D"]` |
 | `group` | `Map` | `fields: [...]` (inline definitions or `import:` directives) |
 
-Multiplicity precedence for `asset`, `entries`, and `terms`: explicit `config.multiple` -> `max_items: 1` forces single -> `max_items > 1` or `min_items` forces list -> defaults (`asset` single; `entries` and `terms` multi).
+Multiplicity for `asset`, `entries`, and `terms` resolves in this order: explicit `config.multiple` -> `max_items: 1` (single) -> `max_items > 1` or `min_items` (list) -> default (`asset` is single; `entries` and `terms` are lists).
 
----
-
-## 5. Validation Rules (`validate:`)
+## 5. Validation rules (`validate:`)
 
 Every rule uses tagged object syntax under `validate:`:
 
@@ -245,50 +235,44 @@ Every rule uses tagged object syntax under `validate:`:
 | `allowed_mime_types` | `types: ["image/webp", "image/*"]` | Asset MIME type constraint |
 | `min_items` / `max_items` | `value: <usize>` | List, relation, or Replicator item count bounds |
 
----
+## 6. Conditional visibility (`show_when` / `hide_when`)
 
-## 6. Conditional Visibility (`show_when` / `hide_when`)
-
-A field is visible when `show_when` evaluates `true` (default `true`) AND `hide_when` evaluates `false` (default `false`). Hidden fields skip `required` checks and emit a `hidden_field_has_value` warning if populated.
+A field is visible when `show_when` is `true` (default `true`) and `hide_when` is `false` (default `false`). Hidden fields skip `required` checks and emit a `hidden_field_has_value` warning if populated.
 
 Operators (externally tagged snake_case):
 - `equals: { field, value }` / `not_equals: { field, value }`
-- `truthy: { field }` (strict non-coercive truthiness: `null`, `false`, `""`, `0`, `[]`, `{}` are falsy; `"0"` and `"false"` are truthy)
+- `truthy: { field }` (non-coercive truthiness: `null`, `false`, `""`, `0`, `[]`, and `{}` are falsy; `"0"` and `"false"` are truthy)
 - `in: { field, values: [...] }`
 - `all: { conditions: [...] }` / `any: { conditions: [...] }` / `not: <expr>`
 
-**Two-scope lookup:** Inside `group`, `replicator`, or `aesop` blocks, field paths resolve relative to the enclosing local object; prefix with `root.<path>` to inspect top-level entry fields. Importing a fieldset with `prefix: seo_` automatically rewrites scope-relative condition paths while leaving `root.*` intact.
+**Two-scope lookup:** Inside `group`, `replicator`, or `aesop` blocks, field paths resolve relative to the enclosing object; prefix with `root.<path>` to read top-level entry fields. Importing a fieldset with `prefix: seo_` rewrites scope-relative condition paths while leaving `root.*` unchanged.
 
----
+## 7. Draft 2020-12 JSON Schema output
 
-## 7. Draft 2020-12 JSON Schema Compilation
-
-Every Blueprint compiles deterministically via `stoke-core::schema::compile_blueprint_to_json_schema` (exposed in MCP via `get_blueprint_json_schema` and `stoke://blueprints/{namespace}/{handle}/schema.json`, and in the CP Blueprint YAML/Schema preview):
+Blueprints compile via `stoke-core::schema::compile_blueprint_to_json_schema` (exposed through MCP `get_blueprint_json_schema`, `stoke://blueprints/{namespace}/{handle}/schema.json`, and the CP Blueprint preview):
 
 - Emits `"$schema": "https://json-schema.org/draft/2020-12/schema"` and `"additionalProperties": false`.
-- Maps every `FieldType` and `ValidationRule` to exact JSON Schema keywords (`minLength`, `maxLength`, `minimum`, `maximum`, `pattern`, `format`, `enum`, `minItems`, `maxItems`).
+- Maps every `FieldType` and `ValidationRule` to JSON Schema keywords (`minLength`, `maxLength`, `minimum`, `maximum`, `pattern`, `format`, `enum`, `minItems`, `maxItems`).
 - Compiles `replicator` and `aesop` block sets into discriminated `oneOf` unions keyed by `"type": { "const": "<block_handle>" }`.
-- Emits Stoke extension keywords (`x-stoke-field-type`, `x-stoke-conditional-required`, etc.) consumed directly by the Control Panel's `Ajv2020` form resolver (`resources/js/lib/blueprintResolver.ts`).
+- Adds Stoke extension keywords (`x-stoke-field-type`, `x-stoke-conditional-required`, etc.) used by the Control Panel's `Ajv2020` form resolver (`resources/js/lib/blueprintResolver.ts`).
 
----
+## 8. MiniJinja public templating and Data Cascade
 
-## 8. MiniJinja Public Templating & Data Cascade
+Public pages render server-side from `templates/**/*.html` (or `.jinja`) with `AutoEscape::Html`, recursion limit `64`, VM instruction fuel cap `1_000_000`, block partial depth cap `8`, and relation hydration depth cap `3`.
 
-Public pages render purely server-side from `templates/**/*.html` (or `.jinja`) with `AutoEscape::Html`, recursion limit `64`, VM instruction fuel cap `1_000_000`, block partial depth cap `8`, and relation hydration depth cap `3`.
+### 7-layer Data Cascade
 
-### 7-Layer Data Cascade Precedence
-
-Merged from lowest to highest priority (protected namespace keys `config`, `site`, `globals`, `nav`, `navs`, `collection`, `taxonomy`, `term`, `ancestors`, `entry`, `request` cannot be shadowed):
+Merged from lowest to highest priority (protected keys `config`, `site`, `globals`, `nav`, `navs`, `collection`, `taxonomy`, `term`, `ancestors`, `entry`, `request` cannot be shadowed):
 
 1. `config` / `site` — `config.brand.*` and active `site.*` (`handle`, `name`, `locale`, `url_prefix`, `url`).
 2. `globals` — `globals.<handle>.<field>` (with `globals.site` merged into `site.*`, protecting routing keys).
 3. `nav` / `navs` — Resolved navigation trees (`nav.<handle>`) with `title`, `url`, `target`, `is_current`, `is_parent`, `children`.
-4. `collection` / `taxonomy` / `term` — Route context metadata, default `layout`, and `template`.
+4. `collection` / `taxonomy` / `term` — Route metadata, default `layout`, and `template`.
 5. `ancestors` — Root-to-parent chain for structured collections (non-null fields inherit down the tree).
 6. `entry` — Lazy-hydrated current entry (`entry.id`, `entry.slug`, `entry.uri`, `entry.title`, `entry.published_at`, `entry.body_html`, `entry.<field>`, `entry.raw.<field>`), also promoted to top-level variables.
-7. `request` — `{ host, path, matched_path, query }` with sanitized query params strictly scoped to `request.query`.
+7. `request` — `{ host, path, matched_path, query }` with sanitized query params scoped to `request.query`.
 
-### Template Resolution Fallback Order
+### Template resolution fallback order
 
 | Route Type | Resolution Precedence |
 | :--- | :--- |
@@ -298,7 +282,7 @@ Merged from lowest to highest priority (protected namespace keys `config`, `site
 | **Taxonomy Index** | `{taxonomy}/index.html` -> `taxonomy/index.html` -> `default.html` |
 | **Errors** | `errors/404.html` -> `404.html` (and `errors/500.html` -> `500.html`) |
 
-### Built-In Filters
+### Built-in filters
 
 | Filter | Usage | Description |
 | :--- | :--- | :--- |
@@ -311,7 +295,7 @@ Merged from lowest to highest priority (protected namespace keys `config`, `site
 | `absolute_url` | `{{ entry.uri \| absolute_url }}` | Joins relative path with active `site.url` (or explicit base arg) |
 | `image` | `{{ cover \| image(preset="card") }}` or `image(w=800, fm="webp", q=82)` | Emits preset `/img/{preset}/...` or HMAC-signed `/img/custom/...` URL |
 
-### Built-In Global Functions
+### Built-in global functions
 
 | Function | Signature | Description |
 | :--- | :--- | :--- |
@@ -322,15 +306,15 @@ Merged from lowest to highest priority (protected namespace keys `config`, `site
 | `global` | `global(handle)` | Returns the resolved global set map |
 | `picture` | `picture(asset, preset="hero", sizes="100vw", class="", loading="lazy", alt=none, widths=[...])` | Emits responsive `<picture>` with AVIF & WebP `<source>`, fallback `<img>`, intrinsic dimensions, and sidecar `alt` |
 | `render_blocks` | `render_blocks(entry.blocks)` | Dispatches enabled Replicator/Aesop blocks to `templates/blocks/<type>.html` (read block fields as `values.<field>`); auto-instruments root tags during CP Live Preview |
-| `stoke_field` | `stoke_field(path, label=none)` | Emits preview-only `data-stoke-field` (and optional `data-stoke-label`) strictly during authenticated CP Live Preview; zero bytes on public SSR, static export, and MCP previews |
-| `stoke_block` | `stoke_block(block, field=none)` | Emits preview-only `data-stoke-block` / `data-stoke-block-type` attributes for custom block loops during CP Live Preview; zero bytes outside CP Live Preview |
+| `stoke_field` | `stoke_field(path, label=none)` | Emits preview-only `data-stoke-field` (and optional `data-stoke-label`) in CP Live Preview; nothing on public SSR, static export, or MCP previews |
+| `stoke_block` | `stoke_block(block, field=none)` | Emits preview-only `data-stoke-block` / `data-stoke-block-type` for custom block loops in CP Live Preview; nothing outside CP Live Preview |
 | `seo_head` | `seo_head(title=none, description=none, image=none, canonical=none, noindex=none)` | Emits `<title>`, meta description, canonical, robots, Open Graph, Twitter Cards, reciprocal `hreflang`, RSS link, and `</script>`-safe JSON-LD `@graph` |
-| `vite` | `vite('resources/css/site.css', 'resources/js/site.js')` or `vite([...])` | Emits local Vite+ HMR tags in `APP_ENV=local` when `public/hot` is active, or hashed `/build/assets/*` `<link>`/`<script type="module">` tags (with `modulepreload` & SRI) from `public/build/manifest.json` in production, `stoke validate`, and `stoke build --static`. See [docs/FRONTEND.md](FRONTEND.md). |
-| `asset` | `asset('favicon.svg')` | Resolves a static file path under `public/` to a safe, percent-encoded root-relative URL (`/favicon.svg`) |
+| `vite` | `vite('resources/css/site.css', 'resources/js/site.js')` or `vite([...])` | Emits local Vite+ HMR tags in `APP_ENV=local` when `public/hot` is active, or hashed `/build/assets/*` tags (with `modulepreload` & SRI) from `public/build/manifest.json` in production, `stoke validate`, and `stoke build --static`. See [docs/FRONTEND.md](FRONTEND.md). |
+| `asset` | `asset('favicon.svg')` | Resolves a file under `public/` to a percent-encoded root-relative URL (`/favicon.svg`) |
 
-### Visual Click-to-Edit Markers (`stoke_field` & `stoke_block`)
+### Click-to-Edit markers (`stoke_field` & `stoke_block`)
 
-Place `{{ stoke_field('...') }}` inside any opening HTML element tag to make that field clickable in Split-Screen Live Preview (`Cmd+Shift+P` / `Cmd+Shift+E`):
+Put `{{ stoke_field('...') }}` inside an opening HTML tag to make that field clickable in Split-Screen Live Preview (`Cmd+Shift+P` / `Cmd+Shift+E`):
 
 ```jinja
 <h1 {{ stoke_field('title') }}>{{ entry.title | widont }}</h1>
@@ -339,6 +323,4 @@ Place `{{ stoke_field('...') }}` inside any opening HTML element tag to make tha
 {{ render_blocks(entry.blocks) }}
 ```
 
-- **Zero public output:** Both `stoke_field()` and `stoke_block()` return an empty safe string on public SSR, `stoke build --static`, and MCP `render_route_preview`.
-- **Automatic block instrumentation:** `render_blocks()` splices `data-stoke-block` / `data-stoke-block-type` directly onto each partial's single root opening tag during CP Live Preview without adding wrapper `<div>`s. Use `{{ stoke_block(block, field='blocks') }}` only for custom block loops or multi-root partials.
-- See [`docs/LIVE_PREVIEW.md`](LIVE_PREVIEW.md) for the full Live Preview & Click-to-Edit architecture, field path mapping, block quick actions, and security invariants.
+Both helpers emit nothing on public SSR, `stoke build --static`, and MCP `render_route_preview`. `render_blocks()` adds `data-stoke-block` / `data-stoke-block-type` onto each single-root partial's opening tag during Live Preview without extra wrapper `<div>`s; use `{{ stoke_block(block, field='blocks') }}` for custom loops or multi-root partials. See [`docs/LIVE_PREVIEW.md`](LIVE_PREVIEW.md) for path mapping, block quick actions, and security rules.

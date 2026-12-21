@@ -1,13 +1,11 @@
-# Stoke CMS — Performance Benchmarks & Baseline Metrics (`T6.2` / `R7.1` Wave 6)
+# Performance Benchmarks & Baseline Metrics (`T6.2` / `R7.1` Wave 6)
 
-> **Date Recorded:** 2026-12-20  
-> **Baseline Stack:** `laravel-rust v0.4.0`, bundled `rusqlite 0.43.0` (`prepare_cached`, zero `sqlx`), `aws-lc-rs 1.20.0`, `minijinja 2.24`  
-> **Suites:** [`benches/content_engine.rs`](../benches/content_engine.rs) (Criterion `0.8.2`), [`tests/agent_benchmark/zero_to_site.rs`](../tests/agent_benchmark/zero_to_site.rs) (`R6.1` scorecard), & [`scripts/bench_http.sh`](../scripts/bench_http.sh)  
-> **Result Summary:** Every latency, memory, and agent-benchmark budget passes with substantial headroom on a zero-validation-error **2,050-entry** multi-collection corpus, with SQLite FTS5 search running **6.4%–8.1% faster** than the `v0.1.5` `sqlx` baseline.
+> **Date recorded:** 2026-12-20  
+> **Baseline stack:** `laravel-rust v0.4.0`, bundled `rusqlite 0.43.0` (`prepare_cached`, no `sqlx`), `aws-lc-rs 1.20.0`, `minijinja 2.24`  
+> **Suites:** [`benches/content_engine.rs`](../benches/content_engine.rs) (Criterion `0.8.2`), [`tests/agent_benchmark/zero_to_site.rs`](../tests/agent_benchmark/zero_to_site.rs) (`R6.1` scorecard), and [`scripts/bench_http.sh`](../scripts/bench_http.sh)  
+> **Summary:** All latency, memory, and agent-benchmark budgets pass on a 2,050-entry multi-collection corpus with zero validation errors. SQLite FTS5 search runs 6.4%–8.1% faster than the `v0.1.5` `sqlx` baseline.
 
----
-
-## 1. Test Environment
+## 1. Test environment
 
 | Dimension | Value |
 | :--- | :--- |
@@ -19,11 +17,9 @@
 | **Build Profile** | `bench` (`--release` optimizations enabled) |
 | **Benchmark Harness** | `criterion 0.8.2` (`async_tokio`, `html_reports`) + `/usr/bin/time -l` |
 
----
+## 2. Synthetic 2,050-entry corpus
 
-## 2. Synthetic 2,050-Entry Benchmark Corpus
-
-`benches/content_engine.rs` generates a deterministic, isolated 2,050-entry flat-file repository inside a `TempDir` (zero mutations to the Git workspace) and asserts `graph.entries_by_id.len() == 2050` and `graph.validation_issues.is_empty()` before executing any measurement:
+`benches/content_engine.rs` generates a deterministic 2,050-entry flat-file repo inside a `TempDir` (leaving the Git workspace untouched) and asserts `graph.entries_by_id.len() == 2050` and `graph.validation_issues.is_empty()` before measuring:
 
 | Content Type | Count | Route / Structure | Features Exercised |
 | :--- | :---: | :--- | :--- |
@@ -33,11 +29,9 @@
 | **`docs` collection** | 600 | `/docs/{slug}` | `related_docs` relation, `tags`, `callout` Replicator blocks, technical Markdown body |
 | **Total Entries** | **2,050** | — | Plus `site` global, `main` navigation, 32 taxonomy terms, 9 Zero-JS MiniJinja templates, procedural 1600×900 hero JPEG & 800×800 avatar JPEG with `.meta/*.yaml` sidecars |
 
----
+## 3. Latency and throughput results
 
-## 3. Baseline Latency & Throughput Results
-
-All Criterion timings report the bootstrapped 95% confidence interval (`[low, median, high]`). Empirical `p50` / `p95` / `p99` / `max` distributions were collected directly from the same optimized binary with `STOKE_BENCH_PERCENTILES=1`.
+Criterion timings show bootstrapped 95% confidence intervals (`[low, median, high]`). Empirical `p50` / `p95` / `p99` values come from the same release binary run with `STOKE_BENCH_PERCENTILES=1`.
 
 | Subsystem & Benchmark | Target Budget | Criterion Median (95% CI) | Empirical `p50` | Empirical `p95` | Empirical `p99` | Throughput | Status |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -55,31 +49,27 @@ All Criterion timings report the bootstrapped 95% confidence interval (`[low, me
 | **Media Transform** — Uncached Decode + `fast_image_resize` Lanczos3 Linear-u16 SIMD + AVIF `q=70` (`1600×900 -> 800×500`) | Pure-Rust `ravif` | **255.01 ms** `[253.63, 255.86]` | 254.65 ms | 255.48 ms | 255.48 ms | 5.93 MiB/s (~3.9 img/s) | **PASS** |
 | **Media Transform** — `ImageTransformer::transform_preset("card")` Warm BLAKE3 Disk Cache HIT | Sub-millisecond | **231.3 µs** `[226.7, 235.6]` | — | — | — | 4,324 hits/s | **PASS** |
 
-### Key Takeaways
+### Notes
 
-- **Uncached SSR stays sub-millisecond even at p99 on rich relational articles:** Lock-free `ArcSwap<ContentGraph>` snapshots paired with `DataCascade::assemble_lazy_base_with_options` + `LazyEntry` hydrate author relations, related articles, taxonomy terms, responsive `<picture>` sidecars, Replicator blocks, Markdown, `seo_head()` JSON-LD, and BLAKE3 ETags in **0.78 ms median / 0.92 ms p99** on a single core (more than 2× under the 2.0 ms target).
-- **Static HTML cache hits operate at sub-microsecond latency:** Lookup plus `If-None-Match` validation completes in **~165 ns** (more than 1,800× under the 0.3 ms target), and reverse-tag invalidation evicts affected routes in **~783 ns**.
-- **Native `rusqlite` SQLite FTS5 BM25 search with Porter stemming and XSS-safe `<mark>` snippets** completes in **1.67 ms median** (global) and **1.40 ms median** (collection-scoped prefix) across all 2,050 entries — **6.4%–8.1% faster** than the previous `sqlx` backend while removing `sqlx`, `sqlx-core`, `sqlx-macros`, and `sqlx-sqlite` completely from the workspace dependency tree.
-- **On-the-fly image transforms** achieve ~32.6 ms for full color-correct linear-light Lanczos3 WebP resizing (`1600×900 -> 800×500`), while subsequent warm requests hit the content-addressed BLAKE3 disk cache in **231 µs**.
+- **Uncached SSR:** `ArcSwap<ContentGraph>` snapshots with `DataCascade::assemble_lazy_base_with_options` and `LazyEntry` hydrate author and related-article relations, taxonomy terms, `<picture>` sidecars, Replicator blocks, Markdown, `seo_head()` JSON-LD, and BLAKE3 ETags in 0.78 ms median / 0.92 ms p99 on one core (more than 2× under the 2.0 ms target).
+- **Static HTML cache:** Lookup plus `If-None-Match` checks take ~165 ns (more than 1,800× under the 0.3 ms target); reverse-tag invalidation evicts affected routes in ~783 ns.
+- **SQLite FTS5 (`rusqlite`):** BM25 search with Porter stemming and XSS-safe `<mark>` snippets runs in 1.67 ms median globally and 1.40 ms median for collection-scoped prefixes across all 2,050 entries, 6.4%–8.1% faster than the earlier `sqlx` backend while dropping `sqlx`, `sqlx-core`, `sqlx-macros`, and `sqlx-sqlite` from the workspace.
+- **Image transforms:** Cold linear-light Lanczos3 WebP resizing (`1600×900 -> 800×500`) takes ~32.6 ms; warm hits from the BLAKE3 disk cache return in 231 µs.
 
----
+## 4. Memory footprint (2,050-entry graph + FTS5 + cache)
 
-## 4. Memory Footprint (2,050-Entry Live Graph + FTS5 + Cache)
-
-Measured directly against the compiled release benchmark binary via `/usr/bin/time -l` after constructing the full 2,050-entry `ContentStore` (`ArcSwap<ContentGraph>`), `TemplateEngine`, in-memory `SqliteFts5Search` (`rusqlite`) index across all 2,050 entries, 36-route `StaticHtmlCache`, and `ImageTransformer` (including initial 1600×900 procedural JPEG, WebP, and AVIF encode buffers exercised by every benchmark group):
+Measured with `/usr/bin/time -l` on the release benchmark binary after loading the 2,050-entry `ContentStore` (`ArcSwap<ContentGraph>`), `TemplateEngine`, in-memory `SqliteFts5Search` (`rusqlite`) index, 36-route `StaticHtmlCache`, and `ImageTransformer` (including initial 1600×900 procedural JPEG, WebP, and AVIF encode buffers):
 
 | Measurement Mode | Max Resident Set Size (RSS) | macOS Peak `phys_footprint` | Effective Footprint / Entry (2,050 entries) |
 | :--- | :---: | :---: | :---: |
 | **Single-pass verification** (`--test`, includes 1-shot WebP + AVIF encode) | **100.2 MiB** (`105,070,592 B`) | **84.7 MiB** (`88,801,952 B`) | ~42.3 KiB (`phys_footprint`) / ~50.1 KiB (RSS) |
 | **Sustained Criterion load** (`--bench`, 30M+ cache & full-suite iterations) | **139.3 MiB** (`146,096,128 B`) | **81.7 MiB** (`85,623,456 B`) | Includes Criterion sample arrays & plotters buffers |
 
-> **Note:** On small/starter workspaces (< 50 entries) without in-process AVIF encoding, baseline RSS stays in the ~15–30 MiB range; at 2,050 rich multi-collection entries with a full in-memory SQLite FTS5 index and active media transforms, peak physical footprint stays under 85 MiB.
+> **Note:** On small workspaces (< 50 entries) without in-process AVIF encoding, RSS stays around 15–30 MiB. At 2,050 entries with a full in-memory SQLite FTS5 index and active media transforms, peak `phys_footprint` stays under 85 MiB.
 
----
+## 5. Automated "Zero-to-Site" MCP agent benchmark (`R6.1` scorecard)
 
-## 5. Automated "Zero-to-Site" MCP Agent Benchmark (`R6.1` Scorecard)
-
-Verified via [`tests/agent_benchmark/zero_to_site.rs`](../tests/agent_benchmark/zero_to_site.rs) against the compiled `stoke` binary (`stoke init` + real `stdio` `stoke mcp` subprocess + live `laravel-rust v0.4.0` HTTP server across 9 public routes, 1 draft route, `/sitemap.xml`, `/robots.txt`, and `/rss/articles.xml`):
+Run via [`tests/agent_benchmark/zero_to_site.rs`](../tests/agent_benchmark/zero_to_site.rs) against the compiled `stoke` binary (`stoke init`, a `stdio` `stoke mcp` subprocess, and a live `laravel-rust v0.4.0` HTTP server across 9 public routes, 1 draft route, `/sitemap.xml`, `/robots.txt`, and `/rss/articles.xml`):
 
 | Check | Actual (`v0.4.0` + `rusqlite`) | Threshold | Status |
 | :--- | :---: | :---: | :---: |
@@ -95,11 +85,9 @@ Verified via [`tests/agent_benchmark/zero_to_site.rs`](../tests/agent_benchmark/
 | **Draft entry isolation from public HTTP & feeds** | `true` | `== true` | **PASS** |
 | **Sitemap, `robots.txt` & dated RSS feed validity** | `true` | `== true` | **PASS** |
 
----
+## 6. Reproducing benchmarks
 
-## 6. Reproducing Benchmarks
-
-### Criterion Micro & Engine Suite
+### Criterion micro and engine suite
 
 ```bash
 # Fast single-pass smoke verification (no statistical sampling)
@@ -116,7 +104,7 @@ cargo bench --bench content_engine -- uncached_ssr
 cargo bench --bench content_engine -- sqlite_fts5_search
 ```
 
-### Automated "Zero-to-Site" MCP Agent Benchmark
+### Automated "Zero-to-Site" MCP agent benchmark
 
 ```bash
 # Run full stdio MCP replay + live HTTP verification and emit R6.1 JSON scorecard
@@ -124,9 +112,9 @@ STOKE_BENCHMARK_OUT=target/benchmark/zero-to-site-scorecard.json \
   cargo test --test zero_to_site -- --nocapture
 ```
 
-### Live HTTP Throughput & p99 Measurement
+### Live HTTP throughput and p99
 
-Start a release Stoke binary (`cargo run --release`) against your workspace and run [`scripts/bench_http.sh`](../scripts/bench_http.sh) (read-only; auto-detects `oha`, `wrk`, or `hey` with a `curl` smoke fallback):
+Start a release binary (`cargo run --release`) against your workspace and run [`scripts/bench_http.sh`](../scripts/bench_http.sh) (read-only; auto-detects `oha`, `wrk`, or `hey`, or falls back to `curl`):
 
 ```bash
 # Full HTTP load test (auto-detects oha / wrk / hey)

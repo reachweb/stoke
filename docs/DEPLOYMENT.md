@@ -1,60 +1,56 @@
-# Stoke CMS — Deployment Guide
+# Deployment Guide
 
-> **Framework status:** Stoke runs on `laravel-rust` `v0.4.0` (public beta). Test upgrades against `cargo test --workspace` and your staging environment before rolling out changes.
+> **Framework status:** Stoke runs on `laravel-rust` `v0.4.0` (public beta). Run `cargo test --workspace` and test upgrades on staging before rolling out.
 
-Stoke ships as a single compiled Rust binary (`stoke`) with the compiled Control Panel (`public/vendor/stoke-cp/`) and root Inertia shell embedded at build time (while still allowing on-disk `public/vendor/stoke-cp/` or `resources/views/app.html` overrides when desired, leaving `public/build/` and `public/hot` 100% owned by your public site). Because content lives in plain Markdown/YAML files and operational state lives in SQLite or PostgreSQL, you can deploy Stoke in four shapes:
+Stoke ships as a single Rust binary (`stoke`) with the Control Panel (`public/vendor/stoke-cp/`) and root Inertia shell embedded at build time. You can override `public/vendor/stoke-cp/` or `resources/views/app.html` on disk if needed; `public/build/` and `public/hot` belong to your public site. Because content lives in Markdown/YAML files and operational state lives in SQLite or PostgreSQL, you can deploy Stoke four ways:
 
-1. **Single-binary Linux VPS** (`systemd` + Caddy or Nginx + SQLite WAL)
-2. **Docker / Docker Compose** (`Dockerfile` + `docker-compose.yml` + optional Reverb & Postgres)
-3. **Laravel Cloud / Managed PaaS** (container or Rust buildpack deployment)
-4. **Hybrid Static Export + Headless / Private Control Panel** (`stoke build --static` -> Cloudflare Pages, Netlify, or S3)
+1. **Single-binary Linux VPS:** `systemd` + Caddy or Nginx + SQLite WAL
+2. **Docker / Docker Compose:** `Dockerfile` + `docker-compose.yml`, with optional Reverb and Postgres
+3. **Laravel Cloud / Managed PaaS:** container or Rust buildpack
+4. **Static export + private Control Panel:** `stoke build --static` to Cloudflare Pages, Netlify, or S3
 
----
+## 1. Production environment variables
 
-## 1. Required Production Environment Variables
-
-Never commit `.env` or bake secrets into container images. Stoke fails closed outside `APP_ENV=local` and `APP_ENV=testing` if required signing keys are missing.
+Never commit `.env` or bake secrets into container images. Outside `APP_ENV=local` and `APP_ENV=testing`, Stoke fails closed if required signing keys are missing.
 
 | Variable | Required in Prod | Purpose |
 | :--- | :---: | :--- |
 | `APP_ENV` | Yes | Set to `production`. Disables Vite HMR CSP origins and ephemeral fallback keys. |
 | `APP_DEBUG` | Yes | Set to `false`. |
 | `APP_URL` | Yes | Public canonical origin (e.g. `https://cms.example.com`). Used for canonicals, cookies, and MCP `Host`/`Origin` allowlists. |
-| `APP_KEY` | Yes | Application encryption/session key (`stoke key:generate`). |
-| `STOKE_MEDIA_SIGNING_KEY` | Recommended | Dedicated HMAC-SHA256 key for `/img/custom/*` signed image URLs (falls back to `APP_KEY` if unset; rotating independently avoids invalidating sessions). |
+| `APP_KEY` | Yes | Encryption and session key (`stoke key:generate`). |
+| `STOKE_MEDIA_SIGNING_KEY` | Recommended | Dedicated HMAC-SHA256 key for `/img/custom/*` signed image URLs. Falls back to `APP_KEY` if unset; keeping it separate lets you rotate it without invalidating sessions. |
 | `DB_CONNECTION` | Yes | `sqlite` (default single-node) or `pgsql` (multi-node). |
 | `DB_DATABASE` / `DATABASE_URL` | Yes | Path to SQLite file (e.g. `/var/lib/stoke/storage/stoke.sqlite`) or Postgres connection URI. |
-| `BROADCAST_CONNECTION` | Optional | `reverb` for split-screen Live Preview, co-editor presence, and `.live()` AI Inbox; `discard` to degrade gracefully to HTTP polling. |
-| `REVERB_APP_ID`, `REVERB_APP_KEY`, `REVERB_APP_SECRET`, `REVERB_HOST`, `REVERB_PORT`, `REVERB_SCHEME`, `REVERB_APP_ALLOWED_ORIGINS` | When `BROADCAST_CONNECTION=reverb` | Reverb WebSocket credentials, internal server-to-Reverb publishing endpoint (`REVERB_HOST=127.0.0.1` behind a reverse proxy or `REVERB_HOST=reverb` in Docker Compose), and allowed browser origins (`reverb:start` defaults `REVERB_APP_ALLOWED_ORIGINS` to `*`, so restrict it to your Control Panel hostname in production). `REVERB_APP_SECRET` and `REVERB_APP_ID` are never sent to browsers. |
-| `STOKE_REVERB_PUBLIC_URL` | Optional (Recommended with proxy/Docker) | Browser-facing Reverb origin (`ws://` / `wss://` / `http://` / `https://`, e.g. `wss://cms.example.com` behind Caddy/Nginx or `ws://localhost:8080` in Docker Compose). Separates browser WebSockets and CP CSP `connect-src` from the internal `REVERB_HOST` publishing endpoint. Fails closed if malformed. |
-| `STOKE_REVERB_ALLOWED_ORIGINS`, `STOKE_REVERB_UPGRADE_RPM`, `STOKE_REVERB_API_RPM` | Optional | Extra comma-separated RFC 6454 origins for `ReverbHardeningMiddleware` (which ignores bare `*` in `REVERB_APP_ALLOWED_ORIGINS` and enforces strict Origin matching on `/app/{key}`), plus per-IP upgrade (default `60`/min) and `/apps/*` API (default `600`/min) rate limits. |
-| `STOKE_TRUSTED_PROXIES` | Recommended behind Caddy/Nginx | Fail-closed comma-separated proxy IPs/CIDRs (e.g. `127.0.0.1` or `10.0.0.0/8`) trusted for `X-Forwarded-For` / `X-Forwarded-Proto` across both HTTP (`TrustProxies`) and `ReverbHardeningMiddleware`. Unset by default (all `X-Forwarded-*` stripped). |
+| `BROADCAST_CONNECTION` | Optional | `reverb` for split-screen Live Preview, co-editor presence, and `.live()` AI Inbox; `discard` to fall back to HTTP polling. |
+| `REVERB_APP_ID`, `REVERB_APP_KEY`, `REVERB_APP_SECRET`, `REVERB_HOST`, `REVERB_PORT`, `REVERB_SCHEME`, `REVERB_APP_ALLOWED_ORIGINS` | When `BROADCAST_CONNECTION=reverb` | Reverb WebSocket credentials, internal server-to-Reverb endpoint (`REVERB_HOST=127.0.0.1` behind a proxy or `REVERB_HOST=reverb` in Compose), and allowed browser origins (`reverb:start` defaults `REVERB_APP_ALLOWED_ORIGINS` to `*`, so restrict it to your CP hostname in production). `REVERB_APP_SECRET` and `REVERB_APP_ID` are never sent to browsers. |
+| `STOKE_REVERB_PUBLIC_URL` | Optional (Recommended with proxy/Docker) | Browser-facing Reverb origin (`ws://`, `wss://`, `http://`, or `https://`, e.g. `wss://cms.example.com` behind Caddy/Nginx or `ws://localhost:8080` in Compose). Separates browser WebSockets and CP CSP `connect-src` from internal `REVERB_HOST`. Fails closed if malformed. |
+| `STOKE_REVERB_ALLOWED_ORIGINS`, `STOKE_REVERB_UPGRADE_RPM`, `STOKE_REVERB_API_RPM` | Optional | Extra comma-separated RFC 6454 origins for `ReverbHardeningMiddleware` (which ignores bare `*` in `REVERB_APP_ALLOWED_ORIGINS` and checks `Origin` on `/app/{key}`), plus per-IP upgrade (default `60`/min) and `/apps/*` API (default `600`/min) rate limits. |
+| `STOKE_TRUSTED_PROXIES` | Recommended behind Caddy/Nginx | Fail-closed comma-separated proxy IPs/CIDRs (e.g. `127.0.0.1` or `10.0.0.0/8`) trusted for `X-Forwarded-For` and `X-Forwarded-Proto` across HTTP (`TrustProxies`) and `ReverbHardeningMiddleware`. Unset by default (all `X-Forwarded-*` headers stripped). |
 | `STOKE_AUTH_REMEMBER_DAYS` | Optional | Override `auth.remember_days` (default `30` days, max `400`). |
 | `STOKE_PRUNE_AUTOSAVES_DAYS`, `STOKE_PRUNE_WEBHOOK_DELIVERIES_DAYS`, `STOKE_PRUNE_AUDIT_LOGS_DAYS` | Optional | Retention windows in days for daily `stoke maintenance:prune` (`30`, `30`, `90` by default; `0` disables pruning for that table). |
-| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_DEFAULT_REGION`, `AWS_PREFIX`, `AWS_ENDPOINT`, `AWS_URL`, `AWS_USE_PATH_STYLE_ENDPOINT`, `AWS_CONNECT_TIMEOUT_MS`, `AWS_TIMEOUT_MS` | When `storage.disks.*.driver: s3` | S3/R2/MinIO credentials, prefix, path-style, and timeout fallbacks mapped into `S3Disk` alongside `config/stoke.yaml` (`STOKE_S3_CONNECT_TIMEOUT_MS` / `STOKE_S3_TIMEOUT_MS` also supported). |
-| `STOKE_CACHE_ENABLED` / `STOKE_CACHE_TTL_SECONDS` | Optional | Enable in-memory tag-invalidated static HTML response cache (`true`, default TTL `3600` seconds). |
-| `STOKE_MCP_ENABLED` | Optional | Enable/disable embedded MCP server (`true` / `false`). |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_DEFAULT_REGION`, `AWS_PREFIX`, `AWS_ENDPOINT`, `AWS_URL`, `AWS_USE_PATH_STYLE_ENDPOINT`, `AWS_CONNECT_TIMEOUT_MS`, `AWS_TIMEOUT_MS` | When `storage.disks.*.driver: s3` | S3/R2/MinIO credentials, prefix, path-style, and timeout fallbacks mapped into `S3Disk` alongside `config/stoke.yaml` (`STOKE_S3_CONNECT_TIMEOUT_MS` and `STOKE_S3_TIMEOUT_MS` also supported). |
+| `STOKE_CACHE_ENABLED` / `STOKE_CACHE_TTL_SECONDS` | Optional | In-memory tag-invalidated static HTML cache (`true`, default TTL `3600` seconds). |
+| `STOKE_MCP_ENABLED` | Optional | Enable or disable the embedded MCP server (`true` / `false`). |
 | `STOKE_MCP_HTTP_PATH` | Optional | Streamable HTTP mount path (default `/mcp`). |
 | `STOKE_MCP_ALLOWED_ORIGINS` | When remote `/mcp` is used | Comma-separated explicit `Origin` allowlist (`https://cms.example.com,https://studio.example.com`). Never use `*`. |
-| `STOKE_MCP_DRAFT_ONLY` | Recommended for public sites | Set `true` so remote MCP agents can only create/update drafts routed through the CP AI Approval Inbox (`/cp/ai-inbox`). |
-| `STOKE_MCP_RATE_LIMIT_RPM` | Optional | Default per-token requests-per-minute ceiling (default `120`). |
-| `SERVER_IDLE_TIMEOUT` | Optional | HTTP keep-alive idle timeout in seconds (`laravel-rust v0.3+` defaults to `75`). Keep upstream reverse-proxy keep-alive timeouts shorter (e.g., `60s`) so proxies close idle pooled connections cleanly before Stoke closes them; active requests, `/mcp` SSE streams, and WebSockets are unaffected. |
+| `STOKE_MCP_DRAFT_ONLY` | Recommended for public sites | Set `true` so remote MCP agents can only write drafts into the CP AI Approval Inbox (`/cp/ai-inbox`). |
+| `STOKE_MCP_RATE_LIMIT_RPM` | Optional | Default per-token requests-per-minute limit (default `120`). |
+| `SERVER_IDLE_TIMEOUT` | Optional | HTTP keep-alive idle timeout in seconds (`laravel-rust v0.3+` defaults to `75`). Keep reverse-proxy upstream keep-alive shorter (e.g. `60s`) so proxies close pooled connections before Stoke does; active requests, `/mcp` SSE streams, and WebSockets are unaffected. |
 
-> **Upgrade rollout notes (`laravel-rust v0.1.5` -> `v0.4.0`):**
-> - Run `stoke migrate --force` on deploy to apply `2026_12_20_000011_add_jobs_queue_id_index` (`jobs(queue, id)` composite index) and `2026_12_20_000012_create_webhook_deliveries` (`webhook_deliveries` telemetry table).
-> - Outgoing webhooks run on the dedicated `webhooks` queue (`DeliverWebhookJob` / `DeliverDeployWebhookJob`), while durable editorial/scheduled workflows run on `default`. Update worker units to `stoke queue:work --queue=default,workflows,webhooks` so webhooks drain alongside workflows (and any in-flight `v0.2.0` `workflows`-queue jobs finish cleanly during upgrade).
-> - `ReverbHardeningMiddleware` ignores Reverb's permissive `*` default on `REVERB_APP_ALLOWED_ORIGINS` and validates browser upgrade `Origin` against `sites[].url`, `APP_URL`, `STOKE_REVERB_ALLOWED_ORIGINS`, and non-wildcard `REVERB_APP_ALLOWED_ORIGINS`. Ensure Reverb containers/units have access to `config/stoke.yaml` and the shared cache store (`storage/stoke.sqlite` or Postgres/Redis).
-> - Behind Caddy or Nginx, set `STOKE_TRUSTED_PROXIES=127.0.0.1` (or your proxy subnet CIDR) so per-IP rate limits (`cp:login`, Reverb upgrades) and `Redirect::back()` HTTPS origin checks see the real client IP and scheme.
-> - `laravel-rust v0.4.0` validates an `expires` timestamp on remember-me cookies; pre-`v0.4.0` remember-me cookies will prompt a one-time re-login once the current session expires.
-> - Unattended production invocations of `stoke queue:clear` now prompt for confirmation unless `--force` is passed.
+> **Upgrade notes (`laravel-rust v0.1.5` -> `v0.4.0`):**
+> - Run `stoke migrate --force` on deploy to apply `2026_12_20_000011_add_jobs_queue_id_index` (`jobs(queue, id)`) and `2026_12_20_000012_create_webhook_deliveries` (`webhook_deliveries`).
+> - Outgoing webhooks run on the `webhooks` queue (`DeliverWebhookJob` / `DeliverDeployWebhookJob`), while durable workflows run on `default`. Update workers to `stoke queue:work --queue=default,workflows,webhooks` so webhooks drain alongside workflows and any in-flight `v0.2.0` `workflows`-queue jobs finish.
+> - `ReverbHardeningMiddleware` ignores Reverb's `*` default on `REVERB_APP_ALLOWED_ORIGINS` and validates browser upgrade `Origin` against `sites[].url`, `APP_URL`, `STOKE_REVERB_ALLOWED_ORIGINS`, and non-wildcard `REVERB_APP_ALLOWED_ORIGINS`. Make sure Reverb containers/units can read `config/stoke.yaml` and the shared cache store (`storage/stoke.sqlite`, Postgres, or Redis).
+> - Behind Caddy or Nginx, set `STOKE_TRUSTED_PROXIES=127.0.0.1` (or your proxy CIDR) so per-IP rate limits (`cp:login`, Reverb upgrades) and `Redirect::back()` HTTPS checks see the real client IP and scheme.
+> - `laravel-rust v0.4.0` checks an `expires` timestamp on remember-me cookies; pre-`v0.4.0` remember-me cookies require a one-time re-login once the current session expires.
+> - Unattended production runs of `stoke queue:clear` now prompt for confirmation unless you pass `--force`.
 
----
+## 2. Single-binary VPS deployment (`systemd` + reverse proxy)
 
-## 2. Single-Binary VPS Deployment (`systemd` + Reverse Proxy)
+### Option A: Prebuilt release binary (recommended)
 
-### Option A: Download a Prebuilt Release Binary (Recommended)
-
-Tagged releases publish stripped, self-contained tarballs (`stoke-<tag>-<target>.tar.gz`) plus `SHA256SUMS.txt` on [GitHub Releases](https://github.com/reachweb/stoke/releases) for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin`. Each binary embeds the compiled Control Panel bundle (`public/vendor/stoke-cp/`) and `resources/views/app.html` shell so no separate CP asset sync is required.
+[GitHub Releases](https://github.com/reachweb/stoke/releases) ships tarballs (`stoke-<tag>-<target>.tar.gz`) and `SHA256SUMS.txt` for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin`, with the Control Panel (`public/vendor/stoke-cp/` and `resources/views/app.html`) embedded in the binary.
 
 ```bash
 VERSION="v0.2.1"
@@ -69,9 +65,9 @@ sudo install -d -o stoke -g stoke /srv/stoke/bin
 sudo install -m 755 -o stoke -g stoke "stoke-${VERSION}-${TARGET}/stoke" /srv/stoke/bin/stoke
 ```
 
-### Option B: Build Release Artifacts from Source
+### Option B: Build from source
 
-Prerequisites: Rust `1.99+` (Edition `2024`), Node.js `22+` (for compiling the embedded Control Panel bundle), a C compiler toolchain (`gcc`/`clang` for bundled `rusqlite`/SQLite and `aws-lc-rs`), `nasm` (on `x86_64` Linux for `ravif` SIMD assembly), and `cmake` (if `aws-lc-rs` falls back to its CMake builder, e.g. under `AWS_LC_SYS_NO_ASM=1` or custom targets).
+Requires Rust `1.99+` (Edition `2024`), Node.js `22+` (for the embedded Control Panel), a C toolchain (`gcc`/`clang` for bundled `rusqlite` and `aws-lc-rs`), `nasm` on `x86_64` Linux (for `ravif` SIMD), and `cmake` if `aws-lc-rs` falls back to its CMake build (such as under `AWS_LC_SYS_NO_ASM=1` or custom targets).
 
 ```bash
 # Build Control Panel assets first so `build.rs` embeds `public/vendor/stoke-cp/` into `stoke`
@@ -82,7 +78,7 @@ cargo build --release --locked --bin stoke
 strip target/release/stoke
 ```
 
-### Server Directory Layout
+### Server directory layout
 
 ```text
 /srv/stoke/
@@ -115,7 +111,7 @@ sudo -u stoke /srv/stoke/bin/stoke user:create \
   --super
 ```
 
-### `systemd` Units
+### `systemd` units
 
 `/etc/systemd/system/stoke.service`:
 
@@ -167,13 +163,13 @@ PrivateTmp=true
 WantedBy=multi-user.target
 ```
 
-If you use durable scheduled publishing, editorial workflows, or outgoing webhooks, run a worker unit alongside `stoke.service` polling `default`, `workflows`, and `webhooks` queues:
+For scheduled publishing, editorial workflows, or outgoing webhooks, run a worker unit alongside `stoke.service`:
 
 ```ini
 ExecStart=/srv/stoke/bin/stoke queue:work --queue=default,workflows,webhooks
 ```
 
-To run Stoke's daily `maintenance:prune` schedule (cleaning expired `draft_autosaves`, old `webhook_deliveries`, and aged `audit_logs` per `STOKE_PRUNE_*_DAYS`), either run `stoke schedule:work` as a lightweight sidecar unit or invoke `stoke schedule:run` every minute via cron/systemd timer:
+To run the daily `maintenance:prune` schedule (pruning expired `draft_autosaves`, old `webhook_deliveries`, and aged `audit_logs` per `STOKE_PRUNE_*_DAYS`), either run `stoke schedule:work` as a sidecar unit or invoke `stoke schedule:run` every minute via cron or a systemd timer:
 
 ```cron
 * * * * * stoke cd /srv/stoke && /srv/stoke/bin/stoke schedule:run >> /srv/stoke/storage/logs/schedule.log 2>&1
@@ -187,9 +183,9 @@ sudo systemctl enable --now stoke stoke-reverb
 curl -fsS http://127.0.0.1:8000/up
 ```
 
-### Reverse Proxy (Caddy)
+### Reverse proxy (Caddy)
 
-Caddy handles TLS automatically and proxies both HTTP traffic and Reverb WebSocket upgrades (`/app/*`). Set `REVERB_HOST=127.0.0.1`, `REVERB_PORT=8080`, `REVERB_SCHEME=http` (for internal publishing), `STOKE_REVERB_PUBLIC_URL=wss://example.com` (for browser WebSockets and CP CSP `connect-src`), and `REVERB_APP_ALLOWED_ORIGINS=example.com` in `.env`:
+Caddy handles TLS and proxies both HTTP and Reverb WebSockets (`/app/*`). Set `REVERB_HOST=127.0.0.1`, `REVERB_PORT=8080`, `REVERB_SCHEME=http` (internal publishing), `STOKE_REVERB_PUBLIC_URL=wss://example.com` (browser WebSockets and CP CSP `connect-src`), and `REVERB_APP_ALLOWED_ORIGINS=example.com` in `.env`:
 
 ```caddyfile
 example.com {
@@ -212,7 +208,7 @@ example.com {
 }
 ```
 
-### Reverse Proxy (Nginx)
+### Reverse proxy (Nginx)
 
 ```nginx
 server {
@@ -254,24 +250,22 @@ server {
 }
 ```
 
-### SQLite WAL Backups
+### SQLite WAL backups
 
-Flat-file content (`content/`, `blueprints/`, `fieldsets/`, `blocks/`, `templates/`, `config/`, and asset `.meta/*.yaml` sidecars) is backed up naturally via Git. For the operational SQLite database (`users`, `roles`, `mcp_tokens`, `audit_logs`, `editorial_reviews`, `revisions`), use SQLite's online backup command rather than raw `cp` so WAL frames are captured consistently:
+Git tracks your flat-file content (`content/`, `blueprints/`, `fieldsets/`, `blocks/`, `templates/`, `config/`, and asset `.meta/*.yaml` sidecars). For the operational SQLite database (`users`, `roles`, `mcp_tokens`, `audit_logs`, `editorial_reviews`, `revisions`), use SQLite's online `.backup` command instead of `cp` so WAL frames are captured consistently:
 
 ```bash
 sqlite3 /srv/stoke/storage/stoke.sqlite ".backup '/var/backups/stoke/stoke-$(date -u +%Y%m%dT%H%M%SZ).sqlite'"
 ```
 
----
+## 3. Docker & Docker Compose
 
-## 3. Docker & Docker Compose Deployment
+### Prebuilt multi-arch images (GHCR)
 
-### Prebuilt Multi-Arch Container Images (GHCR)
+Tagged releases publish `linux/amd64` and `linux/arm64` images to `ghcr.io/reachweb/stoke` from [`Dockerfile`](../Dockerfile), with Control Panel assets in `/app/public/vendor/stoke-cp` and embedded in `/usr/local/bin/stoke`:
 
-Every tagged release publishes multi-architecture (`linux/amd64` and `linux/arm64`) images to GitHub Container Registry (`ghcr.io/reachweb/stoke`) directly from [`Dockerfile`](../Dockerfile), with Control Panel assets both served from `/app/public/vendor/stoke-cp` and embedded inside `/usr/local/bin/stoke`:
-
-- **Default slim runtime (`runtime`)**: `ghcr.io/reachweb/stoke:0.2.1`, `ghcr.io/reachweb/stoke:0.2`, `ghcr.io/reachweb/stoke:latest`
-- **Distroless runtime (`runtime-distroless`)**: `ghcr.io/reachweb/stoke:0.2.1-distroless`, `ghcr.io/reachweb/stoke:0.2-distroless`, `ghcr.io/reachweb/stoke:distroless`
+- **Slim runtime (`runtime`):** `ghcr.io/reachweb/stoke:0.2.1`, `ghcr.io/reachweb/stoke:0.2`, `ghcr.io/reachweb/stoke:latest`
+- **Distroless runtime (`runtime-distroless`):** `ghcr.io/reachweb/stoke:0.2.1-distroless`, `ghcr.io/reachweb/stoke:0.2-distroless`, `ghcr.io/reachweb/stoke:distroless`
 
 ```bash
 # Pull the slim runtime (or :0.2.1-distroless for distroless)
@@ -295,14 +289,14 @@ docker run -d --name stoke --restart unless-stopped --env-file .env \
   ghcr.io/reachweb/stoke:0.2.1
 ```
 
-To use the prebuilt GHCR image with `docker-compose.yml` instead of building locally, replace `image: stoke-cms:local` (or add a `docker-compose.override.yml`) pointing at `ghcr.io/reachweb/stoke:0.2.1` and run `docker compose up -d`.
+To use the GHCR image with `docker-compose.yml` instead of building locally, point `image:` (or `docker-compose.override.yml`) at `ghcr.io/reachweb/stoke:0.2.1` and run `docker compose up -d`.
 
-### Multi-Stage Image Targets (`Dockerfile`)
+### Image targets (`Dockerfile`)
 
-The ephemeral `rust-builder` stage (`rust:1.99-bookworm`) installs `nasm` (for `ravif` x86_64 SIMD) and `cmake` alongside the base C toolchain so `aws-lc-rs` (TLS/post-quantum crypto, with `OPENSSL_SMALL` under `opt-level=s`) and bundled SQLite (`rusqlite`) build cleanly for both `linux/amd64` and `linux/arm64` without leaking any build tools into the runtime images.
+The `rust-builder` stage (`rust:1.99-bookworm`) installs `nasm` (for `ravif` x86_64 SIMD) and `cmake` so `aws-lc-rs` (with `OPENSSL_SMALL` under `opt-level=s`) and bundled `rusqlite` build for `linux/amd64` and `linux/arm64` without leaking build tools into the runtime images.
 
-- **`runtime` (default, `debian:bookworm-slim`)**: Runs as non-root `stoke` (UID `10001`), includes `ca-certificates` and `curl` for built-in `/up` `HEALTHCHECK`. Pass `--build-arg INCLUDE_GIT=true` only if you need in-CP Git commits (`git.enabled: true`); note that installing `git` adds roughly 35–40 MB to the runtime image.
-- **`runtime-distroless` (`gcr.io/distroless/cc-debian12:nonroot`)**: Runs as UID `65532` with zero shell or package manager, built with `LTO=thin`, `opt-level=s`, and stripped symbols to keep the single-binary + `public/vendor/stoke-cp/` + distroless runtime image compact (typically ~45–60 MB depending on architecture, bundling SQLite, PostgreSQL, S3, SIMD WebP/AVIF, `gix`, and `rmcp`). Pair with orchestrator HTTP health probes against `GET /up`.
+- **`runtime` (default, `debian:bookworm-slim`):** Runs as non-root `stoke` (UID `10001`) with `ca-certificates` and `curl` for the `/up` `HEALTHCHECK`. Pass `--build-arg INCLUDE_GIT=true` only if you need in-CP Git commits (`git.enabled: true`); `git` adds about 35–40 MB to the image.
+- **`runtime-distroless` (`gcr.io/distroless/cc-debian12:nonroot`):** Runs as UID `65532` with no shell or package manager, compiled with `LTO=thin`, `opt-level=s`, and stripped symbols (~45–60 MB depending on architecture, including SQLite, PostgreSQL, S3, WebP/AVIF, `gix`, and `rmcp`). Pair with orchestrator HTTP health probes against `GET /up`.
 
 ```bash
 # Default slim runtime (with /up HEALTHCHECK)
@@ -312,7 +306,7 @@ docker build -t stoke-cms:latest .
 docker build --target runtime-distroless -t stoke-cms:distroless .
 ```
 
-### Self-Hosted Compose Stack (`docker-compose.yml`)
+### Self-hosted Compose stack (`docker-compose.yml`)
 
 ```bash
 cp .env.example .env
@@ -335,25 +329,21 @@ BROADCAST_CONNECTION=reverb \
   docker compose --profile postgres --profile reverb up -d --build
 ```
 
----
+## 4. Laravel Cloud & managed PaaS
 
-## 4. Laravel Cloud & Managed PaaS Notes
+Stoke uses the standard `laravel-rust` crate layout (`Cargo.toml`, `src/main.rs`, `src/app.rs`, `database/migrations/`, `public/vendor/stoke-cp/` for the CP, `public/build/` for your site frontend, and `/up` for health checks). For Laravel Cloud, Fly.io, Railway, or Render:
 
-Stoke follows the standard `laravel-rust` root crate layout (`Cargo.toml`, `src/main.rs`, `src/app.rs`, `database/migrations/`, `public/vendor/stoke-cp/` for the CP and `public/build/` for your site frontend, health endpoint `/up`). When deploying to Laravel Cloud, Fly.io, Railway, or Render:
-
-- **Build command:** `npm ci && npm run build && cargo build --release --locked --bin stoke` (or deploy directly via the provided `Dockerfile`).
-- **Release / pre-deploy command:** `stoke migrate --force`.
+- **Build command:** `npm ci && npm run build && cargo build --release --locked --bin stoke` (or build from `Dockerfile`).
+- **Pre-deploy command:** `stoke migrate --force`.
 - **Start command:** `stoke serve --host 0.0.0.0 --port ${PORT:-8000}`.
-- **Health check path:** `GET /up` (returns `200 OK` without session or database overhead).
-- **Persistent storage / multi-replica note:** On ephemeral container filesystems (e.g. horizontal replicas), treat Git as the source of truth for flat-file content, attach PostgreSQL (`DB_CONNECTION=pgsql`) for operational tables, and configure an S3-compatible disk (`storage.disks.*.driver: s3`) for uploaded assets.
+- **Health check:** `GET /up` (`200 OK`, no session or DB overhead).
+- **Multi-replica / ephemeral disks:** Keep flat-file content in Git, use PostgreSQL (`DB_CONNECTION=pgsql`) for operational tables, and configure an S3-compatible disk (`storage.disks.*.driver: s3`) for uploads.
 
----
+## 5. Static export (`stoke build --static`) + private Control Panel
 
-## 5. Hybrid Static Export (`stoke build --static`) + Headless / Private CP
+You can run the Control Panel and MCP server privately (locally, behind a VPN, or on an internal host) and publish a static bundle to Cloudflare Pages, Netlify, Vercel, or S3 + CloudFront.
 
-Stoke can run its Control Panel and MCP server privately (locally, behind VPN, or on an internal admin host) while publishing a 100% static, zero-JS bundle to an edge CDN (Cloudflare Pages, Netlify, Vercel static output, or S3 + CloudFront).
-
-### Generate the Static Bundle
+### Generate the static bundle
 
 ```bash
 # Validate first (fails on broken links, schema violations, or warnings)
@@ -364,13 +354,13 @@ stoke validate --strict
 stoke build --static --clean --out dist --base-url https://example.com
 ```
 
-What `stoke build --static` guarantees:
-- **Draft & schedule isolation:** Only `status: published` entries with `published_at <= now` are exported. `draft`, `in_review`, `scheduled`, `archived`, and future-dated entries are never written to `dist/`, `sitemap.xml`, or `rss/*.xml`.
+What `stoke build --static` does:
+- **Draft & schedule isolation:** Exports only `status: published` entries with `published_at <= now`. `draft`, `in_review`, `scheduled`, `archived`, and future-dated entries never appear in `dist/`, `sitemap.xml`, or `rss/*.xml`.
 - **Clean static URLs:** `/` -> `index.html`, `/about` -> `about/index.html`, `/articles/hello` -> `articles/hello/index.html`, `/404.html` -> `404.html`.
-- **Pre-rendered images with static-host-safe paths:** Named presets (`/img/thumb/...`, `/img/og/...`) are written directly to `dist/img/{preset}/{path}`. Signed custom responsive transforms (`/img/custom/...?...`) emitted by `picture()` or `| image(...)` are pre-rendered into deterministic query-free files (`dist/img/custom/...-<hash>.webp`/`.avif`) and rewritten across `src`, `srcset`, `<source>`, and Open Graph meta tags.
-- **Post-export integrity check:** Every exported HTML page is re-parsed from disk to confirm zero broken internal links or missing static image files inside `dist/`.
+- **Pre-rendered images:** Named presets (`/img/thumb/...`, `/img/og/...`) write to `dist/img/{preset}/{path}`. Signed custom transforms (`/img/custom/...?...`) from `picture()` or `| image(...)` render to query-free files (`dist/img/custom/...-<hash>.webp`/`.avif`) and rewrite `src`, `srcset`, `<source>`, and Open Graph meta tags.
+- **Post-export check:** Re-parses every exported HTML page from disk to verify zero broken internal links or missing images in `dist/`.
 
-### Deploy `dist/` to Static Hosts
+### Deploy `dist/` to static hosts
 
 - **Cloudflare Pages:**
   ```bash
@@ -388,9 +378,9 @@ What `stoke build --static` guarantees:
     --cache-control "public, max-age=31536000, immutable"
   ```
 
-### Automated Rebuild Loop via Webhooks
+### Automated rebuilds via webhooks
 
-Pair a private Stoke CP instance with `config/webhooks.yaml` (`entry.published`, `entry.updated`, `entry.deleted`) pointing at your CI deploy hook (Cloudflare Pages Deploy Hook, Netlify Build Hook, or GitHub Actions `repository_dispatch`) so every editorial publish triggers `stoke validate --strict && stoke build --static --clean --out dist --base-url https://example.com` automatically.
+Point `config/webhooks.yaml` (`entry.published`, `entry.updated`, `entry.deleted`) from a private CP instance at your CI deploy hook (Cloudflare Pages Deploy Hook, Netlify Build Hook, or GitHub Actions `repository_dispatch`) so publishes run `stoke validate --strict && stoke build --static --clean --out dist --base-url https://example.com`.
 
-- Run a queue worker polling the `default`, `workflows`, and `webhooks` queues (`stoke queue:work --queue=default,workflows,webhooks` or `docker compose --profile worker up -d`) so queued `DeliverWebhookJob` / `DeliverDeployWebhookJob` dispatches drain reliably with delivery history recorded in `webhook_deliveries`.
-- Set `coalesce_seconds` (e.g. `30`–`300`) on deploy-hook endpoints in `config/webhooks.yaml` to coalesce rapid multi-entry editorial or MCP batches into a single deploy trigger while automatically scheduling a follow-up rebuild if an edit lands mid-delivery.
+- Run a queue worker polling `default`, `workflows`, and `webhooks` (`stoke queue:work --queue=default,workflows,webhooks` or `docker compose --profile worker up -d`) so `DeliverWebhookJob` and `DeliverDeployWebhookJob` drain and log delivery history to `webhook_deliveries`.
+- Set `coalesce_seconds` (e.g. `30`–`300`) on deploy hooks in `config/webhooks.yaml` to batch rapid multi-entry editorial or MCP edits into one deploy trigger, scheduling a follow-up rebuild if another edit arrives mid-delivery.
