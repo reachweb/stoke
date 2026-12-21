@@ -8,6 +8,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+---
+
+## [0.2.0] — 2026-12-21
+
+Major feature and framework release upgrading Stoke CMS to `laravel-rust v0.4.0` (zero `sqlx`, bundled `rusqlite 0.43`, `aws-lc-rs`), shipping Public Frontend Kickstart (`stoke dev` + Vite+ / Tailwind v4), Visual Click-to-Edit Live Preview overlays, Control Panel hot-path query optimizations, Precognition & CSRF recovery, durable queued webhooks, S3 multi-disk storage, and interactive/isolated CLI operations.
+
 ### Added
 
 - **Public Frontend Kickstart (Vite+ & Tailwind CSS v4):**
@@ -63,6 +69,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Fixed `HtmlLinkSink` (`crates/stoke-templates/src/links.rs`) where duplicated tag arms inside the `<img>` attribute match could enter `Rawtext`/`Rcdata` mode on `<img style="..." title="...">` and skip validating the rest of the page.
 - Hardened `STOKE_CP_PREFIX` / `STOKE_MCP_HTTP_PATH` env resolution, `stdio` MCP workspace SQLite DB resolution, on-disk ETag verification, and CP Markdown body editing.
 - Hardened Click-to-Edit Live Preview overlays and root-tag parser: split iframe `load` vs. `Idiomorph` morph revisions to avoid listener teardown/cursor flicker on keystrokes, keyed pill width measurement by target to prevent right-edge clamping glitches, routed sidebar-placed block jumps into `Details` with post-mount cross-tab auto-expand, guarded `Details` `Esc` dismissal against nested modals/alertdialogs, added clipboard `execCommand` fallback with honest failure toasts, prevented unintended clicks on unannotated preview links while Click-to-Edit is ON, upgraded `find_tag_end` for unquoted HTML5 attributes ending in `/`, and suppressed unresolvable `_stoke_field` handles on nested sub-blocks.
+- Hardened pre-release security, durability, storage, CLI, and Control Panel UX: replaced `http::uri::Authority` parsing with strict RFC 6454/9110 authority validation across `/mcp` and Reverb, wired multi-site `TrustHosts` and opt-in `STOKE_TRUSTED_PROXIES`, fixed IPv6 `/mcp` hosts and CP JSON error envelopes (`403 TokenMismatch`, `413`, `405`), unified unassigned MCP draft review RBAC and explicit Blueprint validation on entry updates/transitions, eliminated `ScheduledPublishWorkflow` and `ai_inbox::reject_review` disk-before-SQL split-brain windows, added spawned-task S3 `Context` fallback for MCP and sidecar-free asset counting, hardened webhook trailing-edge coalescing/DNS pinning/IPv6 SSRF/conflict-safe telemetry, guarded `search:reindex --path` isolation and `user:role --no-super` last-super-admin protection, updated `docker-compose.yml` Reverb mounts and worker profile, and resolved frontend CSRF dedupe, abort/`401` expiry, `useFlashToasts`, Precognition cancellation, and custom `STOKE_CP_PREFIX` edge cases.
 
 ---
 

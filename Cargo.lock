@@ -6502,7 +6502,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "stoke"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -6539,7 +6539,7 @@ dependencies = [
 
 [[package]]
 name = "stoke-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ammonia",
  "arc-swap",
@@ -6564,7 +6564,7 @@ dependencies = [
 
 [[package]]
 name = "stoke-git"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "gix",
@@ -6578,7 +6578,7 @@ dependencies = [
 
 [[package]]
 name = "stoke-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -6604,7 +6604,7 @@ dependencies = [
 
 [[package]]
 name = "stoke-media"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -6629,7 +6629,7 @@ dependencies = [
 
 [[package]]
 name = "stoke-templates"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "chrono",
