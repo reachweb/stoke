@@ -163,7 +163,41 @@ pub(crate) fn configure_laravel_ai_from_stoke(
     stoke_config: &StokeConfig,
 ) -> Result<(), String> {
     let mut ai = Ai::from_env(env);
+    apply_stoke_ai_overrides(&mut ai, stoke_config, |key| {
+        env.get::<String>(key)
+            .map(|val| val.trim().is_empty())
+            .unwrap_or(true)
+    })?;
+    config.set(ai);
+    Ok(())
+}
 
+/// Derives an [`Ai`] provider configuration for an explicitly loaded workspace (`--path <DIR>`)
+/// by overlaying `stoke_config.ai` (primary provider, fallback chain, capability routing, and
+/// embeddings cache) onto a clone of the process's env-loaded `base` [`Ai`] config without
+/// touching global process state or exposing secrets.
+pub fn build_ai_config_for_workspace(
+    base: &Ai,
+    stoke_config: &StokeConfig,
+) -> Result<Ai, String> {
+    let mut ai = base.clone();
+    let base_default = base.default.clone();
+    apply_stoke_ai_overrides(&mut ai, stoke_config, |key| match key {
+        "AI_EMBEDDINGS_PROVIDER" => base.default_embeddings == base_default,
+        "AI_CLASSIFICATION_PROVIDER" => base.default_classification == base_default,
+        "AI_IMAGES_PROVIDER" => base.default_images == base_default,
+        "AI_AUDIO_PROVIDER" => base.default_audio == base_default,
+        "AI_TRANSCRIPTION_PROVIDER" => base.default_transcription == base_default,
+        _ => true,
+    })?;
+    Ok(ai)
+}
+
+fn apply_stoke_ai_overrides(
+    ai: &mut Ai,
+    stoke_config: &StokeConfig,
+    capability_uses_default: impl Fn(&str) -> bool,
+) -> Result<(), String> {
     if let Some(ref primary) = stoke_config.ai.provider {
         if !ai.providers.contains_key(primary) {
             return Err(format!(
@@ -237,17 +271,12 @@ pub(crate) fn configure_laravel_ai_from_stoke(
     if let Some(ref primary) = stoke_config.ai.provider
         && let Some(primary_cfg) = ai.providers.get(primary)
     {
-        let env_unset = |key: &str| {
-            env.get::<String>(key)
-                .map(|val| val.trim().is_empty())
-                .unwrap_or(true)
-        };
-        if env_unset("AI_EMBEDDINGS_PROVIDER")
+        if capability_uses_default("AI_EMBEDDINGS_PROVIDER")
             && provider_supports_capability(primary_cfg, AiCapability::Embeddings, &ai.providers)
         {
             ai.default_embeddings = primary.clone();
         }
-        if env_unset("AI_CLASSIFICATION_PROVIDER")
+        if capability_uses_default("AI_CLASSIFICATION_PROVIDER")
             && provider_supports_capability(
                 primary_cfg,
                 AiCapability::Classification,
@@ -256,17 +285,17 @@ pub(crate) fn configure_laravel_ai_from_stoke(
         {
             ai.default_classification = primary.clone();
         }
-        if env_unset("AI_IMAGES_PROVIDER")
+        if capability_uses_default("AI_IMAGES_PROVIDER")
             && provider_supports_capability(primary_cfg, AiCapability::Images, &ai.providers)
         {
             ai.default_images = primary.clone();
         }
-        if env_unset("AI_AUDIO_PROVIDER")
+        if capability_uses_default("AI_AUDIO_PROVIDER")
             && provider_supports_capability(primary_cfg, AiCapability::Audio, &ai.providers)
         {
             ai.default_audio = primary.clone();
         }
-        if env_unset("AI_TRANSCRIPTION_PROVIDER")
+        if capability_uses_default("AI_TRANSCRIPTION_PROVIDER")
             && provider_supports_capability(
                 primary_cfg,
                 AiCapability::Transcription,
@@ -280,17 +309,20 @@ pub(crate) fn configure_laravel_ai_from_stoke(
     let ttl_days = stoke_config.ai.embeddings.cache_ttl_days;
     if ttl_days > 0 {
         let clamped_days = i64::from(ttl_days.min(MAX_AI_EMBEDDING_CACHE_TTL_DAYS));
-        ai.embeddings_cache = ai.embeddings_cache.ttl(clamped_days.days());
+        ai.embeddings_cache = ai.embeddings_cache.clone().ttl(clamped_days.days());
     }
     if stoke_config.ai.embeddings.enabled {
         if ttl_days > 0 {
-            ai.embeddings_cache = ai.embeddings_cache.enabled(true).individually(true);
+            ai.embeddings_cache = ai
+                .embeddings_cache
+                .clone()
+                .enabled(true)
+                .individually(true);
         } else {
-            ai.embeddings_cache = ai.embeddings_cache.enabled(false);
+            ai.embeddings_cache = ai.embeddings_cache.clone().enabled(false);
         }
     }
 
-    config.set(ai);
     Ok(())
 }
 

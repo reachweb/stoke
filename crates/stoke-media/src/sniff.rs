@@ -21,8 +21,10 @@ pub fn sniff_mime_type(bytes: &[u8], file_name: &str) -> Result<String, MediaErr
     }
 
     // 2. Sniff genuine binary or SVG signatures.
-    let detected = detect_supported_magic(bytes).ok_or_else(|| MediaError::DisallowedMimeType {
-        mime: "application/octet-stream".to_owned(),
+    let detected = detect_supported_magic(bytes, file_name).ok_or_else(|| {
+        MediaError::DisallowedMimeType {
+            mime: "application/octet-stream".to_owned(),
+        }
     })?;
 
     // 3. Verify filename extension consistency when an extension is present.
@@ -55,6 +57,10 @@ pub(crate) fn normalize_declared_mime(raw: &str) -> String {
     match base.as_str() {
         "image/jpg" | "image/pjpeg" => "image/jpeg".to_owned(),
         "image/x-png" => "image/png".to_owned(),
+        "audio/mp3" => "audio/mpeg".to_owned(),
+        "audio/wave" | "audio/x-wav" => "audio/wav".to_owned(),
+        "audio/x-m4a" | "audio/m4a" => "audio/mp4".to_owned(),
+        "audio/x-flac" => "audio/flac".to_owned(),
         _ => base,
     }
 }
@@ -95,17 +101,24 @@ pub(crate) fn guess_content_type(path: &str) -> Option<&'static str> {
     match ext.as_str() {
         "avif" => Some("image/avif"),
         "css" => Some("text/css"),
+        "flac" => Some("audio/flac"),
         "gif" => Some("image/gif"),
         "html" | "htm" => Some("text/html"),
         "jpg" | "jpeg" => Some("image/jpeg"),
         "js" | "mjs" => Some("text/javascript"),
         "json" => Some("application/json"),
+        "m4a" => Some("audio/mp4"),
         "md" | "markdown" => Some("text/markdown"),
+        "mp3" => Some("audio/mpeg"),
         "mp4" | "m4v" => Some("video/mp4"),
+        "ogg" | "oga" | "opus" => Some("audio/ogg"),
         "pdf" => Some("application/pdf"),
         "png" => Some("image/png"),
         "svg" => Some("image/svg+xml"),
         "txt" => Some("text/plain"),
+        "wav" => Some("audio/wav"),
+        "weba" => Some("audio/webm"),
+        "webm" => Some("video/webm"),
         "webp" => Some("image/webp"),
         "xml" => Some("application/xml"),
         _ => None,
@@ -155,7 +168,7 @@ fn detect_executable_or_script(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
-fn detect_supported_magic(bytes: &[u8]) -> Option<&'static str> {
+fn detect_supported_magic(bytes: &[u8], file_name: &str) -> Option<&'static str> {
     if bytes.len() >= 3 && bytes[0..3] == [0xFF, 0xD8, 0xFF] {
         return Some("image/jpeg");
     }
@@ -168,6 +181,21 @@ fn detect_supported_magic(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return Some("image/webp");
     }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return Some("audio/wav");
+    }
+    if bytes.starts_with(b"OggS") {
+        return Some("audio/ogg");
+    }
+    if bytes.starts_with(b"fLaC") {
+        return Some("audio/flac");
+    }
+    if is_valid_id3v2_header(bytes) || is_valid_mp3_frame_sync(bytes) {
+        return Some("audio/mpeg");
+    }
+    if let Some(webm_mime) = detect_ebml_webm(bytes, file_name) {
+        return Some(webm_mime);
+    }
     if let Some(bmff_mime) = detect_iso_bmff(bytes) {
         return Some(bmff_mime);
     }
@@ -178,6 +206,93 @@ fn detect_supported_magic(bytes: &[u8]) -> Option<&'static str> {
         return Some("image/svg+xml");
     }
     None
+}
+
+/// Parses an EBML Header (`0x1A 0x45 0xDF 0xA3`) and verifies its `DocType` element (`0x42 0x82`)
+/// is strictly `"webm"`, rejecting Matroska (`.mkv`) or arbitrary EBML containers.
+fn detect_ebml_webm(bytes: &[u8], file_name: &str) -> Option<&'static str> {
+    if bytes.len() < 8 || bytes[0..4] != [0x1A, 0x45, 0xDF, 0xA3] {
+        return None;
+    }
+
+    let (header_size, size_len) = decode_ebml_vint_size(&bytes[4..])?;
+    let body_start = 4 + size_len;
+    let header_end = body_start
+        .saturating_add(usize::try_from(header_size).unwrap_or(256))
+        .min(bytes.len())
+        .min(512);
+
+    let mut cursor = body_start;
+    let mut is_webm = false;
+    while cursor < header_end {
+        let (elem_id, id_len) = decode_ebml_element_id(&bytes[cursor..header_end])?;
+        cursor += id_len;
+        let (elem_size, elem_size_len) = decode_ebml_vint_size(&bytes[cursor..header_end])?;
+        cursor += elem_size_len;
+        let elem_len = usize::try_from(elem_size).ok()?;
+        let elem_end = cursor.checked_add(elem_len)?;
+        if elem_end > header_end {
+            break;
+        }
+        if elem_id == 0x4282 {
+            // EBML DocType strings may be null-padded; trim trailing NUL bytes before comparing.
+            let raw = &bytes[cursor..elem_end];
+            let trimmed = match raw.iter().position(|&b| b == 0) {
+                Some(idx) => &raw[..idx],
+                None => raw,
+            };
+            is_webm = trimmed == b"webm";
+            break;
+        }
+        cursor = elem_end;
+    }
+
+    if !is_webm {
+        return None;
+    }
+
+    let is_weba = Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("weba"));
+    if is_weba {
+        Some("audio/webm")
+    } else {
+        Some("video/webm")
+    }
+}
+
+fn decode_ebml_element_id(slice: &[u8]) -> Option<(u32, usize)> {
+    let first = *slice.first()?;
+    if first == 0 {
+        return None;
+    }
+    let width = (first.leading_zeros() as usize) + 1;
+    if width > 4 || slice.len() < width {
+        return None;
+    }
+    let mut val = 0u32;
+    for &b in &slice[..width] {
+        val = (val << 8) | u32::from(b);
+    }
+    Some((val, width))
+}
+
+fn decode_ebml_vint_size(slice: &[u8]) -> Option<(u64, usize)> {
+    let first = *slice.first()?;
+    if first == 0 {
+        return None;
+    }
+    let width = (first.leading_zeros() as usize) + 1;
+    if width > 8 || slice.len() < width {
+        return None;
+    }
+    let mask = if width == 8 { 0 } else { (1u8 << (8 - width)) - 1 };
+    let mut val = u64::from(first & mask);
+    for &b in &slice[1..width] {
+        val = (val << 8) | u64::from(b);
+    }
+    Some((val, width))
 }
 
 fn detect_iso_bmff(bytes: &[u8]) -> Option<&'static str> {
@@ -200,13 +315,25 @@ fn detect_iso_bmff(bytes: &[u8]) -> Option<&'static str> {
         offset += 4;
     }
 
+    if matches!(major, b"M4A " | b"M4B ") {
+        return Some("audio/mp4");
+    }
     if brands.iter().any(|b| matches!(*b, b"avif" | b"avis")) {
         return Some("image/avif");
+    }
+    // FFmpeg / iOS / TTS `.m4a` files frequently use major brand `isom`/`mp42` with compatible
+    // brand `M4A ` and no video codec/container brands.
+    if brands.iter().any(|b| matches!(*b, b"M4A " | b"M4B "))
+        && !brands
+            .iter()
+            .any(|b| matches!(*b, b"M4V " | b"avc1" | b"hvc1" | b"hev1" | b"qt  "))
+    {
+        return Some("audio/mp4");
     }
     if brands.iter().any(|b| {
         matches!(
             *b,
-            b"isom" | b"mp41" | b"mp42" | b"M4V " | b"qt  " | b"iso2" | b"avc1"
+            b"isom" | b"mp41" | b"mp42" | b"M4V " | b"qt  " | b"iso2" | b"avc1" | b"hvc1" | b"hev1"
         )
     }) {
         return Some("video/mp4");
@@ -303,6 +430,30 @@ fn starts_with_tag(lower: &[u8], tag: &[u8]) -> bool {
     }
 }
 
+fn is_valid_id3v2_header(bytes: &[u8]) -> bool {
+    bytes.len() >= 10
+        && bytes.starts_with(b"ID3")
+        && bytes[3] < 0xFF
+        && bytes[4] < 0xFF
+        && bytes[6..10].iter().all(|&b| b < 0x80)
+}
+
+/// Validates a strict 4-byte MPEG Layer III (MP3) frame header, rejecting UTF-16LE BOMs
+/// (`0xFF 0xFE`) and arbitrary `0xFF 0xFF` binary prefixes.
+fn is_valid_mp3_frame_sync(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 || bytes[0] != 0xFF {
+        return false;
+    }
+    let b1 = bytes[1];
+    let b2 = bytes[2];
+    let sync_ok = (b1 & 0xE0) == 0xE0;
+    let version_ok = (b1 & 0x18) != 0x08;
+    let layer_iii = (b1 & 0x06) == 0x02;
+    let bitrate_ok = (b2 & 0xF0) != 0xF0 && (b2 & 0xF0) != 0x00;
+    let sample_rate_ok = (b2 & 0x0C) != 0x0C;
+    sync_ok && version_ok && layer_iii && bitrate_ok && sample_rate_ok
+}
+
 fn extension_matches_mime(ext: &str, mime: &str) -> bool {
     match mime {
         "image/jpeg" => matches!(ext, "jpg" | "jpeg"),
@@ -313,6 +464,13 @@ fn extension_matches_mime(ext: &str, mime: &str) -> bool {
         "application/pdf" => ext == "pdf",
         "video/mp4" => matches!(ext, "mp4" | "m4v"),
         "image/svg+xml" => ext == "svg",
+        "audio/wav" => ext == "wav",
+        "audio/ogg" => matches!(ext, "ogg" | "oga" | "opus"),
+        "audio/flac" => ext == "flac",
+        "audio/mpeg" => ext == "mp3",
+        "audio/mp4" => matches!(ext, "m4a" | "mp4"),
+        "audio/webm" => ext == "weba",
+        "video/webm" => ext == "webm",
         _ => false,
     }
 }

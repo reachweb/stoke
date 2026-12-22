@@ -42,6 +42,15 @@ pub async fn daily_token_usage() -> laravel::Result<u64> {
     Ok(stored.unwrap_or(0).max(0).cast_unsigned())
 }
 
+/// Returns `true` if `config.daily_token_budget` is unlimited or today's recorded workspace AI
+/// token spend is strictly below the configured limit.
+pub async fn has_daily_token_budget_remaining(config: &AiConfig) -> laravel::Result<bool> {
+    let Some(limit) = config.daily_token_budget else {
+        return Ok(true);
+    };
+    Ok(daily_token_usage().await? < limit)
+}
+
 /// Atomically increments today's shared workspace AI token counter by `tokens`, returning the new
 /// daily total. Retains keys for 48 hours so UTC day-boundary diagnostics remain visible.
 pub async fn record_daily_token_usage(tokens: u64) -> laravel::Result<u64> {

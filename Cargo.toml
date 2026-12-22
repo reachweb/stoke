@@ -101,6 +101,10 @@ name = "ai_foundation"
 path = "tests/integration/ai_foundation.rs"
 
 [[test]]
+name = "cp_ai_actions"
+path = "tests/integration/cp_ai_actions.rs"
+
+[[test]]
 name = "migrations_test"
 path = "tests/integration/migrations_test.rs"
 

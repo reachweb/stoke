@@ -1,7 +1,5 @@
 //! Bounded, magic-byte-verified multimodal asset attachment loader (`safe_asset_attachment`).
 
-use std::path::Path;
-
 use laravel::ai::Attachment;
 use laravel::http::StatusCode;
 use stoke_core::fs::{SafePath, SafePathError};
@@ -208,40 +206,17 @@ fn map_media_read_error(err: MediaError) -> AiAttachmentError {
     }
 }
 
-/// Magic-byte sniffer delegating to `stoke_media::sniff_mime_type` first (blocking executables,
-/// shell/PHP scripts, HTML, and detecting images/PDF/SVG), with a strict secondary check for
-/// genuine audio container signatures (WAV, MP3, OGG, FLAC, M4A, WebM) needed by `ai::transcribe`.
+/// Magic-byte sniffer delegating directly to `stoke_media::sniff_mime_type` (which enforces
+/// executable/script/HTML blocking, strict image/PDF/SVG/audio magic bytes, and extension match).
 fn sniff_attachment_mime(bytes: &[u8], file_name: &str) -> Result<String, AiAttachmentError> {
     match sniff_mime_type(bytes, file_name) {
-        Ok(mime) => {
-            // Audio-only `.mp4` files with Apple `M4A ` / `M4B ` major brand sniff as `video/mp4`
-            // in `stoke_media`; normalize them to `audio/mp4` so `audio/*` allowlists accept them.
-            if mime == "video/mp4" && is_m4a_audio_container(bytes) {
-                verify_audio_extension_matches(file_name, "audio/mp4")?;
-                Ok("audio/mp4".to_owned())
-            } else {
-                Ok(mime)
-            }
-        }
+        Ok(mime) => Ok(mime),
         Err(MediaError::EmptyUpload) => Err(AiAttachmentError::EmptyFile),
         Err(MediaError::MimeMismatch { declared, detected }) => {
             if detected == "image/svg+xml" {
                 Err(AiAttachmentError::SvgNotAllowed)
-            } else if detected == "video/mp4" && is_m4a_audio_container(bytes) {
-                verify_audio_extension_matches(file_name, "audio/mp4")?;
-                Ok("audio/mp4".to_owned())
             } else {
                 Err(AiAttachmentError::MimeMismatch { declared, detected })
-            }
-        }
-        Err(MediaError::DisallowedMimeType { mime }) if mime == "application/octet-stream" => {
-            // Only fall back to strict audio magic detection when `sniff_mime_type` did NOT
-            // identify an executable/HTML/PHP script/SVG.
-            if let Some(audio_mime) = detect_audio_magic(bytes) {
-                verify_audio_extension_matches(file_name, audio_mime)?;
-                Ok(audio_mime.to_owned())
-            } else {
-                Err(AiAttachmentError::DisallowedMime { mime })
             }
         }
         Err(MediaError::DisallowedMimeType { mime }) => {
@@ -249,85 +224,4 @@ fn sniff_attachment_mime(bytes: &[u8], file_name: &str) -> Result<String, AiAtta
         }
         Err(other) => Err(AiAttachmentError::Storage(other.to_string())),
     }
-}
-
-fn is_m4a_audio_container(bytes: &[u8]) -> bool {
-    bytes.len() >= 12
-        && &bytes[4..8] == b"ftyp"
-        && matches!(&bytes[8..12], b"M4A " | b"M4B ")
-}
-
-fn is_valid_id3v2_header(bytes: &[u8]) -> bool {
-    bytes.len() >= 10
-        && bytes.starts_with(b"ID3")
-        && bytes[3] < 0xFF
-        && bytes[4] < 0xFF
-        && bytes[6..10].iter().all(|&b| b < 0x80)
-}
-
-/// Validates a strict 4-byte MPEG Layer III (MP3) frame header, rejecting UTF-16LE BOMs
-/// (`0xFF 0xFE`) and arbitrary `0xFF 0xFF` binary prefixes.
-fn is_valid_mp3_frame_sync(bytes: &[u8]) -> bool {
-    if bytes.len() < 4 || bytes[0] != 0xFF {
-        return false;
-    }
-    let b1 = bytes[1];
-    let b2 = bytes[2];
-    let sync_ok = (b1 & 0xE0) == 0xE0;
-    let version_ok = (b1 & 0x18) != 0x08;
-    let layer_iii = (b1 & 0x06) == 0x02;
-    let bitrate_ok = (b2 & 0xF0) != 0xF0 && (b2 & 0xF0) != 0x00;
-    let sample_rate_ok = (b2 & 0x0C) != 0x0C;
-    sync_ok && version_ok && layer_iii && bitrate_ok && sample_rate_ok
-}
-
-fn detect_audio_magic(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
-        return Some("audio/wav");
-    }
-    if bytes.starts_with(b"OggS") {
-        return Some("audio/ogg");
-    }
-    if bytes.starts_with(b"fLaC") {
-        return Some("audio/flac");
-    }
-    if is_valid_id3v2_header(bytes) || is_valid_mp3_frame_sync(bytes) {
-        return Some("audio/mpeg");
-    }
-    if is_m4a_audio_container(bytes) {
-        return Some("audio/mp4");
-    }
-    if bytes.len() >= 4 && bytes[0..4] == [0x1A, 0x45, 0xDF, 0xA3] {
-        return Some("audio/webm");
-    }
-    None
-}
-
-fn verify_audio_extension_matches(
-    file_name: &str,
-    detected_mime: &str,
-) -> Result<(), AiAttachmentError> {
-    let Some(ext) = Path::new(file_name)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-    else {
-        return Ok(());
-    };
-    let matches = match detected_mime {
-        "audio/wav" => ext == "wav",
-        "audio/ogg" => matches!(ext.as_str(), "ogg" | "oga" | "opus"),
-        "audio/flac" => ext == "flac",
-        "audio/mpeg" => ext == "mp3",
-        "audio/mp4" => matches!(ext.as_str(), "m4a" | "mp4"),
-        "audio/webm" => matches!(ext.as_str(), "webm" | "weba"),
-        _ => false,
-    };
-    if !matches {
-        return Err(AiAttachmentError::MimeMismatch {
-            declared: format!("extension:.{ext}"),
-            detected: detected_mime.to_owned(),
-        });
-    }
-    Ok(())
 }

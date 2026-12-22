@@ -1,6 +1,8 @@
-//! Stoke CLI console commands (`stoke init`, `stoke dev`, `stoke validate`, `stoke build`, `stoke mcp`, `stoke ai:status`, `stoke skills:sync`, `stoke search:reindex`, `stoke maintenance:prune`, `stoke token:create`, `stoke token:revoke`, `stoke user:create`, `stoke user:role`).
+//! Stoke CLI console commands (`stoke init`, `stoke dev`, `stoke validate`, `stoke build`, `stoke mcp`, `stoke ai:status`, `stoke ai:translate`, `stoke ai:alt-text`, `stoke skills:sync`, `stoke search:reindex`, `stoke maintenance:prune`, `stoke token:create`, `stoke token:revoke`, `stoke user:create`, `stoke user:role`).
 
+pub mod ai_alt_text;
 pub mod ai_status;
+pub mod ai_translate;
 pub mod build;
 pub mod dev;
 pub mod init;
@@ -14,7 +16,9 @@ pub mod user;
 pub mod user_role;
 pub mod validate;
 
+pub use ai_alt_text::{AiAltTextCliItem, AiAltTextCliReport, AiAltTextCommand};
 pub use ai_status::AiStatusCommand;
+pub use ai_translate::{AiTranslateCliItem, AiTranslateCliReport, AiTranslateCommand};
 pub use build::{BuildCommand, BuildCommandReport, MediaImageRenderer, run_static_build};
 pub use dev::{DevCommand, FrontendPm, FrontendRunner, has_package_dev_script, resolve_frontend_runner};
 pub use init::InitCommand;
@@ -199,6 +203,25 @@ pub(crate) fn normalized_lock_id(path: &std::path::Path) -> String {
     digest[..16].to_owned()
 }
 
+/// Loads a standalone [`crate::state::AppState`] for an explicit CLI `--path <DIR>` workspace
+/// override, validating directory existence and reading `<DIR>/config/stoke.yaml` with process
+/// env overrides.
+pub(crate) fn load_cli_workspace_state(
+    dir: &std::path::Path,
+) -> Result<crate::state::AppState, String> {
+    if !dir.is_dir() {
+        return Err(format!(
+            "workspace directory '{}' does not exist or is not a directory",
+            dir.display()
+        ));
+    }
+    let config_path = dir.join("config/stoke.yaml");
+    let config = stoke_core::config::StokeConfig::load_from_file_or_default(&config_path)
+        .map_err(|err| format!("invalid Stoke config: {err}"))?;
+    let signing_key = crate::state::generate_ephemeral_signing_key();
+    crate::state::AppState::try_from_config_with_signing_key(dir, config, signing_key)
+}
+
 /// Returns `true` when CLI arguments explicitly invoke help/version output or an offline Stoke
 /// command that does not serve HTTP requests (`init`, `validate`, `build`, `mcp`, `skills:sync`,
 /// `key:generate`, `lang:publish`, `route:list`, `help`, `list`).
@@ -331,8 +354,12 @@ where
         && matches!(
             subcommand.as_deref(),
             Some(
-                "ai:status"
+                "ai:alt-text"
+                    | "stoke:ai:alt-text"
+                    | "ai:status"
                     | "stoke:ai:status"
+                    | "ai:translate"
+                    | "stoke:ai:translate"
                     | "build"
                     | "stoke:build"
                     | "maintenance:prune"
@@ -445,6 +472,21 @@ mod tests {
     fn json_output_cli_invocation_routes_json_commands_to_stderr_tracing_only() {
         assert!(is_json_output_cli_invocation(["stoke", "ai:status", "--json"]));
         assert!(is_json_output_cli_invocation(["stoke", "-q", "stoke:ai:status", "--json"]));
+        assert!(is_json_output_cli_invocation([
+            "stoke",
+            "ai:translate",
+            "articles",
+            "--to",
+            "fr",
+            "--missing",
+            "--json"
+        ]));
+        assert!(is_json_output_cli_invocation([
+            "stoke",
+            "ai:alt-text",
+            "--missing",
+            "--json"
+        ]));
         assert!(is_json_output_cli_invocation([
             "stoke",
             "validate",

@@ -1,0 +1,661 @@
+//! Durable Blueprint-aware multi-site translation workflow (`R8.1` Wave 3).
+//!
+//! [`AiTranslateEntryWorkflow`] separates LLM inference from flat-file & SQL persistence across
+//! two durable `laravel::workflow` steps:
+//! 1. `"translate_fields"` — runs [`crate::ai::agents::TranslatorAgent`] (with Blueprint
+//!    validation, immutable block ID/type checks, V2.4 readback checks, and 1 self-healing retry)
+//!    and memoizes the serializable [`TranslationValidationResult`] in the workflow journal so
+//!    write retries never re-bill the LLM.
+//! 2. `"write_localized_draft"` — persists the localized entry via `ContentStore::upsert_entry`
+//!    strictly as `InReview` (when `ai.draft_only_policy == true`) or `Draft`, honoring all V2.4
+//!    readback guards, records a `Revision` + `EditorialReview` + `AuditLog` inside a single DB
+//!    transaction, and broadcasts `EditorialReviewUpdated` + `EntrySaved` post-commit.
+
+use std::sync::Arc;
+
+use laravel::config::ai::Ai;
+use laravel::container::Inject;
+use laravel::db;
+use laravel::model::create;
+use laravel::queue::Queueable;
+use laravel::workflow::{Run, fatal, workflow};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use stoke_core::models::{CollectionConfig, Entry};
+use stoke_core::schema::{CoercionOptions, EntryStatus, FieldValue, coerce_data_for_blueprint};
+use stoke_core::search::SearchIndex;
+use stoke_core::store::{ContentGraph, StoreError};
+
+use crate::ai::AiServiceError;
+use crate::ai::agents::{
+    TranslationValidationResult, apply_translated_patch_to_entry_input,
+    extract_localizable_source, translate_entry_with_validation,
+};
+use crate::http::handlers::cp::entries::{broadcast_entry_saved, entry_display_title, status_slug};
+use crate::models::{AuditLog, EditorialReview, Revision};
+use crate::state::AppState;
+use crate::workflows::broadcast_review_updated;
+
+/// Deterministic completion outcome returned by [`AiTranslateEntryWorkflow`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiTranslateOutcome {
+    /// Persisted localized entry ULID.
+    pub entry_id: String,
+    /// Root origin entry ULID.
+    pub origin_entry_id: String,
+    /// Collection handle.
+    pub collection: String,
+    /// Root origin site handle.
+    pub origin_site: String,
+    /// Actual source site handle translated from (equals `origin_site` for root translations).
+    #[serde(default)]
+    pub source_site: String,
+    /// Target site handle.
+    pub target_site: String,
+    /// Final resolved slug in `target_site`.
+    pub slug: String,
+    /// Final entry status (`"in_review"` under `draft_only_policy`, else `"draft"`).
+    pub status: String,
+    /// `true` when `ai.draft_only_policy` held the translation in review.
+    pub policy_downgraded_to_draft: bool,
+    /// Created `editorial_reviews.id` primary key.
+    pub review_id: i64,
+    /// Created `revisions.id` primary key.
+    pub revision_id: i64,
+    /// Latest BLAKE3 ETag of the written localized entry.
+    pub etag: String,
+    /// Number of LLM translation attempts (`1` or `2` with self-healing retry).
+    pub attempts: u8,
+    /// Provider name that fulfilled the translation.
+    pub provider: String,
+    /// Model ID that produced the translation.
+    pub model: String,
+    /// Optional translator notes surfaced to reviewers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translator_notes: Option<String>,
+}
+
+/// Durable workflow translating a collection entry into a target site locale.
+#[derive(Debug, Clone, Queueable)]
+pub struct AiTranslateEntryWorkflow {
+    /// Source entry ID (resolved to its root origin for lineage).
+    pub entry_id: String,
+    /// Owning collection handle.
+    pub collection: String,
+    /// Destination site handle configured in `config/stoke.yaml`.
+    pub target_site: String,
+    /// Optional authenticated CP user ID who requested the translation.
+    pub requested_by_user_id: Option<i64>,
+    /// Optional display name recorded in `updated_by` / audit trail.
+    pub requested_by_name: Option<String>,
+    /// Whether an existing non-live localization in `target_site` may be updated in place.
+    pub overwrite_existing: bool,
+}
+
+#[workflow(name = "stoke.ai_translate")]
+impl AiTranslateEntryWorkflow {
+    async fn handle(
+        self,
+        run: &Run,
+        state: Inject<AppState>,
+    ) -> laravel::Result<AiTranslateOutcome> {
+        let translated = run
+            .step("translate_fields", async {
+                let graph = state.content_store.load();
+                let source_entry = graph
+                    .entries_by_id
+                    .get(&self.entry_id)
+                    .filter(|e| e.collection == self.collection)
+                    .cloned()
+                    .ok_or_else(|| {
+                        fatal(std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            format!(
+                                "entry '{}' not found in collection '{}'",
+                                self.entry_id, self.collection
+                            ),
+                        ))
+                    })?;
+
+                let app_cfg = laravel::config();
+                let ai_cfg = app_cfg.section::<Ai>();
+
+                translate_entry_with_validation(
+                    &state,
+                    &source_entry,
+                    &self.target_site,
+                    self.overwrite_existing,
+                    ai_cfg,
+                )
+                .await
+                .map_err(map_translate_step_error)
+            })
+            .tries(2)
+            .await?;
+
+        run.step("write_localized_draft", async {
+            persist_translated_draft(
+                &state,
+                &translated,
+                self.requested_by_user_id,
+                self.requested_by_name.clone(),
+                self.overwrite_existing,
+            )
+            .await
+            .map_err(map_write_step_error)
+        })
+        .tries(3)
+        .await
+    }
+}
+
+fn map_translate_step_error(err: AiServiceError) -> laravel::Error {
+    match err {
+        // Deterministic policy, validation, budget, or missing-resource errors must fail fast
+        // without re-calling the LLM.
+        AiServiceError::Unavailable(_)
+        | AiServiceError::Attachment(_)
+        | AiServiceError::Media(_)
+        | AiServiceError::BudgetExhausted
+        | AiServiceError::InvalidInput { .. }
+        | AiServiceError::NotFound { .. }
+        | AiServiceError::Conflict { .. }
+        | AiServiceError::ValidationFailed { .. } => fatal(err),
+        // Provider/network errors may succeed on retry.
+        AiServiceError::Provider(_) | AiServiceError::Internal(_) => err.into(),
+    }
+}
+
+fn map_write_step_error(err: AiServiceError) -> laravel::Error {
+    match err {
+        AiServiceError::Unavailable(_)
+        | AiServiceError::InvalidInput { .. }
+        | AiServiceError::NotFound { .. }
+        | AiServiceError::Conflict { .. }
+        | AiServiceError::ValidationFailed { .. } => fatal(err),
+        other => other.into(),
+    }
+}
+
+/// Persists a validated [`TranslationValidationResult`] as a localized draft/in-review entry,
+/// records an immutable `Revision`, `EditorialReview`, and `AuditLog` inside a single SQL
+/// transaction, invalidates affected caches, and broadcasts `EditorialReviewUpdated` +
+/// `EntrySaved` strictly post-commit.
+pub async fn persist_translated_draft(
+    state: &AppState,
+    translated: &TranslationValidationResult,
+    requested_by_user_id: Option<i64>,
+    requested_by_name: Option<String>,
+    overwrite_existing: bool,
+) -> Result<AiTranslateOutcome, AiServiceError> {
+    let graph = state.content_store.load();
+    let draft_only_policy = state.config.ai.draft_only_policy;
+
+    let source_entry_id = translated.effective_source_entry_id();
+    let source_site = translated.effective_source_site();
+
+    let source_entry = graph
+        .entries_by_id
+        .get(source_entry_id)
+        .filter(|e| e.collection == translated.collection)
+        .or_else(|| {
+            graph
+                .entries_by_id
+                .get(&translated.origin_entry_id)
+                .filter(|e| e.collection == translated.collection)
+        })
+        .cloned()
+        .ok_or_else(|| {
+            AiServiceError::not_found(format!(
+                "Source entry '{}' not found in collection '{}'.",
+                source_entry_id, translated.collection
+            ))
+        })?;
+
+    let collection_cfg = graph
+        .collections
+        .get(&translated.collection)
+        .ok_or_else(|| {
+            AiServiceError::not_found(format!(
+                "Collection '{}' not found.",
+                translated.collection
+            ))
+        })?;
+
+    let expected_status = if draft_only_policy {
+        EntryStatus::InReview
+    } else {
+        EntryStatus::Draft
+    };
+
+    // Crash-safe Step-2 idempotency: if an earlier attempt of `write_localized_draft` already
+    // persisted THIS EXACT localized draft on disk before a transient DB error triggered a
+    // workflow retry, reuse it cleanly. Strictly verify content equality against
+    // `translated.patch` so an unrelated human-authored draft with the same slug is NEVER hijacked
+    // (failing with `409 already_localized` instead).
+    let existing_for_target = crate::http::handlers::cp::sites::find_linked_localizations(
+        &graph,
+        &translated.collection,
+        &translated.origin_entry_id,
+    )
+    .into_iter()
+    .find(|loc| loc.site == translated.target_site);
+
+    let reused_saved: Option<Arc<Entry>> = if !overwrite_existing
+        && let Some(ref existing) = existing_for_target
+        && existing_matches_translated_patch(
+            &graph,
+            collection_cfg,
+            &source_entry,
+            existing,
+            translated,
+            expected_status,
+            draft_only_policy,
+        )
+    {
+        Some(Arc::clone(existing))
+    } else {
+        None
+    };
+
+    let saved: Arc<Entry> = if let Some(existing_entry) = reused_saved {
+        // If the review for this exact ETag already committed in a prior attempt, return cleanly
+        // without creating duplicate operational rows or duplicate broadcasts.
+        if let Ok(Some(existing_review)) = EditorialReview::query()
+            .filter(EditorialReview::entry_id.eq(existing_entry.id.as_str()))
+            .filter(EditorialReview::collection.eq(existing_entry.collection.as_str()))
+            .filter(EditorialReview::site.eq(existing_entry.site.as_str()))
+            .filter(EditorialReview::base_etag.eq(existing_entry.content_hash.as_str()))
+            .first()
+            .await
+        {
+            let revision_id = if let Some(rev_id) = existing_review.base_revision_id {
+                rev_id
+            } else {
+                Revision::query()
+                    .filter(Revision::entry_id.eq(existing_entry.id.as_str()))
+                    .filter(Revision::collection.eq(existing_entry.collection.as_str()))
+                    .filter(Revision::site.eq(existing_entry.site.as_str()))
+                    .order_by(Revision::id.desc())
+                    .first()
+                    .await
+                    .ok()
+                    .flatten()
+                    .map_or(0, |r| r.id)
+            };
+            return Ok(AiTranslateOutcome {
+                entry_id: existing_entry.id.clone(),
+                origin_entry_id: translated.origin_entry_id.clone(),
+                collection: existing_entry.collection.clone(),
+                origin_site: translated.origin_site.clone(),
+                source_site: source_site.to_owned(),
+                target_site: existing_entry.site.clone(),
+                slug: existing_entry.slug.clone(),
+                status: status_slug(existing_entry.status).to_owned(),
+                policy_downgraded_to_draft: draft_only_policy,
+                review_id: existing_review.id,
+                revision_id,
+                etag: existing_entry.content_hash.clone(),
+                attempts: translated.attempts,
+                provider: translated.provider.clone(),
+                model: translated.model.clone(),
+                translator_notes: translated.patch.translator_notes.clone(),
+            });
+        }
+        existing_entry
+    } else {
+        let source = extract_localizable_source(
+            &graph,
+            &source_entry,
+            &translated.target_site,
+            overwrite_existing,
+            draft_only_policy,
+        )?;
+
+        let actor_display = requested_by_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|name| format!("{name} (AI Translator)"))
+            .unwrap_or_else(|| "Stoke AI Translator".to_owned());
+
+        let (upsert_input, _resolved_slug, structural_diags) =
+            apply_translated_patch_to_entry_input(
+                &graph,
+                collection_cfg,
+                &source,
+                &translated.patch,
+                &translated.target_site,
+                draft_only_policy,
+                Some(actor_display),
+            )?;
+
+        if !structural_diags.is_empty() {
+            return Err(AiServiceError::ValidationFailed {
+                message: "Translated entry failed structural block invariant verification."
+                    .to_owned(),
+                diagnostics: structural_diags,
+            });
+        }
+
+        // Defense in depth: guarantee AI translation writes NEVER publish or schedule live.
+        debug_assert!(matches!(
+            upsert_input.status,
+            EntryStatus::Draft | EntryStatus::InReview
+        ));
+
+        // Persist flat-file entry atomically (enforcing Blueprint validation + V2.4 readback guards).
+        match state.content_store.upsert_entry(upsert_input).await {
+            Ok(entry) => entry,
+            Err(StoreError::ValidationFailed { diagnostics }) => {
+                return Err(AiServiceError::ValidationFailed {
+                    message: "Translated entry failed Blueprint or V2.4 readback validation."
+                        .to_owned(),
+                    diagnostics,
+                });
+            }
+            Err(StoreError::AlreadyExists { id, .. }) => {
+                return Err(AiServiceError::Conflict {
+                    code: "already_localized",
+                    message: format!("Target entry path already exists: {id}"),
+                    existing_id: None,
+                });
+            }
+            Err(err) => return Err(AiServiceError::Internal(err.to_string())),
+        }
+    };
+
+    // Keep FTS5 search index synchronized (best-effort).
+    if let Ok(index) = state.search_index().await
+        && let Err(err) = index.index_entry(&saved).await
+    {
+        tracing::warn!(
+            target: "stoke::ai::translate",
+            entry_id = %saved.id,
+            error = %err,
+            "failed to update FTS5 search index after AI translation"
+        );
+    }
+
+    let yaml_snapshot = state
+        .content_store
+        .serialize_entry_snapshot(&saved)
+        .map_err(|err| AiServiceError::Internal(format!("serialize revision snapshot: {err}")))?;
+    let snapshot_hash = blake3::hash(yaml_snapshot.as_bytes()).to_hex().to_string();
+
+    let base_note = format!("AI translation from {} -> {}", source_site, translated.target_site);
+    let review_notes = match translated
+        .patch
+        .translator_notes
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(extra) => format!("{base_note}: {extra}"),
+        None => base_note.clone(),
+    };
+
+    let entry_id_tx = saved.id.clone();
+    let collection_tx = saved.collection.clone();
+    let site_tx = saved.site.clone();
+    let saved_etag_tx = saved.content_hash.clone();
+    let target_path_tx = saved.source_path.to_string_lossy().replace('\\', "/");
+    let review_notes_tx = review_notes.clone();
+    let rev_msg_tx = base_note.clone();
+    let audit_summary = json!({
+        "origin_entry_id": translated.origin_entry_id,
+        "origin_site": translated.origin_site,
+        "source_entry_id": source_entry_id,
+        "source_site": source_site,
+        "target_site": translated.target_site,
+        "slug": saved.slug,
+        "status": status_slug(saved.status),
+        "attempts": translated.attempts,
+        "provider": translated.provider,
+        "model": translated.model,
+        "draft_only_policy": draft_only_policy,
+    })
+    .to_string();
+    let actor_id_tx = requested_by_user_id.map(|uid| format!("user:{uid}"));
+
+    // Wrap non-unique SQL inserts (`Revision`, `EditorialReview`, `AuditLog`) in a single
+    // `db::transaction(...)` so `laravel-rust v0.5.0` lost-connection auto-retry can never
+    // duplicate operational rows.
+    let (revision_row, review_row, already_existed) = db::transaction(async move |_tx| {
+        if let Some(existing_review) = EditorialReview::query()
+            .filter(EditorialReview::entry_id.eq(entry_id_tx.as_str()))
+            .filter(EditorialReview::collection.eq(collection_tx.as_str()))
+            .filter(EditorialReview::site.eq(site_tx.as_str()))
+            .filter(EditorialReview::base_etag.eq(saved_etag_tx.as_str()))
+            .first()
+            .await?
+        {
+            let existing_rev = if let Some(rev_id) = existing_review.base_revision_id {
+                Revision::find(rev_id).await?
+            } else {
+                None
+            };
+            let rev = match existing_rev {
+                Some(r) => r,
+                None => create!(Revision {
+                    entry_id: entry_id_tx.clone(),
+                    collection: collection_tx.clone(),
+                    site: site_tx.clone(),
+                    content_hash: snapshot_hash.clone(),
+                    yaml_snapshot: yaml_snapshot.clone(),
+                    author_id: requested_by_user_id,
+                    message: Some(rev_msg_tx.clone()),
+                })
+                .await?,
+            };
+            return Ok::<_, laravel::Error>((rev, existing_review, true));
+        }
+
+        let rev = match Revision::query()
+            .filter(Revision::entry_id.eq(entry_id_tx.as_str()))
+            .filter(Revision::collection.eq(collection_tx.as_str()))
+            .filter(Revision::site.eq(site_tx.as_str()))
+            .filter(Revision::content_hash.eq(snapshot_hash.as_str()))
+            .first()
+            .await?
+        {
+            Some(existing_rev) => existing_rev,
+            None => {
+                create!(Revision {
+                    entry_id: entry_id_tx.clone(),
+                    collection: collection_tx.clone(),
+                    site: site_tx.clone(),
+                    content_hash: snapshot_hash,
+                    yaml_snapshot: yaml_snapshot,
+                    author_id: requested_by_user_id,
+                    message: Some(rev_msg_tx),
+                })
+                .await?
+            }
+        };
+
+        let review = create!(EditorialReview {
+            entry_id: entry_id_tx.clone(),
+            collection: collection_tx.clone(),
+            site: site_tx.clone(),
+            status: "in_review",
+            author_id: requested_by_user_id,
+            notes: Some(review_notes_tx),
+            base_etag: Some(saved_etag_tx.clone()),
+            base_revision_id: Some(rev.id),
+        })
+        .await?;
+
+        let _ = create!(AuditLog {
+            actor_type: "ai_sdk",
+            actor_id: actor_id_tx,
+            transport: Some("laravel_ai".to_owned()),
+            action: "ai.translate.write",
+            target_path: Some(target_path_tx),
+            outcome: "ok",
+            diff_summary: Some(audit_summary),
+            before_hash: None,
+            after_hash: Some(saved_etag_tx),
+        })
+        .await?;
+
+        Ok::<_, laravel::Error>((rev, review, false))
+    })
+    .await
+    .map_err(|err| AiServiceError::Internal(format!("failed to persist translation review: {err}")))?;
+
+    // Post-commit cache invalidation & real-time Reverb broadcasts (skip duplicate broadcasts
+    // when an idempotent retry discovered the exact review already committed).
+    if !already_existed {
+        state
+            .html_cache
+            .invalidate_tag(&format!("collection:{}", saved.collection));
+        state
+            .html_cache
+            .invalidate_tag(&format!("site:{}", saved.site));
+        if let Ok(mut guard) = state.sitemap_cache.write() {
+            guard.clear();
+        }
+
+        let title = entry_display_title(&saved);
+        broadcast_review_updated(
+            review_row.id,
+            &saved.id,
+            &saved.collection,
+            &saved.site,
+            "in_review",
+            None,
+        )
+        .await;
+        broadcast_entry_saved(&saved, &title).await;
+    }
+
+    Ok(AiTranslateOutcome {
+        entry_id: saved.id.clone(),
+        origin_entry_id: translated.origin_entry_id.clone(),
+        collection: saved.collection.clone(),
+        origin_site: translated.origin_site.clone(),
+        source_site: source_site.to_owned(),
+        target_site: saved.site.clone(),
+        slug: saved.slug.clone(),
+        status: status_slug(saved.status).to_owned(),
+        policy_downgraded_to_draft: draft_only_policy,
+        review_id: review_row.id,
+        revision_id: revision_row.id,
+        etag: saved.content_hash.clone(),
+        attempts: translated.attempts,
+        provider: translated.provider.clone(),
+        model: translated.model.clone(),
+        translator_notes: translated.patch.translator_notes.clone(),
+    })
+}
+
+/// Returns `true` ONLY when `existing` in `target_site` matches the exact localized content
+/// produced by `translated.patch` (slug, status, lineage, coerced localizable `data`, and
+/// normalized `body_markdown`). This makes Step-2 workflow retries crash-safe without ever
+/// hijacking an unrelated human-authored draft that happens to share the same slug.
+fn existing_matches_translated_patch(
+    graph: &ContentGraph,
+    collection_cfg: &CollectionConfig,
+    source_entry: &Entry,
+    existing: &Entry,
+    translated: &TranslationValidationResult,
+    expected_status: EntryStatus,
+    draft_only_policy: bool,
+) -> bool {
+    if existing.slug != translated.resolved_slug
+        || existing.status != expected_status
+        || existing.origin_id.as_deref() != Some(translated.origin_entry_id.as_str())
+    {
+        return false;
+    }
+
+    let Ok(source) = extract_localizable_source(
+        graph,
+        source_entry,
+        &translated.target_site,
+        true,
+        draft_only_policy,
+    ) else {
+        return false;
+    };
+
+    let Ok((candidate_input, _resolved_slug, diags)) = apply_translated_patch_to_entry_input(
+        graph,
+        collection_cfg,
+        &source,
+        &translated.patch,
+        &translated.target_site,
+        draft_only_policy,
+        None,
+    ) else {
+        return false;
+    };
+    if !diags.is_empty() {
+        return false;
+    }
+
+    let norm_body = |b: Option<&str>| -> Option<String> {
+        b.map(|s| s.trim_end().to_owned()).filter(|s| !s.is_empty())
+    };
+    if norm_body(existing.body_markdown.as_deref())
+        != norm_body(candidate_input.body_markdown.as_deref())
+    {
+        return false;
+    }
+
+    let expected_data = if let Some(bp) =
+        graph.resolve_collection_blueprint(&translated.blueprint, &collection_cfg.handle)
+    {
+        let mut raw_json = indexmap::IndexMap::new();
+        for (k, v) in &candidate_input.data {
+            let Ok(jv) = v.to_json_value() else {
+                return false;
+            };
+            raw_json.insert(k.clone(), jv);
+        }
+        if graph.blueprint_declares_field(bp, "slug") && !raw_json.contains_key("slug") {
+            raw_json.insert(
+                "slug".to_owned(),
+                serde_json::Value::String(candidate_input.slug.clone()),
+            );
+        }
+        let (mut coerced, errs) = coerce_data_for_blueprint(
+            raw_json,
+            bp,
+            &graph.fieldsets,
+            &graph.blocks,
+            CoercionOptions {
+                generate_missing_block_ids: false,
+                parse_markdown_aesop: false,
+            },
+        );
+        if !errs.is_empty() {
+            return false;
+        }
+        if coerced.contains_key("slug") {
+            coerced.insert(
+                "slug".to_owned(),
+                FieldValue::String(candidate_input.slug.clone()),
+            );
+        }
+        coerced
+    } else {
+        candidate_input.data
+    };
+
+    if existing.data.len() != expected_data.len() {
+        return false;
+    }
+    for (k, expected_val) in &expected_data {
+        let Some(existing_val) = existing.data.get(k) else {
+            return false;
+        };
+        if existing_val.to_json_value().ok() != expected_val.to_json_value().ok() {
+            return false;
+        }
+    }
+
+    true
+}

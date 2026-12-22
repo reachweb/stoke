@@ -827,6 +827,57 @@ impl MediaService {
         bytes: Vec<u8>,
         declared_mime: Option<&str>,
     ) -> Result<AssetItem, MediaError> {
+        self.upload_inner(
+            rel_path,
+            bytes,
+            declared_mime,
+            &self.config.allowed_mime_types,
+            false,
+        )
+        .await
+    }
+
+    /// Validates, inspects, and atomically creates a NEW asset and its `.meta/<file>.yaml`
+    /// sidecar under `write_lock`, failing with [`MediaError::AssetAlreadyExists`] instead of
+    /// overwriting if an asset already exists at `rel_path` (eliminating check-then-act races).
+    pub async fn upload_new(
+        &self,
+        rel_path: &str,
+        bytes: Vec<u8>,
+        declared_mime: Option<&str>,
+    ) -> Result<AssetItem, MediaError> {
+        self.upload_inner(
+            rel_path,
+            bytes,
+            declared_mime,
+            &self.config.allowed_mime_types,
+            true,
+        )
+        .await
+    }
+
+    /// Validates, inspects, and atomically stores an asset and its `.meta/<file>.yaml` sidecar
+    /// against an explicit MIME allowlist (while preserving all `SafePath`, `max_upload_bytes`,
+    /// magic-byte sniffing, SVG policy, and raster pixel-cap guards).
+    pub async fn upload_with_allowed_mimes(
+        &self,
+        rel_path: &str,
+        bytes: Vec<u8>,
+        declared_mime: Option<&str>,
+        allowed_mimes: &[String],
+    ) -> Result<AssetItem, MediaError> {
+        self.upload_inner(rel_path, bytes, declared_mime, allowed_mimes, false)
+            .await
+    }
+
+    async fn upload_inner(
+        &self,
+        rel_path: &str,
+        bytes: Vec<u8>,
+        declared_mime: Option<&str>,
+        allowed_mimes: &[String],
+        fail_if_exists: bool,
+    ) -> Result<AssetItem, MediaError> {
         let normalized_path = normalize_asset_rel_path(rel_path)?;
         let sidecar_path = sidecar_path_for(&normalized_path)?;
 
@@ -856,7 +907,7 @@ impl MediaService {
             }
         }
 
-        // Enforce SVG policy even when `image/svg+xml` appears in `allowed_mime_types`.
+        // Enforce SVG policy even when `image/svg+xml` appears in `allowed_mimes`.
         if detected_mime == "image/svg+xml" && self.svg_policy == SvgUploadPolicy::Reject {
             warn!(path = %normalized_path, "rejected SVG upload under SvgUploadPolicy::Reject");
             return Err(MediaError::UnsafeSvg(
@@ -864,7 +915,7 @@ impl MediaService {
             ));
         }
 
-        if !mime_matches_allowlist(&detected_mime, &self.config.allowed_mime_types) {
+        if !mime_matches_allowlist(&detected_mime, allowed_mimes) {
             return Err(MediaError::DisallowedMimeType {
                 mime: detected_mime,
             });
@@ -915,7 +966,12 @@ impl MediaService {
 
         let _guard = self.write_lock.lock().await;
 
-        let previous_bytes = if self.disk.exists(&normalized_path).await? {
+        let already_exists = self.disk.exists(&normalized_path).await?;
+        if fail_if_exists && already_exists {
+            return Err(MediaError::AssetAlreadyExists(normalized_path));
+        }
+
+        let previous_bytes = if already_exists {
             let read_limit = self.existing_asset_read_limit(&normalized_path).await?;
             self.disk.get_bytes(&normalized_path, read_limit).await?
         } else {
@@ -2065,6 +2121,71 @@ sections:
         assert_eq!(sniff_mime_type(avif_ftyp, "hero.avif").unwrap(), "image/avif");
         let mp4_ftyp = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41";
         assert_eq!(sniff_mime_type(mp4_ftyp, "clip.mp4").unwrap(), "video/mp4");
+        let m4a_ftyp = b"\x00\x00\x00\x18ftypM4A \x00\x00\x02\x00isommp42";
+        assert_eq!(sniff_mime_type(m4a_ftyp, "episode.m4a").unwrap(), "audio/mp4");
+        // Compatible-brand M4A (major `isom`, compatible `M4A `, no video brands) -> audio/mp4.
+        let m4a_compat_ftyp = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00M4A mp42";
+        assert_eq!(
+            sniff_mime_type(m4a_compat_ftyp, "narration.m4a").unwrap(),
+            "audio/mp4"
+        );
+        // Video MP4 carrying `avc1` alongside `M4A ` stays video/mp4.
+        let mp4_avc_ftyp = b"\x00\x00\x00\x1cftypisom\x00\x00\x02\x00M4A avc1mp42";
+        assert_eq!(
+            sniff_mime_type(mp4_avc_ftyp, "clip.mp4").unwrap(),
+            "video/mp4"
+        );
+        // Valid WebM EBML header (`DocType = "webm"`).
+        let webm_hdr = b"\x1A\x45\xDF\xA3\x87\x42\x82\x84webm";
+        assert_eq!(
+            sniff_mime_type(webm_hdr, "clip.webm").unwrap(),
+            "video/webm"
+        );
+        assert_eq!(
+            sniff_mime_type(webm_hdr, "voice.weba").unwrap(),
+            "audio/webm"
+        );
+        // Matroska EBML (`DocType = "matroska"`) renamed to `.webm` must be rejected!
+        let mkv_hdr = b"\x1A\x45\xDF\xA3\x8B\x42\x82\x88matroska";
+        assert!(matches!(
+            sniff_mime_type(mkv_hdr, "fake.webm"),
+            Err(MediaError::DisallowedMimeType { .. })
+        ));
+        let wav_hdr = b"RIFF\x24\x00\x00\x00WAVEfmt ";
+        assert_eq!(sniff_mime_type(wav_hdr, "clip.wav").unwrap(), "audio/wav");
+        let mp3_id3 = b"ID3\x03\x00\x00\x00\x00\x00\x00";
+        assert_eq!(sniff_mime_type(mp3_id3, "narration.mp3").unwrap(), "audio/mpeg");
+        // UTF-16LE BOM must NOT sniff as MP3.
+        assert!(matches!(
+            sniff_mime_type(&[0xFF, 0xFE, 0x41, 0x00], "notes.mp3"),
+            Err(MediaError::DisallowedMimeType { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn upload_new_rejects_existing_asset_without_overwriting() {
+        let dir = TempDir::new().unwrap();
+        let service = test_service(&dir);
+        let png1 = make_png(2, 2);
+        let png2 = make_png(4, 4);
+
+        service
+            .upload_new("generated/unique.png", png1.clone(), Some("image/png"))
+            .await
+            .unwrap();
+        let err = service
+            .upload_new("generated/unique.png", png2, Some("image/png"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MediaError::AssetAlreadyExists(ref p) if p == "generated/unique.png"));
+
+        let stored = service
+            .disk()
+            .get_bytes("generated/unique.png", 1024 * 1024)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored, png1);
     }
 
     #[tokio::test]

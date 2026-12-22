@@ -8,7 +8,8 @@ use stoke_core::config::DEFAULT_MAX_UPLOAD_BYTES;
 
 use crate::http::errors::JsonErrorEnvelope;
 use crate::http::handlers::cp::{
-    ai_inbox as cp_ai_inbox, assets as cp_assets, auth as cp_auth, blueprints as cp_blueprints,
+    ai_actions as cp_ai_actions, ai_inbox as cp_ai_inbox, assets as cp_assets, auth as cp_auth,
+    blueprints as cp_blueprints,
     collections as cp_collections, dashboard as cp_dashboard, entries as cp_entries,
     git as cp_git, globals as cp_globals, navigations as cp_navigations, preview as cp_preview,
     revisions as cp_revisions, search as cp_search, settings as cp_settings, shared as cp_shared,
@@ -109,6 +110,27 @@ pub fn cp_routes_with_upload_limit(
                 route
                     .post("/api/taxonomies/{handle}/terms", cp_taxonomies::store_term)
                     .precognitive();
+
+                // Built-in AI Editorial & Multimodal Media Actions (`R8.1` Wave 3).
+                route.post(
+                    "/api/ai/entries/{collection}/{id}/seo",
+                    cp_ai_actions::entry_seo,
+                );
+                route.post(
+                    "/api/ai/entries/{collection}/{id}/translate/{target_site}",
+                    cp_ai_actions::entry_translate,
+                );
+                route.post(
+                    "/api/ai/entries/{collection}/{id}/classify",
+                    cp_ai_actions::entry_classify,
+                );
+                route.post(
+                    "/api/ai/entries/{collection}/{id}/narrate",
+                    cp_ai_actions::entry_narrate,
+                );
+                route.post("/api/ai/assets/alt-text", cp_ai_actions::asset_alt_text);
+                route.post("/api/ai/assets/transcribe", cp_ai_actions::asset_transcribe);
+                route.post("/api/ai/assets/generate", cp_ai_actions::asset_generate);
 
                 // Split-Screen Live Preview (`T5.2`).
                 route.post("/preview/session", cp_preview::create_session);
