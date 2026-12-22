@@ -1972,6 +1972,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn content_the_loader_could_not_read_back_is_refused() {
+        let fx = build_rich_fixture(McpPolicy::default()).await;
+        let generation = fx.server.content_store().load().generation;
+        let text = "a".repeat(1024 * 1024 + 1);
+        for (tool, arguments, field) in [
+            (
+                "upsert_global",
+                json!({ "handle": "site", "data": { "site_name": "Studio", "tagline": text } }),
+                "data.tagline",
+            ),
+            (
+                "upsert_navigation",
+                json!({ "handle": "main", "tree": [{ "title": text, "url": "/" }] }),
+                "tree",
+            ),
+        ] {
+            let (is_err, reply) = call_tool_via_mcp(fx.server.clone(), tool, arguments).await;
+            assert!(is_err, "{tool}");
+            let error = &reply["error"];
+            assert_eq!(error["code"], BLUEPRINT_VALIDATION_FAILED);
+            assert_eq!(
+                error["message"],
+                "Nothing was saved. This is larger than the 1 MB a content file can hold."
+            );
+            assert_eq!(error["details"][0]["field_path"], field);
+        }
+        assert_eq!(fx.server.content_store().load().generation, generation);
+        fx.server.content_store().reload_full().await.expect("the project still loads");
+    }
+
+    #[tokio::test]
     async fn upsert_global_and_navigation_validate_and_persist() {
         let fx = build_rich_fixture(McpPolicy::default()).await;
 

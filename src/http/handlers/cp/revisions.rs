@@ -940,11 +940,21 @@ pub async fn restore(
             if let Some(errs) =
                 map_store_error_to_field_errors(&err, &collection_title, &existing.slug)
             {
+                // A revision that is too large or too deeply nested has nothing to do with the Blueprint.
+                let message = match &err {
+                    StoreError::ValidationFailed { diagnostics }
+                        if diagnostics.iter().all(|d| d.rule == "unstorable") =>
+                    {
+                        format!("This revision can't be restored. {}", errs[0].message)
+                    }
+                    _ => "This revision does not match the current Blueprint schema and cannot be restored as-is."
+                        .to_owned(),
+                };
                 return Ok(json_no_store(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     json!({
                         "error": "blueprint_validation_failed",
-                        "message": "This revision does not match the current Blueprint schema and cannot be restored as-is.",
+                        "message": message,
                         "fieldErrors": errs.iter().map(|e| json!({
                             "field": e.field_path,
                             "message": e.message,

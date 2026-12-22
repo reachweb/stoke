@@ -238,6 +238,18 @@ pub(crate) fn read_capped_utf8_with_hash(
     Ok((text, content_hash, modified))
 }
 
+/// Applies the size limit of [`read_capped_utf8_with_hash`] to text that isn't on disk yet.
+pub(crate) fn check_model_yaml_size(raw_yaml: &str, path: &Path) -> Result<(), ModelError> {
+    if raw_yaml.len() > MAX_MODEL_YAML_BYTES {
+        return Err(ModelError::FileTooLarge {
+            path: Some(path.to_path_buf()),
+            size: raw_yaml.len(),
+            limit: MAX_MODEL_YAML_BYTES,
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn is_effectively_empty_yaml(yaml: &str) -> bool {
     let yaml = yaml.strip_prefix('\u{FEFF}').unwrap_or(yaml);
     yaml.lines().all(|line| {

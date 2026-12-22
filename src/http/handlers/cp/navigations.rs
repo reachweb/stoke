@@ -894,6 +894,13 @@ pub async fn update(
             )
             .into());
         }
+        Err(StoreError::ValidationFailed { diagnostics }) => {
+            let errors: Vec<FieldError> = diagnostics
+                .iter()
+                .map(|d| FieldError::new("tree", d.message.clone()))
+                .collect();
+            return Err(to_invalid_input(&errors, None).into());
+        }
         Err(StoreError::InvalidInput { message }) => {
             return Err(to_invalid_input(&[FieldError::new("tree", message)], None).into());
         }

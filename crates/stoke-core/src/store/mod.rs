@@ -2,6 +2,7 @@
 
 pub mod content_store;
 pub mod graph;
+mod readback;
 pub mod watcher;
 mod yaml_patch;
 

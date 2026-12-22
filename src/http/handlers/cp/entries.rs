@@ -2096,10 +2096,10 @@ pub(crate) fn map_store_error_to_field_errors(err: &StoreError, collection_title
             let mut field_errors = Vec::with_capacity(diagnostics.len());
             for diag in diagnostics {
                 let raw_path = diag.field_path.as_deref().unwrap_or("data");
-                let normalized_path = if raw_path == "meta.slug" {
-                    "slug".to_owned()
-                } else {
-                    raw_path.to_owned()
+                let normalized_path = match raw_path {
+                    "meta.slug" => "slug".to_owned(),
+                    "body_markdown" => "bodyMarkdown".to_owned(),
+                    _ => raw_path.to_owned(),
                 };
                 let message = if diag.rule == "duplicate_uri" {
                     format!("Slug \"{slug}\" is already used by an entry in {collection_title}.")
@@ -4808,6 +4808,13 @@ pub async fn update_tree(
                 other => other.to_string(),
             };
             return Err(to_invalid_input(&[FieldError::new("tree", msg)], None).into());
+        }
+        Err(StoreError::ValidationFailed { diagnostics }) => {
+            let errors: Vec<FieldError> = diagnostics
+                .iter()
+                .map(|d| FieldError::new("tree", d.message.clone()))
+                .collect();
+            return Err(to_invalid_input(&errors, None).into());
         }
         Err(StoreError::InvalidInput { message }) => {
             return Err(to_invalid_input(&[FieldError::new("tree", message)], None).into());

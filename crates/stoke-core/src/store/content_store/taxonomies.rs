@@ -19,7 +19,7 @@ use super::{
     validate_site_handle_input,
 };
 use crate::fs::{SafePath, atomic_write_bytes, atomic_write_string};
-use crate::loader::{MAX_ENTRY_FILE_BYTES, parse_entry_bytes};
+use crate::loader::MAX_ENTRY_FILE_BYTES;
 use crate::models::{
     CollectionConfig, Entry, MAX_MODEL_YAML_BYTES, MAX_TAXONOMY_TITLE_CHARS, MAX_TERM_TITLE_CHARS,
     TaxonomyConfig, Term, parse_yaml_mapping, read_capped_utf8_with_hash,
@@ -31,7 +31,8 @@ use crate::schema::{
 use crate::store::graph::{
     ContentGraph, field_map_to_json_map, load_taxonomy_terms_from_disk, posix_path,
 };
-use crate::store::yaml_patch::{append_blueprint_field, patch_yaml_mapping, unstorable};
+use crate::store::readback::{self, exceeded_model_limit, unstorable};
+use crate::store::yaml_patch::{append_blueprint_field, patch_yaml_mapping};
 use crate::validation::{
     DiagnosticCategory, DiagnosticSeverity, ValidationContext, ValidationDiagnostic,
     truncate_actual,
@@ -750,14 +751,7 @@ impl ContentStore {
             graph,
             rel.ends_with(".yaml"),
         )?;
-        parse_entry_bytes(
-            &entry.source_path,
-            text.clone().into_bytes(),
-            None,
-            &entry.collection,
-            &entry.site,
-            None,
-        )?;
+        readback::check_entry(&updated, &text)?;
         updated.content_hash = blake3::hash(text.as_bytes()).to_hex().to_string();
         Ok((
             FileChange {
@@ -943,7 +937,7 @@ impl ContentStore {
             Some(taxonomy),
             Utc::now(),
         )
-        .map_err(|_| unstorable(yaml.len()))?;
+        .map_err(|_| unstorable("data", exceeded_model_limit(&yaml)))?;
         let old_rel = existing.map(|term| posix_path(&term.source_path));
         let moved_from = old_rel.filter(|old| *old != rel);
         let mut changed_files = vec![rel];

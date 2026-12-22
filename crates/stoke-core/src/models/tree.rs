@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::fs::SafePath;
 use crate::models::{
-    MAX_MODEL_YAML_BYTES, ModelError, is_effectively_empty_yaml, model_yaml_options,
-    read_capped_utf8_with_hash, validate_site_handle, validate_snake_handle,
+    MAX_MODEL_YAML_BYTES, ModelError, check_model_yaml_size, is_effectively_empty_yaml,
+    model_yaml_options, read_capped_utf8_with_hash, validate_site_handle, validate_snake_handle,
 };
 
 /// Maximum nesting depth permitted in a [`CollectionTree`].
@@ -79,9 +79,20 @@ impl CollectionTree {
         validate_site_handle(site)?;
 
         let safe_path = SafePath::resolve(root, rel_path)?;
-        let (raw_yaml, content_hash, _) =
+        let (raw_yaml, _, _) =
             read_capped_utf8_with_hash(safe_path.as_path(), MAX_MODEL_YAML_BYTES)?;
-        let cleaned = raw_yaml.strip_prefix('\u{FEFF}').unwrap_or(&raw_yaml);
+        Self::from_yaml_str(&raw_yaml, &safe_path, collection, site)
+    }
+
+    /// Parses the text of a page tree file under the same limits as [`Self::load_from_file`].
+    pub(crate) fn from_yaml_str(
+        raw_yaml: &str,
+        safe_path: &SafePath,
+        collection: &str,
+        site: &str,
+    ) -> Result<Self, ModelError> {
+        check_model_yaml_size(raw_yaml, safe_path.as_path())?;
+        let cleaned = raw_yaml.strip_prefix('\u{FEFF}').unwrap_or(raw_yaml);
 
         let raw = if is_effectively_empty_yaml(cleaned) {
             RawTreeFile::default()
@@ -103,7 +114,7 @@ impl CollectionTree {
             site: site.to_owned(),
             tree: raw.tree,
             source_path: safe_path.relative().to_path_buf(),
-            content_hash,
+            content_hash: blake3::hash(raw_yaml.as_bytes()).to_hex().to_string(),
         })
     }
 

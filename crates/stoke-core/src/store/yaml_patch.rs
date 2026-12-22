@@ -8,12 +8,12 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::codec::frontmatter_serializer_options;
-use crate::models::{MAX_MODEL_YAML_BYTES, parse_yaml_mapping};
+use crate::models::parse_yaml_mapping;
 use crate::schema::{
     Blueprint, BlueprintFieldEntry, BlueprintSection, FieldDefinition, SectionPlacement,
 };
 use crate::store::StoreError;
-use crate::validation::{DiagnosticCategory, DiagnosticSeverity, ValidationDiagnostic};
+use crate::store::readback::{exceeded_model_limit, unstorable};
 
 /// Sets (`Some`) or removes (`None`) top-level keys in a YAML mapping, leaving every other line as is.
 pub(super) fn patch_yaml_mapping(
@@ -42,29 +42,7 @@ pub(super) fn patch_yaml_mapping(
     let rewritten = to_yaml(&expected)?;
     match parse_yaml_mapping(&rewritten, None, "YAML root must be a mapping") {
         Ok(parsed) if parsed == expected => Ok(rewritten),
-        _ => Err(unstorable(rewritten.len())),
-    }
-}
-
-/// The values can't be written to a file that loads again.
-pub(super) fn unstorable(size: usize) -> StoreError {
-    let message = if size > MAX_MODEL_YAML_BYTES {
-        "This is larger than the 1 MB a content file can hold."
-    } else {
-        "These values are nested too deeply, or there are too many, for a content file."
-    };
-    StoreError::ValidationFailed {
-        diagnostics: vec![ValidationDiagnostic {
-            severity: DiagnosticSeverity::Error,
-            category: DiagnosticCategory::Validation,
-            file: String::new(),
-            field_path: Some("data".to_owned()),
-            rule: "unstorable".to_owned(),
-            expected: "Values that fit the limits of a content file".to_owned(),
-            actual: format!("{size} bytes"),
-            message: message.to_owned(),
-            fix_hint: "Shorten or flatten the data and try again.".to_owned(),
-        }],
+        _ => Err(unstorable("data", exceeded_model_limit(&rewritten))),
     }
 }
 
@@ -146,7 +124,7 @@ pub(super) fn append_blueprint_field(
     if Blueprint::from_yaml_str(&rewritten).is_ok_and(|parsed| parsed == expected) {
         Ok((rewritten, expected))
     } else {
-        Err(unstorable(rewritten.len()))
+        Err(unstorable("data", exceeded_model_limit(&rewritten)))
     }
 }
 

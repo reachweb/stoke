@@ -9,8 +9,8 @@ use serde_json::Value;
 
 use crate::fs::SafePath;
 use crate::models::{
-    MAX_MODEL_YAML_BYTES, ModelError, parse_flexible_datetime, parse_yaml_mapping,
-    read_capped_utf8_with_hash, validate_site_handle, validate_snake_handle,
+    MAX_MODEL_YAML_BYTES, ModelError, check_model_yaml_size, parse_flexible_datetime,
+    parse_yaml_mapping, read_capped_utf8_with_hash, validate_site_handle, validate_snake_handle,
 };
 use crate::schema::FieldValue;
 
@@ -53,10 +53,23 @@ impl GlobalSet {
         validate_site_handle(site)?;
 
         let safe_path = SafePath::resolve(root, rel_path)?;
-        let (raw_yaml, content_hash, file_modified) =
+        let (raw_yaml, _, file_modified) =
             read_capped_utf8_with_hash(safe_path.as_path(), MAX_MODEL_YAML_BYTES)?;
+        let modified = file_modified.unwrap_or_else(Utc::now);
+        Self::from_yaml_str(&raw_yaml, &safe_path, handle, site, modified)
+    }
+
+    /// Parses the text of a global set file under the same limits as [`Self::load_from_file`].
+    pub(crate) fn from_yaml_str(
+        raw_yaml: &str,
+        safe_path: &SafePath,
+        handle: &str,
+        site: &str,
+        file_modified: DateTime<Utc>,
+    ) -> Result<Self, ModelError> {
+        check_model_yaml_size(raw_yaml, safe_path.as_path())?;
         let map = parse_yaml_mapping(
-            &raw_yaml,
+            raw_yaml,
             Some(safe_path.as_path()),
             "global set YAML root must be a mapping",
         )?;
@@ -93,7 +106,7 @@ impl GlobalSet {
                             .to_owned(),
                 });
             }
-            None => file_modified.unwrap_or_else(Utc::now),
+            None => file_modified,
         };
 
         let mut data = IndexMap::with_capacity(map.len());
@@ -116,7 +129,7 @@ impl GlobalSet {
             updated_at,
             data,
             source_path: safe_path.relative().to_path_buf(),
-            content_hash,
+            content_hash: blake3::hash(raw_yaml.as_bytes()).to_hex().to_string(),
         })
     }
 }

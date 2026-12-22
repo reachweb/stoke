@@ -41,6 +41,7 @@ use crate::schema::{
 use crate::store::graph::{
     ContentGraph, GlobalTermRef, field_map_to_json_map, posix_path, substitute_entry_route,
 };
+use crate::store::readback;
 use crate::validation::{
     DiagnosticCategory, DiagnosticSeverity, ValidationContext, ValidationDiagnostic,
     truncate_actual, validate_data,
@@ -113,7 +114,11 @@ pub enum StoreError {
     YamlSerialize(#[from] serde_saphyr::SerializeError),
 
     /// Blueprint, referential, lineage, or URI validation failed prior to writing to disk.
-    #[error("validation failed with {} error(s)", diagnostics.len())]
+    #[error(
+        "validation failed with {} error(s){}",
+        diagnostics.len(),
+        diagnostics.first().map_or_else(String::new, |d| format!(": {}", d.message))
+    )]
     ValidationFailed {
         /// Structured field-path diagnostics explaining every failure.
         diagnostics: Vec<ValidationDiagnostic>,
@@ -1190,6 +1195,7 @@ impl ContentStore {
             &current,
             is_yaml_entry,
         )?;
+        readback::check_entry(&candidate_entry, &serialized)?;
         let content_hash = blake3::hash(serialized.as_bytes()).to_hex().to_string();
 
         // Resolve the previous file path BEFORE writing so any resolution error aborts cleanly.
@@ -1635,6 +1641,8 @@ impl ContentStore {
         }
 
         let yaml = serialize_global_yaml(&global, bp_opt.map(Arc::as_ref), &current)?;
+        GlobalSet::from_yaml_str(&yaml, &safe_path, &global.handle, &global.site, Utc::now())
+            .map_err(|err| readback::model_refusal(err, &yaml, "data", Some(&global.data)))?;
         let content_hash = self.atomic_write_with_echo(&safe_path, yaml).await?;
 
         global.source_path = safe_path.relative().to_path_buf();
@@ -1717,6 +1725,8 @@ impl ContentStore {
         if !yaml.ends_with('\n') {
             yaml.push('\n');
         }
+        NavTree::from_yaml_str(&yaml, &safe_path, &nav.handle, &nav.site)
+            .map_err(|err| readback::model_refusal(err, &yaml, "tree", None))?;
         let content_hash = self.atomic_write_with_echo(&safe_path, yaml).await?;
 
         nav.source_path = safe_path.relative().to_path_buf();
@@ -1801,6 +1811,8 @@ impl ContentStore {
         if !yaml.ends_with('\n') {
             yaml.push('\n');
         }
+        CollectionTree::from_yaml_str(&yaml, &safe_path, &tree.collection, &tree.site)
+            .map_err(|err| readback::model_refusal(err, &yaml, "tree", None))?;
         let content_hash = self.atomic_write_with_echo(&safe_path, yaml).await?;
 
         tree.source_path = safe_path.relative().to_path_buf();

@@ -1858,3 +1858,11 @@ Every task below is scoped for a single focused coding-agent or engineer session
     1. Refuse `upsert_entry` and `delete_entry` on scheduled entries when the caller can't publish, as for published entries. Otherwise the scheduler publishes content nobody with publish rights approved. The same goes for entries that a published or scheduled translation inherits from.
     2. Downgrade status `scheduled` to `in_review` for these callers, as for `published`, so they can't revive a schedule left on an entry.
   - **Verification:** `cargo test -p stoke-mcp` covers the refusal under draft-only policy and without `mcp:publish`, and that callers with publish rights are unaffected.
+
+- [x] **V2.4 — Refuse Saves the Loader Can't Read Back**
+  - **Depends on:** T1.7, V2.2
+  - **Files:** `crates/stoke-core/src/store/content_store.rs`, `crates/stoke-core/src/loader/`
+  - **Steps:**
+    1. Before writing, check entries, globals and navigations (and page trees and fieldsets, if affected) against the loader's own size, depth and item limits, reusing the check built for terms in V2.2.
+    2. Return a validation error and leave the existing file unchanged.
+  - **Verification:** `cargo test -p stoke-core store::` proves each save type refuses oversized, over-deep and over-long input, and that the project still reloads afterwards.
