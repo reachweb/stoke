@@ -26,6 +26,33 @@ pub const DEFAULT_AUTH_REMEMBER_DAYS: u32 = 30;
 /// Browser ceiling (in days) for persistent cookies (`400` days per RFC 6265bis / Chrome).
 pub const MAX_AUTH_REMEMBER_DAYS: u32 = 400;
 
+/// Default maximum agent loop steps per AI request.
+pub const DEFAULT_AI_MAX_STEPS: usize = 8;
+
+/// Hard upper bound on agent loop steps per AI request.
+pub const MAX_AI_MAX_STEPS: usize = 25;
+
+/// Default maximum output tokens per AI request.
+pub const DEFAULT_AI_MAX_TOKENS_PER_REQUEST: u32 = 4_096;
+
+/// Default per-user AI requests per minute limit.
+pub const DEFAULT_AI_RATE_LIMIT_RPM: u32 = 30;
+
+/// Default vector dimensionality for semantic embeddings.
+pub const DEFAULT_AI_EMBEDDING_DIMENSIONS: u32 = 1_536;
+
+/// Default cache TTL (in days) for cached individual embeddings.
+pub const DEFAULT_AI_EMBEDDING_CACHE_TTL_DAYS: u32 = 30;
+
+/// Maximum cache TTL (in days) for cached embeddings (10 years).
+pub const MAX_AI_EMBEDDING_CACHE_TTL_DAYS: u32 = 3_650;
+
+/// Default maximum attachment size (10 MiB) read for multimodal AI calls.
+pub const DEFAULT_AI_MAX_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Reserved internal failover provider name managed by Stoke's `App` boot wiring.
+pub const INTERNAL_AI_FAILOVER_PROVIDER_NAME: &str = "stoke-default";
+
 /// Returns the locked `serde-saphyr` v2.2 deserialization options for Stoke
 /// configuration, blueprint, and collection YAML files.
 ///
@@ -163,6 +190,8 @@ pub struct StokeConfig {
     pub auth: AuthConfig,
     /// Model Context Protocol (MCP) server configuration.
     pub mcp: McpConfig,
+    /// Built-in AI SDK policy, provider routing, budget, and media guardrails (fail-closed by default).
+    pub ai: AiConfig,
 }
 
 impl Default for StokeConfig {
@@ -176,6 +205,7 @@ impl Default for StokeConfig {
             cache: CacheConfig::default(),
             auth: AuthConfig::default(),
             mcp: McpConfig::default(),
+            ai: AiConfig::default(),
         }
     }
 }
@@ -486,6 +516,142 @@ impl Default for McpConfig {
     }
 }
 
+/// Abstract model cost/capability tier mapped onto the active provider's configured tier models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiModelTier {
+    /// Lowest-cost, fastest model tier for routine classification, SEO, and alt-text tasks.
+    Cheapest,
+    /// Default balanced quality/cost model tier.
+    #[default]
+    Balanced,
+    /// Highest-capability reasoning model tier.
+    Smartest,
+}
+
+impl AiModelTier {
+    /// Canonical lowercase configuration string for this model tier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cheapest => "cheapest",
+            Self::Balanced => "balanced",
+            Self::Smartest => "smartest",
+        }
+    }
+}
+
+/// Embedding generation and semantic search cache settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AiEmbeddingsConfig {
+    /// Whether semantic embeddings are enabled (fail-closed `false` by default).
+    pub enabled: bool,
+    /// Target vector dimensionality (default `1536`).
+    pub dimensions: u32,
+    /// Cache TTL in days for individual embedding caching (`0` disables caching, default `30`).
+    pub cache_ttl_days: u32,
+    /// Automatically queue embedding reindexing when entries are saved (default `false`).
+    pub auto_index_on_save: bool,
+}
+
+impl Default for AiEmbeddingsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dimensions: DEFAULT_AI_EMBEDDING_DIMENSIONS,
+            cache_ttl_days: DEFAULT_AI_EMBEDDING_CACHE_TTL_DAYS,
+            auto_index_on_save: false,
+        }
+    }
+}
+
+/// Multimodal AI media capability switches and attachment size caps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AiMediaConfig {
+    /// Allow multimodal alt-text / caption inspection when AI is enabled (default `true`).
+    pub alt_text_enabled: bool,
+    /// Allow AI image generation (fail-closed `false` by default).
+    pub image_generation_enabled: bool,
+    /// Allow AI article audio narration synthesis (fail-closed `false` by default).
+    pub audio_narration_enabled: bool,
+    /// Allow AI audio transcription (fail-closed `false` by default).
+    pub transcription_enabled: bool,
+    /// Maximum asset size in bytes read into memory for multimodal AI attachments (default `10 MiB`).
+    pub max_attachment_bytes: u64,
+}
+
+impl Default for AiMediaConfig {
+    fn default() -> Self {
+        Self {
+            alt_text_enabled: true,
+            image_generation_enabled: false,
+            audio_narration_enabled: false,
+            transcription_enabled: false,
+            max_attachment_bytes: DEFAULT_AI_MAX_ATTACHMENT_BYTES,
+        }
+    }
+}
+
+/// Built-in AI SDK policy, provider selection, budget, rate-limit, and capability settings.
+///
+/// Defaults to fail-closed (`enabled: false`, `draft_only_policy: true`) so zero-key Stoke sites
+/// boot and run without any AI credentials or runtime surprises. Never stores API keys — provider
+/// credentials are loaded solely from environment variables by `laravel::config::ai::Ai::from_env`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AiConfig {
+    /// Master switch enabling in-app AI capabilities (fail-closed `false` by default).
+    pub enabled: bool,
+    /// Optional primary provider override (e.g., `"anthropic"`, `"openai"`, `"gemini"`, `"laravel-cloud"`, `"ollama"`).
+    pub provider: Option<String>,
+    /// Ordered failover providers tried automatically when the primary provider fails over.
+    pub fallback_providers: Vec<String>,
+    /// Default model tier (`cheapest` | `balanced` | `smartest`).
+    pub model_tier: AiModelTier,
+    /// When `true` (default), AI content writes are held as drafts / editorial reviews and cannot publish live.
+    pub draft_only_policy: bool,
+    /// Maximum agent loop steps per invocation (`1..=25`, default `8`).
+    pub max_steps: usize,
+    /// Maximum output tokens per model request (default `4096`).
+    pub max_tokens_per_request: u32,
+    /// Optional daily workspace token spend ceiling across all AI operations (`None` = unlimited).
+    pub daily_token_budget: Option<u64>,
+    /// Maximum AI requests per minute per authenticated user (default `30`).
+    pub rate_limit_rpm: u32,
+    /// Embeddings & semantic search settings.
+    pub embeddings: AiEmbeddingsConfig,
+    /// Multimodal media capability toggles & attachment limits.
+    pub media: AiMediaConfig,
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: None,
+            fallback_providers: Vec::new(),
+            model_tier: AiModelTier::Balanced,
+            draft_only_policy: true,
+            max_steps: DEFAULT_AI_MAX_STEPS,
+            max_tokens_per_request: DEFAULT_AI_MAX_TOKENS_PER_REQUEST,
+            daily_token_budget: None,
+            rate_limit_rpm: DEFAULT_AI_RATE_LIMIT_RPM,
+            embeddings: AiEmbeddingsConfig::default(),
+            media: AiMediaConfig::default(),
+        }
+    }
+}
+
+impl AiConfig {
+    /// Returns [`Self::max_steps`] clamped safely to `1..=MAX_AI_MAX_STEPS`.
+    #[must_use]
+    pub fn effective_max_steps(&self) -> usize {
+        self.max_steps.clamp(1, MAX_AI_MAX_STEPS)
+    }
+}
+
 impl StokeConfig {
     /// Returns the site marked as `default: true`.
     pub fn default_site(&self) -> Option<&SiteConfig> {
@@ -636,6 +802,81 @@ impl StokeConfig {
                 .filter(|origin| !origin.is_empty())
                 .map(str::to_string)
                 .collect();
+        }
+
+        if let Some(val) = env("STOKE_AI_ENABLED") {
+            self.ai.enabled = parse_env_bool("STOKE_AI_ENABLED", &val)?;
+        }
+        if let Some(val) = env("STOKE_AI_PROVIDER") {
+            let trimmed = val.trim();
+            self.ai.provider = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        if let Some(val) = env("STOKE_AI_FALLBACK_PROVIDERS") {
+            self.ai.fallback_providers = val
+                .split(',')
+                .map(str::trim)
+                .filter(|provider| !provider.is_empty())
+                .map(str::to_string)
+                .collect();
+        }
+        if let Some(val) = env("STOKE_AI_MODEL_TIER") {
+            self.ai.model_tier = parse_env_ai_model_tier("STOKE_AI_MODEL_TIER", &val)?;
+        }
+        if let Some(val) = env("STOKE_AI_DRAFT_ONLY") {
+            self.ai.draft_only_policy = parse_env_bool("STOKE_AI_DRAFT_ONLY", &val)?;
+        } else if let Some(val) = env("STOKE_AI_DRAFT_ONLY_POLICY") {
+            self.ai.draft_only_policy = parse_env_bool("STOKE_AI_DRAFT_ONLY_POLICY", &val)?;
+        }
+        if let Some(val) = env("STOKE_AI_MAX_STEPS") {
+            self.ai.max_steps = parse_env_usize("STOKE_AI_MAX_STEPS", &val)?;
+        }
+        if let Some(val) = env("STOKE_AI_MAX_TOKENS_PER_REQUEST") {
+            self.ai.max_tokens_per_request =
+                parse_env_u32("STOKE_AI_MAX_TOKENS_PER_REQUEST", &val)?;
+        }
+        if let Some(val) = env("STOKE_AI_DAILY_TOKEN_BUDGET") {
+            let trimmed = val.trim();
+            self.ai.daily_token_budget = if trimmed.is_empty() {
+                None
+            } else {
+                Some(parse_env_u64("STOKE_AI_DAILY_TOKEN_BUDGET", trimmed)?)
+            };
+        }
+        if let Some(val) = env("STOKE_AI_RATE_LIMIT_RPM") {
+            self.ai.rate_limit_rpm = parse_env_u32("STOKE_AI_RATE_LIMIT_RPM", &val)?;
+        }
+        if let Some(val) = env("STOKE_AI_EMBEDDINGS_ENABLED") {
+            self.ai.embeddings.enabled = parse_env_bool("STOKE_AI_EMBEDDINGS_ENABLED", &val)?;
+        }
+        if let Some(val) = env("STOKE_AI_EMBEDDINGS_DIMENSIONS") {
+            self.ai.embeddings.dimensions = parse_env_u32("STOKE_AI_EMBEDDINGS_DIMENSIONS", &val)?;
+        }
+        if let Some(val) = env("STOKE_AI_EMBEDDINGS_CACHE_TTL_DAYS") {
+            self.ai.embeddings.cache_ttl_days =
+                parse_env_u32("STOKE_AI_EMBEDDINGS_CACHE_TTL_DAYS", &val)?;
+        }
+        if let Some(val) = env("STOKE_AI_EMBEDDINGS_AUTO_INDEX_ON_SAVE") {
+            self.ai.embeddings.auto_index_on_save =
+                parse_env_bool("STOKE_AI_EMBEDDINGS_AUTO_INDEX_ON_SAVE", &val)?;
+        }
+        if let Some(val) = env("STOKE_AI_ALT_TEXT_ENABLED") {
+            self.ai.media.alt_text_enabled = parse_env_bool("STOKE_AI_ALT_TEXT_ENABLED", &val)?;
+        }
+        if let Some(val) = env("STOKE_AI_IMAGE_GENERATION_ENABLED") {
+            self.ai.media.image_generation_enabled =
+                parse_env_bool("STOKE_AI_IMAGE_GENERATION_ENABLED", &val)?;
+        }
+        if let Some(val) = env("STOKE_AI_AUDIO_NARRATION_ENABLED") {
+            self.ai.media.audio_narration_enabled =
+                parse_env_bool("STOKE_AI_AUDIO_NARRATION_ENABLED", &val)?;
+        }
+        if let Some(val) = env("STOKE_AI_TRANSCRIPTION_ENABLED") {
+            self.ai.media.transcription_enabled =
+                parse_env_bool("STOKE_AI_TRANSCRIPTION_ENABLED", &val)?;
+        }
+        if let Some(val) = env("STOKE_AI_MAX_ATTACHMENT_BYTES") {
+            self.ai.media.max_attachment_bytes =
+                parse_env_u64("STOKE_AI_MAX_ATTACHMENT_BYTES", &val)?;
         }
 
         Ok(())
@@ -1022,6 +1263,84 @@ impl StokeConfig {
             });
         }
 
+        if let Some(ref provider) = self.ai.provider
+            && !is_valid_ai_provider_name(provider)
+        {
+            errors.push(ConfigError::InvalidField {
+                field: "ai.provider",
+                message: format!(
+                    "invalid AI provider name '{provider}' (expected non-empty [a-zA-Z0-9_-]+, not '{INTERNAL_AI_FAILOVER_PROVIDER_NAME}')"
+                ),
+            });
+        }
+
+        let mut seen_fallbacks = HashSet::with_capacity(self.ai.fallback_providers.len());
+        for fallback in &self.ai.fallback_providers {
+            if !is_valid_ai_provider_name(fallback) {
+                errors.push(ConfigError::InvalidField {
+                    field: "ai.fallback_providers",
+                    message: format!(
+                        "invalid AI fallback provider name '{fallback}' (expected non-empty [a-zA-Z0-9_-]+, not '{INTERNAL_AI_FAILOVER_PROVIDER_NAME}')"
+                    ),
+                });
+            } else if !seen_fallbacks.insert(fallback.as_str()) {
+                errors.push(ConfigError::InvalidField {
+                    field: "ai.fallback_providers",
+                    message: format!("duplicate AI fallback provider '{fallback}'"),
+                });
+            }
+        }
+
+        if self.ai.max_steps == 0 || self.ai.max_steps > MAX_AI_MAX_STEPS {
+            errors.push(ConfigError::InvalidField {
+                field: "ai.max_steps",
+                message: format!("must be between 1 and {MAX_AI_MAX_STEPS}"),
+            });
+        }
+
+        if self.ai.max_tokens_per_request == 0 {
+            errors.push(ConfigError::InvalidField {
+                field: "ai.max_tokens_per_request",
+                message: "must be greater than 0".to_string(),
+            });
+        }
+
+        if self.ai.daily_token_budget == Some(0) {
+            errors.push(ConfigError::InvalidField {
+                field: "ai.daily_token_budget",
+                message: "must be greater than 0 when set (omit or set empty to leave unlimited)"
+                    .to_string(),
+            });
+        }
+
+        if self.ai.rate_limit_rpm == 0 {
+            errors.push(ConfigError::InvalidField {
+                field: "ai.rate_limit_rpm",
+                message: "must be greater than 0".to_string(),
+            });
+        }
+
+        if self.ai.embeddings.dimensions == 0 {
+            errors.push(ConfigError::InvalidField {
+                field: "ai.embeddings.dimensions",
+                message: "must be greater than 0".to_string(),
+            });
+        }
+
+        if self.ai.embeddings.cache_ttl_days > MAX_AI_EMBEDDING_CACHE_TTL_DAYS {
+            errors.push(ConfigError::InvalidField {
+                field: "ai.embeddings.cache_ttl_days",
+                message: format!("must be at most {MAX_AI_EMBEDDING_CACHE_TTL_DAYS} days"),
+            });
+        }
+
+        if self.ai.media.max_attachment_bytes == 0 {
+            errors.push(ConfigError::InvalidField {
+                field: "ai.media.max_attachment_bytes",
+                message: "must be greater than 0".to_string(),
+            });
+        }
+
         errors
     }
 }
@@ -1206,6 +1525,15 @@ fn is_valid_site_handle(handle: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+fn is_valid_ai_provider_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name != INTERNAL_AI_FAILOVER_PROVIDER_NAME
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 fn normalize_site_url(url: &str) -> String {
     let trimmed = url.trim().trim_end_matches('/');
     if let Some((scheme, rest)) = trimmed.split_once("://") {
@@ -1284,6 +1612,29 @@ fn parse_env_u64(var: &'static str, raw: &str) -> Result<u64, ConfigError> {
             value: raw.to_string(),
             expected: "unsigned 64-bit integer",
         })
+}
+
+fn parse_env_usize(var: &'static str, raw: &str) -> Result<usize, ConfigError> {
+    raw.trim()
+        .parse::<usize>()
+        .map_err(|_| ConfigError::InvalidEnvOverride {
+            var,
+            value: raw.to_string(),
+            expected: "non-negative integer",
+        })
+}
+
+fn parse_env_ai_model_tier(var: &'static str, raw: &str) -> Result<AiModelTier, ConfigError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "cheapest" => Ok(AiModelTier::Cheapest),
+        "balanced" => Ok(AiModelTier::Balanced),
+        "smartest" => Ok(AiModelTier::Smartest),
+        _ => Err(ConfigError::InvalidEnvOverride {
+            var,
+            value: raw.to_string(),
+            expected: "AI model tier (cheapest/balanced/smartest)",
+        }),
+    }
 }
 
 /// Maximum nesting depth for recursive `${A:-${B:-default}}` expansion.
@@ -2432,6 +2783,198 @@ git:
             high_err,
             ConfigError::InvalidField {
                 field: "auth.remember_days",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn ai_config_defaults_fail_closed_and_honors_yaml_and_env_overrides() {
+        let default_cfg = StokeConfig::default();
+        assert!(!default_cfg.ai.enabled);
+        assert!(default_cfg.ai.provider.is_none());
+        assert!(default_cfg.ai.fallback_providers.is_empty());
+        assert_eq!(default_cfg.ai.model_tier, AiModelTier::Balanced);
+        assert!(default_cfg.ai.draft_only_policy);
+        assert_eq!(default_cfg.ai.max_steps, DEFAULT_AI_MAX_STEPS);
+        assert_eq!(
+            default_cfg.ai.max_tokens_per_request,
+            DEFAULT_AI_MAX_TOKENS_PER_REQUEST
+        );
+        assert!(default_cfg.ai.daily_token_budget.is_none());
+        assert_eq!(default_cfg.ai.rate_limit_rpm, DEFAULT_AI_RATE_LIMIT_RPM);
+        assert!(!default_cfg.ai.embeddings.enabled);
+        assert_eq!(
+            default_cfg.ai.embeddings.dimensions,
+            DEFAULT_AI_EMBEDDING_DIMENSIONS
+        );
+        assert_eq!(
+            default_cfg.ai.embeddings.cache_ttl_days,
+            DEFAULT_AI_EMBEDDING_CACHE_TTL_DAYS
+        );
+        assert!(!default_cfg.ai.embeddings.auto_index_on_save);
+        assert!(default_cfg.ai.media.alt_text_enabled);
+        assert!(!default_cfg.ai.media.image_generation_enabled);
+        assert!(!default_cfg.ai.media.audio_narration_enabled);
+        assert!(!default_cfg.ai.media.transcription_enabled);
+        assert_eq!(
+            default_cfg.ai.media.max_attachment_bytes,
+            DEFAULT_AI_MAX_ATTACHMENT_BYTES
+        );
+
+        let yaml = r#"
+ai:
+  enabled: true
+  provider: anthropic
+  fallback_providers:
+    - openai
+    - gemini
+  model_tier: smartest
+  draft_only_policy: true
+  max_steps: 12
+  max_tokens_per_request: 8192
+  daily_token_budget: 250000
+  rate_limit_rpm: 60
+  embeddings:
+    enabled: true
+    dimensions: 3072
+    cache_ttl_days: 14
+    auto_index_on_save: true
+  media:
+    alt_text_enabled: true
+    image_generation_enabled: true
+    audio_narration_enabled: true
+    transcription_enabled: true
+    max_attachment_bytes: 5242880
+"#;
+        let parsed = StokeConfig::load_from_str_with_env(yaml, no_env()).expect("valid ai yaml");
+        assert!(parsed.ai.enabled);
+        assert_eq!(parsed.ai.provider.as_deref(), Some("anthropic"));
+        assert_eq!(
+            parsed.ai.fallback_providers,
+            vec!["openai".to_string(), "gemini".to_string()]
+        );
+        assert_eq!(parsed.ai.model_tier, AiModelTier::Smartest);
+        assert!(parsed.ai.draft_only_policy);
+        assert_eq!(parsed.ai.max_steps, 12);
+        assert_eq!(parsed.ai.max_tokens_per_request, 8_192);
+        assert_eq!(parsed.ai.daily_token_budget, Some(250_000));
+        assert_eq!(parsed.ai.rate_limit_rpm, 60);
+        assert!(parsed.ai.embeddings.enabled);
+        assert_eq!(parsed.ai.embeddings.dimensions, 3_072);
+        assert_eq!(parsed.ai.embeddings.cache_ttl_days, 14);
+        assert!(parsed.ai.embeddings.auto_index_on_save);
+        assert!(parsed.ai.media.image_generation_enabled);
+        assert!(parsed.ai.media.audio_narration_enabled);
+        assert!(parsed.ai.media.transcription_enabled);
+        assert_eq!(parsed.ai.media.max_attachment_bytes, 5_242_880);
+
+        // Env overrides supersede YAML values.
+        let overridden = StokeConfig::load_from_str_with_env(
+            yaml,
+            env_from(&[
+                ("STOKE_AI_ENABLED", "false"),
+                ("STOKE_AI_PROVIDER", "openai"),
+                ("STOKE_AI_FALLBACK_PROVIDERS", "gemini, ollama"),
+                ("STOKE_AI_MODEL_TIER", "cheapest"),
+                ("STOKE_AI_DRAFT_ONLY", "false"),
+                ("STOKE_AI_MAX_STEPS", "5"),
+                ("STOKE_AI_MAX_TOKENS_PER_REQUEST", "2048"),
+                ("STOKE_AI_DAILY_TOKEN_BUDGET", "10000"),
+                ("STOKE_AI_RATE_LIMIT_RPM", "15"),
+                ("STOKE_AI_EMBEDDINGS_ENABLED", "false"),
+                ("STOKE_AI_EMBEDDINGS_DIMENSIONS", "768"),
+                ("STOKE_AI_EMBEDDINGS_CACHE_TTL_DAYS", "7"),
+                ("STOKE_AI_EMBEDDINGS_AUTO_INDEX_ON_SAVE", "false"),
+                ("STOKE_AI_ALT_TEXT_ENABLED", "false"),
+                ("STOKE_AI_IMAGE_GENERATION_ENABLED", "false"),
+                ("STOKE_AI_AUDIO_NARRATION_ENABLED", "false"),
+                ("STOKE_AI_TRANSCRIPTION_ENABLED", "false"),
+                ("STOKE_AI_MAX_ATTACHMENT_BYTES", "1048576"),
+            ]),
+        )
+        .expect("env overrides valid");
+        assert!(!overridden.ai.enabled);
+        assert_eq!(overridden.ai.provider.as_deref(), Some("openai"));
+        assert_eq!(
+            overridden.ai.fallback_providers,
+            vec!["gemini".to_string(), "ollama".to_string()]
+        );
+        assert_eq!(overridden.ai.model_tier, AiModelTier::Cheapest);
+        assert!(!overridden.ai.draft_only_policy);
+        assert_eq!(overridden.ai.max_steps, 5);
+        assert_eq!(overridden.ai.max_tokens_per_request, 2_048);
+        assert_eq!(overridden.ai.daily_token_budget, Some(10_000));
+        assert_eq!(overridden.ai.rate_limit_rpm, 15);
+        assert!(!overridden.ai.embeddings.enabled);
+        assert_eq!(overridden.ai.embeddings.dimensions, 768);
+        assert_eq!(overridden.ai.embeddings.cache_ttl_days, 7);
+        assert!(!overridden.ai.embeddings.auto_index_on_save);
+        assert!(!overridden.ai.media.alt_text_enabled);
+        assert!(!overridden.ai.media.image_generation_enabled);
+        assert!(!overridden.ai.media.audio_narration_enabled);
+        assert!(!overridden.ai.media.transcription_enabled);
+        assert_eq!(overridden.ai.media.max_attachment_bytes, 1_048_576);
+
+        // Blank STOKE_AI_DAILY_TOKEN_BUDGET / STOKE_AI_PROVIDER clears YAML value.
+        let cleared = StokeConfig::load_from_str_with_env(
+            yaml,
+            env_from(&[
+                ("STOKE_AI_PROVIDER", "  "),
+                ("STOKE_AI_DAILY_TOKEN_BUDGET", ""),
+            ]),
+        )
+        .expect("blank clears optional fields");
+        assert!(cleared.ai.provider.is_none());
+        assert!(cleared.ai.daily_token_budget.is_none());
+
+        // Validation catches invalid bounds and reserved names.
+        for (bad_yaml, expected_field) in [
+            ("ai:\n  max_steps: 0\n", "ai.max_steps"),
+            ("ai:\n  max_steps: 26\n", "ai.max_steps"),
+            ("ai:\n  max_tokens_per_request: 0\n", "ai.max_tokens_per_request"),
+            ("ai:\n  daily_token_budget: 0\n", "ai.daily_token_budget"),
+            ("ai:\n  rate_limit_rpm: 0\n", "ai.rate_limit_rpm"),
+            ("ai:\n  provider: stoke-default\n", "ai.provider"),
+            ("ai:\n  provider: \"bad provider\"\n", "ai.provider"),
+            (
+                "ai:\n  fallback_providers:\n    - openai\n    - openai\n",
+                "ai.fallback_providers",
+            ),
+            (
+                "ai:\n  fallback_providers:\n    - stoke-default\n",
+                "ai.fallback_providers",
+            ),
+            (
+                "ai:\n  embeddings:\n    dimensions: 0\n",
+                "ai.embeddings.dimensions",
+            ),
+            (
+                "ai:\n  embeddings:\n    cache_ttl_days: 9999\n",
+                "ai.embeddings.cache_ttl_days",
+            ),
+            (
+                "ai:\n  media:\n    max_attachment_bytes: 0\n",
+                "ai.media.max_attachment_bytes",
+            ),
+        ] {
+            let err = StokeConfig::load_from_str_with_env(bad_yaml, no_env())
+                .expect_err(&format!("expected failure for {expected_field}"));
+            assert!(
+                matches!(err, ConfigError::InvalidField { field, .. } if field == expected_field),
+                "expected InvalidField({expected_field}), got {err:?}"
+            );
+        }
+
+        let bad_tier = StokeConfig::load_from_str_with_env(
+            "",
+            env_from(&[("STOKE_AI_MODEL_TIER", "ultra")]),
+        )
+        .expect_err("invalid tier must fail");
+        assert!(matches!(
+            bad_tier,
+            ConfigError::InvalidEnvOverride {
+                var: "STOKE_AI_MODEL_TIER",
                 ..
             }
         ));

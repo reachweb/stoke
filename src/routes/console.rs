@@ -1,11 +1,11 @@
-//! Console command registrations (`init`, `dev`, `validate`, `build`, `mcp`, `search:reindex`, `maintenance:prune`, `token:create`, `token:revoke`, `skills:sync`, `user:create`, `user:role`, `stoke:*`).
+//! Console command registrations (`init`, `dev`, `validate`, `build`, `mcp`, `ai:status`, `search:reindex`, `maintenance:prune`, `token:create`, `token:revoke`, `skills:sync`, `user:create`, `user:role`, `stoke:*`).
 
 use laravel::console::Commands;
 
 use crate::console::{
-    BuildCommand, DevCommand, HelpCommand, InitCommand, ListCommand, MaintenancePruneCommand,
-    McpCommand, SearchReindexCommand, SkillsSyncCommand, TokenCreateCommand, TokenRevokeCommand,
-    UserCreateCommand, UserRoleCommand, ValidateCommand,
+    AiStatusCommand, BuildCommand, DevCommand, HelpCommand, InitCommand, ListCommand,
+    MaintenancePruneCommand, McpCommand, SearchReindexCommand, SkillsSyncCommand,
+    TokenCreateCommand, TokenRevokeCommand, UserCreateCommand, UserRoleCommand, ValidateCommand,
 };
 
 /// Registers Stoke CLI console commands with the `laravel-rust` command registry.
@@ -17,6 +17,7 @@ pub fn register(commands: &mut Commands) {
     commands.add::<ValidateCommand>();
     commands.add::<BuildCommand>();
     commands.add::<McpCommand>();
+    commands.add::<AiStatusCommand>();
     commands.add::<SearchReindexCommand>();
     commands.add::<MaintenancePruneCommand>();
     commands.add::<TokenCreateCommand>();

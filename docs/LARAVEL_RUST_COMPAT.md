@@ -116,6 +116,23 @@ Works around two `laravel::storage` constraints: bypasses the 8 MiB `Disk::get()
 | `LocalFsDisk` | Standalone local filesystem disk rooted at a `PathBuf` (configurable `with_url_prefix`, default `"/storage"`), needing no `laravel::context::Context`. Uses atomic temp-file writes, enforces `max_bytes`, guesses MIME types, and rejects absolute paths, `..` traversal, backslashes, control characters, reserved temp prefixes, and symlink escapes. |
 | `StokeDiskMediaAdapter` / `into_media_disk` | Adapts any `Arc<dyn StokeDisk>` (`LaravelStorageDisk` / S3 or `LocalFsDisk`) to `Arc<dyn stoke_media::MediaDisk>`, preserving `MediaError::InvalidPath` and `MediaError::FileTooLarge`. |
 
+### 2.4 `src/compat/ai/`
+
+Isolates `laravel::ai` `0.5.x` configuration (`config.rs`), fail-closed capability & alt-text guards, shared-cache token budget enforcement & per-user rate limiting (`budget.rs`), bounded media attachments (`attachment.rs`), and secret-free diagnostics (`status.rs`) while keeping `crates/stoke-*` 100% free of `laravel-rust`.
+
+| Symbol | Contract |
+| :--- | :--- |
+| `AiCapability` | Stoke-owned capability enum (`Text`, `Embeddings`, `Classification`, `Images`, `Audio`, `Transcription`) with `ALL` and `as_str()`. |
+| `AiUnavailable` | Fail-closed availability error mapping to `503 ai_not_configured` (master switch off or provider credentials missing) and `403 ai_capability_disabled` (per-capability workspace toggle off), with `into_cp_response()` and `into_laravel_error()`. |
+| `AiStatusReport` | Secret-free diagnostic snapshot (`enabled`, `draft_only_policy`, `alt_text_enabled`, `active_providers`, `providers`, `configured_capabilities`, `capabilities`, `token_budget`, `conversations_count`, `conversations_table_present`) built by `build_ai_status_report`. Never logs or serializes API keys. |
+| `ensure_ai_capability(&StokeConfig, &Ai, AiCapability)` | Verifies master `ai.enabled`, per-capability policy flag, and provider credentials/support (delegated to `ProviderConfig::*_model()`) before any AI SDK call. |
+| `ensure_ai_alt_text_enabled(&StokeConfig, &Ai)` | Verifies `ai.media.alt_text_enabled` (`403 ai_capability_disabled`) and `AiCapability::Text` readiness (`503 ai_not_configured`) before multimodal asset alt-text generation. |
+| `StokeTokenBudgetMiddleware` | `impl laravel::ai::Middleware` backed by Laravel's shared cache (`ai:budget:daily:{YYYY-MM-DD}`, incremented immediately on `StepCompleted` and `StepFailed`) and per-step `max_tokens_per_request` cap; halts cleanly via `StepResult::stop()` when `persisted.max(in_run) >= daily_token_budget`. |
+| `daily_token_usage` / `record_daily_token_usage` | Shared-cache daily token counter helpers anchored to `laravel::now()` UTC date (`48h` TTL). |
+| `check_ai_user_rate_limit(user_id, action, rpm)` | Multi-node safe per-user AI rate limiter backed by `laravel::rate_limit::attempt`, returning `Quota` or `429 TooManyAttempts`. |
+| `safe_asset_attachment(media, rel_path, max_bytes, allowed_mimes)` | Bounded read through `MediaService` + `SafePath` (with blocking resolve/sniff/base64 work offloaded via `tokio::task::spawn_blocking`) into `Attachment::from_bytes`, normalizing Apple `M4A `/`M4B ` audio-only `.mp4` containers to `audio/mp4` and unconditionally blocking SVGs, traversal, symlink escapes, sidecars, disguised scripts/executables, and oversized files. |
+| `configure_laravel_ai_from_stoke` | Called in `StokeCoreProvider::config` to load `Ai::from_env(env)`, wire automatic `ProviderConfig::failover(...)` (`"stoke-default"`), map `embeddings_cache`, and route primary provider capabilities without exposing secrets. |
+
 ## 3. Smoke test coverage
 
 Audited `laravel-rust v0.5.0` APIs and `src/compat/` adapters are tested in [tests/integration/framework_smoke.rs](../tests/integration/framework_smoke.rs):
@@ -150,7 +167,11 @@ When upgrading `laravel-rust` across a minor bump (`0.5.x -> 0.6`):
    - Check `laravel::storage::{disk, Disk, NotFound, TooLarge, Metadata}` and `laravel::config::filesystems::*`.
    - Confirm whether `Disk::get()` still caps at 8 MiB and whether `get_with_limit` or `read_stream` changed.
    - Confirm whether `storage::disk(...)` still needs a booted `laravel::context::Context` (keep `LocalFsDisk` either way for standalone `stoke mcp` and unit tests).
-5. **Audit framework surfaces outside `src/compat/`:**
+5. **Audit `src/compat/ai/` & `src/services/ai_audit.rs`:**
+   - Check `laravel::config::ai::{Ai, ProviderConfig, EmbeddingsCache}`, `laravel::ai::{Middleware, PendingStep, StepResult, Attachment, StoppedBy, prune_conversations}`, `laravel::ai::tables!()`, and `laravel::ai::events::*`.
+   - Verify `ProviderConfig` model accessors (`default_model`, `embedding_model`, `classification_model`, `image_model`, `audio_model`, `transcription_model`) match `provider_supports_capability` and `is_provider_configured`.
+   - Run `cargo test --test ai_foundation` alongside the smoke suite.
+6. **Audit framework surfaces outside `src/compat/`:**
    - **Routing:** `Router::fallback` (`GET`/`HEAD`-only + `ServeDir`), `{*path}`, `routing.routes(...)`, `/api/{fallback}`, and `PreventRequestForgery` (`TokenMismatch` `403` + `X-CSRF-Error: token-mismatch`).
    - **Database & models:** `laravel::db::migrations!(fn ... = ...)`, `Transaction::driver()`, `Connection`, `SqliteOptions`, `#[derive(laravel::Newtype)]`, `#[model]` auto-derives, lost-connection retry rules on non-transactional writes, and `refresh_database()` in-memory SQLite behavior.
    - **Auth, rate limits & validation:** `Authenticatable`, `UserProvider`, `RequestGuard::user(&mut Request)`, stateless `Auth::validate`, `request.ip_network()`, `Authenticate::via`, `#[laravel::input]`, `Valid<T>`, and `InvalidInput`.

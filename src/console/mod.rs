@@ -1,5 +1,6 @@
-//! Stoke CLI console commands (`stoke init`, `stoke dev`, `stoke validate`, `stoke build`, `stoke mcp`, `stoke skills:sync`, `stoke search:reindex`, `stoke maintenance:prune`, `stoke token:create`, `stoke token:revoke`, `stoke user:create`, `stoke user:role`).
+//! Stoke CLI console commands (`stoke init`, `stoke dev`, `stoke validate`, `stoke build`, `stoke mcp`, `stoke ai:status`, `stoke skills:sync`, `stoke search:reindex`, `stoke maintenance:prune`, `stoke token:create`, `stoke token:revoke`, `stoke user:create`, `stoke user:role`).
 
+pub mod ai_status;
 pub mod build;
 pub mod dev;
 pub mod init;
@@ -13,6 +14,7 @@ pub mod user;
 pub mod user_role;
 pub mod validate;
 
+pub use ai_status::AiStatusCommand;
 pub use build::{BuildCommand, BuildCommandReport, MediaImageRenderer, run_static_build};
 pub use dev::{DevCommand, FrontendPm, FrontendRunner, has_package_dev_script, resolve_frontend_runner};
 pub use init::InitCommand;
@@ -261,6 +263,97 @@ where
     )
 }
 
+/// Returns `true` when CLI arguments explicitly invoke a read-only diagnostic command
+/// (`ai:status`) that does not serve HTTP traffic or sign media URLs, so it can inspect
+/// configuration/status cleanly even when `APP_KEY` is not yet configured (while still
+/// keeping production `CACHE_STORE` / database configuration intact for live diagnostics).
+#[must_use]
+pub fn is_readonly_diagnostic_cli_invocation<I, T>(args: I) -> bool
+where
+    I: IntoIterator<Item = T>,
+    T: AsRef<std::ffi::OsStr>,
+{
+    let mut iter = args.into_iter().skip(1);
+    let Some(first_raw) = iter.next() else {
+        return false;
+    };
+    let Some(first) = first_raw.as_ref().to_str() else {
+        return false;
+    };
+    matches!(first, "ai:status" | "stoke:ai:status")
+}
+
+/// Returns `true` when CLI arguments invoke a JSON-emitting Stoke console command with `--json`
+/// enabled (before `--` and without `-h`/`--help`/`-V`/`--version`).
+///
+/// Used in `src/main.rs` before `laravel::Application::run()` so a `stderr`-only `tracing`
+/// subscriber is installed ahead of `Application::init_logging()`, ensuring `LOG_CHANNEL=stdout`
+/// cannot corrupt machine-readable JSON output on `stdout`.
+#[must_use]
+pub fn is_json_output_cli_invocation<I, T>(args: I) -> bool
+where
+    I: IntoIterator<Item = T>,
+    T: AsRef<std::ffi::OsStr>,
+{
+    let mut subcommand: Option<String> = None;
+    let mut has_json = false;
+
+    for raw in args.into_iter().skip(1) {
+        let Some(arg) = raw.as_ref().to_str() else {
+            return false;
+        };
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg, "-h" | "--help" | "-V" | "--version") {
+            return false;
+        }
+        if subcommand.is_none() {
+            if arg.starts_with('-') {
+                if matches!(arg, "-q" | "--quiet" | "-n" | "--no-interaction" | "--verbose")
+                    || arg.strip_prefix('-').is_some_and(|flags| {
+                        !flags.is_empty() && flags.chars().all(|c| matches!(c, 'v' | 'q' | 'n'))
+                    })
+                {
+                    continue;
+                }
+                return false;
+            }
+            subcommand = Some(arg.to_owned());
+            continue;
+        }
+        if arg == "--json" {
+            has_json = true;
+        }
+    }
+
+    has_json
+        && matches!(
+            subcommand.as_deref(),
+            Some(
+                "ai:status"
+                    | "stoke:ai:status"
+                    | "build"
+                    | "stoke:build"
+                    | "maintenance:prune"
+                    | "stoke:maintenance:prune"
+                    | "search:reindex"
+                    | "stoke:search:reindex"
+                    | "token:create"
+                    | "stoke:token:create"
+                    | "token:revoke"
+                    | "stoke:token:revoke"
+                    | "user:create"
+                    | "stoke:user:create"
+                    | "user:role"
+                    | "stoke:user:role"
+                    | "validate"
+                    | "stoke:validate"
+                    | "route:list"
+            )
+        )
+}
+
 /// Returns `true` when CLI arguments explicitly invoke `stoke serve` (excluding `--help`/`-V`).
 ///
 /// Used by `StokeCoreProvider::boot` to start the live `ContentWatcher` and `TemplateWatcher`
@@ -293,7 +386,11 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{is_keyless_cli_invocation, is_serve_invocation, is_top_level_version_invocation};
+    use super::{
+        is_json_output_cli_invocation, is_keyless_cli_invocation,
+        is_readonly_diagnostic_cli_invocation, is_serve_invocation,
+        is_top_level_version_invocation,
+    };
 
     #[test]
     fn top_level_version_invocation_matches_root_version_flags_only() {
@@ -334,6 +431,46 @@ mod tests {
         // Leading flags with values matching keyless command names must fail closed.
         assert!(!is_keyless_cli_invocation(["stoke", "--config", "route:list", "serve"]));
         assert!(!is_keyless_cli_invocation(["stoke", "--env", "init", "serve"]));
+
+        // Read-only diagnostic CLI commands (e.g. `ai:status`) work without APP_KEY while
+        // keeping `CACHE_STORE` intact for live database/Redis diagnostics.
+        assert!(is_readonly_diagnostic_cli_invocation(["stoke", "ai:status"]));
+        assert!(is_readonly_diagnostic_cli_invocation(["stoke", "ai:status", "--json"]));
+        assert!(is_readonly_diagnostic_cli_invocation(["stoke", "stoke:ai:status"]));
+        assert!(!is_readonly_diagnostic_cli_invocation(["stoke", "serve"]));
+        assert!(!is_readonly_diagnostic_cli_invocation(["stoke", "--config", "ai:status", "serve"]));
+    }
+
+    #[test]
+    fn json_output_cli_invocation_routes_json_commands_to_stderr_tracing_only() {
+        assert!(is_json_output_cli_invocation(["stoke", "ai:status", "--json"]));
+        assert!(is_json_output_cli_invocation(["stoke", "-q", "stoke:ai:status", "--json"]));
+        assert!(is_json_output_cli_invocation([
+            "stoke",
+            "validate",
+            "--strict",
+            "--json",
+            "--path",
+            "/tmp/site"
+        ]));
+        assert!(is_json_output_cli_invocation([
+            "stoke",
+            "maintenance:prune",
+            "--dry-run",
+            "--json"
+        ]));
+
+        assert!(!is_json_output_cli_invocation(["stoke", "ai:status"]));
+        assert!(!is_json_output_cli_invocation(["stoke", "ai:status", "--json", "--help"]));
+        assert!(!is_json_output_cli_invocation(["stoke", "ai:status", "--", "--json"]));
+        assert!(!is_json_output_cli_invocation(["stoke", "serve", "--json"]));
+        assert!(!is_json_output_cli_invocation([
+            "stoke",
+            "--config",
+            "ai:status",
+            "--json",
+            "serve"
+        ]));
     }
 
     #[test]

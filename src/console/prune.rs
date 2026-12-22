@@ -22,6 +22,9 @@ pub const ENV_PRUNE_WEBHOOK_DELIVERIES_DAYS: &str = "STOKE_PRUNE_WEBHOOK_DELIVER
 /// Environment variable configuring `audit_logs` retention in days (`0` disables).
 pub const ENV_PRUNE_AUDIT_LOGS_DAYS: &str = "STOKE_PRUNE_AUDIT_LOGS_DAYS";
 
+/// Environment variable configuring `agent_conversations` retention in days (`0` disables).
+pub const ENV_PRUNE_AI_CONVERSATIONS_DAYS: &str = "STOKE_PRUNE_AI_CONVERSATIONS_DAYS";
+
 /// Default retention window (days) for provisional `draft_autosaves`.
 pub const DEFAULT_PRUNE_AUTOSAVES_DAYS: u64 = 30;
 
@@ -30,6 +33,9 @@ pub const DEFAULT_PRUNE_WEBHOOK_DELIVERIES_DAYS: u64 = 30;
 
 /// Default retention window (days) for `audit_logs` (`0` disables pruning).
 pub const DEFAULT_PRUNE_AUDIT_LOGS_DAYS: u64 = 90;
+
+/// Default retention window (days) for AI `agent_conversations` (`0` disables pruning).
+pub const DEFAULT_PRUNE_AI_CONVERSATIONS_DAYS: u64 = 30;
 
 /// Default keyset batch size passed to `chunk_by_id`.
 pub const DEFAULT_PRUNE_CHUNK_SIZE: u64 = 200;
@@ -51,6 +57,8 @@ pub struct PruneRetentionConfig {
     pub webhook_deliveries_days: Result<u64, String>,
     /// Parsed `STOKE_PRUNE_AUDIT_LOGS_DAYS` or validation error.
     pub audit_logs_days: Result<u64, String>,
+    /// Parsed `STOKE_PRUNE_AI_CONVERSATIONS_DAYS` or validation error.
+    pub ai_conversations_days: Result<u64, String>,
 }
 
 impl Default for PruneRetentionConfig {
@@ -59,6 +67,7 @@ impl Default for PruneRetentionConfig {
             autosaves_days: Ok(DEFAULT_PRUNE_AUTOSAVES_DAYS),
             webhook_deliveries_days: Ok(DEFAULT_PRUNE_WEBHOOK_DELIVERIES_DAYS),
             audit_logs_days: Ok(DEFAULT_PRUNE_AUDIT_LOGS_DAYS),
+            ai_conversations_days: Ok(DEFAULT_PRUNE_AI_CONVERSATIONS_DAYS),
         }
     }
 }
@@ -84,6 +93,12 @@ impl PruneRetentionConfig {
                 ENV_PRUNE_AUDIT_LOGS_DAYS,
                 DEFAULT_PRUNE_AUDIT_LOGS_DAYS,
             ),
+            ai_conversations_days: parse_retention_env_value(
+                env.get::<String>(ENV_PRUNE_AI_CONVERSATIONS_DAYS)
+                    .as_deref(),
+                ENV_PRUNE_AI_CONVERSATIONS_DAYS,
+                DEFAULT_PRUNE_AI_CONVERSATIONS_DAYS,
+            ),
         }
     }
 
@@ -105,6 +120,13 @@ impl PruneRetentionConfig {
                 std::env::var(ENV_PRUNE_AUDIT_LOGS_DAYS).ok().as_deref(),
                 ENV_PRUNE_AUDIT_LOGS_DAYS,
                 DEFAULT_PRUNE_AUDIT_LOGS_DAYS,
+            ),
+            ai_conversations_days: parse_retention_env_value(
+                std::env::var(ENV_PRUNE_AI_CONVERSATIONS_DAYS)
+                    .ok()
+                    .as_deref(),
+                ENV_PRUNE_AI_CONVERSATIONS_DAYS,
+                DEFAULT_PRUNE_AI_CONVERSATIONS_DAYS,
             ),
         }
     }
@@ -141,6 +163,9 @@ pub struct MaintenancePruneReport {
     pub webhook_deliveries: PruneTableSummary,
     /// Pruning summary for `audit_logs`.
     pub audit_logs: PruneTableSummary,
+    /// Pruning summary for AI `agent_conversations` (via `laravel::ai::prune_conversations`).
+    #[serde(default)]
+    pub ai_conversations: PruneTableSummary,
 }
 
 /// Isolated CLI command pruning aged operational database records via `chunk_by_id`.
@@ -148,7 +173,7 @@ pub struct MaintenancePruneReport {
 #[command(
     name = "maintenance:prune",
     alias = "stoke:maintenance:prune",
-    about = "Prune expired draft autosaves, old webhook deliveries, and aged audit logs via chunk_by_id"
+    about = "Prune expired draft autosaves, old webhook deliveries, aged audit logs, and stale AI conversations"
 )]
 pub struct MaintenancePruneCommand {
     /// Retention in days for `draft_autosaves` (`0` disables; defaults to STOKE_PRUNE_AUTOSAVES_DAYS or 30).
@@ -162,6 +187,10 @@ pub struct MaintenancePruneCommand {
     /// Retention in days for `audit_logs` (`0` disables; defaults to STOKE_PRUNE_AUDIT_LOGS_DAYS or 90).
     #[arg(long)]
     pub audit_days: Option<u64>,
+
+    /// Retention in days for AI `agent_conversations` (`0` disables; defaults to STOKE_PRUNE_AI_CONVERSATIONS_DAYS or 30).
+    #[arg(long)]
+    pub ai_conversations_days: Option<u64>,
 
     /// Keyset batch size for `chunk_by_id` (`1..=5000`, default 200).
     #[arg(long, default_value_t = DEFAULT_PRUNE_CHUNK_SIZE)]
@@ -227,6 +256,15 @@ async fn execute_prune(cmd: MaintenancePruneCommand, console: &mut Console) -> l
             return emit_prune_error(console, cmd.json, cmd.dry_run, cmd.chunk_size, &msg);
         }
     };
+    let ai_conversations_days = match resolve_retention_days(
+        cmd.ai_conversations_days,
+        &env_cfg.ai_conversations_days,
+    ) {
+        Ok(days) => days,
+        Err(msg) => {
+            return emit_prune_error(console, cmd.json, cmd.dry_run, cmd.chunk_size, &msg);
+        }
+    };
 
     let conn = db::default_connection()?;
 
@@ -260,6 +298,16 @@ async fn execute_prune(cmd: MaintenancePruneCommand, console: &mut Console) -> l
         }
     };
 
+    let ai_conversations = if conn.schema().has_table("agent_conversations").await? {
+        prune_ai_conversations(ai_conversations_days, cmd.dry_run).await?
+    } else {
+        PruneTableSummary {
+            retention_days: ai_conversations_days,
+            table_present: false,
+            ..PruneTableSummary::default()
+        }
+    };
+
     let report = MaintenancePruneReport {
         ok: true,
         error: None,
@@ -268,6 +316,7 @@ async fn execute_prune(cmd: MaintenancePruneCommand, console: &mut Console) -> l
         draft_autosaves,
         webhook_deliveries,
         audit_logs,
+        ai_conversations,
     };
 
     if cmd.json {
@@ -282,10 +331,11 @@ async fn execute_prune(cmd: MaintenancePruneCommand, console: &mut Console) -> l
             "Pruned"
         };
         console.info(format!(
-            "{verb} {} draft autosave(s), {} webhook delivery row(s), and {} audit log(s) (chunk_size={}).",
+            "{verb} {} draft autosave(s), {} webhook delivery row(s), {} audit log(s), and {} AI conversation(s) (chunk_size={}).",
             report.draft_autosaves.rows,
             report.webhook_deliveries.rows,
             report.audit_logs.rows,
+            report.ai_conversations.rows,
             report.chunk_size,
         ));
     }
@@ -309,6 +359,7 @@ fn emit_prune_error(
             draft_autosaves: PruneTableSummary::default(),
             webhook_deliveries: PruneTableSummary::default(),
             audit_logs: PruneTableSummary::default(),
+            ai_conversations: PruneTableSummary::default(),
         };
         let payload = serde_json::to_string_pretty(&report).map_err(|err| {
             std::io::Error::other(format!("failed to serialize prune error report: {err}"))
@@ -493,6 +544,42 @@ async fn prune_audit_logs(
         retention_days,
         rows: rows_pruned,
         chunks,
+        table_present: true,
+    })
+}
+
+async fn prune_ai_conversations(
+    retention_days: u64,
+    dry_run: bool,
+) -> laravel::Result<PruneTableSummary> {
+    if retention_days == 0 {
+        return Ok(PruneTableSummary {
+            retention_days: 0,
+            rows: 0,
+            chunks: 0,
+            table_present: true,
+        });
+    }
+
+    let clamped = i64::try_from(retention_days.min(36_500)).unwrap_or(36_500);
+    let rows = if dry_run {
+        // Match `laravel::ai::prune_conversations(clamped.days())` exact 24h-day UTC subtraction.
+        let now_utc = crate::compat::workflow::jiff_to_chrono(laravel::now().timestamp())?;
+        let cutoff = crate::compat::workflow::chrono_to_jiff(
+            now_utc - chrono::Duration::days(clamped),
+        )?;
+        db::table("agent_conversations")
+            .filter(db::col("updated_at").lt(cutoff))
+            .count()
+            .await?
+    } else {
+        laravel::ai::prune_conversations(clamped.days()).await?
+    };
+
+    Ok(PruneTableSummary {
+        retention_days,
+        rows,
+        chunks: u64::from(rows > 0),
         table_present: true,
     })
 }

@@ -23,6 +23,7 @@ use stoke_core::search::sqlite_file_has_table;
 use stoke_core::store::ContentWatcher;
 use stoke_templates::TemplateWatcher;
 
+use crate::compat::ai::configure_laravel_ai_from_stoke;
 use crate::console::PruneRetentionConfig;
 use crate::http::errors::{
     ApiErrorFormat, JsonErrorEnvelope, cp_json_error, format_handled_error,
@@ -38,6 +39,7 @@ use crate::http::middleware::security_headers::StokeSecurityHeaders;
 use crate::http::origin::parse_origin_header;
 use crate::models::User;
 use crate::routes;
+use crate::services::ai_audit::register_ai_audit_listeners;
 use crate::services::auth_audit::register_auth_audit_listeners;
 use crate::services::mcp_sinks::McpHttpRuntime;
 use crate::services::webhooks::{
@@ -312,6 +314,9 @@ impl ServiceProvider for StokeCoreProvider {
         }) {
             Ok(resolved_cfg) => {
                 sync_stoke_disks_to_laravel_filesystems(config, env, &resolved_cfg);
+                if let Err(err) = configure_laravel_ai_from_stoke(config, env, &resolved_cfg) {
+                    let _ = self.init_error.set(err);
+                }
                 let _ = self.resolved_stoke_config.set(resolved_cfg);
             }
             Err(err) => {
@@ -436,7 +441,10 @@ impl ServiceProvider for StokeCoreProvider {
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
         let keyless_cli = crate::console::is_keyless_cli_invocation(std::env::args_os());
+        let readonly_diag_cli =
+            crate::console::is_readonly_diagnostic_cli_invocation(std::env::args_os());
         if !keyless_cli
+            && !readonly_diag_cli
             && let Some(Err(msg)) = self.resolved_key.get()
         {
             return Err(std::io::Error::other(msg.clone()).into());
@@ -444,7 +452,7 @@ impl ServiceProvider for StokeCoreProvider {
         if let Some(msg) = self.init_error.get() {
             return Err(std::io::Error::other(msg.clone()).into());
         }
-        if keyless_cli {
+        if keyless_cli || readonly_diag_cli {
             return Ok(());
         }
         if let Some(parent_dir) = self.sqlite_parent_dir.get()
@@ -576,6 +584,7 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
                 .remember_for(i64::from(remember_days).days());
         })
         .with_events(|events, _| {
+            register_ai_audit_listeners(events);
             register_auth_audit_listeners(events);
             register_webhook_job_listeners(events);
         })
@@ -1104,6 +1113,8 @@ fn is_missing_operational_table_message(raw_message: &str) -> bool {
         "workflow_attributes",
         "content_fts",
         "webhook_deliveries",
+        "agent_conversations",
+        "agent_conversation_messages",
     ];
     OPERATIONAL_TABLES.contains(&table)
 }

@@ -97,6 +97,10 @@ name = "framework_smoke"
 path = "tests/integration/framework_smoke.rs"
 
 [[test]]
+name = "ai_foundation"
+path = "tests/integration/ai_foundation.rs"
+
+[[test]]
 name = "migrations_test"
 path = "tests/integration/migrations_test.rs"
 
@@ -213,6 +217,7 @@ serde-saphyr.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

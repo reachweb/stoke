@@ -314,6 +314,9 @@ pub fn api_error_code_for(status: StatusCode, error: &laravel::Error) -> &'stati
     if error.is::<InvalidInput>() {
         return "validation_failed";
     }
+    if let Some(ai_err) = error.downcast_ref::<crate::compat::ai::AiUnavailable>() {
+        return ai_err.error_code();
+    }
     match status {
         StatusCode::BAD_REQUEST => "bad_request",
         StatusCode::UNAUTHORIZED => "unauthenticated",

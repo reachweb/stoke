@@ -6607,6 +6607,7 @@ dependencies = [
  "stoke-templates",
  "subtle",
  "tempfile",
+ "thiserror",
  "tokio",
  "tracing",
  "tracing-subscriber",
