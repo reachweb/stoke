@@ -555,6 +555,13 @@ export default function BlueprintEditPage() {
         };
     }, [isDirty]);
 
+    // Errors from a refused save, kept until the schema changes: the preview knows less than the
+    // save does, so a preview of the same schema must not clear them.
+    const refusedSaveRef = React.useRef<{
+        doc: EditableSchemaDocDto;
+        errors: Array<{ path: string; message: string }>;
+    } | null>(null);
+
     // Debounced live YAML & Draft 2020-12 JSON Schema preview via `POST /cp/blueprints/preview`.
     React.useEffect(() => {
         if (!isDirty && activeTab === 'layout') return;
@@ -585,11 +592,13 @@ export default function BlueprintEditPage() {
                     errors?: Array<{ path: string; message: string }>;
                 };
                 if (resp.ok) {
+                    const saveErrors =
+                        refusedSaveRef.current?.doc === doc ? refusedSaveRef.current.errors : null;
                     setPreview({
-                        valid: Boolean(body.valid),
+                        valid: Boolean(body.valid) && !saveErrors,
                         yaml: body.yaml ?? '',
                         jsonSchema: body.jsonSchema ?? {},
-                        errors: body.errors ?? [],
+                        errors: saveErrors ?? body.errors ?? [],
                         loading: false,
                     });
                 } else {
@@ -649,6 +658,7 @@ export default function BlueprintEditPage() {
                                   message: body.message || `Save failed (${resp.status}).`,
                               },
                           ];
+                refusedSaveRef.current = { doc, errors: errs };
                 setPreview((prev) => ({ ...prev, valid: false, errors: errs }));
                 toast.error(body.message || 'Blueprint validation failed.');
                 return false;

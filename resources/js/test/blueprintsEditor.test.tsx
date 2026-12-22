@@ -1078,6 +1078,24 @@ describe('Blueprints/Edit visual builder', () => {
         expect(toast.error).toHaveBeenCalledWith('Blueprint validation failed.');
     });
 
+    it('keeps save errors when the preview of the same schema finishes later', async () => {
+        const fetchMock = installFetch({ onSave: () => new Response('oops', { status: 409 }) });
+        const previews = () =>
+            fetchMock.mock.calls.filter(([url]) => String(url) === PREVIEW_URL).length;
+        renderEdit();
+
+        fireEvent.change(screen.getByLabelText('Schema title'), { target: { value: 'Essay' } });
+        await clickSave();
+        await waitFor(() => expect(previews()).toBe(1));
+        await act(async () => {});
+        expect(screen.getByRole('alert')).toHaveTextContent('schema: Save failed (409).');
+
+        // The next edit is a new schema, so its preview decides again.
+        fireEvent.change(screen.getByLabelText('Schema title'), { target: { value: 'Essays' } });
+        await waitFor(() => expect(previews()).toBe(2));
+        await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+    });
+
     it('toasts a network error when saving throws', async () => {
         installFetch({
             onSave: () => {

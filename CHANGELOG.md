@@ -28,6 +28,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Taxonomies link on sites without taxonomies:** the rail linked to `/cp/taxonomies`, which had no route and returned `404`.
 - **Unsaved edits in stacked slideouts:** opening a second slideout no longer discards unsaved changes in the one underneath.
 - **Git auto-commit:** MCP tools that write several files (such as `create_collection`) now commit all of them. Deleting a file Git never tracked no longer skips the whole commit, saves of more than 500 files are committed in batches, and an entry save that moves its file commits the old path too.
+- **Blueprint save errors:** errors from a refused save stay visible until the next edit. Before, the live preview could clear them a moment later.
 - **Media picker in slideouts:** the picker can now be clicked, and takes keyboard focus, when it opens on top of a slideout.
 - **Scheduled entries and MCP draft-only mode:** callers without publish rights can no longer edit or delete scheduled entries, or change a live or scheduled translation through its origin. Their `scheduled` writes are downgraded to `in_review`, like `published` ones.
 - **Unreadable saves:** entries, globals, navigations and page trees that exceed the loader's size, depth or item limits are refused with a validation error. Before, the save succeeded and the site could no longer load.
