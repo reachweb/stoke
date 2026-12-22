@@ -302,47 +302,49 @@ impl EditorialReviewSink for SqlEditorialReviewSink {
         Box::pin(async move {
             ctx.scope(async move {
                 let run = async move {
-                    let mut base_revision_id: Option<i64> = None;
-                    let base_etag = request.before_etag.clone();
+                    let row = laravel::db::transaction(async move |_tx| {
+                        let mut base_revision_id: Option<i64> = None;
+                        let base_etag = request.before_etag.clone();
 
-                    if let Some(ref yaml_snapshot) = request.before_snapshot {
-                        let snap_hash = blake3::hash(yaml_snapshot.as_bytes()).to_hex().to_string();
-                        let existing_rev = Revision::query()
-                            .filter(Revision::entry_id.eq(&request.entry_id))
-                            .filter(Revision::collection.eq(&request.collection))
-                            .filter(Revision::site.eq(&request.site))
-                            .filter(Revision::content_hash.eq(&snap_hash))
-                            .first()
-                            .await
-                            .ok()
-                            .flatten();
+                        if let Some(ref yaml_snapshot) = request.before_snapshot {
+                            let snap_hash =
+                                blake3::hash(yaml_snapshot.as_bytes()).to_hex().to_string();
+                            let existing_rev = Revision::query()
+                                .filter(Revision::entry_id.eq(&request.entry_id))
+                                .filter(Revision::collection.eq(&request.collection))
+                                .filter(Revision::site.eq(&request.site))
+                                .filter(Revision::content_hash.eq(&snap_hash))
+                                .first()
+                                .await?;
 
-                        if let Some(rev) = existing_rev {
-                            base_revision_id = Some(rev.id);
-                        } else if let Ok(rev) = create!(Revision {
-                            entry_id: request.entry_id.clone(),
-                            collection: request.collection.clone(),
-                            site: request.site.clone(),
-                            content_hash: snap_hash,
-                            yaml_snapshot: yaml_snapshot.clone(),
-                            author_id: None,
-                            message: Some("Baseline snapshot before MCP draft".to_owned()),
+                            if let Some(rev) = existing_rev {
+                                base_revision_id = Some(rev.id);
+                            } else {
+                                let rev = create!(Revision {
+                                    entry_id: request.entry_id.clone(),
+                                    collection: request.collection.clone(),
+                                    site: request.site.clone(),
+                                    content_hash: snap_hash,
+                                    yaml_snapshot: yaml_snapshot.clone(),
+                                    author_id: None,
+                                    message: Some("Baseline snapshot before MCP draft".to_owned()),
+                                })
+                                .await?;
+                                base_revision_id = Some(rev.id);
+                            }
+                        }
+
+                        create!(EditorialReview {
+                            entry_id: request.entry_id,
+                            collection: request.collection,
+                            site: request.site,
+                            status: "in_review",
+                            author_id: request.author_id,
+                            notes: request.notes,
+                            base_etag: base_etag,
+                            base_revision_id: base_revision_id,
                         })
                         .await
-                        {
-                            base_revision_id = Some(rev.id);
-                        }
-                    }
-
-                    let row = create!(EditorialReview {
-                        entry_id: request.entry_id,
-                        collection: request.collection,
-                        site: request.site,
-                        status: "in_review",
-                        author_id: request.author_id,
-                        notes: request.notes,
-                        base_etag: base_etag,
-                        base_revision_id: base_revision_id,
                     })
                     .await
                     .map_err(|err| format!("failed to persist editorial_reviews row: {err}"))?;

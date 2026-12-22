@@ -24,8 +24,9 @@ use stoke_media::{
     sidecar_path_for, signed_custom_url,
 };
 use stoke_templates::{
-    ImageTransformRequest, MediaUrlResolver, ResolvedImageMeta, SiteRouter, TemplateEngine,
-    TemplateEngineConfig,
+    DefaultTemplateTranslator, ImageTransformRequest, MediaUrlResolver, ResolvedImageMeta,
+    SiteRouter, TemplateEngine, TemplateEngineConfig, TemplateTranslator,
+    replace_translation_placeholders,
 };
 
 use crate::compat::storage::{LaravelStorageDisk, LocalFsDisk, StokeDisk, into_media_disk};
@@ -796,6 +797,118 @@ fn parse_media_fit(raw: &str) -> Option<MediaFit> {
     }
 }
 
+/// Bridges `stoke-templates`'s context-free [`TemplateTranslator`] trait to `laravel::lang`
+/// whenever a booted [`laravel::context::Context`] is active, honoring any per-render site
+/// `locale` via an RAII restore guard (so `stoke build --static`, Split-Screen Live Preview, and
+/// HTTP MCP previews render in the target site's locale without mutating surrounding CP/request
+/// locale state) and falling back cleanly to [`DefaultTemplateTranslator`] outside an application
+/// context (unit tests and standalone `stoke mcp` stdio).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LaravelTemplateTranslator;
+
+struct ScopedLocaleGuard {
+    previous: Option<String>,
+}
+
+impl ScopedLocaleGuard {
+    fn enter(target: Option<&str>) -> Self {
+        let Some(target) = target.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self { previous: None };
+        };
+        let current = laravel::lang::locale();
+        if current == target {
+            return Self { previous: None };
+        }
+        laravel::lang::set_locale(target);
+        Self {
+            previous: Some(current),
+        }
+    }
+}
+
+impl Drop for ScopedLocaleGuard {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous.take() {
+            laravel::lang::set_locale(previous);
+        }
+    }
+}
+
+impl TemplateTranslator for LaravelTemplateTranslator {
+    fn translate(&self, locale: Option<&str>, text: &str, args: &[(&str, String)]) -> String {
+        if laravel::context::Context::current().is_none() {
+            return DefaultTemplateTranslator.translate(locale, text, args);
+        }
+        let _locale_guard = ScopedLocaleGuard::enter(locale);
+        let translated = laravel::lang::get!(text);
+        replace_translation_placeholders(&translated, args)
+    }
+
+    fn choice(
+        &self,
+        locale: Option<&str>,
+        count: &str,
+        singular: &str,
+        plural: &str,
+        args: &[(&str, String)],
+    ) -> String {
+        if laravel::context::Context::current().is_none() {
+            return DefaultTemplateTranslator.choice(locale, count, singular, plural, args);
+        }
+
+        let _locale_guard = ScopedLocaleGuard::enter(locale);
+        let has_count_override = args
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("count"));
+
+        if !has_count_override {
+            // `count` is a raw MiniJinja number string, so it never contains `:placeholder`.
+            let chosen = laravel::lang::choice!(count, singular, plural);
+            return replace_translation_placeholders(&chosen, args);
+        }
+
+        // Preserve `:count` / `:Count` / `:COUNT` tokens across `laravel::lang::choice!` so a
+        // single pass of `replace_translation_placeholders` applies caller-supplied `count` /
+        // `Count` / `COUNT` overrides with exact-case precedence and zero double-expansion.
+        let sentinel = unique_count_sentinel(singular, plural, args);
+        let chosen = laravel::lang::choice!(count, singular, plural, count = sentinel);
+        let restored_template = restore_count_placeholders(&chosen, &sentinel);
+
+        let mut all_args = Vec::with_capacity(args.len() + 1);
+        all_args.extend_from_slice(args);
+        all_args.push(("count", count.to_owned()));
+        replace_translation_placeholders(&restored_template, &all_args)
+    }
+}
+
+fn unique_count_sentinel(singular: &str, plural: &str, args: &[(&str, String)]) -> String {
+    let mut index = 0usize;
+    loop {
+        let candidate = format!("s7k_cnt_4d9f1b2e_{index}");
+        let collides = singular.to_ascii_lowercase().contains(&candidate)
+            || plural.to_ascii_lowercase().contains(&candidate)
+            || args
+                .iter()
+                .any(|(_, val)| val.to_ascii_lowercase().contains(&candidate));
+        if !collides {
+            return candidate;
+        }
+        index += 1;
+    }
+}
+
+fn restore_count_placeholders(rendered: &str, sentinel: &str) -> String {
+    let mut cap = sentinel.to_owned();
+    if let Some(first) = cap.get_mut(0..1) {
+        first.make_ascii_uppercase();
+    }
+    let upper = sentinel.to_ascii_uppercase();
+    rendered
+        .replace(sentinel, ":count")
+        .replace(&cap, ":Count")
+        .replace(&upper, ":COUNT")
+}
+
 /// Shared CMS application state registered in the Laravel Rust service container.
 ///
 /// Handlers extract this via `laravel::container::Inject<AppState>` (or resolve it
@@ -960,6 +1073,7 @@ impl AppState {
         ));
         let template_config = TemplateEngineConfig::default()
             .with_media_resolver(Arc::clone(&media_resolver) as Arc<dyn MediaUrlResolver>)
+            .with_translator(Arc::new(LaravelTemplateTranslator))
             .with_public_dir(root_dir.join("public"))
             .with_vite_hmr(allow_vite_hmr);
         let templates = Arc::new(
@@ -1530,5 +1644,98 @@ mod tests {
             .expect("recovered after transient error");
         assert_eq!(recovered.alt.as_deref(), Some("Updated S3 sunset"));
         assert_eq!(disk.reads.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn laravel_template_translator_falls_back_outside_context_restores_locale_and_guards_count_overrides() {
+        let translator = LaravelTemplateTranslator;
+
+        // Outside a booted `laravel::context::Context`, falls back to English passthrough cleanly.
+        assert_eq!(
+            translator.translate(Some("fr"), "Hello, :Name", &[("name", "ada".to_owned())]),
+            "Hello, Ada"
+        );
+        assert_eq!(
+            translator.choice(Some("fr"), "1", ":count item", ":count items", &[]),
+            "1 item"
+        );
+        assert_eq!(
+            translator.choice(Some("fr"), "3", ":count item", ":count items", &[]),
+            "3 items"
+        );
+
+        // Inside a booted `laravel::Application` context defaulting to `en`, passing `Some("fr")`
+        // translates via `lang/fr.json`, restores the ambient `en` locale afterward, honors exact
+        // `Count=...` overrides, and never double-expands `:name` when `count` contains `:name`.
+        let dir = TempDir::new().unwrap();
+        let lang_dir = dir.path().join("lang");
+        fs::create_dir_all(&lang_dir).unwrap();
+        fs::write(
+            lang_dir.join("fr.json"),
+            r#"{
+    "Read more": "Lire la suite",
+    ":count items for :Name": {
+        "=0": "Aucun élément pour :Name",
+        "one": ":count élément pour :Name",
+        "other": ":count éléments pour :Name"
+    },
+    ":Count items (:count)": {
+        "other": ":Count éléments (:count)"
+    }
+}"#,
+        )
+        .unwrap();
+
+        let app = laravel::Application::configure()
+            .for_testing(dir.path())
+            .with_envs([("APP_LOCALE", "en"), ("APP_FALLBACK_LOCALE", "en")])
+            .create();
+
+        app.scope(async || {
+            assert_eq!(laravel::lang::locale(), "en");
+            assert_eq!(translator.translate(Some("fr"), "Read more", &[]), "Lire la suite");
+            assert_eq!(
+                laravel::lang::locale(),
+                "en",
+                "scoped locale override must restore previous ambient locale"
+            );
+            assert_eq!(translator.translate(Some("en"), "Read more", &[]), "Read more");
+
+            assert_eq!(
+                translator.choice(
+                    Some("fr"),
+                    "0",
+                    ":count item for :Name",
+                    ":count items for :Name",
+                    &[("name", "ada".to_owned())],
+                ),
+                "Aucun élément pour Ada"
+            );
+            assert_eq!(
+                translator.choice(
+                    Some("fr"),
+                    "2",
+                    ":count item for :Name",
+                    ":count items for :Name",
+                    &[
+                        ("count", "2:name".to_owned()),
+                        ("name", "ada".to_owned()),
+                    ],
+                ),
+                "2:name éléments pour Ada"
+            );
+            assert_eq!(
+                translator.choice(
+                    Some("fr"),
+                    "2",
+                    ":Count item (:count)",
+                    ":Count items (:count)",
+                    &[("Count", "Deux".to_owned())],
+                ),
+                "Deux éléments (2)"
+            );
+            assert_eq!(laravel::lang::locale(), "en");
+        })
+        .await;
     }
 }

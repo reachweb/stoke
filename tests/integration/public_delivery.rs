@@ -920,3 +920,190 @@ async fn public_static_files_still_serve_and_api_returns_json_404_and_405() {
         "expected JSON message payload on 405, got: {wrong_method_body}"
     );
 }
+
+// =============================================================================
+// 7. Multi-Site Public Template Localization (`laravel::lang` + `TemplateTranslator`)
+// =============================================================================
+
+#[tokio::test]
+async fn public_multisite_routes_set_locale_and_translate_template_helpers() {
+    let dir = TempDir::new().expect("temp workspace");
+    let root = dir.path();
+
+    write_fixture(
+        root,
+        "config/stoke.yaml",
+        r#"brand:
+  name: Fieldnotes
+sites:
+  - handle: en
+    name: English
+    locale: en
+    url_prefix: /
+    url: http://fieldnotes.test
+    default: true
+  - handle: fr
+    name: Français
+    locale: fr
+    url_prefix: /fr
+    url: http://fieldnotes.test/fr
+"#,
+    );
+    write_fixture(
+        root,
+        "lang/fr.json",
+        r#"{
+    "Read more, :Name": "Lire la suite, :Name",
+    ":count articles": {
+        "=0": "Aucun article",
+        "one": ":count article",
+        "other": ":count articles publiés"
+    }
+}"#,
+    );
+    write_fixture(
+        root,
+        "blueprints/collections/articles/article.yaml",
+        r#"handle: article
+title: Article
+sections:
+  main:
+    display: Main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+"#,
+    );
+    write_fixture(
+        root,
+        "content/collections/articles/collection.yaml",
+        r#"handle: articles
+title: Articles
+route: /articles/{slug}
+sites:
+  - en
+  - fr
+"#,
+    );
+    write_fixture(
+        root,
+        "content/collections/articles/en/hello.md",
+        r#"---
+id: art_en_i18n
+blueprint: collections/articles/article
+slug: hello
+site: en
+status: published
+published_at: 2026-01-01T00:00:00Z
+title: Hello World
+---
+English body
+"#,
+    );
+    write_fixture(
+        root,
+        "content/collections/articles/fr/bonjour.md",
+        r#"---
+id: art_fr_i18n
+blueprint: collections/articles/article
+slug: bonjour
+site: fr
+status: published
+published_at: 2026-01-01T00:00:00Z
+title: Bonjour le Monde
+---
+Contenu français
+"#,
+    );
+    write_fixture(
+        root,
+        "templates/articles/show.html",
+        r#"<!doctype html><html lang="{{ site.locale }}"><body>
+<h1>{{ entry.title }}</h1>
+<p class="cta">{{ __("Read more, :Name", name="ada") }}</p>
+<p class="zero">{{ trans_choice(0, ":count article", ":count articles") }}</p>
+<p class="many">{{ trans_choice(3, ":count article", ":count articles") }}</p>
+</body></html>"#,
+    );
+
+    let app = app::app::configure_with_root(root)
+        .for_testing(root)
+        .with_envs([
+            ("APP_ENV", "testing"),
+            ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            ("APP_LOCALE", "en"),
+            ("APP_FALLBACK_LOCALE", "en"),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("SESSION_DRIVER", "cookie"),
+            ("CACHE_STORE", "memory"),
+            ("BROADCAST_CONNECTION", "discard"),
+        ])
+        .create();
+
+    // French site route sets request locale to `fr` and translates `__(...)` and `trans_choice(...)`.
+    let fr = app
+        .get("/fr/articles/bonjour")
+        .header("Host", "fieldnotes.test")
+        .await;
+    fr.assert_ok();
+    let fr_body = fr.text();
+    assert!(fr_body.contains("Lire la suite, Ada"), "got: {fr_body}");
+    assert!(fr_body.contains("Aucun article"), "got: {fr_body}");
+    assert!(fr_body.contains("3 articles publiés"), "got: {fr_body}");
+
+    // Subsequent English site route stays isolated on `en` with zero cross-request locale leak.
+    let en = app
+        .get("/articles/hello")
+        .header("Host", "fieldnotes.test")
+        .await;
+    en.assert_ok();
+    let en_body = en.text();
+    assert!(en_body.contains("Read more, Ada"), "got: {en_body}");
+    assert!(en_body.contains("0 articles"), "got: {en_body}");
+    assert!(en_body.contains("3 articles"), "got: {en_body}");
+
+    // Static export (`StaticExporter` running inside a booted `Application` context, matching
+    // `stoke build --static`) must also honor each site's `site.locale` via `RenderScope` and
+    // restore the ambient `APP_LOCALE` cleanly afterward.
+    let dist_dir = TempDir::new().expect("temp dist");
+    let out_dir = dist_dir.path().join("dist");
+    app.scope(async || {
+        assert_eq!(laravel::lang::locale(), "en");
+        let state = laravel::resolve::<AppState>().await.expect("state");
+        let graph = state.content_store.load();
+        let exporter = stoke_templates::StaticExporter::new(
+            Arc::clone(&graph),
+            Arc::clone(&state.templates),
+            Arc::clone(&state.site_router),
+            Arc::clone(&state.config),
+            &out_dir,
+        );
+        exporter.export().await.expect("static export succeeds");
+        assert_eq!(
+            laravel::lang::locale(),
+            "en",
+            "static export must not leak per-site locale onto ambient context"
+        );
+    })
+    .await;
+
+    let exported_fr = fs::read_to_string(out_dir.join("fr/articles/bonjour/index.html"))
+        .expect("read exported French page");
+    assert!(
+        exported_fr.contains("Lire la suite, Ada")
+            && exported_fr.contains("Aucun article")
+            && exported_fr.contains("3 articles publiés"),
+        "expected French translations in static export, got: {exported_fr}"
+    );
+    let exported_en = fs::read_to_string(out_dir.join("articles/hello/index.html"))
+        .expect("read exported English page");
+    assert!(
+        exported_en.contains("Read more, Ada")
+            && exported_en.contains("0 articles")
+            && exported_en.contains("3 articles"),
+        "expected English translations in static export, got: {exported_en}"
+    );
+}

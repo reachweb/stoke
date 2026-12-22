@@ -11,7 +11,7 @@ The Control Panel (`/cp/*`) is a React 19 + TypeScript + Tailwind CSS v4 + `shad
 
 - **Control Panel (`/cp/*`):** Mounted inside `routing.web(...)` with session, CSRF (`PreventRequestForgery`, returning `403` + `X-CSRF-Error: token-mismatch`, or `303` redirect-back + flash on `X-Inertia: true` CP visits), auth/RBAC middleware, and `inertia::Middleware`.
 - **Stateless routes (public delivery, `/img/*`, `/sitemap.xml`, `/robots.txt`, `/rss/*`, `/api/v1/content/*`, `/mcp`):** Mounted inside `routing.routes(...)` with **zero** session, CSRF, or Inertia overhead.
-- **Routing syntax (`laravel-rust v0.4.0`):** Use `{*path}` for catch-all wildcards; path params must terminate their segment; `Router` has no `nest_service` (use `route.on(&[Method::GET, Method::POST, Method::DELETE], path, handler)`); keep `.fallback(public::resolve)` (`GET`/`HEAD`-only in `v0.3+`, preserving `public/` static file serving).
+- **Routing syntax (`laravel-rust v0.5.0`):** Use `{*path}` for catch-all wildcards; path params must terminate their segment; `Router` has no `nest_service` (use `route.on(&[Method::GET, Method::POST, Method::DELETE], path, handler)`); keep `.fallback(public::resolve)` (`GET`/`HEAD`-only in `v0.3+`, preserving `public/` static file serving).
 
 ## Three-Layer Design Token Architecture (`resources/css/app.css`)
 
@@ -24,7 +24,7 @@ Stoke follows the **"Quiet Studio" (Ink and Coral)** visual system: cool Graphit
 
 **Token rule:** Never hardcode hex/RGB colors inside `resources/js/` React components. Always reference semantic Tailwind classes backed by Layer 2/3 tokens. Never use coral for buttons, small text, badges, neutral notices, or focus outlines.
 
-## Mandatory `src/compat/` Adapters (`laravel-rust v0.4.0`)
+## Mandatory `src/compat/` Adapters (`laravel-rust v0.5.0`)
 
 Isolate CP handlers and services from `0.x` beta framework churn by routing through `src/compat/`:
 
@@ -39,6 +39,7 @@ Isolate CP handlers and services from `0.x` beta framework churn by routing thro
 - **Never name an Inertia prop `head`:** `laravel-rust`'s Inertia serializer reserves `head` for document metadata; naming a prop `head` collides with page rendering.
 - **Propagate `laravel::context::Context` into spawned tasks:** Background tasks spawned via `tokio::spawn` do not inherit task-local `Context`. Capture `laravel::context::Context::current()` before spawning and execute DB/event calls inside `ctx.clone().scope(async move { ... }).await`.
 - **Keep domain crates context-free:** `crates/stoke-*` must never depend on `laravel-rust` or require a booted `Context`.
+- **Rate limits, localization & transactions (`v0.5.0`):** Key IP rate limiters on `request.ip_network()` (IPv6 `/64` bucketing) while preserving exact `request.ip()` in security audit logs; use `laravel::lang::choice!` / `lang::get!` for CP auth/validation text (`stoke lang:publish <locale>`); wrap standalone non-unique SQL inserts (`editorial_reviews`, `revisions`) in `db::transaction(...)` so automatic lost-connection retries cannot duplicate rows.
 
 ## Reverb Real-Time Channels & Events
 
@@ -49,7 +50,7 @@ Isolate CP handlers and services from `0.x` beta framework churn by routing thro
 | `cp.preview.{token}` | Private | Pushes instant split-screen Live Preview HTML/reload notifications from editor drafts without writing to disk. |
 | `cp.entry.{collection}.{id}` | Presence | Tracks active editors and soft-lock indicators on open entries. |
 
-Authorize private and presence channels in `src/routes/channels.rs` checking authenticated CP user permissions before returning `true`. All Reverb upgrades (`/app/{key}`) and `/apps/*` API endpoints are additionally guarded by `ReverbHardeningMiddleware` (`.with_reverb(...)`), enforcing strict RFC 6454 `Origin` checks and per-IP `Throttle::by`.
+Authorize private and presence channels in `src/routes/channels.rs` checking authenticated CP user permissions before returning `true`. All Reverb upgrades (`/app/{key}`) and `/apps/*` API endpoints are additionally guarded by `ReverbHardeningMiddleware` (`.with_reverb(...)`), enforcing strict RFC 6454 `Origin` checks and IPv6 `/64`-bucketed `Throttle::by`.
 
 ## Precognition & CSRF Recovery
 

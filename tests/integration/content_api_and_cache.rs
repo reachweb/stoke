@@ -1875,3 +1875,130 @@ async fn queued_deploy_webhook_retains_trailing_edge_edit_during_in_flight_deliv
     })
     .await;
 }
+
+#[tokio::test]
+async fn deploy_webhook_unique_lock_absorption_returns_none_and_suppresses_phantom_dispatched_events() {
+    let dir = TempDir::new().expect("temp workspace");
+    let endpoints = vec![WebhookEndpoint {
+        id: "vercel-unique".to_owned(),
+        url: "https://hooks.example.com/deploy".to_owned(),
+        secret: "whsec_unique_absorption_secret".to_owned(),
+        events: vec!["entry.published".to_owned()],
+        enabled: true,
+        timeout_ms: Some(3000),
+        max_retries: Some(1),
+        coalesce_seconds: Some(30),
+    }];
+    let dispatcher = WebhookDispatcher::new(endpoints, WebhookDispatcherConfig::default());
+    let dispatched_events: Arc<AsyncMutex<Vec<Vec<String>>>> =
+        Arc::new(AsyncMutex::new(Vec::new()));
+    let dispatched_events_listener = Arc::clone(&dispatched_events);
+
+    let app = app::app::configure_with_root(dir.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("APP_ENV", "testing"),
+            ("APP_KEY", "base64:dGVzdC1zdG9rZS11bmlxdWUtbG9jay1rZXktMzJi"),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("QUEUE_CONNECTION", "database"),
+            ("CACHE_STORE", "database"),
+        ])
+        .with_services(move |services| {
+            services.instance(dispatcher);
+        })
+        .with_events(move |events, _| {
+            let captured = Arc::clone(&dispatched_events_listener);
+            events.listen(move |evt: laravel::event::Event<WebhookDispatched>| {
+                let captured = Arc::clone(&captured);
+                async move {
+                    captured.lock().await.push(evt.delivery_ids.clone());
+                }
+            });
+        })
+        .with_routing(|routing, _| {
+            routing.routes(|route| {
+                route.post("/test/deploy-enqueue", async || -> laravel::Result<String> {
+                    let disp = laravel::resolve::<WebhookDispatcher>().await?;
+                    let res = disp
+                        .enqueue_event("entry.published", json!({ "source": "http-enqueue" }))
+                        .await?;
+                    Ok(res.len().to_string())
+                });
+                route.post("/test/deploy-schedule", async || -> laravel::Result<&'static str> {
+                    let disp = laravel::resolve::<WebhookDispatcher>().await?;
+                    disp.schedule_in_request(
+                        "entry.published",
+                        json!({ "source": "http-schedule" }),
+                    );
+                    Ok("scheduled")
+                });
+            });
+        })
+        .create();
+    app.command("migrate --force").await.assert_successful();
+
+    // 1. First immediate enqueue acquires the `unique_for` lock -> `Some(JobId)` + 1 event.
+    //    Second immediate enqueue hits the existing unique lock (`Ok(None)`) -> `job_id: None`
+    //    and zero phantom `WebhookDispatched` events.
+    app.scope(async || {
+        let disp = laravel::resolve::<WebhookDispatcher>()
+            .await
+            .expect("dispatcher");
+
+        let first = disp
+            .enqueue_event("entry.published", json!({ "seq": 1 }))
+            .await
+            .expect("first deploy enqueue");
+        assert_eq!(first.len(), 1);
+        assert!(first[0].coalesced);
+        assert!(first[0].job_id.is_some(), "first deploy job must acquire lock");
+
+        let second = disp
+            .enqueue_event("entry.published", json!({ "seq": 2 }))
+            .await
+            .expect("second deploy enqueue absorbed by unique lock");
+        assert_eq!(second.len(), 1);
+        assert!(second[0].coalesced);
+        assert!(
+            second[0].job_id.is_none(),
+            "absorbed deploy job must report job_id: None"
+        );
+    })
+    .await;
+
+    {
+        let recorded = dispatched_events.lock().await;
+        assert_eq!(
+            recorded.len(),
+            1,
+            "absorbed immediate deploy dispatch must not emit phantom WebhookDispatched: {recorded:?}"
+        );
+        assert_eq!(recorded[0].len(), 1);
+    }
+
+    // 2. HTTP `enqueue_event` (`on_finish_for`) and `schedule_in_request` (`on_finish_for`)
+    //    while the unique lock is STILL held must both absorb cleanly (`Ok(None)`) with zero
+    //    additional queued jobs and zero phantom `WebhookDispatched` events.
+    app.post("/test/deploy-enqueue").await.assert_ok();
+    app.post("/test/deploy-schedule").await.assert_ok();
+
+    {
+        let recorded = dispatched_events.lock().await;
+        assert_eq!(
+            recorded.len(),
+            1,
+            "absorbed on_finish_for deploy dispatches must not emit phantom WebhookDispatched: {recorded:?}"
+        );
+    }
+
+    app.scope(async || {
+        let count: i64 = laravel::db::query!("SELECT COUNT(*) FROM jobs")
+            .scalar()
+            .await
+            .expect("count jobs")
+            .unwrap_or(0);
+        assert_eq!(count, 1, "only the first unique deploy job should exist in jobs");
+    })
+    .await;
+}

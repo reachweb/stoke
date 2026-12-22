@@ -25,8 +25,8 @@ pub use filters::{
     DefaultMediaUrlResolver, ImageTransformRequest, MediaUrlResolver, ResolvedImageMeta,
 };
 pub use functions::{
-    MAX_BLOCK_RENDER_DEPTH, is_valid_block_handle, is_valid_stoke_block_id,
-    is_valid_stoke_field_path,
+    DefaultTemplateTranslator, MAX_BLOCK_RENDER_DEPTH, TemplateTranslator, is_valid_block_handle,
+    is_valid_stoke_block_id, is_valid_stoke_field_path, replace_translation_placeholders,
 };
 pub use lazy_entry::{LazyCascadeContext, LazyEntry, LazyEntrySummary, LazyRawEntry};
 pub use links::{

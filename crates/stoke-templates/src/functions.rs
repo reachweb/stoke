@@ -10,7 +10,10 @@
 //! - `render_blocks(blocks)` — 4-layer hardened block partial dispatcher (`R2.1 §5.2–5.4`)
 //! - `stoke_field(path, label=none)` — preview-only visual click-to-edit field marker helper
 //! - `stoke_block(block, field=none)` — preview-only visual click-to-edit block marker helper
+//! - `__(text, ...)` — locale-aware translation with `:name` / `:Name` / `:NAME` placeholder substitution
+//! - `trans_choice(count, singular, plural, ...)` — locale-aware pluralization with `:count` and placeholder substitution
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -30,7 +33,8 @@ use stoke_core::store::ContentGraph;
 
 use crate::cascade::{ResolvedNavNode, resolve_nav_node};
 use crate::engine::{
-    RenderScope, visual_edit_markers_enabled, with_optional_render_scope, with_render_scope,
+    RenderScope, current_render_scope_site_locale, visual_edit_markers_enabled,
+    with_optional_render_scope, with_render_scope,
 };
 use crate::filters::{
     ImageTransformRequest, MediaUrlResolver, extract_asset_input, parse_focal_point_value,
@@ -115,12 +119,129 @@ pub fn is_valid_stoke_block_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
+/// Context-free translation hook bridging public MiniJinja `__(...)` and `trans_choice(...)`
+/// functions to an application localization backend (such as `laravel::lang`) without coupling
+/// `stoke-templates` to `laravel-rust`.
+pub trait TemplateTranslator: Send + Sync {
+    /// Translates `text` into `locale` (when provided by an active [`RenderScope`]) or the
+    /// application's current locale, filling `:name` / `:Name` / `:NAME` placeholders.
+    fn translate(&self, locale: Option<&str>, text: &str, args: &[(&str, String)]) -> String;
+
+    /// Selects the singular or plural form for numeric string `count` (e.g. `"1"`, `"3"`, `"1.5"`)
+    /// in `locale` (when provided by an active [`RenderScope`]) or the application's current
+    /// locale, filling `:count` plus any additional `args` placeholders.
+    fn choice(
+        &self,
+        locale: Option<&str>,
+        count: &str,
+        singular: &str,
+        plural: &str,
+        args: &[(&str, String)],
+    ) -> String;
+}
+
+/// Default English passthrough [`TemplateTranslator`] used by standalone [`crate::TemplateEngine`]
+/// instances (unit tests and standalone `stoke mcp` outside an application context).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DefaultTemplateTranslator;
+
+impl TemplateTranslator for DefaultTemplateTranslator {
+    fn translate(&self, _locale: Option<&str>, text: &str, args: &[(&str, String)]) -> String {
+        replace_translation_placeholders(text, args)
+    }
+
+    fn choice(
+        &self,
+        _locale: Option<&str>,
+        count: &str,
+        singular: &str,
+        plural: &str,
+        args: &[(&str, String)],
+    ) -> String {
+        let chosen = if count == "1" { singular } else { plural };
+        let mut all_args = Vec::with_capacity(args.len() + 1);
+        all_args.extend_from_slice(args);
+        all_args.push(("count", count.to_owned()));
+        replace_translation_placeholders(chosen, &all_args)
+    }
+}
+
+/// Fills `:name`, `:Name` (capitalized first letter), and `:NAME` (all uppercase) placeholders in
+/// `template` in a single pass, matching `laravel::lang` placeholder semantics.
+///
+/// Placeholders without a matching entry in `replacements` stay verbatim.
+#[must_use]
+pub fn replace_translation_placeholders(template: &str, replacements: &[(&str, String)]) -> String {
+    if replacements.is_empty() || !template.contains(':') {
+        return template.to_owned();
+    }
+
+    let mut output = String::with_capacity(template.len());
+    let mut rest = template;
+
+    while let Some(start) = rest.find(':') {
+        output.push_str(&rest[..start]);
+        rest = &rest[start + 1..];
+
+        let end = rest
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .unwrap_or(rest.len());
+        let (placeholder, after) = rest.split_at(end);
+        if !placeholder.is_empty()
+            && let Some(value) = resolve_placeholder_value(placeholder, replacements)
+        {
+            output.push_str(&value);
+        } else {
+            output.push(':');
+            output.push_str(placeholder);
+        }
+        rest = after;
+    }
+    output.push_str(rest);
+    output
+}
+
+fn upper_first_char(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        None => String::new(),
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+    }
+}
+
+fn resolve_placeholder_value<'a>(
+    placeholder: &str,
+    replacements: &'a [(&str, String)],
+) -> Option<Cow<'a, str>> {
+    if let Some((_, value)) = replacements.iter().find(|(name, _)| *name == placeholder) {
+        return Some(Cow::Borrowed(value));
+    }
+
+    replacements.iter().find_map(|(name, value)| {
+        if placeholder == upper_first_char(name) {
+            Some(Cow::Owned(upper_first_char(value)))
+        } else if placeholder == name.to_uppercase() {
+            Some(Cow::Owned(value.to_uppercase()))
+        } else {
+            None
+        }
+    })
+}
+
+fn collect_translation_kwargs(values: &Kwargs) -> Result<Vec<(&str, String)>, Error> {
+    values
+        .args()
+        .map(|name| Ok((name, values.get::<Value>(name)?.to_string())))
+        .collect()
+}
+
 /// Registers all Stoke global functions on `env`.
 pub(crate) fn register_functions(
     env: &mut Environment<'static>,
     templates_root: PathBuf,
     strict_missing_blocks: bool,
     media_resolver: Arc<dyn MediaUrlResolver>,
+    translator: Arc<dyn TemplateTranslator>,
 ) {
     env.add_function("collection", fn_collection);
     env.add_function("entry_by_id", fn_entry_by_id);
@@ -129,6 +250,34 @@ pub(crate) fn register_functions(
     env.add_function("global", fn_global);
     env.add_function("stoke_field", fn_stoke_field);
     env.add_function("stoke_block", fn_stoke_block);
+
+    let translate_impl = Arc::clone(&translator);
+    env.add_function("__", move |text: &str, values: Kwargs| -> Result<String, Error> {
+        let replacements = collect_translation_kwargs(&values)?;
+        let locale = current_render_scope_site_locale();
+        Ok(translate_impl.translate(locale.as_deref(), text, &replacements))
+    });
+
+    env.add_function(
+        "trans_choice",
+        move |count: Value, singular: &str, plural: &str, values: Kwargs| -> Result<String, Error> {
+            if !count.is_number() {
+                return Err(Error::new(
+                    ErrorKind::InvalidOperation,
+                    format!("`trans_choice` needs a number to count by, not {}", count.kind()),
+                ));
+            }
+            let replacements = collect_translation_kwargs(&values)?;
+            let locale = current_render_scope_site_locale();
+            Ok(translator.choice(
+                locale.as_deref(),
+                &count.to_string(),
+                singular,
+                plural,
+                &replacements,
+            ))
+        },
+    );
 
     let pic_resolver = Arc::clone(&media_resolver);
     env.add_function("picture", move |state: &State<'_, '_>, asset: Value, kwargs: Kwargs| {
@@ -2678,5 +2827,106 @@ GLOB:{{ g.tagline }}/{{ g.copyright }}
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn translation_helpers_support_passthrough_placeholders_auto_escape_and_custom_translator() {
+        let dir = TempDir::new().unwrap();
+        let tpl_dir = dir.path().join("templates");
+        fs::create_dir_all(&tpl_dir).unwrap();
+        fs::write(
+            tpl_dir.join("i18n.html"),
+            r#"<p>{{ __("Welcome back, :Name (:NAME, :name) — :missing at 10:30", name=user_name) }}</p>
+<p>{{ trans_choice(one, ":count article", ":count articles") }}</p>
+<p>{{ trans_choice(many, ":count article", ":count articles", count="1,204") }}</p>
+<p>{{ trans_choice(zero, ":name wrote :count post", ":name wrote :count posts", name=user_name) }}</p>"#,
+        )
+        .unwrap();
+        fs::write(
+            tpl_dir.join("bad_choice.html"),
+            r#"{{ trans_choice("not-a-number", ":count item", ":count items") }}"#,
+        )
+        .unwrap();
+
+        // 1. Default context-free English passthrough + HTML auto-escaping of placeholder values.
+        let engine = TemplateEngine::new(&tpl_dir).unwrap();
+        let rendered = engine
+            .render_template(
+                "i18n.html",
+                context! { user_name => "<script>ada</script>", one => 1, many => 1204, zero => 0 },
+            )
+            .unwrap();
+        assert!(
+            rendered.contains("&lt;script&gt;ada&lt;&#x2f;script&gt;")
+                && rendered.contains("&lt;SCRIPT&gt;ADA&lt;&#x2f;SCRIPT&gt;")
+                && !rendered.contains("<script>"),
+            "translated output must remain HTML auto-escaped: {rendered}"
+        );
+        assert!(rendered.contains(":missing at 10:30"), "got: {rendered}");
+        assert!(rendered.contains("<p>1 article</p>"), "got: {rendered}");
+        assert!(rendered.contains("<p>1,204 articles</p>"), "got: {rendered}");
+        assert!(rendered.contains("wrote 0 posts</p>"), "got: {rendered}");
+
+        // Non-numeric count fails cleanly.
+        let err = engine.render_template("bad_choice.html", context! {}).unwrap_err();
+        assert!(
+            err.to_string().contains("needs a number"),
+            "expected numeric count error, got: {err}"
+        );
+
+        // 2. Custom `TemplateTranslator` injected via `TemplateEngineConfig::with_translator`
+        //    (verifying both direct render without scope and active `RenderScope` site locale).
+        struct MockLocaleTranslator;
+        impl super::TemplateTranslator for MockLocaleTranslator {
+            fn translate(
+                &self,
+                locale: Option<&str>,
+                text: &str,
+                args: &[(&str, String)],
+            ) -> String {
+                let localized = match (locale, text) {
+                    (Some("fr") | None, "Read more, :Name") => "Lire la suite, :Name",
+                    _ => text,
+                };
+                super::replace_translation_placeholders(localized, args)
+            }
+
+            fn choice(
+                &self,
+                locale: Option<&str>,
+                count: &str,
+                singular: &str,
+                plural: &str,
+                args: &[(&str, String)],
+            ) -> String {
+                let localized = if matches!(locale, Some("fr") | None) && plural == ":count articles" {
+                    if count == "0" || count == "1" {
+                        ":count article"
+                    } else {
+                        ":count articles (FR)"
+                    }
+                } else if count == "1" {
+                    singular
+                } else {
+                    plural
+                };
+                let mut all = args.to_vec();
+                all.push(("count", count.to_owned()));
+                super::replace_translation_placeholders(localized, &all)
+            }
+        }
+
+        fs::write(
+            tpl_dir.join("fr.html"),
+            r#"{{ __("Read more, :Name", name="ada") }} | {{ trans_choice(0, ":count article", ":count articles") }} | {{ trans_choice(3, ":count article", ":count articles") }}"#,
+        )
+        .unwrap();
+        let fr_engine = TemplateEngine::with_config(
+            &tpl_dir,
+            crate::TemplateEngineConfig::default().with_translator(Arc::new(MockLocaleTranslator)),
+        )
+        .unwrap();
+        let fr_out = fr_engine.render_template("fr.html", context! {}).unwrap();
+        assert_eq!(fr_out, "Lire la suite, Ada | 0 article | 3 articles (FR)");
     }
 }

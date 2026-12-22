@@ -281,6 +281,8 @@ APP_ENV=local
 APP_DEBUG=true
 APP_KEY={app_key}
 APP_URL=http://127.0.0.1:8000
+APP_LOCALE=en
+APP_FALLBACK_LOCALE=en
 
 # Operational Database (SQLite default; PostgreSQL supported in production)
 DB_CONNECTION=sqlite

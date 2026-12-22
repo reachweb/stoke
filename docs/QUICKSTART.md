@@ -2,7 +2,7 @@
 
 Go from a fresh install to a validated site, a signed-in Control Panel, a static export, and a local MCP connection for your coding agent.
 
-> **Beta note:** Stoke runs on `laravel-rust v0.4.0` (public beta). Keep `APP_ENV=local` locally and read [`docs/DEPLOYMENT.md`](DEPLOYMENT.md) before going to production.
+> **Beta note:** Stoke runs on `laravel-rust v0.5.0` (public beta). Keep `APP_ENV=local` locally and read [`docs/DEPLOYMENT.md`](DEPLOYMENT.md) before going to production.
 
 ## 1. Install or build Stoke
 
@@ -67,6 +67,8 @@ APP_NAME=Fieldnotes
 APP_ENV=local
 APP_DEBUG=true
 APP_URL=http://127.0.0.1:8000
+APP_LOCALE=en
+APP_FALLBACK_LOCALE=en
 DB_CONNECTION=sqlite
 DB_DATABASE=storage/stoke.sqlite
 SESSION_DRIVER=database

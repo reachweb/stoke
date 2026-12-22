@@ -31,7 +31,8 @@ use crate::http::middleware::require_permission::{
 };
 use crate::models::User;
 
-/// Maximum failed login attempts allowed per `(email, ip)` within [`LOGIN_LOCKOUT_MINUTES`].
+/// Maximum failed login attempts allowed per `(email, ip_network)` (IPv4 exact / IPv6 `/64`)
+/// within [`LOGIN_LOCKOUT_MINUTES`].
 const LOGIN_MAX_ATTEMPTS: u32 = 5;
 
 /// Brute-force lockout window in minutes (matches Paraframe `frame:z4z0csskqi`).
@@ -141,8 +142,9 @@ pub async fn login(
 ) -> laravel::Result<Redirect> {
     let limit = Limit::per(LOGIN_MAX_ATTEMPTS, LOGIN_LOCKOUT_MINUTES.minutes());
     let client_ip = login.request().ip();
+    let client_network = login.request().ip_network();
     let normalized_login = login.email.trim().ascii().to_lowercase();
-    let key = format!("cp:login:{normalized_login}|{client_ip}");
+    let key = format!("cp:login:{normalized_login}|{client_network}");
 
     let quota = match rate_limit::attempt(&key, limit).await? {
         Ok(quota) => quota,
@@ -162,10 +164,11 @@ pub async fn login(
             }
 
             let retry_mins = too_many.retry_after().as_secs().div_ceil(60).max(1);
-            let unit = if retry_mins == 1 { "minute" } else { "minutes" };
             invalid!(
-                password => format!(
-                    "Too many failed sign-in attempts. Try again in {retry_mins} {unit}."
+                password => laravel::lang::choice!(
+                    retry_mins,
+                    "Too many failed sign-in attempts. Try again in :count minute.",
+                    "Too many failed sign-in attempts. Try again in :count minutes.",
                 )
             );
         }
@@ -188,13 +191,17 @@ pub async fn login(
 
         let remaining = quota.remaining();
         let message = if remaining > 0 {
-            let unit = if remaining == 1 { "attempt" } else { "attempts" };
-            format!(
-                "That email and password don't match. {remaining} {unit} left before a {LOGIN_LOCKOUT_MINUTES}-minute lockout."
+            laravel::lang::choice!(
+                remaining,
+                "That email and password don't match. :count attempt left before a :minutes-minute lockout.",
+                "That email and password don't match. :count attempts left before a :minutes-minute lockout.",
+                minutes = LOGIN_LOCKOUT_MINUTES,
             )
         } else {
-            format!(
-                "That email and password don't match. Sign-in is locked for {LOGIN_LOCKOUT_MINUTES} minutes."
+            laravel::lang::choice!(
+                LOGIN_LOCKOUT_MINUTES,
+                "That email and password don't match. Sign-in is locked for :count minute.",
+                "That email and password don't match. Sign-in is locked for :count minutes.",
             )
         };
         invalid!(password => message);

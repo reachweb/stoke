@@ -1,6 +1,6 @@
 # Deployment Guide
 
-> **Framework status:** Stoke runs on `laravel-rust` `v0.4.0` (public beta). Run `cargo test --workspace` and test upgrades on staging before rolling out.
+> **Framework status:** Stoke runs on `laravel-rust` `v0.5.0` (public beta). Run `cargo test --workspace` and test upgrades on staging before rolling out.
 
 Stoke ships as a single Rust binary (`stoke`) with the Control Panel (`public/vendor/stoke-cp/`) and root Inertia shell embedded at build time. You can override `public/vendor/stoke-cp/` or `resources/views/app.html` on disk if needed; `public/build/` and `public/hot` belong to your public site. Because content lives in Markdown/YAML files and operational state lives in SQLite or PostgreSQL, you can deploy Stoke four ways:
 
@@ -19,6 +19,7 @@ Never commit `.env` or bake secrets into container images. Outside `APP_ENV=loca
 | `APP_DEBUG` | Yes | Set to `false`. |
 | `APP_URL` | Yes | Public canonical origin (e.g. `https://cms.example.com`). Used for canonicals, cookies, and MCP `Host`/`Origin` allowlists. |
 | `APP_KEY` | Yes | Encryption and session key (`stoke key:generate`). |
+| `APP_LOCALE` / `APP_FALLBACK_LOCALE` | Optional | Default application locale and fallback locale (default `en`) used by `laravel::lang`, `stoke lang:publish <locale>`, and public template `__(...)` / `trans_choice(...)` helpers. |
 | `STOKE_MEDIA_SIGNING_KEY` | Recommended | Dedicated HMAC-SHA256 key for `/img/custom/*` signed image URLs. Falls back to `APP_KEY` if unset; keeping it separate lets you rotate it without invalidating sessions. |
 | `DB_CONNECTION` | Yes | `sqlite` (default single-node) or `pgsql` (multi-node). |
 | `DB_DATABASE` / `DATABASE_URL` | Yes | Path to SQLite file (e.g. `/var/lib/stoke/storage/stoke.sqlite`) or Postgres connection URI. |
@@ -38,12 +39,13 @@ Never commit `.env` or bake secrets into container images. Outside `APP_ENV=loca
 | `STOKE_MCP_RATE_LIMIT_RPM` | Optional | Default per-token requests-per-minute limit (default `120`). |
 | `SERVER_IDLE_TIMEOUT` | Optional | HTTP keep-alive idle timeout in seconds (`laravel-rust v0.3+` defaults to `75`). Keep reverse-proxy upstream keep-alive shorter (e.g. `60s`) so proxies close pooled connections before Stoke does; active requests, `/mcp` SSE streams, and WebSockets are unaffected. |
 
-> **Upgrade notes (`laravel-rust v0.1.5` -> `v0.4.0`):**
+> **Upgrade notes (`laravel-rust v0.1.5` -> `v0.5.0`):**
 > - Run `stoke migrate --force` on deploy to apply `2026_12_20_000011_add_jobs_queue_id_index` (`jobs(queue, id)`) and `2026_12_20_000012_create_webhook_deliveries` (`webhook_deliveries`).
-> - Outgoing webhooks run on the `webhooks` queue (`DeliverWebhookJob` / `DeliverDeployWebhookJob`), while durable workflows run on `default`. Update workers to `stoke queue:work --queue=default,workflows,webhooks` so webhooks drain alongside workflows and any in-flight `v0.2.0` `workflows`-queue jobs finish.
+> - Outgoing webhooks run on the `webhooks` queue (`DeliverWebhookJob` / `DeliverDeployWebhookJob`), while durable workflows run on `default`. Update workers to `stoke queue:work --queue=default,workflows,webhooks` so webhooks drain alongside workflows and any in-flight `v0.2.0` `workflows`-queue jobs finish. In `v0.5.0`, `unique_for` deploy-hook absorption returns `Ok(None)` and suppresses phantom `WebhookDispatched` events.
 > - `ReverbHardeningMiddleware` ignores Reverb's `*` default on `REVERB_APP_ALLOWED_ORIGINS` and validates browser upgrade `Origin` against `sites[].url`, `APP_URL`, `STOKE_REVERB_ALLOWED_ORIGINS`, and non-wildcard `REVERB_APP_ALLOWED_ORIGINS`. Make sure Reverb containers/units can read `config/stoke.yaml` and the shared cache store (`storage/stoke.sqlite`, Postgres, or Redis).
-> - Behind Caddy or Nginx, set `STOKE_TRUSTED_PROXIES=127.0.0.1` (or your proxy CIDR) so per-IP rate limits (`cp:login`, Reverb upgrades) and `Redirect::back()` HTTPS checks see the real client IP and scheme.
-> - `laravel-rust v0.4.0` checks an `expires` timestamp on remember-me cookies; pre-`v0.4.0` remember-me cookies require a one-time re-login once the current session expires.
+> - Behind Caddy or Nginx, set `STOKE_TRUSTED_PROXIES=127.0.0.1` (or your proxy CIDR) so per-IP rate limits (`cp:login`, Reverb upgrades — both bucketed by IPv6 `/64` in `v0.5.0`) and `Redirect::back()` HTTPS checks see the real client IP and scheme.
+> - `laravel-rust v0.5.0` enables `laravel::lang` (`APP_LOCALE` / `APP_FALLBACK_LOCALE`, `stoke lang:publish <locale>`, multi-site `__(...)` / `trans_choice(...)`) and compiles the `ai` feature lazily (zero AI keys required at boot).
+> - `laravel-rust v0.4.0+` checks an `expires` timestamp on remember-me cookies; pre-`v0.4.0` remember-me cookies require a one-time re-login once the current session expires.
 > - Unattended production runs of `stoke queue:clear` now prompt for confirmation unless you pass `--force`.
 
 ## 2. Single-binary VPS deployment (`systemd` + reverse proxy)

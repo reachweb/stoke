@@ -199,13 +199,14 @@ pub(crate) fn normalized_lock_id(path: &std::path::Path) -> String {
 
 /// Returns `true` when CLI arguments explicitly invoke help/version output or an offline Stoke
 /// command that does not serve HTTP requests (`init`, `validate`, `build`, `mcp`, `skills:sync`,
-/// `key:generate`, `route:list`, `help`, `list`).
+/// `key:generate`, `lang:publish`, `route:list`, `help`, `list`).
 ///
 /// Used by `StokeCoreProvider::boot` so release binaries (`APP_ENV=production` by default when no
-/// `.env` exists yet) can run `stoke --help`, `stoke init`, `stoke key:generate`, `stoke route:list`,
-/// `stoke validate`, `stoke build --static`, `stoke mcp`, and `stoke skills:sync` cleanly before an
-/// `APP_KEY` is configured, while `stoke serve`, `stoke reverb:start`, `stoke queue:work`, and
-/// test/HTTP runtimes remain strictly fail-closed.
+/// `.env` exists yet) can run `stoke --help`, `stoke init`, `stoke key:generate`,
+/// `stoke lang:publish`, `stoke route:list`, `stoke validate`, `stoke build --static`,
+/// `stoke mcp`, and `stoke skills:sync` cleanly before an `APP_KEY` is configured, while
+/// `stoke serve`, `stoke reverb:start`, `stoke queue:work`, and test/HTTP runtimes remain strictly
+/// fail-closed.
 #[must_use]
 pub fn is_keyless_cli_invocation<I, T>(args: I) -> bool
 where
@@ -255,6 +256,7 @@ where
             | "skills:sync"
             | "stoke:skills:sync"
             | "key:generate"
+            | "lang:publish"
             | "route:list"
     )
 }
@@ -318,6 +320,7 @@ mod tests {
         assert!(is_keyless_cli_invocation(["stoke", "mcp", "--draft-only"]));
         assert!(is_keyless_cli_invocation(["stoke", "skills:sync", "--check"]));
         assert!(is_keyless_cli_invocation(["stoke", "key:generate"]));
+        assert!(is_keyless_cli_invocation(["stoke", "lang:publish", "es"]));
         assert!(is_keyless_cli_invocation(["stoke", "route:list"]));
 
         // Runtime servers and bare invocations (including integration test binaries) must stay fail-closed.

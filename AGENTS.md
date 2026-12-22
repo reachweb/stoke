@@ -7,14 +7,14 @@
 Before starting a task, read only what applies to your scope:
 
 1. **Roadmap & Task Specs:** `CMS_IMPLEMENTATION_PLAN.md` — authoritative task list, file targets, dependencies, and verification commands.
-2. **Framework Contracts:** `docs/LARAVEL_RUST_COMPAT.md` — verified `laravel-rust v0.4.0` behaviors and mandatory `src/compat/` adapters.
+2. **Framework Contracts:** `docs/LARAVEL_RUST_COMPAT.md` — verified `laravel-rust v0.5.0` behaviors and mandatory `src/compat/` adapters.
 3. **Phase Research Specs:** Read the relevant `docs/research/R*.md` file before implementing any dependent `T*` task (e.g., `docs/research/R3.1_rmcp_and_agent_skills_spec.md` for all Phase 3 tasks).
 
 Never skip a prerequisite `R*` research spike, and never check off a task in `CMS_IMPLEMENTATION_PLAN.md` (or update the Progress Dashboard) until its verification command and workspace checks pass.
 
 ## 2. Workspace Layout
 
-- **Toolchain:** Rust Edition `2024` (`rust-version = "1.99"`), `laravel-rust v0.4.0`, React 19 + TypeScript + Tailwind CSS v4 + Vite 8 + Inertia v3.
+- **Toolchain:** Rust Edition `2024` (`rust-version = "1.99"`), `laravel-rust v0.5.0`, React 19 + TypeScript + Tailwind CSS v4 + Vite 8 + Inertia v3.
 - `src/` — Host binary (`stoke`, lib `app`): `compat/`, `console/`, `http/{handlers,middleware}`, `models/`, `routes/`, `services/`, `state.rs`.
 - `crates/stoke-core/` — Flat-file domain types, YAML Blueprints/Fieldsets/Blocks, validator, Draft 2020-12 JSON Schema compiler, `SafePath`, atomic writer, `ContentStore` (`ArcSwap<ContentGraph>`), filesystem watcher, `EntryQuery`, `Augmenter`, SQLite FTS5 `SearchIndex`.
 - `crates/stoke-templates/` — Multi-site URI router, Data Cascade, CMS-owned MiniJinja engine (`LazyEntry`), filters/functions, `ProjectValidator`, `html5ever` `LinkChecker`.
@@ -31,9 +31,11 @@ Never skip a prerequisite `R*` research spike, and never check off a task in `CM
 - **Safe YAML 1.2 only:** Use `serde-saphyr` exclusively (never `serde_yaml` or `serde_yaml_ng`). Enforce depth/alias/budget safety.
 - **Deterministic atomic I/O:** Preserve `IndexMap` key order (system keys first, Blueprint field order) and write exclusively through `SafePath` + atomic temp-file/`fsync`/`rename`. Round-tripping unchanged content must produce a zero-byte Git diff.
 
-### `laravel-rust v0.4.0` Boundaries
+### `laravel-rust v0.5.0` Boundaries
 - **Use `src/compat/` adapters:** Route Inertia errors/live props through `src/compat/inertia.rs`, workflows and `chrono::DateTime<Utc>` <-> `jiff` (`laravel::time::Timestamp`) conversions through `src/compat/workflow.rs`, and storage through `src/compat/storage.rs` (`StokeDisk` / `LocalFsDisk`).
-- **Keep domain crates context-free:** `crates/stoke-*` must never require a booted `laravel::context::Context` so `stoke mcp` (`stdio`) and crate unit tests run standalone without the web app.
+- **Keep domain crates context-free:** `crates/stoke-*` must never require a booted `laravel::context::Context` so `stoke mcp` (`stdio`) and crate unit tests run standalone without the web app. Bridge `laravel::lang` (via `TemplateTranslator` in `src/state.rs`) and `laravel::ai` strictly inside `src/`.
+- **Transaction & queue invariants:** Wrap non-unique state-bearing SQL inserts (`editorial_reviews`, `revisions`, etc.) in `db::transaction(...)` so `v0.5.0`'s automatic lost-connection retry cannot duplicate rows. Handle `Option<JobId>` returns from `queue::dispatch` (`Ok(None)` means a `unique_for` lock absorbed the dispatch).
+- **IPv6 `/64` rate limiting:** Key IP-based rate limiters on `request.ip_network()` (or `crate::http::net::ip_rate_limit_bucket` where a raw `IpAddr` is bucketed), while keeping exact `request.ip()` in security audit logs.
 - **Routing rules:** Use `{*path}` for catch-all wildcards; path params must terminate their segment; `Router` has no `nest_service` (mount Streamable HTTP `/mcp` via `routing.routes(...)` + `route.on(&[Method::GET, Method::POST, Method::DELETE], "/mcp", ...)`); keep `.fallback(public::resolve)` (`GET`/`HEAD`-only in `v0.3+`, preserving `public/` `ServeDir`).
 - **Zero-JS Public vs. CP isolation:** Keep public delivery, SEO, `/img/*`, public Content API, and `/mcp` inside stateless `routing.routes(...)` (zero session/CSRF/Inertia overhead). Scope Inertia middleware strictly to `/cp` inside `routing.web(...)`. Never name an Inertia prop `head`. CSRF mismatches return `403` + `X-CSRF-Error: token-mismatch` (with `303` redirect-back + flash for `X-Inertia: true` CP visits).
 
