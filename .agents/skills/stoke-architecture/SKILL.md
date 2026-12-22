@@ -171,7 +171,7 @@ Prefer MCP tools over manual file edits so schema validation, atomic writes, gra
     }
   }
   ```
-- **Scopes:** `mcp:read`, `mcp:schema`, `mcp:write`, `mcp:publish`. When `draft_only_policy: true` or `mcp:publish` is missing, `upsert_entry` downgrades `published` writes to `in_review`, returns `policy_downgraded_to_draft: true`, and logs an `editorial_reviews` record.
+- **Scopes:** `mcp:read`, `mcp:schema`, `mcp:write`, `mcp:publish`. When `draft_only_policy: true` or `mcp:publish` is missing, `upsert_entry` downgrades `published` and `scheduled` writes to `in_review`, returns `policy_downgraded_to_draft: true`, and logs an `editorial_reviews` record.
 
 ### Complete Tool & Resource Index
 

@@ -3,7 +3,7 @@
 //! - `create_collection` (`mcp:schema`)
 //! - `create_blueprint` (`mcp:schema`)
 //! - `upsert_entry` (`mcp:write` + `mcp:publish` / draft-only downgrade + `EditorialReviewSink`)
-//! - `delete_entry` (`mcp:write`, backlink guard, draft-only guard on published entries)
+//! - `delete_entry` (`mcp:write`, backlink guard, draft-only guard on published and scheduled entries)
 //! - `upsert_global` (`mcp:write` + publish guard)
 //! - `upsert_navigation` (`mcp:write` + publish guard + reference validation)
 
@@ -18,13 +18,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use stoke_core::fs::SafePath;
 use stoke_core::models::{
-    CollectionConfig, CollectionTree, GlobalSet, NavNode, NavTree, SortDirection,
+    CollectionConfig, CollectionTree, Entry, GlobalSet, NavNode, NavTree, SortDirection,
 };
 use stoke_core::schema::{
     Blueprint, BlueprintFieldEntry, BlueprintSection, CoercionOptions, EntryStatus, FieldDefinition,
     FieldType, FieldValue, Fieldset, SectionPlacement, compile_blueprint_to_json_schema,
 };
-use stoke_core::store::{ContentGraph, UpsertEntryInput};
+use stoke_core::store::{ContentGraph, MAX_LINEAGE_HOPS, UpsertEntryInput};
 use stoke_templates::validate_template_name;
 
 use crate::auth::{EditorialReviewRequest, McpScope};
@@ -161,7 +161,7 @@ pub struct UpsertEntryParams {
     pub origin_id: Option<String>,
     /// URL slug (`^[a-z0-9]+(?:-[a-z0-9]+)*$`).
     pub slug: String,
-    /// Lifecycle status (default: `"draft"`). Automatically downgraded to `"in_review"` when draft-only policy applies or caller lacks `mcp:publish`.
+    /// Lifecycle status (default: `"draft"`). `"published"` and `"scheduled"` become `"in_review"` under draft-only policy or without `mcp:publish`.
     #[serde(default)]
     pub status: UpsertEntryStatusParam,
     /// Optional publication timestamp (RFC 3339).
@@ -707,28 +707,21 @@ impl StokeMcpServer {
                     .or_else(|| col_cfg.default_blueprint.clone())
                     .unwrap_or_else(|| format!("collections/{collection}/{collection}"));
 
-                // Guard live published entries against silent unpublishing or in-place mutation
-                // by callers operating under draft-only policy or lacking `mcp:publish`.
-                if let Some(existing) = existing_entry
-                    && existing.status == EntryStatus::Published
-                    && !caller.can_publish(&self.policy())
-                {
-                    return Err(McpToolError::draft_policy_enforced(format!(
-                        "Cannot modify or unpublish live published entry '{}' ({}/{}) while draft-only policy is active or caller lacks 'mcp:publish' scope.",
-                        existing.id, collection, slug
-                    )));
+                // Callers operating under draft-only policy or lacking `mcp:publish` can't change
+                // what is live or will go live on schedule.
+                let can_publish = caller.can_publish(&self.policy());
+                if !can_publish && let Some(id) = resolved_id.as_deref() {
+                    require_unpublished(&graph, id, "change")?;
                 }
 
                 let requested_status: EntryStatus = params.status.into();
                 let mut warnings: Vec<String> = Vec::new();
                 let (effective_status, policy_downgraded_to_draft) =
-                    if requested_status == EntryStatus::Published
-                        && !caller.can_publish(&self.policy())
-                    {
-                        warnings.push(
-                            "Requested status 'published' was downgraded to 'in_review' because draft-only policy is active or caller lacks 'mcp:publish' scope."
-                                .to_owned(),
-                        );
+                    if is_or_goes_live(requested_status) && !can_publish {
+                        // `scheduled` counts too: it would revive a schedule left on this entry.
+                        warnings.push(format!(
+                            "Requested status '{requested_status}' was downgraded to 'in_review' because draft-only policy is active or caller lacks 'mcp:publish' scope."
+                        ));
                         (EntryStatus::InReview, true)
                     } else {
                         (requested_status, false)
@@ -766,7 +759,11 @@ impl StokeMcpServer {
                     updated_by: Some(caller.actor_id.clone()),
                     data,
                     body_markdown: params.body_markdown.clone(),
-                    expected_etag: params.expected_etag.clone(),
+                    // Pin the version checked above, in case someone schedules it in the meantime.
+                    expected_etag: params
+                        .expected_etag
+                        .clone()
+                        .or_else(|| before_hash.clone().filter(|_| !can_publish)),
                     coercion_options: CoercionOptions {
                         generate_missing_block_ids: true,
                         parse_markdown_aesop: true,
@@ -793,7 +790,7 @@ impl StokeMcpServer {
                 if policy_downgraded_to_draft {
                     let notes = params.commit_message.clone().unwrap_or_else(|| {
                         format!(
-                            "Auto-downgraded from 'published' to 'in_review' by MCP draft policy (actor: {}).",
+                            "Auto-downgraded from '{requested_status}' to 'in_review' by MCP draft policy (actor: {}).",
                             caller.actor_id
                         )
                     });
@@ -869,7 +866,7 @@ impl StokeMcpServer {
 
     #[tool(
         name = "delete_entry",
-        description = "Safely delete an entry; blocks by default if referenced by other entries or navigations unless force is true, and blocks deleting published entries under draft-only policy.",
+        description = "Safely delete an entry; blocks by default if referenced by other entries or navigations unless force is true, and blocks deleting published or scheduled entries under draft-only policy.",
         annotations(
             title = "Delete Entry",
             read_only_hint = false,
@@ -898,10 +895,9 @@ impl StokeMcpServer {
                     .entry(id)
                     .ok_or_else(|| McpToolError::not_found(format!("Entry '{id}' was not found.")))?;
 
-                if entry.status == EntryStatus::Published && !caller.can_publish(&self.policy()) {
-                    return Err(McpToolError::draft_policy_enforced(format!(
-                        "Cannot delete published entry '{id}' while draft-only policy is active or caller lacks 'mcp:publish' scope."
-                    )));
+                let can_publish = caller.can_publish(&self.policy());
+                if !can_publish {
+                    require_unpublished(&graph, id, "delete")?;
                 }
 
                 let backlinks = collect_entry_backlinks(&graph, id);
@@ -927,9 +923,13 @@ impl StokeMcpServer {
                 }
 
                 let before_hash = Some(entry.content_hash.clone());
+                // Pin the version checked above, in case someone schedules it in the meantime.
+                let expected_etag = params
+                    .expected_etag
+                    .or_else(|| before_hash.clone().filter(|_| !can_publish));
                 let deleted = self
                     .content_store()
-                    .delete_entry(id, params.expected_etag.as_deref())
+                    .delete_entry(id, expected_etag.as_deref())
                     .await
                     .map_err(|err| map_store_error(err, None))?;
 
@@ -1166,6 +1166,67 @@ impl StokeMcpServer {
 // =============================================================================
 // Helpers
 // =============================================================================
+
+/// Statuses that put an entry on the site, now or at its scheduled time.
+const fn is_or_goes_live(status: EntryStatus) -> bool {
+    matches!(status, EntryStatus::Published | EntryStatus::Scheduled)
+}
+
+/// Refuses to `action` an entry that is published or scheduled, or that such an entry inherits from.
+///
+/// A schedule publishes whatever the entry holds at that time, and translations read the fields they
+/// leave out from their origin, so either would put the caller's text live without anyone's approval.
+fn require_unpublished(
+    graph: &ContentGraph,
+    entry_id: &str,
+    action: &str,
+) -> Result<(), McpToolError> {
+    let (affected, reason) = if let Some(entry) = graph.entry(entry_id)
+        && is_or_goes_live(entry.status)
+    {
+        (entry, "it")
+    } else if let Some(translation) = graph
+        .entries_by_id
+        .values()
+        .filter(|entry| is_or_goes_live(entry.status) && inherits_from(graph, entry, entry_id))
+        .min_by(|a, b| a.id.cmp(&b.id))
+    {
+        (translation, "a translation that inherits from it")
+    } else {
+        return Ok(());
+    };
+
+    let state = if affected.status == EntryStatus::Scheduled {
+        "scheduled to be published"
+    } else {
+        "published"
+    };
+    Err(McpToolError::draft_policy_enforced(format!(
+        "Cannot {action} entry '{entry_id}': {reason} is {state}, and draft-only policy is active or caller lacks 'mcp:publish' scope. Nothing was changed."
+    ))
+    .with_details(vec![McpErrorDetail {
+        field_path: "status".to_owned(),
+        rule: "publish_required".to_owned(),
+        expected: "An entry that isn't published or scheduled".to_owned(),
+        actual: format!("{} is {state}", affected.id),
+        fix_hint: format!(
+            "Ask someone who can publish to make this change or to move '{}' back to draft first. To propose new text, save it as a draft under another slug.",
+            affected.id
+        ),
+    }]))
+}
+
+fn inherits_from(graph: &ContentGraph, entry: &Entry, ancestor_id: &str) -> bool {
+    let mut origin = entry.origin_id.as_deref();
+    for _ in 0..MAX_LINEAGE_HOPS {
+        match origin {
+            Some(id) if id == ancestor_id => return true,
+            Some(id) => origin = graph.entry(id).and_then(|parent| parent.origin_id.as_deref()),
+            None => return false,
+        }
+    }
+    false
+}
 
 fn normalize_template_path_hint(raw: &str) -> String {
     let trimmed = raw.trim().trim_start_matches('/');
@@ -1528,7 +1589,9 @@ mod tests {
         BLUEPRINT_VALIDATION_FAILED, BROKEN_REFERENCE, CONFLICT_ETAG_MISMATCH,
         DRAFT_POLICY_ENFORCED, PATH_TRAVERSAL_BLOCKED, UNAUTHORIZED_SCOPE,
     };
-    use crate::tools::test_support::{build_rich_fixture, call_tool_via_mcp};
+    use crate::tools::test_support::{
+        FixtureWorkspace, build_rich_fixture, call_tool_via_mcp, write_fixture_file,
+    };
 
     #[tokio::test]
     async fn create_collection_and_create_blueprint_persist_and_reload_store() {
@@ -2048,5 +2111,175 @@ mod tests {
         .await;
         assert!(is_err);
         assert_eq!(denied["error"]["code"], UNAUTHORIZED_SCOPE);
+    }
+
+    /// The rich fixture with a scheduled article and, on a second site, translations of a draft and
+    /// of the scheduled article.
+    async fn scheduled_fixture(
+        policy: McpPolicy,
+        translation_status: &str,
+    ) -> FixtureWorkspace {
+        let fx = build_rich_fixture(policy).await;
+        let write = |rel: &str, text: &str| write_fixture_file(fx.dir.path(), rel, text);
+        let config = std::fs::read_to_string(fx.dir.path().join("config/stoke.yaml")).unwrap();
+        write(
+            "config/stoke.yaml",
+            &config.replace(
+                "    default: true\n",
+                "    default: true\n  - handle: fr\n    name: French\n    locale: fr\n    url_prefix: /fr\n    url: https://example.com\n",
+            ),
+        );
+        write(
+            "content/collections/articles/launch.md",
+            "---\nid: art_launch\nblueprint: collections/articles/article\nslug: launch\nstatus: scheduled\npublished_at: 2099-01-01T10:00:00Z\ntitle: Launch\nsummary: Approved\n---\n\nLaunch day.\n",
+        );
+        write(
+            "content/collections/articles/fr/feuille.md",
+            &format!(
+                "---\nid: art_fr\nblueprint: collections/articles/article\nslug: feuille\nstatus: {translation_status}\norigin_id: art_draft\ntitle: Feuille de route\n---\n"
+            ),
+        );
+        fx.server.content_store().reload_full().await.expect("reload fixture");
+        fx
+    }
+
+    fn article_files(fx: &FixtureWorkspace) -> Vec<String> {
+        ["launch.md", "draft-roadmap.md", "fr/feuille.md"]
+            .iter()
+            .map(|name| {
+                let path = fx.dir.path().join("content/collections/articles").join(name);
+                std::fs::read_to_string(path).expect("read article")
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn callers_without_publish_rights_cannot_change_scheduled_entries() {
+        let draft_only = McpPolicy {
+            read_only: false,
+            draft_only_policy: true,
+        };
+        let writer = McpCallerContext::from_token(
+            7,
+            None,
+            "mcp_token:7",
+            vec!["mcp:read".to_owned(), "mcp:write".to_owned()],
+            false,
+        );
+        for (policy, caller, translation) in [
+            (draft_only, None, "scheduled"),
+            (McpPolicy::default(), Some(writer), "scheduled"),
+            (draft_only, None, "published"),
+        ] {
+            let fx = scheduled_fixture(policy, translation).await;
+            let server = match caller {
+                Some(caller) => fx.server.clone().with_default_caller(caller),
+                None => fx.server.clone(),
+            };
+            let before = article_files(&fx);
+            let edit = json!({
+                "collection": "articles", "slug": "launch", "status": "scheduled",
+                "data": { "title": "Hijacked" }
+            });
+            let with = |key: &str, value: &str| {
+                let mut args = edit.clone();
+                args[key] = json!(value);
+                args
+            };
+            let mut renamed = with("id", "art_launch");
+            renamed["slug"] = json!("moved");
+            // `art_fr` is live or scheduled and reads its missing fields from the draft `art_draft`.
+            let origin = json!({
+                "id": "art_draft", "collection": "articles", "slug": "draft-roadmap",
+                "data": { "title": "Draft Roadmap", "summary": "Hijacked" }
+            });
+            for (tool, args) in [
+                ("upsert_entry", edit.clone()),
+                ("upsert_entry", with("id", "art_launch")),
+                ("upsert_entry", with("status", "draft")),
+                ("upsert_entry", with("origin_id", "art_hello")),
+                ("upsert_entry", renamed),
+                ("upsert_entry", origin),
+                ("delete_entry", json!({ "id": "art_launch", "force": true })),
+                ("delete_entry", json!({ "id": "art_draft", "force": true })),
+            ] {
+                let (is_err, resp) = call_tool_via_mcp(server.clone(), tool, args.clone()).await;
+                assert!(is_err, "{tool} {args} went through: {resp}");
+                assert_eq!(resp["error"]["code"], DRAFT_POLICY_ENFORCED, "{resp}");
+                let hint = resp["error"]["details"][0]["fix_hint"].as_str().unwrap();
+                assert!(hint.contains("back to draft"), "{resp}");
+            }
+            assert_eq!(article_files(&fx), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn publish_rights_and_plain_drafts_are_unaffected_by_the_schedule_guard() {
+        // With publish rights, scheduled entries and origins of scheduled translations stay editable.
+        let fx = scheduled_fixture(McpPolicy::default(), "scheduled").await;
+        for (id, slug, status) in [
+            ("art_launch", "launch", "scheduled"),
+            ("art_draft", "draft-roadmap", "draft"),
+        ] {
+            let args = json!({
+                "id": id, "collection": "articles", "slug": slug, "status": status,
+                "data": { "title": "Edited" }
+            });
+            let (is_err, resp) = call_tool_via_mcp(fx.server.clone(), "upsert_entry", args).await;
+            assert!(!is_err, "unexpected error: {resp}");
+            let args = json!({ "id": id, "force": true });
+            let (is_err, resp) = call_tool_via_mcp(fx.server.clone(), "delete_entry", args).await;
+            assert!(!is_err, "unexpected error: {resp}");
+        }
+
+        // Without them, a draft whose translation is a draft too can still be edited and deleted.
+        let policy = McpPolicy {
+            read_only: false,
+            draft_only_policy: true,
+        };
+        let fx = scheduled_fixture(policy, "draft").await;
+        let args = json!({
+            "id": "art_draft", "collection": "articles", "slug": "draft-roadmap",
+            "data": { "title": "Edited" }
+        });
+        let (is_err, resp) = call_tool_via_mcp(fx.server.clone(), "upsert_entry", args).await;
+        assert!(!is_err, "unexpected error: {resp}");
+        let args = json!({ "id": "art_draft", "force": true });
+        let (is_err, resp) = call_tool_via_mcp(fx.server.clone(), "delete_entry", args).await;
+        assert!(!is_err, "unexpected error: {resp}");
+    }
+
+    #[tokio::test]
+    async fn scheduled_requests_without_publish_rights_go_to_review() {
+        let policy = McpPolicy {
+            read_only: false,
+            draft_only_policy: true,
+        };
+        let fx = scheduled_fixture(policy, "draft").await;
+        for (n, slug) in ["brand-new", "draft-roadmap"].into_iter().enumerate() {
+            let args = json!({
+                "collection": "articles", "slug": slug, "status": "scheduled",
+                "published_at": "2099-01-01T10:00:00Z", "data": { "title": "Agent text" }
+            });
+            let (is_err, resp) = call_tool_via_mcp(fx.server.clone(), "upsert_entry", args).await;
+            assert!(!is_err, "unexpected error: {resp}");
+            assert_eq!(resp["status"], "in_review");
+            assert_eq!(resp["policy_downgraded_to_draft"], true);
+            assert!(resp["warnings"][0].as_str().unwrap().contains("'scheduled'"), "{resp}");
+            let reviews = fx.review_sink.snapshot();
+            assert_eq!(reviews.len(), n + 1);
+            assert_eq!(reviews[n].entry_id, resp["id"].as_str().unwrap());
+            assert!(reviews[n].notes.as_deref().unwrap().contains("'scheduled'"));
+        }
+
+        let fx = scheduled_fixture(McpPolicy::default(), "draft").await;
+        let args = json!({
+            "collection": "articles", "slug": "brand-new", "status": "scheduled",
+            "published_at": "2099-01-01T10:00:00Z", "data": { "title": "Planned" }
+        });
+        let (is_err, resp) = call_tool_via_mcp(fx.server.clone(), "upsert_entry", args).await;
+        assert!(!is_err, "unexpected error: {resp}");
+        assert_eq!(resp["status"], "scheduled");
+        assert_eq!(resp["policy_downgraded_to_draft"], false);
     }
 }

@@ -1850,3 +1850,11 @@ Every task below is scoped for a single focused coding-agent or engineer session
     3. Build the seven designed screens and the rail submenu.
     4. Add six MCP tools: `query_terms`, `get_term`, `create_taxonomy`, `delete_taxonomy`, `upsert_term`, `delete_term`.
   - **Verification:** `cargo test --test cp_taxonomies`, `cargo test -p stoke-core store::`, `cargo test -p stoke-mcp`, `npm run test:coverage` and `npx playwright test e2e/taxonomies.spec.ts` pass, along with the workspace quality gate.
+
+- [x] **V2.3 — Protect Scheduled Entries from MCP Callers Without Publish Rights**
+  - **Depends on:** T3.3, T5.4
+  - **Files:** `crates/stoke-mcp/src/tools/authoring.rs`, `tests/integration/workflows_editorial.rs`, `docs/MCP_GUIDE.md`, `.agents/skills/`
+  - **Steps:**
+    1. Refuse `upsert_entry` and `delete_entry` on scheduled entries when the caller can't publish, as for published entries. Otherwise the scheduler publishes content nobody with publish rights approved. The same goes for entries that a published or scheduled translation inherits from.
+    2. Downgrade status `scheduled` to `in_review` for these callers, as for `published`, so they can't revive a schedule left on an entry.
+  - **Verification:** `cargo test -p stoke-mcp` covers the refusal under draft-only policy and without `mcp:publish`, and that callers with publish rights are unaffected.

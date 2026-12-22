@@ -53,7 +53,7 @@ stoke token:create \
 | `mcp:read` | All 6 introspection tools, `query_terms`, `get_term`, all 3 verification tools, and all 6 `stoke://` resources |
 | `mcp:schema` | `create_collection`, `create_taxonomy`, `delete_taxonomy`, `create_blueprint`, `scaffold_template` |
 | `mcp:write` | `upsert_entry`, `delete_entry`, `upsert_term`, `delete_term`, `upsert_global`, `upsert_navigation` |
-| `mcp:publish` | Publishing entries directly to `status: published`, changing or deleting published entries, and changes that are live at once: globals, navigations, terms, and deleting a taxonomy |
+| `mcp:publish` | Publishing entries directly to `status: published`, changing or deleting published and scheduled entries, and changes that are live at once: globals, navigations, terms, and deleting a taxonomy |
 
 Wildcard `mcp:*` or `*` can be granted for trusted automation tokens.
 
@@ -61,8 +61,8 @@ Wildcard `mcp:*` or `*` can be granted for trusted automation tokens.
 
 Turn on draft-only mode globally (`mcp.draft_only_policy: true` in `config/stoke.yaml`, `STOKE_MCP_DRAFT_ONLY=true`, or the switch in `/cp/settings/tokens`), per token (`--draft-only`), or per session (`stoke mcp --draft-only`):
 
-- `upsert_entry` calls with `status: "published"` downgrade to `in_review`, return `"policy_downgraded_to_draft": true`, and create an `editorial_reviews` record.
-- `delete_entry` rejects deleting published entries (`DRAFT_POLICY_ENFORCED`).
+- `upsert_entry` calls with `status: "published"` or `"scheduled"` downgrade to `in_review`, return `"policy_downgraded_to_draft": true`, and create an `editorial_reviews` record.
+- `upsert_entry` and `delete_entry` refuse to touch an entry that is published or scheduled, or one that a published or scheduled translation inherits from (`DRAFT_POLICY_ENFORCED`). A schedule publishes whatever the entry holds at that time, so an edit would go live without approval. The same applies to any token without `mcp:publish`.
 - `upsert_global`, `upsert_navigation`, `upsert_term`, `delete_term` and `delete_taxonomy` require `mcp:publish` because they change the live site right away.
 - Editors review agent drafts in `/cp/ai-inbox` (marked with Stoke's AI Violet badge), read field-level diffs, and choose **Approve & Publish**, **Open in Editor**, or **Reject & Discard**.
 
