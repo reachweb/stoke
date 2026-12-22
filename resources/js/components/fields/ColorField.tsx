@@ -64,6 +64,7 @@ export function ColorField({
             name={name}
             label={field.display}
             handle={field.handle}
+            fieldType={field.type}
             required={field.required}
             instructions={field.instructions}
             error={error}

@@ -185,7 +185,13 @@ function makeEditPayload(schema: EditableSchemaDocDto = makeSchema()): Blueprint
         ],
         fieldsets: [
             { handle: 'seo', title: 'SEO Metadata', description: null, fieldCount: 3 },
-            { handle: 'social', title: 'Social Cards', description: null, fieldCount: 1 },
+            {
+                handle: 'social',
+                title: 'Social Cards',
+                description: null,
+                icon: 'share-2',
+                fieldCount: 1,
+            },
         ],
         blocks: [
             { handle: 'callout', title: 'Callout', description: null, fieldCount: 2 },
@@ -318,6 +324,35 @@ describe('Blueprints/Edit visual builder', () => {
         expect(within(tile('title')).getByTitle('Required')).toBeInTheDocument();
         expect(within(tile('import:seo')).getByText('3 fields')).toBeInTheDocument();
         expect(screen.getByText('Used by 12')).toBeInTheDocument();
+    });
+
+    it('shows fieldtype and fieldset icons in the library, tiles and type picker', async () => {
+        installFetch();
+        renderEdit();
+
+        for (const button of document.querySelectorAll('[data-add-fieldtype]')) {
+            const type = button.getAttribute('data-add-fieldtype');
+            expect(button.querySelector(`[data-fieldtype-icon="${type}"]`)).not.toBeNull();
+        }
+        expect(
+            document.querySelector('[data-import-fieldset="seo"] [data-fieldset-icon="seo"]'),
+        ).not.toBeNull();
+        expect(tile('import:seo').querySelector('[data-fieldset-icon="seo"]')).not.toBeNull();
+        expect(tile('title').querySelector('[data-fieldtype-icon="text"]')).not.toBeNull();
+
+        // A fieldset's own `icon:` reaches the library row and its import tile
+        const social = document.querySelector<HTMLElement>('[data-import-fieldset="social"]')!;
+        expect(social.querySelector('.lucide-share-2')).not.toBeNull();
+        fireEvent.click(social);
+        expect(tile('import:social').querySelector('.lucide-share-2')).not.toBeNull();
+        fireEvent.click(tile('title'));
+
+        const picker = screen.getByLabelText('Field type');
+        await act(async () => {
+            fireEvent.change(picker, { target: { value: 'select' } });
+        });
+        expect(picker.parentElement?.querySelector('[data-fieldtype-icon="select"]')).not.toBeNull();
+        expect(tile('title').querySelector('[data-fieldtype-icon="select"]')).not.toBeNull();
     });
 
     it('shows the empty inspector when the schema has no fields', () => {

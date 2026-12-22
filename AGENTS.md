@@ -50,6 +50,10 @@ Never skip a prerequisite `R*` research spike, and never check off a task in `CM
 - **Paraframe source of truth:** All Control Panel UI follows board **`Stoke`** (`board_id: 01ma4hp9c1xcnp1pqp8j3hbcac`) and the frame refs pinned per task in `CMS_IMPLEMENTATION_PLAN.md`. Call `paraframe::get_instructions`, `get_design_guide`, and `get_frame_guide` before implementing a screen, build with Stoke's real `shadcn/ui` + 3-layer CSS token stack (never copy raw mockup HTML), and verify visual parity.
 - **Pause on undesigned UI:** Whenever implementing a Control Panel screen, drawer, modal, or significant UI state that is **not yet on Paraframe**, **pause before coding that UI** and give the user a self-contained, copy-pasteable Paraframe prompt (referencing the board's Design Guide, viewport size, states, and Fieldnotes Journal content) so they can design it first.
 
+### Fieldtype & Fieldset Icons
+- **Every new fieldtype and every new built-in fieldset ships with an icon, in the same change.** Pick a Lucide icon that no other entry uses and that stays legible at 14px, and register it in `resources/js/lib/fieldTypeIcon.ts`: fieldtypes in `FIELD_TYPE_ICONS` (typecheck fails if one is missing), built-in fieldsets in `FIELDSET_ICONS` by handle (`Puzzle` is only the fallback). Site-defined fieldsets set `icon:` in their YAML from the names in `FIELDSET_ICONS_BY_NAME`; when you add a name there, add it to `docs/BLUEPRINT_REFERENCE.md` too.
+- Render them through `<FieldTypeIcon>` / `<FieldsetIcon>` (`resources/js/components/fields/FieldTypeIcon.tsx`), never a second type-to-icon map. New field components pass `fieldType={field.type}` to `FieldWrapper`, or render `<FieldTypeIcon>` beside the label when they draw their own.
+
 ## 4. Verification & Delivery Workflow
 
 Run the task's specific verification test(s) from `CMS_IMPLEMENTATION_PLAN.md`, plus the workspace quality gate before finishing a wave:

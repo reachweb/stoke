@@ -116,6 +116,7 @@ export interface SchemaCatalogOptionDto {
     handle: string;
     title: string;
     description?: string | null;
+    icon?: string | null;
     fieldCount: number;
 }
 

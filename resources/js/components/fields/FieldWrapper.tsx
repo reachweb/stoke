@@ -1,9 +1,11 @@
 import * as React from 'react';
 import { AlertCircle, AlertTriangle, Globe2, Link2 } from 'lucide-react';
+import { FieldTypeIcon } from '@/components/fields/FieldTypeIcon';
 import type { FieldLocalizationRenderMeta } from '@/components/fields/types';
 import { usePreviewLinkContext } from '@/components/studio/PreviewLinkContext';
 import { Label } from '@/components/ui/label';
 import { cn } from '@/lib/utils';
+import type { FieldType } from '@/types/blueprint';
 
 export const FieldLocalizationContext =
     React.createContext<FieldLocalizationRenderMeta | null>(null);
@@ -73,6 +75,8 @@ export interface FieldWrapperProps {
     name: string;
     label: string;
     handle?: string;
+    /** Shows the fieldtype's icon before the label. */
+    fieldType?: FieldType;
     required?: boolean;
     instructions?: string | null;
     error?: string;
@@ -97,6 +101,7 @@ export function FieldWrapper({
     name,
     label,
     handle,
+    fieldType,
     required = false,
     instructions,
     error,
@@ -149,7 +154,8 @@ export function FieldWrapper({
         >
             {!hideLabel && (
                 <div className="flex flex-wrap items-baseline justify-between gap-2">
-                    <div className="flex min-w-0 items-center gap-1.5">
+                    <div className="flex min-w-0 items-baseline gap-1.5">
+                        {fieldType && <FieldTypeIcon type={fieldType} className="self-center" />}
                         <Label htmlFor={id} className="truncate">
                             {label}
                             {required && (

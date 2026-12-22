@@ -43,6 +43,7 @@ import {
     iconForBlock,
 } from '@/components/editor/blockIcons';
 import { FieldRenderer, gridSpanClassForWidth } from '@/components/fields/FieldRenderer';
+import { FieldTypeIcon } from '@/components/fields/FieldTypeIcon';
 import type { FieldRenderContext } from '@/components/fields/types';
 import { usePreviewLinkContext } from '@/components/studio/PreviewLinkContext';
 import {
@@ -853,6 +854,7 @@ export function ReplicatorBuilder({
             {/* Replicator Section Header (`frame:xlnvbstl6m`) */}
             <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex min-w-0 items-baseline gap-2">
+                    <FieldTypeIcon type="replicator" className="self-center" />
                     <span className="text-[13px] font-semibold text-ink">
                         {label}
                         {required && (

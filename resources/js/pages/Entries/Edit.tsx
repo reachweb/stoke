@@ -31,6 +31,7 @@ import {
     getErrorMessageAtPath,
 } from '@/components/fields/BlueprintForm';
 import { DateField } from '@/components/fields/DateField';
+import { FieldTypeIcon } from '@/components/fields/FieldTypeIcon';
 import {
     FieldLocalizationBadges,
     FieldLocalizationContext,
@@ -2495,9 +2496,12 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                         activeLinkedFieldPath === 'status' && 'stoke-linked-field',
                     )}
                 >
-                    <Label htmlFor={mobile ? 'mobile-entry-status' : 'entry-status'}>
-                        Status
-                    </Label>
+                    <div className="flex items-center gap-1.5">
+                        <FieldTypeIcon type="select" />
+                        <Label htmlFor={mobile ? 'mobile-entry-status' : 'entry-status'}>
+                            Status
+                        </Label>
+                    </div>
                     <Controller
                         control={form.control}
                         name="status"

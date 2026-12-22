@@ -307,7 +307,7 @@ pub(crate) fn fieldset_as_blueprint(fieldset: &Fieldset) -> Blueprint {
         namespace: "fieldsets".to_owned(),
         title: fieldset.title.clone(),
         description: fieldset.description.clone(),
-        icon: None,
+        icon: fieldset.icon.clone(),
         color: None,
         sections,
     }

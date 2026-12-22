@@ -1,5 +1,6 @@
 import { AlertCircle } from 'lucide-react';
 import { FieldLocalizationBadges } from '@/components/fields/FieldWrapper';
+import { FieldTypeIcon } from '@/components/fields/FieldTypeIcon';
 import type { FieldComponentProps } from '@/components/fields/types';
 import { Label } from '@/components/ui/label';
 import { Switch } from '@/components/ui/switch';
@@ -45,6 +46,7 @@ export function ToggleField({
             >
                 <div className="min-w-0 flex-1 space-y-0.5">
                     <div className="flex flex-wrap items-center gap-2">
+                        <FieldTypeIcon type={field.type} />
                         <Label htmlFor={id} className="cursor-pointer font-medium text-ink">
                             {field.display}
                             {field.required && (

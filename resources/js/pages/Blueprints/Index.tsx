@@ -13,6 +13,7 @@ import {
     Tags,
 } from 'lucide-react';
 import { toast } from 'sonner';
+import { FieldsetIcon } from '@/components/fields/FieldTypeIcon';
 import { Button } from '@/components/ui/button';
 import {
     Dialog,
@@ -448,7 +449,12 @@ export default function BlueprintsIndexPage() {
                                                     href={fs.editUrl}
                                                     className="flex items-center justify-between gap-3 px-4 py-3 transition-colors hover:bg-subtle/60"
                                                 >
-                                                    <div className="min-w-0">
+                                                    <FieldsetIcon
+                                                        handle={fs.handle}
+                                                        icon={fs.icon}
+                                                        className="h-4 w-4 text-ink-secondary"
+                                                    />
+                                                    <div className="min-w-0 flex-1">
                                                         <div className="flex items-center gap-2">
                                                             <span className="font-semibold text-[13px] text-ink">
                                                                 {fs.title}

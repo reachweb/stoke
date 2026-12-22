@@ -39,6 +39,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { gridSpanClassForWidth } from '@/components/fields/FieldRenderer';
+import { FieldsetIcon, FieldTypeIcon } from '@/components/fields/FieldTypeIcon';
 import {
     AlertDialog,
     AlertDialogAction,
@@ -69,6 +70,7 @@ import {
     type EditableInlineFieldEntry,
     type EditableSchemaDocDto,
     type EditableSectionDto,
+    type SchemaCatalogOptionDto,
 } from '@/types/schemaBuilder';
 
 type BlueprintEditPageProps = SharedPageProps & BlueprintEditPayload;
@@ -227,7 +229,7 @@ function SortableFieldTile({
     entry,
     selected,
     isBlock,
-    fieldsetFieldCount,
+    fieldset,
     onSelect,
     onRemove,
 }: {
@@ -235,7 +237,8 @@ function SortableFieldTile({
     entry: EditableBlueprintFieldEntry;
     selected: boolean;
     isBlock: boolean;
-    fieldsetFieldCount?: number;
+    /** Catalog row of the imported fieldset, when it exists. */
+    fieldset?: SchemaCatalogOptionDto;
     onSelect: () => void;
     onRemove: () => void;
 }) {
@@ -279,13 +282,18 @@ function SortableFieldTile({
                     >
                         <GripVertical className="h-3.5 w-3.5" />
                     </button>
-                    <Puzzle
+                    <span
                         className={cn(
-                            'h-4 w-4 shrink-0',
-                            selected ? 'text-signal-strong' : 'text-ink-secondary',
+                            'grid h-[26px] w-[26px] shrink-0 place-items-center rounded-md border border-dashed bg-surface',
+                            selected ? 'border-signal-strong/40' : 'border-border-strong',
                         )}
-                        strokeWidth={1.75}
-                    />
+                    >
+                        <FieldsetIcon
+                            handle={entry.import}
+                            icon={fieldset?.icon}
+                            className={selected ? 'text-signal-strong' : 'text-ink-secondary'}
+                        />
+                    </span>
                     <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-2">
                             <span className="font-mono text-[12.5px] font-semibold text-ink">
@@ -296,10 +304,10 @@ function SortableFieldTile({
                                     prefix: {entry.prefix}
                                 </span>
                             )}
-                            {typeof fieldsetFieldCount === 'number' && (
+                            {fieldset && (
                                 <span className="text-[11px] text-ink-muted tabular-nums">
-                                    {fieldsetFieldCount}{' '}
-                                    {fieldsetFieldCount === 1 ? 'field' : 'fields'}
+                                    {fieldset.fieldCount}{' '}
+                                    {fieldset.fieldCount === 1 ? 'field' : 'fields'}
                                 </span>
                             )}
                         </div>
@@ -357,6 +365,18 @@ function SortableFieldTile({
                     >
                         <GripVertical className="h-3.5 w-3.5" />
                     </button>
+
+                    <span
+                        className={cn(
+                            'grid h-[26px] w-[26px] shrink-0 place-items-center rounded-md border bg-surface',
+                            selected ? 'border-signal-strong/40' : 'border-border',
+                        )}
+                    >
+                        <FieldTypeIcon
+                            type={entry.type}
+                            className={selected ? 'text-signal-strong' : 'text-ink-secondary'}
+                        />
+                    </span>
 
                     <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5">
@@ -862,8 +882,8 @@ export default function BlueprintEditPage() {
         return Array.from(groups.entries());
     }, [libraryFilter, props.fieldTypes]);
 
-    const fieldsetCounts = React.useMemo(
-        () => new Map(props.fieldsets.map((fs) => [fs.handle, fs.fieldCount])),
+    const fieldsetsByHandle = React.useMemo(
+        () => new Map(props.fieldsets.map((fs) => [fs.handle, fs])),
         [props.fieldsets],
     );
 
@@ -1036,9 +1056,10 @@ export default function BlueprintEditPage() {
                                                     type="button"
                                                     data-add-fieldtype={ft.value}
                                                     onClick={() => addFieldOfType(ft.value)}
-                                                    className="group flex w-full items-center justify-between gap-2 rounded-md border border-transparent px-2.5 py-1.5 text-left transition-colors hover:border-border hover:bg-subtle cursor-pointer"
+                                                    className="group flex w-full items-center gap-2.5 rounded-md border border-transparent px-2.5 py-1.5 text-left transition-colors hover:border-border hover:bg-subtle cursor-pointer"
                                                 >
-                                                    <div className="min-w-0">
+                                                    <FieldTypeIcon type={ft.value} className="h-4 w-4" />
+                                                    <div className="min-w-0 flex-1">
                                                         <div className="text-[12.5px] font-medium text-ink">
                                                             {ft.label}
                                                         </div>
@@ -1073,9 +1094,14 @@ export default function BlueprintEditPage() {
                                                         type="button"
                                                         data-import-fieldset={fs.handle}
                                                         onClick={() => addFieldsetImport(fs.handle)}
-                                                        className="group flex w-full items-center justify-between gap-2 rounded-md border border-dashed border-border px-2.5 py-1.5 text-left transition-colors hover:border-border-strong hover:bg-subtle cursor-pointer"
+                                                        className="group flex w-full items-center gap-2.5 rounded-md border border-dashed border-border px-2.5 py-1.5 text-left transition-colors hover:border-border-strong hover:bg-subtle cursor-pointer"
                                                     >
-                                                        <div className="min-w-0">
+                                                        <FieldsetIcon
+                                                            handle={fs.handle}
+                                                            icon={fs.icon}
+                                                            className="h-4 w-4"
+                                                        />
+                                                        <div className="min-w-0 flex-1">
                                                             <div className="truncate text-[12px] font-medium text-ink">
                                                                 {fs.title}
                                                             </div>
@@ -1375,11 +1401,11 @@ export default function BlueprintEditPage() {
                                                                                 entry={entry}
                                                                                 selected={isSel}
                                                                                 isBlock={isBlock}
-                                                                                fieldsetFieldCount={
+                                                                                fieldset={
                                                                                     isImportFieldEntry(
                                                                                         entry,
                                                                                     )
-                                                                                        ? fieldsetCounts.get(
+                                                                                        ? fieldsetsByHandle.get(
                                                                                               entry.import,
                                                                                           )
                                                                                         : undefined
@@ -1842,25 +1868,31 @@ function FieldConfigInspector({
                 <Label htmlFor="field-cfg-type" className="text-[12px]">
                     Field type
                 </Label>
-                <select
-                    id="field-cfg-type"
-                    value={field.type}
-                    onChange={(e) => {
-                        const nextType = e.target.value as FieldType;
-                        if (nextType === field.type) return;
-                        onChange({
-                            type: nextType,
-                            config: sanitizeConfigForFieldType(config, nextType),
-                        });
-                    }}
-                    className="flex h-8 w-full rounded-md border border-border bg-surface px-2.5 text-[12.5px] text-ink focus:border-border-focus focus:outline-none"
-                >
-                    {fieldTypes.map((ft) => (
-                        <option key={ft.value} value={ft.value}>
-                            {ft.label} ({ft.value})
-                        </option>
-                    ))}
-                </select>
+                <div className="relative">
+                    <FieldTypeIcon
+                        type={field.type}
+                        className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-secondary"
+                    />
+                    <select
+                        id="field-cfg-type"
+                        value={field.type}
+                        onChange={(e) => {
+                            const nextType = e.target.value as FieldType;
+                            if (nextType === field.type) return;
+                            onChange({
+                                type: nextType,
+                                config: sanitizeConfigForFieldType(config, nextType),
+                            });
+                        }}
+                        className="flex h-8 w-full rounded-md border border-border bg-surface pl-8 pr-2.5 text-[12.5px] text-ink focus:border-border-focus focus:outline-none"
+                    >
+                        {fieldTypes.map((ft) => (
+                            <option key={ft.value} value={ft.value}>
+                                {ft.label} ({ft.value})
+                            </option>
+                        ))}
+                    </select>
+                </div>
             </div>
 
             <div className="space-y-1.5">

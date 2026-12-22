@@ -1236,6 +1236,39 @@ async fn blueprint_precognition_and_preview_report_field_and_cross_schema_errors
         precog_collision.assert_unprocessable();
         assert!(precog_collision.json()["errors"]["fields.title"].is_array());
 
+        // Fieldset `icon` is trimmed and written on create, and updated on save.
+        app.post("/cp/blueprints")
+            .header("Accept", "application/json")
+            .json(json!({
+                "kind": "fieldset",
+                "handle": "social",
+                "title": "Social Cards",
+                "icon": " share-2 "
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_status(201);
+        let social_file = dir.path().join("fieldsets/social.yaml");
+        assert!(fs::read_to_string(&social_file).unwrap().contains("icon: share-2"));
+
+        let saved = app
+            .put("/cp/blueprints/fieldsets/social")
+            .header("Accept", "application/json")
+            .json(json!({
+                "kind": "fieldset",
+                "handle": "social",
+                "namespace": "fieldsets",
+                "title": "Social",
+                "icon": "globe",
+                "sections": []
+            }))
+            .acting_as(&admin)
+            .await;
+        saved.assert_ok();
+        let saved_json: Value = saved.json();
+        assert!(saved_json["yaml"].as_str().unwrap().contains("icon: globe"), "{saved_json}");
+        assert!(fs::read_to_string(&social_file).unwrap().contains("icon: globe"));
+
         // 3. Mutual block cycle (`wrapper` -> `callout` and candidate `callout` -> `wrapper`) is
         //    detected by both preview and Precognition BEFORE PUT!
         app.post("/cp/blueprints")

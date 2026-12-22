@@ -18,6 +18,7 @@ import {
     Plus,
     X,
 } from 'lucide-react';
+import { FieldTypeIcon } from '@/components/fields/FieldTypeIcon';
 import {
     formatFieldTypeLabel,
     InlineOriginDiff,
@@ -512,6 +513,7 @@ export function TranslationChangesDrawer({
                                     {/* Card Header */}
                                     <div className="flex items-center justify-between gap-2 border-b border-border bg-subtle/40 px-4 py-2.5">
                                         <div className="flex items-center gap-2">
+                                            <FieldTypeIcon type={field.fieldType} />
                                             <span className="font-mono text-xs font-semibold text-ink">
                                                 {field.handle}
                                             </span>

@@ -22,6 +22,9 @@ pub struct Fieldset {
     /// Optional editorial description for authors and MCP schema docs.
     #[serde(default)]
     pub description: Option<String>,
+    /// Optional Control Panel icon identifier (e.g. `"share-2"`), omitted from YAML when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     /// Ordered field entries (inline definitions and nested fieldset imports).
     #[serde(default)]
     pub fields: Vec<BlueprintFieldEntry>,
@@ -140,6 +143,20 @@ fields:
                 prefix: Some("og_".into()),
             }
         );
+    }
+
+    #[test]
+    fn icon_round_trips_and_stays_out_of_yaml_when_unset() {
+        let with_icon =
+            Fieldset::from_yaml_str("handle: social\ntitle: Social\nicon: share-2\nfields: []\n")
+                .unwrap();
+        assert_eq!(with_icon.icon.as_deref(), Some("share-2"));
+        let yaml = serde_saphyr::to_string(&with_icon).unwrap();
+        assert_eq!(Fieldset::from_yaml_str(&yaml).unwrap(), with_icon);
+
+        let without = Fieldset::from_yaml_str("handle: social\ntitle: Social\nfields: []\n").unwrap();
+        assert_eq!(without.icon, None);
+        assert!(!serde_saphyr::to_string(&without).unwrap().contains("icon"));
     }
 
     #[test]

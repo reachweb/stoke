@@ -14,6 +14,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Added `GET /cp/collections` (`Collections/Index`) listing all RBAC-visible collections with search, `All | Dated | Structured | Unrouted` mode filtering, entry counts, route patterns, blueprint handles, quick `+ New` / `Tree` / `Configure` actions, and a dedicated empty state when a site has zero collections.
   - Added `POST /cp/collections` (`ValidatedCreateCollection`, Precognition-enabled) and the **Create collection** dialog with auto-slugified handle/route defaults, `Dated entries` and `Structured page tree` switches, starter blueprint/tree scaffolding, and audit logging (`cp.collections.create`).
   - Upgraded the Studio Rail `Collections` navigation item (`StudioLayout`) with an expandable submenu (with neutral parent / active child highlight and `localStorage`-persisted disclosure state), a collapsed-rail `Popover` flyout (`All collections` + collections list), and 44px mobile drawer rows; wired `G then C` and entry breadcrumbs to `/cp/collections`.
+- **Fieldtype and Fieldset Icons:**
+  - Every fieldtype now has its own icon, shown in the Blueprint builder, beside field labels in all editors, and in revision, translation, and click-to-edit views.
+  - Fieldsets accept an optional `icon:` in `fieldsets/*.yaml`, `POST`/`PUT /cp/blueprints`, and the MCP `create_blueprint` tool. Unset icons are not written to YAML, so existing files do not change.
 
 ### Fixed
 

@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { diffLines, diffWords, type Change } from 'diff';
 import { ChevronDown, ChevronRight, Layers } from 'lucide-react';
+import { FieldTypeIcon } from '@/components/fields/FieldTypeIcon';
 import { cn } from '@/lib/utils';
 import type { ResolvedFieldDef } from '@/types/blueprint';
 
@@ -982,6 +983,7 @@ export function FieldDiffViewer({
                         {/* Field Card Header */}
                         <div className="flex items-center justify-between gap-2 border-b border-border bg-subtle/60 px-3 py-2">
                             <div className="flex min-w-0 items-center gap-2">
+                                <FieldTypeIcon type={field.type ?? 'text'} />
                                 <span className="truncate font-mono text-xs font-semibold text-ink">
                                     {field.handle}
                                 </span>

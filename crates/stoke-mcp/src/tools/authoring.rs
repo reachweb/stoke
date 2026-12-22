@@ -536,6 +536,7 @@ impl StokeMcpServer {
                         handle: handle.to_owned(),
                         title: title.to_owned(),
                         description: params.description.clone(),
+                        icon: params.icon.clone(),
                         fields,
                     };
                     let saved = self
@@ -1566,6 +1567,7 @@ mod tests {
                 "namespace": "fieldsets",
                 "handle": "cta",
                 "title": "CTA",
+                "icon": "megaphone",
                 "fields": [
                     { "handle": "label", "display": "Label", "type": "text", "required": true }
                 ]
@@ -1574,7 +1576,8 @@ mod tests {
         .await;
         assert!(!is_err, "unexpected error: {fs_resp}");
         assert_eq!(fs_resp["key"], "fieldsets/cta");
-        assert!(fx.server.content_store().load().fieldsets.contains_key("cta"));
+        let graph = fx.server.content_store().load();
+        assert_eq!(graph.fieldsets["cta"].icon.as_deref(), Some("megaphone"));
     }
 
     #[tokio::test]

@@ -1,5 +1,6 @@
 import { FieldRenderer, gridSpanClassForWidth } from '@/components/fields/FieldRenderer';
 import { FieldLocalizationBadges } from '@/components/fields/FieldWrapper';
+import { FieldTypeIcon } from '@/components/fields/FieldTypeIcon';
 import type { FieldComponentProps } from '@/components/fields/types';
 import { usePreviewLinkContext } from '@/components/studio/PreviewLinkContext';
 import { isFieldVisible } from '@/lib/conditions';
@@ -61,6 +62,7 @@ export function GroupField({
             )}
         >
             <legend className="flex flex-wrap items-center gap-2 px-1 text-[13px] font-semibold text-ink">
+                <FieldTypeIcon type={field.type} />
                 <span>
                     {field.display}
                     {field.required && (
