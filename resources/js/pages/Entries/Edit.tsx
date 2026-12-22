@@ -31,6 +31,7 @@ import {
     getErrorMessageAtPath,
 } from '@/components/fields/BlueprintForm';
 import { DateField } from '@/components/fields/DateField';
+import { FieldTypeIcon } from '@/components/fields/FieldTypeIcon';
 import {
     FieldLocalizationBadges,
     FieldLocalizationContext,
@@ -1145,6 +1146,11 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
             validValues: EntryFormValues,
             overrideStatus?: string,
             etagOverride?: string | null,
+            extraPayload?: {
+                publishedAt?: string | null;
+                reviewerId?: number | null;
+                note?: string;
+            },
         ): Promise<boolean> => {
             if (saving) return Promise.resolve(false);
             abortAllPrecognitionRequests();
@@ -1157,9 +1163,14 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                     }
                 };
                 const finalStatus = overrideStatus ?? validValues.status;
+                const finalPublishedAt =
+                    extraPayload?.publishedAt !== undefined
+                        ? extraPayload.publishedAt
+                        : validValues.publishedAt;
                 const submittedValues: EntryFormValues = {
                     ...validValues,
                     status: finalStatus,
+                    publishedAt: finalPublishedAt,
                 };
                 const effectiveEtag =
                     etagOverride !== undefined ? etagOverride : currentEtag;
@@ -1168,10 +1179,10 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                 setSaving(true);
                 isOwnSaveVisitRef.current = true;
 
-                const requestBody = {
+                const requestBody: Record<string, unknown> = {
                     slug: validValues.slug.trim(),
                     status: finalStatus,
-                    publishedAt: validValues.publishedAt,
+                    publishedAt: finalPublishedAt,
                     blueprint: validValues.blueprint || entry.blueprint,
                     site: validValues.site || entry.site,
                     originId: validValues.originId,
@@ -1179,6 +1190,12 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                     bodyMarkdown: validValues.bodyMarkdown,
                     expectedEtag: effectiveEtag ?? undefined,
                 };
+                if (extraPayload?.reviewerId !== undefined) {
+                    requestBody.reviewerId = extraPayload.reviewerId;
+                }
+                if (extraPayload?.note !== undefined) {
+                    requestBody.note = extraPayload.note;
+                }
 
                 const visitOptions = {
                     preserveScroll: true,
@@ -1202,7 +1219,19 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                             errors,
                             form.setError,
                         );
-                        notifyValidationErrors(firstErrorPath, Math.max(1, count));
+                        const workflowOnlyError =
+                            errors.reviewerId || errors.note || errors.publishAt;
+                        if (
+                            workflowOnlyError &&
+                            count === 1 &&
+                            (firstErrorPath === 'reviewerId' ||
+                                firstErrorPath === 'note' ||
+                                firstErrorPath === 'publishAt')
+                        ) {
+                            toast.error(workflowOnlyError);
+                        } else {
+                            notifyValidationErrors(firstErrorPath, Math.max(1, count));
+                        }
                         finish(false);
                     },
                     onHttpException: (response: { status?: number; data?: unknown }) => {
@@ -1248,7 +1277,14 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
     );
 
     const submitEntry = React.useCallback(
-        (overrideStatus?: string): Promise<boolean> => {
+        (
+            overrideStatus?: string,
+            extraPayload?: {
+                publishedAt?: string | null;
+                reviewerId?: number | null;
+                note?: string;
+            },
+        ): Promise<boolean> => {
             if (saving) return Promise.resolve(false);
             abortAllPrecognitionRequests();
             if (typeof window !== 'undefined') {
@@ -1262,7 +1298,12 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
 
                 void form.handleSubmit(
                     (validValues) => {
-                        void submitEntryValues(validValues, overrideStatus).then(resolve);
+                        void submitEntryValues(
+                            validValues,
+                            overrideStatus,
+                            undefined,
+                            extraPayload,
+                        ).then(resolve);
                     },
                     (clientErrors) => {
                         const flat = flattenFormErrors(clientErrors);
@@ -1385,7 +1426,26 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
             if (workflowBusy || saving) return false;
             abortAllPrecognitionRequests();
             if (mode === 'create' || !entry.id) {
-                return submitEntry(fallbackStatus);
+                const createExtra: {
+                    publishedAt?: string | null;
+                    reviewerId?: number | null;
+                    note?: string;
+                } = {};
+                if (endpointSuffix === 'schedule' && typeof extraBody.publishAt === 'string') {
+                    createExtra.publishedAt = extraBody.publishAt;
+                }
+                if (endpointSuffix === 'submit-review') {
+                    if (
+                        typeof extraBody.reviewerId === 'number' ||
+                        extraBody.reviewerId === null
+                    ) {
+                        createExtra.reviewerId = extraBody.reviewerId;
+                    }
+                    if (typeof extraBody.note === 'string' && extraBody.note.trim()) {
+                        createExtra.note = extraBody.note.trim();
+                    }
+                }
+                return submitEntry(fallbackStatus, createExtra);
             }
             if (typeof window !== 'undefined') {
                 window.dispatchEvent(new CustomEvent('stoke:flush-editors'));
@@ -1901,25 +1961,28 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
 
     const handleResumeAutosave = React.useCallback(
         (autosave: ProvisionalAutosave) => {
-            form.reset(
-                {
-                    slug: autosave.slug || entry.slug,
-                    status: form.getValues('status') || entry.status,
-                    publishedAt: autosave.publishedAt ?? entry.publishedAt ?? null,
-                    blueprint: autosave.blueprint || entry.blueprint,
-                    site: entry.site,
-                    originId: entry.originId ?? null,
-                    data: { ...(autosave.data ?? {}) },
-                    bodyMarkdown: autosave.bodyMarkdown ?? '',
-                },
-                { keepErrors: false, keepDirty: false },
-            );
-            // Mark form dirty so the resumed provisional draft can be saved or published cleanly.
+            const nextStatus = form.getValues('status') || entry.status;
+            // Reset to the persisted defaultValues first (clearing any partial in-session edits
+            // and errors while keeping the disk baseline intact), then apply the provisional draft
+            // via `setValue(..., { shouldDirty: true })` so `isDirty` and `dirtyFields` reflect
+            // every change between the resumed draft and disk.
+            form.reset(undefined, {
+                keepDefaultValues: true,
+                keepErrors: false,
+                keepDirty: false,
+            });
+            form.setValue('slug', autosave.slug || entry.slug, { shouldDirty: true });
+            form.setValue('status', nextStatus, { shouldDirty: true });
+            form.setValue('publishedAt', autosave.publishedAt ?? entry.publishedAt ?? null, {
+                shouldDirty: true,
+            });
+            form.setValue('blueprint', autosave.blueprint || entry.blueprint, { shouldDirty: true });
             form.setValue('data', { ...(autosave.data ?? {}) }, { shouldDirty: true });
+            form.setValue('bodyMarkdown', autosave.bodyMarkdown ?? '', { shouldDirty: true });
             setPendingAutosaveBanner(null);
             toast('Resumed provisional auto-saved draft.');
         },
-        [entry.blueprint, entry.originId, entry.publishedAt, entry.site, entry.slug, entry.status, form],
+        [entry.blueprint, entry.publishedAt, entry.slug, entry.status, form],
     );
 
     const handleDiscardAutosave = React.useCallback(async () => {
@@ -2433,9 +2496,12 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                         activeLinkedFieldPath === 'status' && 'stoke-linked-field',
                     )}
                 >
-                    <Label htmlFor={mobile ? 'mobile-entry-status' : 'entry-status'}>
-                        Status
-                    </Label>
+                    <div className="flex items-center gap-1.5">
+                        <FieldTypeIcon type="select" />
+                        <Label htmlFor={mobile ? 'mobile-entry-status' : 'entry-status'}>
+                            Status
+                        </Label>
+                    </div>
                     <Controller
                         control={form.control}
                         name="status"
@@ -2891,6 +2957,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
     return (
         <StudioLayout
             activeSection="collections"
+            activeCollectionHandle={collection.handle}
             focusMode={focusMode}
             collapseRail={splitPreviewOpen}
             noMainScroll

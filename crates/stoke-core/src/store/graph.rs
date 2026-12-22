@@ -1,6 +1,10 @@
 //! Immutable in-memory `ContentGraph` snapshot, secondary indexes, backlinks,
 //! multi-site `origin_id` field resolution, and full-project validation.
 
+mod taxonomy_refs;
+
+pub use taxonomy_refs::{GlobalTermRef, TaxonomyDeleteBlockers, TaxonomyFieldRef, TermHolderKind};
+
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
@@ -1704,7 +1708,7 @@ impl ContentGraph {
             .is_some_and(|resolved| resolved.iter().any(|rf| rf.field.handle == handle))
     }
 
-    fn validate_data_for_blueprint(
+    pub(crate) fn validate_data_for_blueprint(
         &self,
         blueprint: &Blueprint,
         data: &IndexMap<String, FieldValue>,
@@ -2049,9 +2053,6 @@ fn load_taxonomies_and_terms_from_disk(
         None => return Ok((taxonomies, terms_by_id)),
     };
 
-    let default_site = default_site_handle(config);
-    let all_sites: Vec<String> = config.sites.iter().map(|s| s.handle.clone()).collect();
-
     for name in names {
         let tax_dir_rel = format!("content/taxonomies/{name}");
         let tax_dir_safe = SafePath::resolve(root, &tax_dir_rel)?;
@@ -2068,67 +2069,81 @@ fn load_taxonomies_and_terms_from_disk(
             continue;
         }
         let cfg = TaxonomyConfig::load_from_file(root, &cfg_rel)?;
-        let active_sites: &[String] = if cfg.sites.is_empty() {
-            &all_sites
-        } else {
-            &cfg.sites
-        };
-        let root_site = if active_sites.iter().any(|s| s == &default_site) {
-            default_site.as_str()
-        } else {
-            active_sites
-                .first()
-                .map(String::as_str)
-                .unwrap_or(default_site.as_str())
-        };
-
-        // Load direct term files `content/taxonomies/{handle}/{slug}.yaml`.
-        if let Some(entries) = read_sorted_dir_names(tax_dir_safe.as_path())? {
-            for item_name in entries {
-                if item_name == "taxonomy.yaml" {
-                    continue;
-                }
-                let item_rel = format!("{tax_dir_rel}/{item_name}");
-                let item_safe = SafePath::resolve(root, &item_rel)?;
-                let Ok(item_meta) = std::fs::metadata(item_safe.as_path()) else {
-                    continue;
-                };
-                if item_meta.is_file() && item_name.ends_with(".yaml") {
-                    let term =
-                        Term::load_from_file(root, &item_rel, &cfg.handle, root_site, Some(&cfg))?;
-                    terms_by_id.insert(term.id.clone(), Arc::new(term));
-                }
-            }
-        }
-
-        // Load site-scoped term files `content/taxonomies/{handle}/{site}/{slug}.yaml`.
-        for site in active_sites {
-            let site_dir_rel = format!("{tax_dir_rel}/{site}");
-            let site_dir_safe = SafePath::resolve(root, &site_dir_rel)?;
-            let Some(site_items) = read_sorted_dir_names(site_dir_safe.as_path())? else {
-                continue;
-            };
-            for item_name in site_items {
-                if !item_name.ends_with(".yaml") {
-                    continue;
-                }
-                let item_rel = format!("{site_dir_rel}/{item_name}");
-                let item_safe = SafePath::resolve(root, &item_rel)?;
-                let Ok(item_meta) = std::fs::metadata(item_safe.as_path()) else {
-                    continue;
-                };
-                if item_meta.is_file() {
-                    let term =
-                        Term::load_from_file(root, &item_rel, &cfg.handle, site, Some(&cfg))?;
-                    terms_by_id.insert(term.id.clone(), Arc::new(term));
-                }
-            }
-        }
-
+        load_taxonomy_terms_from_disk(root, config, &cfg, &tax_dir_rel, &mut terms_by_id)?;
         taxonomies.insert(cfg.handle.clone(), Arc::new(cfg));
     }
 
     Ok((taxonomies, terms_by_id))
+}
+
+/// Loads the terms of one taxonomy from `{tax_dir_rel}/[{site}/]{slug}.yaml` into `terms_by_id`.
+pub(crate) fn load_taxonomy_terms_from_disk(
+    root: &Path,
+    config: &StokeConfig,
+    cfg: &TaxonomyConfig,
+    tax_dir_rel: &str,
+    terms_by_id: &mut HashMap<String, Arc<Term>>,
+) -> Result<(), StoreError> {
+    let tax_dir_safe = SafePath::resolve(root, tax_dir_rel)?;
+    let default_site = default_site_handle(config);
+    let all_sites: Vec<String> = config.sites.iter().map(|s| s.handle.clone()).collect();
+    let active_sites: &[String] = if cfg.sites.is_empty() {
+        &all_sites
+    } else {
+        &cfg.sites
+    };
+    let root_site = if active_sites.iter().any(|s| s == &default_site) {
+        default_site.as_str()
+    } else {
+        active_sites
+            .first()
+            .map(String::as_str)
+            .unwrap_or(default_site.as_str())
+    };
+
+    // Load direct term files `content/taxonomies/{handle}/{slug}.yaml`.
+    if let Some(entries) = read_sorted_dir_names(tax_dir_safe.as_path())? {
+        for item_name in entries {
+            if item_name == "taxonomy.yaml" {
+                continue;
+            }
+            let item_rel = format!("{tax_dir_rel}/{item_name}");
+            let item_safe = SafePath::resolve(root, &item_rel)?;
+            let Ok(item_meta) = std::fs::metadata(item_safe.as_path()) else {
+                continue;
+            };
+            if item_meta.is_file() && item_name.ends_with(".yaml") {
+                let term =
+                    Term::load_from_file(root, &item_rel, &cfg.handle, root_site, Some(cfg))?;
+                terms_by_id.insert(term.id.clone(), Arc::new(term));
+            }
+        }
+    }
+
+    // Load site-scoped term files `content/taxonomies/{handle}/{site}/{slug}.yaml`.
+    for site in active_sites {
+        let site_dir_rel = format!("{tax_dir_rel}/{site}");
+        let site_dir_safe = SafePath::resolve(root, &site_dir_rel)?;
+        let Some(site_items) = read_sorted_dir_names(site_dir_safe.as_path())? else {
+            continue;
+        };
+        for item_name in site_items {
+            if !item_name.ends_with(".yaml") {
+                continue;
+            }
+            let item_rel = format!("{site_dir_rel}/{item_name}");
+            let item_safe = SafePath::resolve(root, &item_rel)?;
+            let Ok(item_meta) = std::fs::metadata(item_safe.as_path()) else {
+                continue;
+            };
+            if item_meta.is_file() {
+                let term =
+                    Term::load_from_file(root, &item_rel, &cfg.handle, site, Some(cfg))?;
+                terms_by_id.insert(term.id.clone(), Arc::new(term));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn load_globals_from_disk(

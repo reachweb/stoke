@@ -68,8 +68,10 @@ use crate::http::handlers::cp::sites::{
     load_outdated_counts_for_entries, sync_origin_entry_lineage, walk_to_root_origin,
 };
 use crate::http::handlers::cp::workflows::{
-    EditorialReviewSummaryDto, EntryScheduleDto, ReviewerOptionDto, cancel_open_reviews_for_entry,
-    cleanup_entry_workflows_on_delete, load_eligible_reviewers, load_entry_workflow_context,
+    EditorialReviewSummaryDto, EntryScheduleDto, MAX_NOTE_CHARS, ReviewerOptionDto,
+    cancel_open_reviews_for_entry, cleanup_entry_workflows_on_delete,
+    create_review_for_new_entry, create_schedule_for_new_entry, current_wall_utc,
+    load_eligible_reviewers, load_entry_workflow_context, user_is_eligible_reviewer,
 };
 use crate::workflows::cancel_active_schedule_for_entry;
 use crate::models::{AuditLog, EditorialReview, Role, User};
@@ -435,6 +437,12 @@ struct SaveEntryPayload {
     status: Option<String>,
     #[serde(default, alias = "published_at")]
     published_at: Option<String>,
+    #[serde(default, alias = "publish_at")]
+    publish_at: Option<String>,
+    #[serde(default, alias = "reviewer_id")]
+    reviewer_id: Option<i64>,
+    #[serde(default, alias = "notes")]
+    note: Option<String>,
     #[serde(default)]
     blueprint: Option<String>,
     #[serde(default)]
@@ -2088,10 +2096,10 @@ pub(crate) fn map_store_error_to_field_errors(err: &StoreError, collection_title
             let mut field_errors = Vec::with_capacity(diagnostics.len());
             for diag in diagnostics {
                 let raw_path = diag.field_path.as_deref().unwrap_or("data");
-                let normalized_path = if raw_path == "meta.slug" {
-                    "slug".to_owned()
-                } else {
-                    raw_path.to_owned()
+                let normalized_path = match raw_path {
+                    "meta.slug" => "slug".to_owned(),
+                    "body_markdown" => "bodyMarkdown".to_owned(),
+                    _ => raw_path.to_owned(),
                 };
                 let message = if diag.rule == "duplicate_uri" {
                     format!("Slug \"{slug}\" is already used by an entry in {collection_title}.")
@@ -2553,6 +2561,8 @@ pub struct ValidatedEntryStore {
     handle: String,
     collection_title: String,
     input: UpsertEntryInput,
+    assigned_reviewer: Option<User>,
+    review_note: Option<String>,
     request: Request,
 }
 
@@ -2640,13 +2650,86 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedEntryStore {
         }
 
         let slug = payload.slug.trim().to_owned();
-        let published_at = match parse_optional_datetime(payload.published_at.as_deref()) {
-            Ok(dt) => dt.or_else(|| (status == EntryStatus::Published).then(Utc::now)),
-            Err(fe) => {
-                errors.push(fe);
-                None
-            }
+        let raw_publish_at = payload
+            .publish_at
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or(payload.published_at.as_deref());
+        let published_at = match status {
+            EntryStatus::Scheduled => match parse_optional_datetime(raw_publish_at) {
+                Ok(Some(dt)) => {
+                    if dt <= current_wall_utc() {
+                        errors.push(FieldError::new(
+                            "publishedAt",
+                            "Scheduled publish time must be in the future.",
+                        ));
+                        None
+                    } else {
+                        Some(dt)
+                    }
+                }
+                Ok(None) => {
+                    errors.push(FieldError::new(
+                        "publishedAt",
+                        "Scheduled publish time must be a valid RFC 3339 UTC timestamp.",
+                    ));
+                    None
+                }
+                Err(_) => {
+                    errors.push(FieldError::new(
+                        "publishedAt",
+                        "Scheduled publish time must be a valid RFC 3339 UTC timestamp.",
+                    ));
+                    None
+                }
+            },
+            _ => match parse_optional_datetime(raw_publish_at) {
+                Ok(dt) => dt.or_else(|| (status == EntryStatus::Published).then(Utc::now)),
+                Err(fe) => {
+                    errors.push(fe);
+                    None
+                }
+            },
         };
+
+        let mut assigned_reviewer: Option<User> = None;
+        let mut review_note: Option<String> = None;
+        if status == EntryStatus::InReview {
+            let trimmed_note = payload
+                .note
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            if let Some(ref n) = trimmed_note
+                && n.chars().count() > MAX_NOTE_CHARS
+            {
+                errors.push(FieldError::new(
+                    "note",
+                    format!("Review note must be at most {MAX_NOTE_CHARS} characters."),
+                ));
+            }
+            review_note = trimmed_note;
+
+            if let Some(rid) = payload.reviewer_id {
+                match User::find(rid).await.map_err(error_to_axum_response)? {
+                    Some(candidate) => {
+                        if !user_is_eligible_reviewer(&candidate, &handle).await {
+                            errors.push(FieldError::new(
+                                "reviewerId",
+                                "Selected user does not have permission to review or publish in this collection.",
+                            ));
+                        } else {
+                            assigned_reviewer = Some(candidate);
+                        }
+                    }
+                    None => {
+                        errors.push(FieldError::new(
+                            "reviewerId",
+                            "Selected reviewer was not found.",
+                        ));
+                    }
+                }
+            }
+        }
 
         let (data, conversion_errors) = json_map_to_field_values_lenient(&payload.data);
         errors.extend(conversion_errors);
@@ -2732,6 +2815,8 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedEntryStore {
                 handle,
                 collection_title: collection_cfg.title.clone(),
                 input,
+                assigned_reviewer,
+                review_note,
                 request,
             });
         }
@@ -2746,6 +2831,8 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedEntryStore {
             handle,
             collection_title: collection_cfg.title.clone(),
             input,
+            assigned_reviewer,
+            review_note,
             request,
         })
     }
@@ -3593,6 +3680,8 @@ pub async fn store(
         handle,
         collection_title,
         input,
+        assigned_reviewer,
+        review_note,
         request,
     } = validated;
     let slug = input.slug.clone();
@@ -3609,18 +3698,50 @@ pub async fn store(
         }
     };
 
+    let created_schedule = if saved.status == EntryStatus::Scheduled {
+        let publish_dt = saved.published_at.ok_or_else(|| {
+            laravel::Error::from(to_invalid_input(
+                &[FieldError::new(
+                    "publishedAt",
+                    "Scheduled publish time is required.",
+                )],
+                None,
+            ))
+        })?;
+        Some(create_schedule_for_new_entry(&state, &user, &saved, publish_dt).await?)
+    } else {
+        None
+    };
+
+    let created_review = if saved.status == EntryStatus::InReview {
+        let reviewer_id = assigned_reviewer.as_ref().map(|r| r.id);
+        Some(create_review_for_new_entry(&state, &user, &saved, reviewer_id, review_note).await?)
+    } else {
+        None
+    };
+
     let title = entry_display_title(&saved);
-    record_entry_revision_best_effort(
-        &state,
-        &saved,
-        Some(user.id),
-        Some(if saved.status == EntryStatus::Published {
-            "Created and published via Control Panel".to_owned()
-        } else {
-            "Created via Control Panel".to_owned()
-        }),
-    )
-    .await;
+    let flash_message = if let Some(ref sched) = created_schedule {
+        format!("Scheduled \"{title}\" for {}.", sched.scheduled_label)
+    } else if created_review.is_some() {
+        match assigned_reviewer.as_ref() {
+            Some(reviewer) => format!("Submitted \"{title}\" to {} for review.", reviewer.name),
+            None => format!("Submitted \"{title}\" for editorial review."),
+        }
+    } else {
+        format!("Created \"{title}\".")
+    };
+    let revision_note = if let Some(ref sched) = created_schedule {
+        format!("Created and scheduled for {} via Control Panel", sched.scheduled_label)
+    } else if created_review.is_some() {
+        "Created and submitted for editorial review via Control Panel".to_owned()
+    } else if saved.status == EntryStatus::Published {
+        "Created and published via Control Panel".to_owned()
+    } else {
+        "Created via Control Panel".to_owned()
+    };
+
+    record_entry_revision_best_effort(&state, &saved, Some(user.id), Some(revision_note)).await;
     let saved_rel = saved.source_path.to_string_lossy().replace('\\', "/");
     record_cp_audit(
         &user,
@@ -3645,20 +3766,31 @@ pub async fn store(
     let updated_graph = state.content_store.load();
     if wants_json_api(&request) {
         let summary = build_element_summary(&updated_graph, &saved, cp_prefix);
-        return Ok(json_no_store(
-            StatusCode::CREATED,
-            json!({
-                "ok": true,
-                "id": saved.id,
-                "etag": saved.content_hash,
-                "status": status_slug(saved.status),
-                "summary": summary,
-                "message": format!("Created \"{}\".", title),
-            }),
-        ));
+        let mut resp = json!({
+            "ok": true,
+            "id": saved.id,
+            "etag": saved.content_hash,
+            "status": status_slug(saved.status),
+            "publishedAt": saved.published_at.map(|dt| dt.to_rfc3339()),
+            "summary": summary,
+            "message": flash_message,
+        });
+        if let Some(obj) = resp.as_object_mut() {
+            if let Some(ref sched) = created_schedule {
+                obj.insert("scheduleNonce".to_owned(), json!(sched.schedule_nonce));
+                obj.insert("workflowRunId".to_owned(), json!(sched.workflow_run_id));
+                obj.insert("scheduledLabel".to_owned(), json!(sched.scheduled_label));
+            }
+            if let Some(ref rev) = created_review {
+                obj.insert("reviewId".to_owned(), json!(rev.review_id));
+                obj.insert("workflowRunId".to_owned(), json!(rev.workflow_run_id));
+                obj.insert("reviewerId".to_owned(), json!(rev.reviewer_id));
+            }
+        }
+        return Ok(json_no_store(StatusCode::CREATED, resp));
     }
 
-    inertia.flash("success", format!("Created \"{title}\"."));
+    inertia.flash("success", flash_message);
     Ok(Redirect::to(format!(
         "{cp_prefix}/collections/{handle}/entries/{}",
         saved.id
@@ -3833,9 +3965,15 @@ pub async fn update(
         Some(saved.content_hash.clone()),
     )
     .await;
+    // A new slug or date moves the file, and the old path has to be committed with it.
+    let mut saved_paths = vec![saved_rel];
+    let old_rel = existing.source_path.to_string_lossy().replace('\\', "/");
+    if !saved_paths.contains(&old_rel) {
+        saved_paths.push(old_rel);
+    }
     state
         .auto_commit_if_enabled(
-            &[saved_rel],
+            &saved_paths,
             &saved.collection,
             if saved.status == EntryStatus::Published {
                 "publish"
@@ -4670,6 +4808,13 @@ pub async fn update_tree(
                 other => other.to_string(),
             };
             return Err(to_invalid_input(&[FieldError::new("tree", msg)], None).into());
+        }
+        Err(StoreError::ValidationFailed { diagnostics }) => {
+            let errors: Vec<FieldError> = diagnostics
+                .iter()
+                .map(|d| FieldError::new("tree", d.message.clone()))
+                .collect();
+            return Err(to_invalid_input(&errors, None).into());
         }
         Err(StoreError::InvalidInput { message }) => {
             return Err(to_invalid_input(&[FieldError::new("tree", message)], None).into());

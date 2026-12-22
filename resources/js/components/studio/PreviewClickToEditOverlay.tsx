@@ -1,26 +1,13 @@
 import * as React from 'react';
 import {
-    AlignLeft,
     ArrowDown,
     ArrowUp,
-    Calendar,
-    Code2,
     EyeOff,
-    FileText,
-    Folder,
-    Hash,
-    Image as ImageIcon,
-    Layers,
-    Link2,
-    List,
-    Palette,
-    Tag,
-    ToggleLeft,
-    Type,
     User,
     type LucideIcon,
 } from 'lucide-react';
 import { iconForBlock } from '@/components/editor/blockIcons';
+import { iconForFieldType } from '@/lib/fieldTypeIcon';
 import {
     computeOverlayGeometry,
     humanizeHandle,
@@ -54,43 +41,7 @@ function iconForField(handle: string, fieldType: FieldType | 'status'): LucideIc
     if (leaf === 'author' || leaf === 'authors' || leaf === 'byline') {
         return User;
     }
-    switch (fieldType) {
-        case 'text':
-            return Type;
-        case 'textarea':
-        case 'markdown':
-        case 'aesop':
-            return AlignLeft;
-        case 'slug':
-        case 'link':
-            return Link2;
-        case 'date':
-            return Calendar;
-        case 'terms':
-            return Tag;
-        case 'entries':
-            return FileText;
-        case 'asset':
-            return ImageIcon;
-        case 'number':
-            return Hash;
-        case 'code':
-            return Code2;
-        case 'color':
-            return Palette;
-        case 'toggle':
-            return ToggleLeft;
-        case 'select':
-        case 'checkboxes':
-        case 'status':
-            return List;
-        case 'group':
-            return Folder;
-        case 'replicator':
-            return Layers;
-        default:
-            return Type;
-    }
+    return iconForFieldType(fieldType === 'status' ? 'select' : fieldType);
 }
 
 function readTargetFromElement(el: Element): PreviewTarget | null {

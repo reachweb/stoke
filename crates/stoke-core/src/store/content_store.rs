@@ -1,7 +1,14 @@
 //! Thread-safe `ContentStore` (`ArcSwap<ContentGraph>` + serialized atomic writers +
 //! broadcast `StoreEvent`s + `EchoSuppressionRing`).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+mod taxonomies;
+
+pub use taxonomies::{
+    CreateTermInput, DeleteTermsInput, DeletedTerms, SaveTaxonomyInput, SavedTaxonomy, SavedTerm,
+    UpdateTermInput,
+};
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
@@ -32,8 +39,9 @@ use crate::schema::{
     coerce_data_for_blueprint,
 };
 use crate::store::graph::{
-    ContentGraph, field_map_to_json_map, posix_path, substitute_entry_route,
+    ContentGraph, GlobalTermRef, field_map_to_json_map, posix_path, substitute_entry_route,
 };
+use crate::store::readback;
 use crate::validation::{
     DiagnosticCategory, DiagnosticSeverity, ValidationContext, ValidationDiagnostic,
     truncate_actual, validate_data,
@@ -106,7 +114,11 @@ pub enum StoreError {
     YamlSerialize(#[from] serde_saphyr::SerializeError),
 
     /// Blueprint, referential, lineage, or URI validation failed prior to writing to disk.
-    #[error("validation failed with {} error(s)", diagnostics.len())]
+    #[error(
+        "validation failed with {} error(s){}",
+        diagnostics.len(),
+        diagnostics.first().map_or_else(String::new, |d| format!(": {}", d.message))
+    )]
     ValidationFailed {
         /// Structured field-path diagnostics explaining every failure.
         diagnostics: Vec<ValidationDiagnostic>,
@@ -140,6 +152,61 @@ pub enum StoreError {
         kind: &'static str,
         /// Resource identifier or path.
         id: String,
+    },
+
+    /// Resource can't be deleted while other content still uses it.
+    #[error("{kind} '{id}' is still in use")]
+    InUse {
+        /// Resource kind (`"taxonomy"`, `"term"`).
+        kind: &'static str,
+        /// Resource identifier.
+        id: String,
+    },
+
+    /// The caller may not change a collection the operation has to edit.
+    #[error("collection '{collection}' can't be edited by this caller")]
+    CollectionNotEditable {
+        /// Collection whose links or Blueprint would change.
+        collection: String,
+    },
+
+    /// Global sets, other terms, or field defaults still use the terms. Only editing those helps.
+    #[error("terms are still used by '{}'", globals.first().map_or("", |g| g.title.as_str()))]
+    UsedByGlobals {
+        /// Everything other than an entry that uses one of the terms.
+        globals: Vec<GlobalTermRef>,
+    },
+
+    /// More entries use the terms than the caller confirmed.
+    #[error("more entries use these terms than expected")]
+    UsageChanged {
+        /// Current entry count per selected term slug.
+        usage: BTreeMap<String, usize>,
+    },
+
+    /// A localized entry inherits the term, so it has to be taken out of the origin entry.
+    #[error("entry '{entry_id}' inherits the term from entry '{origin_id}'")]
+    TermInherited {
+        /// Entry that uses the term without storing it.
+        entry_id: String,
+        /// Entry that stores the reference.
+        origin_id: String,
+    },
+
+    /// The caller may not edit an entry that uses the terms being deleted.
+    #[error("entry '{entry_id}' uses these terms and can't be edited by this caller")]
+    EntryNotEditable {
+        /// Entry the caller's check refused.
+        entry_id: String,
+    },
+
+    /// An entry would be invalid without the term references `remove_links` has to take out.
+    #[error("entry '{entry_id}' can't be saved without the deleted terms")]
+    LinksNotRemovable {
+        /// Entry that would become invalid.
+        entry_id: String,
+        /// Problems the entry doesn't have today.
+        diagnostics: Vec<ValidationDiagnostic>,
     },
 
     /// Caller supplied malformed or semantically invalid mutation input.
@@ -215,6 +282,40 @@ pub enum StoreEvent {
         collection: String,
         /// Site handle.
         site: String,
+        /// New graph snapshot generation.
+        generation: u64,
+    },
+    /// A taxonomy was created or its settings, collection links, or added Blueprint fields changed.
+    TaxonomySaved {
+        /// Taxonomy handle.
+        handle: String,
+        /// New graph snapshot generation.
+        generation: u64,
+    },
+    /// A taxonomy and its terms were deleted.
+    TaxonomyDeleted {
+        /// Deleted taxonomy handle.
+        handle: String,
+        /// New graph snapshot generation.
+        generation: u64,
+    },
+    /// A taxonomy term was created or updated.
+    TermSaved {
+        /// Owning taxonomy handle.
+        taxonomy: String,
+        /// Term ID.
+        term_id: String,
+        /// Site handle.
+        site: String,
+        /// New graph snapshot generation.
+        generation: u64,
+    },
+    /// One or more terms of a taxonomy were deleted.
+    TermsDeleted {
+        /// Owning taxonomy handle.
+        taxonomy: String,
+        /// Deleted term IDs.
+        term_ids: Vec<String>,
         /// New graph snapshot generation.
         generation: u64,
     },
@@ -554,6 +655,11 @@ impl ContentStore {
     }
 
     fn publish_graph_and_emit(&self, next: ContentGraph, event: StoreEvent) {
+        self.publish_graph_and_emit_all(next, vec![event]);
+    }
+
+    /// Publishes one graph snapshot and every event that describes how it changed.
+    fn publish_graph_and_emit_all(&self, next: ContentGraph, events: Vec<StoreEvent>) {
         let next_arc = Arc::new(next);
         self.graph.store(Arc::clone(&next_arc));
         let hooks: Vec<StoreEventHook> = self
@@ -561,10 +667,12 @@ impl ContentStore {
             .read()
             .map(|guard| guard.clone())
             .unwrap_or_default();
-        for hook in hooks {
-            hook(&event, next_arc.as_ref());
+        for event in events {
+            for hook in &hooks {
+                hook(&event, next_arc.as_ref());
+            }
+            let _ = self.events.send(event);
         }
-        let _ = self.events.send(event);
     }
 
     /// Records a self-initiated write in the echo-suppression ring.
@@ -1087,6 +1195,7 @@ impl ContentStore {
             &current,
             is_yaml_entry,
         )?;
+        readback::check_entry(&candidate_entry, &serialized)?;
         let content_hash = blake3::hash(serialized.as_bytes()).to_hex().to_string();
 
         // Resolve the previous file path BEFORE writing so any resolution error aborts cleanly.
@@ -1384,10 +1493,50 @@ impl ContentStore {
         config: CollectionConfig,
         expected_etag: Option<&str>,
     ) -> Result<Arc<CollectionConfig>, StoreError> {
+        self.save_collection_inner(config, expected_etag, false)
+            .await
+    }
+
+    /// Validates, serializes deterministically, and atomically creates a new `collection.yaml`,
+    /// failing with [`StoreError::AlreadyExists`] under `write_lock` if the collection already
+    /// exists in the graph or on disk.
+    pub async fn create_collection(
+        &self,
+        config: CollectionConfig,
+    ) -> Result<Arc<CollectionConfig>, StoreError> {
+        self.save_collection_inner(config, None, true).await
+    }
+
+    async fn save_collection_inner(
+        &self,
+        config: CollectionConfig,
+        expected_etag: Option<&str>,
+        create_only: bool,
+    ) -> Result<Arc<CollectionConfig>, StoreError> {
         let _guard = self.write_lock.lock().await;
         let current = self.graph.load_full();
 
         validate_snake_handle_input("collection", &config.handle)?;
+
+        let rel_path = format!("content/collections/{}/collection.yaml", config.handle);
+        let safe_path = SafePath::resolve(&self.root, &rel_path)?;
+
+        if create_only {
+            let exists_on_disk = tokio::fs::try_exists(safe_path.as_path())
+                .await
+                .map_err(|source| StoreError::Io {
+                    path: safe_path.as_path().to_path_buf(),
+                    source,
+                })?;
+            if current.collections.contains_key(&config.handle) || exists_on_disk {
+                return Err(StoreError::AlreadyExists {
+                    kind: "collection",
+                    id: config.handle,
+                });
+            }
+        } else {
+            verify_file_etag(safe_path.as_path(), expected_etag).await?;
+        }
 
         let mut yaml =
             serde_saphyr::to_string_with_options(&config, frontmatter_serializer_options())?;
@@ -1396,10 +1545,6 @@ impl ContentStore {
         }
         // Round-trip validate all CollectionConfig constraints (title, taxonomies, sites, etc.).
         let _ = CollectionConfig::from_yaml_str(&yaml)?;
-
-        let rel_path = format!("content/collections/{}/collection.yaml", config.handle);
-        let safe_path = SafePath::resolve(&self.root, &rel_path)?;
-        verify_file_etag(safe_path.as_path(), expected_etag).await?;
 
         let _content_hash = self.atomic_write_with_echo(&safe_path, yaml).await?;
 
@@ -1496,6 +1641,8 @@ impl ContentStore {
         }
 
         let yaml = serialize_global_yaml(&global, bp_opt.map(Arc::as_ref), &current)?;
+        GlobalSet::from_yaml_str(&yaml, &safe_path, &global.handle, &global.site, Utc::now())
+            .map_err(|err| readback::model_refusal(err, &yaml, "data", Some(&global.data)))?;
         let content_hash = self.atomic_write_with_echo(&safe_path, yaml).await?;
 
         global.source_path = safe_path.relative().to_path_buf();
@@ -1578,6 +1725,8 @@ impl ContentStore {
         if !yaml.ends_with('\n') {
             yaml.push('\n');
         }
+        NavTree::from_yaml_str(&yaml, &safe_path, &nav.handle, &nav.site)
+            .map_err(|err| readback::model_refusal(err, &yaml, "tree", None))?;
         let content_hash = self.atomic_write_with_echo(&safe_path, yaml).await?;
 
         nav.source_path = safe_path.relative().to_path_buf();
@@ -1662,6 +1811,8 @@ impl ContentStore {
         if !yaml.ends_with('\n') {
             yaml.push('\n');
         }
+        CollectionTree::from_yaml_str(&yaml, &safe_path, &tree.collection, &tree.site)
+            .map_err(|err| readback::model_refusal(err, &yaml, "tree", None))?;
         let content_hash = self.atomic_write_with_echo(&safe_path, yaml).await?;
 
         tree.source_path = safe_path.relative().to_path_buf();

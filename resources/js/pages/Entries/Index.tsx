@@ -439,8 +439,9 @@ export default function EntriesIndex({
     return (
         <StudioLayout
             activeSection="collections"
+            activeCollectionHandle={collection.handle}
             breadcrumbs={[
-                { label: 'Collections', href: collection.indexUrl },
+                { label: 'Collections', href: `${cpPrefix}/collections` },
                 { label: collection.title },
             ]}
             contentClassName="px-4 pb-24 pt-5 lg:px-8 lg:pb-24 lg:pt-7"

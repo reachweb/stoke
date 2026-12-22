@@ -244,6 +244,10 @@ impl McpToolError {
         };
         let message = match details.len() {
             0 => format!("Blueprint validation failed for '{display_key}'."),
+            // Navigations have no Blueprint, and this limit applies to every file anyway.
+            1 if diagnostics[0].rule == "unstorable" => {
+                format!("Nothing was saved. {}", diagnostics[0].message)
+            }
             1 => format!(
                 "Blueprint validation failed for '{display_key}': {}",
                 diagnostics[0].message

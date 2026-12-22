@@ -1013,7 +1013,7 @@ describe('v0.2 Entries/Edit Click-to-Edit Sync, Details Sheet & Block Quick Acti
             expect(selectedPill).toHaveTextContent('Title');
             expect(selectedPill).toHaveTextContent('title');
         });
-    });
+    }, 20_000); // Six editor flows in one test: close to the default 5s even on an idle machine.
 
     it('keeps iframe listeners attached across morphs, guards unannotated links, and reports clipboard failures honestly', async () => {
         const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {

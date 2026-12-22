@@ -279,8 +279,10 @@ function SortableTreeRow<TMeta>({
                     {hasChildren ? (
                         <button
                             type="button"
+                            disabled={disabled}
                             onClick={(e) => {
                                 e.stopPropagation();
+                                if (disabled) return;
                                 onToggleCollapse();
                             }}
                             aria-label={
@@ -288,7 +290,7 @@ function SortableTreeRow<TMeta>({
                                     ? `Expand ${item.node.label}`
                                     : `Collapse ${item.node.label}`
                             }
-                            className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-sm text-ink-muted transition-colors hover:bg-subtle hover:text-ink cursor-pointer"
+                            className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-sm text-ink-muted transition-colors hover:bg-subtle hover:text-ink cursor-pointer disabled:cursor-not-allowed disabled:opacity-40"
                         >
                             {item.node.collapsed ? (
                                 <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
@@ -634,7 +636,7 @@ export function TreeBuilder<TMeta>({
 
         resetDragState();
 
-        if (!curOver || !finalProj) return;
+        if (disabled || !curOver || !finalProj) return;
         if (!finalProj.dropAllowed) {
             announce(
                 `Cannot move ${movedNode?.label ?? curActive}: maximum depth of ${maxDepth} reached.`,
@@ -684,13 +686,14 @@ export function TreeBuilder<TMeta>({
 
     const runMutation = React.useCallback(
         (result: { tree: TreeItemNode<TMeta>[]; moved: boolean; announcement: string }, targetId: string) => {
+            if (disabled) return;
             if (result.moved) {
                 onChange(result.tree);
                 focusRowById(targetId);
             }
             announce(result.announcement);
         },
-        [announce, focusRowById, onChange],
+        [announce, disabled, focusRowById, onChange],
     );
 
     const handleRowKeyDown = (
@@ -727,16 +730,22 @@ export function TreeBuilder<TMeta>({
         } else if (event.key === 'ArrowRight') {
             event.preventDefault();
             if (item.node.children.length > 0 && item.node.collapsed) {
-                onChange(toggleTreeItemCollapsed(items, item.id, false));
-                announce(`${item.node.label} expanded, ${item.node.children.length} items.`);
+                if (!disabled) {
+                    onChange(toggleTreeItemCollapsed(items, item.id, false));
+                    announce(`${item.node.label} expanded, ${item.node.children.length} items.`);
+                }
             } else if (item.node.children.length > 0) {
                 focusRowById(item.node.children[0].id);
             }
         } else if (event.key === 'ArrowLeft') {
             event.preventDefault();
             if (item.node.children.length > 0 && !item.node.collapsed) {
-                onChange(toggleTreeItemCollapsed(items, item.id, true));
-                announce(`${item.node.label} collapsed.`);
+                if (!disabled) {
+                    onChange(toggleTreeItemCollapsed(items, item.id, true));
+                    announce(`${item.node.label} collapsed.`);
+                } else if (item.parentId) {
+                    focusRowById(item.parentId);
+                }
             } else if (item.parentId) {
                 focusRowById(item.parentId);
             }
@@ -805,6 +814,7 @@ export function TreeBuilder<TMeta>({
                                         onSelectId?.(item.id);
                                     }}
                                     onToggleCollapse={() => {
+                                        if (disabled) return;
                                         const nextCollapsed = !item.node.collapsed;
                                         onChange(toggleTreeItemCollapsed(items, item.id, nextCollapsed));
                                         announce(

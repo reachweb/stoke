@@ -587,7 +587,8 @@ pub fn validate_allowlisted_path(repo_root: &Path, raw_path: &str) -> Result<Str
     })?;
 
     let safe_rel = safe.relative().to_string_lossy().replace('\\', "/");
-    if safe_rel != normalized {
+    // On a case-insensitive disk the old name of a case-only rename still finds the renamed file.
+    if safe_rel.to_lowercase() != normalized.to_lowercase() {
         return Err(GitError::DisallowedPath {
             path: raw_path.to_owned(),
             reason: "resolved path diverged from normalized allowlisted path".to_owned(),
@@ -779,7 +780,8 @@ impl GitService {
     /// Stages and commits strictly the given allowlisted paths using hardened non-interactive `git`.
     ///
     /// - Rejects any non-allowlisted, blocklisted, symlinked, or traversal path before executing `git`.
-    /// - Uses `--only -- <paths>` so unrelated developer-staged changes are never swept in.
+    /// - Builds the commit in a private index, so unrelated developer-staged changes are neither swept
+    ///   in nor touched, and a failed commit leaves nothing staged. Ignored files are skipped.
     /// - Serializes writes behind an in-process mutex and retries `.git/index.lock` up to 5 times
     ///   with exponential backoff (never deleting `.git/index.lock`).
     pub async fn stage_and_commit(
@@ -829,37 +831,73 @@ impl GitService {
         // Serialize in-process Git writes so concurrent CP/MCP mutations never contend.
         let _guard = self.write_lock.lock().await;
 
-        // 1. Stage only the validated allowlisted paths (`git add -A -- <paths...>`).
-        let mut add_args: Vec<String> = Vec::with_capacity(validated_paths.len() + 3);
-        add_args.push("add".to_owned());
-        add_args.push("-A".to_owned());
-        add_args.push("--".to_owned());
-        add_args.extend(validated_paths.iter().cloned());
-
-        run_git_with_lock_retry(&canonical_root, "add", &add_args, &clean_author).await?;
-
-        // 2. Commit strictly those validated paths (`git commit -m <msg> --only -- <paths...>`).
-        let mut commit_args: Vec<String> = Vec::with_capacity(validated_paths.len() + 5);
-        commit_args.push("commit".to_owned());
-        commit_args.push("-m".to_owned());
-        commit_args.push(sanitized_message.clone());
-        commit_args.push("--only".to_owned());
-        commit_args.push("--".to_owned());
-        commit_args.extend(validated_paths.iter().cloned());
-
-        if let Err(err) =
-            run_git_with_lock_retry(&canonical_root, "commit", &commit_args, &clean_author).await
+        // Build the commit in an index of its own, starting from HEAD. The user's index keeps whatever
+        // they staged, and a failure at any step leaves nothing behind in it.
+        let git_dir = open_repo_exact(&canonical_root)?.git_dir().to_path_buf();
+        if ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"]
+            .iter()
+            .any(|name| git_dir.join(name).exists())
         {
-            if let GitError::CommandFailed { ref stderr, .. } = err {
-                let lower = stderr.to_ascii_lowercase();
-                if lower.contains("nothing to commit")
-                    || lower.contains("no changes added to commit")
-                    || lower.contains("nothing added to commit")
-                {
-                    return Err(GitError::NothingToCommit);
-                }
-            }
-            return Err(err);
+            return Err(GitError::CommandFailed {
+                subcommand: "commit".to_owned(),
+                stderr: "cannot commit content while a merge, cherry-pick, or revert is in progress"
+                    .to_owned(),
+            });
+        }
+        wait_for_index_lock(&git_dir).await?;
+        let index = PrivateIndex::new(&git_dir);
+        let git = async |subcommand: &str, options: &[&str], paths: &[String], private: bool| {
+            let args: Vec<String> = std::iter::once(subcommand)
+                .chain(options.iter().copied())
+                .chain((!paths.is_empty()).then_some("--"))
+                .map(str::to_owned)
+                .chain(paths.iter().cloned())
+                .collect();
+            let index = private.then_some(index.0.as_path());
+            run_git_with_lock_retry(&canonical_root, subcommand, &args, &clean_author, index).await
+        };
+
+        // Names that only find a file because the disk ignores case are the old side of a rename.
+        let (stale, current): (Vec<String>, Vec<String>) =
+            validated_paths.iter().cloned().partition(|path| {
+                SafePath::resolve(&canonical_root, path)
+                    .is_ok_and(|safe| safe.relative().to_string_lossy().replace('\\', "/") != *path)
+            });
+        // The user's index decides what is ignored: a file they added with `git add -f` is tracked.
+        let list = ["--others", "--ignored", "--exclude-standard", "-z"];
+        let ignored = git("ls-files", &list, &validated_paths, false).await?;
+        let dropped: Vec<String> = ignored
+            .split_terminator('\0')
+            .map(str::to_owned)
+            .chain(stale)
+            .collect();
+
+        let head = git("rev-parse", &["--verify", "--quiet", "HEAD"], &[], false).await;
+        let base = if head.is_ok() { "HEAD" } else { "--empty" };
+        git("read-tree", &[base], &[], true).await?;
+        if !current.is_empty() {
+            // Unlike `git add`, this accepts a path that is neither on disk nor known to Git.
+            git("update-index", &["--add", "--remove"], &current, true).await?;
+        }
+        if !dropped.is_empty() {
+            git("update-index", &["--force-remove"], &dropped, true).await?;
+        }
+        let diff = ["--cached", "--name-only", "--no-renames", "-z"];
+        let committed_files: Vec<String> = git("diff", &diff, &[], true)
+            .await?
+            .split_terminator('\0')
+            .map(str::to_owned)
+            .collect();
+        if committed_files.is_empty() {
+            return Err(GitError::NothingToCommit);
+        }
+        git("commit", &["-m", &sanitized_message], &[], true).await?;
+        if let Err(err) = git("reset", &["--quiet"], &validated_paths, false).await {
+            tracing::warn!(
+                target: "stoke::git",
+                error = %err,
+                "committed, but the index still shows the old version of the files"
+            );
         }
 
         // 3. Read back the newly created HEAD commit via pure-Rust `gix`.
@@ -894,7 +932,7 @@ impl GitService {
             branch,
             author_name: clean_author.name,
             author_email: clean_author.email,
-            committed_files: validated_paths,
+            committed_files,
         })
     }
 
@@ -929,19 +967,23 @@ impl GitService {
             .replace("{action}", &sanitize_template_token(action))
             .replace("{slug}", &sanitize_template_token(slug));
 
-        match self.stage_and_commit(paths, &message, author).await {
-            Ok(result) => Some(result),
-            Err(GitError::NothingToCommit | GitError::NotARepository { .. }) => None,
-            Err(err) => {
-                tracing::warn!(
-                    target: "stoke::git",
-                    error = %err,
-                    paths = ?paths,
-                    "best-effort git.auto_commit skipped"
-                );
-                None
+        // One save can touch more files than a single commit accepts, so split it.
+        let mut last = None;
+        for batch in paths.chunks(MAX_STAGE_PATHS) {
+            match self.stage_and_commit(batch, &message, author).await {
+                Ok(result) => last = Some(result),
+                Err(GitError::NothingToCommit | GitError::NotARepository { .. }) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        target: "stoke::git",
+                        error = %err,
+                        paths = ?batch,
+                        "best-effort git.auto_commit skipped"
+                    );
+                }
             }
         }
+        last
     }
 }
 
@@ -1683,14 +1725,48 @@ fn collect_commit_changed_files(repo: &gix::Repository, commit: &gix::Commit<'_>
 // Hardened Non-Interactive `git` CLI Subprocess Execution & `index.lock` Retry
 // =============================================================================
 
+/// Index file for one commit, removed when dropped.
+struct PrivateIndex(PathBuf);
+
+impl PrivateIndex {
+    fn new(git_dir: &Path) -> Self {
+        Self(git_dir.join(format!("stoke-index-{}", std::process::id())))
+    }
+}
+
+impl Drop for PrivateIndex {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Waits for another Git process to release the user's index, which is updated after the commit.
+async fn wait_for_index_lock(git_dir: &Path) -> Result<(), GitError> {
+    let lock = git_dir.join("index.lock");
+    for delay_ms in INDEX_LOCK_BACKOFF_MS {
+        if !lock.exists() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    }
+    if lock.exists() {
+        return Err(GitError::IndexLocked {
+            path: ".git/index.lock".to_owned(),
+            attempts: INDEX_LOCK_MAX_ATTEMPTS,
+        });
+    }
+    Ok(())
+}
+
 async fn run_git_with_lock_retry(
     canonical_root: &Path,
     subcommand: &str,
     args: &[String],
     author: &GitAuthor,
+    index: Option<&Path>,
 ) -> Result<String, GitError> {
     for (attempt, &base_delay_ms) in INDEX_LOCK_BACKOFF_MS.iter().enumerate() {
-        let output = run_git_once(canonical_root, subcommand, args, author).await?;
+        let output = run_git_once(canonical_root, subcommand, args, author, index).await?;
         if output.status.success() {
             return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
         }
@@ -1748,8 +1824,12 @@ async fn run_git_once(
     subcommand: &str,
     args: &[String],
     author: &GitAuthor,
+    index: Option<&Path>,
 ) -> Result<std::process::Output, GitError> {
     let mut cmd = Command::new("git");
+    if let Some(index) = index {
+        cmd.env("GIT_INDEX_FILE", index);
+    }
     cmd.current_dir(canonical_root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1776,6 +1856,9 @@ async fn run_git_once(
         .arg("core.hooksPath=/dev/null")
         .arg("-c")
         .arg("core.fsmonitor=false")
+        // Record a rename that changes only letter case instead of keeping the old name.
+        .arg("-c")
+        .arg("core.ignorecase=false")
         .arg("-c")
         .arg(format!("user.name={}", author.name))
         .arg("-c")
@@ -1824,6 +1907,11 @@ mod tests {
             fs::create_dir_all(parent).unwrap();
         }
         fs::write(&abs, bytes).unwrap();
+    }
+
+    fn git_output(dir: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git").current_dir(dir).args(args).output().unwrap();
+        String::from_utf8(output.stdout).unwrap()
     }
 
     fn init_fixture_repo() -> TempDir {
@@ -2186,6 +2274,107 @@ mod tests {
             .await
             .expect("transient lock retry should succeed");
         assert_eq!(ok.summary, "content: succeeds after lock release");
+    }
+
+    #[tokio::test]
+    async fn auto_commit_handles_untracked_deletes_moves_and_large_saves() {
+        let dir = init_fixture_repo();
+        let svc = GitService::new(dir.path());
+        let config = GitConfig {
+            enabled: true,
+            auto_commit: true,
+            ..GitConfig::default()
+        };
+        let commit = async |paths: &[&str]| {
+            let paths: Vec<String> = paths.iter().map(|p| (*p).to_owned()).collect();
+            svc.auto_commit_paths(&config, &paths, "tags", "delete", "x", &GitAuthor::stoke_default())
+                .await
+        };
+
+        // Created and deleted without a commit in between: Git never knew the second path.
+        let kept = "content/taxonomies/tags/kept.yaml";
+        write_file(dir.path(), kept, b"title: Kept\n");
+        let result = commit(&[kept, "content/taxonomies/tags/gone.yaml"]).await.unwrap();
+        assert_eq!(result.committed_files, [kept]);
+        assert!(commit(&["content/taxonomies/tags/gone.yaml"]).await.is_none());
+
+        // A move commits the new file and the removal of the old one.
+        let moved = "content/taxonomies/tags/moved.yaml";
+        fs::rename(dir.path().join(kept), dir.path().join(moved)).unwrap();
+        commit(&[moved, kept]).await.unwrap();
+        assert!(svc.status().await.unwrap().iter().all(|f| !f.path.contains("taxonomies")));
+
+        // A rename that changes only letter case drops the old name, also where the disk ignores case.
+        let upper = "content/taxonomies/tags/MOVED.yaml";
+        fs::rename(dir.path().join(moved), dir.path().join(upper)).unwrap();
+        assert_eq!(commit(&[upper, moved]).await.unwrap().committed_files, [upper, moved]);
+        let tree = git_output(dir.path(), &["ls-tree", "-r", "--name-only", "HEAD"]);
+        assert!(tree.contains(upper) && !tree.contains(moved), "{tree}");
+
+        // macOS hands out decomposed names that Git stores composed.
+        let decomposed = "content/taxonomies/tags/cafe\u{301}.yaml";
+        write_file(dir.path(), decomposed, b"title: Cafe\n");
+        commit(&[decomposed]).await.unwrap();
+        fs::remove_file(dir.path().join(decomposed)).unwrap();
+        commit(&[decomposed]).await.unwrap();
+        assert!(!git_output(dir.path(), &["ls-tree", "-r", "--name-only", "HEAD"]).contains("caf"));
+
+        let many: Vec<String> = (0..MAX_STAGE_PATHS + 1)
+            .map(|i| format!("content/taxonomies/tags/t{i}.yaml"))
+            .collect();
+        for path in &many {
+            write_file(dir.path(), path, b"title: T\n");
+        }
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        commit(&many).await.unwrap();
+        assert!(svc.status().await.unwrap().iter().all(|f| !f.path.contains("taxonomies")));
+    }
+
+    #[tokio::test]
+    async fn the_first_commit_of_a_repository_works() {
+        let dir = TempDir::new().unwrap();
+        git_setup(dir.path(), &["init", "-b", "main"]);
+        let path = "content/taxonomies/tags/first.yaml".to_owned();
+        write_file(dir.path(), &path, b"title: First\n");
+        let svc = GitService::new(dir.path());
+        let paths = [path.clone()];
+        let author = GitAuthor::stoke_default();
+        let result = svc.stage_and_commit(&paths, "content: first", &author).await.unwrap();
+        assert_eq!(result.committed_files, [path]);
+        assert!(svc.status().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn commits_skip_ignored_files_and_never_touch_what_the_user_staged() {
+        let dir = init_fixture_repo();
+        let svc = GitService::new(dir.path());
+        let author = GitAuthor::stoke_default();
+        let [public, secret, theirs] =
+            ["public", "secret", "theirs"].map(|n| format!("content/taxonomies/tags/{n}.yaml"));
+        write_file(dir.path(), ".gitignore", b"secret.yaml\n");
+        for path in [&public, &secret, &theirs] {
+            write_file(dir.path(), path, b"title: T\n");
+        }
+        git_setup(dir.path(), &["add", &theirs]);
+        let staged = || git_output(dir.path(), &["diff", "--cached", "--name-only"]);
+
+        let paths = [public.clone(), secret.clone()];
+        let result = svc.stage_and_commit(&paths, "content: tags", &author).await.unwrap();
+        assert_eq!(result.committed_files, std::slice::from_ref(&public));
+        assert_eq!(staged().trim(), theirs);
+        assert!(matches!(
+            svc.stage_and_commit(&[secret], "content: secret", &author).await,
+            Err(GitError::NothingToCommit)
+        ));
+
+        // A commit that can't go through leaves the index as it was.
+        write_file(dir.path(), &public, b"title: Changed\n");
+        fs::write(dir.path().join(".git/MERGE_HEAD"), "").unwrap();
+        assert!(svc.stage_and_commit(&[public], "content: merge", &author).await.is_err());
+        assert_eq!(staged().trim(), theirs);
+        assert!(!fs::read_dir(dir.path().join(".git")).unwrap().any(|entry| {
+            entry.unwrap().file_name().to_string_lossy().starts_with("stoke-index")
+        }));
     }
 
     #[tokio::test]

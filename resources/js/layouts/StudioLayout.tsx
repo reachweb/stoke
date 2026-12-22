@@ -25,6 +25,7 @@ import {
     X,
 } from 'lucide-react';
 import { CommandPalette } from '@/components/studio/CommandPalette';
+import { RailSubmenu, type RailSubmenuItem } from '@/components/studio/RailSubmenu';
 import { StokeLogo, shouldUseStokeLogo } from '@/components/studio/StokeLogo';
 import {
     DropdownMenu,
@@ -69,6 +70,10 @@ export interface StudioTopBarHelpers {
 export interface StudioLayoutProps {
     breadcrumbs?: StudioBreadcrumb[];
     activeSection?: StudioNavSection;
+    /** Active collection handle when inside `/cp/collections/{handle}` so the Collections submenu highlights the child item (`frame:xc1wo8gc4i`). */
+    activeCollectionHandle?: string;
+    /** Active taxonomy handle when inside `/cp/taxonomies/{handle}`, highlighted in the Taxonomies submenu (`frame:piw1ezj7qo`). */
+    activeTaxonomyHandle?: string;
     /** Explicit list of nav section keys to show locked/greyed (augmented automatically from `auth.user.permissions`). */
     lockedSections?: StudioNavSection[];
     topBarActions?: React.ReactNode;
@@ -86,6 +91,46 @@ export interface StudioLayoutProps {
 }
 
 const RAIL_COLLAPSED_KEY = 'stoke-rail-collapsed';
+
+/**
+ * Expanded state of a rail submenu: open while its section is active, otherwise as last left
+ * (persisted in `localStorage`).
+ */
+function useRailSubmenuState(
+    storageKey: string,
+    sectionActive: boolean,
+    activeHandle?: string,
+): readonly [boolean, () => void] {
+    const [expanded, setExpanded] = React.useState<boolean>(() => {
+        if (sectionActive) return true;
+        if (typeof window === 'undefined') return false;
+        try {
+            return window.localStorage.getItem(storageKey) === 'true';
+        } catch {
+            return false;
+        }
+    });
+
+    React.useEffect(() => {
+        if (sectionActive && activeHandle) {
+            setExpanded(true);
+        }
+    }, [sectionActive, activeHandle]);
+
+    const toggle = React.useCallback(() => {
+        setExpanded((prev) => {
+            const next = !prev;
+            try {
+                window.localStorage.setItem(storageKey, String(next));
+            } catch {
+                // Ignore storage errors.
+            }
+            return next;
+        });
+    }, [storageKey]);
+
+    return [expanded, toggle];
+}
 
 function hasPermission(
     user: SharedUser | null | undefined,
@@ -156,6 +201,8 @@ interface NavItemDef {
 export function StudioLayout({
     breadcrumbs = [{ label: 'Home' }],
     activeSection,
+    activeCollectionHandle,
+    activeTaxonomyHandle,
     lockedSections = [],
     topBarActions,
     mobileAction,
@@ -199,6 +246,16 @@ export function StudioLayout({
     const { theme, setTheme } = useTheme();
     const [paletteOpen, setPaletteOpen] = React.useState(false);
     const [mobileDrawerOpen, setMobileDrawerOpen] = React.useState(false);
+    const [collectionsExpanded, toggleCollectionsExpanded] = useRailSubmenuState(
+        'stoke-collections-submenu-open',
+        activeSection === 'collections',
+        activeCollectionHandle,
+    );
+    const [taxonomiesExpanded, toggleTaxonomiesExpanded] = useRailSubmenuState(
+        'stoke-taxonomies-submenu-open',
+        activeSection === 'taxonomies',
+        activeTaxonomyHandle,
+    );
     const [railCollapsed, setRailCollapsed] = React.useState<boolean>(() => {
         if (typeof window === 'undefined') return false;
         try {
@@ -224,15 +281,12 @@ export function StudioLayout({
     // `page.props.flash` into Sonner toasts once per unique payload.
     useFlashToasts(page.flash, page.props.flash);
 
-    const firstCollectionUrl =
-        nav.collections.length > 0
-            ? `${cpPrefix}/collections/${nav.collections[0].handle}`
-            : `${cpPrefix}/collections`;
+    const collectionsIndexUrl = `${cpPrefix}/collections`;
 
     useHotkeys({
         onOpenCommandPalette: () => setPaletteOpen((open) => !open),
         onGoToHome: () => router.visit(cpPrefix),
-        onGoToCollections: () => router.visit(firstCollectionUrl),
+        onGoToCollections: () => router.visit(collectionsIndexUrl),
         onGoToInbox: () => router.visit(`${cpPrefix}/ai-inbox`),
     });
 
@@ -250,17 +304,14 @@ export function StudioLayout({
             {
                 key: 'collections',
                 label: 'Collections',
-                href: firstCollectionUrl,
+                href: collectionsIndexUrl,
                 icon: Layers,
                 count: nav.collections.length,
             },
             {
                 key: 'taxonomies',
                 label: 'Taxonomies',
-                href:
-                    nav.taxonomies.length > 0
-                        ? `${cpPrefix}/taxonomies/${nav.taxonomies[0].handle}`
-                        : `${cpPrefix}/taxonomies`,
+                href: `${cpPrefix}/taxonomies`,
                 icon: Tags,
                 count: nav.taxonomies.length,
             },
@@ -289,7 +340,7 @@ export function StudioLayout({
                 count: nav.assetsCount,
             },
         ],
-        [cpPrefix, firstCollectionUrl, nav],
+        [collectionsIndexUrl, cpPrefix, nav],
     );
 
     const systemItems: NavItemDef[] = React.useMemo(
@@ -348,6 +399,46 @@ export function StudioLayout({
 
     const effectiveRailCollapsed = focusMode || collapseRail || railCollapsed;
 
+    // Sections with child items get an expandable submenu; when they have none, the plain row with
+    // count `0` and no chevron is shown instead (`frame:08wwm4pca2`, `frame:hmsvpekphc`).
+    const submenus: Partial<
+        Record<
+            StudioNavSection,
+            {
+                allLabel: string;
+                items: RailSubmenuItem[];
+                activeHandle?: string;
+                expanded: boolean;
+                onToggle: () => void;
+            }
+        >
+    > = {
+        collections: {
+            allLabel: 'All collections',
+            items: nav.collections.map((col) => ({
+                handle: col.handle,
+                title: col.title,
+                count: col.entryCount,
+                href: `${cpPrefix}/collections/${col.handle}`,
+            })),
+            activeHandle: activeCollectionHandle,
+            expanded: collectionsExpanded,
+            onToggle: toggleCollectionsExpanded,
+        },
+        taxonomies: {
+            allLabel: 'All taxonomies',
+            items: nav.taxonomies.map((tax) => ({
+                handle: tax.handle,
+                title: tax.title,
+                count: tax.termCount,
+                href: `${cpPrefix}/taxonomies/${tax.handle}`,
+            })),
+            activeHandle: activeTaxonomyHandle,
+            expanded: taxonomiesExpanded,
+            onToggle: toggleTaxonomiesExpanded,
+        },
+    };
+
     const renderNavList = (mobile: boolean) => {
         const collapsed = !mobile && effectiveRailCollapsed;
         const itemHeight = mobile ? 'h-[42px] text-[15px] gap-3 px-3 rounded-md' : 'h-8 text-[13.5px] gap-2.5 px-2.5 rounded-sm';
@@ -369,6 +460,25 @@ export function StudioLayout({
                     {items.map((item) => {
                         const Icon = item.icon;
                         const active = activeSection === item.key;
+
+                        const submenu = submenus[item.key];
+                        if (submenu && !item.locked && submenu.items.length > 0) {
+                            return (
+                                <RailSubmenu
+                                    key={item.key}
+                                    navKey={item.key}
+                                    label={item.label}
+                                    icon={item.icon}
+                                    indexUrl={item.href}
+                                    active={active}
+                                    variant={collapsed ? 'collapsed' : mobile ? 'mobile' : 'desktop'}
+                                    onNavigate={
+                                        mobile ? () => setMobileDrawerOpen(false) : undefined
+                                    }
+                                    {...submenu}
+                                />
+                            );
+                        }
 
                         const linkNode = (
                             <Link

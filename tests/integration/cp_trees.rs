@@ -1032,3 +1032,167 @@ async fn entry_editor_resolves_aesop_and_replicator_blocks_and_hydrates_nested_r
     })
     .await
 }
+
+#[laravel::test]
+async fn navigation_without_ids_round_trips_without_synthesizing_id_lines() -> laravel::Result<()> {
+    let workspace = build_tree_workspace();
+    let nav_path = workspace
+        .path()
+        .join("content/trees/navigations/default/main.yaml");
+    let original_yaml = format!(
+        r#"title: Main Navigation
+max_depth: 3
+tree:
+  - title: Home
+    entry_id: {PAGE_HOME_ID}
+  - title: About
+    entry_id: {PAGE_ABOUT_ID}
+  - title: GitHub
+    url: https://github.com/reachweb/stoke
+"#
+    );
+    fs::write(&nav_path, &original_yaml).expect("write id-less main.yaml");
+
+    let app = app_for_workspace(workspace.path());
+
+    app.scope(async || {
+        let admin = create!(User {
+            name: "Theo Brennan",
+            email: "theo-nav-noids@fieldnotes.dev",
+            password: "NavNoIdsAdminPass2026!",
+            is_super_admin: true,
+        })
+        .await?;
+
+        // 1. GET returns `id: null` for items without explicit YAML IDs (no synthetic `nav_0`).
+        let get_resp = app
+            .get("/cp/navigations/main")
+            .header("Accept", "application/json")
+            .acting_as(&admin)
+            .await;
+        get_resp.assert_ok();
+        let nav_json: Value = get_resp.json();
+        assert_eq!(nav_json["tree"][0]["id"], Value::Null);
+        assert_eq!(nav_json["tree"][1]["id"], Value::Null);
+        assert_eq!(nav_json["tree"][2]["id"], Value::Null);
+        let etag = nav_json["navigation"]["etag"].as_str().unwrap().to_owned();
+
+        // 2. Round-tripping unchanged items with `id: null` produces a zero-byte YAML diff.
+        app.put("/cp/navigations/main")
+            .header("Accept", "application/json")
+            .json(json!({
+                "title": "Main Navigation",
+                "maxDepth": 3,
+                "site": "default",
+                "expectedEtag": etag,
+                "tree": [
+                    { "id": null, "title": "Home", "entryId": PAGE_HOME_ID, "visible": true, "children": [] },
+                    { "id": null, "title": "About", "entryId": PAGE_ABOUT_ID, "visible": true, "children": [] },
+                    { "id": null, "title": "GitHub", "url": "https://github.com/reachweb/stoke", "visible": true, "children": [] }
+                ]
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_ok();
+
+        let round_tripped = fs::read_to_string(&nav_path).expect("read round-tripped yaml");
+        assert_eq!(
+            round_tripped, original_yaml,
+            "unchanged ID-less navigation must round-trip with zero diff and no synthetic id lines"
+        );
+
+        // 3. Reordering and adding a new item with `id: null` omits `id:` everywhere in YAML.
+        app.put("/cp/navigations/main")
+            .header("Accept", "application/json")
+            .json(json!({
+                "title": "Main Navigation",
+                "maxDepth": 3,
+                "site": "default",
+                "tree": [
+                    { "id": null, "title": "Home", "entryId": PAGE_HOME_ID, "visible": true, "children": [] },
+                    { "id": null, "title": "GitHub", "url": "https://github.com/reachweb/stoke", "visible": true, "children": [] },
+                    { "id": null, "title": "About", "entryId": PAGE_ABOUT_ID, "visible": true, "children": [] },
+                    { "id": null, "title": "Pricing", "url": "/pricing", "visible": true, "children": [] }
+                ]
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_ok();
+
+        let saved_yaml = fs::read_to_string(&nav_path).expect("read saved yaml");
+        assert!(
+            !saved_yaml.contains("\n  - id:") && !saved_yaml.contains("\n    id:"),
+            "saving ID-less navigation items must not add `id:` lines to YAML:\n{saved_yaml}"
+        );
+        assert!(saved_yaml.contains("title: Pricing"));
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn saves_the_loader_could_not_read_back_return_422_and_change_nothing() -> laravel::Result<()> {
+    let workspace = build_tree_workspace();
+    let root = workspace.path();
+    let app = app_for_workspace(root);
+
+    app.scope(async || {
+        let admin = create!(User {
+            name: "Theo Brennan",
+            email: "theo@fieldnotes.dev",
+            password: "ReadbackAdminPass2026!",
+            is_super_admin: true,
+        })
+        .await?;
+        let state = laravel::resolve::<AppState>().await?;
+        let entry_file = root.join(&state.content_store.load().entries_by_id[PAGE_ABOUT_ID].source_path);
+        let nav_file = root.join("content/trees/navigations/default/main.yaml");
+        let before = [fs::read(&entry_file).unwrap(), fs::read(&nav_file).unwrap()];
+
+        let entry_url = format!("/cp/collections/pages/entries/{PAGE_ABOUT_ID}");
+        let editor: Value = app
+            .get(&entry_url)
+            .header("Accept", "application/json")
+            .acting_as(&admin)
+            .await
+            .json();
+        // Lists nested 20 levels deep in a rich-text field.
+        let paragraph = json!({ "type": "paragraph" });
+        let list = (0..20).fold(paragraph, |inner, _| {
+            json!({ "type": "bulletList", "content": [{ "type": "listItem", "content": [inner] }] })
+        });
+        let mut data = editor["entry"]["data"].clone();
+        data["body"] = json!([{ "kind": "prose", "node": list }]);
+        let entry = json!({
+            "slug": editor["entry"]["slug"],
+            "status": editor["entry"]["status"],
+            "publishedAt": editor["entry"]["publishedAt"],
+            "data": data,
+        });
+        let navigation = json!({
+            "title": "Main",
+            "tree": [{ "title": "Home", "url": "/", "data": { "note": "a".repeat(1024 * 1024 + 1) } }],
+        });
+        for (url, body, field, reason) in [
+            (entry_url.as_str(), entry, "data.body", "nested too deeply"),
+            ("/cp/navigations/main", navigation, "tree", "larger than the 1 MB"),
+        ] {
+            let response = app
+                .put(url)
+                .header("Accept", "application/json")
+                .json(body)
+                .acting_as(&admin)
+                .await;
+            response.assert_status(422);
+            let reply: Value = response.json();
+            let message = reply["errors"][field][0].as_str().unwrap_or_else(|| panic!("{reply}"));
+            assert!(message.contains(reason), "{message}");
+        }
+
+        assert!([fs::read(&entry_file).unwrap(), fs::read(&nav_file).unwrap()] == before);
+        state.content_store.reload_full().await.expect("the project still loads");
+        Ok(())
+    })
+    .await
+}

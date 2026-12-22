@@ -20,6 +20,7 @@
 //! 5. Fail-closed RBAC: users without `entries.publish` receive `403 Forbidden` on `/publish`,
 //!    `/schedule`, and `/reviews/{id}/decide`; unassigned publishers without `reviews.approve`
 //!    cannot decide another reviewer's review (`403`).
+//! 6. An MCP caller without publish rights can't change an entry that waits for its schedule.
 
 use std::collections::HashSet;
 use std::fs;
@@ -1645,6 +1646,378 @@ async fn plain_queue_work_without_queue_flag_publishes_scheduled_entry() -> lara
             "docker-compose.yml worker command must cover default, workflows, and webhooks queues"
         );
 
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn create_entry_supports_scheduled_and_in_review_workflows_atomically() -> laravel::Result<()> {
+    let dir = build_workflows_workspace();
+    let app = workflows_app(dir.path());
+
+    app.scope(async || {
+        let admin = create!(User {
+            name: "Elena Vance",
+            email: "elena-create-wf@fieldnotes.dev",
+            password: "password-secret-123",
+            is_super_admin: true,
+        })
+        .await?;
+
+        let viewer_role = create!(Role {
+            handle: "viewer_only",
+            title: "Viewer",
+            permissions: json!(["entries.view"]),
+        })
+        .await?;
+        let viewer = create!(User {
+            name: "Viewer Person",
+            email: "viewer-create-wf@fieldnotes.dev",
+            password: "password-secret-123",
+            is_super_admin: false,
+        })
+        .await?;
+        assign_role(&viewer, &viewer_role).await?;
+
+        let state = laravel::resolve::<AppState>().await?;
+        let now_chrono = app::compat::workflow::jiff_to_chrono(laravel::now().timestamp())?;
+        let past_at = (now_chrono - ChronoDuration::hours(2)).to_rfc3339();
+        let future_at = (now_chrono + ChronoDuration::hours(6)).to_rfc3339();
+
+        // 1. Scheduling a new entry with missing or past publish time fails 422 without writing to disk.
+        app.post("/cp/collections/articles")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({
+                "slug": "bad-past-schedule",
+                "status": "scheduled",
+                "publishedAt": past_at,
+                "data": { "title": "Past Schedule" }
+            }))
+            .await
+            .assert_unprocessable();
+        assert!(
+            !dir.path()
+                .join("content/collections/articles/bad-past-schedule.md")
+                .exists(),
+            "failed scheduled create must not write an orphan entry to disk"
+        );
+
+        // 2. Scheduling a new entry with a future timestamp persists entry + EntrySchedule + workflow.
+        let sched_resp = app
+            .post("/cp/collections/articles")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({
+                "slug": "future-launch",
+                "status": "scheduled",
+                "publishedAt": future_at,
+                "data": { "title": "Future Launch" }
+            }))
+            .await;
+        sched_resp.assert_created();
+        let sched_json = sched_resp.json();
+        let sched_id = sched_json["id"].as_str().expect("scheduled entry id").to_owned();
+        assert_eq!(sched_json["status"], "scheduled");
+        assert!(sched_json["scheduleNonce"].is_string());
+        assert!(sched_json["workflowRunId"].is_string());
+
+        let saved_sched = state
+            .content_store
+            .load()
+            .entry(&sched_id)
+            .expect("scheduled entry in graph")
+            .clone();
+        assert_eq!(saved_sched.status, EntryStatus::Scheduled);
+        assert!(saved_sched.published_at.is_some());
+
+        let schedule_row = EntrySchedule::query()
+            .filter(EntrySchedule::entry_id.eq(&sched_id))
+            .first()
+            .await?
+            .expect("EntrySchedule row persisted for newly created scheduled entry");
+        assert!(schedule_row.workflow_run_id.is_some());
+
+        // Editor GET immediately exposes `activeSchedule`.
+        let edit_sched = app
+            .get(format!("/cp/collections/articles/entries/{sched_id}"))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .await;
+        edit_sched.assert_ok();
+        assert!(edit_sched.json()["activeSchedule"].is_object());
+
+        // 3. Submitting a new entry for review with an ineligible reviewer fails 422 without writing to disk.
+        app.post("/cp/collections/articles")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({
+                "slug": "bad-reviewer-entry",
+                "status": "in_review",
+                "reviewerId": viewer.id,
+                "note": "Please look",
+                "data": { "title": "Bad Reviewer" }
+            }))
+            .await
+            .assert_unprocessable();
+        assert!(
+            !dir.path()
+                .join("content/collections/articles/bad-reviewer-entry.md")
+                .exists(),
+            "failed in_review create must not write an orphan entry to disk"
+        );
+
+        // 4. Submitting a new entry for review with an eligible reviewer & note persists entry + EditorialReview + workflow.
+        let review_resp = app
+            .post("/cp/collections/articles")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({
+                "slug": "fresh-review-piece",
+                "status": "in_review",
+                "reviewerId": admin.id,
+                "note": "  Double check figures.  ",
+                "data": { "title": "Fresh Review Piece" }
+            }))
+            .await;
+        review_resp.assert_created();
+        let review_json = review_resp.json();
+        let review_entry_id = review_json["id"].as_str().expect("review entry id").to_owned();
+        let review_id = review_json["reviewId"].as_i64().expect("review id");
+        assert_eq!(review_json["status"], "in_review");
+        assert_eq!(review_json["reviewerId"], admin.id);
+        assert!(review_json["workflowRunId"].is_string());
+
+        let review_row = EditorialReview::find_or_fail(review_id).await?;
+        assert_eq!(review_row.entry_id, review_entry_id);
+        assert_eq!(review_row.status, "in_review");
+        assert_eq!(review_row.reviewer_id, Some(admin.id));
+        assert_eq!(review_row.notes.as_deref(), Some("Double check figures."));
+        assert!(review_row.workflow_run_id.is_some());
+
+        // Editor GET immediately exposes `activeReview` with reviewer and note.
+        let edit_review = app
+            .get(format!("/cp/collections/articles/entries/{review_entry_id}"))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .await;
+        edit_review.assert_ok();
+        let edit_review_json = edit_review.json();
+        assert_eq!(edit_review_json["activeReview"]["reviewerId"], admin.id);
+        assert_eq!(
+            edit_review_json["activeReview"]["note"],
+            "Double check figures."
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+/// Calls one MCP tool in process as a token holding `scopes`; returns `(is_error, payload)`.
+async fn call_mcp_tool(
+    state: &AppState,
+    scopes: &[&str],
+    tool: &str,
+    arguments: Value,
+) -> (bool, Value) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let scopes = scopes.iter().map(|s| (*s).to_owned()).collect();
+    let caller = stoke_mcp::McpCallerContext::from_token(7, None, "mcp_token:7", scopes, false);
+    let server = app::services::mcp_sinks::build_http_mcp_server_with_policy_flag(state, None)
+        .await
+        .expect("build MCP server")
+        .with_default_caller(caller);
+    let (client, transport) = tokio::io::duplex(256 * 1024);
+    let task = tokio::spawn(async move { server.serve_transport(transport).await.expect("serve") });
+    let (read, mut write) = tokio::io::split(client);
+    let mut lines = BufReader::new(read).lines();
+    let messages = [
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25", "capabilities": {},
+                "clientInfo": { "name": "workflow-test", "version": "0" }
+            }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": tool, "arguments": arguments }
+        }),
+    ];
+    for message in &messages {
+        write.write_all(format!("{message}\n").as_bytes()).await.expect("write message");
+        if message["id"] == 1 {
+            lines.next_line().await.expect("read initialize").expect("initialize response");
+        }
+    }
+    let line = lines.next_line().await.expect("read result").expect("tool response");
+    let response: Value = serde_json::from_str(&line).expect("JSON-RPC response");
+    let text = response["result"]["content"][0]["text"].as_str().expect("tool text");
+    let payload = serde_json::from_str(text).expect("tool JSON");
+    drop((lines, write));
+    task.await.expect("server task");
+    (response["result"]["isError"] == true, payload)
+}
+
+#[laravel::test]
+async fn mcp_caller_without_publish_cannot_change_what_a_schedule_will_publish() -> laravel::Result<()>
+{
+    let dir = build_workflows_workspace();
+    let app = workflows_app(dir.path());
+
+    app.scope(async || {
+        let role = create!(Role {
+            handle: "publisher",
+            title: "Publisher",
+            permissions: json!(["entries.view", "entries.edit", "entries.publish"]),
+        })
+        .await?;
+        let publisher = create!(User {
+            name: "Elena Vance",
+            email: "elena@fieldnotes.dev",
+            password: "password-secret-123",
+        })
+        .await?;
+        assign_role(&publisher, &role).await?;
+
+        let state = laravel::resolve::<AppState>().await?;
+        let now = app::compat::workflow::jiff_to_chrono(laravel::now().timestamp())?;
+        let publish_at = now + ChronoDuration::hours(2);
+        let scheduled = app
+            .post(format!("/cp/collections/articles/entries/{ARTICLE_ID}/schedule"))
+            .acting_as(&publisher)
+            .header("accept", "application/json")
+            .json(json!({
+                "publishAt": publish_at.to_rfc3339(),
+                "slug": "winter-notes",
+                "data": { "title": "Winter Notes", "summary": "Approved by a person." }
+            }))
+            .await;
+        scheduled.assert_ok();
+        let nonce = scheduled.json()["scheduleNonce"].as_str().expect("nonce").to_owned();
+        let file = dir.path().join("content/collections/articles/winter-notes.md");
+        let before = fs::read_to_string(&file)?;
+
+        let (is_error, result) = call_mcp_tool(
+            &state,
+            &["mcp:read", "mcp:write"],
+            "upsert_entry",
+            json!({
+                "id": ARTICLE_ID, "collection": "articles", "slug": "winter-notes",
+                "status": "scheduled", "published_at": publish_at.to_rfc3339(),
+                "data": { "title": "Winter Notes", "summary": "Written by the agent." }
+            }),
+        )
+        .await;
+        let after = fs::read_to_string(&file)?;
+
+        let run = app
+            .workflow(ScheduledPublishWorkflow {
+                entry_id: ARTICLE_ID.to_owned(),
+                collection: "articles".to_owned(),
+                site: "default".to_owned(),
+                publish_at_rfc3339: publish_at.to_rfc3339(),
+                schedule_nonce: nonce,
+            })
+            .await;
+        run.assert_sleeping();
+        app.travel(3.hours());
+        run.advance()
+            .await
+            .assert_completed_with(ScheduledPublishOutcome::Published);
+        let public = app.get("/articles/winter-notes").await;
+        public.assert_ok();
+        let html = public.text();
+        assert!(html.contains("Approved by a person."), "the schedule published: {html}");
+
+        assert!(is_error, "the edit should have been refused: {result}");
+        assert_eq!(result["error"]["code"], "DRAFT_POLICY_ENFORCED");
+        assert_eq!(after, before);
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn mcp_caller_without_publish_cannot_revive_a_leftover_schedule() -> laravel::Result<()> {
+    let dir = build_workflows_workspace();
+    let app = workflows_app(dir.path());
+
+    app.scope(async || {
+        let role = create!(Role {
+            handle: "publisher",
+            title: "Publisher",
+            permissions: json!(["entries.view", "entries.edit", "entries.publish"]),
+        })
+        .await?;
+        let publisher = create!(User {
+            name: "Elena Vance",
+            email: "elena@fieldnotes.dev",
+            password: "password-secret-123",
+        })
+        .await?;
+        assign_role(&publisher, &role).await?;
+
+        let state = laravel::resolve::<AppState>().await?;
+        let now = app::compat::workflow::jiff_to_chrono(laravel::now().timestamp())?;
+        let publish_at = now + ChronoDuration::hours(2);
+        let scheduled = app
+            .post(format!("/cp/collections/articles/entries/{ARTICLE_ID}/schedule"))
+            .acting_as(&publisher)
+            .header("accept", "application/json")
+            .json(json!({
+                "publishAt": publish_at.to_rfc3339(),
+                "slug": "winter-notes",
+                "data": { "title": "Winter Notes", "summary": "Approved by a person." }
+            }))
+            .await;
+        scheduled.assert_ok();
+        let nonce = scheduled.json()["scheduleNonce"].as_str().expect("nonce").to_owned();
+
+        // Moving the entry back to draft outside the Control Panel leaves its schedule behind.
+        let entry = |status: &str, summary: &str| {
+            json!({
+                "id": ARTICLE_ID, "collection": "articles", "slug": "winter-notes", "status": status,
+                "data": { "title": "Winter Notes", "summary": summary }
+            })
+        };
+        let draft = entry("draft", "Approved by a person.");
+        let (is_error, result) = call_mcp_tool(&state, &["mcp:*"], "upsert_entry", draft).await;
+        assert!(!is_error, "{result}");
+        assert_eq!(EntrySchedule::query().count().await?, 1);
+
+        let writer = ["mcp:read", "mcp:write"];
+        let revive = entry("scheduled", "Written by the agent.");
+        let (is_error, result) = call_mcp_tool(&state, &writer, "upsert_entry", revive).await;
+        assert!(!is_error, "{result}");
+        assert_eq!(result["status"], "in_review");
+        assert_eq!(result["policy_downgraded_to_draft"], true);
+        let review = EditorialReview::query()
+            .filter(EditorialReview::entry_id.eq(ARTICLE_ID))
+            .first()
+            .await?
+            .expect("editorial review");
+        assert_eq!(review.status, "in_review");
+
+        let run = app
+            .workflow(ScheduledPublishWorkflow {
+                entry_id: ARTICLE_ID.to_owned(),
+                collection: "articles".to_owned(),
+                site: "default".to_owned(),
+                publish_at_rfc3339: publish_at.to_rfc3339(),
+                schedule_nonce: nonce,
+            })
+            .await;
+        run.assert_sleeping();
+        app.travel(3.hours());
+        run.advance()
+            .await
+            .assert_completed_with(ScheduledPublishOutcome::SkippedStatusChanged);
+        app.get("/articles/winter-notes").await.assert_not_found();
         Ok(())
     })
     .await

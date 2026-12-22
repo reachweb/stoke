@@ -8,6 +8,34 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- **Control Panel Collections Index, Create Collection Dialog, and Rail Submenu:**
+  - Added `GET /cp/collections` (`Collections/Index`) listing all RBAC-visible collections with search, `All | Dated | Structured | Unrouted` mode filtering, entry counts, route patterns, blueprint handles, quick `+ New` / `Tree` / `Configure` actions, and a dedicated empty state when a site has zero collections.
+  - Added `POST /cp/collections` (`ValidatedCreateCollection`, Precognition-enabled) and the **Create collection** dialog with auto-slugified handle/route defaults, `Dated entries` and `Structured page tree` switches, starter blueprint/tree scaffolding, and audit logging (`cp.collections.create`).
+  - Upgraded the Studio Rail `Collections` navigation item (`StudioLayout`) with an expandable submenu (with neutral parent / active child highlight and `localStorage`-persisted disclosure state), a collapsed-rail `Popover` flyout (`All collections` + collections list), and 44px mobile drawer rows; wired `G then C` and entry breadcrumbs to `/cp/collections`.
+- **Fieldtype and Fieldset Icons:**
+  - Every fieldtype now has its own icon, shown in the Blueprint builder, beside field labels in all editors, and in revision, translation, and click-to-edit views.
+  - Fieldsets accept an optional `icon:` in `fieldsets/*.yaml`, `POST`/`PUT /cp/blueprints`, and the MCP `create_blueprint` tool. Unset icons are not written to YAML, so existing files do not change.
+- **Taxonomy Management in the Control Panel:**
+  - Added `GET /cp/taxonomies` (`Taxonomies/List`) with routes, linked collections, term and entry counts, a filter and an empty state, plus the same expandable rail submenu, collapsed flyout and mobile drawer rows that Collections has.
+  - Added the **Create taxonomy** dialog (`POST /cp/taxonomies`, Precognition-enabled) and a settings slideout behind **Configure** (`PUT` / `DELETE /cp/taxonomies/{handle}`). Linking a collection updates its `collection.yaml` and adds a `terms` field to its default Blueprint when none targets the taxonomy. A taxonomy can't be deleted while entries use its terms or a Blueprint field targets it.
+  - Added a term slideout with the term's Blueprint fields and the entries that use it, and single and bulk delete with a backlink warning and an option to take the terms out of those entries. A term's slug is locked while entries or globals use it, including translations that inherit it. Deleting a term in use needs edit rights on every entry that uses it.
+- **MCP Taxonomy Tools:** added `query_terms`, `get_term`, `create_taxonomy`, `delete_taxonomy`, `upsert_term` and `delete_term` (22 tools in total), built on the same `stoke-core` rules as the Control Panel.
+
+### Fixed
+
+- **Taxonomies link on sites without taxonomies:** the rail linked to `/cp/taxonomies`, which had no route and returned `404`.
+- **Unsaved edits in stacked slideouts:** opening a second slideout no longer discards unsaved changes in the one underneath.
+- **Git auto-commit:** MCP tools that write several files (such as `create_collection`) now commit all of them. Deleting a file Git never tracked no longer skips the whole commit, saves of more than 500 files are committed in batches, and an entry save that moves its file commits the old path too.
+- **Blueprint save errors:** errors from a refused save stay visible until the next edit. Before, the live preview could clear them a moment later.
+- **Media picker in slideouts:** the picker can now be clicked, and takes keyboard focus, when it opens on top of a slideout.
+- **Scheduled entries and MCP draft-only mode:** callers without publish rights can no longer edit or delete scheduled entries, or change a live or scheduled translation through its origin. Their `scheduled` writes are downgraded to `in_review`, like `published` ones.
+- **Unreadable saves:** entries, globals, navigations and page trees that exceed the loader's size, depth or item limits are refused with a validation error. Before, the save succeeded and the site could no longer load.
+- **Control Panel Inertia History Encryption on Plain-HTTP Non-Loopback Hosts:**
+  - Replaced unconditional `encrypt_history(true)` in `HandleInertiaRequests` with per-request `CpEncryptHistory` (`supports_browser_crypto`), enabling Inertia v3 browser history encryption only on W3C Secure Contexts (`https://` honoring `X-Forwarded-Proto` behind `STOKE_TRUSTED_PROXIES`, plus loopback `localhost`, `127.0.0.0/8`, and `[::1]`). Prevents `@inertiajs/core` v3 from deadlocking its history queue (freezing `/cp/setup` and other CP form submits) on plain-HTTP `.test` (Laravel Herd) and LAN origins where `window.crypto.subtle` is unavailable.
+  - Documented `STOKE_TRUSTED_PROXIES=127.0.0.1` alongside `herd secure` and Caddy/Nginx reverse-proxy configs in `docs/QUICKSTART.md`, `docs/DEPLOYMENT.md`, and `docs/LARAVEL_RUST_COMPAT.md`.
+
 ---
 
 ## [0.2.1] — 2026-12-21

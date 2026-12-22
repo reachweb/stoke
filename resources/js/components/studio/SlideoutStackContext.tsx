@@ -13,6 +13,7 @@ import {
     AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
 import { Kbd } from '@/components/ui/kbd';
+import { useReturnFocus } from '@/hooks/useReturnFocus';
 import type { ElementSummary } from '@/types/blueprint';
 
 /** Locked Craft 5 stacking ceiling (`R4.1 §5.2`): depths 0, 1, 2. */
@@ -22,6 +23,10 @@ export interface SlideoutLayer {
     id: string;
     title: string;
     subtitle?: string;
+    /** Optional content after the subtitle (e.g. a link to the term's public page). */
+    headerMeta?: React.ReactNode;
+    /** Omits the pill or breadcrumb above the title, for slideouts about the page itself. */
+    hideTrail?: boolean;
     /** Parent context label shown in depth-0 pill (`Opened from: Articles`). */
     parentTitle?: string;
     /** Target full-editor URL (used when max nesting depth is reached or when expanding). */
@@ -57,6 +62,8 @@ export interface OpenEntrySlideoutOptions {
     jsonUrl: string;
     editUrl: string;
     onSaved?: (summary: ElementSummary) => void;
+    /** Control to focus on close; defaults to the focused element. */
+    openerElement?: HTMLElement | null;
 }
 
 export interface OpenCustomSlideoutOptions {
@@ -65,6 +72,9 @@ export interface OpenCustomSlideoutOptions {
     subtitle?: string;
     parentTitle?: string;
     editUrl?: string;
+    hideTrail?: boolean;
+    /** Control to focus on close; defaults to the focused element. */
+    openerElement?: HTMLElement | null;
     renderContent: NonNullable<SlideoutLayer['renderContent']>;
 }
 
@@ -72,7 +82,7 @@ interface SlideoutStackContextValue {
     layers: SlideoutLayer[];
     openEntrySlideout: (opts: OpenEntrySlideoutOptions) => string | null;
     openCustomSlideout: (opts: OpenCustomSlideoutOptions) => string | null;
-    updateLayer: (id: string, patch: Partial<Pick<SlideoutLayer, 'title' | 'subtitle' | 'isDirty' | 'dirtyCount' | 'onRequestSave'>>) => void;
+    updateLayer: (id: string, patch: Partial<Pick<SlideoutLayer, 'title' | 'subtitle' | 'headerMeta' | 'isDirty' | 'dirtyCount' | 'onRequestSave'>>) => void;
     requestClose: (id?: string) => void;
     forcePopLayer: (id?: string) => void;
     hasDirtySlideouts: boolean;
@@ -92,6 +102,8 @@ export function SlideoutStackProvider({ children }: { children: React.ReactNode 
     const [layers, setLayers] = React.useState<SlideoutLayer[]>([]);
     const [confirmLayerId, setConfirmLayerId] = React.useState<string | null>(null);
     const [savingAndClosing, setSavingAndClosing] = React.useState(false);
+    const { setOpener: setConfirmOpener, onCloseAutoFocus: onConfirmCloseAutoFocus } =
+        useReturnFocus();
 
     const layersRef = React.useRef(layers);
     layersRef.current = layers;
@@ -105,7 +117,7 @@ export function SlideoutStackProvider({ children }: { children: React.ReactNode 
     }, []);
 
     const pushLayer = React.useCallback(
-        (layerInit: Omit<SlideoutLayer, 'id' | 'isDirty' | 'openerElement'> & { id?: string }): string | null => {
+        (layerInit: Omit<SlideoutLayer, 'id' | 'isDirty'> & { id?: string }): string | null => {
             if (layersRef.current.length >= MAX_SLIDEOUT_DEPTH) {
                 toast.warning('Maximum slideout nesting reached (3 levels).', {
                     action: layerInit.editUrl
@@ -120,9 +132,10 @@ export function SlideoutStackProvider({ children }: { children: React.ReactNode 
 
             const id = layerInit.id ?? `slideout-${slideoutSeq++}`;
             const opener =
-                typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+                layerInit.openerElement ??
+                (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
                     ? document.activeElement
-                    : null;
+                    : null);
 
             const nextLayer: SlideoutLayer = {
                 ...layerInit,
@@ -152,7 +165,10 @@ export function SlideoutStackProvider({ children }: { children: React.ReactNode 
         (
             id: string,
             patch: Partial<
-                Pick<SlideoutLayer, 'title' | 'subtitle' | 'isDirty' | 'dirtyCount' | 'onRequestSave'>
+                Pick<
+                    SlideoutLayer,
+                    'title' | 'subtitle' | 'headerMeta' | 'isDirty' | 'dirtyCount' | 'onRequestSave'
+                >
             >,
         ) => {
             setLayers((prev) => {
@@ -201,12 +217,15 @@ export function SlideoutStackProvider({ children }: { children: React.ReactNode 
             if (!layer) return;
 
             if (layer.isDirty) {
+                setConfirmOpener(
+                    document.activeElement instanceof HTMLElement ? document.activeElement : null,
+                );
                 setConfirmLayerId(layer.id);
                 return;
             }
             forcePopLayer(layer.id);
         },
-        [forcePopLayer],
+        [forcePopLayer, setConfirmOpener],
     );
 
     const confirmLayer = React.useMemo(
@@ -271,7 +290,7 @@ export function SlideoutStackProvider({ children }: { children: React.ReactNode 
                     if (!open) setConfirmLayerId(null);
                 }}
             >
-                <AlertDialogContent>
+                <AlertDialogContent onCloseAutoFocus={onConfirmCloseAutoFocus}>
                     <AlertDialogHeader>
                         <div className="flex items-start gap-3.5">
                             <span

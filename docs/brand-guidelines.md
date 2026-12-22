@@ -59,7 +59,7 @@ The flat-file CMS that agents and editors both understand.
 | Message | Audience need | Proof point |
 |---|---|---|
 | Your content is plain Markdown and YAML in Git. | Developers who've been burned by opaque databases and lock-in | Zero-byte diffs on unchanged round-trips; `IndexMap` key order; atomic writes |
-| Agents get a real interface, not a scraper. | Teams already using Claude Code, Cursor and the like | Built-in MCP server (`stoke mcp`, `/mcp`), 16 tools, Blueprint → JSON Schema 2020-12, structured self-healing errors |
+| Agents get a real interface, not a scraper. | Teams already using Claude Code, Cursor and the like | Built-in MCP server (`stoke mcp`, `/mcp`), 22 tools, Blueprint → JSON Schema 2020-12, structured self-healing errors |
 | Agents draft; people publish. | Editors and leads nervous about AI touching production | Draft-only policy, scoped tokens, approval Inbox, audit log |
 | A writing studio editors actually like. | Non-technical editors | Aesop editor with `/` blocks, slideouts, live preview, focal-point cropping |
 | One binary, no plugin tax. | Small teams and solo developers | SEO, sitemaps, RSS, image transforms, search and MCP all in core; SQLite by default |

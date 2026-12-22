@@ -147,6 +147,7 @@ export function DateField({
             name={name}
             label={field.display}
             handle={compact ? undefined : field.handle}
+            fieldType={field.type}
             required={field.required}
             instructions={field.instructions}
             error={error}

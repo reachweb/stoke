@@ -256,6 +256,8 @@ export interface TaxonomyTermRow {
     updatedLabel: string;
     updatedRelative: string;
     sourcePath: string;
+    /** JSON GET/PUT endpoint for the term slideout (includes `?site=`). */
+    editUrl: string;
 }
 
 export interface PaginatedTerms {
@@ -294,6 +296,112 @@ export interface TaxonomyMeta {
     indexUrl: string;
     createTermUrl: string;
     canManage: boolean;
+    /** May change settings or delete the taxonomy. */
+    canConfigure: boolean;
+    updateUrl: string;
+    bulkUrl: string;
+    /** `null` when no Blueprint exists for this taxonomy's terms. */
+    blueprintUrl: string | null;
+    etag: string | null;
+    /** Collection handles that list this taxonomy in `collection.yaml`. */
+    linkedCollections: string[];
+    deletable: boolean;
+    deleteBlockers: TaxonomyDeleteBlockers;
+}
+
+export interface TaxonomyDeleteBlockers {
+    entryCount: number;
+    fields: Array<{ blueprintKey: string; fieldHandle: string }>;
+    globals: TermHolder[];
+}
+
+/**
+ * Something other than an entry that uses terms: a global set, another term, or a Blueprint field's
+ * default. The server sends all three in its `globals` lists.
+ */
+export interface TermHolder {
+    kind: 'global' | 'term' | 'default';
+    handle: string;
+    title: string;
+    /** Empty for defaults. */
+    site: string;
+    termSlugs: string[];
+    editUrl: string;
+}
+
+/** The original entry a localized entry inherits a term from. */
+export interface TermOrigin {
+    entryId: string;
+    title: string;
+    editUrl: string;
+}
+
+/** Row of the Taxonomies index (`GET /cp/taxonomies`). */
+export interface TaxonomyListRow {
+    handle: string;
+    title: string;
+    sourcePath: string;
+    /** Explicit route; `null` means terms are served at `/{handle}/{slug}`. */
+    route: string | null;
+    termCount: number;
+    entryCount: number;
+    collections: TaxonomyCollectionOption[];
+    blueprintHandle: string;
+    updatedAt?: string | null;
+    updatedLabel: string;
+    indexUrl: string;
+    canManage: boolean;
+    canConfigure: boolean;
+}
+
+export interface TermUsageEntry {
+    entryId: string;
+    title: string;
+    collection: string;
+    collectionTitle: string;
+    status: string;
+    editUrl: string;
+    inheritedFrom: TermOrigin | null;
+}
+
+/** Entry reported by the term delete guard (`409 backlinks_exist`). */
+export interface TermBacklink {
+    entryId: string;
+    title: string;
+    collection: string;
+    collectionTitle: string;
+    editUrl: string;
+    termSlugs: string[];
+    inheritedFrom: TermOrigin | null;
+}
+
+/** Term slideout payload (`GET /cp/taxonomies/{handle}/terms/{slug}`). */
+export interface TermEditorPayload {
+    term: {
+        id: string;
+        slug: string;
+        title: string;
+        taxonomy: string;
+        site: string;
+        uri: string | null;
+        sourcePath: string;
+        etag: string | null;
+        data: Record<string, unknown>;
+        entryCount: number;
+        /** Locked while an entry or a `TermHolder` uses the term. */
+        slugLocked: boolean;
+        updatedLabel: string;
+    };
+    taxonomy: { handle: string; title: string; singularTitle: string; route: string | null };
+    blueprint: ResolvedBlueprintDef;
+    jsonSchema: Record<string, unknown>;
+    hydratedRelations: HydratedRelations;
+    /** At most 20 entries; `usedByCollections` carries the full counts. */
+    usedBy: TermUsageEntry[];
+    usedByCollections: TermCollectionUsage[];
+    usedByGlobals: TermHolder[];
+    canManage: boolean;
+    updateUrl: string;
 }
 
 export interface EntryLocale {
@@ -456,7 +564,7 @@ export interface ReplicatorBlockValue {
 }
 
 export interface NavItemDto {
-    id: string;
+    id?: string | null;
     title: string;
     entryId?: string | null;
     url?: string | null;

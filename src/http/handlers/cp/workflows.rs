@@ -52,7 +52,7 @@ use crate::workflows::{
     delete_active_schedule_in_tx,
 };
 
-const MAX_NOTE_CHARS: usize = 500;
+pub(crate) const MAX_NOTE_CHARS: usize = 500;
 const MAX_FEEDBACK_CHARS: usize = 4_000;
 
 // ============================================================================
@@ -210,7 +210,7 @@ pub(crate) fn user_can_decide_review(user: &User, roles: &[Role], review: &Edito
 }
 
 /// Checks whether a candidate reviewer user is permitted to review/publish entries in `collection`.
-async fn user_is_eligible_reviewer(candidate: &User, collection: &str) -> bool {
+pub(crate) async fn user_is_eligible_reviewer(candidate: &User, collection: &str) -> bool {
     if candidate.is_super_admin {
         return true;
     }
@@ -630,8 +630,205 @@ pub(crate) async fn cancel_open_reviews_for_entry(
     .await
 }
 
-fn current_wall_utc() -> DateTime<Utc> {
+pub(crate) fn current_wall_utc() -> DateTime<Utc> {
     jiff_to_chrono(laravel::now().timestamp()).unwrap_or_else(|_| Utc::now())
+}
+
+/// Metadata returned when creating an `EntrySchedule` + `ScheduledPublishWorkflow` for a newly
+/// created `Scheduled` entry (`POST /cp/collections/{handle}`).
+#[derive(Debug, Clone)]
+pub(crate) struct CreatedScheduleSummary {
+    pub schedule_nonce: String,
+    pub workflow_run_id: String,
+    pub scheduled_label: String,
+}
+
+/// Atomically creates an `EntrySchedule` row and starts a durable [`ScheduledPublishWorkflow`]
+/// for a freshly created entry persisted in `EntryStatus::Scheduled`.
+///
+/// If the SQL transaction fails before commit, compensates by removing the freshly written entry
+/// from disk (guarded by its exact `content_hash`) so no unscheduled orphan file remains.
+pub(crate) async fn create_schedule_for_new_entry(
+    state: &AppState,
+    user: &User,
+    saved: &stoke_core::models::Entry,
+    publish_dt: DateTime<Utc>,
+) -> laravel::Result<CreatedScheduleSummary> {
+    let new_nonce = ulid::Ulid::generate().to_string();
+    let scheduled_ts = chrono_to_jiff(publish_dt)?;
+    let label = format_schedule_banner_label(publish_dt);
+
+    let entry_id = saved.id.clone();
+    let collection = saved.collection.clone();
+    let site = saved.site.clone();
+    let user_id = user.id;
+    let tx_nonce = new_nonce.clone();
+    let tx_committed = Arc::new(AtomicBool::new(false));
+    let committed_for_post = Arc::clone(&tx_committed);
+
+    let run_id_str = match run_observed_transaction(
+        async move |_tx| {
+            let started = ScheduledPublishWorkflow {
+                entry_id: entry_id.clone(),
+                collection: collection.clone(),
+                site: site.clone(),
+                publish_at_rfc3339: publish_dt.to_rfc3339(),
+                schedule_nonce: tx_nonce.clone(),
+            }
+            .start()
+            .attribute("entry_id", &entry_id)
+            .attribute("schedule_nonce", &tx_nonce)
+            .await?;
+            let run_id_str = started.to_string();
+
+            create!(EntrySchedule {
+                entry_id: entry_id,
+                collection: collection,
+                site: site,
+                schedule_nonce: tx_nonce,
+                workflow_run_id: Some(run_id_str.clone()),
+                scheduled_at: scheduled_ts,
+                created_by: Some(user_id),
+            })
+            .await?;
+
+            Ok((run_id_str, ()))
+        },
+        move |()| async move {
+            committed_for_post.store(true, Ordering::SeqCst);
+        },
+    )
+    .await
+    {
+        Ok(id) => id,
+        Err(err) => {
+            if !tx_committed.load(Ordering::SeqCst) {
+                let _ = state
+                    .content_store
+                    .delete_entry(&saved.id, Some(&saved.content_hash))
+                    .await;
+            }
+            return Err(err);
+        }
+    };
+
+    Ok(CreatedScheduleSummary {
+        schedule_nonce: new_nonce,
+        workflow_run_id: run_id_str,
+        scheduled_label: label,
+    })
+}
+
+/// Metadata returned when creating an `EditorialReview` + `EditorialApprovalWorkflow` for a newly
+/// created `InReview` entry (`POST /cp/collections/{handle}`).
+#[derive(Debug, Clone)]
+pub(crate) struct CreatedReviewSummary {
+    pub review_id: i64,
+    pub workflow_run_id: String,
+    pub reviewer_id: Option<i64>,
+}
+
+/// Atomically creates an `EditorialReview` row, starts a durable [`EditorialApprovalWorkflow`]
+/// claiming its typed resume token, and broadcasts `EditorialReviewUpdated` after commit.
+///
+/// If the SQL transaction fails before commit, compensates by removing the freshly written entry
+/// from disk (guarded by its exact `content_hash`) so no unreviewed orphan file remains.
+pub(crate) async fn create_review_for_new_entry(
+    state: &AppState,
+    user: &User,
+    saved: &stoke_core::models::Entry,
+    reviewer_id: Option<i64>,
+    note: Option<String>,
+) -> laravel::Result<CreatedReviewSummary> {
+    struct NewReviewPostCommit {
+        review_id: i64,
+        entry_id: String,
+        collection: String,
+        site: String,
+        reviewer_id: Option<i64>,
+    }
+
+    let entry_id = saved.id.clone();
+    let collection = saved.collection.clone();
+    let site = saved.site.clone();
+    let author_id = user.id;
+    let tx_committed = Arc::new(AtomicBool::new(false));
+    let committed_for_post = Arc::clone(&tx_committed);
+
+    match run_observed_transaction(
+        async move |_tx| {
+            let mut review_row = create!(EditorialReview {
+                entry_id: entry_id.clone(),
+                collection: collection.clone(),
+                site: site.clone(),
+                status: "in_review",
+                author_id: Some(author_id),
+                reviewer_id: reviewer_id,
+                notes: note,
+                base_etag: None,
+                base_revision_id: None,
+            })
+            .await?;
+
+            let token = review_token::<ReviewDecision>(review_row.id);
+            let started = EditorialApprovalWorkflow {
+                review_id: review_row.id,
+                entry_id: entry_id.clone(),
+                collection: collection.clone(),
+                site: site.clone(),
+            }
+            .start()
+            .unique(format!("stoke.review.{}", review_row.id))
+            .claim(token)
+            .attribute("entry_id", &entry_id)
+            .await?;
+            let run_id_str = started.id().to_string();
+
+            update!(review_row {
+                workflow_run_id: Some(run_id_str.clone()),
+            })
+            .await?;
+
+            let summary = CreatedReviewSummary {
+                review_id: review_row.id,
+                workflow_run_id: run_id_str,
+                reviewer_id: review_row.reviewer_id,
+            };
+            let post = NewReviewPostCommit {
+                review_id: review_row.id,
+                entry_id,
+                collection,
+                site,
+                reviewer_id: review_row.reviewer_id,
+            };
+            Ok((summary, post))
+        },
+        move |post| async move {
+            committed_for_post.store(true, Ordering::SeqCst);
+            broadcast_review_updated(
+                post.review_id,
+                &post.entry_id,
+                &post.collection,
+                &post.site,
+                "in_review",
+                post.reviewer_id,
+            )
+            .await;
+        },
+    )
+    .await
+    {
+        Ok(summary) => Ok(summary),
+        Err(err) => {
+            if !tx_committed.load(Ordering::SeqCst) {
+                let _ = state
+                    .content_store
+                    .delete_entry(&saved.id, Some(&saved.content_hash))
+                    .await;
+            }
+            Err(err)
+        }
+    }
 }
 
 fn read_optional_json_body<T: for<'de> Deserialize<'de> + Default>(

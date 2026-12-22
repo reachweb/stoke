@@ -4,6 +4,7 @@
 //! - `GET  /cp/taxonomies/{handle}` — Paginated Taxonomy Terms index with search, "Used in" collection filter,
 //!   usage filter (`all | used | unused`), sorting (`entries | title | updated_at`), and Inertia partial reloads
 //!   (`only: ['terms', 'filters']`) matching Paraframe `frame:783sqr249r`
+//! - Settings, the taxonomies index, and term editing live in `taxonomy_settings.rs` and `terms.rs`
 //! - `GET  /cp/api/relations/terms` — Authenticated term search for `TermsRelationField`
 //! - `POST /cp/api/taxonomies/{handle}/terms` — Create a new flat-file term atomically (supports inline
 //!   "Create new term" in `TermsRelationField` and `+ New <Term>` on Taxonomy Index)
@@ -16,24 +17,28 @@ use laravel::axum::body::Body;
 use laravel::axum::extract::FromRequest;
 use laravel::axum::response::Response as AxumResponse;
 use laravel::container::Inject;
-use laravel::http::header::{CACHE_CONTROL, HeaderValue, X_CONTENT_TYPE_OPTIONS};
-use laravel::http::{IntoResponse, Json, Request, Response, StatusCode};
-use laravel::model::create;
+use laravel::http::{IntoResponse, Request, Response, StatusCode};
 use laravel::routing::Params;
 use laravel::session::Session;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use stoke_core::fs::{SafePath, atomic_write_string};
-use stoke_core::models::{Entry, TaxonomyConfig, Term};
-use stoke_core::schema::{FieldType, FieldValue};
-use stoke_core::store::ContentGraph;
+use serde_json::json;
+use stoke_core::models::{TaxonomyConfig, Term, slugify_term};
+use stoke_core::schema::CoercionOptions;
+use stoke_core::store::{
+    ContentGraph, CreateTermInput, GlobalTermRef, StoreError, TaxonomyFieldRef, TermHolderKind,
+};
+use stoke_core::validation::ValidationDiagnostic;
 
 use crate::compat::inertia::{FieldError, render_cp, to_invalid_input};
-use crate::http::handlers::cp::shared::{ACTIVE_SITE_SESSION_KEY, project_shared_user};
+use crate::http::handlers::cp::entries::{
+    format_relative_time, format_table_timestamp, json_no_store, load_user_roles, parse_query_map,
+    record_cp_audit, resolve_site, roles_allow_any, wants_json_api,
+};
+use crate::http::handlers::cp::shared::project_shared_user;
 use crate::http::precognition::{
     error_to_axum_response, precognitive_rejection_for_errors, response_to_axum,
 };
-use crate::models::{AuditLog, Role, User};
+use crate::models::{Role, User};
 use crate::state::AppState;
 
 use laravel::inertia::props;
@@ -41,7 +46,6 @@ use laravel::inertia::props;
 const DEFAULT_PER_PAGE: usize = 14;
 const MAX_PER_PAGE: usize = 100;
 const MAX_RELATION_TERMS: usize = 30;
-const RESERVED_TERM_SLUGS: &[&str] = &["taxonomy", "collection", "nav", "global", "globals"];
 
 // ============================================================================
 // DTOs
@@ -71,6 +75,7 @@ pub struct TaxonomyTermRowDto {
     pub updated_label: String,
     pub updated_relative: String,
     pub source_path: String,
+    pub edit_url: String,
 }
 
 /// Paginated terms list DTO.
@@ -121,6 +126,71 @@ pub struct TaxonomyMetaDto {
     pub index_url: String,
     pub create_term_url: String,
     pub can_manage: bool,
+    pub can_configure: bool,
+    pub update_url: String,
+    pub bulk_url: String,
+    pub blueprint_url: Option<String>,
+    pub etag: Option<String>,
+    /// Handles from `collection.yaml` only, unlike `collections`, which adds observed usage.
+    pub linked_collections: Vec<String>,
+    pub deletable: bool,
+    pub delete_blockers: TaxonomyDeleteBlockersDto,
+}
+
+/// Global set, term, or field default that uses terms, with a link to where it is edited.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalUseDto {
+    pub kind: TermHolderKind,
+    pub handle: String,
+    pub title: String,
+    pub site: String,
+    pub term_slugs: Vec<String>,
+    pub edit_url: String,
+}
+
+pub(crate) fn global_uses(globals: &[GlobalTermRef], cp_prefix: &str) -> Vec<GlobalUseDto> {
+    globals
+        .iter()
+        .map(|global| GlobalUseDto {
+            kind: global.kind,
+            handle: global.handle.clone(),
+            title: global.title.clone(),
+            site: global.site.clone(),
+            term_slugs: global.term_slugs.clone(),
+            edit_url: match (global.kind, global.container.as_deref()) {
+                (TermHolderKind::Term, Some(taxonomy)) => {
+                    let query = url::form_urlencoded::Serializer::new(String::new())
+                        .append_pair("q", &global.handle)
+                        .append_pair("site", &global.site)
+                        .finish();
+                    format!("{cp_prefix}/taxonomies/{taxonomy}?{query}")
+                }
+                (TermHolderKind::Default, Some(key)) => format!("{cp_prefix}/blueprints/{key}"),
+                _ => format!("{cp_prefix}/globals/{}?site={}", global.handle, global.site),
+            },
+        })
+        .collect()
+}
+
+/// What still uses a taxonomy and prevents deleting it.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaxonomyDeleteBlockersDto {
+    pub entry_count: usize,
+    pub globals: Vec<GlobalUseDto>,
+    pub fields: Vec<TaxonomyFieldRef>,
+}
+
+impl TaxonomyDeleteBlockersDto {
+    pub(crate) fn for_taxonomy(graph: &ContentGraph, handle: &str, cp_prefix: &str) -> Self {
+        let blockers = graph.taxonomy_delete_blockers(handle);
+        Self {
+            entry_count: blockers.entry_ids.len(),
+            globals: global_uses(&blockers.globals, cp_prefix),
+            fields: blockers.fields,
+        }
+    }
 }
 
 /// Compact term summary returned by `GET /cp/api/relations/terms` and `POST /cp/api/taxonomies/{handle}/terms`.
@@ -148,12 +218,7 @@ struct CreateTermPayload {
 
 /// Precognition-aware validated payload for `POST /cp/api/taxonomies/{handle}/terms`.
 pub struct ValidatedTermCreate {
-    handle: String,
-    taxonomy_title: String,
-    default_blueprint: Option<String>,
-    title: String,
-    slug: String,
-    site: String,
+    input: CreateTermInput,
 }
 
 impl<S: Send + Sync> FromRequest<S> for ValidatedTermCreate {
@@ -209,74 +274,33 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedTermCreate {
             )
         })?;
 
-        let mut errors = Vec::new();
         let title = payload.title.trim().to_owned();
-        if title.is_empty() || title.len() > 160 {
-            errors.push(FieldError::new(
-                "title",
-                "Term title must be between 1 and 160 characters.",
-            ));
-        }
-
-        let explicit_slug = payload
+        let slug = payload
             .slug
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let slug = explicit_slug
-            .map(slugify_term)
-            .unwrap_or_else(|| slugify_term(&title));
-        let site = resolve_site(&app_state, &session, payload.site.as_deref());
-
-        if !is_valid_slug(&slug) {
-            errors.push(FieldError::new(
-                "slug",
-                "Slug must contain only lowercase letters, numbers, and single hyphens.",
-            ));
-        } else if RESERVED_TERM_SLUGS.contains(&slug.as_str()) {
-            errors.push(FieldError::new(
-                "slug",
-                format!("Slug '{slug}' is reserved and cannot be used for a term."),
-            ));
-        } else if graph
-            .terms_by_id
-            .values()
-            .any(|t| t.taxonomy == handle && t.site == site && t.slug == slug)
-        {
-            errors.push(FieldError::new(
-                "slug",
-                format!("Term '{slug}' already exists in {}.", taxonomy_cfg.title),
-            ));
-        }
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| slugify_term(&title), slugify_term);
+        let input = CreateTermInput {
+            site: resolve_site(&app_state, &session, payload.site.as_deref()),
+            taxonomy: handle,
+            slug,
+            title,
+            data: None,
+            coercion_options: CoercionOptions::default(),
+        };
+        let errors = diagnostics_to_field_errors(&app_state.content_store.validate_new_term(&input));
 
         if request.is_precognitive() {
             if let Some(rejection) = precognitive_rejection_for_errors(&request, errors) {
                 return Err(rejection);
             }
-            return Ok(Self {
-                handle,
-                taxonomy_title: taxonomy_cfg.title.clone(),
-                default_blueprint: taxonomy_cfg.default_blueprint.clone(),
-                title,
-                slug,
-                site,
-            });
-        }
-
-        if !errors.is_empty() {
+        } else if !errors.is_empty() {
             return Err(error_to_axum_response(
                 to_invalid_input(&errors, None).into(),
             ));
         }
-
-        Ok(Self {
-            handle,
-            taxonomy_title: taxonomy_cfg.title.clone(),
-            default_blueprint: taxonomy_cfg.default_blueprint.clone(),
-            title,
-            slug,
-            site,
-        })
+        Ok(Self { input })
     }
 }
 
@@ -284,47 +308,102 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedTermCreate {
 // Helpers
 // ============================================================================
 
-async fn load_user_roles(user: &User) -> Vec<Role> {
-    if user.is_super_admin {
-        return Vec::new();
-    }
-    if let Some(loaded) = user.roles.try_loaded() {
-        loaded.to_vec()
-    } else {
-        user.roles().get().await.unwrap_or_default()
-    }
-}
-
-fn roles_allow_any(user: &User, roles: &[Role], permissions: &[&str], scope: Option<&str>) -> bool {
-    if user.is_super_admin {
-        return true;
-    }
-    roles.iter().any(|role| {
-        role.permissions_iter().any(|granted| {
-            permissions
+/// Unscoped grants, and any rights on entries or the site's setup, open every taxonomy. A grant
+/// scoped to one taxonomy opens only that one. `None` asks about every taxonomy.
+pub(crate) fn can_view_taxonomy(
+    graph: &ContentGraph,
+    taxonomy_handle: Option<&str>,
+    allows: impl Fn(&str, Option<&str>) -> bool,
+) -> bool {
+    ["taxonomies.view", "taxonomies.manage"]
+        .iter()
+        .any(|permission| allows(permission, taxonomy_handle))
+        || ["entries.view", "entries.edit", "blueprints.manage", "settings.manage"]
+            .iter()
+            .any(|permission| allows(permission, None))
+        || graph.collections.keys().any(|collection| {
+            ["entries.view", "entries.edit", "entries.publish", "entries.create"]
                 .iter()
-                .any(|perm| User::permission_matches(granted, perm, scope))
+                .any(|permission| allows(permission, Some(collection)))
         })
+}
+
+pub(crate) fn user_can_view_taxonomy(
+    user: &User,
+    roles: &[Role],
+    graph: &ContentGraph,
+    taxonomy_handle: Option<&str>,
+) -> bool {
+    can_view_taxonomy(graph, taxonomy_handle, |permission, scope| {
+        roles_allow_any(user, roles, &[permission], scope)
     })
 }
 
-fn user_can_view_taxonomies(user: &User, roles: &[Role], graph: &ContentGraph) -> bool {
-    roles_allow_any(
-        user,
-        roles,
-        &["taxonomies.view", "taxonomies.manage", "entries.view", "entries.edit"],
-        None,
-    ) || graph.collections.keys().any(|col| {
-        roles_allow_any(
-            user,
-            roles,
-            &["entries.view", "entries.edit", "entries.publish", "entries.create"],
-            Some(col),
-        )
-    })
+/// Handles of the taxonomies the user may view.
+pub(crate) fn viewable_taxonomies(
+    user: &User,
+    roles: &[Role],
+    graph: &ContentGraph,
+) -> HashSet<String> {
+    graph
+        .taxonomies
+        .keys()
+        .filter(|handle| user_can_view_taxonomy(user, roles, graph, Some(handle)))
+        .cloned()
+        .collect()
 }
 
-fn user_can_manage_taxonomy(
+/// Returns `true` when the user may change a taxonomy's settings or delete it, or create one when
+/// `taxonomy_handle` is `None`.
+pub(crate) fn user_can_configure_taxonomy(
+    user: &User,
+    roles: &[Role],
+    taxonomy_handle: Option<&str>,
+) -> bool {
+    roles_allow_any(user, roles, &["taxonomies.manage"], taxonomy_handle)
+        || roles_allow_any(user, roles, &["blueprints.manage", "settings.manage"], None)
+}
+
+/// Returns `true` when the user may edit `collection.yaml` and Blueprints by linking a taxonomy.
+pub(crate) fn user_can_link_collections(user: &User, roles: &[Role]) -> bool {
+    roles_allow_any(user, roles, &["blueprints.manage", "collections.manage"], None)
+}
+
+/// Collections offered in the create dialog and settings; empty when the user can't link them.
+pub(crate) fn collection_options(
+    graph: &ContentGraph,
+    can_link: bool,
+) -> Vec<TaxonomyCollectionOptionDto> {
+    let mut options: Vec<TaxonomyCollectionOptionDto> = graph
+        .collections
+        .values()
+        .filter(|_| can_link)
+        .map(|col| TaxonomyCollectionOptionDto {
+            handle: col.handle.clone(),
+            title: col.title.clone(),
+        })
+        .collect();
+    options.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.handle.cmp(&b.handle)));
+    options
+}
+
+/// CP URL of a term's JSON editor (`GET` and `PUT`).
+pub(crate) fn term_editor_url(cp_prefix: &str, term: &Term) -> String {
+    let encode = |raw: &str| -> String {
+        // Form encoding writes a space as `+`, which is a literal plus sign in a path.
+        url::form_urlencoded::byte_serialize(raw.as_bytes())
+            .collect::<String>()
+            .replace('+', "%20")
+    };
+    format!(
+        "{cp_prefix}/taxonomies/{}/terms/{}?site={}",
+        term.taxonomy,
+        encode(&term.slug),
+        encode(&term.site)
+    )
+}
+
+pub(crate) fn user_can_manage_taxonomy(
     user: &User,
     roles: &[Role],
     graph: &ContentGraph,
@@ -346,47 +425,7 @@ fn user_can_manage_taxonomy(
             })
 }
 
-fn wants_json_api(request: &Request) -> bool {
-    let is_inertia = request.header("x-inertia").is_some();
-    (request.wants_json() || request.expects_json()) && !is_inertia
-}
-
-fn json_no_store(status: StatusCode, body: impl Serialize) -> Response {
-    let mut response = (status, Json(body)).into_response();
-    response
-        .headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
-    response
-        .headers_mut()
-        .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    response
-}
-
-fn parse_query_map(request: &Request) -> HashMap<String, String> {
-    let raw = request.uri().query().unwrap_or("");
-    url::form_urlencoded::parse(raw.as_bytes())
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect()
-}
-
-fn resolve_site(state: &AppState, session: &Session, requested: Option<&str>) -> String {
-    let config = state.content_store.config();
-    if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty())
-        && config.sites.iter().any(|s| s.handle == req)
-    {
-        return req.to_owned();
-    }
-    if let Some(sess) = session.get::<String>(ACTIVE_SITE_SESSION_KEY)
-        && config.sites.iter().any(|s| s.handle == sess)
-    {
-        return sess;
-    }
-    config
-        .default_site()
-        .map_or_else(|| "default".to_owned(), |s| s.handle.clone())
-}
-
-fn singularize_title(title: &str) -> String {
+pub(crate) fn singularize_title(title: &str) -> String {
     let trimmed = title.trim();
     if let Some(stem) = trimmed.strip_suffix("ies")
         && stem.len() >= 2
@@ -402,171 +441,58 @@ fn singularize_title(title: &str) -> String {
     trimmed.to_owned()
 }
 
-fn slugify_term(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut prev_dash = false;
-    for ch in raw.trim().chars() {
-        let lower = ch.to_ascii_lowercase();
-        if lower.is_ascii_alphanumeric() {
-            out.push(lower);
-            prev_dash = false;
-        } else if !prev_dash && !out.is_empty() {
-            out.push('-');
-            prev_dash = true;
-        }
-    }
-    out.trim_matches('-').to_owned()
-}
-
-fn is_valid_slug(slug: &str) -> bool {
-    !slug.is_empty()
-        && slug.len() <= 120
-        && !slug.starts_with('-')
-        && !slug.ends_with('-')
-        && !slug.contains("--")
-        && slug
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-}
-
-fn format_table_timestamp(ts: DateTime<Utc>, now: DateTime<Utc>) -> String {
-    let today = now.date_naive();
-    let date = ts.date_naive();
-    if date == today {
-        return format!("Today, {}", ts.format("%H:%M"));
-    }
-    if let Some(yesterday) = today.pred_opt()
-        && date == yesterday
-    {
-        return format!("Yesterday, {}", ts.format("%H:%M"));
-    }
-    ts.format("%b %d, %H:%M").to_string()
-}
-
-fn format_relative_time(ts: DateTime<Utc>, now: DateTime<Utc>) -> String {
-    let delta = now.signed_duration_since(ts);
-    let secs = delta.num_seconds();
-    if secs < 60 {
-        return "Just now".to_owned();
-    }
-    let mins = delta.num_minutes();
-    if mins < 60 {
-        return format!("{mins}m ago");
-    }
-    let hours = delta.num_hours();
-    if hours < 24 {
-        return format!("{hours}h ago");
-    }
-    let days = delta.num_days();
-    if days == 1 {
-        return "Yesterday".to_owned();
-    }
-    ts.format("%b %d").to_string()
-}
-
-fn extract_term_refs_for_taxonomy(
-    graph: &ContentGraph,
-    entry: &Entry,
-    taxonomy_handle: &str,
-) -> HashSet<String> {
-    let mut refs = HashSet::new();
-
-    // 1. Check fields declared as `FieldType::Terms` targeting this taxonomy in the entry's Blueprint.
-    let mut candidate_handles: Vec<String> = Vec::new();
-    let bp = graph.blueprints.get(&entry.blueprint).or_else(|| {
-        let key = format!("collections/{}/{}", entry.collection, entry.blueprint);
-        graph.blueprints.get(&key)
-    });
-    if let Some(bp) = bp
-        && let Ok(resolved) = bp.resolve_fields(&graph.fieldsets, &graph.blocks)
-    {
-        for rf in resolved {
-            if rf.field.field_type == FieldType::Terms {
-                let targets: Vec<&str> = rf
-                    .field
-                    .config
-                    .get("taxonomies")
-                    .and_then(Value::as_array)
-                    .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-                    .unwrap_or_default();
-                if targets.is_empty() || targets.contains(&taxonomy_handle) {
-                    candidate_handles.push(rf.field.handle);
-                }
-            }
-        }
-    }
-
-    // 2. Also include the conventional field matching `taxonomy_handle` directly.
-    if !candidate_handles.iter().any(|h| h == taxonomy_handle) {
-        candidate_handles.push(taxonomy_handle.to_owned());
-    }
-
-    for handle in candidate_handles {
-        match entry.data.get(&handle) {
-            Some(FieldValue::String(s)) if !s.trim().is_empty() => {
-                refs.insert(s.clone());
-            }
-            Some(FieldValue::List(items)) => {
-                for item in items {
-                    if let FieldValue::String(s) = item
-                        && !s.trim().is_empty()
-                    {
-                        refs.insert(s.clone());
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    refs
-}
-
 /// Computes per-term usage counts and per-collection breakdowns for a taxonomy & site.
-fn compute_term_usage(
+pub(crate) fn compute_term_usage(
     graph: &ContentGraph,
     taxonomy_handle: &str,
     site: &str,
 ) -> (HashMap<String, usize>, HashMap<String, HashMap<String, usize>>) {
-    let mut slug_to_id: HashMap<String, String> = HashMap::new();
-    let mut id_set: HashSet<String> = HashSet::new();
-    for term in graph.terms_by_id.values() {
-        if term.taxonomy == taxonomy_handle && term.site == site {
-            slug_to_id.insert(term.slug.clone(), term.id.clone());
-            id_set.insert(term.id.clone());
-        }
-    }
-
     let mut total_counts: HashMap<String, usize> = HashMap::new();
     let mut col_counts: HashMap<String, HashMap<String, usize>> = HashMap::new();
-
-    for entry in graph.entries_by_id.values() {
-        if entry.site != site {
+    for (term_id, entry_ids) in graph.term_usage(taxonomy_handle) {
+        if graph.term(&term_id).is_none_or(|term| term.site != site) {
             continue;
         }
-        let refs = extract_term_refs_for_taxonomy(graph, entry, taxonomy_handle);
-        let mut matched_term_ids: HashSet<&str> = HashSet::new();
-        for r in &refs {
-            if let Some(tid) = id_set.get(r) {
-                matched_term_ids.insert(tid.as_str());
-            } else if let Some(tid) = slug_to_id.get(r) {
-                matched_term_ids.insert(tid.as_str());
-            }
+        let by_collection = col_counts.entry(term_id.clone()).or_default();
+        for entry in entry_ids.iter().filter_map(|id| graph.entry(id)) {
+            *by_collection.entry(entry.collection.clone()).or_insert(0) += 1;
         }
-        for tid in matched_term_ids {
-            *total_counts.entry(tid.to_owned()).or_insert(0) += 1;
-            *col_counts
-                .entry(tid.to_owned())
-                .or_default()
-                .entry(entry.collection.clone())
-                .or_insert(0) += 1;
-        }
+        total_counts.insert(term_id, entry_ids.len());
     }
-
     (total_counts, col_counts)
 }
 
-fn associated_collections(
+pub(crate) fn diagnostics_to_field_errors(diagnostics: &[ValidationDiagnostic]) -> Vec<FieldError> {
+    diagnostics
+        .iter()
+        .map(|d| FieldError::new(d.field_path.as_deref().unwrap_or("data"), d.message.clone()))
+        .collect()
+}
+
+/// Turns a store error the user can fix into field errors, and anything else into a 500.
+///
+/// `conflict_field` is the field to blame when the taxonomy or term already exists.
+pub(crate) fn store_error_to_response_error(
+    err: &StoreError,
+    conflict_field: &str,
+) -> laravel::Error {
+    let errors = match err {
+        StoreError::ValidationFailed { diagnostics } => diagnostics_to_field_errors(diagnostics),
+        StoreError::AlreadyExists { .. } => vec![FieldError::new(
+            conflict_field,
+            format!("This {conflict_field} is already in use."),
+        )],
+        StoreError::InvalidInput { message } => vec![FieldError::new(conflict_field, message)],
+        StoreError::Model(err) => vec![FieldError::new(
+            conflict_field,
+            format!("A YAML file this change needs is invalid: {err}"),
+        )],
+        other => return std::io::Error::other(other.to_string()).into(),
+    };
+    to_invalid_input(&errors, None).into()
+}
+
+pub(crate) fn associated_collections(
     graph: &ContentGraph,
     taxonomy: &TaxonomyConfig,
     observed_col_counts: &HashMap<String, HashMap<String, usize>>,
@@ -640,7 +566,7 @@ pub async fn index(
     };
 
     let roles = load_user_roles(&user).await;
-    let can_view = user_can_view_taxonomies(&user, &roles, &graph);
+    let can_view = user_can_view_taxonomy(&user, &roles, &graph, Some(&handle));
 
     if !can_view {
         let shared_user = project_shared_user(&user).await;
@@ -768,7 +694,7 @@ pub async fn index(
                     id: term.id.clone(),
                     slug: term.slug.clone(),
                     title: term.title.clone(),
-                    uri: term.uri.clone(),
+                    uri: Some(graph.public_term_uri(term)),
                     entry_count,
                     unused,
                     used_in,
@@ -776,6 +702,7 @@ pub async fn index(
                     updated_label: format_table_timestamp(term.updated_at, now),
                     updated_relative: format_relative_time(term.updated_at, now),
                     source_path: term.source_path.to_string_lossy().replace('\\', "/"),
+                    edit_url: term_editor_url(cp_prefix, term),
                 },
                 term.updated_at,
             ))
@@ -837,6 +764,14 @@ pub async fn index(
 
     let can_manage = user_can_manage_taxonomy(&user, &roles, &graph, &handle);
     let used_by_summary = format_used_by_summary(&assoc_collections);
+    let delete_blockers = TaxonomyDeleteBlockersDto::for_taxonomy(&graph, &handle, cp_prefix);
+    let mut linked_collections: Vec<String> = graph
+        .collections
+        .values()
+        .filter(|col| col.taxonomies.contains(&handle))
+        .map(|col| col.handle.clone())
+        .collect();
+    linked_collections.sort();
     let taxonomy = TaxonomyMetaDto {
         handle: taxonomy_cfg.handle.clone(),
         title: taxonomy_cfg.title.clone(),
@@ -847,7 +782,19 @@ pub async fn index(
         index_url: format!("{cp_prefix}/taxonomies/{handle}"),
         create_term_url: format!("{cp_prefix}/api/taxonomies/{handle}/terms"),
         can_manage,
+        can_configure: user_can_configure_taxonomy(&user, &roles, Some(&handle)),
+        update_url: format!("{cp_prefix}/taxonomies/{handle}"),
+        bulk_url: format!("{cp_prefix}/taxonomies/{handle}/bulk"),
+        blueprint_url: graph
+            .default_blueprint_for_taxonomy(taxonomy_cfg)
+            .map(|bp| format!("{cp_prefix}/blueprints/{}", bp.key())),
+        etag: state.content_store.taxonomy_etag(&handle),
+        linked_collections,
+        deletable: graph.taxonomy_delete_blockers(&handle).is_empty(),
+        delete_blockers,
     };
+    let collection_options =
+        collection_options(&graph, user_can_link_collections(&user, &roles));
 
     Ok(render_cp(
         "Taxonomies/Index",
@@ -856,6 +803,7 @@ pub async fn index(
             terms,
             filters,
             totalInTaxonomy => total_in_taxonomy,
+            collectionOptions => collection_options,
         },
     )
     .into_response())
@@ -870,7 +818,8 @@ pub async fn search_relations(
 ) -> laravel::Result<Response> {
     let graph = state.content_store.load();
     let roles = load_user_roles(&user).await;
-    if !user_can_view_taxonomies(&user, &roles, &graph) {
+    let viewable = viewable_taxonomies(&user, &roles, &graph);
+    if viewable.is_empty() && !user_can_view_taxonomy(&user, &roles, &graph, None) {
         return Ok(json_no_store(
             StatusCode::FORBIDDEN,
             json!({
@@ -901,6 +850,7 @@ pub async fn search_relations(
         .values()
         .filter(|term| {
             term.site == site
+                && viewable.contains(&term.taxonomy)
                 && (allowed_taxonomies.is_empty() || allowed_taxonomies.contains(&term.taxonomy))
                 && (q_lower.is_empty()
                     || term.title.to_ascii_lowercase().contains(&q_lower)
@@ -934,73 +884,46 @@ pub async fn store_term(
     state: Inject<AppState>,
     validated: ValidatedTermCreate,
 ) -> laravel::Result<Response> {
-    let ValidatedTermCreate {
-        handle,
-        taxonomy_title,
-        default_blueprint,
-        title,
+    let input = validated.input;
+    let term = match state.content_store.create_term(input.clone()).await {
+        Ok(saved) => saved.term,
+        Err(err) => return Err(store_error_to_response_error(&err, "slug")),
+    };
+    let CreateTermInput {
+        taxonomy: handle,
         slug,
-        site,
-    } = validated;
-
-    let config = state.content_store.config();
-    let multi_site = config.sites.len() > 1;
-    let default_site = config
-        .default_site()
-        .map_or_else(|| "default".to_owned(), |s| s.handle.clone());
-
-    let rel_path = if multi_site && site != default_site {
-        format!("content/taxonomies/{handle}/{site}/{slug}.yaml")
-    } else {
-        format!("content/taxonomies/{handle}/{slug}.yaml")
-    };
-
-    let safe_path = SafePath::resolve(state.root(), &rel_path)
-        .map_err(|err| std::io::Error::other(err.to_string()))?;
-    let term_id = format!("{handle}:{site}:{slug}");
-    let mut map = serde_json::Map::new();
-    map.insert("id".to_owned(), Value::String(term_id.clone()));
-    map.insert("title".to_owned(), Value::String(title.clone()));
-    if let Some(bp) = &default_blueprint {
-        map.insert("blueprint".to_owned(), Value::String(bp.clone()));
-    }
-    let yaml = serde_saphyr::to_string(&map)
-        .map_err(|err| std::io::Error::other(format!("term YAML serialization failed: {err}")))?;
-    let yaml = if yaml.ends_with('\n') {
-        yaml
-    } else {
-        format!("{yaml}\n")
-    };
-
-    let write_path = safe_path.as_path().to_path_buf();
-    tokio::task::spawn_blocking(move || atomic_write_string(&write_path, &yaml))
-        .await
-        .map_err(|err| std::io::Error::other(err.to_string()))?
-        .map_err(|err| std::io::Error::other(err.to_string()))?;
-
-    state
+        title,
+        ..
+    } = input;
+    let taxonomy_title = state
         .content_store
-        .reload_full()
-        .await
-        .map_err(|err| std::io::Error::other(err.to_string()))?;
+        .load()
+        .taxonomies
+        .get(&handle)
+        .map_or_else(|| handle.clone(), |cfg| cfg.title.clone());
 
-    let actor_id = Some(user.id.to_string());
-    let _ = create!(AuditLog {
-        actor_type: "human",
-        actor_id: actor_id,
-        transport: Some("cp".to_owned()),
-        action: "cp.terms.create",
-        target_path: Some(rel_path),
-        diff_summary: Some(format!("Created term '{title}' ({slug}) in {taxonomy_title}")),
-        before_hash: None,
-        after_hash: None,
-        outcome: "ok",
-        duration_ms: None,
-    })
+    let rel_path = term.source_path.to_string_lossy().replace('\\', "/");
+    record_cp_audit(
+        &user,
+        "cp.terms.create",
+        Some(rel_path.clone()),
+        Some(format!("Created term '{title}' ({slug}) in {taxonomy_title}")),
+        None,
+        Some(term.content_hash.clone()),
+    )
     .await;
+    state
+        .auto_commit_if_enabled(
+            &[rel_path],
+            &handle,
+            "create",
+            &slug,
+            &stoke_git::GitAuthor::new(&user.name, &user.email),
+        )
+        .await;
 
     let item = RelationTermItemDto {
-        id: term_id,
+        id: term.id.clone(),
         slug,
         title,
         taxonomy: handle,

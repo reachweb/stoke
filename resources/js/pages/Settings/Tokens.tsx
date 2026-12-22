@@ -113,9 +113,13 @@ const SCOPE_OPTIONS: ReadonlyArray<{
     isPublish?: boolean;
 }> = [
     { id: 'mcp:read', description: 'Read content, drafts, blueprints and assets' },
-    { id: 'mcp:schema', description: 'Create collections, blueprints and templates' },
-    { id: 'mcp:write', description: 'Create, edit and delete entries, globals and navigation' },
-    { id: 'mcp:publish', description: 'Publish without review', isPublish: true },
+    { id: 'mcp:schema', description: 'Create and change collections, taxonomies, blueprints and templates' },
+    { id: 'mcp:write', description: 'Create, edit and delete entries, terms, globals and navigation' },
+    {
+        id: 'mcp:publish',
+        description: 'Publish without review; also needed to change terms or delete taxonomies',
+        isPublish: true,
+    },
 ];
 
 const SETTINGS_NAV_GROUPS: ReadonlyArray<{

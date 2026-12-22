@@ -14,6 +14,10 @@ use laravel::testing::prelude::*;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+/// Taxonomy settings, term editing, and bulk term deletes, on the same workspace.
+#[path = "cp_taxonomies.rs"]
+mod cp_taxonomies;
+
 fn build_cp_workspace() -> TempDir {
     let dir = TempDir::new().expect("temp workspace");
     let root = dir.path();
@@ -1244,6 +1248,388 @@ async fn entry_update_and_transitions_reject_unknown_blueprints_and_validate_emp
             .await;
         transition_blank.assert_unprocessable();
         assert!(transition_blank.json()["errors"]["data.title"].is_array());
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn collections_index_filtering_rbac_and_precognitive_create_flow() -> laravel::Result<()> {
+    let workspace = build_cp_workspace();
+    let root = workspace.path().to_path_buf();
+    let app = app_for_workspace(&root);
+
+    app.scope(async || {
+        let admin = create!(User {
+            name: "Theo Brennan",
+            email: "theo-collections@fieldnotes.dev",
+            password: "CollectionsAdminPass2026!",
+            is_super_admin: true,
+        })
+        .await?;
+
+        let reader = create!(User {
+            name: "Articles Reader",
+            email: "reader-collections@fieldnotes.dev",
+            password: "CollectionsReaderPass2026!",
+            is_super_admin: false,
+        })
+        .await?;
+        let reader_role = create!(Role {
+            handle: "articles_reader",
+            title: "Articles Reader",
+            permissions: json!(["entries.view:articles"]),
+        })
+        .await?;
+        let uid = reader.id;
+        let rid = reader_role.id;
+        laravel::db::query!(
+            "INSERT INTO user_roles (user_id, role_id) VALUES ({uid}, {rid})"
+        )
+        .insert()
+        .await?;
+
+        // 1. Admin GET /cp/collections renders `Collections/Index` Inertia component with all collections.
+        let index_page = app.get("/cp/collections").acting_as(&admin).await;
+        index_page.assert_ok();
+        let page = index_page.assert_inertia();
+        page.component("Collections/Index")
+            .equals("canCreate", true)
+            .equals("createUrl", "/cp/collections");
+        let total = page.page().props["totalCount"]
+            .as_u64()
+            .expect("totalCount prop");
+        assert!(total >= 2, "expected seeded collections, got {total}");
+
+        // 2. Inertia visit with `?mode=dated` preserves the full collection list so client-side
+        //    filter resets ("All" / "Clear filters") work, while JSON API mode filters server-side.
+        let inertia_dated = app.get("/cp/collections?mode=dated").acting_as(&admin).await;
+        inertia_dated.assert_ok();
+        let inertia_dated_page = inertia_dated.assert_inertia();
+        inertia_dated_page
+            .component("Collections/Index")
+            .equals("filters.mode", "dated")
+            .equals("totalCount", total);
+        assert_eq!(
+            inertia_dated_page.page().props["collections"]
+                .as_array()
+                .expect("inertia collections")
+                .len() as u64,
+            total,
+            "Inertia visits must send the complete RBAC-visible list so client filter reset works"
+        );
+
+        let dated_resp = app
+            .get("/cp/collections?mode=dated")
+            .header("Accept", "application/json")
+            .acting_as(&admin)
+            .await;
+        dated_resp.assert_ok();
+        let dated_json: Value = dated_resp.json();
+        let dated_items = dated_json["collections"].as_array().expect("collections");
+        assert!(dated_items.iter().all(|c| c["dated"].as_bool() == Some(true)));
+        assert!(dated_items.iter().any(|c| c["handle"] == "articles"));
+        assert_eq!(dated_json["totalCount"].as_u64(), Some(total));
+
+        // 3. Scoped reader only sees `articles` (`canCreate: false`) in BOTH the page table AND
+        //    shared Studio Rail `nav.collections`, and cannot POST /cp/collections (403).
+        let reader_inertia = app.get("/cp/collections").acting_as(&reader).await;
+        reader_inertia.assert_ok();
+        let reader_page = reader_inertia.assert_inertia();
+        reader_page.equals("canCreate", false).has_count("collections", 1);
+        let reader_nav_cols = reader_page.page().props["nav"]["collections"]
+            .as_array()
+            .expect("nav.collections");
+        assert_eq!(reader_nav_cols.len(), 1);
+        assert_eq!(reader_nav_cols[0]["handle"], "articles");
+
+        let reader_resp = app
+            .get("/cp/collections")
+            .header("Accept", "application/json")
+            .acting_as(&reader)
+            .await;
+        reader_resp.assert_ok();
+        let reader_json: Value = reader_resp.json();
+        assert_eq!(reader_json["canCreate"], false);
+        let reader_cols = reader_json["collections"].as_array().expect("collections");
+        assert_eq!(reader_cols.len(), 1);
+        assert_eq!(reader_cols[0]["handle"], "articles");
+
+        app.post("/cp/collections")
+            .header("Accept", "application/json")
+            .json(json!({
+                "title": "Unauthorized",
+                "handle": "unauthorized",
+                "route": "/unauthorized/{slug}",
+                "dated": false,
+                "structured": false
+            }))
+            .acting_as(&reader)
+            .await
+            .assert_forbidden();
+
+        // 4. Precognition checks duplicate/invalid handles and invalid route tokens without writing disk.
+        let dup_precog = app
+            .post("/cp/collections")
+            .precognitive()
+            .header("Precognition-Validate-Only", "handle")
+            .json(json!({
+                "title": "Articles",
+                "handle": "articles",
+                "route": "/articles/{slug}"
+            }))
+            .acting_as(&admin)
+            .await;
+        dup_precog.assert_unprocessable();
+        assert!(dup_precog.json()["errors"]["handle"].is_array());
+
+        let bad_route_precog = app
+            .post("/cp/collections")
+            .precognitive()
+            .header("Precognition-Validate-Only", "route")
+            .json(json!({
+                "title": "Podcasts",
+                "handle": "podcasts",
+                "route": "/podcasts/{bogus}"
+            }))
+            .acting_as(&admin)
+            .await;
+        bad_route_precog.assert_unprocessable();
+        assert!(bad_route_precog.json()["errors"]["route"].is_array());
+
+        app.post("/cp/collections")
+            .precognitive()
+            .json(json!({
+                "title": "Podcasts",
+                "handle": "podcasts",
+                "route": "/podcasts/{slug}",
+                "dated": true,
+                "structured": false
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_successful_precognition();
+        assert!(
+            !root.join("content/collections/podcasts/collection.yaml").exists(),
+            "Precognition must not create collection files on disk"
+        );
+
+        // 5. Real POST /cp/collections creates collection YAML, structured tree YAML, starter Blueprint,
+        //    and reloads ContentStore immediately.
+        let created = app
+            .post("/cp/collections")
+            .header("Accept", "application/json")
+            .json(json!({
+                "title": "Guides",
+                "handle": "guides",
+                "route": "/guides/{parent_uri}/{slug}",
+                "dated": false,
+                "structured": true
+            }))
+            .acting_as(&admin)
+            .await;
+        created.assert_status(201);
+        let created_json: Value = created.json();
+        assert_eq!(created_json["ok"], true);
+        assert_eq!(created_json["handle"], "guides");
+        assert_eq!(created_json["indexUrl"], "/cp/collections/guides");
+
+        assert!(root.join("content/collections/guides/collection.yaml").is_file());
+        assert!(
+            root.join("content/trees/collections/guides.yaml").is_file()
+                || root.join("content/trees/collections/en/guides.yaml").is_file()
+                || root.join("content/trees/collections/default/guides.yaml").is_file(),
+            "structured collection should persist a tree YAML file"
+        );
+        assert!(root.join("blueprints/collections/guides/guides.yaml").is_file());
+
+        // Newly created collection appears immediately on GET /cp/collections and GET /cp/collections/guides.
+        let after_index = app
+            .get("/cp/collections")
+            .header("Accept", "application/json")
+            .acting_as(&admin)
+            .await;
+        after_index.assert_ok();
+        let after_cols = after_index.json()["collections"].as_array().unwrap().clone();
+        let guides = after_cols
+            .iter()
+            .find(|c| c["handle"] == "guides")
+            .expect("new collection visible immediately");
+        assert_eq!(guides["structured"], true);
+        assert_eq!(guides["treeUrl"], "/cp/collections/guides/tree");
+        assert_eq!(guides["configureUrl"], "/cp/blueprints/collections/guides/guides");
+
+        app.get("/cp/collections/guides")
+            .acting_as(&admin)
+            .await
+            .assert_ok();
+
+        // 6. Newly created collections omit missing `template` overrides so `stoke validate`
+        //    emits zero `missing_template` errors (for both routed and unrouted collections),
+        //    and pre-existing blueprints under `collections/{handle}/` are reused cleanly.
+        let guides_yaml = fs::read_to_string(root.join("content/collections/guides/collection.yaml"))
+            .expect("read guides collection.yaml");
+        assert!(
+            !guides_yaml.contains("guides/show.html"),
+            "collection.yaml must not pin a non-existent template override: {guides_yaml}"
+        );
+
+        fs::create_dir_all(root.join("blueprints/collections/podcasts")).unwrap();
+        fs::write(
+            root.join("blueprints/collections/podcasts/episode.yaml"),
+            "handle: episode\nnamespace: collections/podcasts\ntitle: Episode\nsections:\n  main:\n    display: Main\n    placement: main\n    fields:\n      - handle: title\n        display: Title\n        type: text\n        required: true\n",
+        )
+        .unwrap();
+        let state = laravel::resolve::<app::state::AppState>().await?;
+        state.content_store.reload_full().await?;
+
+        let podcasts = app
+            .post("/cp/collections")
+            .header("Accept", "application/json")
+            .json(json!({
+                "title": "Podcasts",
+                "handle": "podcasts",
+                "route": null,
+                "dated": true,
+                "structured": false
+            }))
+            .acting_as(&admin)
+            .await;
+        podcasts.assert_status(201);
+        let podcasts_yaml =
+            fs::read_to_string(root.join("content/collections/podcasts/collection.yaml"))
+                .expect("read podcasts collection.yaml");
+        assert!(
+            podcasts_yaml.contains("default_blueprint: collections/podcasts/episode"),
+            "expected pre-existing blueprint to be reused as default_blueprint, got:\n{podcasts_yaml}"
+        );
+        assert!(
+            !root.join("blueprints/collections/podcasts/podcasts.yaml").exists(),
+            "should not scaffold a duplicate starter blueprint when an existing blueprint was reused"
+        );
+
+        // Project validation must report zero `missing_template` diagnostics for `guides` or `podcasts`.
+        let report = stoke_templates::ProjectValidator::validate_all(
+            &state.content_store,
+            &state.templates,
+            None,
+        );
+        let template_errors: Vec<_> = report
+            .diagnostics
+            .iter()
+            .filter(|d| {
+                d.rule == "missing_template"
+                    && (d.file.contains("collections/guides/")
+                        || d.file.contains("collections/podcasts/"))
+            })
+            .collect();
+        assert!(
+            template_errors.is_empty(),
+            "unexpected missing_template errors after POST /cp/collections: {template_errors:#?}"
+        );
+
+        // 7. Atomic create-only guard on ContentStore rejects duplicates under write_lock without
+        //    overwriting the existing collection.yaml.
+        let dup_err = state
+            .content_store
+            .create_collection(stoke_core::models::CollectionConfig {
+                handle: "guides".to_owned(),
+                title: "Overwritten Guides".to_owned(),
+                route: None,
+                template: None,
+                layout: None,
+                dated: false,
+                structured: false,
+                sort_field: None,
+                sort_dir: stoke_core::models::SortDirection::Asc,
+                default_blueprint: None,
+                taxonomies: Vec::new(),
+                sites: Vec::new(),
+                revisions: true,
+            })
+            .await;
+        assert!(
+            matches!(dup_err, Err(stoke_core::store::StoreError::AlreadyExists { .. })),
+            "expected AlreadyExists on duplicate create_collection, got {dup_err:?}"
+        );
+        assert_eq!(
+            state.content_store.load().collections["guides"].title,
+            "Guides",
+            "existing collection title must remain untouched after AlreadyExists"
+        );
+
+        // 8. Site-scoped collections (`sites: [default]`) disable `canCreateEntry` when viewing `fr`.
+        fs::create_dir_all(root.join("content/collections/en_only")).unwrap();
+        fs::write(
+            root.join("content/collections/en_only/collection.yaml"),
+            "title: English Only\nsites:\n  - default\n",
+        )
+        .unwrap();
+        state.content_store.reload_full().await?;
+
+        let default_site_rows = app
+            .get("/cp/collections?site=default")
+            .header("Accept", "application/json")
+            .acting_as(&admin)
+            .await
+            .json();
+        let en_default = default_site_rows["collections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["handle"] == "en_only")
+            .expect("en_only row on default site");
+        assert_eq!(en_default["canCreateEntry"], true);
+
+        let fr_site_rows = app
+            .get("/cp/collections?site=fr")
+            .header("Accept", "application/json")
+            .acting_as(&admin)
+            .await
+            .json();
+        let en_fr = fr_site_rows["collections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["handle"] == "en_only")
+            .expect("en_only row on fr site");
+        assert_eq!(en_fr["canCreateEntry"], false);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn collections_index_renders_empty_state_when_site_has_zero_collections()
+-> laravel::Result<()> {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    fs::create_dir_all(dir.path().join("config")).unwrap();
+    fs::create_dir_all(dir.path().join("content/collections")).unwrap();
+    fs::write(
+        dir.path().join("config/stoke.yaml"),
+        "brand:\n  name: Empty Studio\n  cp_prefix: /cp\nsites:\n  - handle: default\n    name: Empty Studio\n    locale: en\n    url_prefix: /\n    url: http://127.0.0.1:8000\n    default: true\n",
+    )
+    .unwrap();
+
+    let app = app_for_workspace(dir.path());
+    app.scope(async || {
+        let admin = create!(User {
+            name: "Theo Brennan",
+            email: "theo-empty-col@fieldnotes.dev",
+            password: "EmptyCollectionsPass2026!",
+            is_super_admin: true,
+        })
+        .await?;
+
+        let resp = app.get("/cp/collections").acting_as(&admin).await;
+        resp.assert_ok();
+        resp.assert_inertia()
+            .component("Collections/Index")
+            .equals("totalCount", 0)
+            .has_count("collections", 0)
+            .equals("canCreate", true);
 
         Ok(())
     })

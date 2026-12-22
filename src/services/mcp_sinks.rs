@@ -21,18 +21,16 @@ use crate::http::middleware::mcp_auth::McpAuthState;
 use crate::models::{AuditLog, EditorialReview, McpToken, Revision};
 use crate::state::AppState;
 
-fn is_mutating_mcp_tool(action: &str) -> bool {
-    let tool = action.strip_prefix("mcp.tool.").unwrap_or(action);
-    matches!(
-        tool,
-        "create_collection"
-            | "create_blueprint"
-            | "upsert_entry"
-            | "delete_entry"
-            | "upsert_global"
-            | "upsert_navigation"
-            | "scaffold_template"
-    )
+/// Names what a commit is about: the file's stem, or the folder for `collection.yaml` and
+/// `taxonomy.yaml`, which are called the same everywhere.
+fn commit_subject(path: &str) -> String {
+    let mut parts = path.rsplit(['/', '\\']);
+    let file = parts.next().unwrap_or(path);
+    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+    match (stem, parts.next()) {
+        ("collection" | "taxonomy", Some(folder)) => folder.to_owned(),
+        _ => stem.to_owned(),
+    }
 }
 
 /// SQL-backed [`McpAuditSink`] persisting every MCP tool and resource invocation into `audit_logs`.
@@ -85,8 +83,13 @@ impl McpAuditSink for SqlAuditSink {
                         format!("failed to convert audit created_at timestamp: {err}")
                     })?;
                     let action_for_git = event.action.clone();
+                    let changed_files: Vec<String> = event
+                        .changed_files
+                        .iter()
+                        .map(|path| path.trim().trim_start_matches('/').replace('\\', "/"))
+                        .filter(|path| stoke_git::is_allowlisted_display_path(path))
+                        .collect();
                     let target_for_git = event.target_path.clone();
-                    let outcome_for_git = event.outcome.clone();
                     let actor_for_git = event.actor_id.clone();
 
                     create!(AuditLog {
@@ -105,50 +108,40 @@ impl McpAuditSink for SqlAuditSink {
                     .await
                     .map_err(|err| format!("failed to persist audit_logs row: {err}"))?;
 
-                    // Best-effort `git.auto_commit` for successful allowlisted MCP flat-file writes (`T5.6`).
+                    // Best-effort `git.auto_commit` of every file the call wrote or removed (`T5.6`).
+                    // Reads, refusals, and no-op writes report no changed files.
                     // Skipped when scoped to an external `--path` connection so we never commit against
                     // the current working directory's `AppState` / Git repository.
                     if allow_default_git_autocommit
-                        && outcome_for_git == "ok"
-                        && is_mutating_mcp_tool(&action_for_git)
-                        && let Some(raw_target) = target_for_git
+                        && !changed_files.is_empty()
+                        && let Ok(state) = laravel::resolve::<AppState>().await
                     {
-                        let norm = raw_target.trim().trim_start_matches('/').replace('\\', "/");
-                        if stoke_git::is_allowlisted_display_path(&norm)
-                            && let Ok(state) = laravel::resolve::<AppState>().await
-                        {
-                            let actor_label = match actor_for_git.as_deref() {
-                                Some("local_stdio") => Some("local-stdio".to_owned()),
-                                Some(raw) => {
-                                    if let Some(id_str) = raw.strip_prefix("mcp_token:")
-                                        && let Ok(tid) = id_str.parse::<i64>()
-                                        && let Ok(Some(tok)) = McpToken::find(tid).await
-                                    {
-                                        Some(tok.name)
-                                    } else {
-                                        Some(raw.to_owned())
-                                    }
+                        let actor_label = match actor_for_git.as_deref() {
+                            Some("local_stdio") => Some("local-stdio".to_owned()),
+                            Some(raw) => {
+                                if let Some(id_str) = raw.strip_prefix("mcp_token:")
+                                    && let Ok(tid) = id_str.parse::<i64>()
+                                    && let Ok(Some(tok)) = McpToken::find(tid).await
+                                {
+                                    Some(tok.name)
+                                } else {
+                                    Some(raw.to_owned())
                                 }
-                                None => None,
-                            };
-                            let stem = norm
-                                .rsplit('/')
-                                .next()
-                                .unwrap_or(&norm)
-                                .rsplit_once('.')
-                                .map_or(norm.as_str(), |(s, _)| s)
-                                .to_owned();
-                            let author = stoke_git::GitAuthor::mcp_agent(actor_label.as_deref());
-                            state
-                                .auto_commit_if_enabled(
-                                    &[norm],
-                                    "mcp",
-                                    &action_for_git,
-                                    &stem,
-                                    &author,
-                                )
-                                .await;
-                        }
+                            }
+                            None => None,
+                        };
+                        let subject =
+                            commit_subject(target_for_git.as_deref().unwrap_or(&changed_files[0]));
+                        let author = stoke_git::GitAuthor::mcp_agent(actor_label.as_deref());
+                        state
+                            .auto_commit_if_enabled(
+                                &changed_files,
+                                "mcp",
+                                &action_for_git,
+                                &subject,
+                                &author,
+                            )
+                            .await;
                     }
                     Ok(())
                 };
@@ -216,13 +209,14 @@ impl McpEventHook for ReverbMcpEventHook {
 
                 // Mirror successful MCP entry mutations onto `private-cp.collection.{handle}`
                 // so open `Entries/Index` live tables refresh immediately alongside human saves.
+                // `delete_term` reports each entry it took the term out of under the entry's path.
                 if outcome_ok
-                    && matches!(tool_name.as_str(), "upsert_entry" | "delete_entry")
+                    && matches!(tool_name.as_str(), "upsert_entry" | "delete_entry" | "delete_term")
                     && let Some(ref rel_path) = target_path
                 {
                     let normalized = rel_path.trim().trim_start_matches('/').replace('\\', "/");
                     if let Some(handle) = collection_handle_from_target_path(&normalized) {
-                        if tool_name == "upsert_entry"
+                        if tool_name != "delete_entry"
                             && let Ok(state) = laravel::resolve::<AppState>().await
                         {
                             let graph = state.content_store.load();

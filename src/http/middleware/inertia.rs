@@ -3,8 +3,10 @@
 //! Scoped exclusively to Control Panel routes inside the `web` middleware group so
 //! public site delivery and `/mcp` remain zero-Inertia and zero-session.
 
+use std::net::{IpAddr, Ipv6Addr};
+
 use laravel::config::app::Environment;
-use laravel::http::Request;
+use laravel::http::{Middleware as HttpMiddleware, Next, Request, Response};
 use laravel::inertia::{self, Props, RootPage};
 use laravel::view::Html;
 
@@ -106,6 +108,72 @@ pub fn build_brand_accent_css(accent_hex: &str) -> Option<String> {
     ))
 }
 
+/// Returns `true` when `host` is a loopback host (`localhost`, IPv4 `127.0.0.0/8`, IPv6 `::1`, or
+/// IPv4-mapped loopback `::ffff:127.0.0.0/104`) that browsers treat as a W3C Secure Context even
+/// over plain `http://`.
+///
+/// Accepts bracketed IPv6 literals (such as `"[::1]"` returned by [`Request::host`]), ignores
+/// letter case, and tolerates a single trailing DNS root dot (`"localhost."`). Non-loopback hosts
+/// — including `0.0.0.0`, LAN IPs, and `.test` domains — return `false`.
+#[must_use]
+pub fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    if let Some(bracketed) = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        return bracketed
+            .parse::<Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()));
+    }
+
+    let normalized = trimmed.strip_suffix('.').unwrap_or(trimmed);
+    if normalized.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+
+    match normalized.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(IpAddr::V6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        Err(_) => false,
+    }
+}
+
+/// Returns `true` when browsers treat the incoming request's origin as a W3C Secure Context where
+/// `window.crypto.subtle` is available for Inertia v3 history encryption:
+/// - `https://` requests (`request.is_secure()`, honoring `X-Forwarded-Proto` behind trusted proxies)
+/// - Loopback hosts over `http://` (`localhost`, `127.0.0.0/8`, `[::1]`).
+#[must_use]
+pub fn supports_browser_crypto(request: &Request) -> bool {
+    request.is_secure() || is_loopback_host(&request.host())
+}
+
+/// Per-request middleware enabling Inertia v3 browser history encryption only on origins where
+/// browsers expose `window.crypto.subtle` (HTTPS or loopback).
+///
+/// Must run inside `inertia::middleware(HandleInertiaRequests)` so `request.inertia()` is active.
+/// `@inertiajs/core` v3 encrypts history with Web Crypto and leaves its internal history queue
+/// permanently pending when `encryptHistory: true` is sent to an insecure plain-HTTP non-loopback
+/// host (such as `http://my-site.test` under Laravel Herd or a LAN IP), freezing subsequent
+/// Inertia form submits and navigations.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CpEncryptHistory;
+
+impl HttpMiddleware for CpEncryptHistory {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        if let Some(inertia) = request.inertia() {
+            inertia.encrypt_history(supports_browser_crypto(&request));
+        }
+        Ok(next.run(request).await)
+    }
+}
+
 /// Handles Inertia v3 requests for the Stoke Control Panel.
 ///
 /// - Renders `resources/views/app.html` as the root document on initial visits, injecting a
@@ -115,6 +183,8 @@ pub fn build_brand_accent_css(accent_hex: &str) -> Option<String> {
 ///   so site developers completely own `public/build/` and `public/hot`.
 /// - Shares Control Panel `brand` (`name`, `accentHex`, `cpPrefix`) resolved from
 ///   [`StokeConfig`] / [`AppState`] without using the reserved `head` prop name.
+/// - Leaves `encrypt_history` off by default so [`CpEncryptHistory`] can enable it per request
+///   strictly on browser Secure Contexts (HTTPS and loopback).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HandleInertiaRequests;
 
@@ -159,10 +229,6 @@ impl inertia::Middleware for HandleInertiaRequests {
         )
     }
 
-    fn configure(&self, config: inertia::Config) -> inertia::Config {
-        config.encrypt_history(true)
-    }
-
     async fn share(&self, request: &Request) -> laravel::Result<Props> {
         build_shared_props(request).await
     }
@@ -170,7 +236,106 @@ impl inertia::Middleware for HandleInertiaRequests {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_brand_accent_css, parse_strict_hex_rgb};
+    use super::{
+        build_brand_accent_css, is_loopback_host, parse_strict_hex_rgb, supports_browser_crypto,
+    };
+    use laravel::axum::body::Body;
+    use laravel::http::Request;
+
+    fn request_with(uri: &str, headers: &[(&str, &str)]) -> Request {
+        let mut builder = laravel::axum::http::Request::builder().method("GET").uri(uri);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        Request::from_http(builder.body(Body::empty()).expect("request"))
+    }
+
+    #[test]
+    fn is_loopback_host_matches_only_browser_secure_loopback_hosts() {
+        for host in [
+            "localhost",
+            "LOCALHOST",
+            "localhost.",
+            "127.0.0.1",
+            "127.0.1.5",
+            "::1",
+            "[::1]",
+            "[0:0:0:0:0:0:0:1]",
+            "[::ffff:127.0.0.1]",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(
+                is_loopback_host(host),
+                "expected `{host}` to be treated as loopback"
+            );
+        }
+
+        for host in [
+            "",
+            "   ",
+            "stoke-website.test",
+            "gale.test",
+            "example.com",
+            "sub.localhost",
+            "localhost.test",
+            "localhost..",
+            "0.0.0.0",
+            "[::]",
+            "192.168.1.20",
+            "10.0.0.5",
+            "[::ffff:192.168.1.20]",
+            "127.0.0.1:8000",
+        ] {
+            assert!(
+                !is_loopback_host(host),
+                "expected `{host}` NOT to be treated as loopback"
+            );
+        }
+    }
+
+    #[test]
+    fn supports_browser_crypto_enables_for_https_and_loopback_only() {
+        // Plain HTTP on loopback hosts is a browser Secure Context.
+        assert!(supports_browser_crypto(&request_with(
+            "/cp/setup",
+            &[("host", "127.0.0.1:8000")],
+        )));
+        assert!(supports_browser_crypto(&request_with(
+            "/cp/setup",
+            &[("host", "localhost:8000")],
+        )));
+        assert!(supports_browser_crypto(&request_with(
+            "/cp/setup",
+            &[("host", "[::1]:8000")],
+        )));
+
+        // Plain HTTP on `.test`, LAN IPs, or `0.0.0.0` is NOT a browser Secure Context.
+        assert!(!supports_browser_crypto(&request_with(
+            "/cp/setup",
+            &[("host", "stoke-website.test")],
+        )));
+        assert!(!supports_browser_crypto(&request_with(
+            "/cp/setup",
+            &[("host", "192.168.1.50:8000")],
+        )));
+        assert!(!supports_browser_crypto(&request_with(
+            "/cp/setup",
+            &[("host", "0.0.0.0:8000")],
+        )));
+
+        // HTTPS (direct or via trusted `X-Forwarded-Proto: https`) IS a browser Secure Context.
+        assert!(supports_browser_crypto(&request_with(
+            "https://stoke-website.test/cp/setup",
+            &[("host", "stoke-website.test")],
+        )));
+        assert!(supports_browser_crypto(&request_with(
+            "/cp/setup",
+            &[
+                ("host", "stoke-website.test"),
+                ("x-forwarded-proto", "https"),
+            ],
+        )));
+    }
 
     #[test]
     fn parse_strict_hex_rgb_accepts_valid_3_and_6_digit_hex_and_rejects_injections() {

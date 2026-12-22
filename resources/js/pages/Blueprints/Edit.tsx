@@ -39,6 +39,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { gridSpanClassForWidth } from '@/components/fields/FieldRenderer';
+import { FieldsetIcon, FieldTypeIcon } from '@/components/fields/FieldTypeIcon';
 import {
     AlertDialog,
     AlertDialogAction,
@@ -69,12 +70,62 @@ import {
     type EditableInlineFieldEntry,
     type EditableSchemaDocDto,
     type EditableSectionDto,
+    type SchemaCatalogOptionDto,
 } from '@/types/schemaBuilder';
 
 type BlueprintEditPageProps = SharedPageProps & BlueprintEditPayload;
 
 const WIDTH_OPTIONS = [25, 33, 50, 66, 75, 100] as const;
 const RESERVED_BLOCK_HANDLES = new Set(['id', 'type', 'enabled']);
+
+/**
+ * Per-fieldtype allowlist of supported `config:` keys so switching a field's type in the visual
+ * builder drops incompatible settings from the previous type while preserving shared ones
+ * (e.g. `options` between `select` and `checkboxes`, or `collections` between `entries` and `link`).
+ */
+const ALLOWED_CONFIG_KEYS_BY_TYPE: Record<FieldType, ReadonlySet<string>> = {
+    text: new Set(['placeholder', 'prepend', 'append', 'monospace', 'max_length', 'show_optional']),
+    textarea: new Set(['placeholder', 'rows', 'max_length']),
+    markdown: new Set(['placeholder']),
+    aesop: new Set(['sets', 'allow_markdown_input', 'placeholder']),
+    replicator: new Set(['blocks', 'min_items', 'max_items']),
+    slug: new Set(['from', 'route']),
+    number: new Set(['integer', 'step', 'min', 'max', 'prefix', 'suffix', 'placeholder']),
+    toggle: new Set([]),
+    select: new Set(['options', 'multiple', 'placeholder']),
+    checkboxes: new Set(['options', 'inline']),
+    date: new Set(['time_enabled']),
+    asset: new Set([
+        'disk',
+        'folder',
+        'max_files',
+        'multiple',
+        'min_items',
+        'max_items',
+        'dimensions',
+        'accept',
+    ]),
+    entries: new Set(['collections', 'multiple', 'min_items', 'max_items', 'display']),
+    terms: new Set(['taxonomies', 'taxonomy', 'multiple', 'min_items', 'max_items', 'allow_create']),
+    link: new Set(['collections']),
+    code: new Set(['language']),
+    color: new Set(['presets']),
+    group: new Set(['fields']),
+};
+
+function sanitizeConfigForFieldType(
+    config: Record<string, unknown>,
+    nextType: FieldType,
+): Record<string, unknown> {
+    const allowed = ALLOWED_CONFIG_KEYS_BY_TYPE[nextType];
+    const next: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(config)) {
+        if (allowed.has(key)) {
+            next[key] = val;
+        }
+    }
+    return next;
+}
 
 interface SelectionRef {
     sectionIndex: number;
@@ -178,7 +229,7 @@ function SortableFieldTile({
     entry,
     selected,
     isBlock,
-    fieldsetFieldCount,
+    fieldset,
     onSelect,
     onRemove,
 }: {
@@ -186,7 +237,8 @@ function SortableFieldTile({
     entry: EditableBlueprintFieldEntry;
     selected: boolean;
     isBlock: boolean;
-    fieldsetFieldCount?: number;
+    /** Catalog row of the imported fieldset, when it exists. */
+    fieldset?: SchemaCatalogOptionDto;
     onSelect: () => void;
     onRemove: () => void;
 }) {
@@ -230,13 +282,18 @@ function SortableFieldTile({
                     >
                         <GripVertical className="h-3.5 w-3.5" />
                     </button>
-                    <Puzzle
+                    <span
                         className={cn(
-                            'h-4 w-4 shrink-0',
-                            selected ? 'text-signal-strong' : 'text-ink-secondary',
+                            'grid h-[26px] w-[26px] shrink-0 place-items-center rounded-md border border-dashed bg-surface',
+                            selected ? 'border-signal-strong/40' : 'border-border-strong',
                         )}
-                        strokeWidth={1.75}
-                    />
+                    >
+                        <FieldsetIcon
+                            handle={entry.import}
+                            icon={fieldset?.icon}
+                            className={selected ? 'text-signal-strong' : 'text-ink-secondary'}
+                        />
+                    </span>
                     <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-2">
                             <span className="font-mono text-[12.5px] font-semibold text-ink">
@@ -247,10 +304,10 @@ function SortableFieldTile({
                                     prefix: {entry.prefix}
                                 </span>
                             )}
-                            {typeof fieldsetFieldCount === 'number' && (
+                            {fieldset && (
                                 <span className="text-[11px] text-ink-muted tabular-nums">
-                                    {fieldsetFieldCount}{' '}
-                                    {fieldsetFieldCount === 1 ? 'field' : 'fields'}
+                                    {fieldset.fieldCount}{' '}
+                                    {fieldset.fieldCount === 1 ? 'field' : 'fields'}
                                 </span>
                             )}
                         </div>
@@ -308,6 +365,18 @@ function SortableFieldTile({
                     >
                         <GripVertical className="h-3.5 w-3.5" />
                     </button>
+
+                    <span
+                        className={cn(
+                            'grid h-[26px] w-[26px] shrink-0 place-items-center rounded-md border bg-surface',
+                            selected ? 'border-signal-strong/40' : 'border-border',
+                        )}
+                    >
+                        <FieldTypeIcon
+                            type={entry.type}
+                            className={selected ? 'text-signal-strong' : 'text-ink-secondary'}
+                        />
+                    </span>
 
                     <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5">
@@ -413,9 +482,15 @@ export default function BlueprintEditPage() {
     );
     const [libraryFilter, setLibraryFilter] = React.useState('');
     const [saving, setSaving] = React.useState(false);
+    const savingRef = React.useRef(false);
     const [copiedCode, setCopiedCode] = React.useState(false);
+    const [inspectorResetSeq, setInspectorResetSeq] = React.useState(0);
 
     // Live compiled YAML & Draft 2020-12 JSON Schema preview state
+    const lastSavedPreviewRef = React.useRef({
+        yaml: props.yamlPreview,
+        jsonSchema: props.jsonSchema,
+    });
     const [preview, setPreview] = React.useState<PreviewState>({
         valid: true,
         yaml: props.yamlPreview,
@@ -446,6 +521,11 @@ export default function BlueprintEditPage() {
         setSelection(
             props.schema.sections[0]?.fields.length ? { sectionIndex: 0, fieldIndex: 0 } : null,
         );
+        lastSavedPreviewRef.current = {
+            yaml: props.yamlPreview,
+            jsonSchema: props.jsonSchema,
+        };
+        setInspectorResetSeq((seq) => seq + 1);
         setPreview({
             valid: true,
             yaml: props.yamlPreview,
@@ -474,6 +554,13 @@ export default function BlueprintEditPage() {
             removeInertia();
         };
     }, [isDirty]);
+
+    // Errors from a refused save, kept until the schema changes: the preview knows less than the
+    // save does, so a preview of the same schema must not clear them.
+    const refusedSaveRef = React.useRef<{
+        doc: EditableSchemaDocDto;
+        errors: Array<{ path: string; message: string }>;
+    } | null>(null);
 
     // Debounced live YAML & Draft 2020-12 JSON Schema preview via `POST /cp/blueprints/preview`.
     React.useEffect(() => {
@@ -505,11 +592,13 @@ export default function BlueprintEditPage() {
                     errors?: Array<{ path: string; message: string }>;
                 };
                 if (resp.ok) {
+                    const saveErrors =
+                        refusedSaveRef.current?.doc === doc ? refusedSaveRef.current.errors : null;
                     setPreview({
-                        valid: Boolean(body.valid),
+                        valid: Boolean(body.valid) && !saveErrors,
                         yaml: body.yaml ?? '',
                         jsonSchema: body.jsonSchema ?? {},
-                        errors: body.errors ?? [],
+                        errors: saveErrors ?? body.errors ?? [],
                         loading: false,
                     });
                 } else {
@@ -528,7 +617,9 @@ export default function BlueprintEditPage() {
     }, [activeTab, doc, isDirty, props.previewUrl]);
 
     const handleSave = React.useCallback(async (): Promise<boolean> => {
-        if (saving) return false;
+        if (savingRef.current || saving) return false;
+        const snapshot = structuredClone(doc);
+        savingRef.current = true;
         setSaving(true);
         try {
             const resp = await cpFetch(props.saveUrl, {
@@ -536,15 +627,15 @@ export default function BlueprintEditPage() {
                 credentials: 'same-origin',
                 headers: buildJsonHeaders(),
                 body: JSON.stringify({
-                    kind: doc.kind,
-                    handle: doc.handle,
-                    namespace: doc.namespace,
-                    title: doc.title,
-                    description: doc.description,
-                    icon: doc.icon,
-                    color: doc.color,
-                    sections: doc.sections,
-                    expectedEtag: doc.etag,
+                    kind: snapshot.kind,
+                    handle: snapshot.handle,
+                    namespace: snapshot.namespace,
+                    title: snapshot.title,
+                    description: snapshot.description,
+                    icon: snapshot.icon,
+                    color: snapshot.color,
+                    sections: snapshot.sections,
+                    expectedEtag: snapshot.etag,
                 }),
             });
             const body = (await resp.json().catch(() => ({}))) as {
@@ -567,33 +658,50 @@ export default function BlueprintEditPage() {
                                   message: body.message || `Save failed (${resp.status}).`,
                               },
                           ];
+                refusedSaveRef.current = { doc, errors: errs };
                 setPreview((prev) => ({ ...prev, valid: false, errors: errs }));
                 toast.error(body.message || 'Blueprint validation failed.');
                 return false;
             }
 
-            const nextSaved: EditableSchemaDocDto = {
-                ...structuredClone(doc),
-                etag: body.etag ?? doc.etag,
+            const savedEtag = body.etag ?? snapshot.etag;
+            const savedBaseline: EditableSchemaDocDto = {
+                ...snapshot,
+                etag: savedEtag,
             };
-            setDoc(nextSaved);
-            setBaseline(structuredClone(nextSaved));
-            setPreview({
-                valid: true,
-                yaml: body.yaml ?? preview.yaml,
-                jsonSchema: body.jsonSchema ?? preview.jsonSchema,
-                errors: [],
-                loading: false,
+            // Update `baseline` to the snapshot that was persisted, and only adopt the new
+            // `etag` on `doc` so any edits typed while the save was in flight remain intact
+            // and keep the editor dirty until saved again.
+            setBaseline(savedBaseline);
+            setDoc((current) => ({
+                ...current,
+                etag: savedEtag,
+            }));
+            setPreview((prev) => {
+                const nextYaml = body.yaml ?? prev.yaml;
+                const nextJsonSchema = body.jsonSchema ?? prev.jsonSchema;
+                lastSavedPreviewRef.current = {
+                    yaml: nextYaml,
+                    jsonSchema: nextJsonSchema,
+                };
+                return {
+                    valid: true,
+                    yaml: nextYaml,
+                    jsonSchema: nextJsonSchema,
+                    errors: [],
+                    loading: false,
+                };
             });
-            toast.success(body.message || `Saved "${doc.title}".`);
+            toast.success(body.message || `Saved "${snapshot.title}".`);
             return true;
         } catch {
             toast.error('Network error while saving schema.');
             return false;
         } finally {
+            savingRef.current = false;
             setSaving(false);
         }
-    }, [doc, preview.jsonSchema, preview.yaml, props.saveUrl, saving]);
+    }, [doc, props.saveUrl, saving]);
 
     useSaveScope({
         scopeId: `blueprint-edit-${doc.key}`,
@@ -608,10 +716,11 @@ export default function BlueprintEditPage() {
 
     const handleDiscard = () => {
         setDoc(structuredClone(baseline));
+        setInspectorResetSeq((seq) => seq + 1);
         setPreview({
             valid: true,
-            yaml: props.yamlPreview,
-            jsonSchema: props.jsonSchema,
+            yaml: lastSavedPreviewRef.current.yaml,
+            jsonSchema: lastSavedPreviewRef.current.jsonSchema,
             errors: [],
             loading: false,
         });
@@ -619,9 +728,13 @@ export default function BlueprintEditPage() {
     };
 
     // Mutators
-    const addFieldOfType = (type: FieldType) => {
+    const addFieldOfType = (type: FieldType, explicitSectionIdx?: number) => {
         setDoc((prev) => {
-            const targetIdx = Math.min(activeSectionIdx, Math.max(0, prev.sections.length - 1));
+            const requestedIdx = explicitSectionIdx ?? activeSectionIdx;
+            const targetIdx = Math.min(
+                Math.max(0, requestedIdx),
+                Math.max(0, prev.sections.length - 1),
+            );
             const existingHandles = collectAllHandles(prev.sections);
             const created = defaultFieldForType(type, existingHandles);
             const nextSections = prev.sections.map((sec, idx) =>
@@ -779,8 +892,8 @@ export default function BlueprintEditPage() {
         return Array.from(groups.entries());
     }, [libraryFilter, props.fieldTypes]);
 
-    const fieldsetCounts = React.useMemo(
-        () => new Map(props.fieldsets.map((fs) => [fs.handle, fs.fieldCount])),
+    const fieldsetsByHandle = React.useMemo(
+        () => new Map(props.fieldsets.map((fs) => [fs.handle, fs])),
         [props.fieldsets],
     );
 
@@ -953,9 +1066,10 @@ export default function BlueprintEditPage() {
                                                     type="button"
                                                     data-add-fieldtype={ft.value}
                                                     onClick={() => addFieldOfType(ft.value)}
-                                                    className="group flex w-full items-center justify-between gap-2 rounded-md border border-transparent px-2.5 py-1.5 text-left transition-colors hover:border-border hover:bg-subtle cursor-pointer"
+                                                    className="group flex w-full items-center gap-2.5 rounded-md border border-transparent px-2.5 py-1.5 text-left transition-colors hover:border-border hover:bg-subtle cursor-pointer"
                                                 >
-                                                    <div className="min-w-0">
+                                                    <FieldTypeIcon type={ft.value} className="h-4 w-4" />
+                                                    <div className="min-w-0 flex-1">
                                                         <div className="text-[12.5px] font-medium text-ink">
                                                             {ft.label}
                                                         </div>
@@ -990,9 +1104,14 @@ export default function BlueprintEditPage() {
                                                         type="button"
                                                         data-import-fieldset={fs.handle}
                                                         onClick={() => addFieldsetImport(fs.handle)}
-                                                        className="group flex w-full items-center justify-between gap-2 rounded-md border border-dashed border-border px-2.5 py-1.5 text-left transition-colors hover:border-border-strong hover:bg-subtle cursor-pointer"
+                                                        className="group flex w-full items-center gap-2.5 rounded-md border border-dashed border-border px-2.5 py-1.5 text-left transition-colors hover:border-border-strong hover:bg-subtle cursor-pointer"
                                                     >
-                                                        <div className="min-w-0">
+                                                        <FieldsetIcon
+                                                            handle={fs.handle}
+                                                            icon={fs.icon}
+                                                            className="h-4 w-4"
+                                                        />
+                                                        <div className="min-w-0 flex-1">
                                                             <div className="truncate text-[12px] font-medium text-ink">
                                                                 {fs.title}
                                                             </div>
@@ -1253,9 +1372,10 @@ export default function BlueprintEditPage() {
                                                             type="button"
                                                             variant="outline"
                                                             size="sm"
-                                                            onClick={() => {
+                                                            onClick={(e) => {
+                                                                e.stopPropagation();
                                                                 setActiveSectionIdx(sIdx);
-                                                                addFieldOfType('text');
+                                                                addFieldOfType('text', sIdx);
                                                             }}
                                                             className="h-7 gap-1 text-[11.5px]"
                                                         >
@@ -1291,11 +1411,11 @@ export default function BlueprintEditPage() {
                                                                                 entry={entry}
                                                                                 selected={isSel}
                                                                                 isBlock={isBlock}
-                                                                                fieldsetFieldCount={
+                                                                                fieldset={
                                                                                     isImportFieldEntry(
                                                                                         entry,
                                                                                     )
-                                                                                        ? fieldsetCounts.get(
+                                                                                        ? fieldsetsByHandle.get(
                                                                                               entry.import,
                                                                                           )
                                                                                         : undefined
@@ -1421,6 +1541,11 @@ export default function BlueprintEditPage() {
                                     </div>
                                 ) : (
                                     <FieldConfigInspector
+                                        fieldKey={
+                                            selection
+                                                ? `${selection.sectionIndex}:${selection.fieldIndex}:${inspectorResetSeq}`
+                                                : `none:${inspectorResetSeq}`
+                                        }
                                         field={selectedEntry}
                                         isBlock={isBlock}
                                         fieldTypes={props.fieldTypes}
@@ -1593,7 +1718,14 @@ export default function BlueprintEditPage() {
 // Right-Hand Field Configuration Inspector
 // ============================================================================
 
+interface OptionRowDraft {
+    uid: number;
+    key: string;
+    label: string;
+}
+
 function FieldConfigInspector({
+    fieldKey,
     field,
     isBlock,
     fieldTypes,
@@ -1603,6 +1735,7 @@ function FieldConfigInspector({
     siblingHandles,
     onChange,
 }: {
+    fieldKey: string;
     field: EditableInlineFieldEntry;
     isBlock: boolean;
     fieldTypes: BlueprintEditPayload['fieldTypes'];
@@ -1612,16 +1745,19 @@ function FieldConfigInspector({
     siblingHandles: Array<{ handle: string; display: string }>;
     onChange: (patch: Partial<EditableInlineFieldEntry>) => void;
 }) {
-    const config = field.config ?? {};
-    const updateConfig = (key: string, val: unknown) => {
-        const next = { ...config };
-        if (val === undefined || val === '' || (Array.isArray(val) && val.length === 0)) {
-            delete next[key];
-        } else {
-            next[key] = val;
-        }
-        onChange({ config: next });
-    };
+    const config = React.useMemo(() => field.config ?? {}, [field.config]);
+    const updateConfig = React.useCallback(
+        (key: string, val: unknown) => {
+            const next = { ...config };
+            if (val === undefined || val === '' || (Array.isArray(val) && val.length === 0)) {
+                delete next[key];
+            } else {
+                next[key] = val;
+            }
+            onChange({ config: next });
+        },
+        [config, onChange],
+    );
 
     const toggleStringInConfigArray = (key: string, value: string) => {
         const current = Array.isArray(config[key])
@@ -1643,13 +1779,67 @@ function FieldConfigInspector({
             ? (field.show_when.equals as { field?: string; value?: unknown })
             : null;
 
-    const optionsRecord: Array<[string, string]> = React.useMemo(() => {
-        const raw = config.options;
+    // Maintain ordered option rows locally so renaming a key to an existing key never silently
+    // merges/deletes two options while typing; commit to `config.options` only when keys are unique.
+    const nextOptionUidRef = React.useRef(1);
+    const toOptionRows = React.useCallback((raw: unknown): OptionRowDraft[] => {
         if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-            return Object.entries(raw as Record<string, unknown>).map(([k, v]) => [k, String(v)]);
+            return Object.entries(raw as Record<string, unknown>).map(([k, v]) => ({
+                uid: nextOptionUidRef.current++,
+                key: k,
+                label: String(v),
+            }));
         }
         return [];
-    }, [config.options]);
+    }, []);
+
+    const configOptionsJson = React.useMemo(
+        () => JSON.stringify(config.options ?? null),
+        [config.options],
+    );
+    const [optionRows, setOptionRows] = React.useState<OptionRowDraft[]>(() =>
+        toOptionRows(config.options),
+    );
+    const lastSyncedRef = React.useRef({ fieldKey, optionsJson: configOptionsJson });
+
+    React.useEffect(() => {
+        if (
+            lastSyncedRef.current.fieldKey !== fieldKey ||
+            lastSyncedRef.current.optionsJson !== configOptionsJson
+        ) {
+            lastSyncedRef.current = { fieldKey, optionsJson: configOptionsJson };
+            setOptionRows(toOptionRows(config.options));
+        }
+    }, [config.options, configOptionsJson, fieldKey, toOptionRows]);
+
+    const duplicateOptionKeys = React.useMemo(() => {
+        const counts = new Map<string, number>();
+        for (const row of optionRows) {
+            counts.set(row.key, (counts.get(row.key) ?? 0) + 1);
+        }
+        const dupes = new Set<string>();
+        for (const [k, count] of counts) {
+            if (count > 1) dupes.add(k);
+        }
+        return dupes;
+    }, [optionRows]);
+
+    const applyOptionRows = (nextRows: OptionRowDraft[]) => {
+        setOptionRows(nextRows);
+        const seen = new Set<string>();
+        for (const row of nextRows) {
+            if (seen.has(row.key)) {
+                return;
+            }
+            seen.add(row.key);
+        }
+        const nextObj: Record<string, string> = {};
+        for (const row of nextRows) {
+            nextObj[row.key] = row.label;
+        }
+        lastSyncedRef.current = { fieldKey, optionsJson: JSON.stringify(nextObj) };
+        updateConfig('options', nextObj);
+    };
 
     const isReserved = isBlock && RESERVED_BLOCK_HANDLES.has(field.handle);
 
@@ -1688,18 +1878,31 @@ function FieldConfigInspector({
                 <Label htmlFor="field-cfg-type" className="text-[12px]">
                     Field type
                 </Label>
-                <select
-                    id="field-cfg-type"
-                    value={field.type}
-                    onChange={(e) => onChange({ type: e.target.value as FieldType })}
-                    className="flex h-8 w-full rounded-md border border-border bg-surface px-2.5 text-[12.5px] text-ink focus:border-border-focus focus:outline-none"
-                >
-                    {fieldTypes.map((ft) => (
-                        <option key={ft.value} value={ft.value}>
-                            {ft.label} ({ft.value})
-                        </option>
-                    ))}
-                </select>
+                <div className="relative">
+                    <FieldTypeIcon
+                        type={field.type}
+                        className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-secondary"
+                    />
+                    <select
+                        id="field-cfg-type"
+                        value={field.type}
+                        onChange={(e) => {
+                            const nextType = e.target.value as FieldType;
+                            if (nextType === field.type) return;
+                            onChange({
+                                type: nextType,
+                                config: sanitizeConfigForFieldType(config, nextType),
+                            });
+                        }}
+                        className="flex h-8 w-full rounded-md border border-border bg-surface pl-8 pr-2.5 text-[12.5px] text-ink focus:border-border-focus focus:outline-none"
+                    >
+                        {fieldTypes.map((ft) => (
+                            <option key={ft.value} value={ft.value}>
+                                {ft.label} ({ft.value})
+                            </option>
+                        ))}
+                    </select>
+                </div>
             </div>
 
             <div className="space-y-1.5">
@@ -1909,11 +2112,19 @@ function FieldConfigInspector({
                         <button
                             type="button"
                             onClick={() => {
-                                const nextObj: Record<string, string> = {};
-                                for (const [k, v] of optionsRecord) nextObj[k] = v;
-                                const nextKey = `option_${optionsRecord.length + 1}`;
-                                nextObj[nextKey] = `Option ${optionsRecord.length + 1}`;
-                                updateConfig('options', nextObj);
+                                const existingKeys = new Set(optionRows.map((r) => r.key));
+                                let n = optionRows.length + 1;
+                                while (existingKeys.has(`option_${n}`)) {
+                                    n += 1;
+                                }
+                                applyOptionRows([
+                                    ...optionRows,
+                                    {
+                                        uid: nextOptionUidRef.current++,
+                                        key: `option_${n}`,
+                                        label: `Option ${n}`,
+                                    },
+                                ]);
                             }}
                             className="text-[11.5px] font-medium text-ink underline decoration-signal-strong underline-offset-2 hover:decoration-signal cursor-pointer"
                         >
@@ -1921,35 +2132,53 @@ function FieldConfigInspector({
                         </button>
                     </div>
                     <div className="space-y-1.5">
-                        {optionsRecord.map(([k, v], idx) => (
-                            <div key={idx} className="flex items-center gap-1.5">
-                                <Input
-                                    value={k}
-                                    aria-label={`Option ${idx + 1} key`}
-                                    onChange={(e) => {
-                                        const nextObj: Record<string, string> = {};
-                                        optionsRecord.forEach(([ek, ev], i) => {
-                                            nextObj[i === idx ? e.target.value : ek] = ev;
-                                        });
-                                        updateConfig('options', nextObj);
-                                    }}
-                                    className="h-7 w-24 font-mono text-[11px]"
-                                />
-                                <Input
-                                    value={v}
-                                    aria-label={`Option ${idx + 1} label`}
-                                    onChange={(e) => {
-                                        const nextObj: Record<string, string> = {};
-                                        optionsRecord.forEach(([ek, ev], i) => {
-                                            nextObj[ek] = i === idx ? e.target.value : ev;
-                                        });
-                                        updateConfig('options', nextObj);
-                                    }}
-                                    className="h-7 flex-1 text-[12px]"
-                                />
-                            </div>
-                        ))}
+                        {optionRows.map((row, idx) => {
+                            const isDuplicateKey = duplicateOptionKeys.has(row.key);
+                            return (
+                                <div key={row.uid} className="flex items-center gap-1.5">
+                                    <Input
+                                        value={row.key}
+                                        aria-label={`Option ${idx + 1} key`}
+                                        aria-invalid={isDuplicateKey || undefined}
+                                        onChange={(e) => {
+                                            const nextKey = e.target.value;
+                                            applyOptionRows(
+                                                optionRows.map((r, i) =>
+                                                    i === idx ? { ...r, key: nextKey } : r,
+                                                ),
+                                            );
+                                        }}
+                                        className={cn(
+                                            'h-7 w-24 font-mono text-[11px]',
+                                            isDuplicateKey && 'border-danger',
+                                        )}
+                                    />
+                                    <Input
+                                        value={row.label}
+                                        aria-label={`Option ${idx + 1} label`}
+                                        onChange={(e) => {
+                                            const nextLabel = e.target.value;
+                                            applyOptionRows(
+                                                optionRows.map((r, i) =>
+                                                    i === idx ? { ...r, label: nextLabel } : r,
+                                                ),
+                                            );
+                                        }}
+                                        className="h-7 flex-1 text-[12px]"
+                                    />
+                                </div>
+                            );
+                        })}
                     </div>
+                    {duplicateOptionKeys.size > 0 && (
+                        <p role="alert" className="text-[11px] font-medium text-danger">
+                            Option keys must be unique (duplicate:{' '}
+                            {Array.from(duplicateOptionKeys)
+                                .map((k) => `"${k}"`)
+                                .join(', ')}
+                            ).
+                        </p>
+                    )}
                 </div>
             )}
 

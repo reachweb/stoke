@@ -21,6 +21,7 @@ use serde_json::Value;
 use stoke_core::config::{BrandConfig, SiteConfig, StokeConfig};
 use url::Url;
 
+use crate::http::handlers::cp::taxonomies::can_view_taxonomy;
 use crate::models::{EditorialReview, User};
 use crate::state::AppState;
 
@@ -486,8 +487,11 @@ pub async fn build_shared_props(request: &Request) -> laravel::Result<Props> {
     // Unauthenticated `/cp/login` and `/cp/setup` visits receive empty nav metadata and only
     // the active public site branding so internal collection names, counts, and Git branches
     // are never disclosed to guests.
-    let (nav, exposed_sites) = if auth.user.is_some() {
-        (build_shared_nav(&config, &active_site.handle).await, sites)
+    let (nav, exposed_sites) = if let Some(user) = auth.user.as_ref() {
+        (
+            build_shared_nav(&config, &active_site.handle, user).await,
+            sites,
+        )
     } else {
         (
             SharedNav {
@@ -558,7 +562,24 @@ pub async fn build_shared_props(request: &Request) -> laravel::Result<Props> {
     })
 }
 
-async fn build_shared_nav(config: &StokeConfig, active_site: &str) -> SharedNav {
+/// Returns `true` when `user` is permitted to see collection `handle` in the Control Panel
+/// Studio Rail and Collections Index.
+pub(crate) fn shared_user_can_view_collection(user: &SharedUser, handle: &str) -> bool {
+    if user.is_super_admin {
+        return true;
+    }
+    user.permissions.iter().any(|granted| {
+        User::permission_matches(granted, "collections.manage", None)
+            || User::permission_matches(granted, "blueprints.manage", None)
+            || User::permission_matches(granted, "settings.manage", None)
+            || User::permission_matches(granted, "entries.view", Some(handle))
+            || User::permission_matches(granted, "entries.edit", Some(handle))
+            || User::permission_matches(granted, "entries.publish", Some(handle))
+            || User::permission_matches(granted, "entries.create", Some(handle))
+    })
+}
+
+async fn build_shared_nav(config: &StokeConfig, active_site: &str, user: &SharedUser) -> SharedNav {
     let fallback_git = SharedGitSummary {
         enabled: config.git.enabled,
         branch: config.git.branch.clone(),
@@ -598,6 +619,7 @@ async fn build_shared_nav(config: &StokeConfig, active_site: &str) -> SharedNav 
     let mut collections: Vec<SharedNavCollection> = graph
         .collections
         .values()
+        .filter(|col| shared_user_can_view_collection(user, &col.handle))
         .map(|col| {
             let entry_count = graph
                 .entries_by_collection
@@ -623,9 +645,17 @@ async fn build_shared_nav(config: &StokeConfig, active_site: &str) -> SharedNav 
         .collect();
     collections.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.handle.cmp(&b.handle)));
 
+    let allows = |permission: &str, scope: Option<&str>| {
+        user.is_super_admin
+            || user
+                .permissions
+                .iter()
+                .any(|granted| User::permission_matches(granted, permission, scope))
+    };
     let mut taxonomies: Vec<SharedNavTaxonomy> = graph
         .taxonomies
         .values()
+        .filter(|tax| can_view_taxonomy(&graph, Some(&tax.handle), allows))
         .map(|tax| {
             let term_count = graph
                 .terms_by_id

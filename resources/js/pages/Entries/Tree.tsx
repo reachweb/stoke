@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { Head, Link, router } from '@inertiajs/react';
+import { Head, Link, router, usePage } from '@inertiajs/react';
 import {
     Check,
     ChevronsDownUp,
@@ -47,6 +47,7 @@ import {
 } from '@/lib/treeDnd';
 import { cn } from '@/lib/utils';
 import type { CollectionTreeNodeDto, CollectionTreePayload } from '@/types/blueprint';
+import type { SharedPageProps } from '@/types/inertia';
 
 interface PageNodeMeta {
     slug: string;
@@ -195,6 +196,8 @@ export default function EntriesTree({
     saveUrl,
     tree: initialTreeDto,
 }: CollectionTreePayload) {
+    const page = usePage<SharedPageProps>();
+    const cpPrefix = (page.props.brand?.cpPrefix || '/cp').replace(/\/+$/, '');
     const [tree, setTree] = React.useState<TreeItemNode<PageNodeMeta>[]>(() =>
         dtoToTreeNodes(initialTreeDto),
     );
@@ -223,11 +226,15 @@ export default function EntriesTree({
         }
     }, [collection.handle, etag, initialTreeDto, site]);
 
+    const canEdit = collection.permissions.canEdit;
+    const isFiltering = statusFilter !== 'all';
+
     const handleTreeChange = React.useCallback(
         (nextTree: TreeItemNode<PageNodeMeta>[]) => {
+            if (isFiltering || !canEdit || saving) return;
             setTree(recomputeLiveUris(nextTree, routePattern));
         },
-        [routePattern],
+        [canEdit, isFiltering, routePattern, saving],
     );
 
     const currentSerialized = React.useMemo(
@@ -283,9 +290,6 @@ export default function EntriesTree({
         });
         return () => remove();
     }, [isDirty]);
-
-    const canEdit = collection.permissions.canEdit;
-    const isFiltering = statusFilter !== 'all';
 
     const handleSaveTree = React.useCallback((): Promise<boolean> => {
         if (saving || !canEdit) return Promise.resolve(false);
@@ -346,8 +350,9 @@ export default function EntriesTree({
     return (
         <StudioLayout
             activeSection="collections"
+            activeCollectionHandle={collection.handle}
             breadcrumbs={[
-                { label: 'Collections', href: collection.indexUrl },
+                { label: 'Collections', href: `${cpPrefix}/collections` },
                 { label: collection.title },
             ]}
             contentClassName="px-4 pb-16 pt-5 lg:px-8 lg:pt-7"
@@ -442,6 +447,7 @@ export default function EntriesTree({
                                         type="button"
                                         variant="ghost"
                                         size="sm"
+                                        disabled={isFiltering}
                                         onClick={() =>
                                             setTree((prev) =>
                                                 setAllTreeCollapsed(prev, !allCollapsed),

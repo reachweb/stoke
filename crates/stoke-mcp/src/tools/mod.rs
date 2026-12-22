@@ -1,15 +1,18 @@
-//! All 16 canonical Stoke CMS MCP tools split by domain:
+//! All 22 canonical Stoke CMS MCP tools split by domain:
 //!
 //! - [`introspection`][]: `get_site_map`, `list_blueprints`, `get_blueprint_json_schema`,
 //!   `query_entries`, `get_entry`, `list_assets` (`mcp:read`)
 //! - [`authoring`][]: `create_collection`, `create_blueprint`, `upsert_entry`, `delete_entry`,
 //!   `upsert_global`, `upsert_navigation` (`mcp:schema` / `mcp:write` / `mcp:publish`)
+//! - [`taxonomies`][]: `query_terms`, `get_term`, `create_taxonomy`, `delete_taxonomy`,
+//!   `upsert_term`, `delete_term` (`mcp:read` / `mcp:schema` / `mcp:write` / `mcp:publish`)
 //! - [`scaffold`][]: `scaffold_template` (`mcp:schema`)
 //! - [`verification`][]: `validate_project`, `render_route_preview`, `check_broken_links` (`mcp:read`)
 
 pub mod authoring;
 pub mod introspection;
 pub mod scaffold;
+pub mod taxonomies;
 pub mod verification;
 
 use std::future::Future;
@@ -36,13 +39,26 @@ use crate::server::StokeMcpServer;
 
 /// Structured outcome returned internally by each MCP tool implementation so the central
 /// execution wrapper can emit deterministic JSON responses and uniform audit records.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct ToolOutcome {
     pub payload: Value,
     pub target_path: Option<String>,
     pub diff_summary: Option<String>,
     pub before_hash: Option<String>,
     pub after_hash: Option<String>,
+    /// Every file the tool wrote or removed; empty when nothing changed.
+    pub changed_files: Vec<String>,
+    /// Entries changed on the side, each audited under its own path.
+    pub changed_entries: Vec<ChangedEntry>,
+}
+
+/// An entry that a tool changed besides its own target.
+#[derive(Debug, Clone)]
+pub(crate) struct ChangedEntry {
+    pub path: String,
+    pub summary: String,
+    pub before_hash: Option<String>,
+    pub after_hash: String,
 }
 
 impl ToolOutcome {
@@ -53,10 +69,7 @@ impl ToolOutcome {
         })?;
         Ok(Self {
             payload,
-            target_path: None,
-            diff_summary: None,
-            before_hash: None,
-            after_hash: None,
+            ..Self::default()
         })
     }
 
@@ -67,6 +80,16 @@ impl ToolOutcome {
 
     pub(crate) fn with_diff_summary(mut self, summary: impl Into<String>) -> Self {
         self.diff_summary = Some(summary.into());
+        self
+    }
+
+    pub(crate) fn with_changed_files(mut self, files: Vec<String>) -> Self {
+        self.changed_files = files;
+        self
+    }
+
+    pub(crate) fn with_changed_entries(mut self, entries: Vec<ChangedEntry>) -> Self {
+        self.changed_entries = entries;
         self
     }
 
@@ -100,24 +123,29 @@ impl StokeMcpServer {
         let action = format!("mcp.tool.{tool_name}");
 
         if let Err(err) = caller.require_scope(&self.policy(), required_scope) {
-            self.emit_audit_record(&caller, &action, "denied", None, Some(err.body().message.clone()), None, None, start)
-                .await;
+            let mut record = McpAuditRecord::for_caller(&caller, action, "denied");
+            record.diff_summary = Some(err.body().message.clone());
+            self.emit_audit_record(record, start).await;
             return Err(err);
         }
 
         match f(caller.clone()).await {
             Ok(outcome) => {
-                self.emit_audit_record(
-                    &caller,
-                    &action,
-                    "ok",
-                    outcome.target_path,
-                    outcome.diff_summary,
-                    outcome.before_hash,
-                    outcome.after_hash,
-                    start,
-                )
-                .await;
+                for entry in outcome.changed_entries {
+                    let mut record = McpAuditRecord::for_caller(&caller, action.as_str(), "ok");
+                    record.target_path = Some(entry.path);
+                    record.diff_summary = Some(entry.summary);
+                    record.before_hash = entry.before_hash;
+                    record.after_hash = Some(entry.after_hash);
+                    self.emit_audit_record(record, start).await;
+                }
+                let mut record = McpAuditRecord::for_caller(&caller, action, "ok");
+                record.target_path = outcome.target_path;
+                record.changed_files = outcome.changed_files;
+                record.diff_summary = outcome.diff_summary;
+                record.before_hash = outcome.before_hash;
+                record.after_hash = outcome.after_hash;
+                self.emit_audit_record(record, start).await;
                 let text = serde_json::to_string(&outcome.payload).map_err(|err| {
                     McpToolError::internal_error(format!(
                         "failed to encode JSON response for '{tool_name}': {err}"
@@ -131,41 +159,17 @@ impl StokeMcpServer {
                 } else {
                     "error"
                 };
-                self.emit_audit_record(
-                    &caller,
-                    &action,
-                    status,
-                    None,
-                    Some(format!("[{}] {}", err.code(), err.body().message)),
-                    None,
-                    None,
-                    start,
-                )
-                .await;
+                let mut record = McpAuditRecord::for_caller(&caller, action, status);
+                record.diff_summary = Some(format!("[{}] {}", err.code(), err.body().message));
+                self.emit_audit_record(record, start).await;
                 Err(err)
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn emit_audit_record(
-        &self,
-        caller: &McpCallerContext,
-        action: &str,
-        outcome: &str,
-        target_path: Option<String>,
-        diff_summary: Option<String>,
-        before_hash: Option<String>,
-        after_hash: Option<String>,
-        start: Instant,
-    ) {
-        let mut record = McpAuditRecord::for_caller(caller, action, outcome);
-        record.target_path = target_path;
-        record.diff_summary = diff_summary;
-        record.before_hash = before_hash;
-        record.after_hash = after_hash;
+    async fn emit_audit_record(&self, mut record: McpAuditRecord, start: Instant) {
         record.duration_ms = i64::try_from(start.elapsed().as_millis()).ok();
-
+        let action = record.action.clone();
         if let Err(err) = self.audit_sink.record(record).await {
             tracing::warn!(
                 target: "stoke::mcp::audit",
@@ -174,6 +178,29 @@ impl StokeMcpServer {
                 "failed to persist MCP audit record"
             );
         }
+    }
+}
+
+/// Appends the changed files to an audit summary, so the log says what a multi-file write did.
+pub(crate) fn summary_with_files(summary: &str, files: &[String]) -> String {
+    if files.is_empty() {
+        format!("{summary}; no files changed")
+    } else {
+        format!("{summary}; files: {}", files.join(", "))
+    }
+}
+
+/// Lists the files a single-file write touched: none when its content stayed the same, and the old
+/// path too when the file moved.
+pub(crate) fn written_files(
+    before: Option<(String, &str)>,
+    path: &str,
+    hash: Option<&str>,
+) -> Vec<String> {
+    match before {
+        Some((old_path, old_hash)) if old_path == path && Some(old_hash) == hash => Vec::new(),
+        Some((old_path, _)) if old_path != path => vec![old_path, path.to_owned()],
+        _ => vec![path.to_owned()],
     }
 }
 
@@ -307,10 +334,20 @@ pub(crate) fn fieldset_as_blueprint(fieldset: &Fieldset) -> Blueprint {
         namespace: "fieldsets".to_owned(),
         title: fieldset.title.clone(),
         description: fieldset.description.clone(),
-        icon: None,
+        icon: fieldset.icon.clone(),
         color: None,
         sections,
     }
+}
+
+/// Rejects a handle or slug that could escape its folder, before it reaches a path or a lookup.
+pub(crate) fn reject_unsafe_path_segment(kind: &str, value: &str) -> Result<(), McpToolError> {
+    if value.contains(['/', '\\', ':', '\0']) || value.contains("..") {
+        return Err(McpToolError::path_traversal_blocked(format!(
+            "Unsafe {kind} '{value}': path separators and traversal segments are forbidden."
+        )));
+    }
+    Ok(())
 }
 
 /// Validates a snake_case identifier (`^[a-z0-9_]+$`), returning `PATH_TRAVERSAL_BLOCKED` when
@@ -320,16 +357,7 @@ pub(crate) fn validate_safe_snake_handle(
     field_path: &str,
     value: &str,
 ) -> Result<(), McpToolError> {
-    if value.contains('/')
-        || value.contains('\\')
-        || value.contains("..")
-        || value.contains('\0')
-        || value.contains(':')
-    {
-        return Err(McpToolError::path_traversal_blocked(format!(
-            "Unsafe {kind} handle '{value}': path separators and traversal segments are forbidden."
-        )));
-    }
+    reject_unsafe_path_segment(&format!("{kind} handle"), value)?;
 
     let valid = !value.is_empty()
         && value.len() <= 64
@@ -358,16 +386,7 @@ pub(crate) fn validate_safe_snake_handle(
 /// Validates a URL slug (`^[a-z0-9]+(?:-[a-z0-9]+)*$`), classifying path-escape attempts as
 /// `PATH_TRAVERSAL_BLOCKED` and malformed slugs as `BLUEPRINT_VALIDATION_FAILED`.
 pub(crate) fn validate_safe_slug_param(slug: &str) -> Result<(), McpToolError> {
-    if slug.contains('/')
-        || slug.contains('\\')
-        || slug.contains("..")
-        || slug.contains('\0')
-        || slug.contains(':')
-    {
-        return Err(McpToolError::path_traversal_blocked(format!(
-            "Unsafe slug '{slug}': path separators and traversal segments are forbidden."
-        )));
-    }
+    reject_unsafe_path_segment("slug", slug)?;
 
     let valid = !slug.is_empty()
         && slug.len() <= 200
@@ -416,6 +435,73 @@ pub(crate) fn map_store_error(err: StoreError, blueprint_key: Option<&str>) -> M
         )),
         StoreError::ValidationFailed { diagnostics } => {
             McpToolError::from_validation_diagnostics(blueprint_key.unwrap_or(""), &diagnostics)
+        }
+        StoreError::InUse { kind, id } => McpToolError::broken_reference(format!(
+            "Cannot delete {kind} '{id}' because it is still in use."
+        )),
+        StoreError::UsedByGlobals { globals } => McpToolError::broken_reference(format!(
+            "The term is also used by {} global(s), other term(s) or field default(s), which force doesn't cover. Nothing was changed.",
+            globals.len()
+        ))
+        .with_details(globals.iter().map(taxonomies::holder_reference_detail).collect()),
+        StoreError::TermInherited {
+            entry_id,
+            origin_id,
+        } => McpToolError::broken_reference(format!(
+            "Entry '{entry_id}' inherits the term from entry '{origin_id}', so it can't be taken out there. Nothing was changed."
+        ))
+        .with_details(vec![McpErrorDetail {
+            field_path: "backlinks".to_owned(),
+            rule: "inherited_reference".to_owned(),
+            expected: "A term stored on the entry itself".to_owned(),
+            actual: entry_id,
+            fix_hint: format!(
+                "Take the term out of '{origin_id}' with upsert_entry, then delete the term."
+            ),
+        }]),
+        StoreError::UsageChanged { usage } => {
+            let counts: Vec<String> = usage
+                .iter()
+                .map(|(slug, count)| format!("{slug}: {count}"))
+                .collect();
+            McpToolError::conflict_etag_mismatch(format!(
+                "More entries use these terms than expected ({}). Nothing was changed; check them with get_term and retry.",
+                counts.join(", ")
+            ))
+        }
+        StoreError::CollectionNotEditable { collection } => {
+            McpToolError::unauthorized_scope(format!(
+                "Caller may not change collection '{collection}', which this has to edit. Nothing was changed."
+            ))
+        }
+        StoreError::EntryNotEditable { entry_id } => {
+            McpToolError::draft_policy_enforced(format!(
+                "Cannot modify live published entry '{entry_id}' while draft-only policy is active or caller lacks 'mcp:publish' scope. Nothing was changed."
+            ))
+        }
+        StoreError::LinksNotRemovable {
+            entry_id,
+            diagnostics,
+        } => {
+            let details = diagnostics
+                .iter()
+                .map(|diag| McpErrorDetail {
+                    fix_hint: format!(
+                        "Give entry '{entry_id}' another term first with upsert_entry, then delete this one. {}",
+                        diag.fix_hint
+                    ),
+                    ..McpErrorDetail::from(diag)
+                })
+                .collect();
+            McpToolError::blueprint_validation_failed(
+                format!(
+                    "Entry '{entry_id}' would be invalid without the deleted term. Nothing was changed."
+                ),
+                details,
+                blueprint_key
+                    .filter(|k| !k.is_empty())
+                    .map(|k| format!("stoke://blueprints/{k}/schema.json")),
+            )
         }
         StoreError::Blueprint(bp_err) => map_blueprint_error(bp_err, blueprint_key),
         StoreError::Model(model_err) => McpToolError::blueprint_validation_failed(

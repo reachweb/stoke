@@ -128,6 +128,7 @@ sections:
 handle: seo
 title: SEO Settings
 description: Search metadata and Open Graph overrides consumed by seo_head().
+icon: search-check             # Optional; see the names below
 fields:
   - handle: title
     display: SEO Title
@@ -157,6 +158,8 @@ fields:
     validate:
       - rule: url
 ```
+
+`icon` sets the fieldset's icon in the Control Panel. Supported [Lucide](https://lucide.dev/icons) names: `book-open`, `briefcase`, `building-2`, `calendar`, `clock`, `code`, `credit-card`, `file-text`, `globe`, `heart`, `image`, `info`, `layout-grid`, `layout-template`, `link`, `lock`, `mail`, `map-pin`, `megaphone`, `message-square`, `palette`, `phone`, `search`, `search-check`, `settings`, `share-2`, `shield-check`, `shopping-cart`, `sparkles`, `star`, `tag`, `user`, `users`, `video`. Without one, or with any other name, the built-in `seo` fieldset keeps its own icon and every other fieldset shows a puzzle piece.
 
 ### Global block schema (`blocks/hero.yaml`)
 

@@ -68,6 +68,8 @@ import type {
 import type { SharedPageProps } from '@/types/inertia';
 
 interface NavNodeMeta {
+    /** Explicit `id:` from YAML (preserved on save), or `null` when omitted in YAML. */
+    persistedId: string | null;
     entryId: string | null;
     url: string | null;
     target: string | null;
@@ -77,26 +79,65 @@ interface NavNodeMeta {
     data: Record<string, unknown>;
 }
 
+function collectExplicitNavIds(nodes: readonly NavItemDto[], out: Set<string>): void {
+    for (const node of nodes) {
+        const trimmed = typeof node.id === 'string' ? node.id.trim() : '';
+        if (trimmed) out.add(trimmed);
+        collectExplicitNavIds(node.children ?? [], out);
+    }
+}
+
 function dtoToTreeNodes(nodes: readonly NavItemDto[]): TreeItemNode<NavNodeMeta>[] {
-    return nodes.map((node) => ({
-        id: node.id || ulid(),
-        label: node.title,
-        collapsed: false,
-        meta: {
-            entryId: node.entryId ?? null,
-            url: node.url ?? null,
-            target: node.target ?? null,
-            resolvedPath: node.resolvedPath || node.url || '/',
-            isExternal: node.isExternal,
-            visible: node.visible,
-            data: { ...(node.data ?? {}) },
-        },
-        children: dtoToTreeNodes(node.children ?? []),
-    }));
+    const usedUiIds = new Set<string>();
+    collectExplicitNavIds(nodes, usedUiIds);
+
+    const allocateUiId = (pathPrefix: string): string => {
+        let candidate = `nav_ui_${pathPrefix}`;
+        let suffix = 1;
+        while (usedUiIds.has(candidate)) {
+            candidate = `nav_ui_${pathPrefix}_${suffix}`;
+            suffix += 1;
+        }
+        usedUiIds.add(candidate);
+        return candidate;
+    };
+
+    const assignedExplicit = new Set<string>();
+    const mapLevel = (
+        levelNodes: readonly NavItemDto[],
+        prefix: string,
+    ): TreeItemNode<NavNodeMeta>[] =>
+        levelNodes.map((node, idx) => {
+            const pathPrefix = prefix ? `${prefix}_${idx}` : String(idx);
+            const explicitId =
+                typeof node.id === 'string' && node.id.trim() ? node.id.trim() : null;
+            const uiId =
+                explicitId && !assignedExplicit.has(explicitId)
+                    ? (assignedExplicit.add(explicitId), explicitId)
+                    : allocateUiId(pathPrefix);
+            return {
+                id: uiId,
+                label: node.title,
+                collapsed: false,
+                meta: {
+                    persistedId: explicitId,
+                    entryId: node.entryId ?? null,
+                    url: node.url ?? null,
+                    target: node.target ?? null,
+                    resolvedPath: node.resolvedPath || node.url || '/',
+                    isExternal: node.isExternal,
+                    visible: node.visible,
+                    data: { ...(node.data ?? {}) },
+                },
+                children: mapLevel(node.children ?? [], pathPrefix),
+            };
+        });
+
+    return mapLevel(nodes, '');
 }
 
 interface WireNavNodePayload {
-    id: string;
+    id: string | null;
     title: string;
     entryId: string | null;
     url: string | null;
@@ -108,7 +149,7 @@ interface WireNavNodePayload {
 
 function treeNodesToWire(nodes: readonly TreeItemNode<NavNodeMeta>[]): WireNavNodePayload[] {
     return nodes.map((n) => ({
-        id: n.id,
+        id: n.meta.persistedId,
         title: n.label.trim(),
         entryId: n.meta.entryId,
         url: n.meta.url,
@@ -180,7 +221,7 @@ export default function NavigationsEdit({
         () => hydratedEntries ?? {},
     );
     const [selectedId, setSelectedId] = React.useState<string | null>(
-        () => initialTreeDto[0]?.id ?? null,
+        () => tree[0]?.id ?? null,
     );
     const [activeDrag, setActiveDrag] = React.useState<ActiveTreeDragInfo<NavNodeMeta> | null>(
         null,
@@ -374,6 +415,7 @@ export default function NavigationsEdit({
             label: 'New Link',
             collapsed: false,
             meta: {
+                persistedId: null,
                 entryId: null,
                 url: '/',
                 target: null,

@@ -11,7 +11,6 @@ import {
 import { useForm as useRhfForm } from 'react-hook-form';
 import { toast } from 'sonner';
 import { BlueprintForm } from '@/components/fields/BlueprintForm';
-import type { FieldRenderContext } from '@/components/fields/types';
 import {
     MAX_SLIDEOUT_DEPTH,
     useSlideoutStack,
@@ -21,6 +20,10 @@ import {
     isFloatingOverlayTarget,
     StudioPortalProvider,
 } from '@/components/studio/StudioPortalContext';
+import {
+    countDirtyKeys,
+    useSlideoutFieldContext,
+} from '@/components/studio/useSlideoutFieldContext';
 import { Button } from '@/components/ui/button';
 import { useSaveScope } from '@/hooks/useHotkeys';
 import {
@@ -35,7 +38,6 @@ import type {
     EntryFormValues,
     ResolvedFieldDef,
 } from '@/types/blueprint';
-import type { AssetItemDto } from '@/types/media';
 
 const LAYER_SHIFT_PX = 24;
 
@@ -50,17 +52,12 @@ function EntrySlideoutBody({
     onClose: () => void;
     onSaved?: (summary: ElementSummary) => void;
 }) {
-    const { updateLayer, openEntrySlideout } = useSlideoutStack();
+    const { updateLayer } = useSlideoutStack();
     const [loading, setLoading] = React.useState(true);
     const [loadError, setLoadError] = React.useState<string | null>(null);
     const [payload, setPayload] = React.useState<EntryEditorPayload | null>(null);
     const [saving, setSaving] = React.useState(false);
     const [etag, setEtag] = React.useState<string | null>(null);
-    const [entriesByRef, setEntriesByRef] = React.useState<Record<string, ElementSummary>>({});
-    const [termsByRef, setTermsByRef] = React.useState<
-        Record<string, EntryEditorPayload['hydratedRelations']['terms'][string]>
-    >({});
-    const [assetsByPath, setAssetsByPath] = React.useState<Record<string, AssetItemDto>>({});
 
     const allFields = React.useMemo<ResolvedFieldDef[]>(
         () => payload?.blueprint.sections.flatMap((s) => s.fields) ?? [],
@@ -127,9 +124,6 @@ function EntrySlideoutBody({
                 });
                 setPayload(data);
                 setEtag(data.entry.etag ?? null);
-                setEntriesByRef(data.hydratedRelations?.entries ?? {});
-                setTermsByRef(data.hydratedRelations?.terms ?? {});
-                setAssetsByPath(data.hydratedRelations?.assets ?? {});
                 const titleValue =
                     (typeof data.entry.data.title === 'string' && data.entry.data.title.trim()) ||
                     (typeof data.entry.data.name === 'string' && data.entry.data.name.trim()) ||
@@ -154,14 +148,7 @@ function EntrySlideoutBody({
     const dirtyDataFields = form.formState.dirtyFields.data;
     const dirtyCount = React.useMemo(() => {
         if (!isDirty) return 0;
-        const countKeys = (obj: unknown): number => {
-            if (!obj || typeof obj !== 'object') return obj ? 1 : 0;
-            return Object.values(obj as Record<string, unknown>).reduce<number>(
-                (sum, v) => sum + countKeys(v),
-                0,
-            );
-        };
-        return Math.max(1, countKeys(dirtyDataFields));
+        return Math.max(1, countDirtyKeys(dirtyDataFields));
     }, [dirtyDataFields, isDirty]);
 
     const submitSave = React.useCallback(async (): Promise<boolean> => {
@@ -254,55 +241,14 @@ function EntrySlideoutBody({
         },
     });
 
-    const fieldContext = React.useMemo<FieldRenderContext>(
-        () => ({
-            site: payload?.entry.site ?? 'default',
-            collectionTitle: payload?.collection.title,
-            routePattern: payload?.collection.route,
-            colorPresets: payload?.colorPresets,
-            entriesByRef,
-            termsByRef,
-            assetsByPath,
-            onEntrySummaryUpdated: (summary) => {
-                setEntriesByRef((prev) => ({
-                    ...prev,
-                    [summary.id]: summary,
-                    [summary.slug]: summary,
-                }));
-            },
-            onTermSummaryUpdated: (summary) => {
-                setTermsByRef((prev) => ({
-                    ...prev,
-                    [summary.slug]: summary,
-                    [summary.id]: summary,
-                }));
-            },
-            onAssetSummaryUpdated: (asset) => {
-                setAssetsByPath((prev) => ({
-                    ...prev,
-                    [asset.path]: asset,
-                }));
-            },
-            onOpenEntrySlideout: (summary) => {
-                openEntrySlideout({
-                    title: `Edit ${summary.blueprintTitle} · ${summary.title}`,
-                    parentTitle: payload?.collection.title ?? layer.title,
-                    collection: summary.collection,
-                    entryId: summary.id,
-                    jsonUrl: summary.jsonUrl,
-                    editUrl: summary.editUrl,
-                    onSaved: (updated) => {
-                        setEntriesByRef((prev) => ({
-                            ...prev,
-                            [updated.id]: updated,
-                            [updated.slug]: updated,
-                        }));
-                    },
-                });
-            },
-        }),
-        [assetsByPath, entriesByRef, layer.title, openEntrySlideout, payload, termsByRef],
-    );
+    const fieldContext = useSlideoutFieldContext({
+        site: payload?.entry.site ?? 'default',
+        collectionTitle: payload?.collection.title,
+        routePattern: payload?.collection.route,
+        colorPresets: payload?.colorPresets,
+        parentTitle: payload?.collection.title ?? layer.title,
+        hydratedRelations: payload?.hydratedRelations,
+    });
 
     if (loading) {
         return (
@@ -440,7 +386,9 @@ export function SlideoutDrawer({
     return (
         <DialogPrimitive.Root
             open
-            modal={isTopmost}
+            // Always modal: Radix renders another component when `modal` changes, which would remount
+            // the layer underneath and discard its unsaved edits. `inert` keeps that layer inactive.
+            modal
             onOpenChange={(open) => {
                 if (!open && isTopmost) {
                     requestClose(layer.id);
@@ -448,10 +396,12 @@ export function SlideoutDrawer({
             }}
         >
             <DialogPrimitive.Portal>
-                <DialogPrimitive.Overlay
-                    style={{ zIndex: backdropZ }}
-                    className="fixed inset-0 bg-scrim-light transition-opacity"
-                />
+                {isTopmost && (
+                    <DialogPrimitive.Overlay
+                        style={{ zIndex: backdropZ }}
+                        className="fixed inset-0 bg-scrim-light transition-opacity"
+                    />
+                )}
                 <DialogPrimitive.Content
                     ref={panelRef}
                     style={{
@@ -503,7 +453,7 @@ export function SlideoutDrawer({
                     <div className="shrink-0 border-b border-border px-6 pb-4 pt-4">
                         <div className="flex items-start justify-between gap-3">
                             <div className="min-w-0 flex-1">
-                                {depth === 0 && layer.parentTitle ? (
+                                {layer.hideTrail ? null : depth === 0 && layer.parentTitle ? (
                                     <div className="mb-2 inline-flex items-center gap-1.5 rounded-sm border border-border bg-subtle px-2 py-0.5 text-[11px] font-medium text-ink-secondary">
                                         <CornerUpLeft className="h-3 w-3 text-ink-muted" aria-hidden="true" />
                                         <span>Opened from: {layer.parentTitle}</span>
@@ -534,10 +484,18 @@ export function SlideoutDrawer({
                                 <DialogPrimitive.Title className="truncate text-[17px] font-semibold leading-snug tracking-[-0.01em] text-ink">
                                     {layer.title}
                                 </DialogPrimitive.Title>
-                                <DialogPrimitive.Description className="mt-0.5 truncate font-mono text-xs text-ink-muted">
-                                    {layer.subtitle ??
-                                        `Slideout depth ${depth + 1} of ${MAX_SLIDEOUT_DEPTH}`}
-                                </DialogPrimitive.Description>
+                                <div className="mt-0.5 flex min-w-0 items-center gap-2 text-xs text-ink-muted">
+                                    <DialogPrimitive.Description className="truncate font-mono text-xs text-ink-muted">
+                                        {layer.subtitle ??
+                                            `Slideout depth ${depth + 1} of ${MAX_SLIDEOUT_DEPTH}`}
+                                    </DialogPrimitive.Description>
+                                    {layer.headerMeta && (
+                                        <>
+                                            <span aria-hidden="true">·</span>
+                                            {layer.headerMeta}
+                                        </>
+                                    )}
+                                </div>
                             </div>
 
                             <div className="flex shrink-0 items-center gap-1">

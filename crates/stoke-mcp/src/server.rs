@@ -1,6 +1,6 @@
 //! Dual-transport (`stdio` + Streamable HTTP) Stoke CMS MCP server (`rmcp v3.15.0`).
 //!
-//! Registers all 16 canonical Stoke MCP tools with explicit 4-flag [`rmcp::model::ToolAnnotations`],
+//! Registers all 22 canonical Stoke MCP tools with explicit 4-flag [`rmcp::model::ToolAnnotations`],
 //! advertises static & templated `stoke://` resources, resolves per-request caller identity across
 //! both transports as a pure-Rust crate, and exposes ergonomic transport runners.
 
@@ -73,6 +73,38 @@ impl fmt::Debug for StokeMcpServer {
     }
 }
 
+/// Drops keywords that say nothing from a tool's input schema. Agents load every schema into context,
+/// so these add up across the catalog.
+///
+/// MCP reads a schema without `$schema` as Draft 2020-12, and every optional parameter is already
+/// absent from `required`, so `"default": null` adds no information.
+fn slim_input_schema(schema: &mut serde_json::Map<String, Value>) {
+    fn drop_null_defaults(map: &mut serde_json::Map<String, Value>) {
+        if map.get("default") == Some(&Value::Null) {
+            map.remove("default");
+        }
+        for (key, value) in map.iter_mut() {
+            // The values of these two are maps from names to schemas, not schemas.
+            if matches!(key.as_str(), "properties" | "$defs") {
+                for child in value.as_object_mut().into_iter().flat_map(|m| m.values_mut()) {
+                    visit(child);
+                }
+            } else {
+                visit(value);
+            }
+        }
+    }
+    fn visit(value: &mut Value) {
+        match value {
+            Value::Object(map) => drop_null_defaults(map),
+            Value::Array(items) => items.iter_mut().for_each(visit),
+            _ => {}
+        }
+    }
+    schema.remove("$schema");
+    drop_null_defaults(schema);
+}
+
 impl StokeMcpServer {
     /// Creates a new [`StokeMcpServer`] wired to the Stoke content store, template engine,
     /// media service, search index, and active [`McpPolicy`].
@@ -85,10 +117,14 @@ impl StokeMcpServer {
         policy: McpPolicy,
     ) -> Self {
         let default_caller = McpCallerContext::local_stdio(&policy);
-        let tool_router = Self::introspection_router()
+        let mut tool_router = Self::introspection_router()
             + Self::authoring_router()
+            + Self::taxonomies_router()
             + Self::scaffold_router()
             + Self::verification_router();
+        for route in tool_router.map.values_mut() {
+            slim_input_schema(Arc::make_mut(&mut route.attr.input_schema));
+        }
         Self {
             content_store,
             templates,
@@ -596,7 +632,7 @@ mod tests {
         let tools = list_resp["result"]["tools"]
             .as_array()
             .expect("tools array");
-        assert_eq!(tools.len(), 16, "expected exactly 16 canonical Stoke tools");
+        assert_eq!(tools.len(), 22, "expected exactly 22 canonical Stoke tools");
 
         let tools_by_name: HashMap<&str, &Value> = tools
             .iter()
@@ -604,7 +640,7 @@ mod tests {
             .collect();
 
         // Exact R3.1 §3 matrix: (name, readOnlyHint, destructiveHint, idempotentHint, openWorldHint)
-        let expected_matrix: [(&str, bool, bool, bool, bool); 16] = [
+        let expected_matrix: [(&str, bool, bool, bool, bool); 22] = [
             ("get_site_map", true, false, true, false),
             ("list_blueprints", true, false, true, false),
             ("get_blueprint_json_schema", true, false, true, false),
@@ -617,6 +653,12 @@ mod tests {
             ("delete_entry", false, true, false, false),
             ("upsert_global", false, false, true, false),
             ("upsert_navigation", false, false, true, false),
+            ("query_terms", true, false, true, false),
+            ("get_term", true, false, true, false),
+            ("create_taxonomy", false, false, true, false),
+            ("delete_taxonomy", false, true, false, false),
+            ("upsert_term", false, false, true, false),
+            ("delete_term", false, true, false, false),
             ("scaffold_template", false, false, false, false),
             ("validate_project", true, false, true, false),
             ("render_route_preview", true, false, true, false),
@@ -630,6 +672,11 @@ mod tests {
             assert_eq!(
                 tool["inputSchema"]["type"], "object",
                 "tool '{name}' inputSchema root must be type object"
+            );
+            let schema_text = tool["inputSchema"].to_string();
+            assert!(
+                !schema_text.contains("\"$schema\"") && !schema_text.contains("\"default\":null"),
+                "tool '{name}' inputSchema carries redundant keywords: {schema_text}"
             );
             let ann = &tool["annotations"];
             assert!(
@@ -916,7 +963,7 @@ mod tests {
     #[tokio::test]
     async fn streamable_http_service_builder_and_accessors_work() {
         let (_dir, server) = build_test_server(McpPolicy::default()).await;
-        assert_eq!(server.tool_router().list_all().len(), 16);
+        assert_eq!(server.tool_router().list_all().len(), 22);
         assert!(!server.policy().read_only);
         assert!(!server.policy().draft_only_policy);
         let _ = server.content_store();

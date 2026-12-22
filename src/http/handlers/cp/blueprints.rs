@@ -143,6 +143,7 @@ pub struct SchemaCatalogOptionDto {
     pub handle: String,
     pub title: String,
     pub description: Option<String>,
+    pub icon: Option<String>,
     pub field_count: usize,
 }
 
@@ -765,7 +766,7 @@ fn compile_fieldset_json_schema(
         namespace: "fieldsets".to_owned(),
         title: fs.title.clone(),
         description: fs.description.clone(),
-        icon: None,
+        icon: fs.icon.clone(),
         color: None,
         sections: IndexMap::from([(
             "main".to_owned(),
@@ -837,7 +838,7 @@ fn fieldset_to_editable(state: &AppState, fs: &Fieldset) -> EditableSchemaDocDto
         namespace: "fieldsets".to_owned(),
         title: fs.title.clone(),
         description: fs.description.clone(),
-        icon: None,
+        icon: fs.icon.clone(),
         color: None,
         sections: vec![EditableSectionDto {
             key: "fields".to_owned(),
@@ -1002,6 +1003,12 @@ fn build_fieldset_from_payload(
         title: effective_title,
         description: payload
             .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        icon: payload
+            .icon
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1242,6 +1249,7 @@ fn build_builder_catalogs(state: &AppState, graph: &ContentGraph) -> BuilderCata
             handle: fs.handle.clone(),
             title: fs.title.clone(),
             description: fs.description.clone(),
+            icon: fs.icon.clone(),
             field_count: fs.fields.len(),
         })
         .collect();
@@ -1260,6 +1268,7 @@ fn build_builder_catalogs(state: &AppState, graph: &ContentGraph) -> BuilderCata
                 handle: blk.handle.clone(),
                 title: blk.title.clone(),
                 description: blk.description.clone(),
+                icon: blk.icon.clone(),
                 field_count,
             }
         })
@@ -1273,6 +1282,7 @@ fn build_builder_catalogs(state: &AppState, graph: &ContentGraph) -> BuilderCata
             handle: c.handle.clone(),
             title: c.title.clone(),
             description: None,
+            icon: None,
             field_count: graph
                 .entries_by_collection
                 .get(&c.handle)
@@ -1288,6 +1298,7 @@ fn build_builder_catalogs(state: &AppState, graph: &ContentGraph) -> BuilderCata
             handle: t.handle.clone(),
             title: t.title.clone(),
             description: None,
+            icon: None,
             field_count: graph
                 .terms_by_id
                 .values()
@@ -1339,7 +1350,7 @@ fn validate_schema_ast(
                 namespace: "fieldsets".to_owned(),
                 title: fs.title.clone(),
                 description: fs.description.clone(),
-                icon: None,
+                icon: fs.icon.clone(),
                 color: None,
                 sections: IndexMap::from([(
                     "main".to_owned(),
@@ -1557,7 +1568,7 @@ pub async fn index(
             handle: fs.handle.clone(),
             title: fs.title.clone(),
             description: fs.description.clone(),
-            icon: None,
+            icon: fs.icon.clone(),
             color: None,
             field_count: fs.fields.len(),
             used_by_count: count_fieldset_usage(&graph, &fs.handle),
@@ -1677,6 +1688,12 @@ pub async fn store(
                 title: title.to_owned(),
                 description: payload
                     .description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                icon: payload
+                    .icon
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
