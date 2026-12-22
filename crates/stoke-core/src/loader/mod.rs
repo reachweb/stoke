@@ -2,6 +2,7 @@
 
 pub mod filesystem;
 
+pub(crate) use filesystem::parse_entry_bytes;
 pub use filesystem::{FilesystemLoader, MAX_ENTRY_FILE_BYTES};
 
 use std::future::Future;

@@ -423,9 +423,7 @@ impl StokeMcpServer {
             Ok(ToolOutcome {
                 payload,
                 target_path: Some("stoke://site/map".to_owned()),
-                diff_summary: None,
-                before_hash: None,
-                after_hash: None,
+                ..ToolOutcome::default()
             })
         })
         .await
@@ -900,9 +898,7 @@ impl StokeMcpServer {
             Ok(ToolOutcome {
                 payload: Value::Object(response),
                 target_path: Some(source_path),
-                diff_summary: None,
-                before_hash: None,
-                after_hash: None,
+                ..ToolOutcome::default()
             })
         })
         .await

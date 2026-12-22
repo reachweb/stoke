@@ -18,7 +18,10 @@ use crate::fs::SafePathError;
 pub use collection::{CollectionConfig, Entry, SortDirection};
 pub use global::GlobalSet;
 pub use navigation::{NavNode, NavTree};
-pub use taxonomy::{TaxonomyConfig, Term};
+pub use taxonomy::{
+    MAX_TAXONOMY_HANDLE_LEN, MAX_TAXONOMY_TITLE_CHARS, MAX_TERM_TITLE_CHARS, TaxonomyConfig, Term,
+    slugify_term, validate_new_taxonomy_handle, validate_new_term_slug, validate_term_route,
+};
 pub use tree::{CollectionTree, MAX_TREE_DEPTH, TreeNode, TreeNodeMeta};
 
 /// Maximum raw YAML byte size accepted for model configuration and data files (1 MiB).

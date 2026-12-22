@@ -34,7 +34,7 @@ use crate::tools::introspection::SortDirectionParam;
 use crate::tools::{
     ToolOutcome, build_graph_schema_hints, collect_entry_backlinks, default_site_handle,
     fieldset_as_blueprint, map_blueprint_error, map_store_error, posix_path, resolve_site_handle,
-    validate_safe_slug_param, validate_safe_snake_handle,
+    summary_with_files, validate_safe_slug_param, validate_safe_snake_handle, written_files,
 };
 
 /// Maximum navigation tree nesting depth accepted by `upsert_navigation`.
@@ -396,6 +396,10 @@ impl StokeMcpServer {
                     .map_err(|err| map_store_error(err, None))?;
 
                 let after_hash = read_file_blake3(self.content_store().root(), &config_rel).await;
+                let mut changed_files = Vec::new();
+                if before_hash != after_hash {
+                    changed_files.push(config_rel.clone());
+                }
 
                 // Ensure optional structured tree file exists when `structured: true`.
                 let mut tree_path: Option<String> = None;
@@ -419,7 +423,9 @@ impl StokeMcpServer {
                             )
                             .await
                             .map_err(|err| map_store_error(err, None))?;
-                        tree_path = Some(posix_path(&saved_tree.source_path));
+                        let path = posix_path(&saved_tree.source_path);
+                        changed_files.push(path.clone());
+                        tree_path = Some(path);
                     }
                 }
 
@@ -443,6 +449,7 @@ impl StokeMcpServer {
                         .save_blueprint(starter_bp, None)
                         .await
                         .map_err(|err| map_store_error(err, Some(&default_blueprint)))?;
+                    changed_files.push(format!("blueprints/{default_blueprint}.yaml"));
                 }
 
                 ToolOutcome::json(&json!({
@@ -453,7 +460,11 @@ impl StokeMcpServer {
                 }))
                 .map(|o| {
                     o.with_target_path(config_rel)
-                        .with_diff_summary(format!("Saved collection '{handle}'"))
+                        .with_diff_summary(summary_with_files(
+                            &format!("Saved collection '{handle}'"),
+                            &changed_files,
+                        ))
+                        .with_changed_files(changed_files)
                         .with_before_hash(before_hash)
                         .with_after_hash(after_hash)
                 })
@@ -564,8 +575,14 @@ impl StokeMcpServer {
                         "compiled_json_schema": compiled,
                     }))
                     .map(|o| {
+                        let changed = if before_hash == after_hash {
+                            Vec::new()
+                        } else {
+                            vec![rel_path.clone()]
+                        };
                         o.with_target_path(rel_path)
                             .with_diff_summary(format!("Saved fieldset '{schema_key}'"))
+                            .with_changed_files(changed)
                             .with_before_hash(before_hash)
                             .with_after_hash(after_hash)
                     });
@@ -605,8 +622,14 @@ impl StokeMcpServer {
                     "compiled_json_schema": compiled,
                 }))
                 .map(|o| {
+                    let changed = if before_hash == after_hash {
+                        Vec::new()
+                    } else {
+                        vec![rel_path.clone()]
+                    };
                     o.with_target_path(rel_path)
                         .with_diff_summary(format!("Saved blueprint '{schema_key}'"))
+                        .with_changed_files(changed)
                         .with_before_hash(before_hash)
                         .with_after_hash(after_hash)
                 })
@@ -825,12 +848,19 @@ impl StokeMcpServer {
                     )
                 });
 
+                let changed_files = written_files(
+                    existing_entry.map(|e| (posix_path(&e.source_path), e.content_hash.as_str())),
+                    &source_path,
+                    Some(&saved.content_hash),
+                );
                 Ok(ToolOutcome {
                     payload,
                     target_path: Some(source_path),
                     diff_summary: Some(diff_summary),
                     before_hash,
                     after_hash: Some(saved.content_hash.clone()),
+                    changed_files,
+                    ..ToolOutcome::default()
                 })
             },
         )
@@ -923,7 +953,8 @@ impl StokeMcpServer {
                     "broken_backlinks": backlinks,
                 }))
                 .map(|o| {
-                    o.with_target_path(removed_path)
+                    o.with_changed_files(vec![removed_path.clone()])
+                        .with_target_path(removed_path)
                         .with_diff_summary(format!("Deleted entry '{}'", deleted.id))
                         .with_before_hash(before_hash)
                 })
@@ -1016,7 +1047,13 @@ impl StokeMcpServer {
                     "etag": saved.content_hash,
                 }))
                 .map(|o| {
-                    o.with_target_path(source_path)
+                    let changed = written_files(
+                        existing.map(|g| (posix_path(&g.source_path), g.content_hash.as_str())),
+                        &source_path,
+                        Some(&saved.content_hash),
+                    );
+                    o.with_changed_files(changed)
+                        .with_target_path(source_path)
                         .with_diff_summary(format!("Updated global '{handle}' ({site})"))
                         .with_before_hash(before_hash)
                         .with_after_hash(Some(saved.content_hash.clone()))
@@ -1107,7 +1144,13 @@ impl StokeMcpServer {
                     "etag": saved.content_hash,
                 }))
                 .map(|o| {
-                    o.with_target_path(source_path)
+                    let changed = written_files(
+                        existing.map(|n| (posix_path(&n.source_path), n.content_hash.as_str())),
+                        &source_path,
+                        Some(&saved.content_hash),
+                    );
+                    o.with_changed_files(changed)
+                        .with_target_path(source_path)
                         .with_diff_summary(format!(
                             "Updated navigation '{handle}' ({site}, {node_count} nodes)"
                         ))

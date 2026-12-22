@@ -3965,9 +3965,15 @@ pub async fn update(
         Some(saved.content_hash.clone()),
     )
     .await;
+    // A new slug or date moves the file, and the old path has to be committed with it.
+    let mut saved_paths = vec![saved_rel];
+    let old_rel = existing.source_path.to_string_lossy().replace('\\', "/");
+    if !saved_paths.contains(&old_rel) {
+        saved_paths.push(old_rel);
+    }
     state
         .auto_commit_if_enabled(
-            &[saved_rel],
+            &saved_paths,
             &saved.collection,
             if saved.status == EntryStatus::Published {
                 "publish"

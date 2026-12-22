@@ -182,6 +182,23 @@ export function useSaveScope({
     }, [scopeId, priority, enabled]);
 }
 
+let suspendSeq = 0;
+
+/** Makes `Cmd+S` do nothing while `active`, e.g. behind an open delete confirmation. */
+export function useSuspendSaveShortcut(active: boolean): void {
+    useEffect(() => {
+        if (!active) return;
+        return registerSaveScope({
+            scopeId: `suspended-${suspendSeq++}`,
+            priority: Number.MAX_SAFE_INTEGER,
+            isDirty: () => false,
+            // A scope that is already saving swallows the shortcut silently.
+            isSaving: () => true,
+            onSave: () => {},
+        });
+    }, [active]);
+}
+
 export interface StudioHotkeysHandlers {
     onOpenCommandPalette?: () => void;
     onTogglePreview?: () => void;

@@ -33,6 +33,11 @@ struct McpHttpFixture {
 }
 
 fn build_mcp_http_fixture() -> McpHttpFixture {
+    build_mcp_http_fixture_with(|_| {})
+}
+
+/// Like [`build_mcp_http_fixture`], with `prepare` run on the workspace before the app starts.
+fn build_mcp_http_fixture_with(prepare: impl FnOnce(&Path)) -> McpHttpFixture {
     let dir = TempDir::new().expect("temp workspace");
     let root = dir.path();
 
@@ -109,6 +114,7 @@ Streamable HTTP transport test body.
         "<!doctype html><html><head><title>{{ title }}</title></head><body><h1>{{ title }}</h1></body></html>",
     );
 
+    prepare(root);
     let app = app::app::configure_with_root(root)
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_envs([
@@ -978,4 +984,137 @@ async fn mcp_http_rejects_bracket_spoofed_host_and_origin_and_accepts_ipv6_loopb
         .header("Authorization", format!("Bearer {token}"))
         .await;
     assert_eq!(spoof_origin.status().as_u16(), 403);
+}
+
+fn git(root: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .output()
+        .expect("spawn git");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "git {args:?} failed: {stderr}");
+    String::from_utf8(out.stdout).expect("UTF-8 git output")
+}
+
+/// The files in the last commit, as sorted `A path` / `M path` / `D path` lines.
+fn last_commit_files(root: &Path) -> Vec<String> {
+    let args = ["show", "--name-status", "--no-renames", "--format=", "HEAD"];
+    let mut files: Vec<String> = git(root, &args)
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| line.replace('\t', " "))
+        .collect();
+    files.sort();
+    files
+}
+
+#[tokio::test]
+async fn auto_commit_includes_every_file_an_mcp_write_touched() {
+    let fx = build_mcp_http_fixture_with(|root| {
+        let config = fs::read_to_string(root.join("config/stoke.yaml")).unwrap();
+        let git_config = "git:\n  enabled: true\n  auto_commit: true\n";
+        write_file(root, "config/stoke.yaml", &format!("{config}{git_config}"));
+        git(root, &["init", "-b", "main"]);
+        git(root, &["config", "user.name", "Fixture"]);
+        git(root, &["config", "user.email", "fixture@example.com"]);
+        git(root, &["config", "commit.gpgsign", "false"]);
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "fixture"]);
+    });
+    let root = fx._dir.path();
+    let (pat, _) = fx
+        .app
+        .scope(async || insert_pat("agent", json!(["mcp:*"]), false, 120, false, false).await)
+        .await;
+    let (session, _) = initialize_http_session(&fx.app, &pat).await;
+
+    let steps: [(&str, Value, &[&str]); 7] = [
+        (
+            "create_collection",
+            json!({ "handle": "guides", "title": "Guides", "structured": true }),
+            &[
+                "A blueprints/collections/guides/guides.yaml",
+                "A content/collections/guides/collection.yaml",
+                "A content/trees/collections/guides.yaml",
+            ],
+        ),
+        (
+            "create_taxonomy",
+            json!({ "handle": "tags", "title": "Tags", "collections": ["articles"] }),
+            &[
+                "A content/taxonomies/tags/taxonomy.yaml",
+                "M blueprints/collections/articles/article.yaml",
+                "M content/collections/articles/collection.yaml",
+            ],
+        ),
+        (
+            "upsert_term",
+            json!({ "taxonomy": "tags", "slug": "rst", "title": "Rust" }),
+            &["A content/taxonomies/tags/rst.yaml"],
+        ),
+        (
+            "upsert_term",
+            json!({ "taxonomy": "tags", "slug": "rst", "new_slug": "rust" }),
+            &["A content/taxonomies/tags/rust.yaml", "D content/taxonomies/tags/rst.yaml"],
+        ),
+        (
+            "upsert_entry",
+            json!({
+                "collection": "articles", "slug": "tagged", "status": "published",
+                "data": { "title": "Tagged", "tags": ["rust"] }
+            }),
+            &["A content/collections/articles/tagged.md"],
+        ),
+        (
+            "delete_term",
+            json!({ "taxonomy": "tags", "slug": "rust", "force": true, "remove_links": true }),
+            &["D content/taxonomies/tags/rust.yaml", "M content/collections/articles/tagged.md"],
+        ),
+        // Nothing changes, so nothing is committed.
+        ("create_taxonomy", json!({ "handle": "tags", "title": "Tags" }), &[]),
+    ];
+    for (id, (tool, arguments, expected)) in (10..).zip(steps) {
+        let commits: u32 = git(root, &["rev-list", "--count", "HEAD"]).trim().parse().unwrap();
+        let call = json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": tool, "arguments": arguments }
+        });
+        let resp = mcp_post(&fx.app, &call)
+            .header("Origin", "http://localhost:8000")
+            .header("Authorization", format!("Bearer {pat}"))
+            .header("Mcp-Session-Id", &session)
+            .await;
+        resp.assert_ok();
+        let payload = parse_mcp_http_payload(&resp.text());
+        assert_ne!(payload["result"]["isError"], true, "{tool} failed: {payload}");
+
+        let new_commits =
+            git(root, &["rev-list", "--count", "HEAD"]).trim().parse::<u32>().unwrap() - commits;
+        assert_eq!(new_commits, u32::from(!expected.is_empty()), "{tool}");
+        if !expected.is_empty() {
+            assert_eq!(last_commit_files(root), expected, "{tool}");
+        }
+        let left = git(root, &["status", "--porcelain", "--", "content", "blueprints"]);
+        assert_eq!(left, "", "{tool} left files uncommitted");
+    }
+    let subjects = git(root, &["log", "--format=%s"]);
+    assert!(subjects.contains("create_taxonomy tags"), "{subjects}");
+
+    // The Git page attributes files by audit path, so the entry needs a row of its own.
+    let rows = fx
+        .app
+        .scope(async || {
+            AuditLog::query()
+                .filter(AuditLog::action.eq("mcp.tool.delete_term"))
+                .get()
+                .await
+                .expect("audit rows")
+        })
+        .await;
+    let paths: Vec<_> = rows.iter().filter_map(|row| row.target_path.as_deref()).collect();
+    assert_eq!(
+        paths,
+        ["content/collections/articles/tagged.md", "content/taxonomies/tags/rust.yaml"]
+    );
 }

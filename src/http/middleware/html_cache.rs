@@ -455,7 +455,12 @@ impl StaticHtmlCache {
                     Some(*generation),
                 )
             }
-            StoreEvent::BlueprintSaved { generation, .. }
+            // Any page can print a term's title or link to it, and pages aren't tagged by term.
+            StoreEvent::TaxonomySaved { generation, .. }
+            | StoreEvent::TaxonomyDeleted { generation, .. }
+            | StoreEvent::TermSaved { generation, .. }
+            | StoreEvent::TermsDeleted { generation, .. }
+            | StoreEvent::BlueprintSaved { generation, .. }
             | StoreEvent::GraphReloaded { generation } => {
                 self.clear_at_generation(Some(*generation))
             }
@@ -1031,6 +1036,18 @@ mod tests {
             1
         );
         assert!(cache.is_empty());
+
+        // An article page can print a term's title without being tagged with the taxonomy.
+        cache.insert("default", "/e", make_entry("e", &["collection:articles"], now, exp));
+        assert_eq!(
+            cache.invalidate_for_event(&StoreEvent::TermSaved {
+                taxonomy: "tags".to_owned(),
+                term_id: "tags:default:rust".to_owned(),
+                site: "default".to_owned(),
+                generation: 5,
+            }),
+            1
+        );
     }
 
     #[test]

@@ -235,6 +235,8 @@ impl McpStdioClient {
             name,
             "create_blueprint"
                 | "create_collection"
+                | "create_taxonomy"
+                | "upsert_term"
                 | "upsert_entry"
                 | "upsert_global"
                 | "upsert_navigation"
@@ -600,7 +602,7 @@ async fn zero_to_site_ai_agent_benchmark_passes_all_r6_1_gates_under_10_seconds(
     let tools = tools_resp["result"]["tools"]
         .as_array()
         .expect("tools/list array");
-    assert_eq!(tools.len(), 16, "Stoke MCP must expose all 16 canonical tools");
+    assert_eq!(tools.len(), 22, "Stoke MCP must expose all 22 canonical tools");
     for tool in tools {
         let ann = &tool["annotations"];
         assert!(

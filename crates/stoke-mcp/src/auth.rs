@@ -333,6 +333,10 @@ pub struct McpAuditRecord {
     pub action: String,
     /// Optional workspace-relative target path or resource URI.
     pub target_path: Option<String>,
+    /// Every workspace-relative file the call wrote or removed (empty for reads, refusals, and
+    /// no-op writes), so the host can commit them together.
+    #[serde(default)]
+    pub changed_files: Vec<String>,
     /// Optional human-readable diff or operation summary.
     pub diff_summary: Option<String>,
     /// Optional BLAKE3 content hash prior to mutation.
@@ -361,6 +365,7 @@ impl McpAuditRecord {
             transport: Some(caller.transport.as_str().to_owned()),
             action: action.into(),
             target_path: None,
+            changed_files: Vec::new(),
             diff_summary: None,
             before_hash: None,
             after_hash: None,

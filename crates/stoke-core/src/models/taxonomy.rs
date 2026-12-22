@@ -21,6 +21,104 @@ use crate::schema::FieldValue;
 /// validators find `data.title`.
 const TERM_STRIPPED_META_KEYS: &[&str] = &["id", "blueprint", "updated_at"];
 
+/// Longest accepted taxonomy handle, in bytes.
+pub const MAX_TAXONOMY_HANDLE_LEN: usize = 64;
+/// Longest accepted taxonomy title, in characters.
+pub const MAX_TAXONOMY_TITLE_CHARS: usize = 120;
+/// Longest accepted term title, in characters.
+pub const MAX_TERM_TITLE_CHARS: usize = 160;
+const MAX_TERM_SLUG_LEN: usize = 120;
+const MAX_TERM_ROUTE_LEN: usize = 255;
+const TERM_ROUTE_TOKENS: &[&str] = &["slug", "taxonomy", "site", "id"];
+const RESERVED_TERM_SLUGS: &[&str] = &["taxonomy", "collection", "nav", "global", "globals"];
+
+/// Checks a handle for a new taxonomy.
+pub fn validate_new_taxonomy_handle(handle: &str) -> Result<(), String> {
+    if handle.len() <= MAX_TAXONOMY_HANDLE_LEN && validate_snake_handle("taxonomy", handle).is_ok() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Handle must be 1 to {MAX_TAXONOMY_HANDLE_LEN} lowercase letters, digits, or underscores."
+        ))
+    }
+}
+
+/// Checks a term route pattern, accepting only what the site router can match: each token fills a
+/// whole path segment, and `{slug}` or `{id}` gives every term its own URL.
+pub fn validate_term_route(route: &str) -> Result<(), String> {
+    if route.len() > MAX_TERM_ROUTE_LEN {
+        return Err(format!("Route must be {MAX_TERM_ROUTE_LEN} characters or fewer."));
+    }
+    if !route.starts_with('/') {
+        return Err("Route must start with `/`, for example `/tags/{slug}`.".to_owned());
+    }
+    if route.contains("..")
+        || route
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '?' | '#'))
+    {
+        return Err("Route can't contain spaces, `..`, `\\`, `?`, or `#`.".to_owned());
+    }
+
+    let mut identifies_term = false;
+    for segment in route.split('/') {
+        if !segment.contains(['{', '}']) {
+            continue;
+        }
+        let token = segment
+            .strip_prefix('{')
+            .and_then(|rest| rest.strip_suffix('}'))
+            .filter(|token| !token.contains(['{', '}']))
+            .ok_or_else(|| {
+                format!("`{segment}` must be a single token between slashes, like `{{slug}}`.")
+            })?;
+        if !TERM_ROUTE_TOKENS.contains(&token) {
+            return Err(format!(
+                "Unsupported token `{{{token}}}`. Use {{slug}}, {{taxonomy}}, {{site}}, or {{id}}."
+            ));
+        }
+        identifies_term |= matches!(token, "slug" | "id");
+    }
+    if identifies_term {
+        Ok(())
+    } else {
+        Err("Route must include `{slug}` or `{id}` so every term has its own page.".to_owned())
+    }
+}
+
+/// Derives a term slug from a title.
+#[must_use]
+pub fn slugify_term(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_end_matches('-').to_owned()
+}
+
+/// Checks a slug someone is giving a term. Slugs already on disk may not follow these rules.
+pub fn validate_new_term_slug(slug: &str) -> Result<(), String> {
+    let well_formed = !slug.is_empty()
+        && slug.len() <= MAX_TERM_SLUG_LEN
+        && !slug.starts_with('-')
+        && !slug.ends_with('-')
+        && !slug.contains("--")
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if !well_formed {
+        Err("Slug must contain only lowercase letters, numbers, and single hyphens.".to_owned())
+    } else if RESERVED_TERM_SLUGS.contains(&slug) {
+        Err(format!("Slug '{slug}' is reserved and cannot be used for a term."))
+    } else {
+        Ok(())
+    }
+}
+
 /// Configuration loaded from `content/taxonomies/{handle}/taxonomy.yaml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -165,7 +263,34 @@ impl Term {
         validate_site_handle(site)?;
 
         let safe_path = SafePath::resolve(root, rel_path)?;
-        let rel = safe_path.relative();
+        let (raw_yaml, _, file_modified) =
+            read_capped_utf8_with_hash(safe_path.as_path(), MAX_MODEL_YAML_BYTES)?;
+        Self::from_yaml_str(
+            &raw_yaml,
+            safe_path.relative(),
+            taxonomy,
+            site,
+            config,
+            file_modified.unwrap_or_else(Utc::now),
+        )
+    }
+
+    /// Parses the text of a term file under the same limits as [`Self::load_from_file`].
+    pub(crate) fn from_yaml_str(
+        raw_yaml: &str,
+        rel: &Path,
+        taxonomy: &str,
+        site: &str,
+        config: Option<&TaxonomyConfig>,
+        file_modified: DateTime<Utc>,
+    ) -> Result<Self, ModelError> {
+        if raw_yaml.len() > MAX_MODEL_YAML_BYTES {
+            return Err(ModelError::FileTooLarge {
+                path: Some(rel.to_path_buf()),
+                size: raw_yaml.len(),
+                limit: MAX_MODEL_YAML_BYTES,
+            });
+        }
         let file_name = rel
             .file_name()
             .and_then(|n| n.to_str())
@@ -181,14 +306,8 @@ impl Term {
                 message: format!("term file '{file_name}' must have a non-empty .yaml stem"),
             })?
             .to_owned();
-
-        let (raw_yaml, content_hash, file_modified) =
-            read_capped_utf8_with_hash(safe_path.as_path(), MAX_MODEL_YAML_BYTES)?;
-        let map = parse_yaml_mapping(
-            &raw_yaml,
-            Some(safe_path.as_path()),
-            "term YAML root must be a mapping",
-        )?;
+        let content_hash = blake3::hash(raw_yaml.as_bytes()).to_hex().to_string();
+        let map = parse_yaml_mapping(raw_yaml, Some(rel), "term YAML root must be a mapping")?;
 
         let id = match map.get("id") {
             Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
@@ -233,7 +352,7 @@ impl Term {
                     message: "term 'updated_at' must be an RFC 3339 or YYYY-MM-DD string".to_owned(),
                 });
             }
-            None => file_modified.unwrap_or_else(Utc::now),
+            None => file_modified,
         };
 
         let mut data = IndexMap::with_capacity(map.len());
@@ -270,6 +389,37 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn term_routes_accept_only_what_the_router_matches() {
+        for valid in ["/tags/{slug}", "/{taxonomy}/{id}", "/{site}/t/{slug}", "/{slug}"] {
+            assert_eq!(validate_term_route(valid), Ok(()), "{valid}");
+        }
+        for invalid in [
+            "tags/{slug}",
+            "/tags",
+            "/tags/{year}/{slug}",
+            "/tag-{slug}",
+            "/tags/{slug",
+            "/tags/{slug}{id}",
+            "/tags/../{slug}",
+            "/tags/{slug}?a=1",
+            "/my tags/{slug}",
+        ] {
+            assert!(validate_term_route(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn slugs_from_titles_pass_the_slug_rules() {
+        for (title, slug) in [("Editorial UX", "editorial-ux"), (" C++ & Rust! ", "c-rust")] {
+            assert_eq!(slugify_term(title), slug);
+            assert_eq!(validate_new_term_slug(slug), Ok(()));
+        }
+        for invalid in ["", "A", "a--b", "-a", "a_b", "../a", "taxonomy"] {
+            assert!(validate_new_term_slug(invalid).is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     fn loads_taxonomy_config_and_derives_handle() {

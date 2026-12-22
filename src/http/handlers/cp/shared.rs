@@ -21,6 +21,7 @@ use serde_json::Value;
 use stoke_core::config::{BrandConfig, SiteConfig, StokeConfig};
 use url::Url;
 
+use crate::http::handlers::cp::taxonomies::can_view_taxonomy;
 use crate::models::{EditorialReview, User};
 use crate::state::AppState;
 
@@ -644,9 +645,17 @@ async fn build_shared_nav(config: &StokeConfig, active_site: &str, user: &Shared
         .collect();
     collections.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.handle.cmp(&b.handle)));
 
+    let allows = |permission: &str, scope: Option<&str>| {
+        user.is_super_admin
+            || user
+                .permissions
+                .iter()
+                .any(|granted| User::permission_matches(granted, permission, scope))
+    };
     let mut taxonomies: Vec<SharedNavTaxonomy> = graph
         .taxonomies
         .values()
+        .filter(|tax| can_view_taxonomy(&graph, Some(&tax.handle), allows))
         .map(|tax| {
             let term_count = graph
                 .terms_by_id

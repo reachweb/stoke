@@ -14,6 +14,10 @@ use laravel::testing::prelude::*;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+/// Taxonomy settings, term editing, and bulk term deletes, on the same workspace.
+#[path = "cp_taxonomies.rs"]
+mod cp_taxonomies;
+
 fn build_cp_workspace() -> TempDir {
     let dir = TempDir::new().expect("temp workspace");
     let root = dir.path();

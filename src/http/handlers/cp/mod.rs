@@ -17,4 +17,6 @@ pub mod settings;
 pub mod shared;
 pub mod sites;
 pub mod taxonomies;
+pub mod taxonomy_settings;
+pub mod terms;
 pub mod workflows;

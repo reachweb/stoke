@@ -12,7 +12,8 @@ use crate::http::handlers::cp::{
     collections as cp_collections, dashboard as cp_dashboard, entries as cp_entries,
     git as cp_git, globals as cp_globals, navigations as cp_navigations, preview as cp_preview,
     revisions as cp_revisions, search as cp_search, settings as cp_settings, shared as cp_shared,
-    sites as cp_sites, taxonomies as cp_taxonomies, workflows as cp_workflows,
+    sites as cp_sites, taxonomies as cp_taxonomies, taxonomy_settings as cp_taxonomy_settings,
+    terms as cp_terms, workflows as cp_workflows,
 };
 use crate::http::handlers::media::{self, MediaTransformState};
 use crate::http::handlers::{public, seo};
@@ -179,7 +180,14 @@ pub fn cp_routes_with_upload_limit(
                 route.delete("/collections/{handle}/entries/{id}", cp_entries::destroy);
 
                 // Taxonomies (`T4.5`).
+                route.get("/taxonomies", cp_taxonomy_settings::index);
+                route.post("/taxonomies", cp_taxonomy_settings::store).precognitive();
                 route.get("/taxonomies/{handle}", cp_taxonomies::index);
+                route.put("/taxonomies/{handle}", cp_taxonomy_settings::update).precognitive();
+                route.delete("/taxonomies/{handle}", cp_taxonomy_settings::destroy);
+                route.post("/taxonomies/{handle}/bulk", cp_terms::bulk);
+                route.get("/taxonomies/{handle}/terms/{slug}", cp_terms::edit);
+                route.put("/taxonomies/{handle}/terms/{slug}", cp_terms::update);
 
                 // Navigations (`T4.9`).
                 route.get("/navigations", cp_navigations::index);

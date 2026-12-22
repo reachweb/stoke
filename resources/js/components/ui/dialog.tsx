@@ -30,6 +30,7 @@ DialogOverlay.displayName = DialogPrimitive.Overlay.displayName;
 export interface DialogContentProps
     extends React.ComponentPropsWithoutRef<typeof DialogPrimitive.Content> {
     hideCloseButton?: boolean;
+    overlayClassName?: string;
     floatingZIndex?: number;
 }
 
@@ -42,6 +43,7 @@ export const DialogContent = React.forwardRef<
             className,
             children,
             hideCloseButton = false,
+            overlayClassName,
             floatingZIndex = 115,
             onPointerDownOutside,
             onInteractOutside,
@@ -54,7 +56,7 @@ export const DialogContent = React.forwardRef<
 
         return (
             <DialogPortal>
-                <DialogOverlay />
+                <DialogOverlay className={overlayClassName} />
                 <DialogPrimitive.Content
                     ref={ref}
                     onPointerDownOutside={(event) => {

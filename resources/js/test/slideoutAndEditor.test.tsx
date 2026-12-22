@@ -550,6 +550,10 @@ describe('T4.6 & T4.7 Entries/Edit + Craft 5 Stacked Slideout Editor', () => {
         expect(await screen.findByText('Opened from: Articles')).toBeInTheDocument();
         expect(await screen.findByLabelText(/Name/i)).toHaveValue('Elena Vance');
 
+        // Unsaved edits in this layer must survive an entry being stacked on top of it.
+        fireEvent.change(screen.getByLabelText(/Name/i), { target: { value: 'Unsaved name' } });
+        expect(await screen.findByText('1 unsaved change')).toBeInTheDocument();
+
         // Open depth-1 stacked SlideoutDrawer for Organization from inside Author slideout
         fireEvent.click(screen.getByRole('button', { name: 'Edit Fieldnotes Press in slideout' }));
         expect(await screen.findByText('2 / 2')).toBeInTheDocument();
@@ -568,18 +572,22 @@ describe('T4.6 & T4.7 Entries/Edit + Craft 5 Stacked Slideout Editor', () => {
             expect(screen.getAllByRole('dialog')).toHaveLength(1);
         });
         expect(screen.getByRole('dialog')).not.toHaveAttribute('inert');
+        expect(screen.getByLabelText(/Name/i)).toHaveValue('Unsaved name');
 
         // Edit Author name in depth-0 slideout -> makes layer dirty
         const nameInput = screen.getByLabelText(/Name/i);
         fireEvent.change(nameInput, { target: { value: 'Elena Vance-Kerr' } });
 
-        // Attempting to close dirty slideout opens Discard unsaved changes? AlertDialog
+        // Attempting to close dirty slideout opens Discard unsaved changes? AlertDialog, and keeping
+        // the edits returns focus to where it was
+        nameInput.focus();
         fireEvent.click(screen.getByRole('button', { name: 'Close slideout' }));
         expect(await screen.findByText('Discard unsaved changes?')).toBeInTheDocument();
         fireEvent.click(screen.getByRole('button', { name: 'Keep Editing' }));
         await waitFor(() => {
             expect(screen.queryByText('Discard unsaved changes?')).not.toBeInTheDocument();
         });
+        await waitFor(() => expect(nameInput).toHaveFocus());
 
         // Pressing Cmd+S (`dispatchSaveShortcut`) must save SlideoutDrawer (priority 10) NOT parent EntriesEdit (priority 0)!
         dispatchSaveShortcut();

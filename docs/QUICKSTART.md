@@ -159,7 +159,7 @@ This writes clean-URL HTML files (`index.html`, `about/index.html`, `articles/in
 }
 ```
 
-Open the workspace in Claude Code, Cursor, or Antigravity to expose Stoke's 16 MCP tools, 6 `stoke://` resources, and 6 `.agents/skills/stoke-*/SKILL.md` skills.
+Open the workspace in Claude Code, Cursor, or Antigravity to expose Stoke's 22 MCP tools, 6 `stoke://` resources, and 6 `.agents/skills/stoke-*/SKILL.md` skills.
 
 To hold local agent writes as drafts for human review, change `"args"` to `["mcp", "--draft-only"]`. For remote Streamable HTTP (`/mcp`) and Personal Access Tokens (`stoke token:create`), see [`docs/MCP_GUIDE.md`](MCP_GUIDE.md).
 

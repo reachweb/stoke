@@ -7,7 +7,7 @@
 //!    `^[a-z0-9]+(-[a-z0-9]+)*$`, equals the parent directory name, and obeys length & line-count
 //!    progressive-disclosure budgets (`<= 500` lines).
 //! 3. Every referenced MCP tool name exists in a real `StokeMcpServer::tool_router().list_all()`,
-//!    every `stoke://` resource URI matches one of the 6 canonical MCP resources, and all 16 MCP
+//!    every `stoke://` resource URI matches one of the 6 canonical MCP resources, and all 22 MCP
 //!    tools are documented across the skills.
 //! 4. Every fenced `yaml`, `html`/`jinja`/`minijinja`, and `json` code block across all 6 skills
 //!    parses/validates/compiles cleanly against real Stoke parsers (`serde-saphyr`, `StokeConfig`,
@@ -262,8 +262,8 @@ async fn all_referenced_mcp_tools_and_resources_exist_in_live_stoke_mcp_server()
         .collect();
     assert_eq!(
         live_tools.len(),
-        16,
-        "expected all 16 MCP tools registered in StokeMcpServer, got: {live_tools:?}"
+        22,
+        "expected all 22 MCP tools registered in StokeMcpServer, got: {live_tools:?}"
     );
 
     let canonical_resources: BTreeSet<&str> = CANONICAL_RESOURCE_URIS.iter().copied().collect();
@@ -307,7 +307,7 @@ async fn all_referenced_mcp_tools_and_resources_exist_in_live_stoke_mcp_server()
         }
     }
 
-    // Verify all 16 live MCP tools and all 6 canonical resources are covered across the skills.
+    // Verify all 22 live MCP tools and all 6 canonical resources are covered across the skills.
     assert_eq!(
         documented_tools, live_tools,
         "mismatch between documented tools across skills and live StokeMcpServer tools"

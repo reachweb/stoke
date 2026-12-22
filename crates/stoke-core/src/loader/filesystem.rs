@@ -528,8 +528,44 @@ fn load_entry_from_safe_path(
     default_blueprint: Option<&str>,
 ) -> Result<Entry, LoaderError> {
     let rel = safe_path.relative();
-    let abs = safe_path.as_path();
+    let file = File::open(safe_path.as_path()).map_err(|source| LoaderError::Io {
+        path: rel.to_path_buf(),
+        source,
+    })?;
+    let file_modified = file
+        .metadata()
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .map(DateTime::<Utc>::from);
 
+    let read_limit = (MAX_ENTRY_FILE_BYTES as u64).saturating_add(1);
+    let mut raw_bytes = Vec::new();
+    file.take(read_limit)
+        .read_to_end(&mut raw_bytes)
+        .map_err(|source| LoaderError::Io {
+            path: rel.to_path_buf(),
+            source,
+        })?;
+
+    parse_entry_bytes(
+        rel,
+        raw_bytes,
+        file_modified,
+        collection,
+        site,
+        default_blueprint,
+    )
+}
+
+/// Parses the bytes of an entry file under the limits every load applies.
+pub(crate) fn parse_entry_bytes(
+    rel: &Path,
+    raw_bytes: Vec<u8>,
+    file_modified: Option<DateTime<Utc>>,
+    collection: &str,
+    site: &str,
+    default_blueprint: Option<&str>,
+) -> Result<Entry, LoaderError> {
     let file_name = rel
         .file_name()
         .and_then(|n| n.to_str())
@@ -564,25 +600,6 @@ fn load_entry_from_safe_path(
     }
 
     let (filename_date, filename_slug) = parse_filename_date_and_slug(stem);
-
-    let file = File::open(abs).map_err(|source| LoaderError::Io {
-        path: rel.to_path_buf(),
-        source,
-    })?;
-    let file_modified = file
-        .metadata()
-        .ok()
-        .and_then(|meta| meta.modified().ok())
-        .map(DateTime::<Utc>::from);
-
-    let read_limit = (MAX_ENTRY_FILE_BYTES as u64).saturating_add(1);
-    let mut raw_bytes = Vec::new();
-    file.take(read_limit)
-        .read_to_end(&mut raw_bytes)
-        .map_err(|source| LoaderError::Io {
-            path: rel.to_path_buf(),
-            source,
-        })?;
 
     if raw_bytes.len() > MAX_ENTRY_FILE_BYTES {
         return Err(LoaderError::FileTooLarge {

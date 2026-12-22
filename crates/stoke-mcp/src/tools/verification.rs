@@ -234,9 +234,7 @@ impl StokeMcpServer {
                 Ok(ToolOutcome {
                     payload,
                     target_path: Some("stoke://validation/report".to_owned()),
-                    diff_summary: None,
-                    before_hash: None,
-                    after_hash: None,
+                    ..ToolOutcome::default()
                 })
             },
         )
@@ -312,9 +310,7 @@ impl StokeMcpServer {
                 Ok(ToolOutcome {
                     payload: rendered_result,
                     target_path: Some(normalized_uri),
-                    diff_summary: None,
-                    before_hash: None,
-                    after_hash: None,
+                    ..ToolOutcome::default()
                 })
             },
         )

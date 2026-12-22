@@ -107,7 +107,7 @@ Research against `laravel/rust-framework` (`laravel-rust` crate, lib name `larav
 | **Core Content Engine** | Flat-file Markdown+YAML & pure YAML entries; `ArcSwap<ContentGraph>`; `notify` watcher; YAML Blueprints, Tabs/Sections, Fieldsets (`import`), reusable Blocks; 18 core fieldtypes; Conditional `show_when`; Runtime Validator; Augmentation w/ cycle protection; Query Builder; Collections (flat, dated, structured trees), Taxonomies, Globals, Navs; SQLite FTS5 search. | Drafts vs. Revisions snapshots; Multi-site localization & entry lineage fallback; Optimistic concurrency ETags; Full `stoke validate --strict` CI mode. | Remote/API `ContentLoader` plugins (JSON, CSV, Airtable, HTTP); Optional Postgres content driver for >100k-entry catalogs; GraphQL endpoint; `stoke codegen` TS/Rust SDK generator. |
 | **Templating & Delivery** | Catch-all URI router; Data Cascade; MiniJinja engine w/ hot reload & custom filters/functions; Signed on-the-fly WebP/AVIF image transforms + disk cache; Zero-plugin `seo_head()`, Open Graph, JSON-LD, `/sitemap.xml`, `/robots.txt`, `/rss.xml`; Read-only `/api/v1/content/*` JSON API. | Static HTML response cache w/ instant tag invalidation; `stoke build --static` full static HTML export; Outgoing Webhooks (`entry.*`, `blueprint.*`). | Edge CDN purge adapters (Cloudflare, Fastly); Incremental static regeneration; Multi-theme packaging & marketplace registry. |
 | **Control Panel (Inertia)** | Auth + RBAC roles; Studio shell + `Cmd+K` Command Palette; Collection/Taxonomy Data Tables (search/filter/sort/bulk); Dynamic Blueprint-to-Form renderer; TipTap/Aesop editor w/ `/` slash commands & inline sets; `@dnd-kit` Replicator & Nav tree builder; Slideout nested editor; Element Cards/Chips; Asset Manager + Focal Point picker; Blueprint Visual Builder & Globals editor. | Split-screen **Live Preview** over Reverb (device frames, transient draft overlay, scroll sync); Multi-user presence & soft-locking; Durable Workflow **Editorial Approvals** & **Scheduled Publishing**; Git status/diff/commit viewer; **AI/MCP Activity Log, PAT Manager & Draft Approval Inbox**; Multi-site switcher. | Visual drag-and-drop click-to-edit overlays inside Live Preview iframe; Custom CP fieldtype plugin registry; Automated editorial analytics dashboard; Real-time Yjs CRDT co-editing inside TipTap. |
-| **AI-First / AX Layer** | `stoke init` (`AGENTS.md`, `CLAUDE.md`, `.mcp.json`, 6 `.agents/skills/*/SKILL.md`); Blueprint-to-JSON-Schema 2020-12 compiler; Embedded `rmcp` server (`stdio` + Streamable HTTP `/mcp`); 16 deterministic MCP tools + `stoke://` resources; Scoped PAT auth + structured self-healing error protocol. | Draft-only agent policy & CP approval inbox integration; Automated **"Zero-to-Site" Agent Benchmark** harness; MCP audit trail & diff rollback. | MCP Prompts & Sampling workflows (bulk alt-text generation, automated translation workflows via Durable Workflows); Semantic vector search (`sqlite-vec` / `pgvector`) MCP tool. |
+| **AI-First / AX Layer** | `stoke init` (`AGENTS.md`, `CLAUDE.md`, `.mcp.json`, 6 `.agents/skills/*/SKILL.md`); Blueprint-to-JSON-Schema 2020-12 compiler; Embedded `rmcp` server (`stdio` + Streamable HTTP `/mcp`); 22 deterministic MCP tools + `stoke://` resources; Scoped PAT auth + structured self-healing error protocol. | Draft-only agent policy & CP approval inbox integration; Automated **"Zero-to-Site" Agent Benchmark** harness; MCP audit trail & diff rollback. | MCP Prompts & Sampling workflows (bulk alt-text generation, automated translation workflows via Durable Workflows); Semantic vector search (`sqlite-vec` / `pgvector`) MCP tool. |
 
 ---
 
@@ -217,7 +217,7 @@ stoke/
 │   ├── stoke-core/                    # SafePath, YAML/MD codec, FieldValue, Blueprint, Validator, JsonSchema, ContentStore, QueryBuilder, Augmenter, FTS5
 │   ├── stoke-templates/               # CMS-owned MiniJinja engine, Data Cascade, filters/functions, SEO head, Sitemap/RSS, Template linter
 │   ├── stoke-media/                   # Disk abstraction, sidecar `.meta/*.yaml`, HMAC transform signer, fast_image_resize/WebP/AVIF pipeline
-│   ├── stoke-mcp/                     # Embedded `rmcp` MCP server (`stdio` + Streamable HTTP Tower service), 16 tools, `stoke://` resources
+│   ├── stoke-mcp/                     # Embedded `rmcp` MCP server (`stdio` + Streamable HTTP Tower service), 22 tools, `stoke://` resources
 │   └── stoke-git/                     # Git status/diff/commit/log abstraction (`gix` read + safe git commit wrapper)
 ├── src/                               # Root Laravel Rust binary crate
 │   ├── main.rs                        # Boots CLI (`stoke` / `laravel`) or HTTP Server
@@ -653,7 +653,7 @@ Every MCP tool failure returns a deterministic JSON error payload (using MCP `is
 
 Standard error codes: `UNAUTHORIZED_SCOPE`, `NOT_FOUND`, `PATH_TRAVERSAL_BLOCKED`, `BLUEPRINT_VALIDATION_FAILED`, `CONFLICT_ETAG_MISMATCH`, `TEMPLATE_COMPILE_ERROR`, `BROKEN_REFERENCE`, `DRAFT_POLICY_ENFORCED`.
 
-### Complete MCP Tool Catalog (16 Deterministic Tools)
+### Complete MCP Tool Catalog (22 Deterministic Tools)
 
 #### A. Introspection Tools (`mcp:read`)
 
@@ -741,6 +741,40 @@ Standard error codes: `UNAUTHORIZED_SCOPE`, `NOT_FOUND`, `PATH_TRAVERSAL_BLOCKED
     - **Input Schema:** `{ "type": "object", "properties": { "include_drafts": { "type": "boolean", "default": false }, "check_images": { "type": "boolean", "default": true } } }`
     - **Output Schema:** `{ "routes_checked": "integer", "links_checked": "integer", "broken_links": [{ "source_uri": "string", "source_file": "string", "target": "string", "reason": "string" }], "missing_alt_images": [{ "source_uri": "string", "src": "string" }] }`
 
+#### D. Taxonomy Tools (`mcp:read` / `mcp:schema` / `mcp:write` / `mcp:publish`)
+
+All six call the same `stoke-core` functions as the Control Panel. Terms have no draft state, so changing them also needs `mcp:publish`.
+
+17. **`query_terms`** *(Scope: `mcp:read`)*
+    - **Purpose:** Lists and searches the terms of a taxonomy on one site, with the number of entries using each.
+    - **Input Schema:** `{ "type": "object", "required": ["taxonomy"], "properties": { "taxonomy": { "type": "string" }, "site": { "type": "string" }, "search": { "type": "string" }, "usage": { "type": "string", "enum": ["all", "used", "unused"], "default": "all" }, "sort_by": { "type": "string", "enum": ["title", "slug", "entry_count", "updated_at"], "default": "title" }, "sort_dir": { "type": "string", "enum": ["asc", "desc"] }, "limit": { "type": "integer", "default": 25 }, "offset": { "type": "integer", "default": 0 } } }`
+    - **Output Schema:** `{ "taxonomy": "string", "taxonomy_etag": "string", "site": "string", "total": "integer", "terms": [{ "id": "string", "slug": "string", "title": "string", "site": "string", "uri": "string", "blueprint": "string|null", "entry_count": "integer", "updated_at": "string", "source_path": "string", "etag": "string" }] }`
+
+18. **`get_term`** *(Scope: `mcp:read`)*
+    - **Purpose:** Returns one term with its raw data, public URI, `etag`, and the entries that use it.
+    - **Input Schema:** `{ "type": "object", "required": ["taxonomy", "slug"], "properties": { "taxonomy": { "type": "string" }, "slug": { "type": "string" }, "site": { "type": "string" } } }`
+    - **Output Schema:** `{ "term": { "...": "query_terms row", "taxonomy": "string", "data": {} }, "backlinks": ["string"], "other_uses": ["string"], "slug_locked": "boolean", "schema_resource": "string|null" }`
+
+19. **`create_taxonomy`** *(Scope: `mcp:schema`)*
+    - **Purpose:** Creates or updates `content/taxonomies/{handle}/taxonomy.yaml` and sets which collections use it, adding a `terms` field to their default Blueprints when none accepts the taxonomy. When updating, omitted fields keep their value; an empty `route` clears it.
+    - **Input Schema:** `{ "type": "object", "required": ["handle"], "properties": { "handle": { "type": "string", "pattern": "^[a-z0-9_]+$" }, "title": { "type": "string", "description": "Required for a new taxonomy" }, "route": { "type": "string", "description": "e.g. '/tags/{slug}'" }, "collections": { "type": "array", "items": { "type": "string" } }, "expected_etag": { "type": "string" } } }`
+    - **Output Schema:** `{ "handle": "string", "title": "string", "route": "string|null", "effective_route": "string", "created": "boolean", "collections": ["string"], "blueprint_fields_added": ["string"], "changed_files": ["string"], "config_path": "string", "etag": "string" }`
+
+20. **`delete_taxonomy`** *(Scope: `mcp:schema` + `mcp:publish`)*
+    - **Purpose:** Deletes a taxonomy with its terms and unlinks it from collections. Fails with `BROKEN_REFERENCE`, listing the blockers, while anything uses its terms or a Blueprint field targets it.
+    - **Input Schema:** `{ "type": "object", "required": ["handle"], "properties": { "handle": { "type": "string" }, "expected_etag": { "type": "string" } } }`
+    - **Output Schema:** `{ "deleted_handle": "string", "deleted_terms": "integer", "changed_files": ["string"] }`
+
+21. **`upsert_term`** *(Scope: `mcp:write` + `mcp:publish`)*
+    - **Purpose:** Creates or updates a term after Blueprint validation. When updating, omitted fields keep their value and `null` removes one. `new_slug` is refused while anything uses the term.
+    - **Input Schema:** `{ "type": "object", "required": ["taxonomy", "slug"], "properties": { "taxonomy": { "type": "string" }, "slug": { "type": "string" }, "site": { "type": "string" }, "title": { "type": "string", "description": "Required for a new term" }, "data": { "type": "object" }, "new_slug": { "type": "string" }, "expected_etag": { "type": "string" } } }`
+    - **Output Schema:** `{ "id": "string", "taxonomy": "string", "site": "string", "slug": "string", "title": "string", "uri": "string", "source_path": "string", "etag": "string", "created": "boolean", "changed": "boolean" }`
+
+22. **`delete_term`** *(Scope: `mcp:write` + `mcp:publish`)*
+    - **Purpose:** Deletes a term; blocks with `BROKEN_REFERENCE` while entries use it unless `force: true`. `remove_links: true` with `force` also takes the term out of those entries. A term used by a global, another term or a field default is never deleted.
+    - **Input Schema:** `{ "type": "object", "required": ["taxonomy", "slug"], "properties": { "taxonomy": { "type": "string" }, "slug": { "type": "string" }, "site": { "type": "string" }, "force": { "type": "boolean", "default": false }, "remove_links": { "type": "boolean", "default": false } } }`
+    - **Output Schema:** `{ "deleted_id": "string", "removed_path": "string", "unlinked_entries": ["string"], "broken_backlinks": ["string"] }`
+
 ### Complete MCP Resource Catalog
 
 | Resource URI Template | MIME Type | Purpose |
@@ -807,9 +841,9 @@ A fresh AI coding agent tasked with *"Build a 3-section studio marketing site wi
 
 1. **Discover:** Read `AGENTS.md` -> call `get_site_map()` to inspect existing collections, blueprints, and templates.
 2. **Load Modeling & Blueprint Skills:** Read `.agents/skills/stoke-content-modeling/SKILL.md` and `.agents/skills/stoke-blueprints/SKILL.md`.
-3. **Define Reusable Blocks & Collections:** Call `create_blueprint` for `blocks/hero`, `blocks/feature_grid`, `blocks/case_study_metrics`, `collections/case_studies/case_study`, and `collections/articles/article`; call `create_collection` for `case_studies` (`/work/{slug}`) and `articles` (`/blog/{year}/{slug}`).
+3. **Define Reusable Blocks & Collections:** Call `create_blueprint` for `blocks/hero`, `blocks/feature_grid`, `blocks/case_study_metrics`, `collections/case_studies/case_study`, and `collections/articles/article`; call `create_collection` for `case_studies` (`/work/{slug}`) and `articles` (`/blog/{year}/{slug}`); call `create_taxonomy` for `industries`, linked to `case_studies`.
 4. **Fetch Strict Schemas:** Call `get_blueprint_json_schema` for each blueprint to receive exact JSON Schema Draft 2020-12 definitions.
-5. **Author Content & Navigation:** Call `upsert_entry` for Home, 3 Case Studies, and 3 Blog posts; call `upsert_global` (`site`) and `upsert_navigation` (`main`). Any field mistake triggers a structured `BLUEPRINT_VALIDATION_FAILED` diagnostic that the agent repairs immediately.
+5. **Author Content & Navigation:** Call `upsert_term` for each industry; call `upsert_entry` for Home, 3 Case Studies, and 3 Blog posts; call `upsert_global` (`site`) and `upsert_navigation` (`main`). Any field mistake triggers a structured `BLUEPRINT_VALIDATION_FAILED` diagnostic that the agent repairs immediately.
 6. **Build Templates:** Load `.agents/skills/stoke-templating/SKILL.md` -> call `scaffold_template` for `layouts/base.html`, `pages/home.html`, `case_studies/show.html`, `articles/index.html`, `articles/show.html`, and `blocks/*.html`.
 7. **Static & Integrity Verification:** Call `validate_project(scope="all")` -> confirm `valid: true, error_count: 0`.
 8. **Render & Link Proof:** Call `render_route_preview` on `/`, `/work/...`, and `/blog/...` to verify 200 OK, SEO tags, and rendered blocks -> call `check_broken_links()` to verify `broken_links: []` and `missing_alt_images: []`.
@@ -1805,3 +1839,14 @@ Every task below is scoped for a single focused coding-agent or engineer session
     4. Implemented bidirectional Editor ↔ Preview sync with 3px coral left edge accents, cross-tab switching, collapsed block auto-expand, and the floating 336px right-edge `Details` sheet (`Esc` close, zero backdrop dimming/blur) for sidebar/inspector fields.
     5. Updated `stoke init` starter templates and `.agents/skills/stoke-{templating,control-panel}/SKILL.md` (auto-embedded in `crates/stoke-core/src/scaffold/skills.rs`) and verified pixel parity across Light and Dark modes at `1440×900`.
   - **Verification:** `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `npm run typecheck`, `npm run build`, and `npm test` (15 files, 106 tests) all pass cleanly with zero warnings.
+
+- [x] **V2.2 — Taxonomy Management in the Control Panel & MCP (Index, Create, Settings, Term Slideout, Delete Guards)**
+  - **Depends on:** T1.6, T3.3, T4.5, T4.6, T4.7
+  - **Files:** `crates/stoke-core/src/store/`, `crates/stoke-mcp/src/tools/`, `src/http/handlers/cp/{taxonomies,taxonomy_settings,terms}.rs`, `src/routes/web.rs`, `resources/js/pages/Taxonomies/{List,Index}.tsx`, `resources/js/components/taxonomies/`, `resources/js/components/studio/RailSubmenu.tsx`, `tests/integration/cp_taxonomies.rs`, `e2e/taxonomies.spec.ts`
+  - **Paraframe Frames:** `frame:piw1ezj7qo` (Index), `frame:hmsvpekphc` (Empty), `frame:lm573eacke` (Create dialog), `frame:hrkyy801wc` (Selection & row menu), `frame:2goa7uwck5` (Edit term), `frame:o0vp1lrtod` (Delete term in use), `frame:wzkjnvanfy` (Settings)
+  - **Steps:**
+    1. Keep every taxonomy and term rule in `stoke-core` (`save_taxonomy`, `delete_taxonomy`, `create_term`, `update_term`, `delete_terms`), so the Control Panel and MCP share them.
+    2. Add the CP routes for the index, create, settings, term editor and bulk delete, with RBAC, ETags, Precognition and audit logging.
+    3. Build the seven designed screens and the rail submenu.
+    4. Add six MCP tools: `query_terms`, `get_term`, `create_taxonomy`, `delete_taxonomy`, `upsert_term`, `delete_term`.
+  - **Verification:** `cargo test --test cp_taxonomies`, `cargo test -p stoke-core store::`, `cargo test -p stoke-mcp`, `npm run test:coverage` and `npx playwright test e2e/taxonomies.spec.ts` pass, along with the workspace quality gate.

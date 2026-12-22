@@ -322,6 +322,7 @@ export function AssetField({
 
     const [localAssets, setLocalAssets] = React.useState<Record<string, AssetItemDto>>({});
     const [pickerOpen, setPickerOpen] = React.useState(false);
+    const controlsRef = React.useRef<HTMLDivElement | null>(null);
     const [uploading, setUploading] = React.useState(false);
     const [dragOver, setDragOver] = React.useState(false);
     const [inlineFocalAsset, setInlineFocalAsset] = React.useState<AssetItemDto | null>(null);
@@ -495,7 +496,7 @@ export function AssetField({
                 }}
             />
 
-            <div className="space-y-2.5">
+            <div ref={controlsRef} className="space-y-2.5">
                 {/* Filled asset card(s) */}
                 {paths.length > 0 &&
                     (isMultiple ? (
@@ -617,6 +618,8 @@ export function AssetField({
                 acceptMime={acceptMime}
                 initialFolder={defaultFolder}
                 selectedPaths={paths}
+                // The button that opened it is replaced once an asset is chosen.
+                getReturnFocus={() => controlsRef.current?.querySelector('button')}
                 title={isMultiple ? `Select ${field.display}` : `Choose ${field.display}`}
                 confirmLabel={isMultiple ? undefined : 'Select asset'}
                 onSelect={(chosen) => {

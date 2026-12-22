@@ -2,19 +2,12 @@ import * as React from 'react';
 import { Head, Link, router, usePage } from '@inertiajs/react';
 import {
     AlertCircle,
-    BookOpen,
     Calendar,
-    FileText,
-    Files,
-    Home,
     Layers,
     ListTree,
-    Mail,
     Plus,
-    ScrollText,
     Search,
     Sparkles,
-    Users,
     X,
 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -30,6 +23,7 @@ import { Input } from '@/components/ui/input';
 import { Kbd } from '@/components/ui/kbd';
 import { Label } from '@/components/ui/label';
 import { Switch } from '@/components/ui/switch';
+import { collectionIcon } from '@/lib/collectionIcon';
 import { StudioLayout } from '@/layouts/StudioLayout';
 import { buildJsonHeaders, cpFetch, resolveCpPrefixFromDom, sanitizeRelativeCpPrefix } from '@/lib/csrf';
 import { precognitiveValidate } from '@/lib/precognition';
@@ -84,21 +78,6 @@ function slugifyCollectionHandle(input: string): string {
         .replace(/[^a-z0-9]+/g, '_')
         .replace(/^_+|_+$/g, '')
         .slice(0, 64);
-}
-
-function collectionIcon(col: CollectionIndexRow) {
-    const icon = col.blueprintIcon?.toLowerCase().trim() ?? '';
-    const handle = col.handle.toLowerCase();
-
-    if (icon === 'book-open' || handle === 'docs' || handle === 'documentation') return BookOpen;
-    if (icon === 'users' || handle === 'authors' || handle === 'people' || handle === 'team')
-        return Users;
-    if (icon === 'scroll-text' || handle === 'changelog' || handle === 'releases')
-        return ScrollText;
-    if (icon === 'mail' || handle === 'newsletters' || handle === 'newsletter') return Mail;
-    if (icon === 'home' || handle === 'home') return Home;
-    if (icon === 'files' || handle === 'pages' || col.structured) return Files;
-    return FileText;
 }
 
 function normalizeModeFilter(raw?: string): ModeFilter {
@@ -576,7 +555,10 @@ export default function CollectionsIndex({
                                         </thead>
                                         <tbody>
                                             {filteredCollections.map((col) => {
-                                                const Icon = collectionIcon(col);
+                                                const Icon = collectionIcon(col.handle, {
+                                                    blueprintIcon: col.blueprintIcon,
+                                                    structured: col.structured,
+                                                });
                                                 return (
                                                     <tr
                                                         key={col.handle}
@@ -723,7 +705,10 @@ export default function CollectionsIndex({
                                 {/* Mobile Stacked Rows (`<1024px`) */}
                                 <div className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-surface shadow-xs lg:hidden">
                                     {filteredCollections.map((col) => {
-                                        const Icon = collectionIcon(col);
+                                        const Icon = collectionIcon(col.handle, {
+                                            blueprintIcon: col.blueprintIcon,
+                                            structured: col.structured,
+                                        });
                                         return (
                                             <div key={col.handle} className="p-3.5">
                                                 <div className="flex items-start justify-between gap-3">

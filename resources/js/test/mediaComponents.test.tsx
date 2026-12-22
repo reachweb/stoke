@@ -5,7 +5,7 @@ import { AssetField } from '@/components/fields/AssetField';
 import { FocalPointEditor } from '@/components/media/FocalPointEditor';
 import { MediaPickerModal } from '@/components/media/MediaPickerModal';
 import { SlideoutStackHost } from '@/components/studio/SlideoutDrawer';
-import { SlideoutStackProvider } from '@/components/studio/SlideoutStackContext';
+import { SlideoutStackProvider, useSlideoutStack } from '@/components/studio/SlideoutStackContext';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import {
     clampFocalPoint,
@@ -313,6 +313,95 @@ describe('MediaPickerModal (T4.10, frame:7fnqylbs1z)', () => {
             expect(onSelect).toHaveBeenCalledWith([updatedA]);
         });
         expect(onOpenChange).toHaveBeenCalledWith(false);
+    });
+});
+
+describe('MediaPickerModal inside a slideout', () => {
+    const originalFetch = globalThis.fetch;
+
+    afterEach(() => {
+        globalThis.fetch = originalFetch;
+    });
+
+    function CoverField() {
+        const [value, setValue] = React.useState<string | null>(null);
+        return (
+            <AssetField
+                field={{ handle: 'cover', display: 'Cover', type: 'asset', config: {} }}
+                name="data.cover"
+                id="cover"
+                value={value}
+                onChange={(next) => setValue(next as string | null)}
+                context={{ site: 'default' }}
+            />
+        );
+    }
+
+    function OpenSlideout() {
+        const { openCustomSlideout } = useSlideoutStack();
+        return (
+            <button
+                type="button"
+                onClick={() =>
+                    openCustomSlideout({ title: 'Term', renderContent: () => <CoverField /> })
+                }
+            >
+                Open
+            </button>
+        );
+    }
+
+    it('accepts clicks, takes and returns focus, and closes alone on Escape', async () => {
+        const asset = makeAsset();
+        globalThis.fetch = vi.fn().mockImplementation(
+            async () =>
+                new Response(
+                    JSON.stringify({
+                        assets: [asset],
+                        folders: [],
+                        summary: { totalFiles: 1 },
+                        permissions: { canUpload: true, canEdit: true },
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                ),
+        ) as unknown as typeof fetch;
+        render(
+            <TooltipProvider>
+                <SlideoutStackProvider>
+                    <OpenSlideout />
+                    <SlideoutStackHost />
+                </SlideoutStackProvider>
+            </TooltipProvider>,
+        );
+        fireEvent.click(screen.getByRole('button', { name: 'Open' }));
+        const choose = (await screen.findByText('Choose from library')).closest('button')!;
+        choose.focus();
+        fireEvent.click(choose);
+
+        const picker = await screen.findByTestId('media-picker-modal');
+        // The slideout is modal, so <body> has `pointer-events: none`; the picker must opt back in.
+        expect(document.body.style.pointerEvents).toBe('none');
+        await waitFor(() => expect(picker.style.pointerEvents).toBe('auto'));
+        await waitFor(() => expect(screen.getByLabelText('Search assets')).toHaveFocus());
+
+        fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+        await waitFor(() => expect(screen.queryByTestId('media-picker-modal')).toBeNull());
+        await waitFor(() => expect(choose).toHaveFocus());
+
+        fireEvent.click(choose);
+        const card = await waitFor(() => {
+            const found = document.querySelector(`[data-asset-card="${asset.path}"]`);
+            expect(found).not.toBeNull();
+            return found!;
+        });
+        fireEvent.click(card);
+        fireEvent.click(screen.getByRole('button', { name: 'Select asset' }));
+        await waitFor(() => expect(screen.queryByTestId('media-picker-modal')).toBeNull());
+        // The button that opened the picker is gone, so focus goes to the chosen asset's card.
+        await waitFor(() =>
+            expect(document.activeElement).toHaveAccessibleName(/studio-desk\.png/),
+        );
+        expect(screen.getByRole('dialog', { name: 'Term' })).toBeInTheDocument();
     });
 });
 

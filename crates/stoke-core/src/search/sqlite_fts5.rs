@@ -577,7 +577,11 @@ impl SqliteFts5Search {
             StoreEvent::CollectionSaved { .. }
             | StoreEvent::GlobalSaved { .. }
             | StoreEvent::NavigationSaved { .. }
-            | StoreEvent::TreeSaved { .. } => Ok(()),
+            | StoreEvent::TreeSaved { .. }
+            | StoreEvent::TaxonomySaved { .. }
+            | StoreEvent::TaxonomyDeleted { .. }
+            | StoreEvent::TermSaved { .. }
+            | StoreEvent::TermsDeleted { .. } => Ok(()),
         }
     }
 

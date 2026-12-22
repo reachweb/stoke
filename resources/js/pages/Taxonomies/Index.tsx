@@ -4,18 +4,27 @@ import type { RowSelectionState } from '@tanstack/react-table';
 import {
     ArrowUpDown,
     ChevronDown,
-    FileText,
+    Copy,
     Link2,
+    List,
     MoreHorizontal,
+    Pencil,
     Plus,
     Search,
     SlidersHorizontal,
     Tag,
     TagIcon,
+    Trash2,
     X,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { DataTable, type StudioColumnDef } from '@/components/studio/DataTable';
+import { SlideoutStackHost } from '@/components/studio/SlideoutDrawer';
+import { SlideoutStackProvider, useSlideoutStack } from '@/components/studio/SlideoutStackContext';
+import { DeleteTermsDialog, type TermDeleteTarget } from '@/components/taxonomies/DeleteTermsDialog';
+import { defaultTaxonomyRoute } from '@/components/taxonomies/shared';
+import { TaxonomySettingsBody } from '@/components/taxonomies/TaxonomySettingsBody';
+import { TermSlideoutBody } from '@/components/taxonomies/TermSlideoutBody';
 import { Button } from '@/components/ui/button';
 import {
     Dialog,
@@ -31,12 +40,15 @@ import {
     DropdownMenuItem,
     DropdownMenuRadioGroup,
     DropdownMenuRadioItem,
+    DropdownMenuSeparator,
     DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Input } from '@/components/ui/input';
 import { Kbd } from '@/components/ui/kbd';
 import { Label } from '@/components/ui/label';
+import { useReturnFocus } from '@/hooks/useReturnFocus';
 import { StudioLayout } from '@/layouts/StudioLayout';
+import { collectionIcon } from '@/lib/collectionIcon';
 import {
     buildJsonHeaders,
     cpFetch,
@@ -46,6 +58,7 @@ import {
 import { cn } from '@/lib/utils';
 import type {
     PaginatedTerms,
+    TaxonomyCollectionOption,
     TaxonomyFilters,
     TaxonomyMeta,
     TaxonomyTermRow,
@@ -57,7 +70,13 @@ export interface TaxonomiesIndexProps {
     terms: PaginatedTerms;
     filters: TaxonomyFilters;
     totalInTaxonomy: number;
+    collectionOptions: TaxonomyCollectionOption[];
 }
+
+/** Props refreshed after a term or setting changes (`nav` carries the rail counts). */
+const REFRESH_PROPS = ['taxonomy', 'terms', 'filters', 'totalInTaxonomy', 'nav'];
+
+const NO_TARGETS: TermDeleteTarget[] = [];
 
 const USAGE_OPTIONS = [
     { value: 'all', label: 'All' },
@@ -84,12 +103,26 @@ function slugifyInput(raw: string): string {
  * - Breadcrumb `Taxonomies > Tags`, header count, route pill, `Used by ...`, `Configure`, `+ New Tag`
  * - Filter toolbar (`Search tags`, `Used in`, `Usage`, `Sort: Most entries`)
  * - Compact 36px table with Term + mono slug, tabular Entries count, collection chips / dashed Unused pill, Updated
+ * - Row menu and bulk delete (`frame:hrkyy801wc`), term slideout (`frame:2goa7uwck5`), delete confirm
+ *   (`frame:o0vp1lrtod`) and settings slideout (`frame:wzkjnvanfy`)
+ *
+ * `?new=1` opens the create dialog and `?configure=1` the settings, for links from the Taxonomies index.
  */
-export default function TaxonomiesIndex({
+export default function TaxonomiesIndex(props: TaxonomiesIndexProps) {
+    return (
+        <SlideoutStackProvider>
+            <TaxonomyTermsWorkspace {...props} />
+            <SlideoutStackHost rootLabel={props.taxonomy.title} />
+        </SlideoutStackProvider>
+    );
+}
+
+function TaxonomyTermsWorkspace({
     taxonomy,
     terms,
     filters,
     totalInTaxonomy,
+    collectionOptions,
 }: TaxonomiesIndexProps) {
     const page = usePage<SharedPageProps>();
     const cpPrefix = page.props.brand?.cpPrefix
@@ -103,6 +136,152 @@ export default function TaxonomiesIndex({
     const [slugEdited, setSlugEdited] = React.useState(false);
     const [createError, setCreateError] = React.useState<string | null>(null);
     const [creating, setCreating] = React.useState(false);
+    const [deleteTargets, setDeleteTargets] = React.useState<TermDeleteTarget[]>(NO_TARGETS);
+    const { setOpener: setCreateOpener, onCloseAutoFocus: onCreateCloseAutoFocus } =
+        useReturnFocus();
+    const { setOpener: setDeleteOpener, onCloseAutoFocus: onDeleteCloseAutoFocus } =
+        useReturnFocus();
+    const newButtonRef = React.useRef<HTMLButtonElement | null>(null);
+    const configureButtonRef = React.useRef<HTMLButtonElement | null>(null);
+    /** Set when leaving on purpose, so the unsaved-changes guard stays quiet. */
+    const bypassLeaveGuardRef = React.useRef(false);
+    const deleteFromLayerRef = React.useRef<string | null>(null);
+    const {
+        layers,
+        openCustomSlideout,
+        requestClose,
+        forcePopLayer,
+        hasDirtySlideouts,
+    } = useSlideoutStack();
+
+    const refresh = React.useCallback(() => {
+        router.reload({ only: REFRESH_PROPS });
+    }, []);
+
+    const openCreate = (event: React.MouseEvent<HTMLElement>) => {
+        setCreateOpener(event.currentTarget);
+        setCreateOpen(true);
+    };
+
+    const requestDelete = React.useCallback(
+        (targets: TermDeleteTarget[], opener: HTMLElement | null, layerId?: string) => {
+            setDeleteOpener(opener);
+            deleteFromLayerRef.current = layerId ?? null;
+            setDeleteTargets(targets);
+        },
+        [setDeleteOpener],
+    );
+
+    const openTerm = React.useCallback(
+        (term: TaxonomyTermRow, opener: HTMLElement | null) => {
+            openCustomSlideout({
+                openerElement: opener,
+                title: `Edit ${taxonomy.singularTitle} · ${term.title}`,
+                subtitle: term.sourcePath.replace(/^content\//, ''),
+                parentTitle: taxonomy.title,
+                renderContent: ({ layerId, depth }) => (
+                    <TermSlideoutBody
+                        layerId={layerId}
+                        depth={depth}
+                        jsonUrl={term.editUrl}
+                        taxonomyTitle={taxonomy.title}
+                        onSaved={refresh}
+                        onRequestDelete={(target, id, button) =>
+                            requestDelete([target], button, id)
+                        }
+                    />
+                ),
+            });
+        },
+        [openCustomSlideout, refresh, requestDelete, taxonomy.singularTitle, taxonomy.title],
+    );
+
+    const reopenSettingsRef = React.useRef(false);
+    const openSettings = React.useCallback(() => {
+        openCustomSlideout({
+            title: `Configure taxonomy · ${taxonomy.title}`,
+            subtitle: `taxonomies/${taxonomy.handle}`,
+            hideTrail: true,
+            openerElement: configureButtonRef.current,
+            renderContent: ({ layerId, depth }) => (
+                <TaxonomySettingsBody
+                    layerId={layerId}
+                    depth={depth}
+                    taxonomy={taxonomy}
+                    collectionOptions={collectionOptions}
+                    cpPrefix={cpPrefix}
+                    onSaved={refresh}
+                    onReload={() => {
+                        reopenSettingsRef.current = true;
+                        refresh();
+                    }}
+                    onDeleted={() => {
+                        bypassLeaveGuardRef.current = true;
+                        router.visit(`${cpPrefix}/taxonomies`, {
+                            onFinish: () => {
+                                bypassLeaveGuardRef.current = false;
+                            },
+                        });
+                    }}
+                />
+            ),
+        });
+    }, [collectionOptions, cpPrefix, openCustomSlideout, refresh, taxonomy]);
+
+    // After a settings conflict, reopen the slideout on the version that was just loaded.
+    React.useEffect(() => {
+        if (!reopenSettingsRef.current) return;
+        reopenSettingsRef.current = false;
+        openSettings();
+    }, [openSettings]);
+
+    // Deep links from the Taxonomies index. The parameter is dropped so a reload stays closed.
+    const handledDeepLinkRef = React.useRef(false);
+    React.useEffect(() => {
+        if (handledDeepLinkRef.current) return;
+        handledDeepLinkRef.current = true;
+        const params = new URLSearchParams(window.location.search);
+        const wantsNew = params.get('new') === '1';
+        const wantsSettings = params.get('configure') === '1';
+        if (!wantsNew && !wantsSettings) return;
+        if (wantsNew && taxonomy.canManage) {
+            setCreateOpener(newButtonRef.current);
+            setCreateOpen(true);
+        } else if (wantsSettings && taxonomy.canConfigure) {
+            openSettings();
+        }
+        params.delete('new');
+        params.delete('configure');
+        const rest = params.toString();
+        router.replace({
+            url: `${window.location.pathname}${rest ? `?${rest}` : ''}`,
+            preserveState: true,
+            preserveScroll: true,
+        });
+    }, [openSettings, setCreateOpener, taxonomy.canConfigure, taxonomy.canManage]);
+
+    // Leaving with unsaved slideout changes asks first (`R4.1 §5.4`).
+    const dirtyLayerId = [...layers].reverse().find((layer) => layer.isDirty)?.id;
+    React.useEffect(() => {
+        if (!hasDirtySlideouts) return;
+        const onBeforeUnload = (event: BeforeUnloadEvent) => {
+            if (bypassLeaveGuardRef.current) return;
+            event.preventDefault();
+            event.returnValue = '';
+        };
+        window.addEventListener('beforeunload', onBeforeUnload);
+        const removeListener = router.on('before', (event) => {
+            const { visit } = event.detail;
+            // Prefetches and this page's own partial reloads don't leave the page.
+            if (bypassLeaveGuardRef.current || visit.prefetch || visit.only.length > 0) return;
+            event.preventDefault();
+            requestClose(dirtyLayerId);
+        });
+        return () => {
+            window.removeEventListener('beforeunload', onBeforeUnload);
+            removeListener();
+        };
+    }, [dirtyLayerId, hasDirtySlideouts, requestClose]);
 
     React.useEffect(() => {
         setSearchText(filters.q);
@@ -188,7 +367,7 @@ export default function TaxonomiesIndex({
             setNewTitle('');
             setNewSlug('');
             setSlugEdited(false);
-            router.reload({ only: ['terms', 'filters'] });
+            refresh();
         } catch {
             setCreateError('Network error while creating term.');
         } finally {
@@ -216,7 +395,14 @@ export default function TaxonomiesIndex({
                     const term = row.original;
                     return (
                         <div className="py-1 leading-tight">
-                            <div className="font-medium text-ink">{term.title}</div>
+                            <button
+                                type="button"
+                                aria-label={`${taxonomy.canManage ? 'Edit' : 'View'} ${term.title}`}
+                                onClick={(event) => openTerm(term, event.currentTarget)}
+                                className="cursor-pointer rounded-sm text-left font-medium text-ink decoration-signal-strong underline-offset-[3px] hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-border-focus"
+                            >
+                                {term.title}
+                            </button>
                             <div className="mt-0.5 font-mono text-[11px] text-ink-muted">
                                 {term.slug}
                             </div>
@@ -257,17 +443,20 @@ export default function TaxonomiesIndex({
                     }
                     return (
                         <div className="flex flex-wrap items-center gap-1.5">
-                            {term.usedIn.map((col) => (
-                                <Link
-                                    key={col.handle}
-                                    href={`${cpPrefix}/collections/${col.handle}`}
-                                    onClick={(e) => e.stopPropagation()}
-                                    className="inline-flex items-center gap-1 rounded-sm border border-border bg-subtle px-2 py-0.5 text-xs font-medium text-ink-secondary transition-colors hover:border-border-strong hover:text-ink"
-                                >
-                                    <FileText className="h-3 w-3 text-ink-muted" aria-hidden="true" />
-                                    <span>{col.title}</span>
-                                </Link>
-                            ))}
+                            {term.usedIn.map((col) => {
+                                const Icon = collectionIcon(col.handle);
+                                return (
+                                    <Link
+                                        key={col.handle}
+                                        href={`${cpPrefix}/collections/${col.handle}`}
+                                        onClick={(e) => e.stopPropagation()}
+                                        className="inline-flex items-center gap-1 rounded-sm border border-border bg-subtle px-2 py-0.5 text-xs font-medium text-ink-secondary transition-colors hover:border-border-strong hover:text-ink"
+                                    >
+                                        <Icon className="h-3 w-3 text-ink-muted" aria-hidden="true" />
+                                        <span>{col.title}</span>
+                                    </Link>
+                                );
+                            })}
                         </div>
                     );
                 },
@@ -283,51 +472,27 @@ export default function TaxonomiesIndex({
                             <span className="font-mono text-xs text-ink-muted tabular-nums whitespace-nowrap">
                                 {term.updatedLabel}
                             </span>
-                            <DropdownMenu>
-                                <DropdownMenuTrigger asChild>
-                                    <button
-                                        type="button"
-                                        aria-label={`Actions for ${term.title}`}
-                                        className="inline-flex h-6 w-6 items-center justify-center rounded-sm text-ink-muted transition-colors hover:bg-subtle hover:text-ink cursor-pointer"
-                                    >
-                                        <MoreHorizontal className="h-4 w-4" aria-hidden="true" />
-                                    </button>
-                                </DropdownMenuTrigger>
-                                <DropdownMenuContent align="end" className="w-40">
-                                    {term.usedIn[0] && (
-                                        <DropdownMenuItem
-                                            onSelect={() =>
-                                                router.visit(
-                                                    `${cpPrefix}/collections/${term.usedIn[0].handle}?q=${encodeURIComponent(term.slug)}`,
-                                                )
-                                            }
-                                        >
-                                            View entries
-                                        </DropdownMenuItem>
-                                    )}
-                                    <DropdownMenuItem
-                                        onSelect={() => {
-                                            void navigator.clipboard?.writeText(term.slug);
-                                            toast('Copied slug to clipboard');
-                                        }}
-                                    >
-                                        Copy slug
-                                    </DropdownMenuItem>
-                                </DropdownMenuContent>
-                            </DropdownMenu>
+                            <TermRowMenu
+                                term={term}
+                                cpPrefix={cpPrefix}
+                                canManage={taxonomy.canManage}
+                                onEdit={(trigger) => openTerm(term, trigger)}
+                                onDelete={(trigger) => requestDelete([term], trigger)}
+                            />
                         </div>
                     );
                 },
             },
         ],
-        [cpPrefix],
+        [cpPrefix, openTerm, requestDelete, taxonomy.canManage],
     );
 
     return (
         <StudioLayout
             activeSection="taxonomies"
+            activeTaxonomyHandle={taxonomy.handle}
             breadcrumbs={[
-                { label: 'Taxonomies', href: taxonomy.indexUrl },
+                { label: 'Taxonomies', href: `${cpPrefix}/taxonomies` },
                 { label: taxonomy.title },
             ]}
             contentClassName="px-4 pb-24 pt-5 lg:px-8 lg:pb-24 lg:pt-7"
@@ -350,28 +515,42 @@ export default function TaxonomiesIndex({
                             </span>
                         </div>
                         <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-ink-muted">
-                            {taxonomy.route && (
-                                <span className="inline-flex items-center gap-1.5 rounded-sm border border-border bg-subtle px-2 py-0.5 font-mono text-xs text-ink-secondary">
-                                    <Link2 className="h-3 w-3 text-ink-muted" aria-hidden="true" />
-                                    {taxonomy.route}
-                                </span>
-                            )}
+                            <span
+                                title={taxonomy.route ? undefined : 'Default route'}
+                                className={cn(
+                                    'inline-flex items-center gap-1.5 rounded-sm border px-2 py-0.5 font-mono text-xs',
+                                    taxonomy.route
+                                        ? 'border-border bg-subtle text-ink-secondary'
+                                        : 'border-transparent text-ink-muted',
+                                )}
+                            >
+                                <Link2 className="h-3 w-3 text-ink-muted" aria-hidden="true" />
+                                {taxonomy.route ?? defaultTaxonomyRoute(taxonomy.handle)}
+                            </span>
                             <span>· {taxonomy.usedBySummary}</span>
                         </div>
                     </div>
 
                     <div className="flex items-center gap-2 pt-2">
-                        <Button asChild variant="outline" size="default" className="gap-1.5">
-                            <Link href={`${cpPrefix}/blueprints`}>
+                        {taxonomy.canConfigure && (
+                            <Button
+                                type="button"
+                                variant="outline"
+                                size="default"
+                                ref={configureButtonRef}
+                                onClick={openSettings}
+                                className="gap-1.5"
+                            >
                                 <SlidersHorizontal className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
                                 <span>Configure</span>
-                            </Link>
-                        </Button>
+                            </Button>
+                        )}
                         {taxonomy.canManage && (
                             <Button
                                 type="button"
                                 size="default"
-                                onClick={() => setCreateOpen(true)}
+                                ref={newButtonRef}
+                                onClick={openCreate}
                                 className="gap-1.5"
                             >
                                 <Plus className="h-4 w-4" strokeWidth={2} aria-hidden="true" />
@@ -399,7 +578,7 @@ export default function TaxonomiesIndex({
                         {taxonomy.canManage && (
                             <Button
                                 type="button"
-                                onClick={() => setCreateOpen(true)}
+                                onClick={openCreate}
                                 className="mt-5 gap-1.5"
                             >
                                 <Plus className="h-4 w-4" strokeWidth={2} aria-hidden="true" />
@@ -565,7 +744,7 @@ export default function TaxonomiesIndex({
                             data={terms.items}
                             columns={columns}
                             getRowId={(row) => row.id}
-                            selectable
+                            selectable={taxonomy.canManage}
                             rowSelection={rowSelection}
                             onRowSelectionChange={setRowSelection}
                             sortableColumnIds={['title', 'entries', 'updated_at']}
@@ -606,21 +785,47 @@ export default function TaxonomiesIndex({
                                     </Button>
                                 </div>
                             }
+                            renderBulkActions={(selectedTerms) => (
+                                <button
+                                    type="button"
+                                    onClick={(event) =>
+                                        requestDelete(selectedTerms, event.currentTarget)
+                                    }
+                                    className="inline-flex h-7 items-center gap-1.5 rounded-sm px-2 text-xs font-medium text-floating-bar-danger transition-colors hover:bg-danger/15 cursor-pointer"
+                                >
+                                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                    <span>Delete</span>
+                                </button>
+                            )}
                             renderMobileRow={(term) => (
                                 <div className="px-4 py-3.5">
                                     <div className="flex items-start justify-between gap-2">
                                         <div>
-                                            <div className="text-[15px] font-medium text-ink">
+                                            <button
+                                                type="button"
+                                                aria-label={`${taxonomy.canManage ? 'Edit' : 'View'} ${term.title}`}
+                                                onClick={(event) => openTerm(term, event.currentTarget)}
+                                                className="cursor-pointer text-left text-[15px] font-medium text-ink"
+                                            >
                                                 {term.title}
-                                            </div>
+                                            </button>
                                             <div className="mt-0.5 font-mono text-xs text-ink-muted">
                                                 {term.slug}
                                             </div>
                                         </div>
-                                        <span className="text-xs font-medium text-ink-secondary tabular-nums">
-                                            {term.entryCount}{' '}
-                                            {term.entryCount === 1 ? 'entry' : 'entries'}
-                                        </span>
+                                        <div className="flex shrink-0 items-center gap-1.5">
+                                            <span className="text-xs font-medium text-ink-secondary tabular-nums">
+                                                {term.entryCount}{' '}
+                                                {term.entryCount === 1 ? 'entry' : 'entries'}
+                                            </span>
+                                            <TermRowMenu
+                                                term={term}
+                                                cpPrefix={cpPrefix}
+                                                canManage={taxonomy.canManage}
+                                                onEdit={(trigger) => openTerm(term, trigger)}
+                                                onDelete={(trigger) => requestDelete([term], trigger)}
+                                            />
+                                        </div>
                                     </div>
                                     <div className="mt-2 flex items-center justify-between gap-2">
                                         <div className="flex flex-wrap gap-1.5">
@@ -652,7 +857,10 @@ export default function TaxonomiesIndex({
 
             {/* Create Term Dialog */}
             <Dialog open={createOpen} onOpenChange={setCreateOpen}>
-                <DialogContent className="max-w-[480px]">
+                <DialogContent
+                    className="max-w-[480px]"
+                    onCloseAutoFocus={onCreateCloseAutoFocus}
+                >
                     <DialogHeader>
                         <DialogTitle>New {taxonomy.singularTitle}</DialogTitle>
                         <DialogDescription>
@@ -716,6 +924,101 @@ export default function TaxonomiesIndex({
                     </form>
                 </DialogContent>
             </Dialog>
+
+            <DeleteTermsDialog
+                targets={deleteTargets}
+                bulkUrl={taxonomy.bulkUrl}
+                site={filters.site}
+                onClose={() => setDeleteTargets(NO_TARGETS)}
+                onCloseAutoFocus={onDeleteCloseAutoFocus}
+                onDeleted={() => {
+                    // The opener's row is about to disappear.
+                    setDeleteOpener(newButtonRef.current);
+                    setDeleteTargets(NO_TARGETS);
+                    setRowSelection({});
+                    if (deleteFromLayerRef.current) forcePopLayer(deleteFromLayerRef.current);
+                    refresh();
+                }}
+            />
         </StudioLayout>
+    );
+}
+
+function TermRowMenu({
+    term,
+    cpPrefix,
+    canManage,
+    onEdit,
+    onDelete,
+}: {
+    term: TaxonomyTermRow;
+    cpPrefix: string;
+    canManage: boolean;
+    /** Called with the menu button, which outlives the menu item. */
+    onEdit: (trigger: HTMLElement | null) => void;
+    onDelete: (trigger: HTMLElement | null) => void;
+}) {
+    const single = term.usedIn.length === 1;
+    const triggerRef = React.useRef<HTMLButtonElement | null>(null);
+    return (
+        <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+                <button
+                    ref={triggerRef}
+                    type="button"
+                    aria-label={`Actions for ${term.title}`}
+                    className="inline-flex h-6 w-6 items-center justify-center rounded-sm text-ink-muted transition-colors hover:bg-subtle hover:text-ink data-[state=open]:bg-subtle data-[state=open]:text-ink cursor-pointer"
+                >
+                    <MoreHorizontal className="h-4 w-4" aria-hidden="true" />
+                </button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="min-w-48">
+                <DropdownMenuItem onSelect={() => onEdit(triggerRef.current)} className="gap-2.5">
+                    <Pencil className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
+                    {canManage ? 'Edit' : 'View'}
+                </DropdownMenuItem>
+                {/* A collection table lists one collection, so a term used in several gets a link to each. */}
+                {term.usedIn.map((col) => (
+                    <DropdownMenuItem
+                        key={col.handle}
+                        className="gap-2.5"
+                        onSelect={() =>
+                            router.visit(
+                                `${cpPrefix}/collections/${col.handle}?q=${encodeURIComponent(term.slug)}`,
+                            )
+                        }
+                    >
+                        <List className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
+                        <span>{single ? 'View entries' : `View entries in ${col.title}`}</span>
+                        <span className="ml-auto pl-3 text-xs text-ink-muted tabular-nums">
+                            {col.count}
+                        </span>
+                    </DropdownMenuItem>
+                ))}
+                <DropdownMenuItem
+                    className="gap-2.5"
+                    onSelect={() => {
+                        void navigator.clipboard?.writeText(term.slug);
+                        toast('Copied slug to clipboard');
+                    }}
+                >
+                    <Copy className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
+                    Copy slug
+                </DropdownMenuItem>
+                {canManage && (
+                    <>
+                        <DropdownMenuSeparator />
+                        <DropdownMenuItem
+                            onSelect={() => onDelete(triggerRef.current)}
+                            destructive
+                            className="gap-2.5"
+                        >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            Delete
+                        </DropdownMenuItem>
+                    </>
+                )}
+            </DropdownMenuContent>
+        </DropdownMenu>
     );
 }

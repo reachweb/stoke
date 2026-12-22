@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getErrorMessageAtPath } from '@/components/fields/BlueprintForm';
 import { TermsRelationField } from '@/components/fields/TermsRelationField';
@@ -1703,6 +1703,14 @@ describe('Slice 5 Review Fixes — CSRF Hardening, LivePreview, Precognition Rac
                         indexUrl: '/admin/taxonomies/tags',
                         createTermUrl: '/admin/api/taxonomies/tags/terms',
                         canManage: true,
+                        canConfigure: true,
+                        updateUrl: '/admin/taxonomies/tags',
+                        bulkUrl: '/admin/taxonomies/tags/bulk',
+                        blueprintUrl: null,
+                        etag: null,
+                        linkedCollections: ['articles'],
+                        deletable: false,
+                        deleteBlockers: { entryCount: 2, fields: [], globals: [] },
                     }}
                     terms={{
                         items: [
@@ -1717,6 +1725,7 @@ describe('Slice 5 Review Fixes — CSRF Hardening, LivePreview, Precognition Rac
                                 updatedLabel: 'just now',
                                 updatedRelative: 'just now',
                                 sourcePath: 'content/taxonomies/tags/rust.yaml',
+                                editUrl: '/admin/taxonomies/tags/terms/rust?site=default',
                             },
                         ],
                         total: 1,
@@ -1737,13 +1746,15 @@ describe('Slice 5 Review Fixes — CSRF Hardening, LivePreview, Precognition Rac
                         perPage: 25,
                     }}
                     totalInTaxonomy={1}
+                    collectionOptions={[{ handle: 'articles', title: 'Articles' }]}
                 />
             </TooltipProvider>,
         );
-        expect(screen.getByRole('link', { name: /configure/i })).toHaveAttribute(
-            'href',
-            '/admin/blueprints',
-        );
+        expect(
+            within(screen.getByRole('navigation', { name: 'Breadcrumb' })).getByRole('link', {
+                name: 'Taxonomies',
+            }),
+        ).toHaveAttribute('href', '/admin/taxonomies');
         expect(screen.getByRole('link', { name: 'Articles' })).toHaveAttribute(
             'href',
             '/admin/collections/articles',

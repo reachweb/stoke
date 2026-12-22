@@ -50,10 +50,10 @@ stoke token:create \
 
 | Scope | Grants |
 | :--- | :--- |
-| `mcp:read` | All 6 introspection tools, all 3 verification tools, and all 6 `stoke://` resources |
-| `mcp:schema` | `create_collection`, `create_blueprint`, `scaffold_template` |
-| `mcp:write` | `upsert_entry`, `delete_entry`, `upsert_global`, `upsert_navigation` |
-| `mcp:publish` | Publishing entries directly to `status: published`, deleting published entries, and updating live globals or navigations when `draft_only_policy` is on |
+| `mcp:read` | All 6 introspection tools, `query_terms`, `get_term`, all 3 verification tools, and all 6 `stoke://` resources |
+| `mcp:schema` | `create_collection`, `create_taxonomy`, `delete_taxonomy`, `create_blueprint`, `scaffold_template` |
+| `mcp:write` | `upsert_entry`, `delete_entry`, `upsert_term`, `delete_term`, `upsert_global`, `upsert_navigation` |
+| `mcp:publish` | Publishing entries directly to `status: published`, changing or deleting published entries, and changes that are live at once: globals, navigations, terms, and deleting a taxonomy |
 
 Wildcard `mcp:*` or `*` can be granted for trusted automation tokens.
 
@@ -61,13 +61,14 @@ Wildcard `mcp:*` or `*` can be granted for trusted automation tokens.
 
 Turn on draft-only mode globally (`mcp.draft_only_policy: true` in `config/stoke.yaml`, `STOKE_MCP_DRAFT_ONLY=true`, or the switch in `/cp/settings/tokens`), per token (`--draft-only`), or per session (`stoke mcp --draft-only`):
 
-- `upsert_entry` calls with `status: "published"` downgrade to `in_review` (or draft), return `"policy_downgraded_to_draft": true`, and create an `editorial_reviews` record.
-- `delete_entry` rejects deleting published entries (`DRAFT_POLICY_ENFORCED`), and `upsert_global`/`upsert_navigation` require `mcp:publish` because both go live right away.
+- `upsert_entry` calls with `status: "published"` downgrade to `in_review`, return `"policy_downgraded_to_draft": true`, and create an `editorial_reviews` record.
+- `delete_entry` rejects deleting published entries (`DRAFT_POLICY_ENFORCED`).
+- `upsert_global`, `upsert_navigation`, `upsert_term`, `delete_term` and `delete_taxonomy` require `mcp:publish` because they change the live site right away.
 - Editors review agent drafts in `/cp/ai-inbox` (marked with Stoke's AI Violet badge), read field-level diffs, and choose **Approve & Publish**, **Open in Editor**, or **Reject & Discard**.
 
 ## 4. Tool and resource catalog
 
-### 16 MCP tools
+### 22 MCP tools
 
 Every tool declares all 4 MCP `ToolAnnotations` booleans (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`).
 
@@ -83,8 +84,14 @@ Every tool declares all 4 MCP `ToolAnnotations` booleans (`readOnlyHint`, `destr
 | `create_blueprint` | `mcp:schema` | `F / F / F / F` | Write a validated Blueprint, Fieldset (`fieldsets`), or Block (`blocks`) and return its JSON Schema |
 | `upsert_entry` | `mcp:write` (+ `mcp:publish` for live) | `F / F / T / F` | Validate and atomically write a Markdown entry (supports `expected_etag` locking and Markdown-to-Aesop coercion) |
 | `delete_entry` | `mcp:write` (+ `mcp:publish` if live) | `F / T / F / F` | Delete an entry with `backlinks` guard (`BROKEN_REFERENCE` unless `force: true`) |
-| `upsert_global` | `mcp:write` (+ `mcp:publish` if draft-only) | `F / F / T / F` | Validate and update a global set (`content/globals/*.yaml`) |
-| `upsert_navigation` | `mcp:write` (+ `mcp:publish` if draft-only) | `F / F / T / F` | Validate entry references and URLs and update a navigation tree |
+| `upsert_global` | `mcp:write` + `mcp:publish` | `F / F / T / F` | Validate and update a global set (`content/globals/*.yaml`) |
+| `upsert_navigation` | `mcp:write` + `mcp:publish` | `F / F / T / F` | Validate entry references and URLs and update a navigation tree |
+| `query_terms` | `mcp:read` | `T / F / T / F` | List and search a taxonomy's terms on one site, with the number of entries using each |
+| `get_term` | `mcp:read` | `T / F / T / F` | Read a term's raw data, public URI, BLAKE3 `etag`, and `backlinks` (IDs of entries using it) |
+| `create_taxonomy` | `mcp:schema` | `F / F / T / F` | Create or update `taxonomy.yaml` and link collections, adding a `terms` field to their Blueprints when needed. When updating, omitted fields keep their value |
+| `delete_taxonomy` | `mcp:schema` + `mcp:publish` | `F / T / F / F` | Delete a taxonomy and its terms (`BROKEN_REFERENCE` while anything uses its terms or a Blueprint field targets it) |
+| `upsert_term` | `mcp:write` + `mcp:publish` | `F / F / T / F` | Validate and create or update a term (supports `expected_etag` and partial updates; the slug is locked while anything uses the term) |
+| `delete_term` | `mcp:write` + `mcp:publish` | `F / T / F / F` | Delete a term (`BROKEN_REFERENCE` while entries use it unless `force: true`; add `remove_links: true` to take it out of them too). A term used by a global, another term or a field default is never deleted |
 | `scaffold_template` | `mcp:schema` | `F / F / F / F` | Compile-check and write a MiniJinja template under `templates/`, returning `referenced_fields` and `missing_partials` |
 | `validate_project` | `mcp:read` | `T / F / T / F` | Run `ProjectValidator` (`scope`: `"all"`, `"blueprints"`, `"content"`, `"templates"`) |
 | `render_route_preview` | `mcp:read` | `T / F / T / F` | Render a route URI in memory (including drafts) and return HTML, `<title>`, meta description, and microsecond timing |

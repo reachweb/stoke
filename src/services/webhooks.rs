@@ -949,6 +949,46 @@ pub fn map_store_event_to_webhook(
                 "generation": generation,
             }),
         ),
+        StoreEvent::TaxonomySaved { handle, generation } => (
+            "taxonomy.saved".to_owned(),
+            json!({
+                "taxonomy": handle,
+                "generation": generation,
+            }),
+        ),
+        StoreEvent::TaxonomyDeleted { handle, generation } => (
+            "taxonomy.deleted".to_owned(),
+            json!({
+                "taxonomy": handle,
+                "generation": generation,
+            }),
+        ),
+        StoreEvent::TermSaved {
+            taxonomy,
+            term_id,
+            site,
+            generation,
+        } => (
+            "term.saved".to_owned(),
+            json!({
+                "taxonomy": taxonomy,
+                "term_id": term_id,
+                "site": site,
+                "generation": generation,
+            }),
+        ),
+        StoreEvent::TermsDeleted {
+            taxonomy,
+            term_ids,
+            generation,
+        } => (
+            "term.deleted".to_owned(),
+            json!({
+                "taxonomy": taxonomy,
+                "term_ids": term_ids,
+                "generation": generation,
+            }),
+        ),
         StoreEvent::GraphReloaded { generation } => (
             "graph.reloaded".to_owned(),
             json!({

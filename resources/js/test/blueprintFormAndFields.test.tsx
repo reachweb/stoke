@@ -805,6 +805,14 @@ describe('T4.5 Entries/Index & Taxonomies/Index — DataTable, bulk actions, del
             indexUrl: '/cp/taxonomies/tags',
             createTermUrl: '/cp/api/taxonomies/tags/terms',
             canManage: true,
+            canConfigure: true,
+            updateUrl: '/cp/taxonomies/tags',
+            bulkUrl: '/cp/taxonomies/tags/bulk',
+            blueprintUrl: null,
+            etag: null,
+            linkedCollections: ['articles'],
+            deletable: false,
+            deleteBlockers: { entryCount: 2, fields: [], globals: [] },
         };
         const terms: TaxonomyTermRow[] = [
             {
@@ -819,6 +827,7 @@ describe('T4.5 Entries/Index & Taxonomies/Index — DataTable, bulk actions, del
                 updatedLabel: 'Today, 10:00',
                 updatedRelative: '12m ago',
                 sourcePath: 'content/taxonomies/tags/rust.yaml',
+                editUrl: '/cp/taxonomies/tags/terms/rust?site=default',
             },
             {
                 id: 'draft-tag',
@@ -832,6 +841,7 @@ describe('T4.5 Entries/Index & Taxonomies/Index — DataTable, bulk actions, del
                 updatedLabel: 'Dec 10, 10:00',
                 updatedRelative: '8d ago',
                 sourcePath: 'content/taxonomies/tags/draft-tag.yaml',
+                editUrl: '/cp/taxonomies/tags/terms/draft-tag?site=default',
             },
         ];
 
@@ -859,6 +869,7 @@ describe('T4.5 Entries/Index & Taxonomies/Index — DataTable, bulk actions, del
                         perPage: 25,
                     }}
                     totalInTaxonomy={2}
+                    collectionOptions={taxonomy.collections}
                 />
             </TooltipProvider>,
         );

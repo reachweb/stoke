@@ -1,7 +1,14 @@
 //! Thread-safe `ContentStore` (`ArcSwap<ContentGraph>` + serialized atomic writers +
 //! broadcast `StoreEvent`s + `EchoSuppressionRing`).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+mod taxonomies;
+
+pub use taxonomies::{
+    CreateTermInput, DeleteTermsInput, DeletedTerms, SaveTaxonomyInput, SavedTaxonomy, SavedTerm,
+    UpdateTermInput,
+};
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
@@ -32,7 +39,7 @@ use crate::schema::{
     coerce_data_for_blueprint,
 };
 use crate::store::graph::{
-    ContentGraph, field_map_to_json_map, posix_path, substitute_entry_route,
+    ContentGraph, GlobalTermRef, field_map_to_json_map, posix_path, substitute_entry_route,
 };
 use crate::validation::{
     DiagnosticCategory, DiagnosticSeverity, ValidationContext, ValidationDiagnostic,
@@ -142,6 +149,61 @@ pub enum StoreError {
         id: String,
     },
 
+    /// Resource can't be deleted while other content still uses it.
+    #[error("{kind} '{id}' is still in use")]
+    InUse {
+        /// Resource kind (`"taxonomy"`, `"term"`).
+        kind: &'static str,
+        /// Resource identifier.
+        id: String,
+    },
+
+    /// The caller may not change a collection the operation has to edit.
+    #[error("collection '{collection}' can't be edited by this caller")]
+    CollectionNotEditable {
+        /// Collection whose links or Blueprint would change.
+        collection: String,
+    },
+
+    /// Global sets, other terms, or field defaults still use the terms. Only editing those helps.
+    #[error("terms are still used by '{}'", globals.first().map_or("", |g| g.title.as_str()))]
+    UsedByGlobals {
+        /// Everything other than an entry that uses one of the terms.
+        globals: Vec<GlobalTermRef>,
+    },
+
+    /// More entries use the terms than the caller confirmed.
+    #[error("more entries use these terms than expected")]
+    UsageChanged {
+        /// Current entry count per selected term slug.
+        usage: BTreeMap<String, usize>,
+    },
+
+    /// A localized entry inherits the term, so it has to be taken out of the origin entry.
+    #[error("entry '{entry_id}' inherits the term from entry '{origin_id}'")]
+    TermInherited {
+        /// Entry that uses the term without storing it.
+        entry_id: String,
+        /// Entry that stores the reference.
+        origin_id: String,
+    },
+
+    /// The caller may not edit an entry that uses the terms being deleted.
+    #[error("entry '{entry_id}' uses these terms and can't be edited by this caller")]
+    EntryNotEditable {
+        /// Entry the caller's check refused.
+        entry_id: String,
+    },
+
+    /// An entry would be invalid without the term references `remove_links` has to take out.
+    #[error("entry '{entry_id}' can't be saved without the deleted terms")]
+    LinksNotRemovable {
+        /// Entry that would become invalid.
+        entry_id: String,
+        /// Problems the entry doesn't have today.
+        diagnostics: Vec<ValidationDiagnostic>,
+    },
+
     /// Caller supplied malformed or semantically invalid mutation input.
     #[error("invalid input: {message}")]
     InvalidInput {
@@ -215,6 +277,40 @@ pub enum StoreEvent {
         collection: String,
         /// Site handle.
         site: String,
+        /// New graph snapshot generation.
+        generation: u64,
+    },
+    /// A taxonomy was created or its settings, collection links, or added Blueprint fields changed.
+    TaxonomySaved {
+        /// Taxonomy handle.
+        handle: String,
+        /// New graph snapshot generation.
+        generation: u64,
+    },
+    /// A taxonomy and its terms were deleted.
+    TaxonomyDeleted {
+        /// Deleted taxonomy handle.
+        handle: String,
+        /// New graph snapshot generation.
+        generation: u64,
+    },
+    /// A taxonomy term was created or updated.
+    TermSaved {
+        /// Owning taxonomy handle.
+        taxonomy: String,
+        /// Term ID.
+        term_id: String,
+        /// Site handle.
+        site: String,
+        /// New graph snapshot generation.
+        generation: u64,
+    },
+    /// One or more terms of a taxonomy were deleted.
+    TermsDeleted {
+        /// Owning taxonomy handle.
+        taxonomy: String,
+        /// Deleted term IDs.
+        term_ids: Vec<String>,
         /// New graph snapshot generation.
         generation: u64,
     },
@@ -554,6 +650,11 @@ impl ContentStore {
     }
 
     fn publish_graph_and_emit(&self, next: ContentGraph, event: StoreEvent) {
+        self.publish_graph_and_emit_all(next, vec![event]);
+    }
+
+    /// Publishes one graph snapshot and every event that describes how it changed.
+    fn publish_graph_and_emit_all(&self, next: ContentGraph, events: Vec<StoreEvent>) {
         let next_arc = Arc::new(next);
         self.graph.store(Arc::clone(&next_arc));
         let hooks: Vec<StoreEventHook> = self
@@ -561,10 +662,12 @@ impl ContentStore {
             .read()
             .map(|guard| guard.clone())
             .unwrap_or_default();
-        for hook in hooks {
-            hook(&event, next_arc.as_ref());
+        for event in events {
+            for hook in &hooks {
+                hook(&event, next_arc.as_ref());
+            }
+            let _ = self.events.send(event);
         }
-        let _ = self.events.send(event);
     }
 
     /// Records a self-initiated write in the echo-suppression ring.

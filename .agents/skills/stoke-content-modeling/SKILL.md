@@ -27,7 +27,7 @@ Supported tokens in `collection.yaml` `route:`:
 - `{year}`, `{month}`, `{day}` — formatted from `published_at` (`%Y`, `%m`, `%d`)
 - `{collection}`, `{site}`, `{id}` — entry metadata
 
-Supported tokens in `taxonomy.yaml` `route:`: `{slug}`, `{taxonomy}`, `{site}`, `{id}`.
+Supported tokens in `taxonomy.yaml` `route:`: `{slug}`, `{taxonomy}`, `{site}`, `{id}`. Without a `route:`, terms are still served, at `/<handle>/<slug>`.
 
 ### Collection Config (`content/collections/articles/collection.yaml`)
 
@@ -115,14 +115,15 @@ seo_noindex: false
 
 1. **Discover topology first:** Call `get_site_map` to see existing collections, routes, taxonomies, globals, and navigations.
 2. **Create collections:** Call `create_collection` (`mcp:schema`) — creates `collection.yaml`, optional tree file, and default blueprint if absent.
-3. **Query & inspect:** Call `query_entries` (supports FTS5 `search`, `where` filters, `status`, `sort_by`, `limit`/`offset`) and `get_entry` (returns raw `data`, `body_markdown`, `etag`, and `backlinks`).
-4. **Author safely with `upsert_entry` (`mcp:write`):**
+3. **Create taxonomies and terms:** Call `create_taxonomy` (`mcp:schema`) with the `collections` that use it: it links each one and adds a `terms` field to its default Blueprint when none accepts the taxonomy. Then add terms with `upsert_term` (`mcp:write` + `mcp:publish`, because terms have no draft state) before entries reference their slugs. `query_terms` and `get_term` list existing terms and the entries using them; reuse those before adding near-duplicates.
+4. **Query & inspect:** Call `query_entries` (supports FTS5 `search`, `where` filters, `status`, `sort_by`, `limit`/`offset`) and `get_entry` (returns raw `data`, `body_markdown`, `etag`, and `backlinks`).
+5. **Author safely with `upsert_entry` (`mcp:write`):**
    - Pass `expected_etag` when updating existing entries to prevent lost updates (`CONFLICT_ETAG_MISMATCH`).
    - Convenience Markdown strings passed to `aesop` fields automatically convert into valid `Vec<AesopNode>` ProseMirror JSON.
    - If `draft_only_policy` is enabled or `mcp:publish` is missing, `status: "published"` automatically downgrades to `in_review` with `policy_downgraded_to_draft: true` and records an `editorial_reviews` row.
-5. **Update singletons & menus:** Use `upsert_global` and `upsert_navigation` (validates every `entry_id` and rejects unsafe `javascript:`/`data:` URLs; requires `mcp:publish` when draft-only policy is active because globals/navs render live).
-6. **Delete with backlink protection:** `delete_entry` blocks deletion with `BROKEN_REFERENCE` if other entries or navigation trees reference the target entry unless `force: true` is passed, and blocks deleting published entries under draft-only policy.
-7. **Always verify:** Finish mutations with `validate_project` and `check_broken_links`.
+6. **Update singletons & menus:** Use `upsert_global` and `upsert_navigation` (validates every `entry_id` and rejects unsafe `javascript:`/`data:` URLs; always requires `mcp:publish`, and is refused under draft-only policy, because globals/navs render live).
+7. **Delete with backlink protection:** `delete_entry` blocks deletion with `BROKEN_REFERENCE` if other entries or navigation trees reference the target entry unless `force: true` is passed, and blocks deleting published entries under draft-only policy. `delete_term` works the same way, and `force: true` with `remove_links: true` also takes the term out of the entries that use it. Neither covers globals, other terms or field defaults, listed as `other_uses` by `get_term`: take the term out of those first. `delete_taxonomy` is refused while anything uses its terms or a Blueprint field targets it.
+8. **Always verify:** Finish mutations with `validate_project` and `check_broken_links`.
 
 ## Anti-Patterns
 
