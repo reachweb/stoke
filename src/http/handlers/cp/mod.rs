@@ -4,6 +4,7 @@ pub mod ai_inbox;
 pub mod assets;
 pub mod auth;
 pub mod blueprints;
+pub mod collections;
 pub mod dashboard;
 pub mod entries;
 pub mod git;

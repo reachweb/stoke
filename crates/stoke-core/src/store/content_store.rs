@@ -1384,10 +1384,50 @@ impl ContentStore {
         config: CollectionConfig,
         expected_etag: Option<&str>,
     ) -> Result<Arc<CollectionConfig>, StoreError> {
+        self.save_collection_inner(config, expected_etag, false)
+            .await
+    }
+
+    /// Validates, serializes deterministically, and atomically creates a new `collection.yaml`,
+    /// failing with [`StoreError::AlreadyExists`] under `write_lock` if the collection already
+    /// exists in the graph or on disk.
+    pub async fn create_collection(
+        &self,
+        config: CollectionConfig,
+    ) -> Result<Arc<CollectionConfig>, StoreError> {
+        self.save_collection_inner(config, None, true).await
+    }
+
+    async fn save_collection_inner(
+        &self,
+        config: CollectionConfig,
+        expected_etag: Option<&str>,
+        create_only: bool,
+    ) -> Result<Arc<CollectionConfig>, StoreError> {
         let _guard = self.write_lock.lock().await;
         let current = self.graph.load_full();
 
         validate_snake_handle_input("collection", &config.handle)?;
+
+        let rel_path = format!("content/collections/{}/collection.yaml", config.handle);
+        let safe_path = SafePath::resolve(&self.root, &rel_path)?;
+
+        if create_only {
+            let exists_on_disk = tokio::fs::try_exists(safe_path.as_path())
+                .await
+                .map_err(|source| StoreError::Io {
+                    path: safe_path.as_path().to_path_buf(),
+                    source,
+                })?;
+            if current.collections.contains_key(&config.handle) || exists_on_disk {
+                return Err(StoreError::AlreadyExists {
+                    kind: "collection",
+                    id: config.handle,
+                });
+            }
+        } else {
+            verify_file_etag(safe_path.as_path(), expected_etag).await?;
+        }
 
         let mut yaml =
             serde_saphyr::to_string_with_options(&config, frontmatter_serializer_options())?;
@@ -1396,10 +1436,6 @@ impl ContentStore {
         }
         // Round-trip validate all CollectionConfig constraints (title, taxonomies, sites, etc.).
         let _ = CollectionConfig::from_yaml_str(&yaml)?;
-
-        let rel_path = format!("content/collections/{}/collection.yaml", config.handle);
-        let safe_path = SafePath::resolve(&self.root, &rel_path)?;
-        verify_file_etag(safe_path.as_path(), expected_etag).await?;
 
         let _content_hash = self.atomic_write_with_echo(&safe_path, yaml).await?;
 

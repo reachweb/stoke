@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use app::compat::inertia::render_cp;
 use app::http::handlers::cp::shared::{STOKE_FAVICON_SVG, serve_favicon};
-use app::http::middleware::inertia::HandleInertiaRequests;
+use app::http::middleware::inertia::{CpEncryptHistory, HandleInertiaRequests};
 use app::state::AppState;
 use laravel::Application;
 use laravel::http::{Middleware, Next, Request, Response};
@@ -99,6 +99,7 @@ fn cp_smoke_app() -> Application {
                     route.get("/favicon.svg", serve_favicon);
                     route
                         .middleware(inertia::middleware(HandleInertiaRequests))
+                        .middleware(CpEncryptHistory)
                         .group(|route| {
                             route.get("/", async || -> Page {
                                 render_cp(
@@ -144,6 +145,7 @@ fn custom_brand_cp_app() -> Application {
                 route
                     .prefix("/studio")
                     .middleware(inertia::middleware(HandleInertiaRequests))
+                    .middleware(CpEncryptHistory)
                     .group(|route| {
                         route.get("/", async || -> Page {
                             render_cp(

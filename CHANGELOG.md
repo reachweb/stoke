@@ -8,6 +8,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- **Control Panel Collections Index, Create Collection Dialog, and Rail Submenu:**
+  - Added `GET /cp/collections` (`Collections/Index`) listing all RBAC-visible collections with search, `All | Dated | Structured | Unrouted` mode filtering, entry counts, route patterns, blueprint handles, quick `+ New` / `Tree` / `Configure` actions, and a dedicated empty state when a site has zero collections.
+  - Added `POST /cp/collections` (`ValidatedCreateCollection`, Precognition-enabled) and the **Create collection** dialog with auto-slugified handle/route defaults, `Dated entries` and `Structured page tree` switches, starter blueprint/tree scaffolding, and audit logging (`cp.collections.create`).
+  - Upgraded the Studio Rail `Collections` navigation item (`StudioLayout`) with an expandable submenu (with neutral parent / active child highlight and `localStorage`-persisted disclosure state), a collapsed-rail `Popover` flyout (`All collections` + collections list), and 44px mobile drawer rows; wired `G then C` and entry breadcrumbs to `/cp/collections`.
+
+### Fixed
+
+- **Control Panel Inertia History Encryption on Plain-HTTP Non-Loopback Hosts:**
+  - Replaced unconditional `encrypt_history(true)` in `HandleInertiaRequests` with per-request `CpEncryptHistory` (`supports_browser_crypto`), enabling Inertia v3 browser history encryption only on W3C Secure Contexts (`https://` honoring `X-Forwarded-Proto` behind `STOKE_TRUSTED_PROXIES`, plus loopback `localhost`, `127.0.0.0/8`, and `[::1]`). Prevents `@inertiajs/core` v3 from deadlocking its history queue (freezing `/cp/setup` and other CP form submits) on plain-HTTP `.test` (Laravel Herd) and LAN origins where `window.crypto.subtle` is unavailable.
+  - Documented `STOKE_TRUSTED_PROXIES=127.0.0.1` alongside `herd secure` and Caddy/Nginx reverse-proxy configs in `docs/QUICKSTART.md`, `docs/DEPLOYMENT.md`, and `docs/LARAVEL_RUST_COMPAT.md`.
+
 ---
 
 ## [0.2.1] — 2026-12-21

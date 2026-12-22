@@ -35,8 +35,9 @@ Stoke depends on `laravel-rust = "0.4.0"` with these Cargo features enabled in r
 5. **Auth guard signature & remember-me cookies:**
    - `RequestGuard::user(&self, request: &mut Request)` takes `&mut Request`.
    - Remember-me cookies validate an `expires` timestamp (`v0.4.0`), so pre-`0.4` remember-me cookies expire on the next session refresh.
-6. **Inertia reserved prop & testing notes:**
+6. **Inertia reserved prop, history encryption & testing notes:**
    - Never name a shared or page prop `head` (or `head.*`); `laravel::inertia` reserves it and fails renders with `PropError`.
+   - `HandleInertiaRequests` leaves `encrypt_history` off by default, and `CpEncryptHistory` enables `encryptHistory` per request only on browser W3C Secure Contexts (`https://` or loopback `localhost`, `127.0.0.0/8`, `[::1]`). `@inertiajs/core` v3 requires `window.crypto.subtle` and deadlocks its history queue if `encryptHistory: true` is sent to plain-HTTP non-loopback hosts (such as `http://*.test` under Laravel Herd).
    - `AssertablePage::component(...)` checks for `.tsx`/`.jsx` files on disk; inspect `page.page().component` or use `AssertablePage::from_body(...)` when testing backend routes without frontend pages.
    - `Inertia::back()` and `Redirect::back()` ignore cross-origin `Referer` headers.
 7. **Reverb Live Preview latency:**

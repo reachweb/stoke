@@ -92,6 +92,8 @@ Create the first Control Panel admin in either of two ways:
   ```
   Passwords must be at least 12 characters.
 
+> **Using Laravel Herd:** Plain HTTP (`APP_URL=http://<site>.test`) works out of the box — Stoke automatically disables Inertia browser-history encryption on non-HTTPS non-loopback hosts where `window.crypto.subtle` is unavailable. If you enable HTTPS with `herd secure`, set both `APP_URL=https://<site>.test` and `STOKE_TRUSTED_PROXIES=127.0.0.1` in `.env` (then run `herd restart`) so Stoke trusts Herd's local `X-Forwarded-Proto: https` header for redirects and encrypted history.
+
 ## 4. Run the server and edit content
 
 Start the server using the prebuilt starter bundle:

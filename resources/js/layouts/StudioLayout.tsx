@@ -2,6 +2,7 @@ import * as React from 'react';
 import { Link, router, usePage } from '@inertiajs/react';
 import {
     Check,
+    ChevronDown,
     ChevronRight,
     ChevronsUpDown,
     GitBranch,
@@ -35,6 +36,7 @@ import {
     DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Kbd } from '@/components/ui/kbd';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useFlashToasts } from '@/hooks/useFlashToasts';
@@ -69,6 +71,8 @@ export interface StudioTopBarHelpers {
 export interface StudioLayoutProps {
     breadcrumbs?: StudioBreadcrumb[];
     activeSection?: StudioNavSection;
+    /** Active collection handle when inside `/cp/collections/{handle}` so the Collections submenu highlights the child item (`frame:xc1wo8gc4i`). */
+    activeCollectionHandle?: string;
     /** Explicit list of nav section keys to show locked/greyed (augmented automatically from `auth.user.permissions`). */
     lockedSections?: StudioNavSection[];
     topBarActions?: React.ReactNode;
@@ -86,6 +90,7 @@ export interface StudioLayoutProps {
 }
 
 const RAIL_COLLAPSED_KEY = 'stoke-rail-collapsed';
+const COLLECTIONS_SUBMENU_KEY = 'stoke-collections-submenu-open';
 
 function hasPermission(
     user: SharedUser | null | undefined,
@@ -156,6 +161,7 @@ interface NavItemDef {
 export function StudioLayout({
     breadcrumbs = [{ label: 'Home' }],
     activeSection,
+    activeCollectionHandle,
     lockedSections = [],
     topBarActions,
     mobileAction,
@@ -199,6 +205,16 @@ export function StudioLayout({
     const { theme, setTheme } = useTheme();
     const [paletteOpen, setPaletteOpen] = React.useState(false);
     const [mobileDrawerOpen, setMobileDrawerOpen] = React.useState(false);
+    const [collectionsFlyoutOpen, setCollectionsFlyoutOpen] = React.useState(false);
+    const [collectionsExpanded, setCollectionsExpanded] = React.useState<boolean>(() => {
+        if (activeSection === 'collections') return true;
+        if (typeof window === 'undefined') return false;
+        try {
+            return window.localStorage.getItem(COLLECTIONS_SUBMENU_KEY) === 'true';
+        } catch {
+            return false;
+        }
+    });
     const [railCollapsed, setRailCollapsed] = React.useState<boolean>(() => {
         if (typeof window === 'undefined') return false;
         try {
@@ -207,6 +223,24 @@ export function StudioLayout({
             return false;
         }
     });
+
+    React.useEffect(() => {
+        if (activeSection === 'collections' && activeCollectionHandle) {
+            setCollectionsExpanded(true);
+        }
+    }, [activeSection, activeCollectionHandle]);
+
+    const toggleCollectionsExpanded = React.useCallback(() => {
+        setCollectionsExpanded((prev) => {
+            const next = !prev;
+            try {
+                window.localStorage.setItem(COLLECTIONS_SUBMENU_KEY, String(next));
+            } catch {
+                // Ignore storage errors.
+            }
+            return next;
+        });
+    }, []);
 
     const toggleRailCollapsed = React.useCallback(() => {
         setRailCollapsed((prev) => {
@@ -224,15 +258,12 @@ export function StudioLayout({
     // `page.props.flash` into Sonner toasts once per unique payload.
     useFlashToasts(page.flash, page.props.flash);
 
-    const firstCollectionUrl =
-        nav.collections.length > 0
-            ? `${cpPrefix}/collections/${nav.collections[0].handle}`
-            : `${cpPrefix}/collections`;
+    const collectionsIndexUrl = `${cpPrefix}/collections`;
 
     useHotkeys({
         onOpenCommandPalette: () => setPaletteOpen((open) => !open),
         onGoToHome: () => router.visit(cpPrefix),
-        onGoToCollections: () => router.visit(firstCollectionUrl),
+        onGoToCollections: () => router.visit(collectionsIndexUrl),
         onGoToInbox: () => router.visit(`${cpPrefix}/ai-inbox`),
     });
 
@@ -250,7 +281,7 @@ export function StudioLayout({
             {
                 key: 'collections',
                 label: 'Collections',
-                href: firstCollectionUrl,
+                href: collectionsIndexUrl,
                 icon: Layers,
                 count: nav.collections.length,
             },
@@ -289,7 +320,7 @@ export function StudioLayout({
                 count: nav.assetsCount,
             },
         ],
-        [cpPrefix, firstCollectionUrl, nav],
+        [collectionsIndexUrl, cpPrefix, nav],
     );
 
     const systemItems: NavItemDef[] = React.useMemo(
@@ -369,6 +400,337 @@ export function StudioLayout({
                     {items.map((item) => {
                         const Icon = item.icon;
                         const active = activeSection === item.key;
+
+                        // Collections expandable submenu & collapsed flyout (`frame:zt9mxoc1nm`,
+                        // `frame:xc1wo8gc4i`, `frame:eig8ud8d67`, `frame:vcjv9fcp6i`).
+                        // When `nav.collections` is empty (`frame:08wwm4pca2`), fall through to the
+                        // standard plain row with count `0` and no disclosure chevron.
+                        if (
+                            item.key === 'collections' &&
+                            !item.locked &&
+                            nav.collections.length > 0
+                        ) {
+                            const hasActiveChild =
+                                active &&
+                                Boolean(activeCollectionHandle) &&
+                                nav.collections.some((c) => c.handle === activeCollectionHandle);
+                            const parentActive = active && !hasActiveChild;
+
+                            // Collapsed 56px desktop rail: Popover flyout replacing tooltip (`frame:eig8ud8d67`).
+                            if (collapsed) {
+                                return (
+                                    <li key={item.key}>
+                                        <Popover
+                                            open={collectionsFlyoutOpen}
+                                            onOpenChange={setCollectionsFlyoutOpen}
+                                        >
+                                            <PopoverTrigger asChild>
+                                                <button
+                                                    type="button"
+                                                    aria-label="Collections"
+                                                    aria-expanded={collectionsFlyoutOpen}
+                                                    className={cn(
+                                                        'relative flex h-8 w-full items-center justify-center rounded-sm transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-border-focus',
+                                                        active
+                                                            ? 'bg-accent-soft text-ink font-semibold'
+                                                            : 'text-ink-secondary hover:bg-interactive-hover hover:text-ink',
+                                                    )}
+                                                >
+                                                    {active && (
+                                                        <span
+                                                            className="pointer-events-none absolute -left-2 top-1.5 bottom-1.5 w-[3px] rounded-r-[3px] bg-signal"
+                                                            aria-hidden="true"
+                                                        />
+                                                    )}
+                                                    <Icon
+                                                        className={cn(
+                                                            'h-4 w-4 shrink-0',
+                                                            active
+                                                                ? 'text-signal-strong'
+                                                                : 'text-ink-muted',
+                                                        )}
+                                                        strokeWidth={1.75}
+                                                        aria-hidden="true"
+                                                    />
+                                                </button>
+                                            </PopoverTrigger>
+                                            <PopoverContent
+                                                side="right"
+                                                align="start"
+                                                sideOffset={10}
+                                                className="w-[216px] rounded-md border border-border bg-elevated px-0 py-1.5 shadow-md"
+                                            >
+                                                <div className="px-1.5">
+                                                    <Link
+                                                        href={collectionsIndexUrl}
+                                                        onClick={() =>
+                                                            setCollectionsFlyoutOpen(false)
+                                                        }
+                                                        aria-current={
+                                                            parentActive ? 'page' : undefined
+                                                        }
+                                                        className={cn(
+                                                            'relative flex h-8 items-center rounded-sm px-2.5 text-[13px] font-medium transition-colors',
+                                                            parentActive
+                                                                ? 'bg-accent-soft font-semibold text-ink'
+                                                                : 'text-ink hover:bg-interactive-hover',
+                                                        )}
+                                                    >
+                                                        {parentActive && (
+                                                            <span
+                                                                className="pointer-events-none absolute -left-1.5 top-1.5 bottom-1.5 w-[3px] rounded-r-[3px] bg-signal"
+                                                                aria-hidden="true"
+                                                            />
+                                                        )}
+                                                        <span className="truncate">
+                                                            All collections
+                                                        </span>
+                                                        <span className="ml-auto text-xs text-ink-muted tabular-nums">
+                                                            {nav.collections.length}
+                                                        </span>
+                                                    </Link>
+                                                </div>
+                                                <div
+                                                    className="my-1.5 border-t border-border"
+                                                    role="separator"
+                                                />
+                                                <ul className="max-h-[320px] space-y-0.5 overflow-y-auto px-1.5">
+                                                    {nav.collections.map((col) => {
+                                                        const childActive =
+                                                            active &&
+                                                            activeCollectionHandle === col.handle;
+                                                        return (
+                                                            <li key={col.handle}>
+                                                                <Link
+                                                                    href={`${cpPrefix}/collections/${col.handle}`}
+                                                                    onClick={() =>
+                                                                        setCollectionsFlyoutOpen(
+                                                                            false,
+                                                                        )
+                                                                    }
+                                                                    aria-current={
+                                                                        childActive
+                                                                            ? 'page'
+                                                                            : undefined
+                                                                    }
+                                                                    className={cn(
+                                                                        'relative flex h-8 items-center rounded-sm px-2.5 text-[13px] transition-colors',
+                                                                        childActive
+                                                                            ? 'bg-accent-soft font-semibold text-ink'
+                                                                            : 'text-ink-secondary hover:bg-interactive-hover hover:text-ink',
+                                                                    )}
+                                                                >
+                                                                    {childActive && (
+                                                                        <span
+                                                                            className="pointer-events-none absolute -left-1.5 top-1.5 bottom-1.5 w-[3px] rounded-r-[3px] bg-signal"
+                                                                            aria-hidden="true"
+                                                                        />
+                                                                    )}
+                                                                    <span className="truncate">
+                                                                        {col.title}
+                                                                    </span>
+                                                                    <span className="ml-auto text-xs text-ink-muted tabular-nums">
+                                                                        {col.entryCount}
+                                                                    </span>
+                                                                </Link>
+                                                            </li>
+                                                        );
+                                                    })}
+                                                </ul>
+                                            </PopoverContent>
+                                        </Popover>
+                                    </li>
+                                );
+                            }
+
+                            const submenuId = mobile
+                                ? 'mobile-nav-collections-sub'
+                                : 'nav-collections-sub';
+                            const DisclosureIcon = collectionsExpanded ? ChevronDown : ChevronRight;
+                            // In the expanded mobile drawer, the child "All collections" row owns
+                            // the active coral highlight and `aria-current="page"` so the drawer
+                            // never displays two simultaneous active rows.
+                            const parentRowActive =
+                                parentActive && (!mobile || !collectionsExpanded);
+
+                            return (
+                                <li key={item.key}>
+                                    <div
+                                        id={mobile ? undefined : 'nav-collections'}
+                                        className={cn(
+                                            'relative flex items-center transition-colors',
+                                            mobile ? 'h-11 rounded-md pr-1' : 'h-8 rounded-sm pr-1.5',
+                                            parentRowActive
+                                                ? 'bg-accent-soft font-semibold text-ink'
+                                                : 'font-medium text-ink-secondary hover:bg-interactive-hover hover:text-ink',
+                                        )}
+                                    >
+                                        {parentRowActive && (
+                                            <span
+                                                className="pointer-events-none absolute -left-3 top-1.5 bottom-1.5 w-[3px] rounded-r-[3px] bg-signal"
+                                                aria-hidden="true"
+                                            />
+                                        )}
+                                        <Link
+                                            href={collectionsIndexUrl}
+                                            onClick={() => {
+                                                if (mobile) setMobileDrawerOpen(false);
+                                            }}
+                                            aria-current={parentRowActive ? 'page' : undefined}
+                                            className={cn(
+                                                'flex h-full min-w-0 flex-1 items-center rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-border-focus',
+                                                mobile
+                                                    ? 'gap-3 pl-3 pr-2 text-[15px]'
+                                                    : 'gap-2.5 pl-2.5 pr-1.5 text-[13.5px]',
+                                            )}
+                                        >
+                                            <Icon
+                                                className={cn(
+                                                    'shrink-0',
+                                                    iconSize,
+                                                    parentRowActive
+                                                        ? 'text-signal-strong'
+                                                        : 'text-ink-muted',
+                                                )}
+                                                strokeWidth={1.75}
+                                                aria-hidden="true"
+                                            />
+                                            <span className="truncate">{item.label}</span>
+                                            <span
+                                                className={cn(
+                                                    'ml-auto text-ink-muted tabular-nums',
+                                                    mobile ? 'text-[13px]' : 'text-xs',
+                                                )}
+                                            >
+                                                {nav.collections.length}
+                                            </span>
+                                        </Link>
+                                        {mobile && (
+                                            <span
+                                                className="h-5 w-px shrink-0 bg-border"
+                                                aria-hidden="true"
+                                            />
+                                        )}
+                                        <button
+                                            type="button"
+                                            onClick={toggleCollectionsExpanded}
+                                            aria-expanded={collectionsExpanded}
+                                            aria-controls={submenuId}
+                                            aria-label={
+                                                collectionsExpanded
+                                                    ? 'Collapse Collections'
+                                                    : 'Expand Collections'
+                                            }
+                                            className={cn(
+                                                'grid shrink-0 place-items-center text-ink-secondary transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-border-focus',
+                                                mobile
+                                                    ? 'h-10 w-10 rounded-md hover:bg-subtle hover:text-ink'
+                                                    : 'h-5 w-5 rounded-[5px] bg-ink/[0.06] hover:bg-ink/[0.12] hover:text-ink',
+                                            )}
+                                        >
+                                            <DisclosureIcon
+                                                className={mobile ? 'h-4 w-4' : 'h-3.5 w-3.5'}
+                                                strokeWidth={1.75}
+                                                aria-hidden="true"
+                                            />
+                                        </button>
+                                    </div>
+
+                                    {collectionsExpanded && (
+                                        <ul
+                                            id={submenuId}
+                                            className={cn(
+                                                'border-l border-border space-y-0.5',
+                                                mobile
+                                                    ? 'ml-5 mt-1 mb-1.5 pl-2.5'
+                                                    : 'ml-[17px] mt-1 mb-1.5 pl-2',
+                                            )}
+                                        >
+                                            {mobile && (
+                                                <li>
+                                                    <Link
+                                                        href={collectionsIndexUrl}
+                                                        onClick={() => setMobileDrawerOpen(false)}
+                                                        aria-current={
+                                                            parentActive ? 'page' : undefined
+                                                        }
+                                                        className={cn(
+                                                            'relative flex h-11 items-center rounded-md px-3 text-[14.5px] transition-colors',
+                                                            parentActive
+                                                                ? 'bg-accent-soft font-semibold text-ink'
+                                                                : 'text-ink-secondary hover:bg-interactive-hover hover:text-ink',
+                                                        )}
+                                                    >
+                                                        {parentActive && (
+                                                            <span
+                                                                className="pointer-events-none absolute -left-[11px] top-2 bottom-2 w-[3px] rounded-r-[3px] bg-signal"
+                                                                aria-hidden="true"
+                                                            />
+                                                        )}
+                                                        <span className="truncate">
+                                                            All collections
+                                                        </span>
+                                                    </Link>
+                                                </li>
+                                            )}
+                                            {nav.collections.map((col) => {
+                                                const childActive =
+                                                    active &&
+                                                    activeCollectionHandle === col.handle;
+                                                return (
+                                                    <li key={col.handle}>
+                                                        <Link
+                                                            href={`${cpPrefix}/collections/${col.handle}`}
+                                                            onClick={() => {
+                                                                if (mobile)
+                                                                    setMobileDrawerOpen(false);
+                                                            }}
+                                                            aria-current={
+                                                                childActive ? 'page' : undefined
+                                                            }
+                                                            className={cn(
+                                                                'relative flex items-center transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-border-focus',
+                                                                mobile
+                                                                    ? 'h-11 rounded-md px-3 text-[14.5px]'
+                                                                    : 'h-7 rounded-sm px-2.5 text-[13px]',
+                                                                childActive
+                                                                    ? 'bg-accent-soft font-semibold text-ink'
+                                                                    : 'text-ink-secondary hover:bg-interactive-hover hover:text-ink',
+                                                            )}
+                                                        >
+                                                            {childActive && (
+                                                                <span
+                                                                    className={cn(
+                                                                        'pointer-events-none absolute w-[3px] rounded-r-[3px] bg-signal',
+                                                                        mobile
+                                                                            ? '-left-[11px] top-2 bottom-2'
+                                                                            : '-left-[9px] top-1 bottom-1',
+                                                                    )}
+                                                                    aria-hidden="true"
+                                                                />
+                                                            )}
+                                                            <span className="truncate">
+                                                                {col.title}
+                                                            </span>
+                                                            <span
+                                                                className={cn(
+                                                                    'ml-auto text-ink-muted tabular-nums',
+                                                                    mobile
+                                                                        ? 'text-[13px]'
+                                                                        : 'text-xs',
+                                                                )}
+                                                            >
+                                                                {col.entryCount}
+                                                            </span>
+                                                        </Link>
+                                                    </li>
+                                                );
+                                            })}
+                                        </ul>
+                                    )}
+                                </li>
+                            );
+                        }
 
                         const linkNode = (
                             <Link

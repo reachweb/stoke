@@ -26,7 +26,7 @@ Never commit `.env` or bake secrets into container images. Outside `APP_ENV=loca
 | `REVERB_APP_ID`, `REVERB_APP_KEY`, `REVERB_APP_SECRET`, `REVERB_HOST`, `REVERB_PORT`, `REVERB_SCHEME`, `REVERB_APP_ALLOWED_ORIGINS` | When `BROADCAST_CONNECTION=reverb` | Reverb WebSocket credentials, internal server-to-Reverb endpoint (`REVERB_HOST=127.0.0.1` behind a proxy or `REVERB_HOST=reverb` in Compose), and allowed browser origins (`reverb:start` defaults `REVERB_APP_ALLOWED_ORIGINS` to `*`, so restrict it to your CP hostname in production). `REVERB_APP_SECRET` and `REVERB_APP_ID` are never sent to browsers. |
 | `STOKE_REVERB_PUBLIC_URL` | Optional (Recommended with proxy/Docker) | Browser-facing Reverb origin (`ws://`, `wss://`, `http://`, or `https://`, e.g. `wss://cms.example.com` behind Caddy/Nginx or `ws://localhost:8080` in Compose). Separates browser WebSockets and CP CSP `connect-src` from internal `REVERB_HOST`. Fails closed if malformed. |
 | `STOKE_REVERB_ALLOWED_ORIGINS`, `STOKE_REVERB_UPGRADE_RPM`, `STOKE_REVERB_API_RPM` | Optional | Extra comma-separated RFC 6454 origins for `ReverbHardeningMiddleware` (which ignores bare `*` in `REVERB_APP_ALLOWED_ORIGINS` and checks `Origin` on `/app/{key}`), plus per-IP upgrade (default `60`/min) and `/apps/*` API (default `600`/min) rate limits. |
-| `STOKE_TRUSTED_PROXIES` | Recommended behind Caddy/Nginx | Fail-closed comma-separated proxy IPs/CIDRs (e.g. `127.0.0.1` or `10.0.0.0/8`) trusted for `X-Forwarded-For` and `X-Forwarded-Proto` across HTTP (`TrustProxies`) and `ReverbHardeningMiddleware`. Unset by default (all `X-Forwarded-*` headers stripped). |
+| `STOKE_TRUSTED_PROXIES` | Recommended behind Caddy/Nginx/Herd TLS | Fail-closed comma-separated proxy IPs/CIDRs (e.g. `127.0.0.1` or `10.0.0.0/8`) trusted for `X-Forwarded-For` and `X-Forwarded-Proto` across HTTP (`TrustProxies`) and `ReverbHardeningMiddleware`. Unset by default (all `X-Forwarded-*` headers stripped). Required behind a TLS-terminating proxy so `Redirect::back()` keeps `https://` and Control Panel Inertia history encryption enables. |
 | `STOKE_AUTH_REMEMBER_DAYS` | Optional | Override `auth.remember_days` (default `30` days, max `400`). |
 | `STOKE_PRUNE_AUTOSAVES_DAYS`, `STOKE_PRUNE_WEBHOOK_DELIVERIES_DAYS`, `STOKE_PRUNE_AUDIT_LOGS_DAYS` | Optional | Retention windows in days for daily `stoke maintenance:prune` (`30`, `30`, `90` by default; `0` disables pruning for that table). |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_DEFAULT_REGION`, `AWS_PREFIX`, `AWS_ENDPOINT`, `AWS_URL`, `AWS_USE_PATH_STYLE_ENDPOINT`, `AWS_CONNECT_TIMEOUT_MS`, `AWS_TIMEOUT_MS` | When `storage.disks.*.driver: s3` | S3/R2/MinIO credentials, prefix, path-style, and timeout fallbacks mapped into `S3Disk` alongside `config/stoke.yaml` (`STOKE_S3_CONNECT_TIMEOUT_MS` and `STOKE_S3_TIMEOUT_MS` also supported). |
@@ -185,7 +185,7 @@ curl -fsS http://127.0.0.1:8000/up
 
 ### Reverse proxy (Caddy)
 
-Caddy handles TLS and proxies both HTTP and Reverb WebSockets (`/app/*`). Set `REVERB_HOST=127.0.0.1`, `REVERB_PORT=8080`, `REVERB_SCHEME=http` (internal publishing), `STOKE_REVERB_PUBLIC_URL=wss://example.com` (browser WebSockets and CP CSP `connect-src`), and `REVERB_APP_ALLOWED_ORIGINS=example.com` in `.env`:
+Caddy handles TLS and proxies both HTTP and Reverb WebSockets (`/app/*`). Set `STOKE_TRUSTED_PROXIES=127.0.0.1` in `.env` so Stoke trusts Caddy's `X-Forwarded-Proto: https` and `X-Forwarded-For` headers (keeping form redirects on `https://` and enabling Control Panel Inertia history encryption). If Reverb is enabled, also set `REVERB_HOST=127.0.0.1`, `REVERB_PORT=8080`, `REVERB_SCHEME=http` (internal publishing), `STOKE_REVERB_PUBLIC_URL=wss://example.com` (browser WebSockets and CP CSP `connect-src`), and `REVERB_APP_ALLOWED_ORIGINS=example.com`:
 
 ```caddyfile
 example.com {
@@ -209,6 +209,8 @@ example.com {
 ```
 
 ### Reverse proxy (Nginx)
+
+Set `STOKE_TRUSTED_PROXIES=127.0.0.1` (or your Nginx host IP/CIDR) in `.env` so Stoke honors `X-Forwarded-Proto` and `X-Forwarded-For` from Nginx:
 
 ```nginx
 server {

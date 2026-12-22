@@ -2953,6 +2953,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
     return (
         <StudioLayout
             activeSection="collections"
+            activeCollectionHandle={collection.handle}
             focusMode={focusMode}
             collapseRail={splitPreviewOpen}
             noMainScroll

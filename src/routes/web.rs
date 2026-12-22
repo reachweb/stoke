@@ -9,15 +9,15 @@ use stoke_core::config::DEFAULT_MAX_UPLOAD_BYTES;
 use crate::http::errors::JsonErrorEnvelope;
 use crate::http::handlers::cp::{
     ai_inbox as cp_ai_inbox, assets as cp_assets, auth as cp_auth, blueprints as cp_blueprints,
-    dashboard as cp_dashboard, entries as cp_entries, git as cp_git, globals as cp_globals,
-    navigations as cp_navigations, preview as cp_preview, revisions as cp_revisions,
-    search as cp_search, settings as cp_settings, shared as cp_shared, sites as cp_sites,
-    taxonomies as cp_taxonomies, workflows as cp_workflows,
+    collections as cp_collections, dashboard as cp_dashboard, entries as cp_entries,
+    git as cp_git, globals as cp_globals, navigations as cp_navigations, preview as cp_preview,
+    revisions as cp_revisions, search as cp_search, settings as cp_settings, shared as cp_shared,
+    sites as cp_sites, taxonomies as cp_taxonomies, workflows as cp_workflows,
 };
 use crate::http::handlers::media::{self, MediaTransformState};
 use crate::http::handlers::{public, seo};
 use crate::http::middleware::html_cache::StaticHtmlCacheMiddleware;
-use crate::http::middleware::inertia::HandleInertiaRequests;
+use crate::http::middleware::inertia::{CpEncryptHistory, HandleInertiaRequests};
 use crate::http::middleware::require_permission::{
     CpAuthenticate, CpRedirectIfAuthenticated, RequirePermission,
 };
@@ -83,6 +83,7 @@ pub fn cp_routes_with_upload_limit(
         route
             .middleware(JsonErrorEnvelope::cp())
             .middleware(inertia::middleware(HandleInertiaRequests))
+            .middleware(CpEncryptHistory)
             .group(|route| {
             // Guest-only auth & first-run setup routes.
             route.middleware(CpRedirectIfAuthenticated).group(|route| {
@@ -154,6 +155,17 @@ pub fn cp_routes_with_upload_limit(
                 route.post("/workflows/{run_id}/retry", cp_workflows::retry_run);
 
                 // Collections, Entry Editor & Structured Trees (`T4.5`, `T4.6`, `T4.7`, `T4.9`).
+                route.get("/collections", cp_collections::index);
+                route
+                    .post("/collections", cp_collections::store)
+                    .precognitive()
+                    .middleware(
+                        RequirePermission::new("collections.manage")
+                            .or_permissions(&["blueprints.manage", "settings.manage"])
+                            .resource("Collections")
+                            .permission_label("create collections")
+                            .locked_section("collections"),
+                    );
                 route.get("/collections/{handle}", cp_entries::index);
                 route.post("/collections/{handle}/bulk", cp_entries::bulk);
                 route.get("/collections/{handle}/tree", cp_entries::tree);

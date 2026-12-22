@@ -1537,3 +1537,133 @@ async fn logout_all_devices_revokes_other_active_database_sessions() -> laravel:
         })
         .await
 }
+
+#[tokio::test]
+async fn cp_setup_encrypt_history_matches_browser_secure_context_and_trusted_proxies()
+-> laravel::Result<()> {
+    // 1. Default app (no STOKE_TRUSTED_PROXIES): plain HTTP `.test` host disables encryptHistory
+    //    so Inertia v3 does not deadlock when `window.crypto.subtle` is absent, while loopback
+    //    hosts (`127.0.0.1`, `localhost`, `[::1]`) keep encryptHistory enabled.
+    let dir_plain = tempfile::TempDir::new().expect("temp dir");
+    let plain_app = app::app::configure_with_root(dir_plain.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("APP_ENV", "local"),
+            ("APP_URL", "http://stoke-website.test"),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("SESSION_DRIVER", "database"),
+        ])
+        .create();
+    plain_app.command("migrate --force").await.assert_successful();
+
+    // Plain HTTP `.test` host (e.g. Laravel Herd without `herd secure`) -> encryptHistory = false.
+    let herd_http = plain_app
+        .get("/cp/setup")
+        .header("Host", "stoke-website.test")
+        .await;
+    herd_http.assert_ok();
+    let herd_page = herd_http.assert_inertia();
+    herd_page.component("Auth/Setup");
+    assert!(
+        !herd_page.page().encrypt_history,
+        "plain HTTP non-loopback host must disable encryptHistory to avoid Inertia Web Crypto deadlock"
+    );
+
+    // Subsequent Inertia XHR visit on plain HTTP `.test` host also omits/disables encryptHistory.
+    let version = herd_page.page().version.clone();
+    let herd_xhr = plain_app
+        .get("/cp/setup")
+        .header("Host", "stoke-website.test")
+        .header("X-Inertia", "true")
+        .header("X-Inertia-Version", &version)
+        .await;
+    herd_xhr.assert_ok();
+    let herd_xhr_json: Value = herd_xhr.json();
+    assert!(
+        !herd_xhr_json
+            .get("encryptHistory")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        "Inertia JSON visit on plain HTTP `.test` host must not enable encryptHistory"
+    );
+
+    // Untrusted `X-Forwarded-Proto: https` header without STOKE_TRUSTED_PROXIES is stripped
+    // fail-closed -> encryptHistory remains false.
+    let untrusted_https = plain_app
+        .get("/cp/setup")
+        .header("Host", "stoke-website.test")
+        .header("X-Forwarded-Proto", "https")
+        .await;
+    untrusted_https.assert_ok();
+    assert!(
+        !untrusted_https.assert_inertia().page().encrypt_history,
+        "untrusted X-Forwarded-Proto must not enable encryptHistory"
+    );
+
+    // Loopback hosts over plain HTTP ARE browser Secure Contexts -> encryptHistory = true.
+    for loopback_host in ["127.0.0.1:8000", "localhost:8000", "[::1]:8000"] {
+        let resp = plain_app
+            .get("/cp/setup")
+            .header("Host", loopback_host)
+            .await;
+        resp.assert_ok();
+        assert!(
+            resp.assert_inertia().page().encrypt_history,
+            "loopback host `{loopback_host}` should keep encryptHistory enabled"
+        );
+    }
+
+    // 2. Behind a trusted TLS proxy (`STOKE_TRUSTED_PROXIES=127.0.0.1`, e.g. Herd `herd secure`
+    //    or Caddy/Nginx): `X-Forwarded-Proto: https` enables encryptHistory AND keeps validation
+    //    redirects on `https://`.
+    let dir_tls = tempfile::TempDir::new().expect("temp dir");
+    let proxied_app = app::app::configure_with_root(dir_tls.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("APP_ENV", "local"),
+            ("APP_URL", "https://stoke-website.test"),
+            ("STOKE_TRUSTED_PROXIES", "127.0.0.1"),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("SESSION_DRIVER", "database"),
+        ])
+        .create();
+    proxied_app
+        .command("migrate --force")
+        .await
+        .assert_successful();
+
+    let trusted_https = proxied_app
+        .get("/cp/setup")
+        .header("Host", "stoke-website.test")
+        .header("X-Forwarded-Proto", "https")
+        .await;
+    trusted_https.assert_ok();
+    assert!(
+        trusted_https.assert_inertia().page().encrypt_history,
+        "trusted HTTPS proxy must enable encryptHistory"
+    );
+
+    let invalid_submit = proxied_app
+        .post("/cp/setup")
+        .with_cookies_from(&trusted_https)
+        .header("Host", "stoke-website.test")
+        .header("X-Forwarded-Proto", "https")
+        .header("Referer", "https://stoke-website.test/cp/setup")
+        .form([
+            ("name", "Theo"),
+            ("email", "theo@fieldnotes.dev"),
+            ("password", "short"),
+            ("password_confirmation", "short"),
+        ])
+        .await;
+    invalid_submit.assert_redirect();
+    let loc = invalid_submit.header("location").expect("redirect location");
+    assert!(
+        loc == "/cp/setup" || loc.starts_with("https://stoke-website.test/cp/setup"),
+        "expected HTTPS or relative redirect behind trusted proxy, got: {loc}"
+    );
+
+    Ok(())
+}
