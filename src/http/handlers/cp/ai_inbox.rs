@@ -588,6 +588,10 @@ fn build_client_snippets(endpoint_url: &str, token_placeholder: &str) -> McpClie
     }
 }
 
+fn is_live(status: EntryStatus) -> bool {
+    matches!(status, EntryStatus::Published | EntryStatus::Scheduled)
+}
+
 fn parse_optional_json_payload<T: for<'de> Deserialize<'de> + Default>(
     request: &Request,
 ) -> Result<T, laravel::Error> {
@@ -1485,7 +1489,8 @@ pub async fn approve_review(
 ///   the prior baseline snapshot and broadcasts `EntrySaved` + `EditorialReviewUpdated`.
 /// - If the review created a brand-new AI draft (`base_revision_id` absent), checks backlinks
 ///   (returning `409 Conflict` unless `force: true`), deletes the entry cleanly from disk and
-///   operational tables, and broadcasts `EditorialReviewUpdated`.
+///   operational tables, and broadcasts `EditorialReviewUpdated`. An entry that has since been
+///   published or scheduled is no longer a draft to discard, so only the review is closed.
 pub async fn reject_review(
     Params(review_id): Params<i64>,
     Authenticated(user): Authenticated<User>,
@@ -1560,7 +1565,10 @@ pub async fn reject_review(
     // Pre-check backlinks BEFORE mutating review status when discarding a brand-new AI draft.
     let graph = state.content_store.load();
     let existing_entry = graph.entries_by_id.get(&review.entry_id).cloned();
-    let will_discard_new_entry = review.base_revision_id.is_none() && existing_entry.is_some();
+    let went_live = review.base_revision_id.is_none()
+        && existing_entry.as_deref().is_some_and(|entry| is_live(entry.status));
+    let will_discard_new_entry =
+        review.base_revision_id.is_none() && existing_entry.is_some() && !went_live;
 
     if will_discard_new_entry {
         let backlinks = collect_backlinks_for_targets(
@@ -1639,10 +1647,13 @@ pub async fn reject_review(
                 None
             };
 
-            let superseded_schedule_run_id =
+            let superseded_schedule_run_id = if went_live {
+                None
+            } else {
                 delete_active_schedule_in_tx(&tx_review.entry_id, &tx_review.site)
                     .await?
-                    .flatten();
+                    .flatten()
+            };
 
             let post = RejectPostCommit {
                 state: tx_state,
@@ -1801,6 +1812,21 @@ pub async fn reject_review(
                     )
                     .await;
                 }
+            } else if let Some(current_entry) =
+                current_entry.as_ref().filter(|entry| is_live(entry.status))
+            {
+                record_cp_audit(
+                    &post.user,
+                    "cp.ai_inbox.review_rejected",
+                    Some(current_entry.source_path.to_string_lossy().replace('\\', "/")),
+                    Some(format!(
+                        "Rejected review #{} and kept '{}', which is already live",
+                        post.review_id, post.title
+                    )),
+                    None,
+                    None,
+                )
+                .await;
             } else if let Some(current_entry) = current_entry {
                 // Brand-new AI draft with no prior saved baseline -> discard cleanly from disk.
                 let before_hash = current_entry.content_hash.clone();

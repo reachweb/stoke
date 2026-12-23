@@ -719,6 +719,158 @@ pub(crate) async fn create_schedule_for_new_entry(
     })
 }
 
+/// Starts a [`ScheduledPublishWorkflow`] for `saved` and points its `entry_schedules` row at the new
+/// run, inside the caller's transaction. Returns the new run ID and the superseded run ID (if any),
+/// which the caller must cancel after commit.
+async fn rotate_entry_schedule_in_tx(
+    tx: &mut db::Transaction<'_>,
+    saved: &stoke_core::models::Entry,
+    publish_dt: DateTime<Utc>,
+    nonce: &str,
+    created_by: i64,
+) -> laravel::Result<(String, Option<String>)> {
+    let scheduled_ts = chrono_to_jiff(publish_dt)?;
+    let started = ScheduledPublishWorkflow {
+        entry_id: saved.id.clone(),
+        collection: saved.collection.clone(),
+        site: saved.site.clone(),
+        publish_at_rfc3339: publish_dt.to_rfc3339(),
+        schedule_nonce: nonce.to_owned(),
+    }
+    .start()
+    .attribute("entry_id", &saved.id)
+    .attribute("schedule_nonce", nonce)
+    .await?;
+    let run_id_str = started.to_string();
+
+    let previous_run_id = if let Some(mut prev_row) = EntrySchedule::query()
+        .filter(EntrySchedule::entry_id.eq(&saved.id))
+        .filter(EntrySchedule::site.eq(&saved.site))
+        .lock_for_update()
+        .first()
+        .await?
+    {
+        let old_id = prev_row.workflow_run_id.clone();
+        update!(prev_row {
+            collection: saved.collection.clone(),
+            schedule_nonce: nonce.to_owned(),
+            workflow_run_id: Some(run_id_str.clone()),
+            scheduled_at: scheduled_ts,
+            created_by: Some(created_by),
+        })
+        .await?;
+        old_id
+    } else {
+        // Run insert inside a savepoint so a PostgreSQL concurrent-insert unique
+        // violation on `(entry_id, site)` rolls back only the savepoint
+        // (preventing SQLSTATE 25P02) and converges via locked update.
+        let insert_result = {
+            let mut savepoint = tx.begin().await?;
+            let res = savepoint
+                .scope(async |_sp| {
+                    create!(EntrySchedule {
+                        entry_id: saved.id.clone(),
+                        collection: saved.collection.clone(),
+                        site: saved.site.clone(),
+                        schedule_nonce: nonce.to_owned(),
+                        workflow_run_id: Some(run_id_str.clone()),
+                        scheduled_at: scheduled_ts,
+                        created_by: Some(created_by),
+                    })
+                    .await
+                })
+                .await;
+            match res {
+                Ok(_) => {
+                    savepoint.commit().await?;
+                    Ok(())
+                }
+                Err(err) => {
+                    savepoint.rollback().await?;
+                    Err(err)
+                }
+            }
+        };
+
+        match insert_result {
+            Ok(()) => None,
+            Err(err) => {
+                if !db::is_unique_violation(&err) {
+                    return Err(err);
+                }
+                if let Some(mut prev_row) = EntrySchedule::query()
+                    .filter(EntrySchedule::entry_id.eq(&saved.id))
+                    .filter(EntrySchedule::site.eq(&saved.site))
+                    .lock_for_update()
+                    .first()
+                    .await?
+                {
+                    let old_id = prev_row.workflow_run_id.clone();
+                    update!(prev_row {
+                        collection: saved.collection.clone(),
+                        schedule_nonce: nonce.to_owned(),
+                        workflow_run_id: Some(run_id_str.clone()),
+                        scheduled_at: scheduled_ts,
+                        created_by: Some(created_by),
+                    })
+                    .await?;
+                    old_id
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+    };
+
+    Ok((run_id_str, previous_run_id))
+}
+
+/// Creates or replaces the publish schedule of an entry already saved as `Scheduled`, cancelling
+/// any superseded workflow run after commit.
+pub(crate) async fn replace_entry_schedule(
+    saved: &stoke_core::models::Entry,
+    publish_dt: DateTime<Utc>,
+    created_by: i64,
+) -> laravel::Result<()> {
+    let nonce = ulid::Ulid::generate().to_string();
+    let saved = saved.clone();
+    let committed = Arc::new(AtomicBool::new(false));
+    let committed_for_post = Arc::clone(&committed);
+
+    let result = run_observed_transaction(
+        async move |tx| {
+            let (_, previous_run_id) =
+                rotate_entry_schedule_in_tx(tx, &saved, publish_dt, &nonce, created_by).await?;
+            Ok(((), previous_run_id))
+        },
+        move |previous_run_id| async move {
+            committed_for_post.store(true, Ordering::SeqCst);
+            if let Err(err) =
+                WorkflowController::cancel_by_id_str(previous_run_id.as_deref(), "rescheduled").await
+            {
+                tracing::warn!(
+                    target: "stoke::workflows",
+                    error = %err,
+                    "best-effort cancel of previous ScheduledPublishWorkflow failed (nonce already rotated)"
+                );
+            }
+        },
+    )
+    .await;
+
+    match result {
+        Err(err) if committed.load(Ordering::SeqCst) => {
+            tracing::warn!(
+                target: "stoke::workflows",
+                error = %err,
+                "publish schedule committed, but an after-commit hook failed"
+            );
+            Ok(())
+        }
+        other => other,
+    }
+}
+
 /// Metadata returned when creating an `EditorialReview` + `EditorialApprovalWorkflow` for a newly
 /// created `InReview` entry (`POST /cp/collections/{handle}`).
 #[derive(Debug, Clone)]
@@ -923,7 +1075,7 @@ fn build_transition_upsert(
 ///
 /// Guarded by `expected_etag: Some(written_etag)` so a concurrent legitimate edit made after our
 /// disk write is never overwritten.
-async fn restore_entry_after_tx_failure(
+pub(crate) async fn restore_entry_after_tx_failure(
     state: &AppState,
     prior: &stoke_core::models::Entry,
     written_etag: &str,
@@ -1307,7 +1459,6 @@ pub async fn schedule_entry(
     //    revision + audit inside a `BEGIN IMMEDIATE` transaction. Post-commit cancellations,
     //    auto-commit, and Reverb broadcasts execute strictly after `TransactionOutcome::Committed`.
     let new_nonce = ulid::Ulid::generate().to_string();
-    let scheduled_ts = chrono_to_jiff(publish_dt)?;
     let title = entry_display_title(&saved);
     let label = format_schedule_banner_label(publish_dt);
     let action_msg = if was_reschedule {
@@ -1343,97 +1494,9 @@ pub async fn schedule_entry(
 
     let run_id_str = match run_observed_transaction(
         async move |tx| {
-            let started = ScheduledPublishWorkflow {
-                entry_id: tx_saved.id.clone(),
-                collection: tx_saved.collection.clone(),
-                site: tx_saved.site.clone(),
-                publish_at_rfc3339: publish_dt.to_rfc3339(),
-                schedule_nonce: tx_nonce.clone(),
-            }
-            .start()
-            .attribute("entry_id", &tx_saved.id)
-            .attribute("schedule_nonce", &tx_nonce)
-            .await?;
-            let run_id_str = started.to_string();
-
-            let previous_run_id = if let Some(mut prev_row) = EntrySchedule::query()
-                .filter(EntrySchedule::entry_id.eq(&tx_saved.id))
-                .filter(EntrySchedule::site.eq(&tx_saved.site))
-                .lock_for_update()
-                .first()
-                .await?
-            {
-                let old_id = prev_row.workflow_run_id.clone();
-                update!(prev_row {
-                    collection: tx_saved.collection.clone(),
-                    schedule_nonce: tx_nonce.clone(),
-                    workflow_run_id: Some(run_id_str.clone()),
-                    scheduled_at: scheduled_ts,
-                    created_by: Some(tx_user.id),
-                })
-                .await?;
-                old_id
-            } else {
-                // Run insert inside a savepoint so a PostgreSQL concurrent-insert unique
-                // violation on `(entry_id, site)` rolls back only the savepoint
-                // (preventing SQLSTATE 25P02) and converges via locked update.
-                let insert_result = {
-                    let mut savepoint = tx.begin().await?;
-                    let res = savepoint
-                        .scope(async |_sp| {
-                            create!(EntrySchedule {
-                                entry_id: tx_saved.id.clone(),
-                                collection: tx_saved.collection.clone(),
-                                site: tx_saved.site.clone(),
-                                schedule_nonce: tx_nonce.clone(),
-                                workflow_run_id: Some(run_id_str.clone()),
-                                scheduled_at: scheduled_ts,
-                                created_by: Some(tx_user.id),
-                            })
-                            .await
-                        })
-                        .await;
-                    match res {
-                        Ok(_) => {
-                            savepoint.commit().await?;
-                            Ok(())
-                        }
-                        Err(err) => {
-                            savepoint.rollback().await?;
-                            Err(err)
-                        }
-                    }
-                };
-
-                match insert_result {
-                    Ok(()) => None,
-                    Err(err) => {
-                        if !db::is_unique_violation(&err) {
-                            return Err(err);
-                        }
-                        if let Some(mut prev_row) = EntrySchedule::query()
-                            .filter(EntrySchedule::entry_id.eq(&tx_saved.id))
-                            .filter(EntrySchedule::site.eq(&tx_saved.site))
-                            .lock_for_update()
-                            .first()
-                            .await?
-                        {
-                            let old_id = prev_row.workflow_run_id.clone();
-                            update!(prev_row {
-                                collection: tx_saved.collection.clone(),
-                                schedule_nonce: tx_nonce.clone(),
-                                workflow_run_id: Some(run_id_str.clone()),
-                                scheduled_at: scheduled_ts,
-                                created_by: Some(tx_user.id),
-                            })
-                            .await?;
-                            old_id
-                        } else {
-                            return Err(err);
-                        }
-                    }
-                }
-            };
+            let (run_id_str, previous_run_id) =
+                rotate_entry_schedule_in_tx(tx, &tx_saved, publish_dt, &tx_nonce, tx_user.id)
+                    .await?;
 
             let cancelled_reviews =
                 cancel_open_reviews_in_tx(&tx_saved.id, &tx_saved.site).await?;

@@ -17,7 +17,8 @@ pub mod scheduled_publish;
 pub use ai_editorial_task::{
     AI_EDITORIAL_TASK_WORKFLOW_NAME, AI_TASK_ADMIN_PERMISSIONS, AiEditorialTaskOutcome,
     AiEditorialTaskWorkflow, ai_editorial_task_channel_name, ai_editorial_task_round_token,
-    ai_editorial_task_token, is_valid_ai_task_id, load_authorized_task_run,
+    ai_editorial_task_token, approval_pause_step_name, is_valid_ai_task_id,
+    load_authorized_task_run, pending_call_ids_from_attributes,
 };
 pub use ai_translate::{AiTranslateEntryWorkflow, AiTranslateOutcome, persist_translated_draft};
 pub use editorial_approval::{

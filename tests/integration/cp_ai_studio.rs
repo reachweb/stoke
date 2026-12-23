@@ -36,7 +36,7 @@ use app::ai::agents::{
 };
 use app::ai::tools::EditorSession;
 use app::compat::ai::record_daily_token_usage;
-use app::models::{AuditLog, EditorialReview, Revision, Role, User};
+use app::models::{AuditLog, EditorialReview, EntrySchedule, Revision, Role, User};
 use app::state::AppState;
 use app::workflows::{
     AiEditorialTaskOutcome, AiEditorialTaskWorkflow, ai_editorial_task_channel_name,
@@ -385,6 +385,8 @@ fn studio_app(root: &Path, extra_envs: &[(&str, &str)]) -> Application {
     let mut envs: Vec<(&str, &str)> = vec![
         ("DB_CONNECTION", "sqlite"),
         ("DATABASE_URL", "sqlite::memory:"),
+        // Tests default to the in-memory store; task inspection reads the production journal table.
+        ("WORKFLOW_STORE", "database"),
         ("BROADCAST_CONNECTION", "reverb"),
         ("REVERB_APP_ID", "stoke-studio-app"),
         ("REVERB_APP_KEY", TEST_REVERB_APP_KEY),
@@ -1892,7 +1894,7 @@ async fn durable_ai_editorial_task_streams_authorizes_channel_and_resumes_across
             .await;
 
         // Workflow runs `agent_run_0`, broadcasts stream events + approval request over
-        // `private-cp.ai.task.{task_id}`, records an EditorialReview + AuditLog, and suspends
+        // `private-cp.ai.task.{task_id}`, records an AuditLog, and suspends
         // durably waiting on `token`!
         wf_run.assert_waiting_for(&token);
         fake.assert_prompted_times(1);
@@ -1917,7 +1919,15 @@ async fn durable_ai_editorial_task_streams_authorizes_channel_and_resumes_across
         assert_eq!(pending_call_ids.len(), 1);
         let pending_call_id = pending_call_ids[0].as_str().unwrap().to_owned();
 
-        // Verify AuditLog & EditorialReview persisted for the pause.
+        // The full pending call, including its arguments, is readable from the journal.
+        assert_eq!(
+            show_task.json()["pendingApprovals"][0]["arguments"]["id"],
+            ARTICLE_DRAFT_ID
+        );
+        assert_eq!(show_task.json()["canApprove"], json!(true));
+
+        // The pause is audited, but never listed as an `EditorialReview`: rejecting one of those in
+        // the AI Inbox discards or reverts the entry instead of answering the tool call.
         assert!(
             AuditLog::query()
                 .filter(AuditLog::action.eq("ai.task.awaiting_approval"))
@@ -1926,7 +1936,7 @@ async fn durable_ai_editorial_task_streams_authorizes_channel_and_resumes_across
                 .await?
         );
         assert!(
-            EditorialReview::query()
+            !EditorialReview::query()
                 .filter(EditorialReview::entry_id.eq(ARTICLE_DRAFT_ID))
                 .exists()
                 .await?
@@ -1966,13 +1976,6 @@ async fn durable_ai_editorial_task_streams_authorizes_channel_and_resumes_across
             outcome.output,
             "Durable task completed: deleted Winter Draft Notes."
         );
-        assert!(!outcome.review_ids.is_empty());
-        let resolved_review = EditorialReview::find_or_fail(outcome.review_ids[0]).await?;
-        assert_eq!(
-            resolved_review.status, "approved",
-            "expected paused EditorialReview to be finalized as approved after task decision"
-        );
-
         // Only 2 total agent prompts ran (initial + resume; step 0 was replayed from journal!).
         fake.assert_prompted_times(2);
         assert!(
@@ -2399,7 +2402,6 @@ async fn p1_p2_security_lock_budget_multicall_and_multisite_regressions() -> lar
             .output()?
             .expect("outcome");
         assert_eq!(unauth_outcome.approval_rounds, 0);
-        assert!(unauth_outcome.review_ids.is_empty());
         assert!(
             !EditorialReview::query()
                 .filter(EditorialReview::entry_id.eq(PAGE_PUB_ID))
@@ -2481,9 +2483,7 @@ async fn p1_p2_security_lock_budget_multicall_and_multisite_regressions() -> lar
         chat_fake.assert_prompted_times(2);
         drop(chat_fake);
 
-        // 4. P1 #7: Multi-call approval pause creates and independently finalizes per-call
-        //    `EditorialReview` rows (`approved` vs `changes_requested`), AND `decide_task` blocks
-        //    with `429 ai_budget_exhausted` without consuming the wait token when budget is spent.
+        // 4. P1 #7: A multi-call approval pause applies each call's own decision.
         let multi_task_id = "01JW5MULTICALLTASK00000001".to_owned();
         let multi_fake = StokeEditorialAgent::fake()
             .script([Reply::calls(vec![
@@ -2522,18 +2522,6 @@ async fn p1_p2_security_lock_budget_multicall_and_multisite_regressions() -> lar
             .collect();
         assert_eq!(call_ids.len(), 2);
 
-        // Two separate EditorialReview rows created — one per entry!
-        let rev_draft = EditorialReview::query()
-            .filter(EditorialReview::entry_id.eq(ARTICLE_DRAFT_ID))
-            .first()
-            .await?
-            .expect("review for ARTICLE_DRAFT_ID");
-        let rev_ref = EditorialReview::query()
-            .filter(EditorialReview::entry_id.eq(ARTICLE_REF_ID))
-            .first()
-            .await?
-            .expect("review for ARTICLE_REF_ID");
-
         // Approve call 0 (`ARTICLE_DRAFT_ID`), reject call 1 (`ARTICLE_REF_ID`).
         let mut by_id = BTreeMap::new();
         by_id.insert(call_ids[0].clone(), Decision::Approve);
@@ -2555,10 +2543,6 @@ async fn p1_p2_security_lock_budget_multicall_and_multisite_regressions() -> lar
             .assert_ok();
 
         wf_multi.advance().await.assert_completed();
-        let rev_draft_after = EditorialReview::find_or_fail(rev_draft.id).await?;
-        let rev_ref_after = EditorialReview::find_or_fail(rev_ref.id).await?;
-        assert_eq!(rev_draft_after.status, "approved");
-        assert_eq!(rev_ref_after.status, "changes_requested");
         assert!(state.content_store.load().entry(ARTICLE_DRAFT_ID).is_none());
         assert!(state.content_store.load().entry(ARTICLE_REF_ID).is_some());
         multi_fake.assert_prompted_times(2);
@@ -2613,6 +2597,761 @@ async fn p1_p2_security_lock_budget_multicall_and_multisite_regressions() -> lar
         assert_eq!(still_waiting.json()["awaitingApproval"], json!(true));
         budget_fake.assert_prompted_times(1);
 
+        Ok(())
+    })
+    .await
+}
+
+// ============================================================================
+// 10. Wave 5 Review Regressions
+// ============================================================================
+
+/// Sends one Studio chat turn and returns its SSE events and conversation ID.
+async fn studio_chat(
+    app: &Application,
+    user: &User,
+    body: Value,
+) -> (Vec<(String, Value)>, String) {
+    let response = app
+        .post("/cp/api/ai/chat")
+        .acting_as(user)
+        .json(body)
+        .await;
+    response.assert_ok();
+    let events = parse_sse_events(&response.text());
+    let conversation_id = events
+        .iter()
+        .find(|(name, _)| name == "stream_end")
+        .expect("stream_end")
+        .1["conversation_id"]
+        .as_str()
+        .expect("conversation_id")
+        .to_owned();
+    (events, conversation_id)
+}
+
+/// Sends a chat turn whose tool calls all need approval, approves them, and returns the results.
+async fn chat_and_approve(app: &Application, user: &User) -> Vec<Value> {
+    let (_, conversation_id) = studio_chat(app, user, json!({ "message": "Go" })).await;
+    let resumed = app
+        .post(format!("/cp/api/ai/conversations/{conversation_id}/approvals"))
+        .acting_as(user)
+        .json(Decisions::approve_all())
+        .await;
+    resumed.assert_ok();
+    tool_results(&parse_sse_events(&resumed.text()))
+}
+
+fn tool_results(events: &[(String, Value)]) -> Vec<Value> {
+    events
+        .iter()
+        .filter(|(name, payload)| name == "tool_result" && payload["preliminary"] != json!(true))
+        .map(|(_, payload)| payload["result"].clone())
+        .collect()
+}
+
+fn task(task_id: &str, owner: &User) -> AiEditorialTaskWorkflow {
+    AiEditorialTaskWorkflow {
+        task_id: task_id.to_owned(),
+        user_id: owner.id,
+        active_site: "en".to_owned(),
+        prompt: "Tidy up the drafts".to_owned(),
+    }
+}
+
+#[laravel::test]
+async fn only_the_task_owner_can_approve_or_edit_tool_calls() -> laravel::Result<()> {
+    let dir = build_studio_workspace();
+    let app = studio_app(dir.path(), &[]);
+
+    app.scope(async || {
+        let _broadcasts = broadcast::fake();
+        let owner = create_admin_user("Task Owner", "task-owner@fieldnotes.dev").await?;
+        let ai_admin = create_user_with_permissions(
+            "AI Admin",
+            "ai-admin@fieldnotes.dev",
+            "ai_manager",
+            json!(["ai.manage"]),
+        )
+        .await?;
+        let state = laravel::resolve::<AppState>().await?;
+        let fake = StokeEditorialAgent::fake()
+            .script([Reply::call(
+                "delete_entry",
+                json!({ "id": ARTICLE_DRAFT_ID, "force": true }),
+            )])
+            .prevent_stray_prompts();
+
+        let task_id = "01JW5OWNERONLY00000000001";
+        let run = app.workflow(task(task_id, &owner)).await;
+        run.assert_waiting_for(ai_editorial_task_token(task_id));
+
+        let shown = app
+            .get(format!("/cp/api/ai/tasks/{task_id}"))
+            .acting_as(&ai_admin)
+            .await;
+        shown.assert_ok();
+        assert_eq!(shown.json()["canApprove"], json!(false));
+        let call_id = shown.json()["pendingCallIds"][0].as_str().unwrap().to_owned();
+
+        let decide_url = format!("/cp/api/ai/tasks/{task_id}/decide");
+        let edit_to_published = Decisions {
+            by_id: BTreeMap::from([(
+                call_id.clone(),
+                Decision::Edit {
+                    arguments: json!({ "id": ARTICLE_PUB_ID, "force": true }),
+                },
+            )]),
+            fallback: None,
+        };
+        for decisions in [
+            Decisions::approve(&call_id),
+            Decisions::approve_all(),
+            edit_to_published,
+        ] {
+            let refused = app
+                .post(&decide_url)
+                .acting_as(&ai_admin)
+                .json(decisions)
+                .await;
+            refused.assert_status(403);
+            assert_eq!(refused.json()["error"], "owner_approval_required");
+        }
+
+        // An admin's rejection ends the task. Its reason would otherwise reach the owner's agent as
+        // an instruction, so a second prompt here would fail as stray.
+        app.post(&decide_url)
+            .acting_as(&ai_admin)
+            .json(Decisions {
+                by_id: BTreeMap::from([(
+                    call_id,
+                    Decision::Reject {
+                        reason: Some("Create a draft instead".to_owned()),
+                    },
+                )]),
+                fallback: None,
+            })
+            .await
+            .assert_ok();
+        run.advance().await.assert_completed();
+        fake.assert_prompted_times(1);
+
+        let graph = state.content_store.load();
+        assert!(graph.entry(ARTICLE_DRAFT_ID).is_some());
+        assert!(graph.entry(ARTICLE_PUB_ID).is_some());
+        let audit = AuditLog::query()
+            .filter(AuditLog::action.eq("cp.ai.tasks.decide"))
+            .first()
+            .await?
+            .expect("decision audit");
+        assert!(audit.diff_summary.unwrap().contains("Create a draft instead"));
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn tasks_list_and_require_decisions_for_every_pending_call() -> laravel::Result<()> {
+    let dir = build_studio_workspace();
+    let app = studio_app(dir.path(), &[]);
+
+    app.scope(async || {
+        let _broadcasts = broadcast::fake();
+        let owner = create_admin_user("Bulk Owner", "bulk@fieldnotes.dev").await?;
+        let state = laravel::resolve::<AppState>().await?;
+        let calls = (0..25)
+            .map(|i| {
+                (
+                    "upsert_entry_draft".to_owned(),
+                    json!({
+                        "collection": "articles",
+                        "slug": format!("bulk-{i}"),
+                        "status": "published",
+                        "data": { "title": format!("Bulk {i}") }
+                    }),
+                )
+            })
+            .collect();
+        let _fake = StokeEditorialAgent::fake()
+            .script([Reply::calls(calls)])
+            .script([Reply::text("Published all of them.")])
+            .prevent_stray_prompts();
+
+        let task_id = "01JW5MANYPENDING000000001";
+        let run = app.workflow(task(task_id, &owner)).await;
+        run.assert_waiting_for(ai_editorial_task_token(task_id));
+
+        let shown = app
+            .get(format!("/cp/api/ai/tasks/{task_id}"))
+            .acting_as(&owner)
+            .await
+            .json();
+        let ids: Vec<String> = shown["pendingCallIds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|id| id.as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ids.len(), 25);
+        assert_eq!(shown["pendingApprovals"].as_array().unwrap().len(), 25);
+        assert_eq!(shown["pendingApprovals"][24]["arguments"]["slug"], "bulk-24");
+
+        // Leaving one call undecided is refused before it can fail the task.
+        let decide_url = format!("/cp/api/ai/tasks/{task_id}/decide");
+        let partial = Decisions {
+            by_id: ids[..24]
+                .iter()
+                .map(|id| (id.clone(), Decision::Approve))
+                .collect(),
+            fallback: None,
+        };
+        app.post(&decide_url)
+            .acting_as(&owner)
+            .json(partial)
+            .await
+            .assert_status(409);
+
+        app.post(&decide_url)
+            .acting_as(&owner)
+            .json(Decisions::approve_all())
+            .await
+            .assert_ok();
+        run.advance().await.assert_completed();
+        let published = state
+            .content_store
+            .load()
+            .entries_by_id
+            .values()
+            .filter(|e| e.slug.starts_with("bulk-") && e.status == EntryStatus::Published)
+            .count();
+        assert_eq!(published, 25);
+
+        let done = app
+            .get(format!("/cp/api/ai/tasks/{task_id}"))
+            .acting_as(&owner)
+            .await
+            .json();
+        assert_eq!(done["pendingCallIds"], json!([]));
+        assert_eq!(done["pendingApprovals"], json!([]));
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn tasks_cut_short_by_the_step_limit_are_not_reported_completed() -> laravel::Result<()> {
+    let dir = build_studio_workspace();
+    let app = studio_app(dir.path(), &[("STOKE_AI_MAX_STEPS", "2")]);
+
+    app.scope(async || {
+        let _broadcasts = broadcast::fake();
+        let owner = create_admin_user("Limit Owner", "limit@fieldnotes.dev").await?;
+
+        let cut_short = StokeEditorialAgent::fake()
+            .script([
+                Reply::call("list_collections", json!({})),
+                Reply::call("list_collections", json!({})),
+            ])
+            .prevent_stray_prompts();
+        let run = app.workflow(task("01JW5MAXSTEPS000000000001", &owner)).await;
+        run.assert_completed();
+        let outcome: AiEditorialTaskOutcome = run.info().unwrap().output()?.unwrap();
+        assert_eq!(outcome.status, "max_steps");
+        drop(cut_short);
+
+        // Answering on the last allowed step is still a finished task.
+        let _finished = StokeEditorialAgent::fake()
+            .script([
+                Reply::call("list_collections", json!({})),
+                Reply::text("There are two collections."),
+            ])
+            .prevent_stray_prompts();
+        let run = app.workflow(task("01JW5MAXSTEPS000000000002", &owner)).await;
+        run.assert_completed();
+        let outcome: AiEditorialTaskOutcome = run.info().unwrap().output()?.unwrap();
+        assert_eq!(outcome.status, "completed");
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn tasks_survive_an_unreachable_broadcaster() -> laravel::Result<()> {
+    let dir = build_studio_workspace();
+    // No `broadcast::fake()`: every event goes to a port nothing listens on.
+    let app = studio_app(dir.path(), &[("REVERB_PORT", "9")]);
+
+    app.scope(async || {
+        let owner = create_admin_user("Offline Owner", "offline@fieldnotes.dev").await?;
+        let _fake = StokeEditorialAgent::fake()
+            .script([
+                Reply::call("list_collections", json!({})),
+                Reply::text("Done without Reverb."),
+            ])
+            .prevent_stray_prompts();
+        let run = app.workflow(task("01JW5NOREVERB000000000001", &owner)).await;
+        run.assert_completed();
+        let outcome: AiEditorialTaskOutcome = run.info().unwrap().output()?.unwrap();
+        assert_eq!(outcome.status, "completed");
+        assert_eq!(outcome.output, "Done without Reverb.");
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_task_turn_cut_off_by_a_restart_is_not_run_again() -> laravel::Result<()> {
+    let dir = build_studio_workspace();
+    let app = studio_app(dir.path(), &[]);
+
+    app.scope(async || {
+        let _broadcasts = broadcast::fake();
+        let owner = create_admin_user("Restart Owner", "restart@fieldnotes.dev").await?;
+        let fake = StokeEditorialAgent::fake()
+            .script([Reply::call(
+                "delete_entry",
+                json!({ "id": ARTICLE_DRAFT_ID, "force": true }),
+            )])
+            .prevent_stray_prompts();
+        let task_id = "01JW5RESTARTED00000000001";
+        let run = app.workflow(task(task_id, &owner)).await;
+        run.assert_waiting_for(ai_editorial_task_token(task_id));
+
+        // Leave the journal as a worker killed mid-resume would: the turn was started by another
+        // process and has no recorded result.
+        let run_id = run.info().unwrap().id().to_string();
+        let now = laravel::now().timestamp();
+        db::query!(
+            "INSERT INTO workflow_steps (run_id, kind, name, status, tries, output, started_at, finished_at) VALUES ({run_id}, 'step', 'agent_resume_0_started', 'completed', 1, '\"earlier-worker\"', {now}, {now})"
+        )
+        .insert()
+        .await?;
+
+        app.post(format!("/cp/api/ai/tasks/{task_id}/decide"))
+            .acting_as(&owner)
+            .json(Decisions::approve_all())
+            .await
+            .assert_ok();
+        run.advance().await.assert_completed();
+
+        let outcome: AiEditorialTaskOutcome = run.info().unwrap().output()?.unwrap();
+        assert_eq!(outcome.status, "interrupted");
+        fake.assert_prompted_times(1);
+        let state = laravel::resolve::<AppState>().await?;
+        assert!(state.content_store.load().entry(ARTICLE_DRAFT_ID).is_some());
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn parallel_edits_to_one_entry_both_survive() -> laravel::Result<()> {
+    let dir = build_studio_workspace();
+    let app = studio_app(dir.path(), &[]);
+
+    app.scope(async || {
+        let _broadcasts = broadcast::fake();
+        let admin = create_admin_user("Parallel Admin", "parallel@fieldnotes.dev").await?;
+        let edit = |data: Value| {
+            (
+                "upsert_entry_draft".to_owned(),
+                json!({
+                    "collection": "articles",
+                    "id": ARTICLE_DRAFT_ID,
+                    "slug": "winter-draft",
+                    "data": data
+                }),
+            )
+        };
+        let _fake = StokeEditorialAgent::fake()
+            .script([
+                Reply::calls(vec![
+                    edit(json!({ "title": "New Title" })),
+                    edit(json!({ "summary": "New summary." })),
+                ]),
+                Reply::text("Updated both."),
+            ])
+            .prevent_stray_prompts();
+        let (events, _) = studio_chat(&app, &admin, json!({ "message": "Update both" })).await;
+        for result in tool_results(&events) {
+            assert_eq!(result["failed"], json!(false), "{result}");
+        }
+
+        let state = laravel::resolve::<AppState>().await?;
+        let entry = state
+            .content_store
+            .load()
+            .entry(ARTICLE_DRAFT_ID)
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            entry.data.get("title"),
+            Some(&FieldValue::String("New Title".to_owned()))
+        );
+        assert_eq!(
+            entry.data.get("summary"),
+            Some(&FieldValue::String("New summary.".to_owned()))
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn scheduling_and_publishing_match_the_control_panel() -> laravel::Result<()> {
+    let dir = build_studio_workspace();
+    let app = studio_app(dir.path(), &[]);
+
+    app.scope(async || {
+        let _broadcasts = broadcast::fake();
+        let admin = create_admin_user("Schedule Admin", "schedule@fieldnotes.dev").await?;
+        let state = laravel::resolve::<AppState>().await?;
+        let upsert = |slug: &str, status: &str, published_at: Option<&str>| {
+            (
+                "upsert_entry_draft".to_owned(),
+                json!({
+                    "collection": "articles",
+                    "slug": slug,
+                    "status": status,
+                    "published_at": published_at,
+                    "data": { "title": slug }
+                }),
+            )
+        };
+        let _fake = StokeEditorialAgent::fake()
+            .script([Reply::calls(vec![
+                upsert("no-date", "scheduled", None),
+                upsert("past-date", "scheduled", Some("2020-01-01T09:00:00Z")),
+                upsert("launch", "scheduled", Some("2099-01-01T09:00:00Z")),
+                upsert("live-now", "published", None),
+            ])])
+            .script([Reply::text("Done.")])
+            .script([Reply::calls(vec![upsert(
+                "launch",
+                "scheduled",
+                Some("2099-02-01T09:00:00Z"),
+            )])])
+            .script([Reply::text("Moved.")])
+            .prevent_stray_prompts();
+
+        let results = chat_and_approve(&app, &admin).await;
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[0]["failed"], json!(true), "a schedule needs a date");
+        assert_eq!(results[1]["failed"], json!(true), "the date must be in the future");
+        assert_eq!(results[2]["failed"], json!(false), "{}", results[2]);
+        assert_eq!(results[3]["failed"], json!(false), "{}", results[3]);
+
+        let live_id = results[3]["output"]["value"]["id"].as_str().unwrap();
+        let live = state.content_store.load().entry(live_id).cloned().unwrap();
+        assert_eq!(live.status, EntryStatus::Published);
+        assert!(live.published_at.is_some(), "publishing sets a missing date");
+
+        let entry_id = results[2]["output"]["value"]["id"].as_str().unwrap();
+        let first = EntrySchedule::query()
+            .filter(EntrySchedule::entry_id.eq(entry_id))
+            .first()
+            .await?
+            .expect("scheduling creates the publish schedule");
+        assert!(first.workflow_run_id.is_some());
+
+        // Moving the date replaces the schedule, so the old run can no longer publish the entry.
+        let moved = chat_and_approve(&app, &admin).await;
+        assert_eq!(moved[0]["failed"], json!(false), "{}", moved[0]);
+        let schedules = EntrySchedule::query()
+            .filter(EntrySchedule::entry_id.eq(entry_id))
+            .get()
+            .await?;
+        assert_eq!(schedules.len(), 1);
+        assert_ne!(schedules[0].schedule_nonce, first.schedule_nonce);
+        assert_ne!(schedules[0].workflow_run_id, first.workflow_run_id);
+        assert!(schedules[0].scheduled_at > first.scheduled_at);
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn publishing_closes_open_reviews_and_rejecting_never_deletes_live_entries()
+-> laravel::Result<()> {
+    let dir = build_studio_workspace();
+    let app = studio_app(dir.path(), &[]);
+
+    app.scope(async || {
+        let _broadcasts = broadcast::fake();
+        let admin = create_admin_user("Review Admin", "review@fieldnotes.dev").await?;
+        let author = create_user_with_permissions(
+            "Author",
+            "author@fieldnotes.dev",
+            "article_author",
+            json!(["entries.view:articles", "entries.create:articles", "entries.edit:articles"]),
+        )
+        .await?;
+        let state = laravel::resolve::<AppState>().await?;
+        let publish = Reply::call(
+            "upsert_entry_draft",
+            json!({
+                "collection": "articles",
+                "slug": "reviewed-post",
+                "status": "published",
+                "data": { "title": "Reviewed Post" }
+            }),
+        );
+        let _fake = StokeEditorialAgent::fake()
+            .script([publish.clone()])
+            .script([Reply::text("Sent for review.")])
+            .script([publish])
+            .script([Reply::text("Published.")])
+            .prevent_stray_prompts();
+
+        // The author can't publish, so the new post is held in review.
+        let held = chat_and_approve(&app, &author).await;
+        let review_id = held[0]["output"]["value"]["editorial_review_id"]
+            .as_i64()
+            .expect("review");
+        let entry_id = held[0]["output"]["value"]["id"].as_str().unwrap().to_owned();
+
+        // A publisher's approval through the assistant supersedes that review.
+        let published = chat_and_approve(&app, &admin).await;
+        assert_eq!(published[0]["output"]["value"]["status"], "published");
+        assert_eq!(
+            EditorialReview::find_or_fail(review_id).await?.status,
+            "cancelled"
+        );
+
+        // Even a review that was left open must not take a live entry down.
+        let stale = create!(EditorialReview {
+            entry_id: entry_id.clone(),
+            collection: "articles",
+            site: "en",
+            status: "in_review",
+            author_id: Some(author.id),
+        })
+        .await?;
+        app.post(format!("/cp/ai/reviews/{}/reject", stale.id))
+            .acting_as(&admin)
+            .json(json!({ "force": true }))
+            .await
+            .assert_ok();
+        assert_eq!(
+            EditorialReview::find_or_fail(stale.id).await?.status,
+            "rejected"
+        );
+        let entry = state.content_store.load().entry(&entry_id).cloned();
+        assert_eq!(entry.map(|e| e.status), Some(EntryStatus::Published));
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_saved_edit_is_reported_saved_when_its_history_cannot_be_recorded() -> laravel::Result<()>
+{
+    let dir = build_studio_workspace();
+    let app = studio_app(dir.path(), &[]);
+
+    app.scope(async || {
+        let broadcasts = broadcast::fake();
+        let admin = create_admin_user("Outage Admin", "outage@fieldnotes.dev").await?;
+        let _fake = StokeEditorialAgent::fake()
+            .script([
+                Reply::call(
+                    "upsert_entry_draft",
+                    json!({
+                        "collection": "articles",
+                        "id": ARTICLE_DRAFT_ID,
+                        "slug": "winter-draft",
+                        "data": { "title": "Saved During Outage" }
+                    }),
+                ),
+                Reply::text("Saved."),
+            ])
+            .prevent_stray_prompts();
+        db::query!("ALTER TABLE revisions RENAME TO revisions_offline")
+            .statement()
+            .await?;
+
+        let (events, _) = studio_chat(&app, &admin, json!({ "message": "Rename it" })).await;
+        let result = &tool_results(&events)[0];
+        assert_eq!(result["failed"], json!(false), "{result}");
+        assert_eq!(result["output"]["value"]["revision_id"], json!(null));
+        assert!(
+            result["output"]["value"]["warnings"][0]
+                .as_str()
+                .unwrap()
+                .contains("The entry was saved")
+        );
+        assert!(
+            !broadcasts.broadcast_named("entry.saved").is_empty(),
+            "open Control Panel tabs still hear about the save"
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn approvals_run_on_the_site_they_were_proposed_for() -> laravel::Result<()> {
+    let dir = build_studio_workspace();
+    let app = studio_app(dir.path(), &[]);
+
+    app.scope(async || {
+        let _broadcasts = broadcast::fake();
+        let admin = create_admin_user("Site Admin", "site@fieldnotes.dev").await?;
+        let state = laravel::resolve::<AppState>().await?;
+        let _fake = StokeEditorialAgent::fake()
+            .script([Reply::call(
+                "upsert_entry_draft",
+                json!({
+                    "collection": "articles",
+                    "slug": "a-propos",
+                    "status": "published",
+                    "data": { "title": "A propos" }
+                }),
+            )])
+            .script([Reply::text("Publie.")])
+            .prevent_stray_prompts();
+
+        let (_, conversation_id) = studio_chat(
+            &app,
+            &admin,
+            json!({ "message": "Create the about page", "site": "fr" }),
+        )
+        .await;
+        let approvals_url = format!("/cp/api/ai/conversations/{conversation_id}/approvals");
+
+        let mismatch = app
+            .post(&approvals_url)
+            .acting_as(&admin)
+            .json(json!({ "fallback": Decision::Approve, "site": "en" }))
+            .await;
+        mismatch.assert_status(409);
+        assert_eq!(mismatch.json()["error"], "site_mismatch");
+
+        // The session's active site is the default (`en`), but the call was proposed on `fr`.
+        app.post(&approvals_url)
+            .acting_as(&admin)
+            .json(Decisions::approve_all())
+            .await
+            .assert_ok();
+        let sites: Vec<String> = state
+            .content_store
+            .load()
+            .entries_by_id
+            .values()
+            .filter(|e| e.slug == "a-propos")
+            .map(|e| e.site.clone())
+            .collect();
+        assert_eq!(sites, ["fr"]);
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn sites_added_after_boot_are_available_to_the_assistant() -> laravel::Result<()> {
+    let dir = build_studio_workspace();
+    let app = studio_app(dir.path(), &[]);
+
+    app.scope(async || {
+        let _broadcasts = broadcast::fake();
+        let admin = create_admin_user("New Site Admin", "new-site@fieldnotes.dev").await?;
+        let state = laravel::resolve::<AppState>().await?;
+        let config_path = dir.path().join("config/stoke.yaml");
+        let config = fs::read_to_string(&config_path).unwrap().replace(
+            "media:",
+            "  - handle: de\n    name: German\n    locale: de\n    url_prefix: /de\n    url: https://fieldnotes.dev\n    default: false\n    fallback_site: en\nmedia:",
+        );
+        fs::write(&config_path, config).unwrap();
+        state.content_store.reload_full().await.expect("reload");
+
+        let _fake = StokeEditorialAgent::fake()
+            .script([
+                Reply::call(
+                    "upsert_entry_draft",
+                    json!({
+                        "collection": "articles",
+                        "slug": "ueber-uns",
+                        "data": { "title": "Ueber uns" }
+                    }),
+                ),
+                Reply::text("Erstellt."),
+            ])
+            .prevent_stray_prompts();
+        let (events, _) = studio_chat(
+            &app,
+            &admin,
+            json!({ "message": "Create the about page", "site": "de" }),
+        )
+        .await;
+        let result = &tool_results(&events)[0];
+        assert_eq!(result["output"]["value"]["site"], "de", "{result}");
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn interrupted_tool_calls_are_not_offered_for_approval() -> laravel::Result<()> {
+    let dir = build_studio_workspace();
+    let app = studio_app(dir.path(), &[]);
+
+    app.scope(async || {
+        let _broadcasts = broadcast::fake();
+        let admin = create_admin_user("Reload Admin", "reload@fieldnotes.dev").await?;
+        let fake = StokeEditorialAgent::fake()
+            .script([Reply::call(
+                "delete_entry",
+                json!({ "id": ARTICLE_DRAFT_ID, "force": true }),
+            )])
+            .script([Reply::text("Picking up where we left off.")])
+            .prevent_stray_prompts();
+        let (_, conversation_id) =
+            studio_chat(&app, &admin, json!({ "message": "Delete the draft" })).await;
+
+        // Closing the tab mid-call leaves the call unanswered on a message that isn't paused, which
+        // is also the state after an approval was claimed but its run was cut off.
+        db::query!(
+            "UPDATE agent_conversation_messages SET status = 'completed' WHERE conversation_id = {conversation_id}"
+        )
+        .update()
+        .await?;
+
+        let conversation_url = format!("/cp/api/ai/conversations/{conversation_id}");
+        let shown = app.get(&conversation_url).acting_as(&admin).await.json();
+        assert_eq!(shown["pendingApprovals"], json!([]));
+        let listed = app
+            .get("/cp/api/ai/conversations")
+            .acting_as(&admin)
+            .await
+            .json();
+        assert_eq!(listed["conversations"][0]["awaitingApproval"], json!(false));
+
+        app.post(format!("{conversation_url}/approvals"))
+            .acting_as(&admin)
+            .json(Decisions::approve_all())
+            .await
+            .assert_status(409);
+
+        // The next message continues the conversation, with the call answered as interrupted.
+        studio_chat(
+            &app,
+            &admin,
+            json!({ "conversationId": conversation_id, "message": "Continue" }),
+        )
+        .await;
+        fake.assert_prompted_times(2);
+        let shown = app.get(&conversation_url).acting_as(&admin).await.json();
+        let roles: Vec<&str> = shown["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, ["user", "assistant", "tool", "user", "assistant"]);
+        assert!(shown["messages"][2]["payload"].to_string().contains("interrupted"));
+
+        let state = laravel::resolve::<AppState>().await?;
+        assert!(state.content_store.load().entry(ARTICLE_DRAFT_ID).is_some());
         Ok(())
     })
     .await

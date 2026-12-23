@@ -2,6 +2,7 @@
 //! live approval reason evaluation for [`StokeEditorialAgent`].
 
 use std::collections::BTreeMap;
+use std::future::Future;
 
 use chrono::{DateTime, Utc};
 use laravel::ai::{Approval, ToolCall, tool};
@@ -22,7 +23,10 @@ use crate::http::handlers::cp::revisions::delete_all_autosaves_for_entry;
 use crate::http::handlers::cp::sites::{
     delete_localization_states_for_entry, sync_origin_entry_lineage,
 };
-use crate::http::handlers::cp::workflows::cleanup_entry_workflows_on_delete;
+use crate::http::handlers::cp::workflows::{
+    cancel_open_reviews_for_entry, cleanup_entry_workflows_on_delete, current_wall_utc,
+    replace_entry_schedule, restore_entry_after_tx_failure,
+};
 use crate::models::{AuditLog, EditorialReview, Revision, User};
 use crate::workflows::{broadcast_review_updated, cancel_active_schedule_for_entry};
 
@@ -43,6 +47,19 @@ async fn resolve_git_author(user_id: i64, fallback_actor: &str) -> (String, GitA
         Ok(Some(user)) => (user.name.clone(), GitAuthor::new(&user.name, &user.email)),
         _ => (fallback_actor.to_owned(), GitAuthor::stoke_default()),
     }
+}
+
+/// Runs a write and its follow-up work to completion even when the caller is dropped.
+///
+/// Closing an AI Studio tab cancels the agent run at its next await point. Without this, that could
+/// land between saving a file and recording its review, schedule, and audit rows.
+async fn run_to_completion<F>(work: F) -> laravel::Result<Value>
+where
+    F: Future<Output = laravel::Result<Value>> + Send + 'static,
+{
+    laravel::task::spawn(work)
+        .await
+        .map_err(|err| tool_internal(format!("content write task failed: {err}")))?
 }
 
 /// Dynamic approval predicate for [`upsert_entry_draft`].
@@ -148,7 +165,7 @@ fn requires_entry_write_approval(
 /// `published`/`scheduled` status, or when `draft_only_policy` is active. Under `draft_only_policy`
 /// or when the user lacks `entries.publish`, live publish requests are downgraded to `in_review`
 /// and queued for editorial review with a pre-edit rollback baseline.
-#[tool(approve = requires_entry_write_approval)]
+#[tool(sequential, approve = requires_entry_write_approval)]
 #[allow(clippy::too_many_arguments)]
 pub async fn upsert_entry_draft(
     agent: &StokeEditorialAgent,
@@ -166,7 +183,7 @@ pub async fn upsert_entry_draft(
     origin_id: Option<String>,
     /// Requested status: `"draft"`, `"in_review"`, `"scheduled"`, `"published"`, or `"archived"`. Defaults to existing entry status on update, or `"draft"` on create.
     status: Option<String>,
-    /// Optional RFC 3339 publication timestamp.
+    /// Optional RFC 3339 publication timestamp. Required, and must be in the future, when `status` is `"scheduled"`. Defaults to now when publishing an entry without a date.
     published_at: Option<String>,
     /// Blueprint-governed content fields keyed by field handle (merged onto existing fields on update).
     data: Option<BTreeMap<String, Value>>,
@@ -313,6 +330,24 @@ pub async fn upsert_entry_draft(
             (requested_status, false)
         };
 
+    let now = current_wall_utc();
+    let effective_published_at = match effective_status {
+        EntryStatus::Published => parsed_published_at.or(Some(now)),
+        _ => parsed_published_at,
+    };
+    let schedule_at = if effective_status == EntryStatus::Scheduled {
+        match effective_published_at {
+            Some(at) if at > now => Some(at),
+            _ => {
+                return Err(tool_unprocessable(
+                    "Scheduling an entry requires a `published_at` timestamp in the future.",
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
     let existing_before_save = existing.cloned();
     let before_hash = existing_before_save.as_ref().map(|e| e.content_hash.clone());
     let before_rel_path = existing_before_save
@@ -396,13 +431,14 @@ pub async fn upsert_entry_draft(
             .or_else(|| existing_before_save.as_ref().and_then(|e| e.origin_id.clone())),
         slug: slug_trimmed.to_owned(),
         status: effective_status,
-        published_at: parsed_published_at,
+        published_at: effective_published_at,
         updated_at: None,
         updated_by: Some(agent.session.actor_id()),
         data: field_data,
         body_markdown: resolved_body,
-        // Pin before_hash when !can_publish_live so a concurrent schedule/publish cannot race (V2.3).
-        expected_etag: expected_etag.or_else(|| before_hash.clone().filter(|_| !can_publish_live)),
+        // The fields above were merged onto this exact version, so always pin it: a concurrent save,
+        // schedule, or publish must surface as a conflict instead of being overwritten.
+        expected_etag: expected_etag.or_else(|| before_hash.clone()),
         coercion_options: CoercionOptions {
             generate_missing_block_ids: true,
             parse_markdown_aesop: true,
@@ -411,237 +447,317 @@ pub async fn upsert_entry_draft(
 
     drop(graph);
 
-    let saved = agent
-        .state
-        .content_store
-        .upsert_entry(input)
-        .await
-        .map_err(|err| map_store_tool_error(err, resolved_blueprint_key.as_deref()))?;
+    let agent = agent.clone();
+    run_to_completion(async move {
+        let saved = agent
+            .state
+            .content_store
+            .upsert_entry(input)
+            .await
+            .map_err(|err| map_store_tool_error(err, resolved_blueprint_key.as_deref()))?;
 
-    // Sync FTS5 search index best-effort.
-    if let Ok(index) = agent.state.search_index().await
-        && let Err(err) = index.index_entry(&saved).await
-    {
-        tracing::warn!(
-            target: "stoke::ai::tools",
-            entry_id = %saved.id,
-            error = %err,
-            "failed to update FTS5 search index after AI upsert_entry_draft"
-        );
-    }
-
-    let yaml_snapshot = agent
-        .state
-        .content_store
-        .serialize_entry_snapshot(&saved)
-        .map_err(|err| tool_internal(format!("serialize entry snapshot: {err}")))?;
-    let snapshot_hash = blake3::hash(yaml_snapshot.as_bytes()).to_hex().to_string();
-
-    let entry_id_tx = saved.id.clone();
-    let col_tx = saved.collection.clone();
-    let site_tx = saved.site.clone();
-    let etag_tx = saved.content_hash.clone();
-    let before_hash_tx = before_hash.clone();
-    let saved_rel = posix_path(&saved.source_path);
-    let target_path_tx = saved_rel.clone();
-    let actor_id_tx = agent.session.actor_id();
-    let user_id_tx = agent.session.user_id;
-    let note_tx = commit_message.clone().unwrap_or_else(|| {
-        if policy_downgraded_to_draft {
-            format!(
-                "AI Studio draft downgraded from '{}' to 'in_review' (user:{}).",
-                status_slug(requested_status),
-                user_id_tx
-            )
-        } else {
-            format!(
-                "AI Studio upserted '{}/{}' (status={}).",
-                saved.collection,
-                saved.slug,
-                status_slug(saved.status)
-            )
-        }
-    });
-    let audit_summary = json!({
-        "entry_id": saved.id,
-        "collection": saved.collection,
-        "site": saved.site,
-        "slug": saved.slug,
-        "status": status_slug(saved.status),
-        "policy_downgraded_to_draft": policy_downgraded_to_draft,
-    })
-    .to_string();
-
-    // Wrap non-unique SQL inserts (`Revision`, `EditorialReview`, `AuditLog`) in a single
-    // `db::transaction(...)` so `laravel-rust v0.5.0` lost-connection auto-retry cannot duplicate rows.
-    // Record the *pre-edit* baseline revision/ETag on `EditorialReview` (or `None` for new entries)
-    // so AI Inbox diffs and Reject rollbacks restore the pre-AI state rather than the new draft.
-    let (revision_id, review_id) = db::transaction(async move |_tx| {
-        let mut base_revision_id: Option<i64> = None;
-        if policy_downgraded_to_draft
-            && let Some(ref pre_snapshot) = before_snapshot
+        // `ScheduledPublishWorkflow` is what publishes a scheduled entry, so an entry without one must
+        // not stay on disk: put back the previous version when the schedule cannot be created.
+        if let Some(publish_at) = schedule_at
+            && let Err(err) = replace_entry_schedule(&saved, publish_at, agent.session.user_id).await
         {
-            let pre_hash = blake3::hash(pre_snapshot.as_bytes()).to_hex().to_string();
-            let existing_base = Revision::query()
-                .filter(Revision::entry_id.eq(entry_id_tx.as_str()))
-                .filter(Revision::collection.eq(col_tx.as_str()))
-                .filter(Revision::site.eq(site_tx.as_str()))
-                .filter(Revision::content_hash.eq(pre_hash.as_str()))
-                .first()
-                .await?;
-            if let Some(found) = existing_base {
-                base_revision_id = Some(found.id);
-            } else {
-                let base_rev = create!(Revision {
-                    entry_id: entry_id_tx.clone(),
-                    collection: col_tx.clone(),
-                    site: site_tx.clone(),
-                    content_hash: pre_hash,
-                    yaml_snapshot: pre_snapshot.clone(),
-                    author_id: None,
-                    message: Some("Baseline snapshot before AI Studio draft".to_owned()),
-                })
-                .await?;
-                base_revision_id = Some(base_rev.id);
+            match existing_before_save.as_deref() {
+                Some(prior) => {
+                    restore_entry_after_tx_failure(
+                        &agent.state,
+                        prior,
+                        &saved.content_hash,
+                        "ai_schedule_entry",
+                    )
+                    .await;
+                }
+                None => {
+                    let _ = agent
+                        .state
+                        .content_store
+                        .delete_entry(&saved.id, Some(&saved.content_hash))
+                        .await;
+                }
             }
+            return Err(tool_internal(format!(
+                "the entry could not be scheduled, so no changes were kept: {err}"
+            )));
         }
 
-        let rev = create!(Revision {
-            entry_id: entry_id_tx.clone(),
-            collection: col_tx.clone(),
-            site: site_tx.clone(),
-            content_hash: snapshot_hash,
-            yaml_snapshot: yaml_snapshot,
-            author_id: Some(user_id_tx),
-            message: Some(note_tx.clone()),
-        })
-        .await?;
-
-        let created_review_id = if policy_downgraded_to_draft {
-            let review = create!(EditorialReview {
-                entry_id: entry_id_tx.clone(),
-                collection: col_tx.clone(),
-                site: site_tx.clone(),
-                status: "in_review",
-                author_id: Some(user_id_tx),
-                notes: Some(note_tx),
-                base_etag: before_hash_tx.clone(),
-                base_revision_id: base_revision_id,
-            })
-            .await?;
-            Some(review.id)
-        } else {
-            None
-        };
-
-        let _ = create!(AuditLog {
-            actor_type: "ai_sdk",
-            actor_id: Some(actor_id_tx),
-            transport: Some("laravel_ai".to_owned()),
-            action: "ai.tool.upsert_entry_draft",
-            target_path: Some(target_path_tx),
-            outcome: "ok",
-            diff_summary: Some(audit_summary),
-            before_hash: before_hash_tx,
-            after_hash: Some(etag_tx),
-        })
-        .await?;
-
-        Ok::<_, laravel::Error>((rev.id, created_review_id))
-    })
-    .await?;
-
-    // Post-commit cache invalidation, lifecycle sync, Git auto-commit, and Reverb broadcasts.
-    agent
-        .state
-        .html_cache
-        .invalidate_tag(&format!("entry:{}", saved.id));
-    agent
-        .state
-        .html_cache
-        .invalidate_tag(&format!("collection:{}", saved.collection));
-    agent
-        .state
-        .html_cache
-        .invalidate_tag(&format!("site:{}", saved.site));
-    if let Ok(mut guard) = agent.state.sitemap_cache.write() {
-        guard.clear();
-    }
-
-    let actor_fallback = agent.session.actor_id();
-    let (actor_name, git_author) = resolve_git_author(agent.session.user_id, &actor_fallback).await;
-
-    if let Some(ref prev) = existing_before_save {
-        sync_origin_entry_lineage(&agent.state, prev, &saved, Some(&actor_name)).await;
-        if prev.status == EntryStatus::Scheduled
-            && saved.status != EntryStatus::Scheduled
-            && let Err(err) =
-                cancel_active_schedule_for_entry(&saved.id, &saved.site, "ai_studio_unscheduled")
-                    .await
+        // Sync FTS5 search index best-effort.
+        if let Ok(index) = agent.state.search_index().await
+            && let Err(err) = index.index_entry(&saved).await
         {
             tracing::warn!(
                 target: "stoke::ai::tools",
                 entry_id = %saved.id,
                 error = %err,
-                "failed to cancel superseded schedule after AI Studio entry update"
+                "failed to update FTS5 search index after AI upsert_entry_draft"
             );
         }
-    }
 
-    let mut commit_paths = vec![saved_rel.clone()];
-    if let Some(ref old_rel) = before_rel_path
-        && old_rel != &saved_rel
-    {
-        commit_paths.push(old_rel.clone());
-    }
-    let git_action = if existing_before_save.is_some() {
-        "update"
-    } else {
-        "create"
-    };
-    agent
-        .state
-        .auto_commit_if_enabled(
-            &commit_paths,
-            &saved.collection,
-            git_action,
-            &saved.slug,
-            &git_author,
-        )
+        let yaml_snapshot = agent
+            .state
+            .content_store
+            .serialize_entry_snapshot(&saved)
+            .inspect_err(|err| {
+                tracing::warn!(
+                    target: "stoke::ai::tools",
+                    entry_id = %saved.id,
+                    error = %err,
+                    "failed to serialize revision snapshot after AI upsert_entry_draft"
+                );
+            })
+            .ok();
+
+        let entry_id_tx = saved.id.clone();
+        let col_tx = saved.collection.clone();
+        let site_tx = saved.site.clone();
+        let etag_tx = saved.content_hash.clone();
+        let before_hash_tx = before_hash.clone();
+        let saved_rel = posix_path(&saved.source_path);
+        let target_path_tx = saved_rel.clone();
+        let actor_id_tx = agent.session.actor_id();
+        let user_id_tx = agent.session.user_id;
+        let note_tx = commit_message.clone().unwrap_or_else(|| {
+            if policy_downgraded_to_draft {
+                format!(
+                    "AI Studio draft downgraded from '{}' to 'in_review' (user:{}).",
+                    status_slug(requested_status),
+                    user_id_tx
+                )
+            } else {
+                format!(
+                    "AI Studio upserted '{}/{}' (status={}).",
+                    saved.collection,
+                    saved.slug,
+                    status_slug(saved.status)
+                )
+            }
+        });
+        let audit_summary = json!({
+            "entry_id": saved.id,
+            "collection": saved.collection,
+            "site": saved.site,
+            "slug": saved.slug,
+            "status": status_slug(saved.status),
+            "policy_downgraded_to_draft": policy_downgraded_to_draft,
+        })
+        .to_string();
+
+        // Wrap non-unique SQL inserts (`Revision`, `EditorialReview`, `AuditLog`) in a single
+        // `db::transaction(...)` so `laravel-rust v0.5.0` lost-connection auto-retry cannot duplicate rows.
+        // Record the *pre-edit* baseline revision/ETag on `EditorialReview` (or `None` for new entries)
+        // so AI Inbox diffs and Reject rollbacks restore the pre-AI state rather than the new draft.
+        //
+        // The file is already saved, so a database failure is reported as a warning. Returning an error
+        // would tell the model the edit failed and skip the cache, Git, and broadcast work below.
+        let recorded = db::transaction(async move |_tx| {
+            let mut base_revision_id: Option<i64> = None;
+            if policy_downgraded_to_draft
+                && let Some(ref pre_snapshot) = before_snapshot
+            {
+                let pre_hash = blake3::hash(pre_snapshot.as_bytes()).to_hex().to_string();
+                let existing_base = Revision::query()
+                    .filter(Revision::entry_id.eq(entry_id_tx.as_str()))
+                    .filter(Revision::collection.eq(col_tx.as_str()))
+                    .filter(Revision::site.eq(site_tx.as_str()))
+                    .filter(Revision::content_hash.eq(pre_hash.as_str()))
+                    .first()
+                    .await?;
+                if let Some(found) = existing_base {
+                    base_revision_id = Some(found.id);
+                } else {
+                    let base_rev = create!(Revision {
+                        entry_id: entry_id_tx.clone(),
+                        collection: col_tx.clone(),
+                        site: site_tx.clone(),
+                        content_hash: pre_hash,
+                        yaml_snapshot: pre_snapshot.clone(),
+                        author_id: None,
+                        message: Some("Baseline snapshot before AI Studio draft".to_owned()),
+                    })
+                    .await?;
+                    base_revision_id = Some(base_rev.id);
+                }
+            }
+
+            let revision_id = match yaml_snapshot {
+                Some(yaml_snapshot) => {
+                    let rev = create!(Revision {
+                        entry_id: entry_id_tx.clone(),
+                        collection: col_tx.clone(),
+                        site: site_tx.clone(),
+                        content_hash: blake3::hash(yaml_snapshot.as_bytes()).to_hex().to_string(),
+                        yaml_snapshot: yaml_snapshot,
+                        author_id: Some(user_id_tx),
+                        message: Some(note_tx.clone()),
+                    })
+                    .await?;
+                    Some(rev.id)
+                }
+                None => None,
+            };
+
+            let created_review_id = if policy_downgraded_to_draft {
+                let review = create!(EditorialReview {
+                    entry_id: entry_id_tx.clone(),
+                    collection: col_tx.clone(),
+                    site: site_tx.clone(),
+                    status: "in_review",
+                    author_id: Some(user_id_tx),
+                    notes: Some(note_tx),
+                    base_etag: before_hash_tx.clone(),
+                    base_revision_id: base_revision_id,
+                })
+                .await?;
+                Some(review.id)
+            } else {
+                None
+            };
+
+            let _ = create!(AuditLog {
+                actor_type: "ai_sdk",
+                actor_id: Some(actor_id_tx),
+                transport: Some("laravel_ai".to_owned()),
+                action: "ai.tool.upsert_entry_draft",
+                target_path: Some(target_path_tx),
+                outcome: "ok",
+                diff_summary: Some(audit_summary),
+                before_hash: before_hash_tx,
+                after_hash: Some(etag_tx),
+            })
+            .await?;
+
+            Ok::<_, laravel::Error>((revision_id, created_review_id))
+        })
         .await;
+        let (revision_id, review_id) = match recorded {
+            Ok(ids) => ids,
+            Err(err) => {
+                tracing::error!(
+                    target: "stoke::ai::tools",
+                    entry_id = %saved.id,
+                    error = %err,
+                    "failed to persist Revision/EditorialReview/AuditLog after AI upsert_entry_draft"
+                );
+                warnings.push(if policy_downgraded_to_draft {
+                    "The entry was saved as in_review, but its revision and review request could not be recorded, so it is missing from the AI Inbox. Do not repeat the save; submit the entry for review from the Control Panel.".to_owned()
+                } else {
+                    "The entry was saved, but its revision history could not be recorded. Do not repeat the save.".to_owned()
+                });
+                (None, None)
+            }
+        };
 
-    let title = entry_display_title(&saved);
-    broadcast_entry_saved(&saved, &title).await;
-    if let Some(rid) = review_id {
-        broadcast_review_updated(
-            rid,
-            &saved.id,
-            &saved.collection,
-            &saved.site,
-            "in_review",
-            None,
-        )
-        .await;
-    }
+        // Post-commit cache invalidation, lifecycle sync, Git auto-commit, and Reverb broadcasts.
+        agent
+            .state
+            .html_cache
+            .invalidate_tag(&format!("entry:{}", saved.id));
+        agent
+            .state
+            .html_cache
+            .invalidate_tag(&format!("collection:{}", saved.collection));
+        agent
+            .state
+            .html_cache
+            .invalidate_tag(&format!("site:{}", saved.site));
+        if let Ok(mut guard) = agent.state.sitemap_cache.write() {
+            guard.clear();
+        }
 
-    let mut response = json!({
-        "id": saved.id,
-        "collection": saved.collection,
-        "site": saved.site,
-        "slug": saved.slug,
-        "uri": saved.uri,
-        "status": status_slug(saved.status),
-        "policy_downgraded_to_draft": policy_downgraded_to_draft,
-        "source_path": saved_rel,
-        "etag": saved.content_hash,
-        "revision_id": revision_id,
-        "warnings": warnings,
-    });
-    if let Some(rid) = review_id {
-        response["editorial_review_id"] = json!(rid);
-    }
+        let actor_fallback = agent.session.actor_id();
+        let (actor_name, git_author) = resolve_git_author(agent.session.user_id, &actor_fallback).await;
 
-    Ok(response)
+        if let Some(ref prev) = existing_before_save {
+            sync_origin_entry_lineage(&agent.state, prev, &saved, Some(&actor_name)).await;
+            if prev.status == EntryStatus::Scheduled
+                && saved.status != EntryStatus::Scheduled
+                && let Err(err) =
+                    cancel_active_schedule_for_entry(&saved.id, &saved.site, "ai_studio_unscheduled")
+                        .await
+            {
+                tracing::warn!(
+                    target: "stoke::ai::tools",
+                    entry_id = %saved.id,
+                    error = %err,
+                    "failed to cancel superseded schedule after AI Studio entry update"
+                );
+            }
+            // A review left open here could later be rejected in the AI Inbox, which would discard or
+            // revert the version saved now.
+            if prev.status == EntryStatus::InReview
+                && saved.status != EntryStatus::InReview
+                && let Err(err) =
+                    cancel_open_reviews_for_entry(&saved.id, &saved.site, "ai_studio_status_changed")
+                        .await
+            {
+                tracing::error!(
+                    target: "stoke::ai::tools",
+                    entry_id = %saved.id,
+                    error = %err,
+                    "failed to cancel superseded reviews after AI Studio entry update"
+                );
+            }
+        }
+
+        let mut commit_paths = vec![saved_rel.clone()];
+        if let Some(ref old_rel) = before_rel_path
+            && old_rel != &saved_rel
+        {
+            commit_paths.push(old_rel.clone());
+        }
+        let git_action = if existing_before_save.is_some() {
+            "update"
+        } else {
+            "create"
+        };
+        agent
+            .state
+            .auto_commit_if_enabled(
+                &commit_paths,
+                &saved.collection,
+                git_action,
+                &saved.slug,
+                &git_author,
+            )
+            .await;
+
+        let title = entry_display_title(&saved);
+        broadcast_entry_saved(&saved, &title).await;
+        if let Some(rid) = review_id {
+            broadcast_review_updated(
+                rid,
+                &saved.id,
+                &saved.collection,
+                &saved.site,
+                "in_review",
+                None,
+            )
+            .await;
+        }
+
+        let mut response = json!({
+            "id": saved.id,
+            "collection": saved.collection,
+            "site": saved.site,
+            "slug": saved.slug,
+            "uri": saved.uri,
+            "status": status_slug(saved.status),
+            "policy_downgraded_to_draft": policy_downgraded_to_draft,
+            "source_path": saved_rel,
+            "etag": saved.content_hash,
+            "revision_id": revision_id,
+            "warnings": warnings,
+        });
+        if let Some(rid) = review_id {
+            response["editorial_review_id"] = json!(rid);
+        }
+
+        Ok(response)
+    })
+    .await
 }
 
 /// Approval predicate for [`delete_entry`]: **always** requires explicit human approval for
@@ -692,7 +808,7 @@ fn delete_entry_approval_reason(
 
 /// Safely delete a CMS entry after explicit human approval, enforcing collection delete RBAC,
 /// `V2.3` live/scheduled protection, backlink checks, and full workflow/autosave/broadcast cleanup.
-#[tool(approve = delete_entry_approval_reason)]
+#[tool(sequential, approve = delete_entry_approval_reason)]
 pub async fn delete_entry(
     agent: &StokeEditorialAgent,
     /// Unique ID of the entry to delete.
@@ -755,109 +871,113 @@ pub async fn delete_entry(
     }
 
     let before_hash = Some(entry.content_hash.clone());
-    let effective_etag = expected_etag.or_else(|| before_hash.clone().filter(|_| !can_publish_live));
+    let effective_etag = expected_etag.or_else(|| before_hash.clone());
     drop(graph);
 
-    let deleted = agent
-        .state
-        .content_store
-        .delete_entry(entry_id, effective_etag.as_deref())
-        .await
-        .map_err(|err| map_store_tool_error(err, None))?;
+    let agent = agent.clone();
+    run_to_completion(async move {
+        let deleted = agent
+            .state
+            .content_store
+            .delete_entry(&entry.id, effective_etag.as_deref())
+            .await
+            .map_err(|err| map_store_tool_error(err, None))?;
 
-    // Clean up associated SQL operational state (autosaves, workflows/schedules, localization rows).
-    delete_all_autosaves_for_entry(&deleted.id).await;
-    cleanup_entry_workflows_on_delete(&deleted.id, &deleted.site).await;
-    delete_localization_states_for_entry(&deleted.id).await;
+        // Clean up associated SQL operational state (autosaves, workflows/schedules, localization rows).
+        delete_all_autosaves_for_entry(&deleted.id).await;
+        cleanup_entry_workflows_on_delete(&deleted.id, &deleted.site).await;
+        delete_localization_states_for_entry(&deleted.id).await;
 
-    if let Ok(index) = agent.state.search_index().await
-        && let Err(err) = index.remove_entry(&deleted.id, Some(&deleted.site)).await
-    {
-        tracing::warn!(
-            target: "stoke::ai::tools",
-            entry_id = %deleted.id,
-            error = %err,
-            "failed to remove deleted entry from FTS5 index"
-        );
-    }
+        if let Ok(index) = agent.state.search_index().await
+            && let Err(err) = index.remove_entry(&deleted.id, Some(&deleted.site)).await
+        {
+            tracing::warn!(
+                target: "stoke::ai::tools",
+                entry_id = %deleted.id,
+                error = %err,
+                "failed to remove deleted entry from FTS5 index"
+            );
+        }
 
-    agent
-        .state
-        .html_cache
-        .invalidate_tag(&format!("entry:{}", deleted.id));
-    agent
-        .state
-        .html_cache
-        .invalidate_tag(&format!("collection:{}", deleted.collection));
-    agent
-        .state
-        .html_cache
-        .invalidate_tag(&format!("site:{}", deleted.site));
-    if let Ok(mut guard) = agent.state.sitemap_cache.write() {
-        guard.clear();
-    }
+        agent
+            .state
+            .html_cache
+            .invalidate_tag(&format!("entry:{}", deleted.id));
+        agent
+            .state
+            .html_cache
+            .invalidate_tag(&format!("collection:{}", deleted.collection));
+        agent
+            .state
+            .html_cache
+            .invalidate_tag(&format!("site:{}", deleted.site));
+        if let Ok(mut guard) = agent.state.sitemap_cache.write() {
+            guard.clear();
+        }
 
-    let removed_path = posix_path(&deleted.source_path);
-    let actor_id_tx = agent.session.actor_id();
-    let removed_path_tx = removed_path.clone();
-    let diff_summary_tx = json!({
-        "deleted_id": deleted.id,
-        "collection": deleted.collection,
-        "site": deleted.site,
-        "backlink_count": backlinks.len(),
-        "force": force.unwrap_or(false),
-    })
-    .to_string();
-
-    if let Err(err) = db::transaction(async move |_tx| {
-        let _ = create!(AuditLog {
-            actor_type: "ai_sdk",
-            actor_id: Some(actor_id_tx),
-            transport: Some("laravel_ai".to_owned()),
-            action: "ai.tool.delete_entry",
-            target_path: Some(removed_path_tx),
-            outcome: "ok",
-            diff_summary: Some(diff_summary_tx),
-            before_hash: before_hash,
-            after_hash: None,
+        let removed_path = posix_path(&deleted.source_path);
+        let actor_id_tx = agent.session.actor_id();
+        let removed_path_tx = removed_path.clone();
+        let diff_summary_tx = json!({
+            "deleted_id": deleted.id,
+            "collection": deleted.collection,
+            "site": deleted.site,
+            "backlink_count": backlinks.len(),
+            "force": force.unwrap_or(false),
         })
-        .await?;
-        Ok::<_, laravel::Error>(())
+        .to_string();
+
+        if let Err(err) = db::transaction(async move |_tx| {
+            let _ = create!(AuditLog {
+                actor_type: "ai_sdk",
+                actor_id: Some(actor_id_tx),
+                transport: Some("laravel_ai".to_owned()),
+                action: "ai.tool.delete_entry",
+                target_path: Some(removed_path_tx),
+                outcome: "ok",
+                diff_summary: Some(diff_summary_tx),
+                before_hash: before_hash,
+                after_hash: None,
+            })
+            .await?;
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        {
+            tracing::error!(
+                target: "stoke::ai::tools",
+                entry_id = %deleted.id,
+                error = %err,
+                "failed to persist AuditLog after AI delete_entry"
+            );
+        }
+
+        let actor_fallback = agent.session.actor_id();
+        let (actor_name, git_author) = resolve_git_author(agent.session.user_id, &actor_fallback).await;
+        agent
+            .state
+            .auto_commit_if_enabled(
+                std::slice::from_ref(&removed_path),
+                &deleted.collection,
+                "delete",
+                &deleted.slug,
+                &git_author,
+            )
+            .await;
+
+        let deleted_title = entry_display_title(&deleted);
+        broadcast_entry_deleted(&deleted, &deleted_title, Some(actor_name)).await;
+
+        Ok(json!({
+            "deleted_id": deleted.id,
+            "collection": deleted.collection,
+            "site": deleted.site,
+            "removed_path": removed_path,
+            "backlink_count": backlinks.len(),
+            "broken_backlinks": visible_backlinks,
+        }))
     })
     .await
-    {
-        tracing::error!(
-            target: "stoke::ai::tools",
-            entry_id = %deleted.id,
-            error = %err,
-            "failed to persist AuditLog after AI delete_entry"
-        );
-    }
-
-    let actor_fallback = agent.session.actor_id();
-    let (actor_name, git_author) = resolve_git_author(agent.session.user_id, &actor_fallback).await;
-    agent
-        .state
-        .auto_commit_if_enabled(
-            std::slice::from_ref(&removed_path),
-            &deleted.collection,
-            "delete",
-            &deleted.slug,
-            &git_author,
-        )
-        .await;
-
-    let deleted_title = entry_display_title(&deleted);
-    broadcast_entry_deleted(&deleted, &deleted_title, Some(actor_name)).await;
-
-    Ok(json!({
-        "deleted_id": deleted.id,
-        "collection": deleted.collection,
-        "site": deleted.site,
-        "removed_path": removed_path,
-        "backlink_count": backlinks.len(),
-        "broken_backlinks": visible_backlinks,
-    }))
 }
 
 /// Dynamic approval predicate for [`update_asset_meta`].
@@ -923,7 +1043,7 @@ fn requires_asset_meta_approval(
 /// Update `.meta/*.yaml` sidecar metadata (`alt`, `caption`, `credit`, `focal_point`) for an
 /// existing asset. Requires `assets.edit` and prompts for approval before overwriting non-empty
 /// `alt` or `caption`.
-#[tool(approve = requires_asset_meta_approval)]
+#[tool(sequential, approve = requires_asset_meta_approval)]
 pub async fn update_asset_meta(
     agent: &StokeEditorialAgent,
     /// Relative asset path (e.g., `"heroes/autumn.jpg"`).

@@ -6585,6 +6585,7 @@ dependencies = [
  "blake3",
  "chrono",
  "criterion",
+ "futures-util",
  "getrandom 0.4.3",
  "hex",
  "hmac",

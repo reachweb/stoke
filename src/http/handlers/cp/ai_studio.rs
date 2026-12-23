@@ -17,10 +17,12 @@
 //!   (`approval_mismatch`) on stale, missing, or unknown tool call IDs.
 //! - `POST   /cp/api/ai/tasks` — Starts a durable [`AiEditorialTaskWorkflow`] streaming to
 //!   `private-cp.ai.task.{task_id}`.
-//! - `GET    /cp/api/ai/tasks/{task_id}` — Owner/admin status inspection (`404` across users).
-//! - `POST   /cp/api/ai/tasks/{task_id}/decide` — Owner/admin approval resumption for a paused
+//! - `GET    /cp/api/ai/tasks/{task_id}` — Owner/admin status inspection (`404` across users),
+//!   including the full pending approval list with arguments.
+//! - `POST   /cp/api/ai/tasks/{task_id}/decide` — Approval resumption for a paused
 //!   [`AiEditorialTaskWorkflow`] (`409 approval_mismatch` on invalid/non-waiting state, enforcing
-//!   daily token budget before resuming).
+//!   daily token budget before resuming). Admins may only reject another user's tool calls
+//!   (`403 owner_approval_required`), because the task runs with its owner's permissions.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -28,8 +30,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use laravel::ai::{
-    Agent as _, Decision, Decisions, Message, Participant as _, PendingApproval, Role as AiRole,
-    ToolCall,
+    Agent as _, Decision, Decisions, Message, MessageStatus, Participant as _, PendingApproval,
+    Role as AiRole, ToolCall, ToolOutput, ToolResult,
 };
 use laravel::auth::Authenticated;
 use laravel::cache::{self, Lock};
@@ -50,7 +52,7 @@ use crate::ai::agents::{EDITORIAL_MAX_CONVERSATION_MESSAGES, StokeEditorialAgent
 use crate::ai::ensure_daily_budget_available;
 use crate::ai::tools::EditorSession;
 use crate::compat::ai::{AiCapability, ensure_ai_capability};
-use crate::compat::workflow::{WorkflowController, jiff_to_chrono};
+use crate::compat::workflow::{WorkflowController, WorkflowRunSummary, jiff_to_chrono};
 use crate::http::errors::cp_json_error;
 use crate::http::handlers::cp::ai_shared::{
     ai_json_response, enforce_ai_rate_limit, read_required_json,
@@ -61,7 +63,7 @@ use crate::models::User;
 use crate::state::AppState;
 use crate::workflows::{
     AiEditorialTaskOutcome, AiEditorialTaskWorkflow, ai_editorial_task_channel_name,
-    load_authorized_task_run,
+    approval_pause_step_name, load_authorized_task_run, pending_call_ids_from_attributes,
 };
 
 /// Maximum message/prompt length accepted by `/cp/api/ai/chat` and `/cp/api/ai/tasks`.
@@ -81,6 +83,10 @@ const CONVERSATION_LOCK_TTL_SECS: i64 = 300;
 /// async release task (including over Redis/DB cache backends) can flush cleanly.
 const CONVERSATION_LOCK_RETRY_ATTEMPTS: usize = 3;
 const CONVERSATION_LOCK_RETRY_DELAY: Duration = Duration::from_millis(15);
+/// Conversation `meta` key recording the site its latest turn ran on.
+const CONVERSATION_SITE_META_KEY: &str = "site";
+/// Tool result stored for a call whose run was cut off before its result was saved.
+const INTERRUPTED_TOOL_CALL_MESSAGE: &str = "This tool call was interrupted before its result was recorded. It may or may not have taken effect. Check the current state before trying again.";
 
 // ============================================================================
 // Wire Types & Database Row Projections
@@ -151,8 +157,31 @@ struct ConversationMessageRow {
 }
 
 #[derive(Debug, db::FromRow)]
-struct MessagePayloadRow {
+struct MessageTailRow {
+    id: i64,
+    status: String,
     payload: String,
+}
+
+/// Tool calls from a conversation's latest assistant turn that have no stored result.
+#[derive(Debug, Default)]
+struct UnansweredToolCalls {
+    /// Row ID of the assistant message that made the calls.
+    assistant_message_id: i64,
+    /// Whether the turn paused for approval. When `false`, the run was cut off mid-turn, and the
+    /// calls must not be offered for approval because they may already have executed.
+    awaiting_approval: bool,
+    calls: Vec<ToolCall>,
+}
+
+impl UnansweredToolCalls {
+    fn is_pending_approval(&self) -> bool {
+        self.awaiting_approval && !self.calls.is_empty()
+    }
+
+    fn is_interrupted(&self) -> bool {
+        !self.awaiting_approval && !self.calls.is_empty()
+    }
 }
 
 #[derive(Debug, db::FromRow)]
@@ -318,14 +347,10 @@ pub async fn show_conversation(
         None
     };
 
-    let mut parsed_messages: Vec<Message> = Vec::with_capacity(msg_rows.len());
     let mut wire_messages: Vec<Value> = Vec::with_capacity(msg_rows.len());
 
     for row in msg_rows {
         let parsed: Option<Message> = serde_json::from_str(&row.payload).ok();
-        if let Some(ref msg) = parsed {
-            parsed_messages.push(msg.clone());
-        }
         let payload_json = parsed
             .as_ref()
             .and_then(|m| serde_json::to_value(m).ok())
@@ -343,22 +368,20 @@ pub async fn show_conversation(
         }));
     }
 
-    // When paginating older history (`before_id.is_some()`), still read pending approvals from the
-    // live tail of the conversation so `awaitingApproval` stays accurate.
-    let unanswered = if before_id.is_none() && !has_more {
-        extract_unanswered_tool_calls(&parsed_messages)
-    } else {
-        load_pending_tool_calls_for_conversation(&conv.id).await?
-    };
+    // Read pending approvals from the live tail of the conversation, not from the returned page, so
+    // `awaitingApproval` stays accurate when paginating older history.
+    let unanswered = load_unanswered_tool_calls(&conv.id).await?;
 
-    let pending_approvals = if unanswered.is_empty() {
+    let pending_approvals = if !unanswered.is_pending_approval() {
         Vec::new()
     } else {
-        let active_site = resolve_active_site(&state, &session, None)
-            .unwrap_or_else(|_| default_site_handle(&state));
+        let active_site = conversation_site(&conv)
+            .or_else(|| resolve_active_site(&state, &session, None).ok())
+            .unwrap_or_else(|| default_site_handle(&state));
         let editor_session = build_editor_session(&user, active_site, &state).await;
         let agent = StokeEditorialAgent::for_editor(Arc::new((*state).clone()), editor_session);
         unanswered
+            .calls
             .into_iter()
             .map(|call| {
                 let reason = agent.approval_reason_for_call(&call);
@@ -541,14 +564,17 @@ pub async fn chat(
                 ));
             }
         };
-        let pending = load_pending_tool_calls_for_conversation(cid).await?;
-        if !pending.is_empty() {
+        let unanswered = load_unanswered_tool_calls(cid).await?;
+        if unanswered.is_pending_approval() {
             guard.release_now().await;
             return Ok(cp_json_error(
                 StatusCode::CONFLICT,
                 "approval_required",
                 "This conversation has pending tool approvals. Resolve them before sending a new message.",
             ));
+        }
+        if unanswered.is_interrupted() {
+            record_interrupted_tool_calls(cid, unanswered.calls).await?;
         }
         conv_lock = Some(guard);
     }
@@ -563,12 +589,14 @@ pub async fn chat(
         }
     };
 
+    let site_meta = json!({ CONVERSATION_SITE_META_KEY: active_site });
     let editor_session = build_editor_session(&user, active_site, &state).await;
     let agent = StokeEditorialAgent::for_editor(Arc::new((*state).clone()), editor_session);
 
     let pending = agent
         .for_user(&user)
         .conversation(conversation_id.as_deref())
+        .meta(site_meta)
         .prompt(message.to_owned());
 
     let stream = attach_optional_lock(pending.stream(), conv_lock);
@@ -578,6 +606,9 @@ pub async fn chat(
 /// `POST /cp/api/ai/conversations/{id}/approvals` — Resumes paused tool calls in a stored
 /// conversation via `.for_user(&user).resume(id).approvals(decisions).stream()`, surfacing
 /// `409 Conflict` (`approval_mismatch`) cleanly on stale, unknown, or missing tool call IDs.
+///
+/// The calls run on the site the conversation was using when they were proposed, whatever site is
+/// active in the Control Panel now. Naming a different `site` returns `409 site_mismatch`.
 pub async fn resume_approvals(
     Params(id): Params<String>,
     Authenticated(user): Authenticated<User>,
@@ -636,8 +667,12 @@ pub async fn resume_approvals(
 
     // Validate decisions against pending unanswered tool calls BEFORE opening the SSE stream so
     // stale, unknown, or incomplete call IDs return a genuine HTTP 409 ApprovalMismatch response.
-    let pending_calls = load_pending_tool_calls_for_conversation(&conv.id).await?;
-    let pending_ids: Vec<&str> = pending_calls.iter().map(|c| c.id.as_str()).collect();
+    let unanswered = load_unanswered_tool_calls(&conv.id).await?;
+    let pending_ids: Vec<&str> = if unanswered.is_pending_approval() {
+        unanswered.calls.iter().map(|c| c.id.as_str()).collect()
+    } else {
+        Vec::new()
+    };
     if let Err(msg) = validate_decisions_against_pending(&pending_ids, &decisions) {
         conv_lock.release_now().await;
         return Ok(cp_json_error(
@@ -647,7 +682,34 @@ pub async fn resume_approvals(
         ));
     }
 
-    let active_site = match resolve_active_site(&state, &session, payload.site.as_deref()) {
+    // Reload under the lock: an earlier turn may have moved the conversation to another site.
+    let proposed_site = load_owned_conversation(&conv.id, &user)
+        .await?
+        .as_ref()
+        .and_then(conversation_site);
+    let requested_site = payload
+        .site
+        .as_deref()
+        .map(str::trim)
+        .filter(|site| !site.is_empty());
+    if let (Some(proposed), Some(requested)) = (proposed_site.as_deref(), requested_site)
+        && proposed != requested
+    {
+        let message = format!(
+            "These tool calls were proposed for site '{proposed}' and can't be approved for '{requested}'."
+        );
+        conv_lock.release_now().await;
+        return Ok(cp_json_error(
+            StatusCode::CONFLICT,
+            "site_mismatch",
+            message,
+        ));
+    }
+    let active_site = match resolve_active_site(
+        &state,
+        &session,
+        proposed_site.as_deref().or(requested_site),
+    ) {
         Ok(site) => site,
         Err(resp) => {
             conv_lock.release_now().await;
@@ -655,10 +717,26 @@ pub async fn resume_approvals(
         }
     };
 
+    // Claim the approval before running anything. If the run is cut off, the calls then count as
+    // interrupted instead of pending, so approving again can't repeat a write.
+    if !claim_pending_approval(unanswered.assistant_message_id).await? {
+        conv_lock.release_now().await;
+        return Ok(cp_json_error(
+            StatusCode::CONFLICT,
+            "approval_mismatch",
+            "These tool calls were already decided.",
+        ));
+    }
+
+    let site_meta = json!({ CONVERSATION_SITE_META_KEY: active_site });
     let editor_session = build_editor_session(&user, active_site, &state).await;
     let agent = StokeEditorialAgent::for_editor(Arc::new((*state).clone()), editor_session);
 
-    let pending = agent.for_user(&user).resume(&conv.id).approvals(decisions);
+    let pending = agent
+        .for_user(&user)
+        .resume(&conv.id)
+        .meta(site_meta)
+        .approvals(decisions);
 
     let stream = attach_optional_lock(pending.stream(), Some(conv_lock));
     Ok(into_sse_response(stream, protocol))
@@ -792,17 +870,17 @@ pub async fn show_task(
     };
 
     let waiting_tokens: Vec<String> = info.waiting_for().map(str::to_owned).collect();
-    let pending_call_ids: Vec<String> = info
-        .attributes()
-        .get("pending_call_ids")
-        .map(|csv| {
-            csv.split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
+    let pending_call_ids = pending_call_ids_from_attributes(info.attributes());
+    // Streamed approval events omit large arguments, so the full list comes from the journal.
+    let pending_approvals: Vec<PendingApproval> = match info.attributes().get("approval_round") {
+        Some(round) if !waiting_tokens.is_empty() => {
+            let step = approval_pause_step_name(round.parse().unwrap_or_default());
+            WorkflowController::step_output(run_id, &step)
+                .await?
+                .unwrap_or_default()
+        }
+        _ => Vec::new(),
+    };
     let outcome: Option<AiEditorialTaskOutcome> = info.output().ok().flatten();
 
     Ok(ai_json_response(
@@ -816,6 +894,8 @@ pub async fn show_task(
             "channel": ai_editorial_task_channel_name(&task_id),
             "awaitingApproval": !waiting_tokens.is_empty(),
             "pendingCallIds": pending_call_ids,
+            "pendingApprovals": pending_approvals,
+            "canApprove": is_task_owner(&run_summary, &user),
             "outcome": outcome,
             "error": info.error(),
         }),
@@ -825,6 +905,10 @@ pub async fn show_task(
 /// `POST /cp/api/ai/tasks/{task_id}/decide` — Submits human [`Decisions`] to resume a suspended
 /// [`AiEditorialTaskWorkflow`], enforcing daily token budget, owner/admin authorization (`404`
 /// across users), and `409 Conflict` (`approval_mismatch`) on non-waiting or mismatched call IDs.
+///
+/// Tool calls execute with the task owner's permissions, so anyone else may only reject them. Their
+/// reasons go to the audit log and never to the model, where the text could steer the owner's agent;
+/// rejecting every call without a reason ends the task.
 pub async fn decide_task(
     Params(task_id): Params<String>,
     Authenticated(user): Authenticated<User>,
@@ -847,7 +931,7 @@ pub async fn decide_task(
         return Ok(resp);
     }
 
-    let Some((run_id, _summary)) = load_authorized_task_run(&task_id, &user).await? else {
+    let Some((run_id, run_summary)) = load_authorized_task_run(&task_id, &user).await? else {
         return Ok(cp_json_error(
             StatusCode::NOT_FOUND,
             "not_found",
@@ -860,10 +944,24 @@ pub async fn decide_task(
         Err(resp) => return Ok(resp),
     };
 
-    let decisions = match normalize_decisions(payload.by_id, payload.fallback) {
+    let mut decisions = match normalize_decisions(payload.by_id, payload.fallback) {
         Ok(d) => d,
         Err(resp) => return Ok(resp),
     };
+
+    let mut admin_reasons = Vec::new();
+    if !is_task_owner(&run_summary, &user) {
+        for decision in decisions.by_id.values_mut().chain(&mut decisions.fallback) {
+            let Decision::Reject { reason } = decision else {
+                return Ok(cp_json_error(
+                    StatusCode::FORBIDDEN,
+                    "owner_approval_required",
+                    "Only the person who started this task can approve or edit its tool calls. You can reject them.",
+                ));
+            };
+            admin_reasons.extend(reason.take());
+        }
+    }
 
     let Some(info) = WorkflowController::find(run_id).await? else {
         return Ok(cp_json_error(
@@ -881,38 +979,13 @@ pub async fn decide_task(
         ));
     };
 
-    // Validate submitted decisions against recorded pending call IDs (when present on attributes).
-    let pending_call_ids: Vec<String> = info
-        .attributes()
-        .get("pending_call_ids")
-        .map(|csv| {
-            csv.split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let pending_truncated = info
-        .attributes()
-        .get("pending_call_ids_truncated")
-        .is_some_and(|v| v == "true");
-
-    if !pending_call_ids.is_empty() && !pending_truncated {
-        let refs: Vec<&str> = pending_call_ids.iter().map(String::as_str).collect();
-        if let Err(msg) = validate_decisions_against_pending(&refs, &decisions) {
-            return Ok(cp_json_error(
-                StatusCode::CONFLICT,
-                "approval_mismatch",
-                msg,
-            ));
-        }
-    } else if decisions.by_id.is_empty() && decisions.fallback.is_none() {
+    let pending_call_ids = pending_call_ids_from_attributes(info.attributes());
+    let refs: Vec<&str> = pending_call_ids.iter().map(String::as_str).collect();
+    if let Err(msg) = validate_decisions_against_pending(&refs, &decisions) {
         return Ok(cp_json_error(
             StatusCode::CONFLICT,
             "approval_mismatch",
-            "Provide at least one approval decision or a fallback decision.",
+            msg,
         ));
     }
 
@@ -930,9 +1003,14 @@ pub async fn decide_task(
         &user,
         "cp.ai.tasks.decide",
         Some(format!("ai_task:{task_id}")),
-        Some(format!(
-            "Submitted approval decisions for AI editorial task '{task_id}' (run={run_id})"
-        )),
+        Some(if admin_reasons.is_empty() {
+            format!("Submitted approval decisions for AI editorial task '{task_id}' (run={run_id})")
+        } else {
+            format!(
+                "Rejected tool calls of AI editorial task '{task_id}' (run={run_id}): {}",
+                admin_reasons.join("; ")
+            )
+        }),
         None,
         None,
     )
@@ -1213,6 +1291,7 @@ async fn batch_load_conversation_stats(
     let assistant_msgs: Vec<MessageIdConvPayloadRow> = db::table("agent_conversation_messages")
         .select(["id", "conversation_id", "payload"])
         .filter(db::col("id").is_in(last_assistant_ids))
+        .filter(db::col("status").eq(MessageStatus::AwaitingApproval.as_str()))
         .get()
         .await?;
 
@@ -1278,47 +1357,104 @@ async fn batch_load_conversation_stats(
     Ok((message_counts, pending_counts))
 }
 
-async fn load_pending_tool_calls_for_conversation(
+/// Loads the tool calls of the latest assistant turn that have no stored result, matching
+/// `laravel::ai::loop_runner::resume_from_approvals`, and whether that turn paused for approval.
+async fn load_unanswered_tool_calls(
     conversation_id: &str,
-) -> laravel::Result<Vec<ToolCall>> {
-    let mut stored: Vec<MessagePayloadRow> = db::table("agent_conversation_messages")
-        .select(["payload"])
+) -> laravel::Result<UnansweredToolCalls> {
+    let newest_first: Vec<MessageTailRow> = db::table("agent_conversation_messages")
+        .select(["id", "status", "payload"])
         .filter(db::col("conversation_id").eq(conversation_id))
         .order_by(db::col("id").desc())
         .limit(EDITORIAL_MAX_CONVERSATION_MESSAGES as u64)
         .get()
         .await?;
-    stored.reverse();
 
-    let mut messages = Vec::with_capacity(stored.len());
-    for row in stored {
-        if let Ok(msg) = serde_json::from_str::<Message>(&row.payload) {
-            messages.push(msg);
+    let mut answered: HashSet<String> = HashSet::new();
+    for row in newest_first {
+        let Ok(message) = serde_json::from_str::<Message>(&row.payload) else {
+            continue;
+        };
+        if message.role == AiRole::Assistant {
+            return Ok(UnansweredToolCalls {
+                assistant_message_id: row.id,
+                awaiting_approval: row.status == MessageStatus::AwaitingApproval.as_str(),
+                calls: message
+                    .tool_calls()
+                    .filter(|call| !answered.contains(&call.id))
+                    .cloned()
+                    .collect(),
+            });
         }
+        answered.extend(message.tool_results_iter().map(|result| result.id.clone()));
     }
-    Ok(extract_unanswered_tool_calls(&messages))
+    Ok(UnansweredToolCalls::default())
 }
 
-/// Extracts tool calls from the latest assistant turn that do not yet have a matching tool result
-/// message, matching `laravel::ai::loop_runner::resume_from_approvals` identically.
-fn extract_unanswered_tool_calls(messages: &[Message]) -> Vec<ToolCall> {
-    let mut answered: HashSet<String> = HashSet::new();
-    let mut pending_calls: Vec<ToolCall> = Vec::new();
+/// Marks a paused assistant turn as no longer awaiting approval, returning `false` when another
+/// request already did.
+async fn claim_pending_approval(assistant_message_id: i64) -> laravel::Result<bool> {
+    let claimed = db::table("agent_conversation_messages")
+        .filter(db::col("id").eq(assistant_message_id))
+        .filter(db::col("status").eq(MessageStatus::AwaitingApproval.as_str()))
+        .update(db::values! { status: MessageStatus::Completed.as_str() })
+        .await?;
+    Ok(claimed > 0)
+}
 
-    if let Some(last_assistant_idx) = messages.iter().rposition(|m| m.role == AiRole::Assistant) {
-        for msg in &messages[last_assistant_idx + 1..] {
-            for res in msg.tool_results_iter() {
-                answered.insert(res.id.clone());
-            }
-        }
-        for call in messages[last_assistant_idx].tool_calls() {
-            if !answered.contains(&call.id) {
-                pending_calls.push(call.clone());
-            }
-        }
-    }
+/// Stores failed results for tool calls whose run was cut off, so the conversation can continue and
+/// the model knows to check before repeating them.
+async fn record_interrupted_tool_calls(
+    conversation_id: &str,
+    calls: Vec<ToolCall>,
+) -> laravel::Result<()> {
+    let results = calls
+        .into_iter()
+        .map(|call| ToolResult {
+            id: call.id,
+            name: call.name,
+            arguments: call.arguments,
+            output: ToolOutput::text(INTERRUPTED_TOOL_CALL_MESSAGE),
+            result_id: call.result_id,
+            failed: true,
+            denied: false,
+        })
+        .collect();
+    let message = Message::tool_results(results);
+    let payload = serde_json::to_string(&message)?;
 
-    pending_calls
+    // The caller holds the conversation lock. The transaction keeps the lost-connection retry from
+    // inserting the message twice.
+    let conversation_id = conversation_id.to_owned();
+    db::transaction(async move |_tx| {
+        db::table("agent_conversation_messages")
+            .insert(db::values! {
+                conversation_id: conversation_id.as_str(),
+                agent: "StokeEditorialAgent",
+                role: "tool",
+                status: MessageStatus::Completed.as_str(),
+                content: message.text(),
+                payload: payload.as_str(),
+                created_at: laravel::now().timestamp(),
+            })
+            .await?;
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+/// Site the conversation's latest turn ran on, as recorded in its `meta`.
+fn conversation_site(conv: &ConversationRecordRow) -> Option<String> {
+    parse_optional_json_str(conv.meta.as_deref())
+        .get(CONVERSATION_SITE_META_KEY)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+fn is_task_owner(run: &WorkflowRunSummary, user: &User) -> bool {
+    run.attributes
+        .get("owner_user_id")
+        .is_some_and(|owner| *owner == user.id.to_string())
 }
 
 fn normalize_decision(decision: Decision) -> Result<Decision, Response> {
@@ -1396,11 +1532,13 @@ fn validate_decisions_against_pending(
     Ok(())
 }
 
+// Sites come from `content_store.config()`, which `PUT /cp/settings` reloads. `state.config` is fixed
+// at boot, so a site added since then would be missing from it.
 fn default_site_handle(state: &AppState) -> String {
-    state
-        .config
+    let config = state.content_store.config();
+    config
         .default_site()
-        .or_else(|| state.config.sites.first())
+        .or_else(|| config.sites.first())
         .map(|s| s.handle.clone())
         .unwrap_or_else(|| "default".to_owned())
 }
@@ -1410,8 +1548,9 @@ fn resolve_active_site(
     session: &Session,
     requested: Option<&str>,
 ) -> Result<String, Response> {
+    let config = state.content_store.config();
     if let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) {
-        if state.config.site(raw).is_some() {
+        if config.site(raw).is_some() {
             return Ok(raw.to_owned());
         }
         return Err(cp_json_error(
@@ -1423,7 +1562,7 @@ fn resolve_active_site(
 
     if let Some(from_session) = session
         .get::<String>(ACTIVE_SITE_SESSION_KEY)
-        .filter(|handle| state.config.site(handle).is_some())
+        .filter(|handle| config.site(handle).is_some())
     {
         return Ok(from_session);
     }

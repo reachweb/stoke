@@ -86,7 +86,8 @@ impl Agent for StokeEditorialAgent {
     }
 
     fn instructions(&self) -> String {
-        let cfg = &self.state.config;
+        // Live config, so sites added in Control Panel settings are known without a restart.
+        let cfg = self.state.content_store.config();
         let site_cfg = cfg
             .site(&self.session.active_site)
             .or_else(|| cfg.default_site())
@@ -157,8 +158,8 @@ impl Agent for StokeEditorialAgent {
     }
 
     fn tools(&self) -> Tools<Self> {
-        let cfg = &self.state.config;
-        let ai_cfg = cfg.ai.clone();
+        let cfg = self.state.content_store.config();
+        let ai_cfg = self.state.config.ai.clone();
         let brand_name = cfg.brand.name.clone();
 
         let origin_site = cfg
