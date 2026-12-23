@@ -1,0 +1,2619 @@
+//! Integration & security test suite for `R8.1` Wave 5 — Embedded `StokeEditorialAgent`,
+//! RBAC CMS Tool Bridge, Persisted Conversations, Multi-Protocol Streaming, Human-in-the-Loop
+//! Approvals, and Durable `AiEditorialTaskWorkflow`:
+//!
+//! 1. Agent configuration invariants (`cache_instructions`, `cache_tool_definitions`,
+//!    `tool_call_concurrency = 4`, `max_conversation_messages = 50`, `Stop::after_steps` +
+//!    `Stop::on_token_budget`, `prepare_step` history pruning via `ai::prune_messages`,
+//!    `StokeTokenBudgetMiddleware`).
+//! 2. Strict CP `Role` RBAC isolation across all read & write tools (`list_collections`,
+//!    `get_blueprint`, `query_entries`, `get_entry`, `search_content` hybrid FTS5+semantic,
+//!    `validate_project`, `check_broken_links`, `list_assets`, `upsert_entry_draft`,
+//!    `delete_entry`, `update_asset_meta`), plus `ToolContext::progress` streaming updates and
+//!    delegated sub-agents (`SeoAssistantAgent`, `TranslatorAgent` via `tools::agent`).
+//! 3. Persisted per-user conversations (`GET/DELETE /cp/api/ai/conversations`, cross-user `404`,
+//!    disabled AI `503 ai_not_configured`, guest `401`).
+//! 4. Multi-protocol streaming SSE (`?protocol=default|vercel|ag_ui`, `x-vercel-ai-ui-message-stream: v1`,
+//!    AG-UI `RUN_STARTED`/`TEXT_MESSAGE_CONTENT`/`RUN_FINISHED`/`interrupt`, `Cache-Control: private, no-store`).
+//! 5. Tool approval pause -> `409 ApprovalMismatch` -> Reject -> Edit -> Approve flows on
+//!    `delete_entry` (live backlink count in reason), `upsert_entry_draft` (Published/Scheduled/V2.3
+//!    lineage + Blueprint `422` self-repair), and `update_asset_meta` (non-empty alt/caption overwrite).
+//! 6. `draft_only_policy` enforcement (cannot write or publish live without approval; downgrades
+//!    requested `published` writes to `in_review` + `EditorialReview`; blocks live/scheduled edits).
+//! 7. Durable `AiEditorialTaskWorkflow` + `private-cp.ai.task.{task_id}` Reverb channel auth +
+//!    `POST /cp/api/ai/tasks` + `POST /cp/api/ai/tasks/{task_id}/decide` across simulated restart,
+//!    including live RBAC role-revocation enforcement on resume.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use app::ai::agents::{
+    EDITORIAL_MAX_CONVERSATION_MESSAGES, EDITORIAL_PRUNE_MESSAGE_THRESHOLD,
+    EDITORIAL_TOOL_CALL_CONCURRENCY, GeneratedSeoMeta, SeoAssistantAgent, StokeEditorialAgent,
+    TranslatedEntryPatch, TranslatorAgent,
+};
+use app::ai::tools::EditorSession;
+use app::compat::ai::record_daily_token_usage;
+use app::models::{AuditLog, EditorialReview, Revision, Role, User};
+use app::state::AppState;
+use app::workflows::{
+    AiEditorialTaskOutcome, AiEditorialTaskWorkflow, ai_editorial_task_channel_name,
+    ai_editorial_task_token,
+};
+use laravel::Application;
+use laravel::ai::{
+    self, Agent as _, ContentPart, Decision, Decisions, Message, Reply, StoppedBy, ToolCall,
+    ToolOutput, ToolResult,
+};
+use laravel::broadcast;
+use laravel::cache;
+use laravel::db;
+use laravel::model::create;
+use laravel::testing::prelude::*;
+use laravel::time::ToSpan;
+use serde_json::{Value, json};
+use stoke_core::schema::{EntryStatus, FieldValue};
+use tempfile::TempDir;
+
+const ARTICLE_PUB_ID: &str = "01JW5ARTPUB000000000000001";
+const ARTICLE_DRAFT_ID: &str = "01JW5ARTDRF000000000000002";
+const ARTICLE_SCHED_ID: &str = "01JW5ARTSCH000000000000003";
+const ARTICLE_ORIGIN_DRAFT_ID: &str = "01JW5ARTORG000000000000004";
+const ARTICLE_FR_PUB_ID: &str = "01JW5ARTFRP000000000000005";
+const ARTICLE_REF_ID: &str = "01JW5ARTREF000000000000006";
+const PAGE_PUB_ID: &str = "01JW5PAGPUB000000000000001";
+
+const TEST_REVERB_APP_KEY: &str = "stoke-studio-key";
+const TEST_REVERB_APP_SECRET: &str = "stoke-studio-secret-never-expose";
+
+fn tiny_png_bytes() -> Vec<u8> {
+    let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([27, 27, 31, 255]));
+    let mut buf = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut buf, image::ImageFormat::Png)
+        .expect("encode png");
+    buf.into_inner()
+}
+
+fn build_studio_workspace() -> TempDir {
+    let dir = TempDir::new().expect("temp workspace");
+    let root = dir.path();
+
+    fs::create_dir_all(root.join("config")).unwrap();
+    fs::create_dir_all(root.join("blueprints/collections/articles")).unwrap();
+    fs::create_dir_all(root.join("blueprints/collections/pages")).unwrap();
+    fs::create_dir_all(root.join("content/collections/articles/en")).unwrap();
+    fs::create_dir_all(root.join("content/collections/articles/fr")).unwrap();
+    fs::create_dir_all(root.join("content/collections/pages/en")).unwrap();
+    fs::create_dir_all(root.join("content/trees/navigations/en")).unwrap();
+    fs::create_dir_all(root.join("storage/app/public/assets/heroes/.meta")).unwrap();
+    fs::create_dir_all(root.join("templates/articles")).unwrap();
+    fs::create_dir_all(root.join("templates/pages")).unwrap();
+
+    fs::write(
+        root.join("config/stoke.yaml"),
+        r##"
+brand:
+  name: Fieldnotes Journal
+  accent_hex: "#1B1B1F"
+  cp_prefix: /cp
+sites:
+  - handle: en
+    name: English
+    locale: en
+    url_prefix: /
+    url: https://fieldnotes.dev
+    default: true
+  - handle: fr
+    name: French
+    locale: fr
+    url_prefix: /fr
+    url: https://fieldnotes.dev
+    default: false
+    fallback_site: en
+media:
+  max_width: 2048
+  max_height: 2048
+  max_upload_bytes: 5242880
+"##,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("blueprints/collections/articles/article.yaml"),
+        r#"
+handle: article
+namespace: collections/articles
+title: Article
+sections:
+  main:
+    display: Content
+    placement: main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+        localizable: true
+      - handle: summary
+        display: Summary
+        type: textarea
+        localizable: true
+      - handle: related
+        display: Related Articles
+        type: entries
+        config:
+          collections:
+            - articles
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("blueprints/collections/pages/page.yaml"),
+        r#"
+handle: page
+namespace: collections/pages
+title: Page
+sections:
+  main:
+    display: Content
+    placement: main
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+      - handle: secret_notes
+        display: Secret Notes
+        type: textarea
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("content/collections/articles/collection.yaml"),
+        "title: Articles\nroute: /articles/{slug}\ntemplate: articles/show\ndefault_blueprint: collections/articles/article\n",
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("content/collections/pages/collection.yaml"),
+        "title: Pages\nroute: /{slug}\ntemplate: pages/show\ndefault_blueprint: collections/pages/page\n",
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("templates/articles/show.html"),
+        "<!doctype html><html><body><h1>{{ entry.title }}</h1><p>{{ entry.summary }}</p><a href=\"/articles/published-guide\">Guide</a></body></html>",
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("templates/pages/show.html"),
+        "<!doctype html><html><body><h1>{{ entry.title }}</h1><p>{{ entry.secret_notes }}</p></body></html>",
+    )
+    .unwrap();
+
+    // Published article
+    fs::write(
+        root.join("content/collections/articles/en/published-guide.md"),
+        format!(
+            r#"---
+id: {ARTICLE_PUB_ID}
+blueprint: collections/articles/article
+site: en
+slug: published-guide
+status: published
+published_at: 2026-12-01T10:00:00Z
+updated_at: 2026-12-18T10:00:00Z
+title: Published Flat-File Guide
+summary: Architecture notes for flat-file content.
+---
+Full guide on deterministic flat-file CMS builds.
+"#
+        ),
+    )
+    .unwrap();
+
+    // Draft article referenced by ARTICLE_REF_ID + main navigation (2 live backlinks!)
+    fs::write(
+        root.join("content/collections/articles/en/winter-draft.md"),
+        format!(
+            r#"---
+id: {ARTICLE_DRAFT_ID}
+blueprint: collections/articles/article
+site: en
+slug: winter-draft
+status: draft
+updated_at: 2026-12-19T10:00:00Z
+title: Winter Draft Notes
+summary: Early draft notes on semantic search.
+---
+Draft markdown body discussing semantic search and vector ranking.
+"#
+        ),
+    )
+    .unwrap();
+
+    // Referring article pointing to ARTICLE_DRAFT_ID via `related` field
+    fs::write(
+        root.join("content/collections/articles/en/referring-note.md"),
+        format!(
+            r#"---
+id: {ARTICLE_REF_ID}
+blueprint: collections/articles/article
+site: en
+slug: referring-note
+status: draft
+updated_at: 2026-12-19T11:00:00Z
+title: Referring Editorial Note
+summary: Points to the winter draft.
+related:
+  - {ARTICLE_DRAFT_ID}
+---
+Cross-referencing entry.
+"#
+        ),
+    )
+    .unwrap();
+
+    // Scheduled article (V2.3 protection test)
+    fs::write(
+        root.join("content/collections/articles/en/scheduled-launch.md"),
+        format!(
+            r#"---
+id: {ARTICLE_SCHED_ID}
+blueprint: collections/articles/article
+site: en
+slug: scheduled-launch
+status: scheduled
+published_at: 2027-01-15T12:00:00Z
+updated_at: 2026-12-19T12:00:00Z
+title: Scheduled Launch Announcement
+summary: Scheduled for release next month.
+---
+Embargoed announcement.
+"#
+        ),
+    )
+    .unwrap();
+
+    // Draft origin entry whose French translation is Published (V2.3 ancestor lineage test)
+    fs::write(
+        root.join("content/collections/articles/en/origin-draft.md"),
+        format!(
+            r#"---
+id: {ARTICLE_ORIGIN_DRAFT_ID}
+blueprint: collections/articles/article
+site: en
+slug: origin-draft
+status: draft
+updated_at: 2026-12-19T13:00:00Z
+title: Origin Draft Inherited By French
+summary: Shared summary inherited by live French entry.
+---
+Origin draft body.
+"#
+        ),
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("content/collections/articles/fr/origin-draft-fr.md"),
+        format!(
+            r#"---
+id: {ARTICLE_FR_PUB_ID}
+blueprint: collections/articles/article
+site: fr
+origin_id: {ARTICLE_ORIGIN_DRAFT_ID}
+slug: origin-draft-fr
+status: published
+published_at: 2026-12-10T10:00:00Z
+updated_at: 2026-12-19T14:00:00Z
+title: Version Francaise Publiee
+---
+Contenu publie.
+"#
+        ),
+    )
+    .unwrap();
+
+    // Restricted collection entry (`pages`)
+    fs::write(
+        root.join("content/collections/pages/en/internal-roadmap.md"),
+        format!(
+            r#"---
+id: {PAGE_PUB_ID}
+blueprint: collections/pages/page
+site: en
+slug: internal-roadmap
+status: published
+published_at: 2026-12-01T10:00:00Z
+updated_at: 2026-12-18T10:00:00Z
+title: Confidential Internal Roadmap
+secret_notes: Top-secret Q4 executive plans.
+---
+Restricted page body only visible to page editors.
+"#
+        ),
+    )
+    .unwrap();
+
+    // Navigation referencing ARTICLE_DRAFT_ID (2nd backlink)
+    fs::write(
+        root.join("content/trees/navigations/en/main.yaml"),
+        format!(
+            r#"title: Main Navigation
+tree:
+  - id: nav_1
+    title: Winter Draft Link
+    entry_id: {ARTICLE_DRAFT_ID}
+"#
+        ),
+    )
+    .unwrap();
+
+    // Assets: one with existing non-empty alt/caption, one with empty alt
+    fs::write(
+        root.join("storage/app/public/assets/heroes/with-alt.png"),
+        tiny_png_bytes(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("storage/app/public/assets/heroes/.meta/with-alt.png.yaml"),
+        "alt: Existing hero description\ncaption: Existing hero caption\nfocal_point:\n  - 0.5\n  - 0.5\nwidth: 4\nheight: 4\nmime: image/png\nbytes: 69\n",
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("storage/app/public/assets/heroes/blank-alt.png"),
+        tiny_png_bytes(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("storage/app/public/assets/heroes/.meta/blank-alt.png.yaml"),
+        "focal_point:\n  - 0.5\n  - 0.5\nwidth: 4\nheight: 4\nmime: image/png\nbytes: 69\n",
+    )
+    .unwrap();
+
+    dir
+}
+
+fn studio_app(root: &Path, extra_envs: &[(&str, &str)]) -> Application {
+    let mut envs: Vec<(&str, &str)> = vec![
+        ("DB_CONNECTION", "sqlite"),
+        ("DATABASE_URL", "sqlite::memory:"),
+        ("BROADCAST_CONNECTION", "reverb"),
+        ("REVERB_APP_ID", "stoke-studio-app"),
+        ("REVERB_APP_KEY", TEST_REVERB_APP_KEY),
+        ("REVERB_APP_SECRET", TEST_REVERB_APP_SECRET),
+        ("REVERB_HOST", "127.0.0.1"),
+        ("REVERB_PORT", "8080"),
+        ("REVERB_SCHEME", "http"),
+        ("STOKE_AI_ENABLED", "true"),
+        ("STOKE_AI_PROVIDER", "openai"),
+        ("OPENAI_API_KEY", "sk-test-fake-studio-key"),
+        ("STOKE_AI_DRAFT_ONLY_POLICY", "false"),
+        ("STOKE_AI_RATE_LIMIT_RPM", "120"),
+    ];
+    envs.extend_from_slice(extra_envs);
+    app::app::configure_with_root(root)
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs(envs)
+        .refresh_database()
+        .create()
+}
+
+async fn assign_role(user: &User, role: &Role) -> laravel::Result<()> {
+    let uid = user.id;
+    let rid = role.id;
+    db::query!("INSERT INTO user_roles (user_id, role_id) VALUES ({uid}, {rid})")
+        .insert()
+        .await?;
+    Ok(())
+}
+
+async fn create_admin_user(name: &str, email: &str) -> laravel::Result<User> {
+    create!(User {
+        name: name,
+        email: email,
+        password: "password-secret-123",
+        is_super_admin: true,
+    })
+    .await
+}
+
+async fn create_user_with_permissions(
+    name: &str,
+    email: &str,
+    role_handle: &str,
+    permissions: Value,
+) -> laravel::Result<User> {
+    let role = create!(Role {
+        handle: role_handle,
+        title: role_handle,
+        permissions: permissions,
+    })
+    .await?;
+    let user = create!(User {
+        name: name,
+        email: email,
+        password: "password-secret-123",
+    })
+    .await?;
+    assign_role(&user, &role).await?;
+    Ok(user)
+}
+
+/// Extracts all JSON payloads from default Laravel SSE `event: <name>\ndata: <json>` frames.
+fn parse_sse_events(body: &str) -> Vec<(String, Value)> {
+    let mut events = Vec::new();
+    let mut current_event = "message".to_owned();
+    for line in body.lines() {
+        if let Some(name) = line.strip_prefix("event:") {
+            current_event = name.trim().to_owned();
+        } else if let Some(data) = line.strip_prefix("data:") {
+            let trimmed = data.trim();
+            if let Ok(json) = serde_json::from_str::<Value>(trimmed) {
+                events.push((current_event.clone(), json));
+            }
+            current_event = "message".to_owned();
+        }
+    }
+    events
+}
+
+// ============================================================================
+// 1. Agent Options, prepare_step Pruning, Sub-Agents & Token Budget
+// ============================================================================
+
+#[laravel::test]
+async fn editorial_agent_options_pruning_subagents_and_token_budget() -> laravel::Result<()> {
+    let dir = build_studio_workspace();
+    let app = studio_app(dir.path(), &[("STOKE_AI_DAILY_TOKEN_BUDGET", "500")]);
+
+    app.scope(async || {
+        let admin = create_admin_user("Elena Vance", "elena@fieldnotes.dev").await?;
+        let state = laravel::resolve::<AppState>().await?;
+        let session = EditorSession {
+            user_id: admin.id,
+            is_super_admin: true,
+            roles: Vec::new(),
+            active_site: "en".to_owned(),
+            draft_only_policy: false,
+        };
+        let agent = StokeEditorialAgent::for_editor(Arc::new((*state).clone()), session.clone());
+
+        // Verify required AgentOptions invariants.
+        let opts = agent.options();
+        assert!(opts.cache_instructions);
+        assert!(opts.cache_tool_definitions);
+        assert_eq!(opts.tool_call_concurrency, Some(EDITORIAL_TOOL_CALL_CONCURRENCY));
+        assert_eq!(opts.tool_call_concurrency, Some(4));
+        assert_eq!(opts.max_conversation_messages, Some(EDITORIAL_MAX_CONVERSATION_MESSAGES));
+        assert_eq!(opts.max_conversation_messages, Some(50));
+
+        // Verify all 11 bridge tools + 2 sub-agents are registered.
+        let tool_names: Vec<String> = agent
+            .tools()
+            .definitions()
+            .into_iter()
+            .map(|d| d.name().to_owned())
+            .collect();
+        for expected in [
+            "list_collections",
+            "get_blueprint",
+            "query_entries",
+            "get_entry",
+            "search_content",
+            "validate_project",
+            "check_broken_links",
+            "list_assets",
+            "upsert_entry_draft",
+            "delete_entry",
+            "update_asset_meta",
+            "seo_assistant",
+            "translator",
+        ] {
+            assert!(
+                tool_names.iter().any(|n| n == expected),
+                "missing expected tool `{expected}` in {tool_names:?}"
+            );
+        }
+
+        // Verify `stop_when` includes Stop::after_steps + Stop::on_token_budget.
+        assert_eq!(agent.stop_when().len(), 2);
+
+        // Verify `prepare_step` leaves <= 16 messages untouched and prunes old reasoning + tool calls
+        // once history exceeds 16 messages.
+        let mut long_history: Vec<Message> = Vec::new();
+        for i in 0..(EDITORIAL_PRUNE_MESSAGE_THRESHOLD + 4) {
+            if i % 3 == 0 {
+                long_history.push(Message::user(format!("Turn {i}")));
+            } else if i % 3 == 1 {
+                let call_id = format!("call_{i}");
+                long_history.push(Message::assistant_step(
+                    format!("Checking {i}"),
+                    format!("Hidden chain-of-thought {i}"),
+                    vec![ToolCall {
+                        id: call_id,
+                        name: "list_collections".to_owned(),
+                        arguments: json!({}),
+                        result_id: None,
+                    }],
+                    Vec::new(),
+                    None,
+                ));
+            } else {
+                let call_id = format!("call_{}", i - 1);
+                long_history.push(Message::tool_results(vec![ToolResult {
+                    id: call_id,
+                    name: "list_collections".to_owned(),
+                    arguments: json!({}),
+                    output: ToolOutput::text("[]"),
+                    result_id: None,
+                    failed: false,
+                    denied: false,
+                }]));
+            }
+        }
+        assert!(long_history.len() > EDITORIAL_PRUNE_MESSAGE_THRESHOLD);
+
+        let initial_reasoning_count: usize = long_history
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter(|p| matches!(p, ContentPart::Reasoning { .. }))
+            .count();
+        let initial_tool_calls: usize = long_history
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter(|p| matches!(p, ContentPart::ToolCall(_)))
+            .count();
+        assert!(initial_reasoning_count > 1);
+        assert!(initial_tool_calls > 2);
+
+        let observed_step_messages: Arc<Mutex<Option<Vec<Message>>>> = Arc::new(Mutex::new(None));
+        let capture = Arc::clone(&observed_step_messages);
+        let prune_fake = StokeEditorialAgent::fake()
+            .script([Reply::text("Pruned turn complete.")])
+            .prevent_stray_prompts();
+
+        let _prune_resp = StokeEditorialAgent::for_editor(Arc::new((*state).clone()), session.clone())
+            .with_messages(long_history.clone())
+            .on_step_start(move |step| {
+                let capture = Arc::clone(&capture);
+                let msgs = step.messages().to_vec();
+                async move {
+                    *capture.lock().unwrap() = Some(msgs);
+                }
+            })
+            .await?;
+        drop(prune_fake);
+
+        let prepared_messages = observed_step_messages
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("on_step_start observed prepared messages");
+        let pruned_reasoning_count: usize = prepared_messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter(|p| matches!(p, ContentPart::Reasoning { .. }))
+            .count();
+        let pruned_tool_calls: usize = prepared_messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter(|p| matches!(p, ContentPart::ToolCall(_)))
+            .count();
+        assert!(
+            pruned_reasoning_count < initial_reasoning_count,
+            "expected prepare_step to prune old reasoning blocks"
+        );
+        assert!(
+            pruned_tool_calls < initial_tool_calls,
+            "expected prepare_step to prune old tool calls"
+        );
+
+        // Verify sub-agent delegation (`seo_assistant` + `translator`).
+        let editorial_fake = StokeEditorialAgent::fake()
+            .script([
+                Reply::calls(vec![
+                    (
+                        "seo_assistant".to_owned(),
+                        json!({ "prompt": "Generate SEO for Published Flat-File Guide" }),
+                    ),
+                    (
+                        "translator".to_owned(),
+                        json!({ "prompt": "Translate title to French" }),
+                    ),
+                ]),
+                Reply::text("Delegated SEO and translation completed."),
+            ])
+            .prevent_stray_prompts();
+        let seo_fake = SeoAssistantAgent::fake()
+            .reply(GeneratedSeoMeta {
+                seo_title: "Flat-File Guide — Fieldnotes".to_owned(),
+                seo_description:
+                    "Deterministic flat-file architecture guide for editors and engineers."
+                        .to_owned(),
+                excerpt: "Architecture notes for flat-file content.".to_owned(),
+                suggested_keywords: vec!["flat-file".to_owned(), "cms".to_owned()],
+            })
+            .prevent_stray_prompts();
+        let translator_fake = TranslatorAgent::fake()
+            .reply(TranslatedEntryPatch {
+                title: Some("Guide Fichiers Plats".to_owned()),
+                slug: Some("guide-fichiers-plats".to_owned()),
+                fields: BTreeMap::from([(
+                    "title".to_owned(),
+                    json!("Guide Fichiers Plats"),
+                )]),
+                body_markdown: Some("Contenu traduit.".to_owned()),
+                translator_notes: None,
+            })
+            .prevent_stray_prompts();
+
+        let sub_resp = StokeEditorialAgent::for_editor(Arc::new((*state).clone()), session.clone())
+            .prompt("Run SEO and translation helpers.")
+            .await?;
+        assert_eq!(sub_resp.output, "Delegated SEO and translation completed.");
+        editorial_fake.assert_tool_called("seo_assistant");
+        editorial_fake.assert_tool_called("translator");
+        seo_fake.assert_prompted_times(1);
+        translator_fake.assert_prompted_times(1);
+        drop(editorial_fake);
+        drop(seo_fake);
+        drop(translator_fake);
+
+        // Verify `StokeTokenBudgetMiddleware` halts execution once daily budget (500) is spent.
+        record_daily_token_usage(500).await?;
+        let budget_fake = StokeEditorialAgent::fake()
+            .script([Reply::text("Should not run")])
+            .prevent_stray_prompts();
+        let halted = StokeEditorialAgent::for_editor(Arc::new((*state).clone()), session)
+            .prompt("Check budget")
+            .await?;
+        assert_eq!(halted.stopped_by, StoppedBy::Middleware);
+        drop(budget_fake);
+
+        Ok(())
+    })
+    .await
+}
+
+// ============================================================================
+// 2. Strict RBAC Isolation Across All CMS Tools + Hybrid Search + Progress
+// ============================================================================
+
+#[laravel::test]
+async fn cms_tool_bridge_enforces_exact_cp_role_rbac_and_emits_progress() -> laravel::Result<()> {
+    let dir = build_studio_workspace();
+    let app = studio_app(
+        dir.path(),
+        &[
+            ("STOKE_AI_EMBEDDINGS_ENABLED", "true"),
+            ("STOKE_AI_EMBEDDINGS_DIMENSIONS", "4"),
+        ],
+    );
+
+    app.scope(async || {
+        // User has read-only access strictly to `articles` (NO `pages`, NO writes, NO assets).
+        let articles_reader = create_user_with_permissions(
+            "Maya Reader",
+            "maya@fieldnotes.dev",
+            "articles_reader",
+            json!(["entries.view:articles"]),
+        )
+        .await?;
+
+        // Reindex semantic embeddings for both `articles` and restricted `pages` to prove
+        // hybrid search strictly strips restricted `pages` hits!
+        let _emb_fake = ai::fake_embeddings().reply_with(|req| {
+            req.inputs
+                .iter()
+                .map(|_| ai::Embedding::new(vec![1.0_f32, 0.0, 0.0, 0.0]))
+                .collect()
+        });
+        let state = laravel::resolve::<AppState>().await?;
+        let graph = state.content_store.load();
+        let _ = state.semantic_search().rebuild_all(&graph).await;
+
+        let fake = StokeEditorialAgent::fake()
+            .script([
+                // Concurrent read calls across authorized + restricted targets.
+                Reply::calls(vec![
+                    ("list_collections".to_owned(), json!({})),
+                    (
+                        "get_blueprint".to_owned(),
+                        json!({ "key": "collections/articles/article" }),
+                    ),
+                    (
+                        "get_blueprint".to_owned(),
+                        json!({ "key": "collections/pages/page" }),
+                    ),
+                    ("query_entries".to_owned(), json!({ "collection": "pages" })),
+                    ("query_entries".to_owned(), json!({})),
+                    ("get_entry".to_owned(), json!({ "id": PAGE_PUB_ID })),
+                    ("get_entry".to_owned(), json!({ "id": ARTICLE_PUB_ID })),
+                    (
+                        "search_content".to_owned(),
+                        json!({ "query": "Confidential Internal Roadmap", "mode": "hybrid" }),
+                    ),
+                    ("list_assets".to_owned(), json!({})),
+                    (
+                        "upsert_entry_draft".to_owned(),
+                        json!({
+                            "collection": "pages",
+                            "slug": "hacked-page",
+                            "data": { "title": "Unauthorized" }
+                        }),
+                    ),
+                    (
+                        "upsert_entry_draft".to_owned(),
+                        json!({
+                            "collection": "articles",
+                            "slug": "origin-leak-attempt",
+                            "origin_id": PAGE_PUB_ID,
+                            "data": { "title": "Cross-collection origin injection" }
+                        }),
+                    ),
+                    (
+                        "update_asset_meta".to_owned(),
+                        json!({ "path": "heroes/blank-alt.png", "alt": "Sneaky alt" }),
+                    ),
+                ]),
+                Reply::text("RBAC audit completed."),
+            ])
+            .prevent_stray_prompts();
+
+        let chat_resp = app
+            .post("/cp/api/ai/chat")
+            .acting_as(&articles_reader)
+            .json(json!({ "message": "Audit workspace access" }))
+            .await;
+        chat_resp.assert_ok();
+        let events = parse_sse_events(&chat_resp.text());
+
+        let tool_results: Vec<&Value> = events
+            .iter()
+            .filter(|(name, payload)| {
+                name == "tool_result" && payload["preliminary"] == json!(false)
+            })
+            .map(|(_, payload)| &payload["result"])
+            .collect();
+
+        // 1. `list_collections` returns ONLY `articles` (never `pages`).
+        let list_cols = tool_results
+            .iter()
+            .find(|r| r["name"] == "list_collections")
+            .expect("list_collections result");
+        assert_eq!(list_cols["failed"], json!(false));
+        let col_handles: Vec<&str> = list_cols["output"]["value"]["collections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["handle"].as_str().unwrap())
+            .collect();
+        assert_eq!(col_handles, vec!["articles"]);
+
+        // 2. `get_blueprint` succeeds for articles, fails 403 for pages.
+        let bp_ok = tool_results
+            .iter()
+            .find(|r| {
+                r["name"] == "get_blueprint"
+                    && r["arguments"]["key"] == "collections/articles/article"
+            })
+            .expect("articles blueprint");
+        assert_eq!(bp_ok["failed"], json!(false));
+
+        let bp_denied = tool_results
+            .iter()
+            .find(|r| {
+                r["name"] == "get_blueprint" && r["arguments"]["key"] == "collections/pages/page"
+            })
+            .expect("pages blueprint denied");
+        assert_eq!(bp_denied["failed"], json!(true));
+        assert!(
+            bp_denied["output"]["value"]
+                .as_str()
+                .unwrap()
+                .contains("Permission denied")
+        );
+
+        // 3. `query_entries` denied on `pages`, and unscoped query excludes `pages`.
+        let q_pages = tool_results
+            .iter()
+            .find(|r| r["name"] == "query_entries" && r["arguments"]["collection"] == "pages")
+            .expect("query pages denied");
+        assert_eq!(q_pages["failed"], json!(true));
+
+        let q_all = tool_results
+            .iter()
+            .find(|r| r["name"] == "query_entries" && r["arguments"].get("collection").is_none())
+            .expect("unscoped query");
+        assert_eq!(q_all["failed"], json!(false));
+        let queried_entries = q_all["output"]["value"]["entries"].as_array().unwrap();
+        assert!(!queried_entries.is_empty());
+        assert!(
+            queried_entries
+                .iter()
+                .all(|e| e["collection"] == "articles"),
+            "unscoped query leaked non-articles entry: {queried_entries:?}"
+        );
+
+        // 4. `get_entry` denied on PAGE_PUB_ID (no secret OR restricted collection name leak!), allowed on ARTICLE_PUB_ID.
+        let get_page = tool_results
+            .iter()
+            .find(|r| r["name"] == "get_entry" && r["arguments"]["id"] == PAGE_PUB_ID)
+            .expect("get_entry page denied");
+        assert_eq!(get_page["failed"], json!(true));
+        assert!(!get_page.to_string().contains("Top-secret Q4"));
+        assert!(
+            !get_page["output"]["value"]
+                .as_str()
+                .unwrap()
+                .contains("pages"),
+            "get_entry error must not leak restricted collection name: {get_page}"
+        );
+
+        let get_art = tool_results
+            .iter()
+            .find(|r| r["name"] == "get_entry" && r["arguments"]["id"] == ARTICLE_PUB_ID)
+            .expect("get_entry article ok");
+        assert_eq!(get_art["failed"], json!(false));
+        assert_eq!(get_art["output"]["value"]["slug"], "published-guide");
+
+        // 5. `search_content` (hybrid) NEVER leaks restricted `pages` hits.
+        let search_res = tool_results
+            .iter()
+            .find(|r| r["name"] == "search_content")
+            .expect("search_content");
+        assert_eq!(search_res["failed"], json!(false));
+        assert!(!search_res.to_string().contains(PAGE_PUB_ID));
+        assert!(!search_res.to_string().contains("Top-secret"));
+
+        // 6. `list_assets`, `upsert_entry_draft`, `update_asset_meta` all fail 403 immediately
+        //    (without pausing for approval or touching disk).
+        for tool_name in ["list_assets", "upsert_entry_draft", "update_asset_meta"] {
+            let res = tool_results
+                .iter()
+                .find(|r| r["name"] == tool_name)
+                .unwrap_or_else(|| panic!("missing result for {tool_name}"));
+            assert_eq!(res["failed"], json!(true), "{tool_name} must fail RBAC");
+            assert!(
+                res["output"]["value"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Permission denied")
+            );
+        }
+        assert!(
+            state
+                .content_store
+                .load()
+                .entries_by_id
+                .values()
+                .all(|e| e.slug != "hacked-page" && e.slug != "origin-leak-attempt")
+        );
+
+        fake.assert_prompted_times(1);
+        drop(fake);
+
+        // 7. Verify `validate_project` & `check_broken_links` emit `ToolContext::progress`
+        //    preliminary updates over SSE!
+        let admin = create_admin_user("Admin Progress", "admin-prog@fieldnotes.dev").await?;
+        let progress_fake = StokeEditorialAgent::fake()
+            .script([
+                Reply::calls(vec![
+                    ("validate_project".to_owned(), json!({ "scope": "all" })),
+                    (
+                        "check_broken_links".to_owned(),
+                        json!({ "include_drafts": false, "check_images": true }),
+                    ),
+                ]),
+                Reply::text("Validation and link check done."),
+            ])
+            .prevent_stray_prompts();
+
+        let prog_resp = app
+            .post("/cp/api/ai/chat")
+            .acting_as(&admin)
+            .json(json!({ "message": "Validate the project and check links" }))
+            .await;
+        prog_resp.assert_ok();
+        let prog_events = parse_sse_events(&prog_resp.text());
+        let prelim_tools: Vec<&str> = prog_events
+            .iter()
+            .filter(|(name, payload)| {
+                name == "tool_result" && payload["preliminary"] == json!(true)
+            })
+            .filter_map(|(_, payload)| payload["result"]["name"].as_str())
+            .collect();
+        assert!(
+            prelim_tools.contains(&"validate_project"),
+            "expected preliminary progress event from validate_project, got {prelim_tools:?}"
+        );
+        assert!(
+            prelim_tools.contains(&"check_broken_links"),
+            "expected preliminary progress event from check_broken_links, got {prelim_tools:?}"
+        );
+
+        progress_fake.assert_tool_called("validate_project");
+        progress_fake.assert_tool_called("check_broken_links");
+        drop(progress_fake);
+
+        // 8. User with `entries.create:articles` (NO `pages` access) CANNOT pass a restricted
+        //    `pages` entry ID as `origin_id` to inherit its fields.
+        let articles_writer = create_user_with_permissions(
+            "Articles Writer",
+            "writer@fieldnotes.dev",
+            "articles_writer",
+            json!(["entries.view:articles", "entries.create:articles", "entries.edit:articles"]),
+        )
+        .await?;
+        let origin_fake = StokeEditorialAgent::fake()
+            .script([
+                Reply::call(
+                    "upsert_entry_draft",
+                    json!({
+                        "collection": "articles",
+                        "slug": "sneaky-origin-inheritance",
+                        "origin_id": PAGE_PUB_ID,
+                        "data": { "title": "Sneaky Draft" }
+                    }),
+                ),
+                Reply::text("Cross-collection origin blocked."),
+            ])
+            .prevent_stray_prompts();
+        let origin_resp = app
+            .post("/cp/api/ai/chat")
+            .acting_as(&articles_writer)
+            .json(json!({ "message": "Create draft referencing restricted page origin" }))
+            .await;
+        origin_resp.assert_ok();
+        let origin_events = parse_sse_events(&origin_resp.text());
+        let origin_tool = origin_events
+            .iter()
+            .find(|(n, p)| n == "tool_result" && p["result"]["name"] == "upsert_entry_draft")
+            .expect("origin injection tool result");
+        assert_eq!(origin_tool.1["result"]["failed"], json!(true));
+        let origin_err = origin_tool.1["result"]["output"]["value"].as_str().unwrap();
+        assert!(origin_err.contains("Permission denied"));
+        assert!(!origin_err.contains("pages"));
+        assert!(
+            state
+                .content_store
+                .load()
+                .entries_by_id
+                .values()
+                .all(|e| e.slug != "sneaky-origin-inheritance")
+        );
+        origin_fake.assert_prompted_times(1);
+
+        Ok(())
+    })
+    .await
+}
+
+// ============================================================================
+// 3. Cross-User Conversation 404 Isolation & Disabled AI 503
+// ============================================================================
+
+#[laravel::test]
+async fn conversations_enforce_owner_only_404_and_disabled_ai_returns_503() -> laravel::Result<()> {
+    let dir = build_studio_workspace();
+    let app = studio_app(dir.path(), &[]);
+
+    app.scope(async || {
+        let alice = create_admin_user("Alice Owner", "alice@fieldnotes.dev").await?;
+        let bob = create_admin_user("Bob Other", "bob@fieldnotes.dev").await?;
+
+        // Guest gets 401.
+        app.get("/cp/api/ai/conversations")
+            .header("accept", "application/json")
+            .await
+            .assert_status(401);
+
+        let fake = StokeEditorialAgent::fake()
+            .script([Reply::text("Hello Alice, ready to edit!")])
+            .prevent_stray_prompts();
+
+        let chat = app
+            .post("/cp/api/ai/chat")
+            .acting_as(&alice)
+            .json(json!({ "message": "Hello studio" }))
+            .await;
+        chat.assert_ok();
+
+        // Alice lists her conversations.
+        let list_alice = app
+            .get("/cp/api/ai/conversations")
+            .acting_as(&alice)
+            .await;
+        list_alice.assert_ok();
+        let convs = list_alice.json()["conversations"].as_array().unwrap().clone();
+        assert_eq!(convs.len(), 1);
+        let conv_id = convs[0]["id"].as_str().unwrap().to_owned();
+        assert_eq!(convs[0]["awaitingApproval"], json!(false));
+
+        // Alice can fetch her own conversation.
+        let show_alice = app
+            .get(format!("/cp/api/ai/conversations/{conv_id}"))
+            .acting_as(&alice)
+            .await;
+        show_alice.assert_ok();
+        assert_eq!(show_alice.json()["conversation"]["id"], conv_id);
+        assert!(show_alice.json()["messages"].as_array().unwrap().len() >= 2);
+
+        // Bob (even as a super-admin!) MUST receive 404 on every cross-user conversation endpoint.
+        let list_bob = app.get("/cp/api/ai/conversations").acting_as(&bob).await;
+        list_bob.assert_ok();
+        assert!(list_bob.json()["conversations"].as_array().unwrap().is_empty());
+
+        app.get(format!("/cp/api/ai/conversations/{conv_id}"))
+            .acting_as(&bob)
+            .await
+            .assert_status(404);
+
+        app.delete(format!("/cp/api/ai/conversations/{conv_id}"))
+            .acting_as(&bob)
+            .await
+            .assert_status(404);
+
+        app.post("/cp/api/ai/chat")
+            .acting_as(&bob)
+            .json(json!({
+                "conversationId": conv_id,
+                "message": "Hijack attempt"
+            }))
+            .await
+            .assert_status(404);
+
+        app.post(format!("/cp/api/ai/conversations/{conv_id}/approvals"))
+            .acting_as(&bob)
+            .json(json!({ "fallback": { "action": "approve" } }))
+            .await
+            .assert_status(404);
+
+        // Alice deletes her conversation cleanly; subsequent GET returns 404.
+        let del = app
+            .delete(format!("/cp/api/ai/conversations/{conv_id}"))
+            .acting_as(&alice)
+            .await;
+        del.assert_ok();
+        assert_eq!(del.json()["deleted"], json!(true));
+
+        app.get(format!("/cp/api/ai/conversations/{conv_id}"))
+            .acting_as(&alice)
+            .await
+            .assert_status(404);
+
+        fake.assert_prompted_times(1);
+        Ok::<(), laravel::Error>(())
+    })
+    .await?;
+
+    // Disabled AI returns 503 ai_not_configured on chat & tasks.
+    let disabled_app = studio_app(dir.path(), &[("STOKE_AI_ENABLED", "false")]);
+    disabled_app
+        .scope(async || {
+            let admin = create_admin_user("Off Admin", "off@fieldnotes.dev").await?;
+            let resp = disabled_app
+                .post("/cp/api/ai/chat")
+                .acting_as(&admin)
+                .json(json!({ "message": "Hello" }))
+                .await;
+            resp.assert_status(503);
+            assert_eq!(resp.json()["error"], "ai_not_configured");
+
+            let task_resp = disabled_app
+                .post("/cp/api/ai/tasks")
+                .acting_as(&admin)
+                .json(json!({ "prompt": "Audit site" }))
+                .await;
+            task_resp.assert_status(503);
+            assert_eq!(task_resp.json()["error"], "ai_not_configured");
+            Ok(())
+        })
+        .await
+}
+
+// ============================================================================
+// 4. Multi-Protocol Streaming Headers & Formats (default | vercel | ag_ui)
+// ============================================================================
+
+#[laravel::test]
+async fn chat_supports_default_vercel_and_ag_ui_streaming_protocols() -> laravel::Result<()> {
+    let dir = build_studio_workspace();
+    let app = studio_app(dir.path(), &[]);
+
+    app.scope(async || {
+        let admin = create_admin_user("Stream Admin", "stream@fieldnotes.dev").await?;
+
+        let fake = StokeEditorialAgent::fake()
+            .script([Reply::text("Default SSE reply.")])
+            .script([Reply::text("Vercel UI reply.")])
+            .script([Reply::text("AG-UI protocol reply.")])
+            .prevent_stray_prompts();
+
+        // 1. Default Laravel SSE
+        let def_resp = app
+            .post("/cp/api/ai/chat?protocol=default")
+            .acting_as(&admin)
+            .json(json!({ "message": "Test default SSE" }))
+            .await;
+        def_resp.assert_ok();
+        let def_ct = def_resp.header("content-type").unwrap_or("");
+        assert!(def_ct.contains("text/event-stream"), "got content-type: {def_ct}");
+        let def_cc = def_resp.header("cache-control").unwrap_or("");
+        assert!(def_cc.contains("private") && def_cc.contains("no-store"));
+        assert!(def_resp.header("x-vercel-ai-ui-message-stream").is_none());
+        let def_body = def_resp.text();
+        assert!(def_body.contains("event: stream_start"));
+        assert!(def_body.contains("Default SSE reply."));
+        assert!(def_body.contains("event: stream_end"));
+
+        // 2. Vercel AI SDK UI Message Stream v1
+        let vercel_resp = app
+            .post("/cp/api/ai/chat?protocol=vercel")
+            .acting_as(&admin)
+            .json(json!({ "message": "Test Vercel stream" }))
+            .await;
+        vercel_resp.assert_ok();
+        assert_eq!(
+            vercel_resp.header("x-vercel-ai-ui-message-stream"),
+            Some("v1")
+        );
+        let vercel_body = vercel_resp.text();
+        assert!(vercel_body.contains("\"type\":\"text-delta\""));
+        assert!(vercel_body.contains("Vercel UI reply."));
+        assert!(vercel_body.contains("data: [DONE]"));
+
+        // 3. AG-UI Protocol
+        let ag_resp = app
+            .post("/cp/api/ai/chat?protocol=ag_ui")
+            .acting_as(&admin)
+            .json(json!({ "message": "Test AG-UI stream" }))
+            .await;
+        ag_resp.assert_ok();
+        assert!(ag_resp.header("content-type").unwrap_or("").contains("text/event-stream"));
+        let ag_body = ag_resp.text();
+        assert!(ag_body.contains("\"type\":\"RUN_STARTED\""));
+        assert!(ag_body.contains("\"type\":\"TEXT_MESSAGE_CONTENT\""));
+        assert!(ag_body.contains("AG-UI protocol reply."));
+        assert!(ag_body.contains("\"type\":\"RUN_FINISHED\""));
+
+        // 4. Unsupported protocol rejected cleanly with 422
+        let bad = app
+            .post("/cp/api/ai/chat?protocol=unsupported")
+            .acting_as(&admin)
+            .json(json!({ "message": "Bad protocol" }))
+            .await;
+        bad.assert_status(422);
+        assert_eq!(bad.json()["error"], "invalid_protocol");
+
+        fake.assert_prompted_times(3);
+        Ok(())
+    })
+    .await
+}
+
+// ============================================================================
+// 5. Approval Pause / Reject / Edit / Approve + 409 Mismatch + Asset Meta +
+//    Blueprint 422 Self-Repair
+// ============================================================================
+
+#[laravel::test]
+async fn approvals_cover_pause_mismatch_409_reject_edit_approve_and_asset_meta() -> laravel::Result<()>
+{
+    let dir = build_studio_workspace();
+    let app = studio_app(dir.path(), &[]);
+
+    app.scope(async || {
+        let admin = create_admin_user("Approval Admin", "approve@fieldnotes.dev").await?;
+        let state = laravel::resolve::<AppState>().await?;
+
+        // --- Part A: `delete_entry` always pauses with live backlink count (2: referring entry + nav) ---
+        let fake = StokeEditorialAgent::fake()
+            // Turn 1: agent calls delete_entry(ARTICLE_DRAFT_ID, force: false) -> pauses!
+            .script([Reply::call(
+                "delete_entry",
+                json!({ "id": ARTICLE_DRAFT_ID, "force": false }),
+            )])
+            // Turn 2 (after Reject with reason): agent replies acknowledging rejection.
+            .script([Reply::text("Understood, I kept Winter Draft Notes intact.")])
+            // Turn 3: agent proposes delete_entry again -> pauses!
+            .script([Reply::call(
+                "delete_entry",
+                json!({ "id": ARTICLE_DRAFT_ID, "force": false }),
+            )])
+            // Turn 4 (after Edit force: true): delete succeeds!
+            .script([Reply::text("Deleted Winter Draft Notes with force=true.")])
+            .prevent_stray_prompts();
+
+        let turn1 = app
+            .post("/cp/api/ai/chat")
+            .acting_as(&admin)
+            .json(json!({ "message": "Delete the winter draft" }))
+            .await;
+        turn1.assert_ok();
+        let turn1_events = parse_sse_events(&turn1.text());
+        let approval_evt = turn1_events
+            .iter()
+            .find(|(name, _)| name == "tool_approval_request")
+            .expect("expected tool_approval_request SSE event");
+        let pending_list = approval_evt.1["pending_approvals"].as_array().unwrap();
+        assert_eq!(pending_list.len(), 1);
+        let call_id_1 = pending_list[0]["id"].as_str().unwrap().to_owned();
+        let reason_1 = pending_list[0]["reason"].as_str().unwrap();
+        assert!(
+            reason_1.contains("Live backlinks: 2"),
+            "expected live backlink count 2 in approval reason, got: {reason_1}"
+        );
+
+        // Fetch conversation via GET and verify `awaitingApproval: true` + live backlink reason.
+        let conv_id = app
+            .get("/cp/api/ai/conversations")
+            .acting_as(&admin)
+            .await
+            .json()["conversations"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let show_paused = app
+            .get(format!("/cp/api/ai/conversations/{conv_id}"))
+            .acting_as(&admin)
+            .await;
+        show_paused.assert_ok();
+        assert_eq!(show_paused.json()["conversation"]["awaitingApproval"], json!(true));
+        assert_eq!(show_paused.json()["pendingApprovals"][0]["id"], call_id_1);
+        assert!(
+            show_paused.json()["pendingApprovals"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("Live backlinks: 2")
+        );
+
+        // Sending a new chat message while approvals are pending returns 409.
+        app.post("/cp/api/ai/chat")
+            .acting_as(&admin)
+            .json(json!({ "conversationId": conv_id, "message": "Skip approval" }))
+            .await
+            .assert_status(409);
+
+        // Mismatched/unknown call ID returns 409 Conflict (`approval_mismatch`).
+        let mismatch = app
+            .post(format!("/cp/api/ai/conversations/{conv_id}/approvals"))
+            .acting_as(&admin)
+            .json(Decisions::approve("call_nonexistent_id"))
+            .await;
+        mismatch.assert_status(409);
+        assert_eq!(mismatch.json()["error"], "approval_mismatch");
+
+        // Empty decisions returns 409 Conflict.
+        app.post(format!("/cp/api/ai/conversations/{conv_id}/approvals"))
+            .acting_as(&admin)
+            .json(json!({}))
+            .await
+            .assert_status(409);
+
+        // Entry is STILL intact on disk before resolution.
+        assert!(state.content_store.load().entry(ARTICLE_DRAFT_ID).is_some());
+
+        // Reject with reason -> entry NOT deleted, model adapts cleanly!
+        let reject_resp = app
+            .post(format!("/cp/api/ai/conversations/{conv_id}/approvals"))
+            .acting_as(&admin)
+            .json(Decisions::reject(&call_id_1, "Keep this draft for now"))
+            .await;
+        reject_resp.assert_ok();
+        assert!(reject_resp.text().contains("kept Winter Draft Notes intact"));
+        assert!(state.content_store.load().entry(ARTICLE_DRAFT_ID).is_some());
+
+        // Re-submitting approvals when none are pending returns 409 ApprovalMismatch!
+        let stale_retry = app
+            .post(format!("/cp/api/ai/conversations/{conv_id}/approvals"))
+            .acting_as(&admin)
+            .json(Decisions::approve(&call_id_1))
+            .await;
+        stale_retry.assert_status(409);
+        assert_eq!(stale_retry.json()["error"], "approval_mismatch");
+
+        // Turn 3: ask to delete again -> pause -> Edit args (`force: true`) -> deletes cleanly!
+        let turn3 = app
+            .post("/cp/api/ai/chat?protocol=ag_ui")
+            .acting_as(&admin)
+            .json(json!({
+                "conversationId": conv_id,
+                "message": "Actually go ahead and delete it"
+            }))
+            .await;
+        turn3.assert_ok();
+        let turn3_body = turn3.text();
+        assert!(
+            turn3_body.contains("\"type\":\"interrupt\""),
+            "expected AG-UI interrupt frame on approval pause: {turn3_body}"
+        );
+
+        let show_paused_2 = app
+            .get(format!("/cp/api/ai/conversations/{conv_id}"))
+            .acting_as(&admin)
+            .await;
+        let call_id_2 = show_paused_2.json()["pendingApprovals"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let edit_resp = app
+            .post(format!("/cp/api/ai/conversations/{conv_id}/approvals"))
+            .acting_as(&admin)
+            .json(Decisions::edit(
+                &call_id_2,
+                json!({ "id": ARTICLE_DRAFT_ID, "force": true }),
+            ))
+            .await;
+        edit_resp.assert_ok();
+        assert!(edit_resp.text().contains("Deleted Winter Draft Notes with force=true."));
+        assert!(
+            state.content_store.load().entry(ARTICLE_DRAFT_ID).is_none(),
+            "expected entry to be deleted after Edit(force=true) approval"
+        );
+        drop(fake);
+
+        // --- Part B: `update_asset_meta` fills blank alt without approval, pauses when overwriting non-empty alt ---
+        let asset_fake = StokeEditorialAgent::fake()
+            // 1. Blank alt -> executes directly without pausing!
+            .script([
+                Reply::call(
+                    "update_asset_meta",
+                    json!({ "path": "heroes/blank-alt.png", "alt": "Minimal dark swatch" }),
+                ),
+                Reply::text("Filled blank alt directly."),
+            ])
+            // 2. Non-empty alt -> pauses for approval!
+            .script([Reply::call(
+                "update_asset_meta",
+                json!({ "path": "heroes/with-alt.png", "alt": "Updated hero alt text" }),
+            )])
+            // 3. After approve -> completes!
+            .script([Reply::text("Overwrote hero alt after approval.")])
+            .prevent_stray_prompts();
+
+        let blank_resp = app
+            .post("/cp/api/ai/chat")
+            .acting_as(&admin)
+            .json(json!({ "message": "Fill missing alt text" }))
+            .await;
+        blank_resp.assert_ok();
+        assert!(blank_resp.text().contains("Filled blank alt directly."));
+        let blank_meta = state
+            .media_service
+            .get_meta("heroes/blank-alt.png")
+            .await?
+            .expect("sidecar present");
+        assert_eq!(blank_meta.alt.as_deref(), Some("Minimal dark swatch"));
+
+        let overwrite_resp = app
+            .post("/cp/api/ai/chat")
+            .acting_as(&admin)
+            .json(json!({ "message": "Update existing hero alt" }))
+            .await;
+        overwrite_resp.assert_ok();
+        let ow_events = parse_sse_events(&overwrite_resp.text());
+        let ow_approval = ow_events
+            .iter()
+            .find(|(n, _)| n == "tool_approval_request")
+            .expect("expected approval pause when overwriting non-empty alt");
+        let ow_call_id = ow_approval.1["pending_approvals"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            ow_approval.1["pending_approvals"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("Overwriting existing non-empty alt")
+        );
+
+        let convs_after = app
+            .get("/cp/api/ai/conversations")
+            .acting_as(&admin)
+            .await
+            .json();
+        let ow_conv_id = convs_after["conversations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["awaitingApproval"] == json!(true))
+            .expect("awaiting conversation")["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Still old alt prior to approval.
+        assert_eq!(
+            state
+                .media_service
+                .get_meta("heroes/with-alt.png")
+                .await?
+                .unwrap()
+                .alt
+                .as_deref(),
+            Some("Existing hero description")
+        );
+
+        let approve_ow = app
+            .post(format!("/cp/api/ai/conversations/{ow_conv_id}/approvals"))
+            .acting_as(&admin)
+            .json(Decisions::approve(&ow_call_id))
+            .await;
+        approve_ow.assert_ok();
+        assert!(approve_ow.text().contains("Overwrote hero alt after approval."));
+        assert_eq!(
+            state
+                .media_service
+                .get_meta("heroes/with-alt.png")
+                .await?
+                .unwrap()
+                .alt
+                .as_deref(),
+            Some("Updated hero alt text")
+        );
+        drop(asset_fake);
+
+        // --- Part C: Blueprint 422 self-repair + V2.3 published/ancestor approval gate ---
+        let bp_fake = StokeEditorialAgent::fake()
+            .script([
+                // Step 0: invalid (missing required `title`) -> tool returns 422 JSON diagnostics!
+                Reply::call(
+                    "upsert_entry_draft",
+                    json!({
+                        "collection": "articles",
+                        "slug": "self-repaired-draft",
+                        "status": "draft",
+                        "data": { "summary": "Missing title initially" }
+                    }),
+                ),
+                // Step 1: repaired with required `title` -> succeeds without pausing (draft_only_policy=false)!
+                Reply::call(
+                    "upsert_entry_draft",
+                    json!({
+                        "collection": "articles",
+                        "slug": "self-repaired-draft",
+                        "status": "draft",
+                        "data": {
+                            "title": "Self-Repaired Draft Entry",
+                            "summary": "Now valid against Blueprint."
+                        }
+                    }),
+                ),
+                Reply::text("Created self-repaired draft."),
+            ])
+            // Updating draft origin whose French translation is Published MUST pause (V2.3)!
+            .script([Reply::call(
+                "upsert_entry_draft",
+                json!({
+                    "collection": "articles",
+                    "id": ARTICLE_ORIGIN_DRAFT_ID,
+                    "slug": "origin-draft",
+                    "status": "draft",
+                    "data": { "title": "Mutated Origin" }
+                }),
+            )])
+            .prevent_stray_prompts();
+
+        let repair_resp = app
+            .post("/cp/api/ai/chat")
+            .acting_as(&admin)
+            .json(json!({ "message": "Create a draft article" }))
+            .await;
+        repair_resp.assert_ok();
+        let repair_events = parse_sse_events(&repair_resp.text());
+        let first_upsert = repair_events
+            .iter()
+            .find(|(n, p)| {
+                n == "tool_result"
+                    && p["preliminary"] == json!(false)
+                    && p["result"]["name"] == "upsert_entry_draft"
+            })
+            .expect("first upsert result");
+        assert_eq!(first_upsert.1["result"]["failed"], json!(true));
+        assert!(
+            first_upsert.1["result"]["output"]["value"]
+                .as_str()
+                .unwrap()
+                .contains("blueprint_validation_failed")
+        );
+        assert!(
+            state
+                .content_store
+                .load()
+                .entries_by_id
+                .values()
+                .any(|e| e.slug == "self-repaired-draft" && e.status == EntryStatus::Draft)
+        );
+
+        let v23_resp = app
+            .post("/cp/api/ai/chat")
+            .acting_as(&admin)
+            .json(json!({ "message": "Edit the English origin draft" }))
+            .await;
+        v23_resp.assert_ok();
+        let v23_events = parse_sse_events(&v23_resp.text());
+        let v23_approval = v23_events
+            .iter()
+            .find(|(n, _)| n == "tool_approval_request")
+            .expect("V2.3 published-translation ancestor edit must require approval");
+        assert!(
+            v23_approval.1["pending_approvals"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("translation that inherits from it")
+        );
+        drop(bp_fake);
+
+        Ok(())
+    })
+    .await
+}
+
+// ============================================================================
+// 6. `draft_only_policy` Enforcement (Pause + Downgrade to InReview + V2.3 Guard)
+// ============================================================================
+
+#[laravel::test]
+async fn draft_only_policy_requires_approval_downgrades_publish_and_protects_live_entries()
+-> laravel::Result<()> {
+    let dir = build_studio_workspace();
+    let app = studio_app(dir.path(), &[("STOKE_AI_DRAFT_ONLY_POLICY", "true")]);
+
+    app.scope(async || {
+        let admin = create_admin_user("Policy Admin", "policy@fieldnotes.dev").await?;
+        let state = laravel::resolve::<AppState>().await?;
+
+        let fake = StokeEditorialAgent::fake()
+            // 1. Attempt to publish a new entry -> pauses under draft_only_policy!
+            .script([Reply::call(
+                "upsert_entry_draft",
+                json!({
+                    "collection": "articles",
+                    "slug": "policy-guarded-post",
+                    "status": "published",
+                    "data": { "title": "Policy Guarded Post", "summary": "Must stay in_review." }
+                }),
+            )])
+            // 2. After approval -> executes, downgrades to in_review + records EditorialReview!
+            .script([Reply::text("Saved as in_review under draft_only_policy.")])
+            // 3. Attempt to mutate existing scheduled entry -> pauses, and even if approved,
+            //    V2.3 + draft_only_policy blocks live mutation!
+            .script([Reply::call(
+                "upsert_entry_draft",
+                json!({
+                    "collection": "articles",
+                    "id": ARTICLE_SCHED_ID,
+                    "slug": "scheduled-launch",
+                    "status": "draft",
+                    "data": { "title": "Tampered Scheduled Entry" }
+                }),
+            )])
+            .script([Reply::text("Cannot mutate scheduled entry under draft_only_policy.")])
+            .prevent_stray_prompts();
+
+        let chat1 = app
+            .post("/cp/api/ai/chat")
+            .acting_as(&admin)
+            .json(json!({ "message": "Publish a new article immediately" }))
+            .await;
+        chat1.assert_ok();
+        let events1 = parse_sse_events(&chat1.text());
+        let pause1 = events1
+            .iter()
+            .find(|(n, _)| n == "tool_approval_request")
+            .expect("draft_only_policy must pause before writing");
+        let call_id_1 = pause1.1["pending_approvals"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Nothing written on disk before approval!
+        assert!(
+            state
+                .content_store
+                .load()
+                .entries_by_id
+                .values()
+                .all(|e| e.slug != "policy-guarded-post")
+        );
+
+        let conv_id_1 = app
+            .get("/cp/api/ai/conversations")
+            .acting_as(&admin)
+            .await
+            .json()["conversations"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let resume1 = app
+            .post(format!("/cp/api/ai/conversations/{conv_id_1}/approvals"))
+            .acting_as(&admin)
+            .json(Decisions::approve(&call_id_1))
+            .await;
+        resume1.assert_ok();
+        let resume1_events = parse_sse_events(&resume1.text());
+        let tool_res = resume1_events
+            .iter()
+            .find(|(n, p)| n == "tool_result" && p["result"]["name"] == "upsert_entry_draft")
+            .expect("upsert result");
+        assert_eq!(tool_res.1["result"]["failed"], json!(false));
+        assert_eq!(tool_res.1["result"]["output"]["value"]["status"], "in_review");
+        assert_eq!(
+            tool_res.1["result"]["output"]["value"]["policy_downgraded_to_draft"],
+            json!(true)
+        );
+        let review_id = tool_res.1["result"]["output"]["value"]["editorial_review_id"]
+            .as_i64()
+            .expect("editorial_review_id recorded");
+
+        // Verify flat file is strictly `InReview` (never live `Published`) and SQL review + revision exist.
+        let saved_entry = state
+            .content_store
+            .load()
+            .entries_by_id
+            .values()
+            .find(|e| e.slug == "policy-guarded-post")
+            .cloned()
+            .expect("saved entry");
+        assert_eq!(saved_entry.status, EntryStatus::InReview);
+        let review_row = EditorialReview::find_or_fail(review_id).await?;
+        assert_eq!(review_row.entry_id, saved_entry.id);
+        assert_eq!(review_row.status, "in_review");
+        assert!(
+            Revision::query()
+                .filter(Revision::entry_id.eq(saved_entry.id.as_str()))
+                .exists()
+                .await?
+        );
+
+        // Part 2: scheduled entry cannot be mutated under draft_only_policy even after approval.
+        let chat2 = app
+            .post("/cp/api/ai/chat")
+            .acting_as(&admin)
+            .json(json!({ "message": "Overwrite the scheduled launch announcement" }))
+            .await;
+        chat2.assert_ok();
+        let events2 = parse_sse_events(&chat2.text());
+        let pause2 = events2
+            .iter()
+            .find(|(n, _)| n == "tool_approval_request")
+            .expect("scheduled entry mutation must pause");
+        let call_id_2 = pause2.1["pending_approvals"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let convs_2 = app
+            .get("/cp/api/ai/conversations")
+            .acting_as(&admin)
+            .await
+            .json();
+        let conv_id_2 = convs_2["conversations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["awaitingApproval"] == json!(true))
+            .expect("second awaiting conversation")["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let resume2 = app
+            .post(format!("/cp/api/ai/conversations/{conv_id_2}/approvals"))
+            .acting_as(&admin)
+            .json(Decisions::approve(&call_id_2))
+            .await;
+        resume2.assert_ok();
+        let resume2_events = parse_sse_events(&resume2.text());
+        let denied_res = resume2_events
+            .iter()
+            .find(|(n, p)| n == "tool_result" && p["result"]["name"] == "upsert_entry_draft")
+            .expect("denied scheduled upsert result");
+        assert_eq!(denied_res.1["result"]["failed"], json!(true));
+        assert!(
+            denied_res.1["result"]["output"]["value"]
+                .as_str()
+                .unwrap()
+                .contains("scheduled to be published")
+        );
+
+        // Scheduled entry on disk remains completely untouched!
+        let sched = state
+            .content_store
+            .load()
+            .entry(ARTICLE_SCHED_ID)
+            .cloned()
+            .expect("scheduled entry");
+        assert_eq!(sched.status, EntryStatus::Scheduled);
+        assert_eq!(
+            sched.data.get("title"),
+            Some(&FieldValue::String(
+                "Scheduled Launch Announcement".to_owned()
+            ))
+        );
+
+        fake.assert_prompted_times(4);
+        Ok(())
+    })
+    .await
+}
+
+// ============================================================================
+// 7. Durable `AiEditorialTaskWorkflow`, `cp.ai.task.{task_id}` Channel Auth &
+//    Simulated Restart Resume (plus Revoked-Role Fail-Closed Check)
+// ============================================================================
+
+#[laravel::test]
+async fn durable_ai_editorial_task_streams_authorizes_channel_and_resumes_across_restart()
+-> laravel::Result<()> {
+    let dir = build_studio_workspace();
+    let app = studio_app(dir.path(), &[]);
+
+    app.scope(async || {
+        let owner = create_user_with_permissions(
+            "Owner Editor",
+            "owner@fieldnotes.dev",
+            "full_articles_editor",
+            json!([
+                "entries.view:articles",
+                "entries.edit:articles",
+                "entries.create:articles",
+                "entries.delete:articles",
+                "entries.publish:articles"
+            ]),
+        )
+        .await?;
+        let other_editor = create_user_with_permissions(
+            "Other Editor",
+            "other@fieldnotes.dev",
+            "other_reader",
+            json!(["entries.view:articles"]),
+        )
+        .await?;
+        let ai_admin = create_user_with_permissions(
+            "AI Admin",
+            "ai-admin@fieldnotes.dev",
+            "ai_manager",
+            json!(["ai.manage"]),
+        )
+        .await?;
+
+        let broadcasts = broadcast::fake();
+
+        // 1. Verify `POST /cp/api/ai/tasks` queues a durable workflow and authorizes
+        //    `private-cp.ai.task.{task_id}` strictly for owner + AI/super admins.
+        let start_http = app
+            .post("/cp/api/ai/tasks")
+            .acting_as(&owner)
+            .json(json!({ "prompt": "Audit draft entries in articles" }))
+            .await;
+        start_http.assert_status(202);
+        let http_task_id = start_http.json()["taskId"].as_str().unwrap().to_owned();
+        let http_private_channel = start_http.json()["privateChannel"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(http_private_channel, format!("private-cp.ai.task.{http_task_id}"));
+
+        // Channel auth: owner -> 200 OK; ai.manage admin -> 200 OK; other regular user -> 403!
+        let auth_owner = app
+            .post("/broadcasting/auth")
+            .acting_as(&owner)
+            .json(json!({
+                "socket_id": "42109.88317",
+                "channel_name": http_private_channel,
+            }))
+            .await;
+        auth_owner.assert_ok();
+        assert!(
+            auth_owner.json()["auth"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("{TEST_REVERB_APP_KEY}:"))
+        );
+
+        let auth_admin = app
+            .post("/broadcasting/auth")
+            .acting_as(&ai_admin)
+            .json(json!({
+                "socket_id": "42109.88318",
+                "channel_name": http_private_channel,
+            }))
+            .await;
+        auth_admin.assert_ok();
+
+        app.post("/broadcasting/auth")
+            .acting_as(&other_editor)
+            .json(json!({
+                "socket_id": "42109.88319",
+                "channel_name": http_private_channel,
+            }))
+            .await
+            .assert_status(403);
+
+        // Unknown / malformed task channels fail closed with 403.
+        app.post("/broadcasting/auth")
+            .acting_as(&owner)
+            .json(json!({
+                "socket_id": "42109.88320",
+                "channel_name": "private-cp.ai.task.nonexistent-task-id",
+            }))
+            .await
+            .assert_status(403);
+
+        // Other user cannot inspect or decide owner's task (404).
+        app.get(format!("/cp/api/ai/tasks/{http_task_id}"))
+            .acting_as(&other_editor)
+            .await
+            .assert_status(404);
+        app.post(format!("/cp/api/ai/tasks/{http_task_id}/decide"))
+            .acting_as(&other_editor)
+            .json(Decisions::approve_all())
+            .await
+            .assert_status(404);
+
+        // 2. Exercise full durable `AiEditorialTaskWorkflow` pause -> simulated restart ->
+        //    `POST /cp/api/ai/tasks/{task_id}/decide` -> `advance()` completion!
+        let task_id = "01JW5TASKRESTART0000000001".to_owned();
+        let expected_channel = format!("private-{}", ai_editorial_task_channel_name(&task_id));
+        let token = ai_editorial_task_token(&task_id);
+
+        let fake = StokeEditorialAgent::fake()
+            // Step 0 (`agent_run_0`): proposes deleting ARTICLE_DRAFT_ID -> pauses for approval!
+            .script([Reply::call(
+                "delete_entry",
+                json!({ "id": ARTICLE_DRAFT_ID, "force": true }),
+            )])
+            // Resume step (`agent_resume_0`, after simulated restart): completes cleanly!
+            .script([Reply::text(
+                "Durable task completed: deleted Winter Draft Notes.",
+            )])
+            .prevent_stray_prompts();
+
+        let wf_run = app
+            .workflow(AiEditorialTaskWorkflow {
+                task_id: task_id.clone(),
+                user_id: owner.id,
+                active_site: "en".to_owned(),
+                prompt: "Clean up obsolete winter draft.".to_owned(),
+            })
+            .await;
+
+        // Workflow runs `agent_run_0`, broadcasts stream events + approval request over
+        // `private-cp.ai.task.{task_id}`, records an EditorialReview + AuditLog, and suspends
+        // durably waiting on `token`!
+        wf_run.assert_waiting_for(&token);
+        fake.assert_prompted_times(1);
+
+        // Verify broadcast events reached `private-cp.ai.task.{task_id}`.
+        let approval_broadcasts = broadcasts.broadcast_named("tool_approval_request");
+        assert!(
+            approval_broadcasts
+                .iter()
+                .any(|m| m.channels.iter().any(|ch| ch == &expected_channel)),
+            "expected tool_approval_request broadcast on {expected_channel}, got {approval_broadcasts:?}"
+        );
+
+        // Inspect task via HTTP (simulating frontend/operator querying after restart).
+        let show_task = app
+            .get(format!("/cp/api/ai/tasks/{task_id}"))
+            .acting_as(&owner)
+            .await;
+        show_task.assert_ok();
+        assert_eq!(show_task.json()["awaitingApproval"], json!(true));
+        let pending_call_ids = show_task.json()["pendingCallIds"].as_array().unwrap().clone();
+        assert_eq!(pending_call_ids.len(), 1);
+        let pending_call_id = pending_call_ids[0].as_str().unwrap().to_owned();
+
+        // Verify AuditLog & EditorialReview persisted for the pause.
+        assert!(
+            AuditLog::query()
+                .filter(AuditLog::action.eq("ai.task.awaiting_approval"))
+                .filter(AuditLog::target_path.eq(format!("ai_task:{task_id}")))
+                .exists()
+                .await?
+        );
+        assert!(
+            EditorialReview::query()
+                .filter(EditorialReview::entry_id.eq(ARTICLE_DRAFT_ID))
+                .exists()
+                .await?
+        );
+
+        // Mismatched call ID on `/decide` returns 409 Conflict (`approval_mismatch`).
+        let bad_decide = app
+            .post(format!("/cp/api/ai/tasks/{task_id}/decide"))
+            .acting_as(&owner)
+            .json(Decisions::approve("call_wrong_id"))
+            .await;
+        bad_decide.assert_status(409);
+        assert_eq!(bad_decide.json()["error"], "approval_mismatch");
+
+        // Owner approves via `POST /cp/api/ai/tasks/{task_id}/decide` -> resumes durable token!
+        let decide_ok = app
+            .post(format!("/cp/api/ai/tasks/{task_id}/decide"))
+            .acting_as(&owner)
+            .json(Decisions::approve(&pending_call_id))
+            .await;
+        decide_ok.assert_ok();
+        assert_eq!(decide_ok.json()["resumed"], json!(true));
+
+        // Simulate worker advancing after process restart: step 0 replays from journal (NOT
+        // re-prompted!), `agent_resume_0` executes `resume_approvals` + deletes the entry, and
+        // workflow completes!
+        wf_run.advance().await.assert_completed();
+        let outcome: AiEditorialTaskOutcome = wf_run
+            .info()
+            .expect("workflow run info")
+            .output()?
+            .expect("completed workflow outcome");
+        assert_eq!(outcome.task_id, task_id);
+        assert_eq!(outcome.status, "completed");
+        assert_eq!(outcome.approval_rounds, 1);
+        assert_eq!(
+            outcome.output,
+            "Durable task completed: deleted Winter Draft Notes."
+        );
+        assert!(!outcome.review_ids.is_empty());
+        let resolved_review = EditorialReview::find_or_fail(outcome.review_ids[0]).await?;
+        assert_eq!(
+            resolved_review.status, "approved",
+            "expected paused EditorialReview to be finalized as approved after task decision"
+        );
+
+        // Only 2 total agent prompts ran (initial + resume; step 0 was replayed from journal!).
+        fake.assert_prompted_times(2);
+        assert!(
+            AuditLog::query()
+                .filter(AuditLog::action.eq("ai.tool.delete_entry"))
+                .exists()
+                .await?,
+            "expected ai.tool.delete_entry audit log from resumed approval execution"
+        );
+
+        let state = laravel::resolve::<AppState>().await?;
+        assert!(
+            state.content_store.load().entry(ARTICLE_DRAFT_ID).is_none(),
+            "approved durable task must have deleted ARTICLE_DRAFT_ID"
+        );
+
+        // Subsequent `/decide` on completed task returns 409 Conflict.
+        app.post(format!("/cp/api/ai/tasks/{task_id}/decide"))
+            .acting_as(&owner)
+            .json(Decisions::approve(&pending_call_id))
+            .await
+            .assert_status(409);
+
+        drop(fake);
+
+        // 3. Security: If the user's `entries.delete` permission is REVOKED while the durable task
+        //    is suspended, resuming & approving MUST fail closed (entry remains untouched)!
+        let revoked_task_id = "01JW5TASKREVOKE00000000002".to_owned();
+        let revoke_fake = StokeEditorialAgent::fake()
+            .script([Reply::call(
+                "delete_entry",
+                json!({ "id": ARTICLE_REF_ID, "force": true }),
+            )])
+            .script([Reply::text("Deletion was refused due to revoked permissions.")])
+            .prevent_stray_prompts();
+
+        let wf_revoke = app
+            .workflow(AiEditorialTaskWorkflow {
+                task_id: revoked_task_id.clone(),
+                user_id: owner.id,
+                active_site: "en".to_owned(),
+                prompt: "Delete referring note".to_owned(),
+            })
+            .await;
+        wf_revoke.assert_waiting_for(ai_editorial_task_token(&revoked_task_id));
+
+        // Revoke all roles from `owner` while task is suspended!
+        let owner_id = owner.id;
+        db::query!("DELETE FROM user_roles WHERE user_id = {owner_id}")
+            .delete()
+            .await?;
+
+        let show_rev = app
+            .get(format!("/cp/api/ai/tasks/{revoked_task_id}"))
+            .acting_as(&owner)
+            .await;
+        let rev_call_id = show_rev.json()["pendingCallIds"][0]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        app.post(format!("/cp/api/ai/tasks/{revoked_task_id}/decide"))
+            .acting_as(&owner)
+            .json(Decisions::approve(&rev_call_id))
+            .await
+            .assert_ok();
+
+        wf_revoke.advance().await.assert_completed();
+
+        // Because live roles were reloaded from SQL on resume, `delete_entry` failed closed with
+        // 403 and ARTICLE_REF_ID is STILL intact on disk!
+        assert!(
+            state.content_store.load().entry(ARTICLE_REF_ID).is_some(),
+            "revoked role must prevent deletion when suspended workflow resumes"
+        );
+        revoke_fake.assert_prompted_times(2);
+
+        Ok(())
+    })
+    .await
+}
+
+// ============================================================================
+// 8. P0 Regressions: Partial Update Preservation & Pre-Edit Review Baseline
+// ============================================================================
+
+#[laravel::test]
+async fn partial_update_preserves_live_status_fields_body_and_sets_pre_edit_review_baseline()
+-> laravel::Result<()> {
+    // Part A: Updating an existing Published entry with omitted `status`, omitted `title`, and
+    // omitted `body_markdown` must preserve `Published`, untouched fields, and Markdown body.
+    let dir = build_studio_workspace();
+    let app = studio_app(dir.path(), &[]);
+
+    app.scope(async || {
+        let admin = create_admin_user("Partial Admin", "partial@fieldnotes.dev").await?;
+        let state = laravel::resolve::<AppState>().await?;
+        let before_pub = state
+            .content_store
+            .load()
+            .entry(ARTICLE_PUB_ID)
+            .cloned()
+            .expect("published article");
+        let original_title = before_pub.data.get("title").cloned();
+        let original_body = before_pub.body_markdown.clone();
+        assert!(original_body.as_deref().is_some_and(|b| !b.is_empty()));
+
+        let fake = StokeEditorialAgent::fake()
+            .script([Reply::call(
+                "upsert_entry_draft",
+                json!({
+                    "collection": "articles",
+                    "id": ARTICLE_PUB_ID,
+                    "slug": "published-guide",
+                    "data": { "summary": "Refreshed summary only." }
+                }),
+            )])
+            .script([Reply::text("Updated summary without unpublishing.")])
+            .prevent_stray_prompts();
+
+        let chat = app
+            .post("/cp/api/ai/chat")
+            .acting_as(&admin)
+            .json(json!({ "message": "Refresh the summary of the published guide" }))
+            .await;
+        chat.assert_ok();
+        let pause = parse_sse_events(&chat.text())
+            .into_iter()
+            .find(|(n, _)| n == "tool_approval_request")
+            .expect("editing published entry must pause");
+        let call_id = pause.1["pending_approvals"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let conv_id = app
+            .get("/cp/api/ai/conversations")
+            .acting_as(&admin)
+            .await
+            .json()["conversations"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let resume = app
+            .post(format!("/cp/api/ai/conversations/{conv_id}/approvals"))
+            .acting_as(&admin)
+            .json(Decisions::approve(&call_id))
+            .await;
+        resume.assert_ok();
+        let resume_events = parse_sse_events(&resume.text());
+        let tool_res = resume_events
+            .iter()
+            .find(|(n, p)| n == "tool_result" && p["result"]["name"] == "upsert_entry_draft")
+            .expect("resumed upsert_entry_draft tool_result");
+        assert_eq!(
+            tool_res.1["result"]["failed"],
+            json!(false),
+            "partial update must succeed: {:?}",
+            tool_res.1
+        );
+
+        let after_pub = state
+            .content_store
+            .load()
+            .entry(ARTICLE_PUB_ID)
+            .cloned()
+            .expect("published article after edit");
+        assert_eq!(
+            after_pub.status,
+            EntryStatus::Published,
+            "omitting `status` on an existing Published entry must NOT unpublish it"
+        );
+        assert_eq!(
+            after_pub.data.get("title"),
+            original_title.as_ref(),
+            "untouched Blueprint fields must be preserved on partial update"
+        );
+        assert_eq!(
+            after_pub.data.get("summary"),
+            Some(&FieldValue::String("Refreshed summary only.".to_owned()))
+        );
+        assert_eq!(
+            after_pub.body_markdown, original_body,
+            "omitting `body_markdown` must NOT wipe the existing Markdown body"
+        );
+
+        fake.assert_prompted_times(2);
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    // Part B: Under `draft_only_policy`, downgrading an update to `in_review` must store the
+    // *pre-edit* ETag and baseline revision on `EditorialReview` (and `None` for brand-new entries).
+    let dir_policy = build_studio_workspace();
+    let app_policy = studio_app(dir_policy.path(), &[("STOKE_AI_DRAFT_ONLY_POLICY", "true")]);
+
+    app_policy
+        .scope(async || {
+            let admin = create_admin_user("Baseline Admin", "baseline@fieldnotes.dev").await?;
+            let state = laravel::resolve::<AppState>().await?;
+            let before_draft = state
+                .content_store
+                .load()
+                .entry(ARTICLE_DRAFT_ID)
+                .cloned()
+                .expect("draft article");
+            let pre_edit_etag = before_draft.content_hash.clone();
+
+            let fake = StokeEditorialAgent::fake()
+                .script([Reply::call(
+                    "upsert_entry_draft",
+                    json!({
+                        "collection": "articles",
+                        "id": ARTICLE_DRAFT_ID,
+                        "slug": "winter-draft",
+                        "status": "published",
+                        "data": { "title": "AI Rewritten Draft Title" }
+                    }),
+                )])
+                .script([Reply::text("Downgraded update queued for review.")])
+                .script([Reply::call(
+                    "upsert_entry_draft",
+                    json!({
+                        "collection": "articles",
+                        "slug": "brand-new-review-post",
+                        "status": "published",
+                        "data": { "title": "Brand New Post" }
+                    }),
+                )])
+                .script([Reply::text("Downgraded new post queued for review.")])
+                .prevent_stray_prompts();
+
+            // 1. Update existing draft -> downgraded to in_review with pre-edit baseline!
+            let chat1 = app_policy
+                .post("/cp/api/ai/chat")
+                .acting_as(&admin)
+                .json(json!({ "message": "Rewrite and publish draft-notes" }))
+                .await;
+            chat1.assert_ok();
+            let call_id_1 = parse_sse_events(&chat1.text())
+                .into_iter()
+                .find(|(n, _)| n == "tool_approval_request")
+                .expect("pause 1")
+                .1["pending_approvals"][0]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let conv_1 = app_policy
+                .get("/cp/api/ai/conversations")
+                .acting_as(&admin)
+                .await
+                .json()["conversations"][0]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let res1 = app_policy
+                .post(format!("/cp/api/ai/conversations/{conv_1}/approvals"))
+                .acting_as(&admin)
+                .json(Decisions::approve(&call_id_1))
+                .await;
+            res1.assert_ok();
+            let tool1 = parse_sse_events(&res1.text())
+                .into_iter()
+                .find(|(n, p)| n == "tool_result" && p["result"]["name"] == "upsert_entry_draft")
+                .expect("tool 1");
+            let review_id_1 = tool1.1["result"]["output"]["value"]["editorial_review_id"]
+                .as_i64()
+                .expect("review_id_1");
+            let post_rev_id_1 = tool1.1["result"]["output"]["value"]["revision_id"]
+                .as_i64()
+                .expect("post_rev_id_1");
+
+            let review_1 = EditorialReview::find_or_fail(review_id_1).await?;
+            assert_eq!(
+                review_1.base_etag.as_deref(),
+                Some(pre_edit_etag.as_str()),
+                "EditorialReview.base_etag must record the pre-edit ETag, not the post-write ETag"
+            );
+            let base_rev_id = review_1
+                .base_revision_id
+                .expect("existing entry downgrade must capture baseline revision");
+            assert_ne!(
+                base_rev_id, post_rev_id_1,
+                "base_revision_id must point to the pre-edit baseline revision, not the new AI revision"
+            );
+            let base_rev = Revision::find_or_fail(base_rev_id).await?;
+            assert!(
+                base_rev.yaml_snapshot.contains("Winter Draft Notes"),
+                "baseline revision must contain pre-edit content, got: {}",
+                base_rev.yaml_snapshot
+            );
+            assert!(!base_rev.yaml_snapshot.contains("AI Rewritten Draft Title"));
+
+            // 2. Brand-new entry downgraded -> base_etag & base_revision_id MUST be None!
+            let chat2 = app_policy
+                .post("/cp/api/ai/chat")
+                .acting_as(&admin)
+                .json(json!({ "message": "Create and publish brand-new-review-post" }))
+                .await;
+            chat2.assert_ok();
+            let call_id_2 = parse_sse_events(&chat2.text())
+                .into_iter()
+                .find(|(n, _)| n == "tool_approval_request")
+                .expect("pause 2")
+                .1["pending_approvals"][0]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let convs2 = app_policy
+                .get("/cp/api/ai/conversations")
+                .acting_as(&admin)
+                .await
+                .json();
+            let conv_2 = convs2["conversations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["awaitingApproval"] == json!(true))
+                .expect("awaiting conv 2")["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let res2 = app_policy
+                .post(format!("/cp/api/ai/conversations/{conv_2}/approvals"))
+                .acting_as(&admin)
+                .json(Decisions::approve(&call_id_2))
+                .await;
+            res2.assert_ok();
+            let tool2 = parse_sse_events(&res2.text())
+                .into_iter()
+                .find(|(n, p)| n == "tool_result" && p["result"]["name"] == "upsert_entry_draft")
+                .expect("tool 2");
+            let review_id_2 = tool2.1["result"]["output"]["value"]["editorial_review_id"]
+                .as_i64()
+                .expect("review_id_2");
+            let review_2 = EditorialReview::find_or_fail(review_id_2).await?;
+            assert_eq!(review_2.base_etag, None);
+            assert_eq!(review_2.base_revision_id, None);
+
+            fake.assert_prompted_times(4);
+            Ok(())
+        })
+        .await
+}
+
+// ============================================================================
+// 9. P1/P2 Regressions: Unauthorized Delete Fast-Fail, Conversation Lock &
+//    Pagination, Decide Budget Gate, Multi-Call Reviews, Multi-Site Translator
+// ============================================================================
+
+#[laravel::test]
+async fn p1_p2_security_lock_budget_multicall_and_multisite_regressions() -> laravel::Result<()> {
+    let dir = build_studio_workspace();
+    // Add a 3rd site (`de`) to verify multi-site translator tool registration (P2 #11).
+    let cfg_path = dir.path().join("config/stoke.yaml");
+    let mut cfg_yaml = fs::read_to_string(&cfg_path).unwrap();
+    cfg_yaml = cfg_yaml.replace(
+        "media:",
+        "  - handle: de\n    name: German\n    locale: de\n    url_prefix: /de\n    url: https://fieldnotes.dev\n    default: false\n    fallback_site: en\nmedia:",
+    );
+    fs::write(&cfg_path, cfg_yaml).unwrap();
+
+    let app = studio_app(dir.path(), &[("STOKE_AI_DAILY_TOKEN_BUDGET", "1000")]);
+
+    app.scope(async || {
+        let _broadcast = broadcast::fake();
+        let admin = create_admin_user("Regression Admin", "reg-admin@fieldnotes.dev").await?;
+        let limited_viewer = create_user_with_permissions(
+            "Articles Viewer Only",
+            "viewer-only@fieldnotes.dev",
+            "articles_viewer_only",
+            json!(["entries.view:articles"]),
+        )
+        .await?;
+        let state = laravel::resolve::<AppState>().await?;
+
+        // 1. P2 #11: Multi-site 3+ locales register BOTH `translator` (fr) and `translator_de` (de).
+        let multi_agent = StokeEditorialAgent::for_editor(
+            Arc::new((*state).clone()),
+            EditorSession {
+                user_id: admin.id,
+                is_super_admin: true,
+                roles: Vec::new(),
+                active_site: "en".to_owned(),
+                draft_only_policy: false,
+            },
+        );
+        let tool_names: Vec<String> = multi_agent
+            .tools()
+            .definitions()
+            .into_iter()
+            .map(|d| d.name().to_owned())
+            .collect();
+        assert!(tool_names.iter().any(|n| n == "translator"));
+        assert!(
+            tool_names.iter().any(|n| n == "translator_de"),
+            "expected per-site translator_de tool on 3-site config, got {tool_names:?}"
+        );
+
+        // 2. P1 #3: Unauthorized `delete_entry` inside `AiEditorialTaskWorkflow` fails closed
+        //    immediately (0 approval rounds) without pausing or creating an `EditorialReview`
+        //    pointing to the restricted `pages` entry.
+        let unauth_task_id = "01JW5UNAUTHDELETE000000001".to_owned();
+        let unauth_fake = StokeEditorialAgent::fake()
+            .script([
+                Reply::call("delete_entry", json!({ "id": PAGE_PUB_ID, "force": true })),
+                Reply::text("Cannot delete restricted page."),
+            ])
+            .prevent_stray_prompts();
+
+        let wf_unauth = app
+            .workflow(AiEditorialTaskWorkflow {
+                task_id: unauth_task_id,
+                user_id: limited_viewer.id,
+                active_site: "en".to_owned(),
+                prompt: "Delete the secret page".to_owned(),
+            })
+            .await;
+        wf_unauth.assert_completed();
+        let unauth_outcome: AiEditorialTaskOutcome = wf_unauth
+            .info()
+            .expect("info")
+            .output()?
+            .expect("outcome");
+        assert_eq!(unauth_outcome.approval_rounds, 0);
+        assert!(unauth_outcome.review_ids.is_empty());
+        assert!(
+            !EditorialReview::query()
+                .filter(EditorialReview::entry_id.eq(PAGE_PUB_ID))
+                .exists()
+                .await?,
+            "unauthorized delete_entry must never create an EditorialReview for a restricted entry"
+        );
+        assert!(state.content_store.load().entry(PAGE_PUB_ID).is_some());
+        unauth_fake.assert_prompted_times(1);
+        drop(unauth_fake);
+
+        // 3. P1 #4 & #6: Bounded `show_conversation` pagination + `delete_conversation` lock guard.
+        let chat_fake = StokeEditorialAgent::fake()
+            .script([Reply::text("First reply")])
+            .script([Reply::text("Second reply")])
+            .prevent_stray_prompts();
+
+        app.post("/cp/api/ai/chat")
+            .acting_as(&admin)
+            .json(json!({ "message": "Hello 1" }))
+            .await
+            .assert_ok();
+        let list_res = app.get("/cp/api/ai/conversations").acting_as(&admin).await;
+        list_res.assert_ok();
+        let conv_id = list_res.json()["conversations"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        app.post("/cp/api/ai/chat")
+            .acting_as(&admin)
+            .json(json!({ "conversationId": conv_id, "message": "Hello 2" }))
+            .await
+            .assert_ok();
+
+        let list_after = app.get("/cp/api/ai/conversations").acting_as(&admin).await;
+        list_after.assert_ok();
+        assert_eq!(list_after.json()["conversations"][0]["messageCount"], json!(4));
+        assert_eq!(
+            list_after.json()["conversations"][0]["awaitingApproval"],
+            json!(false)
+        );
+
+        let page1 = app
+            .get(format!("/cp/api/ai/conversations/{conv_id}?limit=2"))
+            .acting_as(&admin)
+            .await;
+        page1.assert_ok();
+        assert_eq!(page1.json()["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(page1.json()["pagination"]["hasMore"], json!(true));
+        let cursor = page1.json()["pagination"]["nextBeforeId"]
+            .as_i64()
+            .expect("nextBeforeId");
+        let page2 = app
+            .get(format!(
+                "/cp/api/ai/conversations/{conv_id}?limit=2&before_id={cursor}"
+            ))
+            .acting_as(&admin)
+            .await;
+        page2.assert_ok();
+        assert_eq!(page2.json()["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(page2.json()["pagination"]["hasMore"], json!(false));
+
+        // Hold conversation lock -> DELETE must return 409 conversation_busy!
+        let busy_lock = cache::lock(&format!("ai:conv:busy:{conv_id}"), 30.seconds())?;
+        assert!(busy_lock.acquire().await?);
+        let busy_del = app
+            .delete(format!("/cp/api/ai/conversations/{conv_id}"))
+            .acting_as(&admin)
+            .await;
+        busy_del.assert_status(409);
+        assert_eq!(busy_del.json()["error"], "conversation_busy");
+        busy_lock.release().await?;
+
+        // Once lock is released, DELETE succeeds!
+        app.delete(format!("/cp/api/ai/conversations/{conv_id}"))
+            .acting_as(&admin)
+            .await
+            .assert_ok();
+        chat_fake.assert_prompted_times(2);
+        drop(chat_fake);
+
+        // 4. P1 #7: Multi-call approval pause creates and independently finalizes per-call
+        //    `EditorialReview` rows (`approved` vs `changes_requested`), AND `decide_task` blocks
+        //    with `429 ai_budget_exhausted` without consuming the wait token when budget is spent.
+        let multi_task_id = "01JW5MULTICALLTASK00000001".to_owned();
+        let multi_fake = StokeEditorialAgent::fake()
+            .script([Reply::calls(vec![
+                (
+                    "delete_entry".to_owned(),
+                    json!({ "id": ARTICLE_DRAFT_ID, "force": true }),
+                ),
+                (
+                    "delete_entry".to_owned(),
+                    json!({ "id": ARTICLE_REF_ID, "force": true }),
+                ),
+            ])])
+            .script([Reply::text("Applied per-call decisions.")])
+            .prevent_stray_prompts();
+
+        let wf_multi = app
+            .workflow(AiEditorialTaskWorkflow {
+                task_id: multi_task_id.clone(),
+                user_id: admin.id,
+                active_site: "en".to_owned(),
+                prompt: "Delete both draft articles".to_owned(),
+            })
+            .await;
+        wf_multi.assert_waiting_for(ai_editorial_task_token(&multi_task_id));
+
+        let show_multi = app
+            .get(format!("/cp/api/ai/tasks/{multi_task_id}"))
+            .acting_as(&admin)
+            .await;
+        show_multi.assert_ok();
+        let call_ids: Vec<String> = show_multi.json()["pendingCallIds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(call_ids.len(), 2);
+
+        // Two separate EditorialReview rows created — one per entry!
+        let rev_draft = EditorialReview::query()
+            .filter(EditorialReview::entry_id.eq(ARTICLE_DRAFT_ID))
+            .first()
+            .await?
+            .expect("review for ARTICLE_DRAFT_ID");
+        let rev_ref = EditorialReview::query()
+            .filter(EditorialReview::entry_id.eq(ARTICLE_REF_ID))
+            .first()
+            .await?
+            .expect("review for ARTICLE_REF_ID");
+
+        // Approve call 0 (`ARTICLE_DRAFT_ID`), reject call 1 (`ARTICLE_REF_ID`).
+        let mut by_id = BTreeMap::new();
+        by_id.insert(call_ids[0].clone(), Decision::Approve);
+        by_id.insert(
+            call_ids[1].clone(),
+            Decision::Reject {
+                reason: Some("Keep referring note.".to_owned()),
+            },
+        );
+        let mixed_decisions = Decisions {
+            by_id,
+            fallback: None,
+        };
+
+        app.post(format!("/cp/api/ai/tasks/{multi_task_id}/decide"))
+            .acting_as(&admin)
+            .json(&mixed_decisions)
+            .await
+            .assert_ok();
+
+        wf_multi.advance().await.assert_completed();
+        let rev_draft_after = EditorialReview::find_or_fail(rev_draft.id).await?;
+        let rev_ref_after = EditorialReview::find_or_fail(rev_ref.id).await?;
+        assert_eq!(rev_draft_after.status, "approved");
+        assert_eq!(rev_ref_after.status, "changes_requested");
+        assert!(state.content_store.load().entry(ARTICLE_DRAFT_ID).is_none());
+        assert!(state.content_store.load().entry(ARTICLE_REF_ID).is_some());
+        multi_fake.assert_prompted_times(2);
+        drop(multi_fake);
+
+        // 5. P1 #7: `decide_task` rejects with 429 `ai_budget_exhausted` when daily budget spent,
+        //    leaving the workflow waiting without consuming the token.
+        let budget_task_id = "01JW5BUDGETDECIDE000000001".to_owned();
+        let budget_fake = StokeEditorialAgent::fake()
+            .script([Reply::call(
+                "delete_entry",
+                json!({ "id": ARTICLE_REF_ID, "force": true }),
+            )])
+            .prevent_stray_prompts();
+
+        let wf_budget = app
+            .workflow(AiEditorialTaskWorkflow {
+                task_id: budget_task_id.clone(),
+                user_id: admin.id,
+                active_site: "en".to_owned(),
+                prompt: "Delete referring note".to_owned(),
+            })
+            .await;
+        wf_budget.assert_waiting_for(ai_editorial_task_token(&budget_task_id));
+
+        let show_budget = app
+            .get(format!("/cp/api/ai/tasks/{budget_task_id}"))
+            .acting_as(&admin)
+            .await;
+        let budget_call_id = show_budget.json()["pendingCallIds"][0]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Exhaust the 1000-token daily budget!
+        record_daily_token_usage(1_000).await?;
+
+        let decide_blocked = app
+            .post(format!("/cp/api/ai/tasks/{budget_task_id}/decide"))
+            .acting_as(&admin)
+            .json(Decisions::approve(&budget_call_id))
+            .await;
+        decide_blocked.assert_status(429);
+        assert_eq!(decide_blocked.json()["error"], "ai_budget_exhausted");
+
+        // Workflow is STILL waiting because the wait token was NOT consumed!
+        let still_waiting = app
+            .get(format!("/cp/api/ai/tasks/{budget_task_id}"))
+            .acting_as(&admin)
+            .await;
+        still_waiting.assert_ok();
+        assert_eq!(still_waiting.json()["awaitingApproval"], json!(true));
+        budget_fake.assert_prompted_times(1);
+
+        Ok(())
+    })
+    .await
+}

@@ -21,13 +21,10 @@ use std::sync::Arc;
 use laravel::auth::Authenticated;
 use laravel::config::ai::Ai;
 use laravel::container::Inject;
-use laravel::http::header::{CACHE_CONTROL, RETRY_AFTER, X_CONTENT_TYPE_OPTIONS};
-use laravel::http::{Json, Request, Response, StatusCode};
-use laravel::rate_limit::TooManyAttempts;
+use laravel::http::{Request, Response, StatusCode};
 use laravel::routing::Params;
 use laravel::workflow::Started;
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use stoke_core::models::Entry;
 
@@ -40,10 +37,11 @@ use crate::ai::media::{
     GenerateImageOptions, NarrateEntryOptions, TranscribeAudioOptions, generate_asset_alt_text,
     generate_image_asset, narrate_entry_audio, transcribe_audio_asset,
 };
-use crate::compat::ai::{
-    AiCapability, check_ai_user_rate_limit, ensure_ai_alt_text_enabled, ensure_ai_capability,
-};
+use crate::compat::ai::{AiCapability, ensure_ai_alt_text_enabled, ensure_ai_capability};
 use crate::http::errors::{cp_json_error, cp_json_error_with};
+use crate::http::handlers::cp::ai_shared::{
+    ai_json_response, enforce_ai_rate_limit, read_optional_json, read_required_json,
+};
 use crate::http::handlers::cp::entries::{
     load_user_roles, record_cp_audit, roles_allow_any, roles_allow_permission,
 };
@@ -753,12 +751,6 @@ pub async fn asset_generate(
 // Shared HTTP Helpers
 // ============================================================================
 
-fn ai_json_response(status: StatusCode, payload: Value) -> Response {
-    Response::new((status, Json(payload)))
-        .with_header(CACHE_CONTROL, "private, no-store")
-        .with_header(X_CONTENT_TYPE_OPTIONS, "nosniff")
-}
-
 fn ai_forbidden(permission: &str, scope: Option<&str>, message: &str) -> Response {
     let mut extra = Map::new();
     extra.insert("permission".to_owned(), Value::String(permission.to_owned()));
@@ -766,39 +758,6 @@ fn ai_forbidden(permission: &str, scope: Option<&str>, message: &str) -> Respons
         extra.insert("scope".to_owned(), Value::String(s.to_owned()));
     }
     cp_json_error_with(StatusCode::FORBIDDEN, "forbidden", message, extra)
-}
-
-async fn enforce_ai_rate_limit(user_id: i64, action: &str, rpm: u32) -> Result<(), Response> {
-    match check_ai_user_rate_limit(user_id, action, rpm).await {
-        Ok(_) => Ok(()),
-        Err(err) => {
-            if let Some(too_many) = err.downcast_ref::<TooManyAttempts>() {
-                let retry_after_secs = too_many.retry_after().as_secs().max(1);
-                let resp = cp_json_error(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "too_many_requests",
-                    format!(
-                        "AI rate limit exceeded for '{action}'. Retry after {retry_after_secs}s."
-                    ),
-                )
-                .with_header(RETRY_AFTER, retry_after_secs.to_string());
-                Err(resp)
-            } else {
-                tracing::error!(
-                    target: "stoke::ai::rate_limit",
-                    user_id,
-                    action,
-                    error = %err,
-                    "AI rate-limit store error"
-                );
-                Err(cp_json_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "rate_limit_error",
-                    "Unable to verify AI rate limits.",
-                ))
-            }
-        }
-    }
 }
 
 /// Shared fail-closed preamble for `/cp/api/ai/entries/*` handlers enforcing strict ordering:
@@ -855,58 +814,4 @@ async fn authorize_and_load_entry(
                 format!("Entry '{id}' not found in collection '{collection}'."),
             )
         })
-}
-
-async fn load_request_body_or_error(request: &mut Request) -> Result<(), Response> {
-    if let Err(err) = request.load_input().await {
-        let status = err.status();
-        let (code, message) = if status == StatusCode::PAYLOAD_TOO_LARGE {
-            (
-                "payload_too_large",
-                "Request body exceeds the maximum allowed size.",
-            )
-        } else {
-            ("invalid_payload", "Failed to read request body.")
-        };
-        return Err(cp_json_error(status, code, message));
-    }
-    Ok(())
-}
-
-async fn read_optional_json<T: DeserializeOwned + Default>(
-    request: &mut Request,
-) -> Result<T, Response> {
-    load_request_body_or_error(request).await?;
-    let Some(bytes) = request.content() else {
-        return Ok(T::default());
-    };
-    if bytes.is_empty() || bytes.iter().all(u8::is_ascii_whitespace) {
-        return Ok(T::default());
-    }
-    serde_json::from_slice(bytes).map_err(|err| {
-        cp_json_error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "invalid_payload",
-            format!("Invalid JSON payload: {err}"),
-        )
-    })
-}
-
-async fn read_required_json<T: DeserializeOwned>(request: &mut Request) -> Result<T, Response> {
-    load_request_body_or_error(request).await?;
-    let bytes = request.content().map(|b| b.as_ref()).unwrap_or(&[]);
-    if bytes.is_empty() {
-        return Err(cp_json_error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "invalid_payload",
-            "Request body must be a JSON object.",
-        ));
-    }
-    serde_json::from_slice(bytes).map_err(|err| {
-        cp_json_error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "invalid_payload",
-            format!("Invalid JSON payload: {err}"),
-        )
-    })
 }

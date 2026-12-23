@@ -105,6 +105,10 @@ name = "cp_ai_actions"
 path = "tests/integration/cp_ai_actions.rs"
 
 [[test]]
+name = "cp_ai_studio"
+path = "tests/integration/cp_ai_studio.rs"
+
+[[test]]
 name = "migrations_test"
 path = "tests/integration/migrations_test.rs"
 

@@ -2,6 +2,8 @@
 
 pub mod ai_actions;
 pub mod ai_inbox;
+pub mod ai_shared;
+pub mod ai_studio;
 pub mod assets;
 pub mod auth;
 pub mod blueprints;

@@ -9,6 +9,7 @@
 pub mod agents;
 pub mod classify;
 pub mod media;
+pub mod tools;
 
 use laravel::ai::Usage;
 use laravel::http::{Response, StatusCode};
