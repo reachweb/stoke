@@ -16,7 +16,7 @@ Stoke is a compiled Rust flat-file CMS built on `laravel-rust`. Content, schemas
 | Collections, entries, terms, globals, navs | `content/` | Markdown + YAML 1.2 | MCP / CP / Git |
 | Public server-rendered templates | `templates/` | MiniJinja HTML | MCP (`scaffold_template`) / Git |
 | Uploaded assets & sidecar metadata | `storage/app/public/assets/` | Binary + `.meta/*.yaml` | `MediaService` / Git |
-| Users, sessions, RBAC, PATs, audit, reviews, FTS5 | SQLite / Postgres | SQL tables | Stoke runtime (never hand-edit) |
+| Users, sessions, RBAC, PATs, audit, reviews, FTS5, `entry_embeddings` | SQLite / Postgres | SQL tables | Stoke runtime (never hand-edit) |
 
 ## Canonical Workspace Layout
 
@@ -120,6 +120,14 @@ mcp:
     - http://localhost:8000
   draft_only_policy: false
   rate_limit_rpm: 120
+ai:
+  enabled: false
+  draft_only_policy: true
+  embeddings:
+    enabled: false
+    dimensions: 1536
+    cache_ttl_days: 30
+    auto_index_on_save: false
 ```
 
 ## Public Request Routing Order
@@ -146,7 +154,7 @@ mcp:
 | `stoke token:revoke [--id <id> \| --prefix <prefix>] [--json]` | Revoke an active MCP Personal Access Token (interactive `console.search` when flags are omitted). |
 | `stoke user:create --name "<name>" --email "<email>" [--password "<pw>"] [--super] [--role <handle>] [--json]` | Create a Control Panel user account in the operational database (prompts secretly when `--password` is omitted; minimum 12-character password). |
 | `stoke user:role [--user <id\|email>] [--role <handle>...] [--clear-roles] [--super \| --no-super] [--json]` | Assign/clear RBAC roles or toggle super-admin status (guards against demoting the last super-admin; interactive search when omitted). |
-| `stoke search:reindex [--path <dir>] [--json]` | Rebuild the SQLite FTS5 `content_fts` search index from flat-file content (isolated lock). |
+| `stoke search:reindex [--semantic] [--path <dir>] [--json]` | Rebuild the FTS5 `content_fts` search index (and optional `entry_embeddings` vector index with `--semantic`, skipping unchanged BLAKE3 hashes; isolated lock). |
 | `stoke maintenance:prune [--autosaves-days <n>] [--webhooks-days <n>] [--audit-days <n>] [--chunk-size <n>] [--dry-run] [--json]` | Prune aged `draft_autosaves`, `webhook_deliveries`, and `audit_logs` via keyset `chunk_by_id` (scheduled daily via `with_schedule`; isolated lock). |
 | `stoke skills:sync [--check] [--no-overwrite] [--force] [--path <dir>]` | Refresh the 6 Stoke-managed `.agents/skills/stoke-*/SKILL.md` files from the binary after upgrades. |
 
@@ -175,7 +183,7 @@ Prefer MCP tools over manual file edits so schema validation, atomic writes, gra
 
 ### Complete Tool & Resource Index
 
-- **Introspection (`mcp:read`):** `get_site_map`, `list_blueprints`, `get_blueprint_json_schema`, `query_entries`, `get_entry`, `query_terms`, `get_term`, `list_assets`.
+- **Introspection (`mcp:read`):** `get_site_map`, `list_blueprints`, `get_blueprint_json_schema`, `query_entries`, `search_content`, `semantic_search`, `get_entry`, `query_terms`, `get_term`, `list_assets`.
 - **Authoring & Scaffolding (`mcp:schema` / `mcp:write` / `mcp:publish`):** `create_collection`, `create_taxonomy`, `delete_taxonomy`, `create_blueprint`, `upsert_entry`, `delete_entry`, `upsert_term`, `delete_term`, `upsert_global`, `upsert_navigation`, `scaffold_template`.
 - **Verification (`mcp:read`):** `validate_project`, `render_route_preview`, `check_broken_links`.
 - **Resources (`mcp:read`):** `stoke://site/map`, `stoke://blueprints/{namespace}/{handle}`, `stoke://blueprints/{namespace}/{handle}/schema.json`, `stoke://content/{collection}/{slug}`, `stoke://templates/{path}`, `stoke://validation/report`.

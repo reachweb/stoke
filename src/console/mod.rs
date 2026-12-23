@@ -15,6 +15,7 @@ pub mod token_revoke;
 pub mod user;
 pub mod user_role;
 pub mod validate;
+pub(crate) mod workspace_db;
 
 pub use ai_alt_text::{AiAltTextCliItem, AiAltTextCliReport, AiAltTextCommand};
 pub use ai_status::AiStatusCommand;
@@ -29,7 +30,7 @@ pub use mcp::{
 pub use prune::{
     MaintenancePruneCommand, MaintenancePruneReport, PruneRetentionConfig, PruneTableSummary,
 };
-pub use reindex::{SearchReindexCommand, SearchReindexReport};
+pub use reindex::{SearchReindexCommand, SearchReindexReport, SemanticReindexSummary};
 pub use skills::SkillsSyncCommand;
 pub use token::TokenCreateCommand;
 pub use token_revoke::TokenRevokeCommand;

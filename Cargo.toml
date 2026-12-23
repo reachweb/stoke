@@ -145,6 +145,10 @@ name = "cp_search"
 path = "tests/integration/cp_search.rs"
 
 [[test]]
+name = "semantic_search"
+path = "tests/integration/semantic_search.rs"
+
+[[test]]
 name = "cp_entries_index"
 path = "tests/integration/cp_entries_index.rs"
 

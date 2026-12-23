@@ -50,7 +50,7 @@ stoke token:create \
 
 | Scope | Grants |
 | :--- | :--- |
-| `mcp:read` | All 6 introspection tools, `query_terms`, `get_term`, all 3 verification tools, and all 6 `stoke://` resources |
+| `mcp:read` | All 8 introspection tools (including `search_content` and `semantic_search`), `query_terms`, `get_term`, all 3 verification tools, and all 6 `stoke://` resources |
 | `mcp:schema` | `create_collection`, `create_taxonomy`, `delete_taxonomy`, `create_blueprint`, `scaffold_template` |
 | `mcp:write` | `upsert_entry`, `delete_entry`, `upsert_term`, `delete_term`, `upsert_global`, `upsert_navigation` |
 | `mcp:publish` | Publishing entries directly to `status: published`, changing or deleting published and scheduled entries, and changes that are live at once: globals, navigations, terms, and deleting a taxonomy |
@@ -68,7 +68,7 @@ Turn on draft-only mode globally (`mcp.draft_only_policy: true` in `config/stoke
 
 ## 4. Tool and resource catalog
 
-### 22 MCP tools
+### 24 MCP tools
 
 Every tool declares all 4 MCP `ToolAnnotations` booleans (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`).
 
@@ -77,7 +77,9 @@ Every tool declares all 4 MCP `ToolAnnotations` booleans (`readOnlyHint`, `destr
 | `get_site_map` | `mcp:read` | `T / F / T / F` | Inspect collections, routes, taxonomies, globals, navs, sites, and templates |
 | `list_blueprints` | `mcp:read` | `T / F / T / F` | List Blueprints, Fieldsets, and global Block schemas |
 | `get_blueprint_json_schema` | `mcp:read` | `T / F / T / F` | Compile a Blueprint to JSON Schema Draft 2020-12 plus example frontmatter YAML |
-| `query_entries` | `mcp:read` | `T / F / T / F` | Filter, sort, paginate, or FTS5-search entries across collections and sites |
+| `query_entries` | `mcp:read` | `T / F / T / F` | Filter, sort, paginate, or FTS5-search entries across a collection and site |
+| `search_content` | `mcp:read` | `T / F / T / F` | Search across collections with `mode`: `"keyword"` (FTS5), `"semantic"`, or `"hybrid"` (RRF `k=60`, falling back to FTS5 when disabled); published-only unless `include_drafts: true` |
+| `semantic_search` | `mcp:read` | `T / F / T / F` | Run vector similarity search over `entry_embeddings` (returns `AI_NOT_CONFIGURED` when disabled); published-only unless `include_drafts: true` |
 | `get_entry` | `mcp:read` | `T / F / T / F` | Read raw data, Markdown body, BLAKE3 `etag`, and incoming `backlinks` |
 | `list_assets` | `mcp:read` | `T / F / T / F` | List uploaded assets, dimensions, sidecar `alt` text, focal points, and image presets |
 | `create_collection` | `mcp:schema` | `F / F / T / F` | Create `collection.yaml`, optional tree file, and starter Blueprint |
@@ -129,7 +131,7 @@ Domain and policy errors return `CallToolResult::error` (`isError: true`) with s
 }
 ```
 
-Error codes: `UNAUTHORIZED_SCOPE`, `NOT_FOUND`, `PATH_TRAVERSAL_BLOCKED`, `BLUEPRINT_VALIDATION_FAILED`, `CONFLICT_ETAG_MISMATCH`, `TEMPLATE_COMPILE_ERROR`, `BROKEN_REFERENCE`, `DRAFT_POLICY_ENFORCED`, `INTERNAL_ERROR`.
+Error codes: `UNAUTHORIZED_SCOPE`, `NOT_FOUND`, `PATH_TRAVERSAL_BLOCKED`, `BLUEPRINT_VALIDATION_FAILED`, `CONFLICT_ETAG_MISMATCH`, `TEMPLATE_COMPILE_ERROR`, `BROKEN_REFERENCE`, `DRAFT_POLICY_ENFORCED`, `AI_NOT_CONFIGURED`, `INTERNAL_ERROR`.
 
 ## 5. Client configurations
 

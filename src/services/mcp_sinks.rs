@@ -413,7 +413,8 @@ pub async fn build_http_mcp_server_with_policy_flag(
         Arc::new(SqlAuditSink::new(ctx.clone())),
         Arc::new(ReverbMcpEventHook::new(ctx.clone())),
     ));
-    let review_sink: Arc<dyn EditorialReviewSink> = Arc::new(SqlEditorialReviewSink::new(ctx));
+    let review_sink: Arc<dyn EditorialReviewSink> = Arc::new(SqlEditorialReviewSink::new(ctx.clone()));
+    let semantic_search = state.semantic_search_with_context(ctx);
 
     let mut server = StokeMcpServer::new(
         Arc::clone(&state.content_store),
@@ -422,6 +423,7 @@ pub async fn build_http_mcp_server_with_policy_flag(
         search_index,
         policy,
     )
+    .with_semantic_search(semantic_search)
     .with_audit_sink(audit_sink)
     .with_review_sink(review_sink);
 

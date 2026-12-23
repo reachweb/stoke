@@ -22,9 +22,10 @@ pub use auth::{
     NoopAuditSink, NoopEditorialReviewSink, ParseMcpScopeError,
 };
 pub use error::{
-    BLUEPRINT_VALIDATION_FAILED, BROKEN_REFERENCE, CONFLICT_ETAG_MISMATCH, DRAFT_POLICY_ENFORCED,
-    INTERNAL_ERROR, McpErrorBody, McpErrorDetail, McpErrorEnvelope, McpToolError, NOT_FOUND,
-    NOT_IMPLEMENTED, PATH_TRAVERSAL_BLOCKED, TEMPLATE_COMPILE_ERROR, UNAUTHORIZED_SCOPE,
+    AI_NOT_CONFIGURED, BLUEPRINT_VALIDATION_FAILED, BROKEN_REFERENCE, CONFLICT_ETAG_MISMATCH,
+    DRAFT_POLICY_ENFORCED, INTERNAL_ERROR, McpErrorBody, McpErrorDetail, McpErrorEnvelope,
+    McpToolError, NOT_FOUND, NOT_IMPLEMENTED, PATH_TRAVERSAL_BLOCKED, TEMPLATE_COMPILE_ERROR,
+    UNAUTHORIZED_SCOPE,
 };
 pub use rmcp::transport::streamable_http_server::session::local::{
     LocalSessionManager, SessionConfig,

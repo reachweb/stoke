@@ -42,6 +42,9 @@ use crate::routes;
 use crate::services::ai_audit::register_ai_audit_listeners;
 use crate::services::auth_audit::register_auth_audit_listeners;
 use crate::services::mcp_sinks::McpHttpRuntime;
+use crate::services::semantic_search::{
+    attach_auto_index_store_hook, spawn_auto_index_out_of_context_worker,
+};
 use crate::services::webhooks::{
     WebhookDispatcher, WebhookDispatcherConfig, WebhooksConfig, register_webhook_job_listeners,
 };
@@ -515,6 +518,20 @@ impl ServiceProvider for StokeCoreProvider {
                     &state.content_store,
                     out_of_context_tx,
                 );
+            }
+
+            if state.config.ai.enabled
+                && state.config.ai.embeddings.enabled
+                && state.config.ai.embeddings.auto_index_on_save
+            {
+                let out_of_context_tx = if is_serve {
+                    let (tx, rx) = tokio::sync::mpsc::channel(256);
+                    let _auto_index_worker = spawn_auto_index_out_of_context_worker(rx);
+                    Some(tx)
+                } else {
+                    None
+                };
+                attach_auto_index_store_hook(&state.content_store, out_of_context_tx);
             }
         }
         Ok(())

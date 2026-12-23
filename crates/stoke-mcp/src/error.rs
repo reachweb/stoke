@@ -31,6 +31,8 @@ pub const TEMPLATE_COMPILE_ERROR: &str = "TEMPLATE_COMPILE_ERROR";
 pub const BROKEN_REFERENCE: &str = "BROKEN_REFERENCE";
 /// Operation violated active `--draft-only` / `draft_only_policy` or missing `mcp:publish` rules.
 pub const DRAFT_POLICY_ENFORCED: &str = "DRAFT_POLICY_ENFORCED";
+/// Requested AI/semantic search feature is disabled or lacks configured provider credentials.
+pub const AI_NOT_CONFIGURED: &str = "AI_NOT_CONFIGURED";
 /// Unexpected internal server failure while executing a tool.
 pub const INTERNAL_ERROR: &str = "INTERNAL_ERROR";
 /// Tool handler has been registered on the MCP router but is not yet implemented.
@@ -210,6 +212,12 @@ impl McpToolError {
     #[must_use]
     pub fn draft_policy_enforced(message: impl Into<String>) -> Self {
         Self::new(DRAFT_POLICY_ENFORCED, message)
+    }
+
+    /// Creates an [`AI_NOT_CONFIGURED`] error when AI/semantic search is disabled or unconfigured.
+    #[must_use]
+    pub fn ai_not_configured(message: impl Into<String>) -> Self {
+        Self::new(AI_NOT_CONFIGURED, message)
     }
 
     /// Creates an [`INTERNAL_ERROR`] error.
@@ -435,6 +443,10 @@ mod tests {
         assert_eq!(
             McpToolError::draft_policy_enforced("h").code(),
             DRAFT_POLICY_ENFORCED
+        );
+        assert_eq!(
+            McpToolError::ai_not_configured("ai").code(),
+            AI_NOT_CONFIGURED
         );
         assert_eq!(McpToolError::internal_error("i").code(), INTERNAL_ERROR);
         assert_eq!(

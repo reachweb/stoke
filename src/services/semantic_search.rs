@@ -1,0 +1,1647 @@
+//! Dual-backend semantic vector search (`LaravelSemanticSearch`) and unique background
+//! embedding reindex job (`ReindexEntryEmbeddingJob`) powered by `laravel::ai::embeddings`
+//! (`R8.1` Wave 4).
+//!
+//! - **PostgreSQL (`pgvector`):** persists native `vector(1536)` rows indexed with HNSW and
+//!   executes similarity queries through `EntryEmbedding::query().similar_to(...)`.
+//! - **SQLite (and fallback drivers):** persists packed little-endian `f32` blobs in
+//!   `embedding_blob` and executes exact pure-Rust cosine similarity with strict dimension-match
+//!   and finiteness guards.
+//! - **Incremental hashing:** computes a BLAKE3 `content_hash` over each entry's extracted
+//!   searchable text and skips unchanged `(entry_id, site, content_hash, provider, model, dimensions)`
+//!   rows (updating `status`/`collection` metadata in SQL without re-billing the embedding API).
+//! - **Fail-closed safety:** checks `ensure_ai_capability(..., AiCapability::Embeddings)`,
+//!   daily workspace token budget, and live `ContentGraph` publication visibility (`status ==
+//!   Published && published_at <= now`) on every public query.
+
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::future::Future;
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+use laravel::config::ai::Ai;
+use laravel::container::Inject;
+use laravel::context::{self, Context};
+use laravel::db::{self, Driver, FromRow, Vector, values};
+use laravel::model::update;
+use laravel::queue::Queueable;
+use laravel::stream::StreamExt as _;
+use stoke_core::config::StokeConfig;
+use stoke_core::models::Entry;
+use stoke_core::schema::EntryStatus;
+use stoke_core::search::{
+    BoxFuture, MAX_SEARCH_QUERY_CHARS, SearchError, SemanticHit, SemanticRebuildReport,
+    SemanticSearchIndex, extract_searchable_entry_fields_in_graph, sanitize_snippet_with_sentinels,
+};
+use stoke_core::store::{ContentGraph, ContentStore, StoreEvent};
+
+use crate::compat::ai::{
+    AiCapability, ensure_ai_capability, has_daily_token_budget_remaining,
+    provider_name_for_capability,
+};
+use crate::models::EntryEmbedding;
+use crate::state::AppState;
+
+/// Fixed `pgvector` column dimensionality declared by migration `2026_12_22_000014`.
+pub const PGVECTOR_EMBEDDING_DIMENSIONS: u32 = 1536;
+
+/// Document chunk size passed to `laravel::ai::embeddings(...).batch(64)`.
+pub const EMBEDDING_BATCH_SIZE: usize = 64;
+
+/// Maximum concurrent chunk requests passed to `.concurrency(4)`.
+pub const EMBEDDING_CONCURRENCY: usize = 4;
+
+/// Default minimum cosine similarity threshold for semantic search callers.
+pub const DEFAULT_SEMANTIC_MIN_SIMILARITY: f64 = 0.2;
+
+/// Maximum Unicode scalar values extracted from a single entry before embedding.
+pub const MAX_EMBEDDING_DOCUMENT_CHARS: usize = 24_000;
+
+/// Maximum Unicode scalar values retained in a semantic search snippet.
+pub const SEMANTIC_SNIPPET_MAX_CHARS: usize = 180;
+
+/// Number of `entry_embeddings` rows scanned per keyset page on SQLite so memory stays
+/// bounded (`O(chunk + limit)`) regardless of corpus size.
+pub const SQLITE_VECTOR_SCAN_CHUNK_SIZE: u64 = 256;
+
+/// Packs a slice of `f32` vector components into little-endian bytes for SQLite `BLOB` storage.
+#[must_use]
+pub fn pack_f32_le(values: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(values.len().saturating_mul(4));
+    for &v in values {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+/// Unpacks little-endian `f32` bytes back into a vector, returning `None` if `bytes` is empty,
+/// not a multiple of 4 bytes, or contains any non-finite (`NaN`/`Inf`) component.
+#[must_use]
+pub fn unpack_f32_le(bytes: &[u8]) -> Option<Vec<f32>> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let (chunks, remainder) = bytes.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(chunks.len());
+    for &chunk in chunks {
+        let val = f32::from_le_bytes(chunk);
+        if !val.is_finite() {
+            return None;
+        }
+        out.push(val);
+    }
+    Some(out)
+}
+
+/// Unpacks little-endian `f32` bytes only when the byte length matches `expected_dims * 4`
+/// exactly and every component is finite.
+#[must_use]
+pub fn unpack_f32_le_expected_dims(bytes: &[u8], expected_dims: usize) -> Option<Vec<f32>> {
+    let expected_bytes = expected_dims.checked_mul(4)?;
+    if expected_dims == 0 || bytes.len() != expected_bytes {
+        return None;
+    }
+    unpack_f32_le(bytes)
+}
+
+/// Computes exact pure-Rust cosine similarity in `f64` precision with strict dimension-match,
+/// finiteness, and non-zero norm guards.
+///
+/// Returns `None` if `a` or `b` is empty, if `a.len() != b.len()`, if any element is `NaN`/`Inf`,
+/// or if either vector has zero L2 norm.
+#[must_use]
+pub fn cosine_similarity_f32(a: &[f32], b: &[f32]) -> Option<f64> {
+    if a.is_empty() || a.len() != b.len() {
+        return None;
+    }
+
+    let mut dot = 0.0_f64;
+    let mut norm_a = 0.0_f64;
+    let mut norm_b = 0.0_f64;
+
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let xf = f64::from(x);
+        let yf = f64::from(y);
+        dot += xf * yf;
+        norm_a += xf * xf;
+        norm_b += yf * yf;
+    }
+
+    if !dot.is_finite()
+        || !norm_a.is_finite()
+        || !norm_b.is_finite()
+        || norm_a <= 0.0
+        || norm_b <= 0.0
+    {
+        return None;
+    }
+
+    let denom = norm_a.sqrt() * norm_b.sqrt();
+    if !denom.is_finite() || denom <= 0.0 {
+        return None;
+    }
+
+    Some((dot / denom).clamp(-1.0, 1.0))
+}
+
+/// Canonical snake_case status label persisted in `entry_embeddings.status`.
+#[must_use]
+pub const fn entry_status_slug(status: EntryStatus) -> &'static str {
+    match status {
+        EntryStatus::Draft => "draft",
+        EntryStatus::InReview => "in_review",
+        EntryStatus::Scheduled => "scheduled",
+        EntryStatus::Published => "published",
+        EntryStatus::Archived => "archived",
+    }
+}
+
+/// Extracts `(title, body_text, embedding_document)` for `entry` in the context of `graph`,
+/// resolving multi-site `origin_id` inherited fields via `extract_searchable_entry_fields_in_graph`.
+#[must_use]
+pub fn build_entry_embedding_text(entry: &Entry, graph: &ContentGraph) -> (String, String, String) {
+    let (title, body_text) = extract_searchable_entry_fields_in_graph(entry, graph);
+    let combined = if !title.is_empty() && !body_text.is_empty() {
+        format!("{title}\n\n{body_text}")
+    } else if !title.is_empty() {
+        title.clone()
+    } else if !body_text.is_empty() {
+        body_text.clone()
+    } else {
+        entry.slug.clone()
+    };
+
+    let doc_text: String = combined.chars().take(MAX_EMBEDDING_DOCUMENT_CHARS).collect();
+    (title, body_text, doc_text)
+}
+
+/// Computes a deterministic domain-separated BLAKE3 digest over `(collection, site, doc_text)`
+/// for incremental embedding skip detection.
+#[must_use]
+pub fn compute_embedding_content_hash(collection: &str, site: &str, doc_text: &str) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"stoke.entry_embedding.v1\n");
+    hasher.update((collection.len() as u64).to_le_bytes().as_slice());
+    hasher.update(collection.as_bytes());
+    hasher.update(b"\n");
+    hasher.update((site.len() as u64).to_le_bytes().as_slice());
+    hasher.update(site.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(doc_text.as_bytes());
+    hasher.finalize().to_hex().to_string()
+}
+
+/// Builds an XSS-safe HTML-escaped plain-text snippet for a semantic search hit.
+#[must_use]
+pub fn build_semantic_snippet(title: &str, body_text: &str, slug: &str) -> String {
+    let source = if !body_text.trim().is_empty() {
+        body_text.trim()
+    } else if !title.trim().is_empty() {
+        title.trim()
+    } else {
+        slug.trim()
+    };
+
+    let mut chars = source.chars();
+    let excerpt: String = chars.by_ref().take(SEMANTIC_SNIPPET_MAX_CHARS).collect();
+    let truncated = chars.next().is_some();
+    let plain = if truncated {
+        format!("{excerpt}...")
+    } else {
+        excerpt
+    };
+    sanitize_snippet_with_sentinels(&plain)
+}
+
+fn is_entry_publicly_visible_now(entry: &Entry, now: DateTime<Utc>) -> bool {
+    entry.status == EntryStatus::Published && entry.published_at.is_none_or(|dt| dt <= now)
+}
+
+#[derive(Debug, Clone)]
+struct EmbeddingTargetInfo {
+    provider: String,
+    model: String,
+    dimensions: u32,
+    provider_override: Option<String>,
+    model_override: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingDocument {
+    entry_id: String,
+    collection: String,
+    site: String,
+    status: String,
+    content_hash: String,
+    text: String,
+}
+
+#[derive(Debug, FromRow)]
+struct ExistingEmbeddingMeta {
+    id: i64,
+    entry_id: String,
+    site: String,
+    collection: String,
+    status: String,
+    content_hash: String,
+    provider: String,
+    model: String,
+    dimensions: i32,
+    vector_present: i64,
+}
+
+/// `laravel::ai::embeddings`-backed [`SemanticSearchIndex`] supporting PostgreSQL `pgvector`
+/// HNSW `similar_to` and SQLite packed little-endian `f32` `BLOB` cosine similarity.
+#[derive(Clone)]
+pub struct LaravelSemanticSearch {
+    ctx: Context,
+    stoke_config: Arc<StokeConfig>,
+    content_store: Arc<ContentStore>,
+    connection: Option<String>,
+    host_ai_snapshot: Option<Ai>,
+    ai_config_override: Option<Ai>,
+}
+
+impl std::fmt::Debug for LaravelSemanticSearch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaravelSemanticSearch")
+            .field("enabled", &self.stoke_config.ai.embeddings.enabled)
+            .field("dimensions", &self.stoke_config.ai.embeddings.dimensions)
+            .field("connection", &self.connection)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LaravelSemanticSearch {
+    /// Creates a new [`LaravelSemanticSearch`] bound to a booted Laravel [`Context`].
+    #[must_use]
+    pub fn new(
+        ctx: Context,
+        stoke_config: Arc<StokeConfig>,
+        content_store: Arc<ContentStore>,
+    ) -> Self {
+        let host_ai_snapshot = Context::current().map(|_| laravel::config().section::<Ai>().clone());
+        Self {
+            ctx,
+            stoke_config,
+            content_store,
+            connection: None,
+            host_ai_snapshot,
+            ai_config_override: None,
+        }
+    }
+
+    /// Creates a [`LaravelSemanticSearch`] from [`AppState`] and an explicit [`Context`].
+    #[must_use]
+    pub fn from_state(state: &AppState, ctx: Context) -> Self {
+        Self::new(
+            ctx,
+            Arc::clone(&state.config),
+            Arc::clone(&state.content_store),
+        )
+    }
+
+    /// Creates a [`LaravelSemanticSearch`] from [`AppState`] using [`Context::current()`],
+    /// returning `None` when called outside a booted Laravel application context.
+    #[must_use]
+    pub fn from_state_in_current_context(state: &AppState) -> Option<Self> {
+        Context::current().map(|ctx| Self::from_state(state, ctx))
+    }
+
+    /// Scopes all SQL queries and writes to a named connection registered on `db::manager()`
+    /// (used when `stoke search:reindex --path <DIR>` or `stoke mcp --path <DIR>` targets an
+    /// external workspace).
+    #[must_use]
+    pub fn with_connection(mut self, connection: impl Into<String>) -> Self {
+        self.connection = Some(connection.into());
+        self
+    }
+
+    /// Supplies a workspace-specific [`Ai`] provider configuration (used for `--path <DIR>`).
+    #[must_use]
+    pub fn with_ai_config(mut self, ai_config: Ai) -> Self {
+        self.ai_config_override = Some(ai_config);
+        self
+    }
+
+    async fn run_scoped<T, Fut>(&self, fut: Fut) -> Result<T, SearchError>
+    where
+        Fut: Future<Output = Result<T, SearchError>>,
+    {
+        let ctx = self.ctx.clone();
+        let conn_name = self.connection.clone();
+        ctx.scope(async move {
+            if let Some(name) = conn_name {
+                db::manager().using_connection(&name, fut).await
+            } else {
+                fut.await
+            }
+        })
+        .await
+    }
+
+    fn resolve_target_in_scope(&self) -> Result<EmbeddingTargetInfo, SearchError> {
+        let cfg = laravel::config();
+        let host_ai = cfg.section::<Ai>();
+        let effective_ai = self.ai_config_override.as_ref().unwrap_or(host_ai);
+
+        ensure_ai_capability(&self.stoke_config, effective_ai, AiCapability::Embeddings)
+            .map_err(|err| SearchError::NotConfigured(err.to_string()))?;
+
+        let provider = provider_name_for_capability(effective_ai, AiCapability::Embeddings)
+            .trim()
+            .to_owned();
+        let model = effective_ai
+            .provider(&provider)
+            .and_then(|cfg| cfg.embedding_model())
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .ok_or_else(|| {
+                SearchError::NotConfigured(format!(
+                    "AI provider '{provider}' has no configured embedding model."
+                ))
+            })?
+            .to_owned();
+
+        let dimensions = self.stoke_config.ai.embeddings.dimensions;
+        if dimensions == 0 {
+            return Err(SearchError::Backend(
+                "ai.embeddings.dimensions must be greater than zero".to_owned(),
+            ));
+        }
+
+        let provider_override = (provider != host_ai.default_embeddings).then(|| provider.clone());
+        let host_model = host_ai
+            .provider(&provider)
+            .and_then(|cfg| cfg.embedding_model())
+            .unwrap_or("");
+        let model_override =
+            (provider_override.is_some() || model != host_model).then(|| model.clone());
+
+        Ok(EmbeddingTargetInfo {
+            provider,
+            model,
+            dimensions,
+            provider_override,
+            model_override,
+        })
+    }
+
+    async fn active_connection_and_driver(&self) -> Result<(db::Connection, Driver), SearchError> {
+        let conn = if let Some(ref name) = self.connection {
+            db::manager().connection(name)
+        } else {
+            db::default_connection()
+        }
+        .map_err(|err| SearchError::Backend(format!("database connection unavailable: {err}")))?;
+
+        let has_table = conn
+            .schema()
+            .has_table("entry_embeddings")
+            .await
+            .map_err(|err| {
+                SearchError::Backend(format!("failed to inspect entry_embeddings schema: {err}"))
+            })?;
+        if !has_table {
+            return Err(SearchError::NotConfigured(
+                "Table 'entry_embeddings' is not migrated yet (run `stoke migrate --force`)."
+                    .to_owned(),
+            ));
+        }
+
+        let driver = conn.driver();
+        Ok((conn, driver))
+    }
+
+    fn validate_driver_dimensions(driver: Driver, dims: u32) -> Result<(), SearchError> {
+        if driver == Driver::Postgres && dims != PGVECTOR_EMBEDDING_DIMENSIONS {
+            return Err(SearchError::Backend(format!(
+                "PostgreSQL entry_embeddings vector column requires {PGVECTOR_EMBEDDING_DIMENSIONS} dimensions, but ai.embeddings.dimensions is {dims}"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn check_daily_budget(&self) -> Result<(), SearchError> {
+        match has_daily_token_budget_remaining(&self.stoke_config.ai).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(SearchError::Backend(
+                "daily workspace AI token budget exhausted".to_owned(),
+            )),
+            Err(err) => Err(SearchError::Backend(format!(
+                "failed to verify daily AI token budget: {err}"
+            ))),
+        }
+    }
+
+    async fn fetch_existing_meta(
+        conn: &db::Connection,
+        driver: Driver,
+        expected_dims: u32,
+    ) -> Result<Vec<ExistingEmbeddingMeta>, SearchError> {
+        let expected_blob_len = i64::from(expected_dims).saturating_mul(4);
+        let rows = match driver {
+            Driver::Postgres => {
+                db::query!(
+                    conn,
+                    "SELECT id, entry_id, site, collection, status, content_hash, provider, model, dimensions, \
+                     CASE WHEN embedding IS NOT NULL THEN 1 ELSE 0 END AS vector_present \
+                     FROM entry_embeddings"
+                )
+                .select_as::<ExistingEmbeddingMeta>()
+                .await
+            }
+            _ => {
+                db::query!(
+                    conn,
+                    "SELECT id, entry_id, site, collection, status, content_hash, provider, model, dimensions, \
+                     CASE WHEN embedding_blob IS NOT NULL AND length(embedding_blob) = {expected_blob_len} THEN 1 ELSE 0 END AS vector_present \
+                     FROM entry_embeddings"
+                )
+                .select_as::<ExistingEmbeddingMeta>()
+                .await
+            }
+        }
+        .map_err(|err| {
+            SearchError::Backend(format!(
+                "failed to query existing entry_embeddings metadata: {err}"
+            ))
+        })?;
+        Ok(rows)
+    }
+
+    async fn persist_chunk_upserts(
+        driver: Driver,
+        docs: &[PendingDocument],
+        vectors: &[laravel::ai::Embedding],
+        provider: &str,
+        model: &str,
+        expected_dims: u32,
+    ) -> Result<(), SearchError> {
+        if docs.len() != vectors.len() {
+            return Err(SearchError::Backend(format!(
+                "embedding count mismatch: expected {}, got {}",
+                docs.len(),
+                vectors.len()
+            )));
+        }
+
+        let dims_usize = expected_dims as usize;
+        let dims_i32 = i32::try_from(expected_dims).map_err(|_| {
+            SearchError::Backend(format!("embedding dimensions overflow i32: {expected_dims}"))
+        })?;
+
+        let now = laravel::now().timestamp();
+        let mut upsert_rows = Vec::with_capacity(docs.len());
+        for (doc, embedding) in docs.iter().zip(vectors.iter()) {
+            let slice = embedding.as_slice();
+            if slice.len() != dims_usize {
+                return Err(SearchError::Backend(format!(
+                    "embedding vector dimension mismatch for entry '{}' ({}): expected {dims_usize}, got {}",
+                    doc.entry_id,
+                    doc.site,
+                    slice.len()
+                )));
+            }
+            if !slice.iter().all(|v| v.is_finite()) {
+                return Err(SearchError::Backend(format!(
+                    "embedding provider returned non-finite vector components for entry '{}' ({})",
+                    doc.entry_id, doc.site
+                )));
+            }
+
+            let (pg_vec, sqlite_blob): (Option<Vector>, Option<Vec<u8>>) = match driver {
+                Driver::Postgres => (Some(Vector::from(slice.to_vec())), None),
+                _ => (None, Some(pack_f32_le(slice))),
+            };
+
+            upsert_rows.push(values! {
+                entry_id: doc.entry_id.clone(),
+                collection: doc.collection.clone(),
+                site: doc.site.clone(),
+                status: doc.status.clone(),
+                content_hash: doc.content_hash.clone(),
+                provider: provider.to_owned(),
+                model: model.to_owned(),
+                dimensions: dims_i32,
+                embedding: pg_vec,
+                embedding_blob: sqlite_blob,
+                created_at: now,
+                updated_at: now,
+            });
+        }
+
+        db::transaction(async move |_tx| {
+            db::table("entry_embeddings")
+                .upsert(
+                    upsert_rows,
+                    ["entry_id", "site"],
+                    [
+                        "collection",
+                        "status",
+                        "content_hash",
+                        "provider",
+                        "model",
+                        "dimensions",
+                        "embedding",
+                        "embedding_blob",
+                        "updated_at",
+                    ],
+                )
+                .await?;
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .map_err(|err| SearchError::Backend(format!("failed to persist entry_embeddings: {err}")))?;
+
+        Ok(())
+    }
+}
+
+impl SemanticSearchIndex for LaravelSemanticSearch {
+    fn is_enabled(&self) -> bool {
+        if !self.stoke_config.ai.enabled || !self.stoke_config.ai.embeddings.enabled {
+            return false;
+        }
+        if let Some(ref ai) = self.ai_config_override {
+            return ensure_ai_capability(&self.stoke_config, ai, AiCapability::Embeddings).is_ok();
+        }
+        if Context::current().is_some() {
+            let cfg = laravel::config();
+            return ensure_ai_capability(
+                &self.stoke_config,
+                cfg.section::<Ai>(),
+                AiCapability::Embeddings,
+            )
+            .is_ok();
+        }
+        self.host_ai_snapshot.as_ref().is_some_and(|ai| {
+            ensure_ai_capability(&self.stoke_config, ai, AiCapability::Embeddings).is_ok()
+        })
+    }
+
+    fn upsert_entry<'a>(
+        &'a self,
+        entry: &'a Entry,
+        graph: &'a ContentGraph,
+    ) -> BoxFuture<'a, Result<bool, SearchError>> {
+        let entry_id = entry.id.clone();
+        let collection = entry.collection.clone();
+        let site = entry.site.clone();
+        let status = entry_status_slug(entry.status).to_owned();
+        let (_title, _body, doc_text) = build_entry_embedding_text(entry, graph);
+        let content_hash = compute_embedding_content_hash(&collection, &site, &doc_text);
+
+        Box::pin(async move {
+            self.run_scoped(async move {
+                let target = self.resolve_target_in_scope()?;
+                let (_conn, driver) = self.active_connection_and_driver().await?;
+                Self::validate_driver_dimensions(driver, target.dimensions)?;
+
+                let dims_i32 = i32::try_from(target.dimensions).map_err(|_| {
+                    SearchError::Backend(format!(
+                        "embedding dimensions overflow i32: {}",
+                        target.dimensions
+                    ))
+                })?;
+
+                let existing = EntryEmbedding::query()
+                    .filter(EntryEmbedding::entry_id.eq(&entry_id))
+                    .filter(EntryEmbedding::site.eq(&site))
+                    .first()
+                    .await
+                    .map_err(|err| {
+                        SearchError::Backend(format!("failed to query entry_embeddings: {err}"))
+                    })?;
+
+                if let Some(mut row_existing) = existing {
+                    let vector_valid = match driver {
+                        Driver::Postgres => row_existing
+                            .embedding
+                            .as_deref()
+                            .is_some_and(|v| v.len() == target.dimensions as usize),
+                        _ => row_existing.embedding_blob.as_deref().is_some_and(|b| {
+                            unpack_f32_le_expected_dims(b, target.dimensions as usize).is_some()
+                        }),
+                    };
+
+                    if vector_valid
+                        && row_existing.content_hash == content_hash
+                        && row_existing.provider == target.provider
+                        && row_existing.model == target.model
+                        && row_existing.dimensions == dims_i32
+                    {
+                        if row_existing.status != status || row_existing.collection != collection {
+                            let new_status = status.clone();
+                            let new_collection = collection.clone();
+                            db::transaction(async move |_tx| {
+                                update!(row_existing {
+                                    status: new_status,
+                                    collection: new_collection,
+                                })
+                                .await?;
+                                Ok::<_, laravel::Error>(())
+                            })
+                            .await
+                            .map_err(|err| {
+                                SearchError::Backend(format!(
+                                    "failed to update entry_embeddings metadata: {err}"
+                                ))
+                            })?;
+                        }
+                        return Ok(false);
+                    }
+                }
+
+                self.check_daily_budget().await?;
+
+                let mut pending = laravel::ai::embed(doc_text.as_str())
+                    .for_document()
+                    .dimensions(target.dimensions);
+                if let Some(ref provider) = target.provider_override {
+                    pending = pending.provider(provider.clone());
+                }
+                if let Some(ref model) = target.model_override {
+                    pending = pending.model(model.clone());
+                }
+                pending = if self.stoke_config.ai.embeddings.cache_ttl_days > 0 {
+                    pending.cache()
+                } else {
+                    pending.without_cache()
+                };
+
+                let response = pending.await.map_err(|err| {
+                    SearchError::Backend(format!("embedding generation failed: {err}"))
+                })?;
+
+                let doc = PendingDocument {
+                    entry_id,
+                    collection,
+                    site,
+                    status,
+                    content_hash,
+                    text: doc_text,
+                };
+                // Persist configured `(target.provider, target.model)` consistently so
+                // canonicalized/versioned upstream response names (e.g. `models/...`) never
+                // break incremental BLAKE3 hash-skip or query-time SQL filters.
+                Self::persist_chunk_upserts(
+                    driver,
+                    &[doc],
+                    &[response.embedding],
+                    &target.provider,
+                    &target.model,
+                    target.dimensions,
+                )
+                .await?;
+
+                Ok(true)
+            })
+            .await
+        })
+    }
+
+    fn remove_entry<'a>(
+        &'a self,
+        entry_id: &'a str,
+        site: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<usize, SearchError>> {
+        let entry_id = entry_id.to_owned();
+        let site = site.map(str::to_owned);
+        Box::pin(async move {
+            self.run_scoped(async move {
+                let conn = if let Some(ref name) = self.connection {
+                    db::manager().connection(name)
+                } else {
+                    db::default_connection()
+                }
+                .map_err(|err| {
+                    SearchError::Backend(format!("database connection unavailable: {err}"))
+                })?;
+
+                if !conn
+                    .schema()
+                    .has_table("entry_embeddings")
+                    .await
+                    .unwrap_or(false)
+                {
+                    return Ok(0);
+                }
+
+                let deleted = db::transaction(async move |_tx| {
+                    let mut q =
+                        EntryEmbedding::query().filter(EntryEmbedding::entry_id.eq(&entry_id));
+                    if let Some(ref s) = site {
+                        q = q.filter(EntryEmbedding::site.eq(s));
+                    }
+                    q.delete().await
+                })
+                .await
+                .map_err(|err| {
+                    SearchError::Backend(format!("failed to delete entry_embeddings row: {err}"))
+                })?;
+
+                Ok(usize::try_from(deleted).unwrap_or(0))
+            })
+            .await
+        })
+    }
+
+    fn rebuild_all<'a>(
+        &'a self,
+        graph: &'a ContentGraph,
+    ) -> BoxFuture<'a, Result<SemanticRebuildReport, SearchError>> {
+        let mut entries: Vec<&Entry> = graph.entries_by_id.values().map(Arc::as_ref).collect();
+        entries.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.site.cmp(&b.site)));
+
+        let prepared: Vec<PendingDocument> = entries
+            .into_iter()
+            .map(|entry| {
+                let (_title, _body, doc_text) = build_entry_embedding_text(entry, graph);
+                let content_hash =
+                    compute_embedding_content_hash(&entry.collection, &entry.site, &doc_text);
+                PendingDocument {
+                    entry_id: entry.id.clone(),
+                    collection: entry.collection.clone(),
+                    site: entry.site.clone(),
+                    status: entry_status_slug(entry.status).to_owned(),
+                    content_hash,
+                    text: doc_text,
+                }
+            })
+            .collect();
+
+        Box::pin(async move {
+            self.run_scoped(async move {
+                let target = self.resolve_target_in_scope()?;
+                let (conn, driver) = self.active_connection_and_driver().await?;
+                Self::validate_driver_dimensions(driver, target.dimensions)?;
+
+                let dims_i32 = i32::try_from(target.dimensions).map_err(|_| {
+                    SearchError::Backend(format!(
+                        "embedding dimensions overflow i32: {}",
+                        target.dimensions
+                    ))
+                })?;
+
+                let existing_rows =
+                    Self::fetch_existing_meta(&conn, driver, target.dimensions).await?;
+                let existing_by_key: HashMap<(String, String), ExistingEmbeddingMeta> =
+                    existing_rows
+                        .into_iter()
+                        .map(|r| ((r.entry_id.clone(), r.site.clone()), r))
+                        .collect();
+
+                let mut live_keys: HashSet<(String, String)> =
+                    HashSet::with_capacity(prepared.len());
+                let mut to_embed: Vec<PendingDocument> = Vec::new();
+                let mut metadata_updates: Vec<(i64, String, String)> = Vec::new();
+                let mut report = SemanticRebuildReport::default();
+
+                for doc in prepared {
+                    let key = (doc.entry_id.clone(), doc.site.clone());
+                    live_keys.insert(key.clone());
+
+                    if let Some(existing) = existing_by_key.get(&key)
+                        && existing.vector_present != 0
+                        && existing.content_hash == doc.content_hash
+                        && existing.provider == target.provider
+                        && existing.model == target.model
+                        && existing.dimensions == dims_i32
+                    {
+                        if existing.status != doc.status || existing.collection != doc.collection {
+                            metadata_updates.push((
+                                existing.id,
+                                doc.collection.clone(),
+                                doc.status.clone(),
+                            ));
+                        }
+                        report.skipped += 1;
+                        continue;
+                    }
+
+                    to_embed.push(doc);
+                }
+
+                let stale_ids: Vec<i64> = existing_by_key
+                    .iter()
+                    .filter(|(key, _)| !live_keys.contains(*key))
+                    .map(|(_, row)| row.id)
+                    .collect();
+
+                if !metadata_updates.is_empty() || !stale_ids.is_empty() {
+                    let removed = db::transaction(async move |_tx| {
+                        let now = laravel::now().timestamp();
+                        for (id, collection, status) in metadata_updates {
+                            EntryEmbedding::query()
+                                .filter(EntryEmbedding::id.eq(id))
+                                .update()
+                                .collection(collection)
+                                .status(status)
+                                .updated_at(now)
+                                .await?;
+                        }
+                        let mut deleted_total = 0u64;
+                        for chunk in stale_ids.chunks(250) {
+                            let ids: Vec<i64> = chunk.to_vec();
+                            deleted_total += EntryEmbedding::query()
+                                .filter(EntryEmbedding::id.is_in(ids))
+                                .delete()
+                                .await?;
+                        }
+                        Ok::<_, laravel::Error>(deleted_total)
+                    })
+                    .await
+                    .map_err(|err| {
+                        SearchError::Backend(format!(
+                            "failed to synchronize entry_embeddings metadata/deletions: {err}"
+                        ))
+                    })?;
+                    report.removed = usize::try_from(removed).unwrap_or(0);
+                }
+
+                if to_embed.is_empty() {
+                    return Ok(report);
+                }
+
+                self.check_daily_budget().await?;
+
+                let texts: Vec<String> = to_embed.iter().map(|d| d.text.clone()).collect();
+                let mut pending = laravel::ai::embeddings(texts)
+                    .for_document()
+                    .dimensions(target.dimensions)
+                    .batch(EMBEDDING_BATCH_SIZE)
+                    .concurrency(EMBEDDING_CONCURRENCY);
+                if let Some(ref provider) = target.provider_override {
+                    pending = pending.provider(provider.clone());
+                }
+                if let Some(ref model) = target.model_override {
+                    pending = pending.model(model.clone());
+                }
+                pending = if self.stoke_config.ai.embeddings.cache_ttl_days > 0 {
+                    pending.cache()
+                } else {
+                    pending.without_cache()
+                };
+
+                let mut stream = pending.stream();
+                while let Some(batch_result) = stream.next().await {
+                    let batch = batch_result.map_err(|err| {
+                        SearchError::Backend(format!("streaming embeddings batch failed: {err}"))
+                    })?;
+                    let start = batch.offset;
+                    let end = start.checked_add(batch.embeddings.len()).ok_or_else(|| {
+                        SearchError::Backend("embedding batch offset overflow".to_owned())
+                    })?;
+                    if end > to_embed.len() {
+                        return Err(SearchError::Backend(format!(
+                            "embedding batch slice {start}..{end} out of bounds for {} documents",
+                            to_embed.len()
+                        )));
+                    }
+
+                    let slice_docs = &to_embed[start..end];
+                    Self::persist_chunk_upserts(
+                        driver,
+                        slice_docs,
+                        &batch.embeddings,
+                        &target.provider,
+                        &target.model,
+                        target.dimensions,
+                    )
+                    .await?;
+                    report.indexed += batch.embeddings.len();
+
+                    // Re-check daily token budget between streamed batches so large corpus
+                    // rebuilds halt promptly when workspace spend reaches the configured cap.
+                    if report.indexed < to_embed.len() {
+                        self.check_daily_budget().await?;
+                    }
+                }
+
+                Ok(report)
+            })
+            .await
+        })
+    }
+
+    fn search_similar<'a>(
+        &'a self,
+        query: &'a str,
+        collection: Option<&'a str>,
+        site: Option<&'a str>,
+        published_only: bool,
+        min_similarity: f64,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<SemanticHit>, SearchError>> {
+        let collections = collection
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| vec![s.to_owned()]);
+        let sites = site
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| vec![s.to_owned()]);
+        self.search_similar_internal(query, collections, sites, published_only, min_similarity, limit)
+    }
+
+    fn search_similar_scoped<'a>(
+        &'a self,
+        query: &'a str,
+        collections: Option<&'a [&'a str]>,
+        sites: Option<&'a [&'a str]>,
+        published_only: bool,
+        min_similarity: f64,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<SemanticHit>, SearchError>> {
+        let collections_owned = collections.map(|slice| {
+            slice
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        });
+        let sites_owned = sites.map(|slice| {
+            slice
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        });
+        self.search_similar_internal(
+            query,
+            collections_owned,
+            sites_owned,
+            published_only,
+            min_similarity,
+            limit,
+        )
+    }
+}
+
+/// Wrapper ordering [`SemanticHit`] worst-first for a bounded top-`k` [`BinaryHeap`]:
+/// `pop()` always evicts the lowest-scoring (or lexicographically largest on ties) hit.
+struct WorstFirstHit(SemanticHit);
+
+impl PartialEq for WorstFirstHit {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for WorstFirstHit {}
+
+impl PartialOrd for WorstFirstHit {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for WorstFirstHit {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .0
+            .score
+            .total_cmp(&self.0.score)
+            .then_with(|| self.0.entry_id.cmp(&other.0.entry_id))
+            .then_with(|| self.0.site.cmp(&other.0.site))
+    }
+}
+
+impl LaravelSemanticSearch {
+    fn search_similar_internal<'a>(
+        &'a self,
+        query: &'a str,
+        collections: Option<Vec<String>>,
+        sites: Option<Vec<String>>,
+        published_only: bool,
+        min_similarity: f64,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<SemanticHit>, SearchError>> {
+        let trimmed_query: String = query.trim().chars().take(MAX_SEARCH_QUERY_CHARS).collect();
+
+        Box::pin(async move {
+            self.run_scoped(async move {
+                // Always verify AI embeddings readiness first so disabled workspaces return
+                // `SearchError::NotConfigured` consistently.
+                let target = self.resolve_target_in_scope()?;
+                let (_conn, driver) = self.active_connection_and_driver().await?;
+                Self::validate_driver_dimensions(driver, target.dimensions)?;
+
+                if !min_similarity.is_finite() {
+                    return Err(SearchError::InvalidQuery(
+                        "min_similarity must be a finite number".to_owned(),
+                    ));
+                }
+                let clamped_min_sim = min_similarity.clamp(-1.0, 1.0);
+
+                if trimmed_query.is_empty()
+                    || limit == 0
+                    || collections.as_ref().is_some_and(Vec::is_empty)
+                    || sites.as_ref().is_some_and(Vec::is_empty)
+                {
+                    return Ok(Vec::new());
+                }
+
+                self.check_daily_budget().await?;
+
+                let mut pending = laravel::ai::embed(trimmed_query.as_str())
+                    .for_query()
+                    .dimensions(target.dimensions);
+                if let Some(ref provider) = target.provider_override {
+                    pending = pending.provider(provider.clone());
+                }
+                if let Some(ref model) = target.model_override {
+                    pending = pending.model(model.clone());
+                }
+                pending = if self.stoke_config.ai.embeddings.cache_ttl_days > 0 {
+                    pending.cache()
+                } else {
+                    pending.without_cache()
+                };
+
+                let query_response = pending.await.map_err(|err| {
+                    SearchError::Backend(format!("query embedding generation failed: {err}"))
+                })?;
+
+                let query_vec = query_response.embedding.as_slice();
+                let expected_dims = target.dimensions as usize;
+                if query_vec.len() != expected_dims || !query_vec.iter().all(|v| v.is_finite()) {
+                    return Err(SearchError::Backend(format!(
+                        "query embedding vector mismatch: expected {expected_dims} finite floats, got {}",
+                        query_vec.len()
+                    )));
+                }
+
+                let dims_i32 = i32::try_from(target.dimensions).map_err(|_| {
+                    SearchError::Backend(format!(
+                        "embedding dimensions overflow i32: {}",
+                        target.dimensions
+                    ))
+                })?;
+
+                let graph = self.content_store.load();
+                let now = Utc::now();
+
+                match driver {
+                    Driver::Postgres => {
+                        let fetch_limit = if published_only {
+                            limit.saturating_mul(4).clamp(limit, 250)
+                        } else {
+                            limit.saturating_mul(2).clamp(limit, 250)
+                        };
+
+                        let mut q = EntryEmbedding::query()
+                            .filter(EntryEmbedding::embedding.is_not_null())
+                            .filter(EntryEmbedding::dimensions.eq(dims_i32))
+                            .filter(EntryEmbedding::provider.eq(&target.provider))
+                            .filter(EntryEmbedding::model.eq(&target.model));
+                        if let Some(ref cols) = collections {
+                            if cols.len() == 1 {
+                                q = q.filter(EntryEmbedding::collection.eq(&cols[0]));
+                            } else {
+                                q = q.filter(EntryEmbedding::collection.is_in(cols.clone()));
+                            }
+                        }
+                        if let Some(ref site_list) = sites {
+                            if site_list.len() == 1 {
+                                q = q.filter(EntryEmbedding::site.eq(&site_list[0]));
+                            } else {
+                                q = q.filter(EntryEmbedding::site.is_in(site_list.clone()));
+                            }
+                        }
+                        if published_only {
+                            q = q.filter(EntryEmbedding::status.eq("published"));
+                        }
+
+                        let rows = q
+                            .similar_to(
+                                EntryEmbedding::embedding,
+                                &query_response,
+                                clamped_min_sim,
+                            )
+                            .limit(u64::try_from(fetch_limit).unwrap_or(u64::MAX))
+                            .get()
+                            .await
+                            .map_err(|err| {
+                                SearchError::Backend(format!(
+                                    "PostgreSQL vector similarity query failed: {err}"
+                                ))
+                            })?;
+
+                        let mut hits = Vec::with_capacity(rows.len().min(limit));
+                        for row in rows {
+                            let Some(row_vec) = row.embedding.as_deref() else {
+                                continue;
+                            };
+                            let Some(score) = cosine_similarity_f32(query_vec, row_vec) else {
+                                continue;
+                            };
+                            if score < clamped_min_sim {
+                                continue;
+                            }
+                            if let Some(hit) = materialize_hit_from_key(
+                                &row.entry_id,
+                                &row.collection,
+                                &row.site,
+                                score,
+                                &graph,
+                                published_only,
+                                now,
+                            ) {
+                                hits.push(hit);
+                            }
+                        }
+
+                        hits.sort_by(|a, b| {
+                            b.score
+                                .total_cmp(&a.score)
+                                .then_with(|| a.entry_id.cmp(&b.entry_id))
+                                .then_with(|| a.site.cmp(&b.site))
+                        });
+                        hits.truncate(limit);
+                        Ok(hits)
+                    }
+                    _ => {
+                        let query_vec_arc = Arc::new(query_vec.to_vec());
+                        let mut top_heap: BinaryHeap<WorstFirstHit> =
+                            BinaryHeap::with_capacity(limit.saturating_add(1));
+                        let mut last_id: i64 = 0;
+
+                        loop {
+                            let mut q = EntryEmbedding::query()
+                                .filter(EntryEmbedding::id.gt(last_id))
+                                .filter(EntryEmbedding::embedding_blob.is_not_null())
+                                .filter(EntryEmbedding::dimensions.eq(dims_i32))
+                                .filter(EntryEmbedding::provider.eq(&target.provider))
+                                .filter(EntryEmbedding::model.eq(&target.model));
+                            if let Some(ref cols) = collections {
+                                if cols.len() == 1 {
+                                    q = q.filter(EntryEmbedding::collection.eq(&cols[0]));
+                                } else {
+                                    q = q.filter(EntryEmbedding::collection.is_in(cols.clone()));
+                                }
+                            }
+                            if let Some(ref site_list) = sites {
+                                if site_list.len() == 1 {
+                                    q = q.filter(EntryEmbedding::site.eq(&site_list[0]));
+                                } else {
+                                    q = q.filter(EntryEmbedding::site.is_in(site_list.clone()));
+                                }
+                            }
+                            if published_only {
+                                q = q.filter(EntryEmbedding::status.eq("published"));
+                            }
+
+                            let chunk = q
+                                .order_by(EntryEmbedding::id.asc())
+                                .limit(SQLITE_VECTOR_SCAN_CHUNK_SIZE)
+                                .get()
+                                .await
+                                .map_err(|err| {
+                                    SearchError::Backend(format!(
+                                        "SQLite entry_embeddings query failed: {err}"
+                                    ))
+                                })?;
+
+                            if chunk.is_empty() {
+                                break;
+                            }
+                            last_id = chunk.last().map_or(last_id, |r| r.id);
+                            let is_last_chunk =
+                                chunk.len() < usize::try_from(SQLITE_VECTOR_SCAN_CHUNK_SIZE).unwrap_or(256);
+
+                            // Offload vector unpacking + cosine math off the Tokio executor.
+                            let qv = Arc::clone(&query_vec_arc);
+                            let scored = tokio::task::spawn_blocking(move || {
+                                let mut matches: Vec<(String, String, String, f64)> = Vec::new();
+                                for row in chunk {
+                                    if row.dimensions != dims_i32 {
+                                        continue;
+                                    }
+                                    let Some(blob) = row.embedding_blob.as_deref() else {
+                                        continue;
+                                    };
+                                    let Some(doc_vec) =
+                                        unpack_f32_le_expected_dims(blob, expected_dims)
+                                    else {
+                                        continue;
+                                    };
+                                    let Some(score) = cosine_similarity_f32(&qv, &doc_vec) else {
+                                        continue;
+                                    };
+                                    if score >= clamped_min_sim {
+                                        matches.push((
+                                            row.entry_id,
+                                            row.collection,
+                                            row.site,
+                                            score,
+                                        ));
+                                    }
+                                }
+                                matches
+                            })
+                            .await
+                            .map_err(|err| {
+                                SearchError::Backend(format!(
+                                    "SQLite vector scoring task panicked: {err}"
+                                ))
+                            })?;
+
+                            for (entry_id, col, s, score) in scored {
+                                if let Some(hit) = materialize_hit_from_key(
+                                    &entry_id,
+                                    &col,
+                                    &s,
+                                    score,
+                                    &graph,
+                                    published_only,
+                                    now,
+                                ) {
+                                    top_heap.push(WorstFirstHit(hit));
+                                    if top_heap.len() > limit {
+                                        top_heap.pop();
+                                    }
+                                }
+                            }
+
+                            if is_last_chunk {
+                                break;
+                            }
+                        }
+
+                        let mut hits: Vec<SemanticHit> =
+                            top_heap.into_iter().map(|w| w.0).collect();
+                        hits.sort_by(|a, b| {
+                            b.score
+                                .total_cmp(&a.score)
+                                .then_with(|| a.entry_id.cmp(&b.entry_id))
+                                .then_with(|| a.site.cmp(&b.site))
+                        });
+                        Ok(hits)
+                    }
+                }
+            })
+            .await
+        })
+    }
+}
+
+fn materialize_hit_from_key(
+    entry_id: &str,
+    collection: &str,
+    site: &str,
+    score: f64,
+    graph: &ContentGraph,
+    published_only: bool,
+    now: DateTime<Utc>,
+) -> Option<SemanticHit> {
+    let entry = graph.entries_by_id.get(entry_id)?;
+    if entry.site != site || entry.collection != collection {
+        return None;
+    }
+    if published_only && !is_entry_publicly_visible_now(entry, now) {
+        return None;
+    }
+
+    let (title, body_text) = extract_searchable_entry_fields_in_graph(entry, graph);
+    let display_title = if title.is_empty() {
+        entry.slug.clone()
+    } else {
+        title.clone()
+    };
+    let snippet = build_semantic_snippet(&display_title, &body_text, &entry.slug);
+
+    Some(SemanticHit {
+        entry_id: entry.id.clone(),
+        collection: entry.collection.clone(),
+        site: entry.site.clone(),
+        title: display_title,
+        slug: entry.slug.clone(),
+        snippet,
+        score,
+    })
+}
+
+/// Unique queued job incrementally reindexing (or pruning on delete) a single `(entry_id, site)`
+/// vector embedding on the `"ai"` queue (`R8.1` Wave 4).
+///
+/// Keyed by `"{entry_id}:{site}"` with `unique_for = 5.minutes()`, collapsing bursts of rapid
+/// saves into a single embedding update while respecting `laravel-rust v0.5.0`'s `Option<JobId>`
+/// unique-lock absorption semantics.
+///
+/// **Coalescing note:** If a second save arrives while a worker has already started embedding an
+/// older snapshot within the `unique_for` window, the duplicate dispatch is absorbed (`Ok(None)`)
+/// to cap embedding churn; a subsequent edit after the window or periodic
+/// `stoke search:reindex --semantic` reconciles any missed tail update.
+#[derive(Debug, Clone, Queueable)]
+pub struct ReindexEntryEmbeddingJob {
+    /// Entry unique ID to reindex or delete from `entry_embeddings`.
+    pub entry_id: String,
+    /// Site handle for the entry.
+    pub site: String,
+}
+
+impl ReindexEntryEmbeddingJob {
+    /// Constructs a new [`ReindexEntryEmbeddingJob`] for `(entry_id, site)`.
+    #[must_use]
+    pub fn new(entry_id: impl Into<String>, site: impl Into<String>) -> Self {
+        Self {
+            entry_id: entry_id.into(),
+            site: site.into(),
+        }
+    }
+}
+
+#[laravel::queue::job(queue = "ai", tries = 3, unique_for = 5.minutes())]
+impl ReindexEntryEmbeddingJob {
+    fn unique_id(&self) -> String {
+        format!("{}:{}", self.entry_id, self.site)
+    }
+
+    async fn handle(self, state: Inject<AppState>) -> laravel::Result<()> {
+        if !state.config.ai.enabled || !state.config.ai.embeddings.enabled {
+            return Ok(());
+        }
+        let Some(semantic) = LaravelSemanticSearch::from_state_in_current_context(&state) else {
+            return Ok(());
+        };
+
+        let graph = state.content_store.load();
+        if let Some(entry) = graph
+            .entries_by_id
+            .get(&self.entry_id)
+            .filter(|e| e.site == self.site)
+        {
+            match semantic.upsert_entry(entry, &graph).await {
+                Ok(_) => Ok(()),
+                Err(SearchError::NotConfigured(msg)) => {
+                    tracing::debug!(
+                        target: "stoke::search::semantic",
+                        entry_id = %self.entry_id,
+                        site = %self.site,
+                        reason = %msg,
+                        "skipping ReindexEntryEmbeddingJob because semantic search is not configured"
+                    );
+                    Ok(())
+                }
+                Err(err) => Err(std::io::Error::other(err.to_string()).into()),
+            }
+        } else {
+            match semantic.remove_entry(&self.entry_id, Some(&self.site)).await {
+                Ok(_) | Err(SearchError::NotConfigured(_)) => Ok(()),
+                Err(err) => Err(std::io::Error::other(err.to_string()).into()),
+            }
+        }
+    }
+}
+
+/// Dispatches [`ReindexEntryEmbeddingJob`] for `(entry_id, site)` inside an active Laravel
+/// context, safely handling `v0.5.0`'s `Ok(None)` unique-lock absorption without failing callers.
+pub async fn dispatch_reindex_entry_embedding(entry_id: String, site: String) {
+    let job = ReindexEntryEmbeddingJob::new(entry_id.clone(), site.clone());
+    match job.dispatch().await {
+        Ok(Some(job_id)) => {
+            tracing::debug!(
+                target: "stoke::search::semantic",
+                entry_id = %entry_id,
+                site = %site,
+                job_id = %job_id,
+                "queued ReindexEntryEmbeddingJob"
+            );
+        }
+        Ok(None) => {
+            tracing::debug!(
+                target: "stoke::search::semantic",
+                entry_id = %entry_id,
+                site = %site,
+                "ReindexEntryEmbeddingJob absorbed by unique_for lock"
+            );
+        }
+        Err(err) => {
+            tracing::warn!(
+                target: "stoke::search::semantic",
+                entry_id = %entry_id,
+                site = %site,
+                error = %err,
+                "failed to dispatch ReindexEntryEmbeddingJob"
+            );
+        }
+    }
+}
+
+/// Attaches a [`ContentStore`] reactive hook that queues [`ReindexEntryEmbeddingJob`] on
+/// `EntryUpserted` and `EntryDeleted` events (plus any localized sibling entries inheriting fields
+/// via `origin_id`) when `ai.embeddings.auto_index_on_save` is enabled.
+///
+/// Mirrors `WebhookDispatcher::attach_store_hook`:
+/// - Inside an active Laravel context, defers dispatch via `context::on_finish_for` so in-flight
+///   requests finish cleanly before pushing queue jobs.
+/// - Outside an active context (e.g. external edits detected by `ContentWatcher`), forwards to
+///   `out_of_context_tx` when supplied.
+pub fn attach_auto_index_store_hook(
+    store: &ContentStore,
+    out_of_context_tx: Option<tokio::sync::mpsc::Sender<(String, String)>>,
+) {
+    store.register_event_hook(Arc::new(move |store_event, graph| {
+        let primary = match store_event {
+            StoreEvent::EntryUpserted {
+                entry_id, site, ..
+            }
+            | StoreEvent::EntryDeleted {
+                entry_id, site, ..
+            } => Some((entry_id.clone(), site.clone())),
+            _ => None,
+        };
+        let Some((primary_id, primary_site)) = primary else {
+            return;
+        };
+
+        let mut targets: Vec<(String, String)> = vec![(primary_id.clone(), primary_site.clone())];
+        for sibling in graph.entries_by_id.values() {
+            if sibling.origin_id.as_deref() == Some(primary_id.as_str())
+                && (sibling.id != primary_id || sibling.site != primary_site)
+            {
+                targets.push((sibling.id.clone(), sibling.site.clone()));
+            }
+        }
+        targets.sort();
+        targets.dedup();
+
+        for (entry_id, site) in targets {
+            if Context::current().is_some() {
+                let finish_key = format!("stoke.semantic_reindex:{entry_id}:{site}");
+                context::on_finish_for(&finish_key, move || async move {
+                    dispatch_reindex_entry_embedding(entry_id, site).await;
+                    Ok(())
+                });
+            } else if let Some(tx) = &out_of_context_tx
+                && let Err(err) = tx.try_send((entry_id.clone(), site.clone()))
+            {
+                tracing::warn!(
+                    target: "stoke::search::semantic",
+                    entry_id = %entry_id,
+                    site = %site,
+                    error = %err,
+                    "dropped out-of-context auto-index embedding event because channel is full or closed"
+                );
+            }
+        }
+    }));
+}
+
+/// Spawns a bounded background consumer for out-of-context auto-index events (e.g. `ContentWatcher`
+/// during `stoke serve`).
+pub fn spawn_auto_index_out_of_context_worker(
+    mut rx: tokio::sync::mpsc::Receiver<(String, String)>,
+) -> tokio::task::JoinHandle<()> {
+    laravel::task::spawn(async move {
+        while let Some((entry_id, site)) = rx.recv().await {
+            dispatch_reindex_entry_embedding(entry_id, site).await;
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pack_and_unpack_f32_le_round_trips_and_rejects_malformed_blobs() {
+        let original = vec![0.0_f32, 1.0, -0.5, 0.123_456_79, -1.0];
+        let packed = pack_f32_le(&original);
+        assert_eq!(packed.len(), original.len() * 4);
+
+        let unpacked = unpack_f32_le(&packed).expect("valid packed blob");
+        assert_eq!(unpacked, original);
+
+        assert_eq!(
+            unpack_f32_le_expected_dims(&packed, 5).expect("matching dims"),
+            original
+        );
+        assert!(
+            unpack_f32_le_expected_dims(&packed, 4).is_none(),
+            "mismatched expected_dims must return None"
+        );
+        assert!(
+            unpack_f32_le_expected_dims(&packed, 6).is_none(),
+            "larger expected_dims must return None"
+        );
+        assert!(unpack_f32_le(&[]).is_none(), "empty blob rejected");
+        assert!(
+            unpack_f32_le(&[1, 2, 3]).is_none(),
+            "non-multiple-of-4 blob rejected"
+        );
+
+        let nan_bytes = pack_f32_le(&[1.0, f32::NAN]);
+        assert!(unpack_f32_le(&nan_bytes).is_none(), "NaN component rejected");
+
+        let inf_bytes = pack_f32_le(&[1.0, f32::INFINITY]);
+        assert!(
+            unpack_f32_le(&inf_bytes).is_none(),
+            "Infinity component rejected"
+        );
+    }
+
+    #[test]
+    fn cosine_similarity_enforces_exact_dimensions_and_numerical_stability() {
+        let sim_identical = cosine_similarity_f32(&[1.0, 2.0, 3.0], &[2.0, 4.0, 6.0]).unwrap();
+        assert!((sim_identical - 1.0).abs() < 1e-12);
+
+        let sim_orthogonal = cosine_similarity_f32(&[1.0, 0.0], &[0.0, 1.0]).unwrap();
+        assert!(sim_orthogonal.abs() < 1e-12);
+
+        let sim_opposite = cosine_similarity_f32(&[1.0, 0.0], &[-1.0, 0.0]).unwrap();
+        assert!((sim_opposite + 1.0).abs() < 1e-12);
+
+        // Strict dimension-match and degenerate-vector guards.
+        assert!(cosine_similarity_f32(&[1.0, 0.0], &[1.0, 0.0, 0.0]).is_none());
+        assert!(cosine_similarity_f32(&[], &[]).is_none());
+        assert!(cosine_similarity_f32(&[0.0, 0.0], &[1.0, 0.0]).is_none());
+        assert!(cosine_similarity_f32(&[f32::NAN, 1.0], &[1.0, 0.0]).is_none());
+        assert!(cosine_similarity_f32(&[1.0, f32::INFINITY], &[1.0, 0.0]).is_none());
+    }
+
+    #[test]
+    fn content_hash_is_domain_separated_and_deterministic() {
+        let h1 = compute_embedding_content_hash("articles", "default", "Hello world");
+        let h2 = compute_embedding_content_hash("articles", "default", "Hello world");
+        let h3 = compute_embedding_content_hash("pages", "default", "Hello world");
+        let h4 = compute_embedding_content_hash("articles", "de", "Hello world");
+        let h5 = compute_embedding_content_hash("articles", "default", "Hello world!");
+
+        assert_eq!(h1, h2);
+        assert_ne!(h1, h3);
+        assert_ne!(h1, h4);
+        assert_ne!(h1, h5);
+    }
+
+    #[test]
+    fn semantic_snippet_escapes_html_and_truncates_on_char_boundaries() {
+        let safe = build_semantic_snippet("Title", "<script>alert('xss')</script> body", "slug");
+        assert!(!safe.contains("<script>"));
+        assert!(safe.contains("&lt;script&gt;"));
+
+        let long_body = "é".repeat(SEMANTIC_SNIPPET_MAX_CHARS + 25);
+        let truncated = build_semantic_snippet("Title", &long_body, "slug");
+        assert!(truncated.ends_with("..."));
+        assert_eq!(
+            truncated.chars().count(),
+            SEMANTIC_SNIPPET_MAX_CHARS + 3
+        );
+    }
+
+    #[test]
+    fn worst_first_hit_heap_retains_exact_top_k_with_deterministic_ties() {
+        let mk = |id: &str, site: &str, score: f64| SemanticHit {
+            entry_id: id.to_owned(),
+            collection: "articles".to_owned(),
+            site: site.to_owned(),
+            title: id.to_owned(),
+            slug: id.to_owned(),
+            snippet: String::new(),
+            score,
+        };
+
+        let candidates = vec![
+            mk("c", "default", 0.50),
+            mk("b", "default", 0.80),
+            mk("a", "default", 0.80),
+            mk("d", "default", 0.95),
+            mk("a", "de", 0.80),
+            mk("z", "default", 0.30),
+        ];
+
+        let limit = 3;
+        let mut heap: BinaryHeap<WorstFirstHit> = BinaryHeap::with_capacity(limit + 1);
+        for hit in candidates {
+            heap.push(WorstFirstHit(hit));
+            if heap.len() > limit {
+                heap.pop();
+            }
+        }
+
+        let mut top: Vec<SemanticHit> = heap.into_iter().map(|w| w.0).collect();
+        top.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.entry_id.cmp(&b.entry_id))
+                .then_with(|| a.site.cmp(&b.site))
+        });
+
+        let keys: Vec<(&str, &str)> = top
+            .iter()
+            .map(|h| (h.entry_id.as_str(), h.site.as_str()))
+            .collect();
+        assert_eq!(keys, vec![("d", "default"), ("a", "de"), ("a", "default")]);
+    }
+}

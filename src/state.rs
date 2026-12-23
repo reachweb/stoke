@@ -13,7 +13,7 @@ use laravel::config::{Config, Env};
 use sha2::{Digest as _, Sha256};
 use stoke_core::config::{ConfigError, MediaConfig, MediaFit, StokeConfig, StorageConfig};
 use stoke_core::models::Entry;
-use stoke_core::search::{SearchError, SqliteFts5Search};
+use stoke_core::search::{NoopSemanticSearch, SearchError, SemanticSearchIndex, SqliteFts5Search};
 use stoke_core::store::{ContentStore, StoreError};
 use stoke_git::{GitAuthor, GitService, GitSummary};
 use subtle::ConstantTimeEq;
@@ -1184,6 +1184,25 @@ impl AppState {
             })
             .await?;
         Ok(Arc::clone(fts))
+    }
+
+    /// Returns a [`SemanticSearchIndex`] bound to an explicit booted [`laravel::context::Context`].
+    #[must_use]
+    pub fn semantic_search_with_context(
+        &self,
+        ctx: laravel::context::Context,
+    ) -> Arc<dyn SemanticSearchIndex> {
+        Arc::new(crate::services::semantic_search::LaravelSemanticSearch::from_state(self, ctx))
+    }
+
+    /// Returns a [`SemanticSearchIndex`] bound to [`laravel::context::Context::current()`],
+    /// falling back cleanly to [`NoopSemanticSearch`] outside a booted Laravel context.
+    #[must_use]
+    pub fn semantic_search(&self) -> Arc<dyn SemanticSearchIndex> {
+        match laravel::context::Context::current() {
+            Some(ctx) => self.semantic_search_with_context(ctx),
+            None => Arc::new(NoopSemanticSearch),
+        }
     }
 
     /// Overrides the [`StaticHtmlCache`] instance (useful in integration tests).
