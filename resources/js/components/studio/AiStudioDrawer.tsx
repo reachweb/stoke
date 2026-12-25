@@ -73,6 +73,7 @@ function formatTierLabel(tier: string): string {
 function approvalTargetsOpenEntry(
     approval: AiPendingApprovalDto,
     entryContext?: AiStudioEntryContext,
+    conversationSite?: string | null,
 ): boolean {
     if (!entryContext || approval.tool !== 'upsert_entry_draft') return false;
     const args = approval.arguments ?? {};
@@ -87,7 +88,10 @@ function approvalTargetsOpenEntry(
     }
     const argCol = typeof args.collection === 'string' ? args.collection.trim() : null;
     const argSlug = typeof args.slug === 'string' ? args.slug.trim() : null;
-    const argSite = typeof args.site === 'string' ? args.site.trim() : entryContext.site;
+    const argSite =
+        typeof args.site === 'string' && args.site.trim()
+            ? args.site.trim()
+            : (conversationSite ?? '');
     return Boolean(
         argCol &&
             argSlug &&
@@ -211,6 +215,7 @@ export function AiStudioDrawerBody({
                         <DropdownMenuTrigger asChild>
                             <button
                                 type="button"
+                                aria-label={`Switch conversation: ${activeConversationTitle}`}
                                 data-testid="ai-studio-conversation-switcher"
                                 className="inline-flex h-7 max-w-[175px] items-center gap-1.5 rounded-md border border-border bg-surface px-2 text-[12px] font-medium text-ink transition-colors hover:bg-subtle cursor-pointer"
                             >
@@ -464,7 +469,11 @@ export function AiStudioDrawerBody({
 
                 {/* Pending Inline Tool Approval Cards (`frame:xe05r5do3d`) */}
                 {pendingApprovals.map((approval) => {
-                    const targetsOpen = approvalTargetsOpenEntry(approval, entryContext);
+                    const targetsOpen = approvalTargetsOpenEntry(
+                        approval,
+                        entryContext,
+                        activeConversationSite ?? site,
+                    );
                     return (
                         <AiApprovalCard
                             key={approval.id}
@@ -552,7 +561,12 @@ export function AiStudioDrawerBody({
                         value={inputText}
                         onChange={(e) => setInputText(e.target.value)}
                         onKeyDown={(e) => {
-                            if (e.key === 'Enter' && !e.shiftKey) {
+                            if (
+                                e.key === 'Enter' &&
+                                !e.shiftKey &&
+                                !e.nativeEvent.isComposing &&
+                                e.keyCode !== 229
+                            ) {
                                 e.preventDefault();
                                 void handleSendMessage();
                             }

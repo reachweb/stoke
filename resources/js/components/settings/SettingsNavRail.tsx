@@ -133,7 +133,7 @@ export function SettingsDesktopNavRail({
                                 );
                             }
 
-                            if (active) {
+                            if (active && !onSelectIndexTab) {
                                 return (
                                     <span
                                         key={item.key}
@@ -206,7 +206,7 @@ export function SettingsMobileNavBar({
                     );
                 }
 
-                if (active) {
+                if (active && !onSelectIndexTab) {
                     return (
                         <span key={item.key} aria-current="page" className={className}>
                             {item.label}

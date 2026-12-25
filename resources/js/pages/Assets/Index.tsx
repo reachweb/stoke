@@ -129,7 +129,7 @@ function AssetsIndexContent() {
     const metaUrl = `${cpPrefix}/assets/meta`;
     const foldersUrl = `${cpPrefix}/assets/folders`;
 
-    const { openCustomSlideout } = useSlideoutStack();
+    const { openCustomSlideout, forcePopLayer } = useSlideoutStack();
 
     const [assets, setAssets] = React.useState<AssetItemDto[]>(props.assets ?? []);
     const [folders, setFolders] = React.useState<AssetFolderNode[]>(props.folders ?? []);
@@ -495,13 +495,15 @@ function AssetsIndexContent() {
             title: 'Generate image',
             widthClass: 'max-w-[480px]',
             hideDefaultHeader: true,
-            renderContent: ({ close }) => (
+            renderContent: ({ layerId, setDirty, registerSaveHandler, close }) => (
                 <GenerateImageSlideout
                     cpPrefix={cpPrefix}
                     defaultFolder={props.filters.folder || 'generated'}
                     folders={folders}
                     canEditMeta={props.permissions.canEdit}
                     canDelete={props.permissions.canDelete}
+                    onDirtyChange={setDirty}
+                    onRegisterSaveHandler={registerSaveHandler}
                     onGeneratedSaved={(generatedPath) => {
                         setSelectedPath(generatedPath);
                         const slashIdx = generatedPath.lastIndexOf('/');
@@ -515,6 +517,7 @@ function AssetsIndexContent() {
                         });
                     }}
                     onClose={close}
+                    onForceClose={() => forcePopLayer(layerId)}
                 />
             ),
         });
@@ -523,6 +526,7 @@ function AssetsIndexContent() {
         assetsUrl,
         cpPrefix,
         folders,
+        forcePopLayer,
         openCustomSlideout,
         props.filters.folder,
         props.permissions.canDelete,
@@ -638,6 +642,9 @@ function AssetsIndexContent() {
     );
 
     const svgAllowed = props.limits.allowedMimeTypes.includes('image/svg+xml');
+    const missingRasterAltCount = summary.missingRasterAltCount ?? summary.missingAltCount;
+    const isRecursive =
+        props.filters.recursive ?? (!props.filters.folder || Boolean(props.filters.q));
     const activeUploadsCount = uploadQueue.filter(
         (i) => i.status === 'queued' || i.status === 'uploading',
     ).length;
@@ -891,8 +898,8 @@ function AssetsIndexContent() {
                                                 />
                                                 <span>
                                                     Generate alt text
-                                                    {summary.missingAltCount > 0
-                                                        ? ` (${summary.missingAltCount})`
+                                                    {missingRasterAltCount > 0
+                                                        ? ` (${missingRasterAltCount})`
                                                         : ''}
                                                 </span>
                                             </Button>
@@ -1974,7 +1981,8 @@ function AssetsIndexContent() {
                 onOpenChange={setAltTextDialogOpen}
                 cpPrefix={cpPrefix}
                 folder={props.filters.folder ?? ''}
-                missingAltCount={summary.missingAltCount}
+                recursive={isRecursive}
+                missingAltCount={missingRasterAltCount}
                 selectedAsset={selectedAsset}
                 sites={props.sites ?? EMPTY_SITES}
                 modelTier={props.ai?.modelTier ?? 'cheapest'}

@@ -325,3 +325,200 @@ async fn cp_search_requires_auth_returns_grouped_fts5_results_and_runs_under_15m
     })
     .await
 }
+
+#[laravel::test]
+async fn cp_search_pushes_multi_collection_rbac_into_fts5_and_honors_live_site_reloads()
+-> laravel::Result<()> {
+    let dir = TempDir::new().expect("temp workspace");
+    let root = dir.path();
+
+    for col in ["articles", "pages", "notes"] {
+        fs::create_dir_all(root.join(format!("blueprints/collections/{col}"))).unwrap();
+        fs::create_dir_all(root.join(format!("content/collections/{col}"))).unwrap();
+        fs::write(
+            root.join(format!("blueprints/collections/{col}/default.yaml")),
+            "handle: default\ntitle: Default\nsections:\n  main:\n    display: Main\n    fields:\n      - handle: title\n        display: Title\n        type: text\n        required: true\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join(format!("content/collections/{col}/collection.yaml")),
+            format!("title: {col}\nroute: /{col}/{{slug}}\ndefault_blueprint: default\n"),
+        )
+        .unwrap();
+    }
+    fs::create_dir_all(root.join("config")).unwrap();
+    fs::create_dir_all(root.join("templates")).unwrap();
+    fs::write(
+        root.join("config/stoke.yaml"),
+        r##"
+brand:
+  name: Stoke
+  accent_hex: "#1B1B1F"
+  cp_prefix: /cp
+sites:
+  - handle: default
+    name: Default
+    locale: en
+    url_prefix: /
+    url: https://fieldnotes.dev
+    default: true
+"##,
+    )
+    .unwrap();
+
+    // Seed 80 high-scoring forbidden `articles` entries (> MAX_ENTRY_HITS * 8 = 64!) so any
+    // post-LIMIT collection filter would starve authorized `pages` + `notes` hits completely.
+    for i in 0..80 {
+        fs::write(
+            root.join(format!("content/collections/articles/focal-{i:03}.md")),
+            format!(
+                "---\nid: 01JFAART000000000000000{i:03}\nblueprint: default\ntitle: Focal Focal Focal Article {i}\nslug: focal-{i:03}\nstatus: published\n---\nFocal article body {i}.\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    fs::write(
+        root.join("content/collections/pages/studio-page.md"),
+        "---\nid: 01JFAPAG000000000000000001\nblueprint: default\ntitle: Studio Overview\nslug: studio-page\nstatus: published\n---\nBody mentions focal once.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("content/collections/notes/field-note.md"),
+        "---\nid: 01JFANOT000000000000000001\nblueprint: default\ntitle: Field Memo\nslug: field-note\nstatus: published\n---\nBody mentions focal once.\n",
+    )
+    .unwrap();
+
+    let app = app_for_workspace(root);
+
+    app.scope(async || {
+        let scoped_user = create!(User {
+            name: "Multi Collection Editor",
+            email: "multi@fieldnotes.dev",
+            password: "MultiColPassword2026!",
+            is_super_admin: false,
+        })
+        .await?;
+        let multi_role = create!(Role {
+            handle: "pages-and-notes",
+            title: "Pages and Notes",
+            permissions: json!(["entries.view:pages", "entries.view:notes"]),
+        })
+        .await?;
+        let uid = scoped_user.id;
+        let rid = multi_role.id;
+        db::query!("INSERT INTO user_roles (user_id, role_id) VALUES ({uid}, {rid})")
+            .insert()
+            .await?;
+
+        let resp = app
+            .get("/cp/api/search?q=focal")
+            .header("Accept", "application/json")
+            .acting_as(&scoped_user)
+            .await;
+        resp.assert_ok();
+        let body: Value = resp.json();
+        let ids: Vec<&str> = body["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids.len(),
+            2,
+            "SQLite FTS5 multi-collection pushdown must prevent starvation by 80 higher-ranked forbidden articles: {body}"
+        );
+        assert!(ids.contains(&"01JFAPAG000000000000000001"));
+        assert!(ids.contains(&"01JFANOT000000000000000001"));
+
+        // Live-add a second site (`fr`) via `ContentStore::update_config` without restarting so
+        // `state.config.sites` remains frozen at `["default"]` while `graph.config.sites` gains `"fr"`.
+        let admin = create!(User {
+            name: "Live Site Admin",
+            email: "admin-live-site@fieldnotes.dev",
+            password: "LiveSiteAdminPass2026!",
+            is_super_admin: true,
+        })
+        .await?;
+        let state = laravel::resolve::<app::state::AppState>().await?;
+        state
+            .content_store
+            .update_config(|cfg| {
+                cfg.sites.push(stoke_core::config::SiteConfig {
+                    handle: "fr".to_owned(),
+                    name: "Français".to_owned(),
+                    locale: "fr".to_owned(),
+                    url_prefix: "/fr".to_owned(),
+                    url: "https://fieldnotes.dev/fr".to_owned(),
+                    default: false,
+                    fallback_site: Some("default".to_owned()),
+                });
+                Ok(())
+            })
+            .await
+            .expect("live add fr site");
+
+        let mut fr_data = indexmap::IndexMap::new();
+        fr_data.insert(
+            "title".to_owned(),
+            stoke_core::schema::FieldValue::String("Bonjour Lumiere".to_owned()),
+        );
+        let mut fr_input = stoke_core::store::UpsertEntryInput::new("pages", "bonjour-lumiere");
+        fr_input.id = Some("01JFAPAGFR0000000000000001".to_owned());
+        fr_input.site = Some("fr".to_owned());
+        fr_input.status = stoke_core::schema::EntryStatus::Published;
+        fr_input.data = fr_data;
+        state
+            .content_store
+            .upsert_entry(fr_input)
+            .await
+            .expect("upsert fr entry");
+
+        // Ensure FTS5 index is synchronized immediately before querying.
+        let fts = state.search_index().await.expect("fts index");
+        use stoke_core::search::SearchIndex as _;
+        fts.rebuild_all(&state.content_store.load())
+            .await
+            .expect("rebuild fts");
+
+        let login_resp = app
+            .post("/cp/login")
+            .form([
+                ("email", admin.email.as_str()),
+                ("password", "LiveSiteAdminPass2026!"),
+            ])
+            .await;
+        login_resp.assert_redirect();
+
+        let switched = app
+            .post("/cp/sites/switch")
+            .with_cookies_from(&login_resp)
+            .header("Accept", "application/json")
+            .json(json!({ "site": "fr" }))
+            .await;
+        switched.assert_ok();
+
+        let fr_resp = app
+            .get("/cp/api/search?q=Lumiere")
+            .with_cookies_from(&switched)
+            .header("Accept", "application/json")
+            .await;
+        fr_resp.assert_ok();
+        let fr_body: Value = fr_resp.json();
+        let fr_ids: Vec<&str> = fr_body["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            fr_ids,
+            vec!["01JFAPAGFR0000000000000001"],
+            "CP search must validate active session site against live graph.config.sites: {fr_body}"
+        );
+
+        Ok(())
+    })
+    .await
+}

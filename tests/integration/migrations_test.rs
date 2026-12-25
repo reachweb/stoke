@@ -48,6 +48,7 @@ async fn all_migrations_execute_cleanly_on_sqlite(_app: Application) -> laravel:
         "agent_conversations",
         "agent_conversation_messages",
         "entry_embeddings",
+        "ai_proposals",
     ];
 
     for table in expected_tables {

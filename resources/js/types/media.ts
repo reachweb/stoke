@@ -73,6 +73,7 @@ export interface AssetFilters {
     mime: string;
     sort: 'newest' | 'oldest' | 'name' | 'size' | string;
     select?: string | null;
+    recursive?: boolean;
 }
 
 export interface AssetPermissions {
@@ -99,6 +100,7 @@ export interface AssetSummary {
     folderBytes: number;
     folderSizeLabel: string;
     missingAltCount: number;
+    missingRasterAltCount?: number;
     diskRootLabel: string;
 }
 

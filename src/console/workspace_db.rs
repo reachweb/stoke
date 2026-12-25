@@ -110,18 +110,26 @@ pub(crate) fn build_external_workspace_db_config(root: &Path) -> Option<DbConnec
     resolve_existing_sqlite_db_config(db_database, root)
 }
 
-/// Probes whether `root` has a reachable operational database containing every table in
-/// `required_tables` without creating stray SQLite files.
+/// Resolves `root`'s operational database once and probes each requested table set in
+/// `table_sets` without creating stray SQLite files or tearing down an active pool.
 ///
-/// Returns:
-/// - `Some(None)` to use the application's default connection.
-/// - `Some(Some(conn_name))` to use a registered per-workspace named connection for `--path`.
-/// - `None` when no matching migrated operational database is available.
-pub(crate) async fn resolve_workspace_sql_connection_for_tables(
+/// Returns `Some((connection_opt, probe_results))` when at least one requested table set is
+/// present, where:
+/// - `connection_opt` is `None` for the application's default connection or `Some(conn_name)`
+///   for a registered per-workspace named connection for `--path`.
+/// - `probe_results[i]` is `true` iff every table in `table_sets[i]` exists on that connection.
+///
+/// Returns `None` (and removes any registered external connection so no pool leaks) when no
+/// requested table set is present or the database cannot be opened.
+pub(crate) async fn probe_workspace_sql_connection(
     root: &Path,
     conn_prefix: &str,
-    required_tables: &[&str],
-) -> Option<Option<String>> {
+    table_sets: &[&[&str]],
+) -> Option<(Option<String>, Vec<bool>)> {
+    if table_sets.is_empty() {
+        return None;
+    }
+
     let base_path = laravel::config().app.base_path.clone();
     if is_same_workspace(root).await {
         let manager = db::manager();
@@ -131,25 +139,35 @@ pub(crate) async fn resolve_workspace_sql_connection_for_tables(
             return None;
         }
         let conn = manager.connection(&default_name).ok()?;
-        if has_all_tables(&conn, required_tables).await {
-            return Some(None);
+        let mut results = Vec::with_capacity(table_sets.len());
+        for &tables in table_sets {
+            results.push(has_all_tables(&conn, tables).await);
         }
-        return None;
+        return results.iter().any(|&ok| ok).then_some((None, results));
     }
 
     let conn_cfg = build_external_workspace_db_config(root)?;
     let conn_name = external_workspace_connection_name(conn_prefix, root);
     let manager = db::manager();
     manager.add_connection(conn_name.clone(), conn_cfg);
-    let conn = manager.connection(&conn_name).ok()?;
-    if has_all_tables(&conn, required_tables).await {
-        return Some(Some(conn_name));
+    let Ok(conn) = manager.connection(&conn_name) else {
+        manager.remove_connection(&conn_name);
+        return None;
+    };
+
+    let mut results = Vec::with_capacity(table_sets.len());
+    for &tables in table_sets {
+        results.push(has_all_tables(&conn, tables).await);
     }
-    manager.remove_connection(&conn_name);
-    None
+    if results.iter().any(|&ok| ok) {
+        Some((Some(conn_name), results))
+    } else {
+        manager.remove_connection(&conn_name);
+        None
+    }
 }
 
-async fn has_all_tables(conn: &db::Connection, tables: &[&str]) -> bool {
+pub(crate) async fn has_all_tables(conn: &db::Connection, tables: &[&str]) -> bool {
     for &table in tables {
         if !conn.schema().has_table(table).await.unwrap_or(false) {
             return false;

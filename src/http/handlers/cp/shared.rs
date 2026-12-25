@@ -27,6 +27,7 @@ use crate::compat::ai::{
     AiStatusReport, build_ai_config_for_workspace, configured_capabilities_map,
     read_daily_token_usage_readonly,
 };
+use crate::http::handlers::cp::ai_inbox::AI_INBOX_VIEW_PERMISSIONS;
 use crate::http::handlers::cp::taxonomies::can_view_taxonomy;
 use crate::models::{AiProposal, EditorialReview, User};
 use crate::state::AppState;
@@ -648,8 +649,17 @@ pub async fn build_shared_props(request: &Request) -> laravel::Result<Props> {
         })
         .unwrap_or_default();
 
-    // Count pending AI/MCP reviews and staged AI proposals when operational DB is available and user is signed in.
-    let ai_pending_count: u64 = if auth.user.is_some() {
+    // Count pending AI/MCP reviews and staged AI proposals only when the signed-in user holds
+    // permission to view the AI / MCP Inbox (avoiding needless SQL queries and cross-role leaks).
+    let can_view_ai_inbox = auth.user.as_ref().is_some_and(|u| {
+        u.is_super_admin
+            || u.permissions.iter().any(|granted| {
+                AI_INBOX_VIEW_PERMISSIONS
+                    .iter()
+                    .any(|perm| User::permission_matches(granted, perm, None))
+            })
+    });
+    let ai_pending_count: u64 = if can_view_ai_inbox {
         let pending_reviews = EditorialReview::query()
             .filter(EditorialReview::status.eq("in_review"))
             .count()

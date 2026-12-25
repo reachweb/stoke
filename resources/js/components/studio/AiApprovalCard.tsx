@@ -57,6 +57,32 @@ function readOwnField(
     return obj[key] ?? null;
 }
 
+const UPSERT_META_KEYS = [
+    'collection',
+    'site',
+    'id',
+    'blueprint',
+    'published_at',
+    'origin_id',
+    'expected_etag',
+    'commit_message',
+] as const;
+
+const UPSERT_TOP_CONTENT_KEYS = ['title', 'summary', 'slug', 'status', 'tags'] as const;
+
+const ASSET_META_KEYS = ['path', 'alt', 'caption', 'credit', 'focal_point'] as const;
+
+function uniqueHandle(preferred: string, used: Set<string>): string {
+    if (!used.has(preferred)) {
+        return preferred;
+    }
+    let idx = 2;
+    while (used.has(`${preferred} (${idx})`)) {
+        idx += 1;
+    }
+    return `${preferred} (${idx})`;
+}
+
 export function buildProposedFieldDiffs(
     approval: AiPendingApprovalDto,
     currentEntryData?: Record<string, unknown>,
@@ -64,11 +90,42 @@ export function buildProposedFieldDiffs(
 ): FieldDiffDescriptor[] {
     const args = approval.arguments ?? {};
     const descriptors: FieldDiffDescriptor[] = [];
+    const usedHandles = new Set<string>();
+    const pushDescriptor = (descriptor: FieldDiffDescriptor) => {
+        const handle = uniqueHandle(descriptor.handle, usedHandles);
+        usedHandles.add(handle);
+        descriptors.push({
+            ...descriptor,
+            handle,
+            label: descriptor.label ?? handle,
+        });
+    };
 
     if (approval.tool === 'upsert_entry_draft') {
-        for (const metaKey of ['collection', 'site', 'id', 'published_at', 'origin_id']) {
+        const consumedTopKeys = new Set<string>();
+        const hasDataObject =
+            Boolean(args.data) && typeof args.data === 'object' && !Array.isArray(args.data);
+        const patchData = hasDataObject ? (args.data as Record<string, unknown>) : {};
+        if (hasDataObject || args.data === undefined) {
+            consumedTopKeys.add('data');
+        }
+
+        const hasTopBodyMarkdown = typeof args.body_markdown === 'string';
+        if (hasTopBodyMarkdown) {
+            consumedTopKeys.add('body_markdown');
+        }
+
+        const reservedTopKeys = new Set<string>();
+        for (const [key, val] of Object.entries(args)) {
+            if (val === undefined) continue;
+            if (key === 'data' && hasDataObject) continue;
+            reservedTopKeys.add(key);
+        }
+
+        for (const metaKey of UPSERT_META_KEYS) {
             if (Object.prototype.hasOwnProperty.call(args, metaKey) && args[metaKey] !== undefined) {
-                descriptors.push({
+                consumedTopKeys.add(metaKey);
+                pushDescriptor({
                     handle: metaKey,
                     label: metaKey,
                     leftValue: readOwnField(currentEntryData, metaKey),
@@ -76,29 +133,34 @@ export function buildProposedFieldDiffs(
                 });
             }
         }
-        const patchData =
-            args.data && typeof args.data === 'object' && !Array.isArray(args.data)
-                ? (args.data as Record<string, unknown>)
-                : {};
-        const mergedPatch: Record<string, unknown> = { ...patchData };
-        for (const topKey of ['title', 'summary', 'slug', 'status', 'tags']) {
-            if (
-                Object.prototype.hasOwnProperty.call(args, topKey) &&
-                !Object.prototype.hasOwnProperty.call(mergedPatch, topKey)
-            ) {
-                mergedPatch[topKey] = args[topKey];
+
+        for (const topKey of UPSERT_TOP_CONTENT_KEYS) {
+            if (Object.prototype.hasOwnProperty.call(args, topKey) && args[topKey] !== undefined) {
+                consumedTopKeys.add(topKey);
+                pushDescriptor({
+                    handle: topKey,
+                    label: topKey,
+                    leftValue: readOwnField(currentEntryData, topKey),
+                    rightValue: args[topKey],
+                });
             }
         }
-        for (const [key, nextVal] of Object.entries(mergedPatch)) {
-            descriptors.push({
-                handle: key,
-                label: key,
+
+        for (const [key, nextVal] of Object.entries(patchData)) {
+            if (nextVal === undefined) continue;
+            const preferredHandle =
+                reservedTopKeys.has(key) || usedHandles.has(key) ? `data.${key}` : key;
+            const handle = uniqueHandle(preferredHandle, usedHandles);
+            pushDescriptor({
+                handle,
+                label: handle,
                 leftValue: readOwnField(currentEntryData, key),
                 rightValue: nextVal,
             });
         }
-        if (typeof args.body_markdown === 'string') {
-            descriptors.push({
+
+        if (hasTopBodyMarkdown) {
+            pushDescriptor({
                 handle: 'body_markdown',
                 label: 'body_markdown',
                 type: 'markdown',
@@ -106,13 +168,26 @@ export function buildProposedFieldDiffs(
                 rightValue: args.body_markdown,
             });
         }
+
+        for (const [key, val] of Object.entries(args)) {
+            if (consumedTopKeys.has(key) || val === undefined) continue;
+            pushDescriptor({
+                handle: key,
+                label: key,
+                leftValue: null,
+                rightValue: val,
+            });
+        }
+
         return descriptors;
     }
 
     if (approval.tool === 'update_asset_meta') {
-        for (const key of ['path', 'alt', 'caption', 'credit']) {
-            if (Object.prototype.hasOwnProperty.call(args, key)) {
-                descriptors.push({
+        const consumedKeys = new Set<string>();
+        for (const key of ASSET_META_KEYS) {
+            if (Object.prototype.hasOwnProperty.call(args, key) && args[key] !== undefined) {
+                consumedKeys.add(key);
+                pushDescriptor({
                     handle: key,
                     label: key,
                     leftValue: null,
@@ -120,11 +195,21 @@ export function buildProposedFieldDiffs(
                 });
             }
         }
+        for (const [key, val] of Object.entries(args)) {
+            if (consumedKeys.has(key) || val === undefined) continue;
+            pushDescriptor({
+                handle: key,
+                label: key,
+                leftValue: null,
+                rightValue: val,
+            });
+        }
         return descriptors;
     }
 
     for (const [key, val] of Object.entries(args)) {
-        descriptors.push({
+        if (val === undefined) continue;
+        pushDescriptor({
             handle: key,
             label: key,
             leftValue: null,
@@ -145,9 +230,16 @@ export function AiApprovalCard({
     onDecide,
     className,
 }: AiApprovalCardProps) {
+    const effectiveArgs = React.useMemo(
+        () =>
+            stagedDecision?.action === 'edit' && stagedDecision.arguments
+                ? stagedDecision.arguments
+                : (approval.arguments ?? {}),
+        [approval.arguments, stagedDecision],
+    );
     const serializedArgs = React.useMemo(
-        () => JSON.stringify(approval.arguments ?? {}, null, 2),
-        [approval.arguments],
+        () => JSON.stringify(effectiveArgs, null, 2),
+        [effectiveArgs],
     );
     const [editingArgs, setEditingArgs] = React.useState(false);
     const [argsDraft, setArgsDraft] = React.useState(serializedArgs);
@@ -171,8 +263,13 @@ export function AiApprovalCard({
     }, [approval.id, serializedArgs, editingArgs]);
 
     const diffFields = React.useMemo(
-        () => buildProposedFieldDiffs(approval, currentEntryData, currentBodyMarkdown),
-        [approval, currentEntryData, currentBodyMarkdown],
+        () =>
+            buildProposedFieldDiffs(
+                { ...approval, arguments: effectiveArgs },
+                currentEntryData,
+                currentBodyMarkdown,
+            ),
+        [approval, currentBodyMarkdown, currentEntryData, effectiveArgs],
     );
 
     const handleSubmitEdit = async () => {

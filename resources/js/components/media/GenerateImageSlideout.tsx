@@ -40,8 +40,14 @@ export interface GenerateImageSlideoutProps {
     folders: readonly AssetFolderNode[];
     canEditMeta: boolean;
     canDelete?: boolean;
+    /** Notifies parent `SlideoutDrawer` of dirty state for Escape/scrim unsaved-changes guard. */
+    onDirtyChange?: (isDirty: boolean, count?: number) => void;
+    /** Registers async save handler with parent `SlideoutDrawer` ("Save & Close"). */
+    onRegisterSaveHandler?: (fn: (() => Promise<boolean>) | undefined) => void;
     onGeneratedSaved: (path: string) => void;
     onClose: () => void;
+    /** Closes the slideout immediately after a successful save (bypassing dirty prompt). */
+    onForceClose?: () => void;
 }
 
 type AspectRatioOption = 'landscape' | 'square' | 'portrait';
@@ -93,8 +99,11 @@ export function GenerateImageSlideout({
     folders,
     canEditMeta,
     canDelete = false,
+    onDirtyChange,
+    onRegisterSaveHandler,
     onGeneratedSaved,
     onClose,
+    onForceClose,
 }: GenerateImageSlideoutProps) {
     const cleanPrefix = cpPrefix.replace(/\/+$/, '');
     const [prompt, setPrompt] = React.useState('');
@@ -114,6 +123,14 @@ export function GenerateImageSlideout({
     const abortRef = React.useRef<AbortController | null>(null);
     const mountedRef = React.useRef(true);
     const savedNotifiedRef = React.useRef(false);
+    const resultRef = React.useRef<GenerateImageResponse | null>(result);
+    resultRef.current = result;
+    const onGeneratedSavedRef = React.useRef(onGeneratedSaved);
+    onGeneratedSavedRef.current = onGeneratedSaved;
+    const onDirtyChangeRef = React.useRef(onDirtyChange);
+    onDirtyChangeRef.current = onDirtyChange;
+    const onRegisterSaveHandlerRef = React.useRef(onRegisterSaveHandler);
+    onRegisterSaveHandlerRef.current = onRegisterSaveHandler;
     const radioRefs = React.useRef<Array<HTMLButtonElement | null>>([]);
 
     React.useEffect(() => {
@@ -121,8 +138,23 @@ export function GenerateImageSlideout({
         return () => {
             mountedRef.current = false;
             abortRef.current?.abort();
+            // If an image was already persisted on disk before dismissing (e.g. Escape/scrim),
+            // notify the Assets page on unmount so the grid stays in sync.
+            if (resultRef.current && !savedNotifiedRef.current) {
+                savedNotifiedRef.current = true;
+                onGeneratedSavedRef.current(resultRef.current.path);
+            }
         };
     }, []);
+
+    const isDirty =
+        generating ||
+        saving ||
+        Boolean(result && canEditMeta && (altText !== result.alt || credit !== result.credit));
+
+    React.useEffect(() => {
+        onDirtyChangeRef.current?.(isDirty, isDirty ? 1 : 0);
+    }, [isDirty]);
 
     const folderOptions = React.useMemo(() => {
         const set = new Set<string>(flattenFolderPaths(folders));
@@ -133,11 +165,6 @@ export function GenerateImageSlideout({
 
     const handleClose = () => {
         if (generating || saving) return;
-        // If an image was already persisted on disk before closing, keep the Assets view in sync.
-        if (result && !savedNotifiedRef.current) {
-            savedNotifiedRef.current = true;
-            onGeneratedSaved(result.path);
-        }
         onClose();
     };
 
@@ -213,8 +240,8 @@ export function GenerateImageSlideout({
         }
     };
 
-    const handleSaveToLibrary = async () => {
-        if (!result || saving) return;
+    const saveToLibrary = React.useCallback(async (): Promise<boolean> => {
+        if (!result || generating || saving) return false;
         setSaving(true);
         try {
             if (canEditMeta && (altText !== result.alt || credit !== result.credit)) {
@@ -225,15 +252,39 @@ export function GenerateImageSlideout({
                     metaUrl: `${cleanPrefix}/assets/meta`,
                 });
             }
+            if (!mountedRef.current) return false;
+            setResult((prev) => (prev ? { ...prev, alt: altText, credit } : prev));
             savedNotifiedRef.current = true;
+            onDirtyChangeRef.current?.(false, 0);
             toast.success(`Saved "${result.path}" to asset library.`);
-            onGeneratedSaved(result.path);
-            onClose();
+            onGeneratedSavedRef.current(result.path);
+            return true;
         } catch (err) {
-            toast.error(err instanceof Error ? err.message : 'Failed to save asset metadata.');
+            if (mountedRef.current) {
+                toast.error(err instanceof Error ? err.message : 'Failed to save asset metadata.');
+            }
+            return false;
         } finally {
             if (mountedRef.current) {
                 setSaving(false);
+            }
+        }
+    }, [altText, canEditMeta, cleanPrefix, credit, generating, result, saving]);
+
+    React.useEffect(() => {
+        onRegisterSaveHandlerRef.current?.(result && !generating ? saveToLibrary : undefined);
+        return () => {
+            onRegisterSaveHandlerRef.current?.(undefined);
+        };
+    }, [generating, result, saveToLibrary]);
+
+    const handleSaveToLibrary = async () => {
+        const saved = await saveToLibrary();
+        if (saved && mountedRef.current) {
+            if (onForceClose) {
+                onForceClose();
+            } else {
+                onClose();
             }
         }
     };
@@ -578,7 +629,7 @@ export function GenerateImageSlideout({
                 open={pickerOpen}
                 onOpenChange={setPickerOpen}
                 mode="single"
-                acceptMime="images"
+                acceptMime="image/jpeg,image/png,image/webp,image/gif"
                 assetsUrl={`${cleanPrefix}/assets`}
                 uploadUrl={`${cleanPrefix}/assets/upload`}
                 metaUrl={`${cleanPrefix}/assets/meta`}
@@ -589,10 +640,9 @@ export function GenerateImageSlideout({
                         toast.error(
                             'SVG and vector assets cannot be used as AI image generation references. Choose a PNG, JPG, or WebP.',
                         );
-                        return;
+                        return false;
                     }
                     if (picked) setReferenceAsset(picked);
-                    setPickerOpen(false);
                 }}
             />
         </div>

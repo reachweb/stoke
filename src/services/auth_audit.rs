@@ -44,17 +44,20 @@ async fn write_auth_audit(
     diff_summary: String,
     outcome: &'static str,
 ) {
-    if let Err(err) = create!(AuditLog {
-        actor_type: "human",
-        actor_id: actor_id,
-        transport: Some("cp".to_owned()),
-        action: action,
-        target_path: None,
-        diff_summary: Some(diff_summary),
-        before_hash: None,
-        after_hash: None,
-        outcome: outcome,
-        duration_ms: None,
+    if let Err(err) = laravel::db::transaction(async move |_tx| {
+        create!(AuditLog {
+            actor_type: "human",
+            actor_id: actor_id,
+            transport: Some("cp".to_owned()),
+            action: action,
+            target_path: None,
+            diff_summary: Some(diff_summary),
+            before_hash: None,
+            after_hash: None,
+            outcome: outcome,
+            duration_ms: None,
+        })
+        .await
     })
     .await
     {

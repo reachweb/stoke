@@ -40,6 +40,7 @@ use stoke_media::{
     normalize_asset_rel_path, preset_url, signed_custom_url,
 };
 
+use crate::ai::media::is_alt_text_raster_mime;
 use crate::compat::inertia::{FieldError, render_cp, to_invalid_input};
 use crate::compat::workflow::chrono_to_jiff;
 use crate::http::errors::cp_json_error;
@@ -160,6 +161,7 @@ pub struct AssetFiltersDto {
     pub mime: String,
     pub sort: String,
     pub select: Option<String>,
+    pub recursive: bool,
 }
 
 /// User RBAC permissions for the Asset Manager UI.
@@ -195,6 +197,8 @@ pub struct AssetSummaryDto {
     pub folder_bytes: u64,
     pub folder_size_label: String,
     pub missing_alt_count: usize,
+    #[serde(rename = "missingRasterAltCount")]
+    pub missing_raster_alt_count: usize,
     pub disk_root_label: String,
 }
 
@@ -1485,6 +1489,10 @@ pub async fn index(
     let folder_files = folder_assets.len();
     let folder_bytes: u64 = folder_assets.iter().map(|a| a.size).sum();
     let missing_alt_count = folder_assets.iter().filter(|a| a.missing_alt).count();
+    let missing_raster_alt_count = folder_assets
+        .iter()
+        .filter(|a| a.missing_alt && is_alt_text_raster_mime(&a.mime_type))
+        .count();
 
     let mut filtered: Vec<AssetItemDto> = folder_assets
         .into_iter()
@@ -1551,6 +1559,7 @@ pub async fn index(
         folder_bytes,
         folder_size_label: format_bytes(folder_bytes),
         missing_alt_count,
+        missing_raster_alt_count,
         disk_root_label,
     };
     let filters = AssetFiltersDto {
@@ -1559,6 +1568,7 @@ pub async fn index(
         mime: mime_filter,
         sort,
         select,
+        recursive,
     };
 
     if wants_json_api(&request) || params.get("format").map(String::as_str) == Some("json") {
@@ -2336,20 +2346,28 @@ pub async fn destroy(
     };
     let force = payload.force || matches!(query.get("force").map(String::as_str), Some("true" | "1"));
 
-    let clean_path = raw_path.trim().trim_start_matches('/');
-    if clean_path.is_empty() || stoke_media::sidecar_path_for(clean_path).is_err() {
-        return Ok(json_no_store(
-            StatusCode::BAD_REQUEST,
-            json!({
-                "error": "invalid_path",
-                "message": "A valid asset path is required.",
-            }),
-        ));
-    }
+    let trimmed_path = raw_path.trim().trim_start_matches('/');
+    let clean_path = match normalize_asset_rel_path(trimmed_path) {
+        Ok(norm)
+            if !stoke_media::is_sidecar_path(&norm)
+                && stoke_media::sidecar_path_for(&norm).is_ok() =>
+        {
+            norm
+        }
+        _ => {
+            return Ok(json_no_store(
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "error": "invalid_path",
+                    "message": "A valid asset path is required.",
+                }),
+            ));
+        }
+    };
 
     let graph = state.content_store.load();
     let backlinks =
-        compute_asset_backlinks(&graph, state.media_service.disk_name(), clean_path, cp_prefix);
+        compute_asset_backlinks(&graph, state.media_service.disk_name(), &clean_path, cp_prefix);
 
     if !force && !backlinks.is_empty() {
         let count = backlinks.len();
@@ -2369,7 +2387,7 @@ pub async fn destroy(
 
     if let Err(err) = state
         .media_service
-        .delete(clean_path, Some(&graph), force)
+        .delete(&clean_path, Some(&graph), force)
         .await
     {
         let (status, message, code) = map_media_error_to_http(err)?;
@@ -2377,7 +2395,7 @@ pub async fn destroy(
     }
     state.invalidate_assets_count_cache();
     {
-        let asset_key = clean_path.to_owned();
+        let asset_key = clean_path.clone();
         let now_ts = chrono_to_jiff(Utc::now()).unwrap_or_else(|_| laravel::now().timestamp());
         let _ = db::transaction(async move |_tx| {
             db::query!(
@@ -2392,7 +2410,7 @@ pub async fn destroy(
     record_cp_audit(
         &user,
         "assets.delete",
-        Some(clean_path.to_owned()),
+        Some(clean_path.clone()),
         Some(format!(
             "Deleted asset '{clean_path}'{}",
             if !backlinks.is_empty() {

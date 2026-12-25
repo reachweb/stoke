@@ -546,16 +546,19 @@ pub async fn chat(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
-    let mut conv_lock: Option<ConversationStreamLock> = None;
-    if let Some(ref cid) = conversation_id {
-        if load_owned_conversation(cid, &user).await?.is_none() {
+    let (effective_conversation_id, active_site, conv_lock) = if let Some(cid) = conversation_id {
+        if load_owned_conversation(&cid, &user).await?.is_none() {
             return Ok(cp_json_error(
                 StatusCode::NOT_FOUND,
                 "not_found",
                 "Conversation not found.",
             ));
         }
-        let guard = match acquire_conversation_lock(cid).await? {
+        let active_site = match resolve_active_site(&state, &session, payload.site.as_deref()) {
+            Ok(site) => site,
+            Err(resp) => return Ok(resp),
+        };
+        let guard = match acquire_conversation_lock(&cid).await? {
             Some(lock) => lock,
             None => {
                 return Ok(cp_json_error(
@@ -565,7 +568,17 @@ pub async fn chat(
                 ));
             }
         };
-        let unanswered = load_unanswered_tool_calls(cid).await?;
+        // Re-verify ownership under the lock to close the TOCTOU window if the conversation was
+        // deleted concurrently while waiting for lock acquisition.
+        if load_owned_conversation(&cid, &user).await?.is_none() {
+            guard.release_now().await;
+            return Ok(cp_json_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "Conversation not found.",
+            ));
+        }
+        let unanswered = load_unanswered_tool_calls(&cid).await?;
         if unanswered.is_pending_approval() {
             guard.release_now().await;
             return Ok(cp_json_error(
@@ -575,19 +588,50 @@ pub async fn chat(
             ));
         }
         if unanswered.is_interrupted() {
-            record_interrupted_tool_calls(cid, unanswered.calls).await?;
+            record_interrupted_tool_calls(&cid, unanswered.calls).await?;
         }
-        conv_lock = Some(guard);
-    }
-
-    let active_site = match resolve_active_site(&state, &session, payload.site.as_deref()) {
-        Ok(site) => site,
-        Err(resp) => {
-            if let Some(guard) = conv_lock {
-                guard.release_now().await;
-            }
-            return Ok(resp);
+        (cid, active_site, guard)
+    } else {
+        let active_site = match resolve_active_site(&state, &session, payload.site.as_deref()) {
+            Ok(site) => site,
+            Err(resp) => return Ok(resp),
+        };
+        let new_id = ulid::Ulid::generate().to_string();
+        let (participant_type, participant_id) = (&user).participant_identity();
+        let Some(mut guard) = acquire_conversation_lock(&new_id).await? else {
+            return Ok(cp_json_error(
+                StatusCode::CONFLICT,
+                "conversation_busy",
+                "Another AI Studio turn or approval is already in progress for this conversation.",
+            ));
+        };
+        let title = derive_conversation_title(message);
+        let site_meta_str = json!({ CONVERSATION_SITE_META_KEY: active_site }).to_string();
+        let now_ts = laravel::now().timestamp();
+        let id_for_tx = new_id.clone();
+        let ptype_for_tx = participant_type.clone();
+        let pid_for_tx = participant_id.clone();
+        if let Err(err) = db::transaction(async move |_tx| {
+            db::table("agent_conversations")
+                .insert(db::values! {
+                    id: id_for_tx.as_str(),
+                    participant_type: ptype_for_tx.as_str(),
+                    participant_id: pid_for_tx.as_str(),
+                    title: title.as_str(),
+                    meta: site_meta_str.as_str(),
+                    created_at: now_ts,
+                    updated_at: now_ts,
+                })
+                .await?;
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        {
+            guard.release_now().await;
+            return Err(err);
         }
+        guard.arm_empty_cleanup(new_id.clone(), participant_type, participant_id);
+        (new_id, active_site, guard)
     };
 
     let site_meta = json!({ CONVERSATION_SITE_META_KEY: active_site });
@@ -596,11 +640,11 @@ pub async fn chat(
 
     let pending = agent
         .for_user(&user)
-        .conversation(conversation_id.as_deref())
+        .conversation(Some(effective_conversation_id.as_str()))
         .meta(site_meta)
         .prompt(message.to_owned());
 
-    let stream = attach_optional_lock(pending.stream(), conv_lock);
+    let stream = attach_optional_lock(pending.stream(), Some(conv_lock));
     Ok(into_sse_response(stream, protocol))
 }
 
@@ -684,11 +728,17 @@ pub async fn resume_approvals(
         ));
     }
 
-    // Reload under the lock: an earlier turn may have moved the conversation to another site.
-    let proposed_site = load_owned_conversation(&conv.id, &user)
-        .await?
-        .as_ref()
-        .and_then(conversation_site);
+    // Reload under the lock: verify the conversation wasn't deleted concurrently and pick up any
+    // site changes from an earlier turn.
+    let Some(locked_conv) = load_owned_conversation(&conv.id, &user).await? else {
+        conv_lock.release_now().await;
+        return Ok(cp_json_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Conversation not found.",
+        ));
+    };
+    let proposed_site = conversation_site(&locked_conv);
     let requested_site = payload
         .site
         .as_deref()
@@ -1035,6 +1085,19 @@ pub async fn decide_task(
 // Internal Helpers
 // ============================================================================
 
+fn derive_conversation_title(message: &str) -> String {
+    let collapsed = message.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let prefix: String = chars.by_ref().take(80).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else if prefix.is_empty() {
+        "New conversation".to_owned()
+    } else {
+        prefix
+    }
+}
+
 fn into_sse_response(stream: laravel::ai::Stream<String>, protocol: StreamProtocol) -> Response {
     let response = match protocol {
         StreamProtocol::Default => stream.into_response(),
@@ -1044,6 +1107,17 @@ fn into_sse_response(stream: laravel::ai::Stream<String>, protocol: StreamProtoc
     response
         .with_header(CACHE_CONTROL, "private, no-store, no-cache")
         .with_header(X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .with_header("x-accel-buffering", "no")
+}
+
+/// Optional cleanup metadata for newly pre-created Turn-1 conversations so aborted/failed streams
+/// that never persisted a message leave zero orphan rows behind.
+#[derive(Clone)]
+struct EmptyConversationCleanup {
+    conversation_id: String,
+    participant_type: String,
+    participant_id: String,
+    disarmed: Arc<AtomicBool>,
 }
 
 /// Shared handle encapsulating one-shot asynchronous release of a conversation cache lock across
@@ -1053,22 +1127,47 @@ struct LockReleaseHandle {
     lock: Arc<Lock>,
     released: Arc<AtomicBool>,
     context: Option<Context>,
+    empty_cleanup: Option<EmptyConversationCleanup>,
 }
 
 impl LockReleaseHandle {
+    async fn cleanup_empty_if_needed(&self) {
+        let Some(ref cleanup) = self.empty_cleanup else {
+            return;
+        };
+        if cleanup.disarmed.load(Ordering::Acquire) {
+            return;
+        }
+        let msg_count = db::table("agent_conversation_messages")
+            .filter(db::col("conversation_id").eq(cleanup.conversation_id.as_str()))
+            .count()
+            .await
+            .unwrap_or(1);
+        if msg_count == 0 {
+            let _ = db::table("agent_conversations")
+                .filter(db::col("id").eq(cleanup.conversation_id.as_str()))
+                .filter(db::col("participant_type").eq(cleanup.participant_type.as_str()))
+                .filter(db::col("participant_id").eq(cleanup.participant_id.as_str()))
+                .delete()
+                .await;
+        }
+    }
+
     async fn release_now(&self) {
         if !self.released.swap(true, Ordering::AcqRel) {
+            self.cleanup_empty_if_needed().await;
             let _ = self.lock.release().await;
         }
     }
 
     fn spawn_release(&self) {
         if !self.released.swap(true, Ordering::AcqRel) {
-            let lock = Arc::clone(&self.lock);
-            let ctx = self.context.clone();
+            let this = self.clone();
             tokio::spawn(async move {
+                let ctx = this.context.clone();
                 let release = async move {
-                    let _ = lock.release().await;
+                    this.cleanup_empty_if_needed().await;
+                    let _ = this.lock.release().await;
                 };
                 if let Some(ctx) = ctx {
                     ctx.scope(release).await;
@@ -1091,6 +1190,26 @@ struct ConversationStreamLock {
 }
 
 impl ConversationStreamLock {
+    fn arm_empty_cleanup(
+        &mut self,
+        conversation_id: String,
+        participant_type: String,
+        participant_id: String,
+    ) {
+        self.handle.empty_cleanup = Some(EmptyConversationCleanup {
+            conversation_id,
+            participant_type,
+            participant_id,
+            disarmed: Arc::new(AtomicBool::new(false)),
+        });
+    }
+
+    fn disarm_empty_cleanup(&self) {
+        if let Some(ref cleanup) = self.handle.empty_cleanup {
+            cleanup.disarmed.store(true, Ordering::Release);
+        }
+    }
+
     async fn release_now(self) {
         self.handle.release_now().await;
     }
@@ -1136,6 +1255,7 @@ async fn acquire_conversation_lock(
             lock: Arc::new(lock),
             released: Arc::new(AtomicBool::new(false)),
             context: Context::current(),
+            empty_cleanup: None,
         },
     }))
 }
@@ -1151,6 +1271,7 @@ fn attach_optional_lock(
 
     stream
         .on_finish(move |_resp| async move {
+            guard.disarm_empty_cleanup();
             guard.release_now().await;
             Ok(())
         })
@@ -1300,15 +1421,11 @@ async fn batch_load_conversation_stats(
         .await?;
 
     let mut tool_calls_by_conv: HashMap<String, Vec<String>> = HashMap::new();
-    let mut min_assistant_id_with_calls: Option<i64> = None;
 
     for row in assistant_msgs {
         if let Ok(msg) = serde_json::from_str::<Message>(&row.payload) {
             let call_ids: Vec<String> = msg.tool_calls().map(|c| c.id.clone()).collect();
             if !call_ids.is_empty() {
-                min_assistant_id_with_calls = Some(
-                    min_assistant_id_with_calls.map_or(row.id, |prev| prev.min(row.id)),
-                );
                 tool_calls_by_conv.insert(row.conversation_id, call_ids);
             }
         }
@@ -1318,14 +1435,29 @@ async fn batch_load_conversation_stats(
         return Ok((message_counts, HashMap::new()));
     }
 
-    let convs_with_calls: Vec<&str> = tool_calls_by_conv.keys().map(String::as_str).collect();
-    let min_id = min_assistant_id_with_calls.unwrap_or(0);
+    // Scope trailing tool messages per `(conversation_id, last_assistant_id)` in SQL so older
+    // tool messages from other conversations on the same page are never fetched and discarded.
+    let mut pair_filter = None;
+    for conv_id in tool_calls_by_conv.keys() {
+        let Some(&last_asst_id) = last_assistant_by_conv.get(conv_id) else {
+            continue;
+        };
+        let cond =
+            db::col("conversation_id").eq(conv_id.as_str()) & db::col("id").gt(last_asst_id);
+        pair_filter = Some(match pair_filter {
+            Some(acc) => acc | cond,
+            None => cond,
+        });
+    }
+    let Some(pair_filter) = pair_filter else {
+        return Ok((message_counts, HashMap::new()));
+    };
+
     let trailing_tool_msgs: Vec<MessageIdConvPayloadRow> =
         db::table("agent_conversation_messages")
             .select(["id", "conversation_id", "payload"])
-            .filter(db::col("conversation_id").is_in(convs_with_calls))
             .filter(db::col("role").eq("tool"))
-            .filter(db::col("id").gt(min_id))
+            .filter(pair_filter)
             .order_by(db::col("id").asc())
             .get()
             .await?;

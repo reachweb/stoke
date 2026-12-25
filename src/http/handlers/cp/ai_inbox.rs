@@ -47,7 +47,7 @@ use crate::compat::workflow::{
 };
 use crate::events::{EditorialReviewUpdated, McpActionLogged};
 use crate::http::handlers::cp::ai_proposals::{
-    load_pending_ai_proposals, user_can_view_collection,
+    load_pending_ai_proposals, user_can_view_assets, user_can_view_collection,
 };
 pub use crate::http::handlers::cp::ai_proposals::{
     approve_all_proposals, approve_proposal, cancel_workflow, reject_proposal,
@@ -745,6 +745,212 @@ fn handle_validation_error(
 // AI Inbox Snapshot Loader
 // =============================================================================
 
+/// Returns `true` when `user` has global review/admin authority to see reviews across all
+/// collections without per-collection filtering.
+fn user_has_global_review_access(user: &User, roles: &[Role]) -> bool {
+    user.is_super_admin || roles_allow_any(user, roles, &["reviews.manage", "settings.manage"], None)
+}
+
+/// Returns `true` when `user` has global AI/MCP audit authority to view the unfiltered global
+/// activity stream across all collections, assets, and users' AI Studio tasks.
+fn user_has_global_activity_access(user: &User, roles: &[Role]) -> bool {
+    user.is_super_admin
+        || roles_allow_any(
+            user,
+            roles,
+            &["ai.manage", "mcp.manage", "settings.manage"],
+            None,
+        )
+}
+
+fn parse_user_actor_id(actor_id: &str) -> Option<i64> {
+    let trimmed = actor_id.trim();
+    let numeric = trimmed.strip_prefix("user:").unwrap_or(trimmed);
+    if !numeric.is_empty() && numeric.bytes().all(|b| b.is_ascii_digit()) {
+        numeric.parse::<i64>().ok().filter(|&id| id > 0)
+    } else {
+        None
+    }
+}
+
+fn actor_matches_user(actor_id: Option<&str>, user_id: i64) -> bool {
+    actor_id.and_then(parse_user_actor_id) == Some(user_id)
+}
+
+fn extract_collection_from_path(norm_path: &str) -> Option<&str> {
+    norm_path
+        .strip_prefix("content/collections/")
+        .and_then(|rest| rest.split('/').next())
+        .filter(|col| !col.is_empty())
+}
+
+fn is_asset_related_log(log: &AuditLog, norm_target: Option<&str>, asset_root: &str) -> bool {
+    if log.action.starts_with("cp.ai.assets.")
+        || matches!(
+            log.action.as_str(),
+            "cp.ai.proposals.alt_approved"
+                | "ai.alt_text.staged"
+                | "ai.tool.update_asset_meta"
+                | "ai.image.generated"
+                | "ai.audio.generated"
+                | "ai.transcription.generated"
+                | "ai.proposal.approved_all"
+        )
+        || log.action.contains("asset")
+        || log.action.contains("alt_text")
+    {
+        return true;
+    }
+    if log.action == "cp.ai.proposals.rejected"
+        && log
+            .diff_summary
+            .as_deref()
+            .is_some_and(|s| s.contains("alt_text"))
+    {
+        return true;
+    }
+    if let Some(target) = norm_target
+        && (target.starts_with("assets/")
+            || target.starts_with("storage/app/public/assets/")
+            || (!asset_root.is_empty() && target.starts_with(&format!("{asset_root}/"))))
+    {
+        return true;
+    }
+    false
+}
+
+fn user_can_view_activity_log(
+    user: &User,
+    roles: &[Role],
+    log: &AuditLog,
+    graph: &stoke_core::store::ContentGraph,
+    can_view_assets: bool,
+    asset_root: &str,
+) -> bool {
+    let norm_target = log
+        .target_path
+        .as_deref()
+        .map(|p| p.trim().trim_start_matches('/').replace('\\', "/"))
+        .filter(|s| !s.is_empty());
+
+    let parsed_json: Option<Value> = log
+        .diff_summary
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(|v| v.is_object());
+
+    // 1. Durable AI Studio task & workflow rows: strictly scoped to the viewer's own actor_id.
+    let is_task_row = log.action.starts_with("ai.task.")
+        || log.action.starts_with("cp.ai.tasks.")
+        || log.action.starts_with("cp.ai.workflow.")
+        || norm_target
+            .as_deref()
+            .is_some_and(|p| p.starts_with("ai_task:") || p.starts_with("workflow:"))
+        || parsed_json
+            .as_ref()
+            .is_some_and(|v| v.get("task_id").is_some());
+    if is_task_row {
+        return actor_matches_user(log.actor_id.as_deref(), user.id);
+    }
+
+    // 2. Narration rows touch both a collection entry and an audio asset.
+    if log.action == "cp.ai.entries.narrate"
+        || norm_target
+            .as_deref()
+            .is_some_and(|p| p.starts_with("audio/narrations/"))
+    {
+        if !can_view_assets {
+            return false;
+        }
+        if let Some(col) = norm_target
+            .as_deref()
+            .and_then(|p| p.strip_prefix("audio/narrations/"))
+            .and_then(|rest| rest.split('/').next())
+            .filter(|c| !c.is_empty())
+        {
+            return user_can_view_collection(user, roles, col);
+        }
+        return actor_matches_user(log.actor_id.as_deref(), user.id);
+    }
+
+    // 3. Collection / entry paths & JSON-encoded collection metadata.
+    if let Some(col) = norm_target.as_deref().and_then(extract_collection_from_path) {
+        return user_can_view_collection(user, roles, col);
+    }
+    if let Some(col) = parsed_json
+        .as_ref()
+        .and_then(|v| v.get("collection").and_then(Value::as_str))
+        .filter(|c| !c.is_empty())
+    {
+        return user_can_view_collection(user, roles, col);
+    }
+    if let Some(target) = norm_target.as_deref()
+        && let Some(entry) = graph.entries_by_id.get(target)
+    {
+        return user_can_view_collection(user, roles, &entry.collection);
+    }
+    if log.action == "cp.ai.proposals.rejected"
+        && log
+            .diff_summary
+            .as_deref()
+            .is_some_and(|s| s.contains("seo_metadata"))
+    {
+        return actor_matches_user(log.actor_id.as_deref(), user.id);
+    }
+
+    // 4. Asset actions and asset paths.
+    if is_asset_related_log(log, norm_target.as_deref(), asset_root) {
+        return can_view_assets;
+    }
+
+    // 5. Other path-scoped CMS resources (globals, taxonomies, navigations, schemas, config).
+    if let Some(target) = norm_target.as_deref() {
+        if let Some(rest) = target.strip_prefix("content/globals/") {
+            let handle = rest
+                .rsplit('/')
+                .next()
+                .and_then(|f| f.strip_suffix(".yaml").or(Some(f)))
+                .filter(|h| !h.is_empty());
+            return roles_allow_any(
+                user,
+                roles,
+                &["globals.view", "globals.edit", "globals.manage"],
+                handle,
+            );
+        }
+        if let Some(rest) = target.strip_prefix("content/taxonomies/") {
+            let tax = rest.split('/').next().filter(|t| !t.is_empty());
+            return roles_allow_any(
+                user,
+                roles,
+                &["taxonomies.view", "taxonomies.edit", "taxonomies.manage"],
+                tax,
+            );
+        }
+        if target.starts_with("content/trees/navigations/") {
+            return roles_allow_any(
+                user,
+                roles,
+                &["navigations.view", "navigations.edit", "navigations.manage"],
+                None,
+            );
+        }
+        if target.starts_with("blueprints/")
+            || target.starts_with("fieldsets/")
+            || target.starts_with("blocks/")
+        {
+            return roles_allow_permission(user, roles, "blueprints.manage", None);
+        }
+        if target.starts_with("config/") {
+            return roles_allow_permission(user, roles, "settings.manage", None);
+        }
+    }
+
+    // 6. Unattributed global AI SDK telemetry (`ai:invocation:*`) or unscoped rows without a
+    //    verified resource path: visible only when directly attributed to the viewer themselves.
+    actor_matches_user(log.actor_id.as_deref(), user.id)
+}
+
 async fn load_ai_inbox_snapshot(
     state: &AppState,
     user: &User,
@@ -756,9 +962,20 @@ async fn load_ai_inbox_snapshot(
     let graph = state.content_store.load();
     let draft_only_policy = resolve_live_draft_only_policy(state).await;
     let can_manage_tokens = roles_allow_any(user, roles, MCP_TOKENS_MANAGE_PERMISSIONS, None);
+    let has_global_reviews = user_has_global_review_access(user, roles);
+    let has_global_activity = user_has_global_activity_access(user, roles);
+    let can_view_assets = user_can_view_assets(user, roles);
+    let asset_root = state
+        .content_store
+        .config()
+        .storage
+        .asset_root
+        .trim_matches('/')
+        .replace('\\', "/");
 
     // Fetch bounded MCP + Built-in AI audit logs directly in SQL so both sources appear in the
-    // unified Activity stream (`frame:yldnzt3nrn`) while preserving full-history counts.
+    // unified Activity stream (`frame:yldnzt3nrn`). Global admins get full-history SQL counts;
+    // scoped viewers receive strictly RBAC-filtered activity rows and matching scoped metrics.
     let mcp_only_filter =
         AuditLog::actor_type.eq("mcp_agent") | AuditLog::action.starts_with("mcp.");
     let builtin_ai_filter = AuditLog::actor_type.eq("ai_sdk")
@@ -766,99 +983,212 @@ async fn load_ai_inbox_snapshot(
         | AuditLog::action.starts_with("cp.ai.");
     let combined_log_filter = mcp_only_filter.clone() | builtin_ai_filter.clone();
 
-    let total_calls = usize::try_from(
-        AuditLog::query()
-            .filter(combined_log_filter.clone())
-            .count()
-            .await
-            .unwrap_or(0),
-    )
-    .unwrap_or(0);
-    let mcp_count = usize::try_from(
-        AuditLog::query()
-            .filter(mcp_only_filter.clone())
-            .count()
-            .await
-            .unwrap_or(0),
-    )
-    .unwrap_or(0);
-    let builtin_ai_count = usize::try_from(
-        AuditLog::query()
-            .filter(builtin_ai_filter)
-            .count()
-            .await
-            .unwrap_or(0),
-    )
-    .unwrap_or(0);
-    let today_start_ts = chrono_to_jiff(
-        today
-            .and_hms_opt(0, 0, 0)
-            .expect("00:00:00 is always valid")
-            .and_utc(),
-    )
-    .unwrap_or_else(|_| laravel::now().timestamp());
-    let total_calls_today = usize::try_from(
-        AuditLog::query()
-            .filter(combined_log_filter.clone())
-            .filter(AuditLog::created_at.ge(today_start_ts))
-            .count()
-            .await
-            .unwrap_or(0),
-    )
-    .unwrap_or(0);
-    let failed_count = usize::try_from(
-        AuditLog::query()
-            .filter(combined_log_filter.clone())
-            .filter(AuditLog::outcome.ne("ok"))
-            .filter(AuditLog::outcome.ne("awaiting_approval"))
-            .count()
-            .await
-            .unwrap_or(0),
-    )
-    .unwrap_or(0);
-    let mcp_logs: Vec<AuditLog> = AuditLog::query()
-        .filter(combined_log_filter)
-        .order_by(AuditLog::id.desc())
-        .limit(MAX_ACTIVITY_ROWS as u64)
-        .get()
-        .await
-        .unwrap_or_default();
-
-    // Fetch pending (`in_review`) and recent decided editorial reviews directly in SQL with
-    // eager-loaded `author` and `reviewer` relations (zero full-table scans on reviews or users).
-    let pending_reviews: Vec<EditorialReview> = EditorialReview::query()
-        .filter(EditorialReview::status.eq("in_review"))
-        .with(EditorialReview::author)
-        .with(EditorialReview::reviewer)
-        .order_by(EditorialReview::id.desc())
-        .limit(MAX_PENDING_REVIEWS as u64)
-        .get()
-        .await
-        .unwrap_or_default();
-    let held_count = if pending_reviews.len() >= MAX_PENDING_REVIEWS {
-        usize::try_from(
-            EditorialReview::query()
-                .filter(EditorialReview::status.eq("in_review"))
+    let (
+        mut total_calls,
+        mut mcp_count,
+        mut builtin_ai_count,
+        mut total_calls_today,
+        mut failed_count,
+        awaiting_approval_count,
+        mcp_logs,
+    ) = if has_global_activity {
+        let total_calls = usize::try_from(
+            AuditLog::query()
+                .filter(combined_log_filter.clone())
                 .count()
                 .await
-                .unwrap_or(pending_reviews.len() as u64),
+                .unwrap_or(0),
         )
-        .unwrap_or(pending_reviews.len())
+        .unwrap_or(0);
+        let mcp_count = usize::try_from(
+            AuditLog::query()
+                .filter(mcp_only_filter.clone())
+                .count()
+                .await
+                .unwrap_or(0),
+        )
+        .unwrap_or(0);
+        let builtin_ai_count = usize::try_from(
+            AuditLog::query()
+                .filter(builtin_ai_filter)
+                .count()
+                .await
+                .unwrap_or(0),
+        )
+        .unwrap_or(0);
+        let today_start_ts = chrono_to_jiff(
+            today
+                .and_hms_opt(0, 0, 0)
+                .expect("00:00:00 is always valid")
+                .and_utc(),
+        )
+        .unwrap_or_else(|_| laravel::now().timestamp());
+        let total_calls_today = usize::try_from(
+            AuditLog::query()
+                .filter(combined_log_filter.clone())
+                .filter(AuditLog::created_at.ge(today_start_ts))
+                .count()
+                .await
+                .unwrap_or(0),
+        )
+        .unwrap_or(0);
+        let failed_count = usize::try_from(
+            AuditLog::query()
+                .filter(combined_log_filter.clone())
+                .filter(AuditLog::outcome.ne("ok"))
+                .filter(AuditLog::outcome.ne("awaiting_approval"))
+                .count()
+                .await
+                .unwrap_or(0),
+        )
+        .unwrap_or(0);
+        let awaiting_approval_count = usize::try_from(
+            AuditLog::query()
+                .filter(combined_log_filter.clone())
+                .filter(AuditLog::outcome.eq("awaiting_approval"))
+                .count()
+                .await
+                .unwrap_or(0),
+        )
+        .unwrap_or(0);
+        let logs: Vec<AuditLog> = AuditLog::query()
+            .filter(combined_log_filter)
+            .order_by(AuditLog::id.desc())
+            .limit(MAX_ACTIVITY_ROWS as u64)
+            .get()
+            .await
+            .unwrap_or_default();
+        (
+            total_calls,
+            mcp_count,
+            builtin_ai_count,
+            total_calls_today,
+            failed_count,
+            awaiting_approval_count,
+            logs,
+        )
     } else {
-        pending_reviews.len()
+        let candidate_logs: Vec<AuditLog> = AuditLog::query()
+            .filter(combined_log_filter)
+            .order_by(AuditLog::id.desc())
+            .limit((MAX_ACTIVITY_ROWS * 4) as u64)
+            .get()
+            .await
+            .unwrap_or_default();
+        let filtered: Vec<AuditLog> = candidate_logs
+            .into_iter()
+            .filter(|log| {
+                user_can_view_activity_log(user, roles, log, &graph, can_view_assets, &asset_root)
+            })
+            .take(MAX_ACTIVITY_ROWS)
+            .collect();
+        (0, 0, 0, 0, 0, 0, filtered)
     };
 
-    let decided_reviews: Vec<EditorialReview> = EditorialReview::query()
-        .filter(EditorialReview::status.ne("in_review"))
-        .with(EditorialReview::author)
-        .with(EditorialReview::reviewer)
-        .order_by(EditorialReview::id.desc())
-        .limit(MAX_DECIDED_REVIEWS as u64)
-        .get()
-        .await
-        .unwrap_or_default();
+    // Fetch pending (`in_review`) and recent decided editorial reviews directly in SQL with
+    // eager-loaded `author` and `reviewer` relations, strictly scoped by collection RBAC unless
+    // the caller holds global review/admin authority.
+    let has_all_collections_view = has_global_reviews
+        || roles_allow_any(
+            user,
+            roles,
+            &[
+                "collections.manage",
+                "blueprints.manage",
+                "entries.view",
+                "entries.edit",
+                "entries.publish",
+                "entries.create",
+            ],
+            None,
+        );
 
-    // Build lookup from normalized entry source_path / entry_id -> newest in_review review ID.
+    let visible_collections: Vec<String> = if has_all_collections_view {
+        Vec::new()
+    } else {
+        let mut set: HashSet<String> = graph
+            .collections
+            .keys()
+            .filter(|col| user_can_view_collection(user, roles, col))
+            .cloned()
+            .collect();
+        for role in roles {
+            for granted in role.permissions_iter() {
+                if let Some((_, scope)) = granted.trim().split_once(':') {
+                    let s = scope.trim();
+                    if !s.is_empty() && s != "*" && user_can_view_collection(user, roles, s) {
+                        set.insert(s.to_owned());
+                    }
+                }
+            }
+        }
+        set.into_iter().collect()
+    };
+
+    let (mut pending_reviews, held_count, mut decided_reviews) =
+        if !has_all_collections_view && visible_collections.is_empty() {
+            (Vec::new(), 0usize, Vec::new())
+        } else {
+            let mut pending_q = EditorialReview::query()
+                .filter(EditorialReview::status.eq("in_review"))
+                .with(EditorialReview::author)
+                .with(EditorialReview::reviewer);
+            if !has_all_collections_view {
+                pending_q =
+                    pending_q.filter(EditorialReview::collection.is_in(visible_collections.clone()));
+            }
+            let pending: Vec<EditorialReview> = pending_q
+                .order_by(EditorialReview::id.desc())
+                .limit(MAX_PENDING_REVIEWS as u64)
+                .get()
+                .await
+                .unwrap_or_default();
+
+            let held = if pending.len() >= MAX_PENDING_REVIEWS {
+                let mut count_q =
+                    EditorialReview::query().filter(EditorialReview::status.eq("in_review"));
+                if !has_all_collections_view {
+                    count_q = count_q
+                        .filter(EditorialReview::collection.is_in(visible_collections.clone()));
+                }
+                usize::try_from(count_q.count().await.unwrap_or(pending.len() as u64))
+                    .unwrap_or(pending.len())
+            } else {
+                pending.len()
+            };
+
+            let mut decided_q = EditorialReview::query()
+                .filter(EditorialReview::status.ne("in_review"))
+                .with(EditorialReview::author)
+                .with(EditorialReview::reviewer);
+            if !has_all_collections_view {
+                decided_q =
+                    decided_q.filter(EditorialReview::collection.is_in(visible_collections));
+            }
+            let decided: Vec<EditorialReview> = decided_q
+                .order_by(EditorialReview::id.desc())
+                .limit(MAX_DECIDED_REVIEWS as u64)
+                .get()
+                .await
+                .unwrap_or_default();
+
+            (pending, held, decided)
+        };
+
+    // Defense-in-depth RBAC filter on reviews before exposing any titles, notes, or diffs.
+    if !has_global_reviews {
+        pending_reviews.retain(|rev| user_can_view_collection(user, roles, &rev.collection));
+        decided_reviews.retain(|rev| user_can_view_collection(user, roles, &rev.collection));
+    }
+    let held_count = if has_all_collections_view {
+        held_count
+    } else if pending_reviews.len() < MAX_PENDING_REVIEWS {
+        pending_reviews.len()
+    } else {
+        held_count
+    };
+
+    // Build lookup from normalized entry source_path / entry_id -> newest visible in_review ID.
     let mut held_review_by_path: HashMap<String, i64> = HashMap::new();
     let mut held_review_by_entry_id: HashMap<String, i64> = HashMap::new();
     for rev in &pending_reviews {
@@ -877,18 +1207,26 @@ async fn load_ai_inbox_snapshot(
     selected_reviews.extend(pending_reviews);
     selected_reviews.extend(decided_reviews);
 
-    // Resolve ONLY the `mcp_tokens` rows actually referenced by the bounded audit logs or reviews.
+    // Resolve ONLY the `mcp_tokens` and `users` rows actually referenced by the bounded visible
+    // audit logs or reviews (single batched query each, zero N+1).
     let mut referenced_token_ids: HashSet<i64> = HashSet::new();
+    let mut referenced_user_ids: HashSet<i64> = HashSet::new();
     for log in &mcp_logs {
-        if let Some(id) = log.actor_id.as_deref().and_then(parse_mcp_token_actor_id) {
-            referenced_token_ids.insert(id);
+        if let Some(raw) = log.actor_id.as_deref() {
+            if let Some(id) = parse_mcp_token_actor_id(raw) {
+                referenced_token_ids.insert(id);
+            } else if let Some(uid) = parse_user_actor_id(raw) {
+                referenced_user_ids.insert(uid);
+            }
         }
     }
     for rev in &selected_reviews {
-        if let Some(id) = extract_raw_actor_from_notes(rev.notes.as_deref())
-            .and_then(parse_mcp_token_actor_id)
-        {
-            referenced_token_ids.insert(id);
+        if let Some(raw) = extract_raw_actor_from_notes(rev.notes.as_deref()) {
+            if let Some(id) = parse_mcp_token_actor_id(raw) {
+                referenced_token_ids.insert(id);
+            } else if let Some(uid) = parse_user_actor_id(raw) {
+                referenced_user_ids.insert(uid);
+            }
         }
     }
     let token_names: HashMap<String, String> = if referenced_token_ids.is_empty() {
@@ -904,6 +1242,19 @@ async fn load_ai_inbox_snapshot(
             .map(|t| (format!("mcp_token:{}", t.id), t.name))
             .collect()
     };
+    let user_names: HashMap<i64, String> = if referenced_user_ids.is_empty() {
+        HashMap::new()
+    } else {
+        let ids: Vec<i64> = referenced_user_ids.into_iter().collect();
+        User::query()
+            .filter(User::id.is_in(ids))
+            .get()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|u| (u.id, u.name))
+            .collect()
+    };
 
     // Map normalized target_path -> latest MCP actor label (logs are already ordered `id DESC`).
     let mut latest_mcp_actor_by_path: HashMap<String, String> = HashMap::new();
@@ -911,7 +1262,8 @@ async fn load_ai_inbox_snapshot(
         if let Some(ref target) = log.target_path {
             let norm = target.trim().trim_start_matches('/').replace('\\', "/");
             if !norm.is_empty() && !latest_mcp_actor_by_path.contains_key(&norm) {
-                let label = resolve_audit_actor_label(log.actor_id.as_deref(), &token_names);
+                let label =
+                    resolve_audit_actor_label(log.actor_id.as_deref(), &token_names, &user_names);
                 latest_mcp_actor_by_path.insert(norm, label);
             }
         }
@@ -1023,7 +1375,8 @@ async fn load_ai_inbox_snapshot(
                 .and_then(|u| u.as_ref())
                 .map(|u| u.name.clone())
                 .unwrap_or_else(|| format!("User #{aid}"))
-        } else if let Some(extracted) = extract_actor_from_notes(rev.notes.as_deref(), &token_names)
+        } else if let Some(extracted) =
+            extract_actor_from_notes(rev.notes.as_deref(), &token_names, &user_names)
         {
             extracted
         } else {
@@ -1093,10 +1446,11 @@ async fn load_ai_inbox_snapshot(
         });
     }
 
-    // Project MCP activity timeline rows (summary counts are computed from full-history SQL
-    // aggregates above so `total_calls`, `total_calls_today`, `failed_count`, and `passed_count`
-    // remain consistent even when audit history exceeds `MAX_ACTIVITY_ROWS`).
-    let mut held_in_activity = 0usize;
+    // Project MCP & built-in AI activity timeline rows. For global admins, summary counts use
+    // full-history SQL aggregates (including full-history `awaiting_approval` count) so all
+    // counters share one consistent window; for scoped viewers, summary counts mirror the viewer's
+    // filtered visible rows strictly.
+    let mut scoped_passed_count = 0usize;
 
     let mut activity = Vec::with_capacity(mcp_logs.len().min(MAX_ACTIVITY_ROWS));
     for log in mcp_logs.iter().take(MAX_ACTIVITY_ROWS) {
@@ -1121,9 +1475,11 @@ async fn load_ai_inbox_snapshot(
                 .as_ref()
                 .and_then(|v| v.get("requested_by").and_then(Value::as_str))
                 .map(str::to_owned)
-                .unwrap_or_else(|| resolve_audit_actor_label(log.actor_id.as_deref(), &token_names))
+                .unwrap_or_else(|| {
+                    resolve_audit_actor_label(log.actor_id.as_deref(), &token_names, &user_names)
+                })
         } else {
-            resolve_audit_actor_label(log.actor_id.as_deref(), &token_names)
+            resolve_audit_actor_label(log.actor_id.as_deref(), &token_names, &user_names)
         };
 
         let raw_transport = log
@@ -1164,18 +1520,33 @@ async fn load_ai_inbox_snapshot(
             });
 
         let (status_kind, status_label) = if log.outcome == "awaiting_approval" {
-            held_in_activity += 1;
             ("held".to_owned(), "Awaiting approval".to_owned())
         } else if log.outcome != "ok" {
             ("failed".to_owned(), "Failed".to_owned())
         } else if linked_review_id.is_some() && mentions_in_review {
-            held_in_activity += 1;
             ("held".to_owned(), "Held in review".to_owned())
         } else if is_builtin_ai {
             ("passed".to_owned(), "Completed".to_owned())
         } else {
             ("passed".to_owned(), "Passed".to_owned())
         };
+
+        if !has_global_activity {
+            total_calls += 1;
+            if created_dt.date_naive() == today {
+                total_calls_today += 1;
+            }
+            if is_builtin_ai {
+                builtin_ai_count += 1;
+            } else {
+                mcp_count += 1;
+            }
+            match status_kind.as_str() {
+                "failed" => failed_count += 1,
+                "passed" => scoped_passed_count += 1,
+                _ => {}
+            }
+        }
 
         let model = parsed_json
             .as_ref()
@@ -1255,9 +1626,13 @@ async fn load_ai_inbox_snapshot(
     let alt_text_proposals_count = alt_text_proposals.len();
     let seo_proposals_count = seo_proposals.len();
 
-    let passed_count = total_calls
-        .saturating_sub(failed_count)
-        .saturating_sub(held_in_activity);
+    let passed_count = if has_global_activity {
+        total_calls
+            .saturating_sub(failed_count)
+            .saturating_sub(awaiting_approval_count)
+    } else {
+        scoped_passed_count
+    };
 
     AiInboxSnapshot {
         activity,
@@ -1383,19 +1758,54 @@ async fn load_active_ai_workflows(
     let is_ai_admin = user.is_super_admin
         || roles_allow_any(user, roles, AI_TASK_ADMIN_PERMISSIONS, None);
 
-    let mut combined = Vec::new();
+    let owner_attr = user.id.to_string();
+    let make_filter = |wf_name: &str, status: WorkflowRunStatus, limit: usize| {
+        let mut filter = WorkflowRunFilter::new()
+            .workflow(wf_name)
+            .status(status)
+            .limit(limit);
+        if wf_name == AI_EDITORIAL_TASK_WORKFLOW_NAME && !is_ai_admin {
+            filter = filter.attribute("owner_user_id", owner_attr.as_str());
+        }
+        filter
+    };
+
+    // Query active statuses separately from terminal statuses (and scope `stoke.ai_editorial_task`
+    // by `owner_user_id` for non-admins) so bursts of newer completed or other-user runs can never
+    // crowd out an active `Waiting` / `Running` / `Pending` task.
+    let mut active_runs = Vec::new();
+    let mut recent_runs = Vec::new();
     for wf_name in [AI_EDITORIAL_TASK_WORKFLOW_NAME, "stoke.ai_translate"] {
-        let Ok(runs) = WorkflowController::list_runs(
-            WorkflowRunFilter::new().workflow(wf_name).limit(10),
-        )
-        .await
-        else {
-            continue;
-        };
-        combined.extend(runs);
+        for status in [
+            WorkflowRunStatus::Waiting,
+            WorkflowRunStatus::Running,
+            WorkflowRunStatus::Pending,
+        ] {
+            if let Ok(runs) = WorkflowController::list_runs(make_filter(wf_name, status, 8)).await {
+                active_runs.extend(runs);
+            }
+        }
+        for status in [
+            WorkflowRunStatus::Completed,
+            WorkflowRunStatus::Failed,
+            WorkflowRunStatus::Cancelled,
+        ] {
+            if let Ok(runs) = WorkflowController::list_runs(make_filter(wf_name, status, 8)).await {
+                recent_runs.extend(runs);
+            }
+        }
     }
 
-    combined.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+    active_runs.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+    recent_runs.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+
+    let mut seen_run_ids: HashSet<String> = HashSet::new();
+    let mut combined = Vec::with_capacity(active_runs.len() + recent_runs.len());
+    for run in active_runs.into_iter().chain(recent_runs) {
+        if seen_run_ids.insert(run.id.clone()) {
+            combined.push(run);
+        }
+    }
 
     let mut out = Vec::new();
     for run in combined {
@@ -1458,19 +1868,22 @@ async fn load_active_ai_workflows(
                 .unwrap_or_else(|| run.id.chars().take(10).collect());
             let sub = if awaiting_approval {
                 format!(
-                    "{} tool {} awaiting approval · {}",
+                    "{} tool {} awaiting approval",
                     pending_approvals.len(),
                     if pending_approvals.len() == 1 {
                         "call"
                     } else {
                         "calls"
                     },
-                    format_relative_time(run.created_at, now)
                 )
             } else {
-                format!("site: {site} · {}", format_relative_time(run.created_at, now))
+                format!("site: {site}")
             };
-            ("editorial_task".to_owned(), format!("AI Studio task · {task_label}"), sub)
+            (
+                "editorial_task".to_owned(),
+                format!("AI Studio task · {task_label}"),
+                sub,
+            )
         } else {
             let col = run
                 .attributes
@@ -1483,16 +1896,9 @@ async fn load_active_ai_workflows(
                 .map(String::as_str)
                 .unwrap_or("locale");
             let sub = if run.status == WorkflowRunStatus::Completed {
-                format!(
-                    "Draft awaiting review · {}",
-                    format_relative_time(run.finished_at.unwrap_or(run.created_at), now)
-                )
+                "Draft awaiting review".to_owned()
             } else {
-                format!(
-                    "{col} -> {} · {}",
-                    target.to_ascii_uppercase(),
-                    format_relative_time(run.created_at, now)
-                )
+                format!("{col} -> {}", target.to_ascii_uppercase())
             };
             (
                 "translate".to_owned(),
@@ -1561,13 +1967,21 @@ fn parse_mcp_token_actor_id(actor_id: &str) -> Option<i64> {
 fn resolve_audit_actor_label(
     actor_id: Option<&str>,
     token_names: &HashMap<String, String>,
+    user_names: &HashMap<i64, String>,
 ) -> String {
     match actor_id {
         Some("local_stdio") => "stdio".to_owned(),
-        Some(raw) => token_names
-            .get(raw)
-            .cloned()
-            .unwrap_or_else(|| raw.to_owned()),
+        Some(raw) => {
+            if let Some(name) = token_names.get(raw) {
+                return name.clone();
+            }
+            if let Some(uid) = parse_user_actor_id(raw)
+                && let Some(name) = user_names.get(&uid)
+            {
+                return name.clone();
+            }
+            raw.to_owned()
+        }
         None => "MCP Agent".to_owned(),
     }
 }
@@ -1585,9 +1999,10 @@ fn extract_raw_actor_from_notes(notes: Option<&str>) -> Option<&str> {
 fn extract_actor_from_notes(
     notes: Option<&str>,
     token_names: &HashMap<String, String>,
+    user_names: &HashMap<i64, String>,
 ) -> Option<String> {
     let raw = extract_raw_actor_from_notes(notes)?;
-    Some(resolve_audit_actor_label(Some(raw), token_names))
+    Some(resolve_audit_actor_label(Some(raw), token_names, user_names))
 }
 
 // =============================================================================
@@ -1787,6 +2202,14 @@ pub async fn approve_review(
     };
 
     let roles = load_user_roles(&user).await;
+    if !user_has_global_review_access(&user, &roles)
+        && !user_can_view_collection(&user, &roles, &review.collection)
+    {
+        return Ok(not_found_response(
+            &request,
+            &format!("Editorial review #{review_id} not found."),
+        ));
+    }
     if !user_can_decide_ai_review(&user, &roles, &review) {
         return Ok(forbidden_response(
             &user,
@@ -2047,6 +2470,14 @@ pub async fn reject_review(
     };
 
     let roles = load_user_roles(&user).await;
+    if !user_has_global_review_access(&user, &roles)
+        && !user_can_view_collection(&user, &roles, &review.collection)
+    {
+        return Ok(not_found_response(
+            &request,
+            &format!("Editorial review #{review_id} not found."),
+        ));
+    }
     if !user_can_decide_ai_review(&user, &roles, &review) {
         return Ok(forbidden_response(
             &user,

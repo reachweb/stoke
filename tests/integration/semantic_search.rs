@@ -21,7 +21,9 @@ use std::path::Path;
 use app::console::SearchReindexReport;
 use app::http::middleware::mcp_auth::generate_pat;
 use app::models::{EntryEmbedding, McpToken, Role, User};
-use app::services::semantic_search::{ReindexEntryEmbeddingJob, pack_f32_le};
+use app::services::semantic_search::{
+    ReconcileSemanticEmbeddingsJob, ReindexEntryEmbeddingJob, pack_f32_le,
+};
 use app::state::AppState;
 use laravel::Application;
 use laravel::ai::{self, Embedding, RecordedEmbedding};
@@ -1472,6 +1474,300 @@ async fn auto_index_on_save_requeues_localized_siblings_inheriting_origin_id()
             sibling_row.is_some(),
             "inheriting sibling '{sibling_id}' (de) must be embedded after origin edit"
         );
+        Ok(())
+    })
+    .await
+}
+
+// =============================================================================
+// 9. Wave 1 Hardening: Live Config Reload on HTTP MCP, EntryDeleted Pruning
+//    Without auto_index_on_save, 2-Hop Transitive Lineage, GraphReloaded Job,
+//    and Empty-Collection Zero-Billing Short-Circuit
+// =============================================================================
+
+#[laravel::test]
+async fn mcp_http_semantic_search_observes_live_config_reload_without_restart()
+-> laravel::Result<()> {
+    // Boot with AI + embeddings DISABLED so the HTTP MCP runtime initializes while disabled.
+    let ws = build_workspace(false, false, false);
+    let app = app_for_workspace(ws.path(), true);
+
+    app.scope(async || {
+        let _fake = ai::fake_embeddings()
+            .reply_with(deterministic_topic_embeddings)
+            .prevent_stray_embeddings();
+
+        let read_pat = mint_pat("mcp-live-reload", json!(["mcp:read"])).await;
+        let sid = init_mcp_http_session(&app, &read_pat).await;
+
+        // 1. Before live config update, HTTP MCP returns `AI_NOT_CONFIGURED`.
+        let (is_err, err_before) = call_mcp_http_tool(
+            &app,
+            &read_pat,
+            &sid,
+            2,
+            "semantic_search",
+            json!({ "query": "framing photographs around subjects" }),
+        )
+        .await;
+        assert!(is_err);
+        assert_eq!(err_before["error"]["code"], "AI_NOT_CONFIGURED");
+
+        // 2. Live-enable AI + embeddings via `ContentStore::update_config` (same path as CP Settings).
+        let state = laravel::resolve::<AppState>().await?;
+        state
+            .content_store
+            .update_config(|cfg| {
+                cfg.ai.enabled = true;
+                cfg.ai.provider = Some("openai".to_owned());
+                cfg.ai.embeddings.enabled = true;
+                Ok(())
+            })
+            .await
+            .expect("live config update");
+
+        // Index embeddings now that live config enables them.
+        let graph = state.content_store.load();
+        let report = state
+            .semantic_search()
+            .rebuild_all(&graph)
+            .await
+            .expect("live rebuild succeeds");
+        assert_eq!(report.indexed, 6);
+
+        // 3. The ALREADY-INITIALIZED HTTP MCP server immediately serves semantic search results!
+        let (is_err, ok_after) = call_mcp_http_tool(
+            &app,
+            &read_pat,
+            &sid,
+            3,
+            "semantic_search",
+            json!({ "query": "framing photographs around subjects" }),
+        )
+        .await;
+        assert!(!is_err, "live config reload must enable HTTP MCP semantic_search: {ok_after}");
+        let ids: Vec<&str> = ok_after["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec![ID_SEMANTIC_ONLY, ID_PAGE_ABOUT, ID_HYBRID]);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn entry_deleted_prunes_embeddings_without_auto_index_and_empty_collection_skips_api()
+-> laravel::Result<()> {
+    // `auto_index_on_save = false`, `rate_limit_rpm = 1`
+    let ws = build_workspace(true, true, false);
+    let cfg_path = ws.path().join("config/stoke.yaml");
+    let tight_cfg = fs::read_to_string(&cfg_path)?
+        .replace("provider: openai", "provider: openai\n  rate_limit_rpm: 1");
+    fs::write(&cfg_path, tight_cfg)?;
+
+    let app = app_for_workspace(ws.path(), true);
+
+    // Seed embeddings first, then delete `ID_PAGE_ABOUT` with `auto_index_on_save == false`.
+    app.scope(async || {
+        let _fake = ai::fake_embeddings()
+            .reply_with(deterministic_topic_embeddings)
+            .prevent_stray_embeddings();
+
+        app.command("search:reindex --semantic --json")
+            .await
+            .assert_successful();
+        assert_eq!(EntryEmbedding::query().count().await?, 6);
+
+        let state = laravel::resolve::<AppState>().await?;
+        state
+            .content_store
+            .delete_entry(ID_PAGE_ABOUT, None)
+            .await
+            .expect("delete entry with auto_index_on_save=false");
+        Ok::<(), laravel::Error>(())
+    })
+    .await?;
+
+    // Process the queued deletion prune job with ZERO scripted embeddings (any API call panics!).
+    app.scope(async || {
+        let _strict_no_calls = ai::fake_embeddings().prevent_stray_embeddings();
+
+        let queued_ai: i64 = db::query!("SELECT COUNT(*) FROM jobs WHERE queue = 'ai'")
+            .scalar::<i64>()
+            .await?
+            .unwrap_or(0);
+        assert_eq!(
+            queued_ai, 1,
+            "EntryDeleted must enqueue SQL prune job even when auto_index_on_save=false"
+        );
+
+        app.command("queue:work --queue=ai --stop-when-empty")
+            .await
+            .assert_successful();
+
+        assert_eq!(
+            EntryEmbedding::query()
+                .filter(EntryEmbedding::entry_id.eq(ID_PAGE_ABOUT))
+                .count()
+                .await?,
+            0,
+            "deleted row must be pruned from entry_embeddings with zero external API calls"
+        );
+
+        // Querying an empty/nonexistent collection on public Content API must short-circuit
+        // BEFORE calling `rate_limit::attempt` or the embedding API!
+        let empty_col = app
+            .get("/api/v1/content/search?q=focal&mode=semantic&collection=does_not_exist")
+            .await;
+        empty_col.assert_ok();
+        let empty_body: Value = empty_col.json();
+        assert_eq!(empty_body["meta"]["total"], 0);
+        assert_eq!(empty_body["meta"]["mode"], "semantic");
+        assert_eq!(empty_body["meta"]["fallback"], false);
+        assert!(empty_body["data"].as_array().unwrap().is_empty());
+
+        Ok::<(), laravel::Error>(())
+    })
+    .await?;
+
+    // Because the empty-collection request did NOT consume the 1 RPM rate-limit bucket, a real
+    // semantic query immediately afterward still succeeds in `semantic` mode!
+    app.scope(async || {
+        let _fake = ai::fake_embeddings()
+            .reply_with(deterministic_topic_embeddings)
+            .prevent_stray_embeddings();
+
+        let real_resp = app
+            .get("/api/v1/content/search?q=focal&mode=semantic&collection=articles")
+            .await;
+        real_resp.assert_ok();
+        let body: Value = real_resp.json();
+        assert_eq!(body["meta"]["mode"], "semantic");
+        assert_eq!(body["meta"]["fallback"], false);
+        assert!(!body["data"].as_array().unwrap().is_empty());
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn auto_index_traverses_transitive_lineage_and_reconciles_on_graph_reloaded()
+-> laravel::Result<()> {
+    let ws = build_workspace(true, true, true);
+    let cfg_path = ws.path().join("config/stoke.yaml");
+    let multi_site_cfg = fs::read_to_string(&cfg_path)?.replace(
+        "    default: true",
+        "    default: true\n  - handle: de\n    name: Deutsch\n    locale: de\n    url_prefix: /de\n    url: http://localhost:8000/de\n    fallback_site: default\n  - handle: de_at\n    name: Deutsch (AT)\n    locale: de-AT\n    url_prefix: /de-at\n    url: http://localhost:8000/de-at\n    fallback_site: de",
+    );
+    fs::write(&cfg_path, multi_site_cfg)?;
+
+    let hop1_id = "01JW4ART000000000000000091";
+    let hop2_id = "01JW4ART000000000000000092";
+    write_file(
+        ws.path(),
+        "content/collections/articles/de/focal-framing-guide.md",
+        &format!(
+            "---\nid: {hop1_id}\norigin_id: {ID_HYBRID}\nblueprint: collections/articles/article\nsite: de\nslug: focal-framing-guide\nstatus: published\npublished_at: 2025-05-01T10:00:00Z\n---\n"
+        ),
+    );
+    write_file(
+        ws.path(),
+        "content/collections/articles/de_at/focal-framing-guide.md",
+        &format!(
+            "---\nid: {hop2_id}\norigin_id: {hop1_id}\nblueprint: collections/articles/article\nsite: de_at\nslug: focal-framing-guide\nstatus: published\npublished_at: 2025-05-01T10:00:00Z\n---\n"
+        ),
+    );
+
+    let app = app_for_workspace(ws.path(), true);
+
+    // 1. Editing root origin must enqueue root + 1-hop (`de`) + 2-hop (`de_at`) = 3 jobs.
+    app.scope(async || {
+        let state = laravel::resolve::<AppState>().await?;
+        let mut data = indexmap::IndexMap::new();
+        data.insert(
+            "title".to_owned(),
+            FieldValue::String("Transitive lineage focal title".to_owned()),
+        );
+        state
+            .content_store
+            .upsert_entry(UpsertEntryInput {
+                id: Some(ID_HYBRID.to_owned()),
+                collection: "articles".to_owned(),
+                blueprint: Some("collections/articles/article".to_owned()),
+                site: Some("default".to_owned()),
+                origin_id: None,
+                slug: "focal-framing-guide".to_owned(),
+                status: EntryStatus::Published,
+                published_at: None,
+                updated_at: None,
+                updated_by: None,
+                data,
+                body_markdown: Some("Root body inherited across two localization hops.".to_owned()),
+                expected_etag: None,
+                coercion_options: Default::default(),
+            })
+            .await
+            .expect("update root origin");
+        Ok::<(), laravel::Error>(())
+    })
+    .await?;
+
+    app.scope(async || {
+        let _fake = ai::fake_embeddings()
+            .reply_with(deterministic_topic_embeddings)
+            .prevent_stray_embeddings();
+
+        let queued_ai: i64 = db::query!("SELECT COUNT(*) FROM jobs WHERE queue = 'ai'")
+            .scalar::<i64>()
+            .await?
+            .unwrap_or(0);
+        assert_eq!(
+            queued_ai, 3,
+            "editing root origin must enqueue root plus 1-hop and 2-hop transitive descendants"
+        );
+
+        app.command("queue:work --queue=ai --stop-when-empty")
+            .await
+            .assert_successful();
+
+        assert_eq!(
+            EntryEmbedding::query()
+                .filter(EntryEmbedding::entry_id.eq(hop2_id))
+                .count()
+                .await?,
+            1,
+            "2-hop transitive descendant '{hop2_id}' must be embedded"
+        );
+
+        // 2. Triggering `reload_full` (`StoreEvent::GraphReloaded`) dispatches a unique debounced
+        //    `ReconcileSemanticEmbeddingsJob`; a duplicate explicit dispatch is absorbed (`Ok(None)`).
+        let state = laravel::resolve::<AppState>().await?;
+        state.content_store.reload_full().await.expect("reload full");
+        Ok::<(), laravel::Error>(())
+    })
+    .await?;
+
+    app.scope(async || {
+        let _fake = ai::fake_embeddings()
+            .reply_with(deterministic_topic_embeddings)
+            .prevent_stray_embeddings();
+
+        let duplicate = ReconcileSemanticEmbeddingsJob::new(999).dispatch().await?;
+        assert!(
+            duplicate.is_none(),
+            "duplicate ReconcileSemanticEmbeddingsJob within unique_for window must absorb (Ok(None))"
+        );
+
+        app.command("queue:work --queue=ai --stop-when-empty")
+            .await
+            .assert_successful();
+
+        // All 8 entries (6 base + 2 localized hops) should now be reconciled in `entry_embeddings`.
+        assert_eq!(EntryEmbedding::query().count().await?, 8);
         Ok(())
     })
     .await

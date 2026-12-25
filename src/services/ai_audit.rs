@@ -55,7 +55,7 @@ fn sanitize_label(raw: &str) -> String {
         .collect()
 }
 
-fn sanitize_error(raw: &str) -> String {
+pub(crate) fn sanitize_error(raw: &str) -> String {
     let cleaned: String = raw
         .trim()
         .chars()
@@ -67,15 +67,78 @@ fn sanitize_error(raw: &str) -> String {
         .collect()
 }
 
-/// Redacts bearer tokens, HTTP credential headers (with or without spaces after `:`), JSON
-/// secret fields, sensitive query parameters, and known provider API key prefixes from upstream
-/// provider/tool error strings before persisting into `audit_logs.diff_summary`.
-fn redact_secrets(input: &str) -> String {
-    let pass1 = redact_bearer_tokens(input);
+/// Redacts RFC 3986 URL-embedded credentials (`://user:pass@host`), bearer tokens, HTTP
+/// credential headers (with or without spaces after `:`), JSON secret fields, sensitive query
+/// parameters, and known provider API key prefixes from upstream provider/tool error strings
+/// before persisting into `audit_logs.diff_summary`.
+pub(crate) fn redact_secrets(input: &str) -> String {
+    let pass0 = redact_url_userinfo(input);
+    let pass1 = redact_bearer_tokens(&pass0);
     let pass2 = redact_json_secret_fields(&pass1);
     let pass3 = redact_inline_header_secrets(&pass2);
     let pass4 = redact_query_secret_params(&pass3);
     redact_api_key_prefixes(&pass4)
+}
+
+fn is_url_authority_delimiter(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '/' | '?' | '#' | '"' | '\'' | ')' | ']' | '}' | ',' | ';' | '<' | '>' | '\\'
+        )
+}
+
+/// Redacts RFC 3986 URL authority userinfo (`scheme://user:pass@host` / `scheme://token@host`
+/// -> `scheme://[redacted]@host`), leaving `@` in paths, query parameters, and standalone email
+/// addresses intact.
+fn redact_url_userinfo(input: &str) -> String {
+    let mut current = input.to_owned();
+    let mut search_from = 0usize;
+
+    while search_from < current.len() {
+        let Some(rel) = current[search_from..].find("://") else {
+            break;
+        };
+        let scheme_sep = search_from + rel;
+        let auth_start = scheme_sep + 3;
+
+        if scheme_sep == 0
+            || !matches!(
+                current.as_bytes()[scheme_sep - 1],
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'+' | b'-' | b'.'
+            )
+        {
+            search_from = auth_start;
+            continue;
+        }
+
+        let auth_end = current[auth_start..]
+            .find(is_url_authority_delimiter)
+            .map_or(current.len(), |offset| auth_start + offset);
+        let authority = &current[auth_start..auth_end];
+
+        let Some(at_rel) = authority.rfind('@') else {
+            search_from = auth_end;
+            continue;
+        };
+
+        let userinfo_end = auth_start + at_rel;
+        let host_part = &current[userinfo_end + 1..auth_end];
+        if at_rel == 0 || host_part.is_empty() {
+            search_from = auth_end;
+            continue;
+        }
+
+        if &current[auth_start..userinfo_end] == "[redacted]" {
+            search_from = auth_end;
+            continue;
+        }
+
+        current.replace_range(auth_start..userinfo_end, "[redacted]");
+        search_from = auth_start + "[redacted]".len() + 1;
+    }
+
+    current
 }
 
 fn is_left_boundary(bytes: &[u8], pos: usize) -> bool {
@@ -866,5 +929,41 @@ mod tests {
         assert!(!mixed.contains("my_sec"), "{mixed}");
         assert!(mixed.contains("monkey=ok"), "{mixed}");
         assert!(mixed.contains("access_token=[redacted]&secret=[redacted]"), "{mixed}");
+    }
+
+    #[test]
+    fn redacts_rfc3986_url_embedded_credentials_without_corrupting_emails_or_paths() {
+        let pg_err = sanitize_error(
+            "connection failed to postgres://admin:s3cr3t_p@ss@db.internal:5432/stoke and redis://:r_pw@127.0.0.1:6379/0",
+        );
+        assert!(!pg_err.contains("s3cr3t"), "{pg_err}");
+        assert!(!pg_err.contains("r_pw"), "{pg_err}");
+        assert!(
+            pg_err.contains("postgres://[redacted]@db.internal:5432/stoke"),
+            "{pg_err}"
+        );
+        assert!(
+            pg_err.contains("redis://[redacted]@127.0.0.1:6379/0"),
+            "{pg_err}"
+        );
+
+        let http_err = sanitize_error(
+            r#"proxy error via "https://bot_user:tok_secret_99@proxy.example.com:8443/v1?api_key=abc123""#,
+        );
+        assert!(!http_err.contains("bot_user"), "{http_err}");
+        assert!(!http_err.contains("tok_secret_99"), "{http_err}");
+        assert!(!http_err.contains("abc123"), "{http_err}");
+        assert!(
+            http_err.contains(r#""https://[redacted]@proxy.example.com:8443/v1?api_key=[redacted]""#),
+            "{http_err}"
+        );
+
+        // Path `@` handles and standalone emails remain untouched.
+        let safe_msg =
+            sanitize_error("See https://fieldnotes.dev/@author/post or contact ops@fieldnotes.dev");
+        assert_eq!(
+            safe_msg,
+            "See https://fieldnotes.dev/@author/post or contact ops@fieldnotes.dev"
+        );
     }
 }

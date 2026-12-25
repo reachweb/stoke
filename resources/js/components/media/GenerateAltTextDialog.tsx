@@ -31,10 +31,11 @@ export interface GenerateAltTextDialogProps {
     onOpenChange: (open: boolean) => void;
     cpPrefix: string;
     folder: string;
+    recursive?: boolean;
     missingAltCount: number;
     selectedAsset: AssetItemDto | null;
     sites: readonly SharedSite[];
-    modelTier: string;
+    modelTier?: string;
     onStaged?: (stagedCount: number, inboxUrl?: string) => void;
 }
 
@@ -43,10 +44,10 @@ export function GenerateAltTextDialog({
     onOpenChange,
     cpPrefix,
     folder,
+    recursive = true,
     missingAltCount,
     selectedAsset,
     sites,
-    modelTier,
     onStaged,
 }: GenerateAltTextDialogProps) {
     const cleanPrefix = cpPrefix.replace(/\/+$/, '');
@@ -129,6 +130,7 @@ export function GenerateAltTextDialog({
                         scope,
                         paths: scope === 'selected' && selectedAsset ? [selectedAsset.path] : [],
                         language,
+                        ...(scope === 'missing' ? { recursive } : {}),
                     }),
                 },
                 { cpPrefix: cleanPrefix },
@@ -171,6 +173,10 @@ export function GenerateAltTextDialog({
                     body.message ||
                         `Staged ${count} alt-text ${count === 1 ? 'proposal' : 'proposals'} (${failed} failed).`,
                     action ? { action } : undefined,
+                );
+            } else if (count === 0) {
+                toast(
+                    body.message || 'No raster images missing alt text were found to stage.',
                 );
             } else {
                 toast.success(
@@ -324,7 +330,7 @@ export function GenerateAltTextDialog({
                             aria-hidden="true"
                         />
                         <span>
-                            Tier: <span className="font-mono">{modelTier || 'cheapest'}</span> ·
+                            Tier: <span className="font-mono">cheapest</span> ·
                             Up to 10 images per batch · Results appear live in AI / MCP Inbox
                         </span>
                     </div>

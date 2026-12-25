@@ -120,7 +120,7 @@ pub async fn evaluate_editorial_readiness(
     let response = EditorialReadiness::classify(text)
         .context(&ctx)
         .await
-        .map_err(|err| AiServiceError::Provider(err.to_string()))?;
+        .map_err(AiServiceError::provider)?;
 
     Ok(EditorialReadinessResult {
         readiness: response.output,
@@ -227,10 +227,10 @@ pub async fn pick_best_taxonomy_term<'a>(
     content_text: &str,
     threshold: f64,
 ) -> Result<Option<&'a Term>, AiServiceError> {
+    let validated = validate_threshold(threshold)?;
     if terms.len() < 2 {
         return Ok(None);
     }
-    let clamped = threshold.clamp(0.0, 1.0);
     let question = format!(
         "Which '{taxonomy_title}' taxonomy term best fits this content?"
     );
@@ -238,9 +238,9 @@ pub async fn pick_best_taxonomy_term<'a>(
         .decide(question, content_text)
         .by(|term| term.slug.clone())
         .describe(term_classifier_description)
-        .threshold(clamped)
+        .threshold(validated)
         .await
-        .map_err(|err| AiServiceError::Provider(err.to_string()))
+        .map_err(AiServiceError::provider)
 }
 
 /// Suggests existing terms for every taxonomy configured on `entry`'s collection, strictly
@@ -305,7 +305,7 @@ pub async fn suggest_taxonomy_terms_for_entry(
             let resp = ai::classify(text.as_str())
                 .decide(question)
                 .await
-                .map_err(|err| AiServiceError::Provider(err.to_string()))?;
+                .map_err(AiServiceError::provider)?;
 
             merge_usage(&mut total_usage, &resp.usage);
             last_provider = Some(resp.provider);
@@ -334,7 +334,7 @@ pub async fn suggest_taxonomy_terms_for_entry(
             }
             let resp = req
                 .await
-                .map_err(|err| AiServiceError::Provider(err.to_string()))?;
+                .map_err(AiServiceError::provider)?;
 
             merge_usage(&mut total_usage, &resp.usage);
             last_provider = Some(resp.provider);
@@ -364,7 +364,7 @@ pub async fn suggest_taxonomy_terms_for_entry(
                 .describe(term_classifier_description)
                 .answer()
                 .await
-                .map_err(|err| AiServiceError::Provider(err.to_string()))?;
+                .map_err(AiServiceError::provider)?;
 
             merge_usage(&mut total_usage, &resp.usage);
             last_provider = Some(resp.provider);
@@ -511,15 +511,7 @@ pub async fn verify_asset_alt_text(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
     {
-        Some(alt) => {
-            if alt.chars().count() > MAX_VERIFY_ALT_CHARS {
-                return Err(AiServiceError::invalid_input(
-                    Some("alt"),
-                    format!("Candidate alt text must be at most {MAX_VERIFY_ALT_CHARS} characters."),
-                ));
-            }
-            alt
-        }
+        Some(alt) => alt,
         None => state
             .media_service
             .get_meta(&normalized)
@@ -534,6 +526,12 @@ pub async fn verify_asset_alt_text(
                 )
             })?,
     };
+    if alt_text.chars().count() > MAX_VERIFY_ALT_CHARS {
+        return Err(AiServiceError::invalid_input(
+            Some("alt"),
+            format!("Alt text must be at most {MAX_VERIFY_ALT_CHARS} characters."),
+        ));
+    }
 
     let attachment = safe_asset_attachment(
         &state.media_service,
@@ -555,7 +553,7 @@ pub async fn verify_asset_alt_text(
         .attach(attachment)
         .decide(question)
         .await
-        .map_err(|err| AiServiceError::Provider(err.to_string()))?;
+        .map_err(AiServiceError::provider)?;
 
     let answer = response.output;
     Ok(AltTextVerificationResult {

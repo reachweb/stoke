@@ -182,27 +182,52 @@ pub(super) fn require_unpublished_entry(
     )))
 }
 
-pub(super) fn resolve_existing_entry_for_upsert<'a>(
+/// Resolves `(effective_site, existing_entry)` identically for both `requires_entry_write_approval`
+/// and `upsert_entry_draft`.
+///
+/// Always resolves `effective_site` through [`effective_site_handle`] (preventing stale-site
+/// divergence between the approval gate and execution), and NEVER falls back to a slug lookup
+/// when `explicit_id` is `Some(...)` (preventing an unknown ID + published slug from bypassing
+/// the approval predicate while matching on execute).
+pub(super) fn resolve_upsert_target<'a>(
     graph: &'a ContentGraph,
+    session: &EditorSession,
     collection: &str,
-    site: &str,
     slug: &str,
+    site: Option<&str>,
     explicit_id: Option<&str>,
-) -> Option<&'a Entry> {
-    if let Some(id) = explicit_id.map(str::trim).filter(|s| !s.is_empty()) {
-        return graph
-            .entry(id)
+) -> laravel::Result<(String, Option<&'a Arc<Entry>>)> {
+    let trimmed_id = explicit_id.map(str::trim).filter(|s| !s.is_empty());
+    let existing_by_id = trimmed_id.and_then(|eid| {
+        graph
+            .entry(eid)
             .filter(|e| e.collection == collection)
-            .map(Arc::as_ref);
-    }
-    if slug.is_empty() {
-        return None;
-    }
-    graph
-        .entries_by_id
-        .values()
-        .find(|entry| entry.collection == collection && entry.site == site && entry.slug == slug)
-        .map(Arc::as_ref)
+    });
+
+    let effective_site = match site.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(requested) => effective_site_handle(graph, session, Some(requested))?,
+        None => match existing_by_id {
+            Some(entry) => entry.site.clone(),
+            None => effective_site_handle(graph, session, None)?,
+        },
+    };
+
+    let existing = if trimmed_id.is_some() {
+        existing_by_id
+    } else {
+        let slug_trimmed = slug.trim();
+        if slug_trimmed.is_empty() {
+            None
+        } else {
+            graph.entries_by_id.values().find(|entry| {
+                entry.collection == collection
+                    && entry.site == effective_site
+                    && entry.slug == slug_trimmed
+            })
+        }
+    };
+
+    Ok((effective_site, existing))
 }
 
 /// Collects all entry IDs and navigation references pointing to `target_id` (excluding self).
@@ -359,12 +384,12 @@ pub(super) fn filter_diagnostics_for_session(
     graph: &ContentGraph,
     session: &EditorSession,
 ) {
-    let unrestricted = session.is_super_admin
-        || session.can_any(&["settings.manage", "blueprints.manage"], None);
+    let unrestricted = session.is_super_admin || session.can("settings.manage", None);
     if unrestricted {
         return;
     }
 
+    let can_manage_blueprints = session.can("blueprints.manage", None);
     let allowed_cols: HashSet<&str> = graph
         .collections
         .keys()
@@ -374,29 +399,41 @@ pub(super) fn filter_diagnostics_for_session(
 
     diagnostics.retain(|d| {
         let file_norm = d.file.replace('\\', "/");
-        if let Some(rest) = file_norm.strip_prefix("content/collections/") {
-            let col = rest.split('/').next().unwrap_or("");
-            return allowed_cols.contains(col);
+        if file_norm.starts_with("blueprints/")
+            || file_norm.starts_with("fieldsets/")
+            || file_norm.starts_with("blocks/")
+        {
+            if can_manage_blueprints {
+                return true;
+            }
+            if let Some(rest) = file_norm.strip_prefix("blueprints/collections/") {
+                let col = rest.split('/').next().unwrap_or("");
+                return allowed_cols.contains(col);
+            }
+            if let Some(rest) = file_norm.strip_prefix("blueprints/globals/") {
+                return session.can_view_global(yaml_leaf_handle(rest));
+            }
+            if let Some(rest) = file_norm.strip_prefix("blueprints/taxonomies/") {
+                let handle = rest.split('/').next().unwrap_or("");
+                return session.can_view_taxonomy(yaml_leaf_handle(handle));
+            }
+            return session.has_any_content_view_access(graph);
         }
-        if let Some(rest) = file_norm.strip_prefix("blueprints/collections/") {
+        if let Some(rest) = file_norm.strip_prefix("content/collections/") {
             let col = rest.split('/').next().unwrap_or("");
             return allowed_cols.contains(col);
         }
         if let Some(rest) = file_norm.strip_prefix("content/globals/") {
             return session.can_view_global(yaml_leaf_handle(rest));
         }
-        if let Some(rest) = file_norm.strip_prefix("blueprints/globals/") {
-            return session.can_view_global(yaml_leaf_handle(rest));
-        }
         if let Some(rest) = file_norm.strip_prefix("content/taxonomies/") {
             let handle = rest.split('/').next().unwrap_or("");
             return session.can_view_taxonomy(yaml_leaf_handle(handle));
         }
-        if let Some(rest) = file_norm.strip_prefix("blueprints/taxonomies/") {
-            let handle = rest.split('/').next().unwrap_or("");
-            return session.can_view_taxonomy(yaml_leaf_handle(handle));
-        }
-        if let Some(rest) = file_norm.strip_prefix("content/navigations/") {
+        if let Some(rest) = file_norm
+            .strip_prefix("content/trees/navigations/")
+            .or_else(|| file_norm.strip_prefix("content/navigations/"))
+        {
             return session.can_view_navigation(yaml_leaf_handle(rest));
         }
         if let Some(rest) = file_norm.strip_prefix("content/trees/collections/") {

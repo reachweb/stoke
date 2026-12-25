@@ -160,6 +160,12 @@ export default function SettingsAiPage() {
             const body = (await resp.json().catch(() => ({}))) as {
                 ok?: boolean;
                 message?: string;
+                ai?: {
+                    enabled?: boolean;
+                    draftOnlyPolicy?: boolean;
+                    modelTier?: string;
+                    embeddingsEnabled?: boolean;
+                };
                 envOverrides?: string[];
                 errors?: Record<string, unknown>;
             };
@@ -169,6 +175,20 @@ export default function SettingsAiPage() {
                 }
                 toast.error(body.message || `Failed to save AI settings (${resp.status}).`);
                 return;
+            }
+            if (body.ai) {
+                if (typeof body.ai.enabled === 'boolean') {
+                    setEnabled(body.ai.enabled);
+                }
+                if (typeof body.ai.draftOnlyPolicy === 'boolean') {
+                    setDraftOnlyPolicy(body.ai.draftOnlyPolicy);
+                }
+                if (typeof body.ai.modelTier === 'string' && body.ai.modelTier) {
+                    setModelTier(body.ai.modelTier);
+                }
+                if (typeof body.ai.embeddingsEnabled === 'boolean') {
+                    setEmbeddingsEnabled(body.ai.embeddingsEnabled);
+                }
             }
             if (Array.isArray(body.envOverrides) && body.envOverrides.length > 0) {
                 toast.warning(body.message || 'Saved, but environment overrides remain active.');

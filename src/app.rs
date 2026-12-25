@@ -23,7 +23,7 @@ use stoke_core::search::sqlite_file_has_table;
 use stoke_core::store::ContentWatcher;
 use stoke_templates::TemplateWatcher;
 
-use crate::compat::ai::configure_laravel_ai_from_stoke;
+use crate::compat::ai::{AiEnvBaseline, configure_laravel_ai_from_stoke};
 use crate::console::PruneRetentionConfig;
 use crate::http::errors::{
     ApiErrorFormat, JsonErrorEnvelope, cp_json_error, format_handled_error,
@@ -61,6 +61,7 @@ struct StokeCoreProvider {
     stoke_config: StokeConfig,
     resolved_stoke_config: Arc<OnceLock<StokeConfig>>,
     resolved_config_env: Arc<OnceLock<ConfigEnvSnapshot>>,
+    resolved_ai_env_baseline: Arc<OnceLock<AiEnvBaseline>>,
     resolved_key: Arc<OnceLock<Result<Arc<[u8]>, String>>>,
     resolved_mcp_env: Arc<OnceLock<(bool, Option<String>)>>,
     resolved_is_local_env: Arc<OnceLock<bool>>,
@@ -89,6 +90,7 @@ impl StokeCoreProvider {
             stoke_config,
             resolved_stoke_config,
             resolved_config_env: Arc::new(OnceLock::new()),
+            resolved_ai_env_baseline: Arc::new(OnceLock::new()),
             resolved_key: Arc::new(OnceLock::new()),
             resolved_mcp_env: Arc::new(OnceLock::new()),
             resolved_is_local_env: Arc::new(OnceLock::new()),
@@ -330,8 +332,13 @@ impl ServiceProvider for StokeCoreProvider {
                     let _ = self.resolved_config_env.set(Arc::new(map));
                 }
                 sync_stoke_disks_to_laravel_filesystems(config, env, &resolved_cfg);
-                if let Err(err) = configure_laravel_ai_from_stoke(config, env, &resolved_cfg) {
-                    let _ = self.init_error.set(err);
+                match configure_laravel_ai_from_stoke(config, env, &resolved_cfg) {
+                    Ok(baseline) => {
+                        let _ = self.resolved_ai_env_baseline.set(baseline);
+                    }
+                    Err(err) => {
+                        let _ = self.init_error.set(err);
+                    }
                 }
                 let _ = self.resolved_stoke_config.set(resolved_cfg);
             }
@@ -419,6 +426,9 @@ impl ServiceProvider for StokeCoreProvider {
         ));
         app.instance(McpHttpRuntime::new(mcp_auth_state));
         app.instance(active_stoke_config.clone());
+        if let Some(ai_baseline) = self.resolved_ai_env_baseline.get().cloned() {
+            app.instance(ai_baseline);
+        }
         let allow_vite_hmr = self.resolved_is_local_env.get().copied().unwrap_or(false);
         let webhooks_path = self.root_dir.join("config/webhooks.yaml");
         match WebhooksConfig::load_from_file_or_default(&webhooks_path) {
@@ -1151,6 +1161,8 @@ fn is_missing_operational_table_message(raw_message: &str) -> bool {
         "webhook_deliveries",
         "agent_conversations",
         "agent_conversation_messages",
+        "entry_embeddings",
+        "ai_proposals",
     ];
     OPERATIONAL_TABLES.contains(&table)
 }
@@ -1368,6 +1380,12 @@ mod tests {
         ));
         assert!(is_missing_operational_table_message(
             "Table 'stoke.sessions' doesn't exist"
+        ));
+        assert!(is_missing_operational_table_message(
+            "no such table: entry_embeddings"
+        ));
+        assert!(is_missing_operational_table_message(
+            r#"ERROR: relation "public.ai_proposals" does not exist"#
         ));
 
         // Unrelated missing tables must NOT false-positive even if "cache" or "users" appears elsewhere.

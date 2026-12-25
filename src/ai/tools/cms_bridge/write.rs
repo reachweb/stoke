@@ -7,7 +7,7 @@ use std::future::Future;
 use chrono::{DateTime, Utc};
 use laravel::ai::{Approval, ToolCall, tool};
 use laravel::db;
-use laravel::model::create;
+use laravel::model::{create, update};
 use serde_json::{Value, json};
 use stoke_core::schema::{CoercionOptions, EntryStatus, FieldValue};
 use stoke_core::search::SearchIndex;
@@ -31,11 +31,10 @@ use crate::models::{AuditLog, EditorialReview, Revision, User};
 use crate::workflows::{broadcast_review_updated, cancel_active_schedule_for_entry};
 
 use super::invariants::{
-    collect_entry_backlinks, effective_site_handle, find_live_or_scheduled_impact, is_or_goes_live,
-    map_media_tool_error, map_store_tool_error, parse_entry_status, posix_path,
-    read_asset_meta_sync, require_unpublished_entry, resolve_existing_entry_for_upsert,
-    tool_conflict, tool_forbidden, tool_internal, tool_not_found, tool_unprocessable,
-    validate_safe_slug, validate_safe_snake_handle,
+    collect_entry_backlinks, find_live_or_scheduled_impact, is_or_goes_live, map_media_tool_error,
+    map_store_tool_error, parse_entry_status, posix_path, read_asset_meta_sync,
+    require_unpublished_entry, resolve_upsert_target, tool_conflict, tool_forbidden, tool_internal,
+    tool_not_found, tool_unprocessable, validate_safe_slug, validate_safe_snake_handle,
 };
 
 /// Maximum character length for asset metadata text fields (`alt`, `caption`, `credit`).
@@ -94,14 +93,25 @@ fn requires_entry_write_approval(
     }
 
     let graph = agent.state.content_store.load();
-    let effective_site = site
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(agent.session.active_site.as_str());
 
-    let existing =
-        resolve_existing_entry_for_upsert(&graph, col, effective_site, slug.trim(), id.as_deref());
+    // If an explicit ID belongs to another collection, let execute() fail fast with 403/422.
+    if let Some(eid) = id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && let Some(found) = graph.entry(eid)
+        && found.collection != col
+    {
+        return None;
+    }
+
+    let Ok((_effective_site, existing)) = resolve_upsert_target(
+        &graph,
+        &agent.session,
+        col,
+        slug,
+        site.as_deref(),
+        id.as_deref(),
+    ) else {
+        return None;
+    };
 
     // Fail fast in execute() with 403 when user lacks permission — never prompt for approval or
     // leak whether a hidden entry is published in a restricted collection.
@@ -218,19 +228,14 @@ pub async fn upsert_entry_draft(
         )));
     }
 
-    let existing_by_id = explicit_id.and_then(|eid| graph.entry(eid));
-    let effective_site = match site.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(requested) => effective_site_handle(&graph, &agent.session, Some(requested))?,
-        None => existing_by_id
-            .map(|e| e.site.clone())
-            .unwrap_or(effective_site_handle(&graph, &agent.session, None)?),
-    };
-
-    let existing = existing_by_id.or_else(|| {
-        graph.entries_by_id.values().find(|entry| {
-            entry.collection == col && entry.site == effective_site && entry.slug == slug_trimmed
-        })
-    });
+    let (effective_site, existing) = resolve_upsert_target(
+        &graph,
+        &agent.session,
+        col,
+        slug_trimmed,
+        site.as_deref(),
+        explicit_id,
+    )?;
 
     // Enforce exact CP Role RBAC before checking collection existence so restricted collections
     // fail closed with 403.
@@ -553,8 +558,26 @@ pub async fn upsert_entry_draft(
         // The file is already saved, so a database failure is reported as a warning. Returning an error
         // would tell the model the edit failed and skip the cache, Git, and broadcast work below.
         let recorded = db::transaction(async move |_tx| {
+            let is_noop_save = before_hash_tx.as_deref() == Some(etag_tx.as_str());
+
+            // Reuse any already-open `in_review` review for `(entry_id, site)` so repeated
+            // policy-downgraded writes never insert duplicate open reviews or overwrite the
+            // original pre-AI rollback baseline (`base_etag` / `base_revision_id`).
+            let existing_open_review = if policy_downgraded_to_draft {
+                EditorialReview::query()
+                    .filter(EditorialReview::entry_id.eq(entry_id_tx.as_str()))
+                    .filter(EditorialReview::site.eq(site_tx.as_str()))
+                    .filter(EditorialReview::status.eq("in_review"))
+                    .order_by(EditorialReview::id.desc())
+                    .first()
+                    .await?
+            } else {
+                None
+            };
+
             let mut base_revision_id: Option<i64> = None;
             if policy_downgraded_to_draft
+                && existing_open_review.is_none()
                 && let Some(ref pre_snapshot) = before_snapshot
             {
                 let pre_hash = blake3::hash(pre_snapshot.as_bytes()).to_hex().to_string();
@@ -582,36 +605,50 @@ pub async fn upsert_entry_draft(
                 }
             }
 
-            let revision_id = match yaml_snapshot {
-                Some(yaml_snapshot) => {
-                    let rev = create!(Revision {
-                        entry_id: entry_id_tx.clone(),
-                        collection: col_tx.clone(),
-                        site: site_tx.clone(),
-                        content_hash: blake3::hash(yaml_snapshot.as_bytes()).to_hex().to_string(),
-                        yaml_snapshot: yaml_snapshot,
-                        author_id: Some(user_id_tx),
-                        message: Some(note_tx.clone()),
-                    })
-                    .await?;
-                    Some(rev.id)
+            let revision_id = if is_noop_save {
+                None
+            } else {
+                match yaml_snapshot {
+                    Some(yaml_snapshot) => {
+                        let rev = create!(Revision {
+                            entry_id: entry_id_tx.clone(),
+                            collection: col_tx.clone(),
+                            site: site_tx.clone(),
+                            content_hash: blake3::hash(yaml_snapshot.as_bytes())
+                                .to_hex()
+                                .to_string(),
+                            yaml_snapshot: yaml_snapshot,
+                            author_id: Some(user_id_tx),
+                            message: Some(note_tx.clone()),
+                        })
+                        .await?;
+                        Some(rev.id)
+                    }
+                    None => None,
                 }
-                None => None,
             };
 
             let created_review_id = if policy_downgraded_to_draft {
-                let review = create!(EditorialReview {
-                    entry_id: entry_id_tx.clone(),
-                    collection: col_tx.clone(),
-                    site: site_tx.clone(),
-                    status: "in_review",
-                    author_id: Some(user_id_tx),
-                    notes: Some(note_tx),
-                    base_etag: before_hash_tx.clone(),
-                    base_revision_id: base_revision_id,
-                })
-                .await?;
-                Some(review.id)
+                if let Some(mut open_review) = existing_open_review {
+                    update!(open_review {
+                        notes: Some(note_tx),
+                    })
+                    .await?;
+                    Some(open_review.id)
+                } else {
+                    let review = create!(EditorialReview {
+                        entry_id: entry_id_tx.clone(),
+                        collection: col_tx.clone(),
+                        site: site_tx.clone(),
+                        status: "in_review",
+                        author_id: Some(user_id_tx),
+                        notes: Some(note_tx),
+                        base_etag: before_hash_tx.clone(),
+                        base_revision_id: base_revision_id,
+                    })
+                    .await?;
+                    Some(review.id)
+                }
             } else {
                 None
             };
@@ -853,7 +890,6 @@ pub async fn delete_entry(
             if let Some(rest) = ref_id.strip_prefix("navigation:") {
                 let nav_handle = rest.rsplit('/').next().unwrap_or("");
                 agent.session.can_view_navigation(nav_handle)
-                    || agent.session.has_any_content_view_access(&graph)
             } else {
                 graph
                     .entry(ref_id)
@@ -1117,59 +1153,63 @@ pub async fn update_asset_meta(
         patch = patch.with_focal_point([fp[0], fp[1]]);
     }
 
-    let updated = agent
-        .state
-        .media_service
-        .update_meta(&clean, patch)
-        .await
-        .map_err(map_media_tool_error)?;
-    agent.state.invalidate_media_metadata_cache(Some(&clean));
+    let agent = agent.clone();
+    run_to_completion(async move {
+        let updated = agent
+            .state
+            .media_service
+            .update_meta(&clean, patch)
+            .await
+            .map_err(map_media_tool_error)?;
+        agent.state.invalidate_media_metadata_cache(Some(&clean));
 
-    let actor_id_tx = agent.session.actor_id();
-    let path_tx = clean.clone();
-    let after_hash_tx = updated.content_hash.clone();
-    let summary_tx = json!({
-        "path": clean,
-        "alt": updated.alt,
-        "caption": updated.caption,
-        "credit": updated.credit,
-        "focal_point": updated.focal_point,
-    })
-    .to_string();
-
-    if let Err(err) = db::transaction(async move |_tx| {
-        let _ = create!(AuditLog {
-            actor_type: "ai_sdk",
-            actor_id: Some(actor_id_tx),
-            transport: Some("laravel_ai".to_owned()),
-            action: "ai.tool.update_asset_meta",
-            target_path: Some(path_tx),
-            outcome: "ok",
-            diff_summary: Some(summary_tx),
-            before_hash: None,
-            after_hash: after_hash_tx,
+        let actor_id_tx = agent.session.actor_id();
+        let path_tx = clean.clone();
+        let after_hash_tx = updated.content_hash.clone();
+        let summary_tx = json!({
+            "path": clean,
+            "alt": updated.alt,
+            "caption": updated.caption,
+            "credit": updated.credit,
+            "focal_point": updated.focal_point,
         })
-        .await?;
-        Ok::<_, laravel::Error>(())
+        .to_string();
+
+        if let Err(err) = db::transaction(async move |_tx| {
+            let _ = create!(AuditLog {
+                actor_type: "ai_sdk",
+                actor_id: Some(actor_id_tx),
+                transport: Some("laravel_ai".to_owned()),
+                action: "ai.tool.update_asset_meta",
+                target_path: Some(path_tx),
+                outcome: "ok",
+                diff_summary: Some(summary_tx),
+                before_hash: None,
+                after_hash: after_hash_tx,
+            })
+            .await?;
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        {
+            tracing::error!(
+                target: "stoke::ai::tools",
+                asset_path = %clean,
+                error = %err,
+                "failed to persist AuditLog after AI update_asset_meta"
+            );
+        }
+
+        Ok(json!({
+            "path": clean,
+            "alt": updated.alt,
+            "caption": updated.caption,
+            "credit": updated.credit,
+            "focal_point": updated.focal_point,
+            "etag": updated.content_hash,
+        }))
     })
     .await
-    {
-        tracing::error!(
-            target: "stoke::ai::tools",
-            asset_path = %clean,
-            error = %err,
-            "failed to persist AuditLog after AI update_asset_meta"
-        );
-    }
-
-    Ok(json!({
-        "path": clean,
-        "alt": updated.alt,
-        "caption": updated.caption,
-        "credit": updated.credit,
-        "focal_point": updated.focal_point,
-        "etag": updated.content_hash,
-    }))
 }
 
 /// Evaluates the live human-readable approval reason for a stored pending [`ToolCall`] using the

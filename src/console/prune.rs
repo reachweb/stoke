@@ -163,7 +163,7 @@ pub struct MaintenancePruneReport {
     pub webhook_deliveries: PruneTableSummary,
     /// Pruning summary for `audit_logs`.
     pub audit_logs: PruneTableSummary,
-    /// Pruning summary for AI `agent_conversations` (via `laravel::ai::prune_conversations`).
+    /// Pruning summary for AI `agent_conversations` (chunked, transactional, TOCTOU-safe).
     #[serde(default)]
     pub ai_conversations: PruneTableSummary,
 }
@@ -211,8 +211,31 @@ impl MaintenancePruneCommand {
         let as_json = self.json;
         let dry_run = self.dry_run;
         let chunk_size = self.chunk_size;
-        let lock = laravel::cache::lock(PRUNE_ISOLATION_LOCK_KEY, 30.minutes())?;
-        if let Some(code) = lock.get(|| execute_prune(self, console)).await? {
+        let lock = match laravel::cache::lock(PRUNE_ISOLATION_LOCK_KEY, 30.minutes()) {
+            Ok(lock) => lock,
+            Err(err) => {
+                return emit_prune_error(
+                    console,
+                    as_json,
+                    dry_run,
+                    chunk_size,
+                    &format!("Failed to initialize maintenance:prune lock: {err}"),
+                );
+            }
+        };
+        let lock_res = match lock.get(|| execute_prune(self, console)).await {
+            Ok(res) => res,
+            Err(err) => {
+                return emit_prune_error(
+                    console,
+                    as_json,
+                    dry_run,
+                    chunk_size,
+                    &format!("Failed while running maintenance:prune: {err}"),
+                );
+            }
+        };
+        if let Some(code) = lock_res {
             return Ok(code);
         }
 
@@ -266,47 +289,28 @@ async fn execute_prune(cmd: MaintenancePruneCommand, console: &mut Console) -> l
         }
     };
 
-    let conn = db::default_connection()?;
-
-    let draft_autosaves = if conn.schema().has_table("draft_autosaves").await? {
-        prune_draft_autosaves(autosaves_days, cmd.chunk_size, cmd.dry_run).await?
-    } else {
-        PruneTableSummary {
-            retention_days: autosaves_days,
-            table_present: false,
-            ..PruneTableSummary::default()
-        }
-    };
-
-    let webhook_deliveries = if conn.schema().has_table("webhook_deliveries").await? {
-        prune_webhook_deliveries(webhooks_days, cmd.chunk_size, cmd.dry_run).await?
-    } else {
-        PruneTableSummary {
-            retention_days: webhooks_days,
-            table_present: false,
-            ..PruneTableSummary::default()
-        }
-    };
-
-    let audit_logs = if conn.schema().has_table("audit_logs").await? {
-        prune_audit_logs(audit_days, cmd.chunk_size, cmd.dry_run).await?
-    } else {
-        PruneTableSummary {
-            retention_days: audit_days,
-            table_present: false,
-            ..PruneTableSummary::default()
-        }
-    };
-
-    let ai_conversations = if conn.schema().has_table("agent_conversations").await? {
-        prune_ai_conversations(ai_conversations_days, cmd.dry_run).await?
-    } else {
-        PruneTableSummary {
-            retention_days: ai_conversations_days,
-            table_present: false,
-            ..PruneTableSummary::default()
-        }
-    };
+    let (draft_autosaves, webhook_deliveries, audit_logs, ai_conversations) =
+        match run_prune_tables(
+            autosaves_days,
+            webhooks_days,
+            audit_days,
+            ai_conversations_days,
+            cmd.chunk_size,
+            cmd.dry_run,
+        )
+        .await
+        {
+            Ok(summaries) => summaries,
+            Err(err) => {
+                return emit_prune_error(
+                    console,
+                    cmd.json,
+                    cmd.dry_run,
+                    cmd.chunk_size,
+                    &format!("Database pruning failed: {err}"),
+                );
+            }
+        };
 
     let report = MaintenancePruneReport {
         ok: true,
@@ -341,6 +345,74 @@ async fn execute_prune(cmd: MaintenancePruneCommand, console: &mut Console) -> l
     }
 
     Ok(0)
+}
+
+async fn run_prune_tables(
+    autosaves_days: u64,
+    webhooks_days: u64,
+    audit_days: u64,
+    ai_conversations_days: u64,
+    chunk_size: u64,
+    dry_run: bool,
+) -> laravel::Result<(
+    PruneTableSummary,
+    PruneTableSummary,
+    PruneTableSummary,
+    PruneTableSummary,
+)> {
+    let conn = db::default_connection()?;
+
+    let draft_autosaves = if conn.schema().has_table("draft_autosaves").await? {
+        prune_draft_autosaves(autosaves_days, chunk_size, dry_run).await?
+    } else {
+        PruneTableSummary {
+            retention_days: autosaves_days,
+            table_present: false,
+            ..PruneTableSummary::default()
+        }
+    };
+
+    let webhook_deliveries = if conn.schema().has_table("webhook_deliveries").await? {
+        prune_webhook_deliveries(webhooks_days, chunk_size, dry_run).await?
+    } else {
+        PruneTableSummary {
+            retention_days: webhooks_days,
+            table_present: false,
+            ..PruneTableSummary::default()
+        }
+    };
+
+    let audit_logs = if conn.schema().has_table("audit_logs").await? {
+        prune_audit_logs(audit_days, chunk_size, dry_run).await?
+    } else {
+        PruneTableSummary {
+            retention_days: audit_days,
+            table_present: false,
+            ..PruneTableSummary::default()
+        }
+    };
+
+    let ai_conversations = if conn.schema().has_table("agent_conversations").await? {
+        let has_messages_table = conn
+            .schema()
+            .has_table("agent_conversation_messages")
+            .await?;
+        prune_ai_conversations(ai_conversations_days, chunk_size, dry_run, has_messages_table)
+            .await?
+    } else {
+        PruneTableSummary {
+            retention_days: ai_conversations_days,
+            table_present: false,
+            ..PruneTableSummary::default()
+        }
+    };
+
+    Ok((
+        draft_autosaves,
+        webhook_deliveries,
+        audit_logs,
+        ai_conversations,
+    ))
 }
 
 fn emit_prune_error(
@@ -548,9 +620,29 @@ async fn prune_audit_logs(
     })
 }
 
+/// Maximum conversation IDs bound in a single `IN (...)` clause so SQLite never approaches
+/// `SQLITE_MAX_VARIABLE_NUMBER` even when `--chunk-size` is set high.
+const MAX_AI_CONVERSATION_BATCH_SIZE: u64 = 500;
+
+/// Sentinel error returned inside a batch transaction when a conversation's `updated_at` was
+/// bumped concurrently between the batch SELECT and parent DELETE on SQLite, rolling back the
+/// child message deletions so the batch can be safely re-evaluated.
+#[derive(Debug)]
+struct ConversationResumedRace;
+
+impl std::fmt::Display for ConversationResumedRace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AI conversation updated concurrently during prune batch")
+    }
+}
+
+impl std::error::Error for ConversationResumedRace {}
+
 async fn prune_ai_conversations(
     retention_days: u64,
+    chunk_size: u64,
     dry_run: bool,
+    has_messages_table: bool,
 ) -> laravel::Result<PruneTableSummary> {
     if retention_days == 0 {
         return Ok(PruneTableSummary {
@@ -561,25 +653,114 @@ async fn prune_ai_conversations(
         });
     }
 
+    #[derive(db::FromRow)]
+    struct ConvIdRow {
+        id: String,
+    }
+
+    // Match exact 24h-day UTC subtraction across both dry-run and destructive passes.
     let clamped = i64::try_from(retention_days.min(36_500)).unwrap_or(36_500);
-    let rows = if dry_run {
-        // Match `laravel::ai::prune_conversations(clamped.days())` exact 24h-day UTC subtraction.
-        let now_utc = crate::compat::workflow::jiff_to_chrono(laravel::now().timestamp())?;
-        let cutoff = crate::compat::workflow::chrono_to_jiff(
-            now_utc - chrono::Duration::days(clamped),
-        )?;
-        db::table("agent_conversations")
+    let now_utc = crate::compat::workflow::jiff_to_chrono(laravel::now().timestamp())?;
+    let cutoff = crate::compat::workflow::chrono_to_jiff(
+        now_utc - chrono::Duration::days(clamped),
+    )?;
+
+    let batch_limit = chunk_size.clamp(1, MAX_AI_CONVERSATION_BATCH_SIZE);
+    let mut last_id: Option<String> = None;
+    let mut rows_pruned = 0u64;
+    let mut chunks = 0u64;
+
+    loop {
+        let mut query = db::table("agent_conversations")
+            .select(["id"])
             .filter(db::col("updated_at").lt(cutoff))
-            .count()
-            .await?
-    } else {
-        laravel::ai::prune_conversations(clamped.days()).await?
-    };
+            .order_by(db::col("id").asc())
+            .limit(batch_limit);
+        if let Some(ref cursor) = last_id {
+            query = query.filter(db::col("id").gt(cursor.as_str()));
+        }
+        let batch: Vec<ConvIdRow> = query.get().await?;
+        if batch.is_empty() {
+            break;
+        }
+        chunks += 1;
+        last_id = batch.last().map(|r| r.id.clone());
+        let candidate_ids: Vec<String> = batch.into_iter().map(|r| r.id).collect();
+
+        if dry_run {
+            rows_pruned += candidate_ids.len() as u64;
+            continue;
+        }
+
+        // Delete messages + parent conversations atomically per chunk inside `db::transaction`,
+        // re-asserting `updated_at < cutoff` with `lock_for_update()` (Postgres row lock; no-op
+        // on SQLite) and rolling back + retrying once if a SQLite race detects a resumed row.
+        for attempt in 0..2 {
+            let batch_ids = candidate_ids.clone();
+            let tx_result = db::transaction(async move |_tx| {
+                let still_expired: Vec<ConvIdRow> = db::table("agent_conversations")
+                    .select(["id"])
+                    .filter(db::col("id").is_in(batch_ids))
+                    .filter(db::col("updated_at").lt(cutoff))
+                    .lock_for_update()
+                    .get()
+                    .await?;
+                if still_expired.is_empty() {
+                    return Ok::<_, laravel::Error>(0u64);
+                }
+
+                let confirmed_ids: Vec<String> = still_expired.into_iter().map(|r| r.id).collect();
+                if has_messages_table {
+                    db::table("agent_conversation_messages")
+                        .filter(db::col("conversation_id").is_in(confirmed_ids.clone()))
+                        .delete()
+                        .await?;
+                }
+
+                let deleted = db::table("agent_conversations")
+                    .filter(db::col("id").is_in(confirmed_ids.clone()))
+                    .filter(db::col("updated_at").lt(cutoff))
+                    .delete()
+                    .await?;
+
+                // If fewer parent rows were deleted than expected, verify none of those IDs were
+                // resumed concurrently (still present with `updated_at >= cutoff`). If one was
+                // resumed, abort this transaction so its messages are rolled back intact!
+                if deleted < confirmed_ids.len() as u64 {
+                    let resumed = db::table("agent_conversations")
+                        .filter(db::col("id").is_in(confirmed_ids))
+                        .count()
+                        .await?;
+                    if resumed > 0 {
+                        return Err(laravel::Error::from(ConversationResumedRace));
+                    }
+                }
+
+                Ok::<_, laravel::Error>(deleted)
+            })
+            .await;
+
+            match tx_result {
+                Ok(deleted) => {
+                    rows_pruned += deleted;
+                    break;
+                }
+                Err(err) if err.is::<ConversationResumedRace>() && attempt == 0 => {
+                    continue;
+                }
+                Err(err) if err.is::<ConversationResumedRace>() => {
+                    // Still actively being resumed on retry; skip safely without deleting it.
+                    break;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
 
     Ok(PruneTableSummary {
         retention_days,
-        rows,
-        chunks: u64::from(rows > 0),
+        rows: rows_pruned,
+        chunks,
         table_present: true,
     })
 }
@@ -661,5 +842,127 @@ mod tests {
             serde_json::from_str(ok.output()).expect("valid json after lock release");
         assert!(ok_report.ok);
         assert!(ok_report.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn prune_ai_conversations_chunks_transactionally_and_preserves_fresh_conversations() {
+        let dir = TempDir::new().expect("temp dir");
+        let app = crate::app::configure_with_root(dir.path())
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_envs([
+                ("APP_ENV", "testing"),
+                (
+                    "APP_KEY",
+                    "base64:dGVzdC1zdG9rZS1wcnVuZS1jb252LWtleS0zMmJ5dGU=",
+                ),
+                ("DB_CONNECTION", "sqlite"),
+                ("DATABASE_URL", "sqlite::memory:"),
+            ])
+            .create();
+        app.command("migrate --force").await.assert_successful();
+
+        app.scope(async || {
+            let now_utc = crate::compat::workflow::jiff_to_chrono(laravel::now().timestamp())
+                .expect("now utc");
+            let old_ts =
+                crate::compat::workflow::chrono_to_jiff(now_utc - chrono::Duration::days(45))
+                    .expect("old ts");
+            let fresh_ts =
+                crate::compat::workflow::chrono_to_jiff(now_utc - chrono::Duration::days(2))
+                    .expect("fresh ts");
+
+            // Insert 5 expired conversations (each with 2 messages) + 2 fresh conversations (each with 1 message).
+            for i in 0..5 {
+                let id = format!("conv-expired-{i:02}");
+                db::table("agent_conversations")
+                    .insert(db::values! {
+                        id: id.as_str(),
+                        participant_type: "users",
+                        participant_id: "1",
+                        title: "Old chat",
+                        created_at: old_ts,
+                        updated_at: old_ts,
+                    })
+                    .await
+                    .expect("insert expired conversation");
+                for m in 0..2 {
+                    db::table("agent_conversation_messages")
+                        .insert(db::values! {
+                            conversation_id: id.as_str(),
+                            agent: "StokeEditorialAgent",
+                            role: "user",
+                            status: "completed",
+                            content: format!("old msg {m}"),
+                            payload: "{}",
+                            created_at: old_ts,
+                        })
+                        .await
+                        .expect("insert expired msg");
+                }
+            }
+            for i in 0..2 {
+                let id = format!("conv-fresh-{i:02}");
+                db::table("agent_conversations")
+                    .insert(db::values! {
+                        id: id.as_str(),
+                        participant_type: "users",
+                        participant_id: "1",
+                        title: "Recent chat",
+                        created_at: fresh_ts,
+                        updated_at: fresh_ts,
+                    })
+                    .await
+                    .expect("insert fresh conversation");
+                db::table("agent_conversation_messages")
+                    .insert(db::values! {
+                        conversation_id: id.as_str(),
+                        agent: "StokeEditorialAgent",
+                        role: "user",
+                        status: "completed",
+                        content: "fresh msg",
+                        payload: "{}",
+                        created_at: fresh_ts,
+                    })
+                    .await
+                    .expect("insert fresh msg");
+            }
+        })
+        .await;
+
+        // Dry-run with `--chunk-size 2` reports 5 eligible rows across 3 chunks without deleting.
+        let dry = app
+            .command("maintenance:prune --ai-conversations-days 30 --chunk-size 2 --dry-run --json")
+            .await;
+        dry.assert_successful();
+        let dry_report: MaintenancePruneReport =
+            serde_json::from_str(dry.output()).expect("dry run json");
+        assert!(dry_report.ok);
+        assert_eq!(dry_report.ai_conversations.rows, 5);
+        assert_eq!(dry_report.ai_conversations.chunks, 3);
+
+        // Real run deletes all 5 expired conversations & their 10 messages, preserving the 2 fresh ones.
+        let run = app
+            .command("maintenance:prune --ai-conversations-days 30 --chunk-size 2 --json")
+            .await;
+        run.assert_successful();
+        let report: MaintenancePruneReport =
+            serde_json::from_str(run.output()).expect("real prune json");
+        assert!(report.ok);
+        assert_eq!(report.ai_conversations.rows, 5);
+        assert_eq!(report.ai_conversations.chunks, 3);
+
+        app.scope(async || {
+            let remaining_convs = db::table("agent_conversations")
+                .count()
+                .await
+                .expect("count convs");
+            let remaining_msgs = db::table("agent_conversation_messages")
+                .count()
+                .await
+                .expect("count msgs");
+            assert_eq!(remaining_convs, 2);
+            assert_eq!(remaining_msgs, 2);
+        })
+        .await;
     }
 }

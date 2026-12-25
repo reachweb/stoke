@@ -6,6 +6,7 @@ use std::fmt;
 use laravel::ai::Model;
 use laravel::config::ai::{Ai, ProviderConfig};
 use laravel::config::{Config, Env};
+use laravel::context::Context;
 use laravel::http::{IntoResponse, Response, StatusCode};
 use laravel::time::ToSpan;
 use serde::{Deserialize, Serialize};
@@ -154,40 +155,183 @@ impl IntoResponse for AiUnavailable {
     }
 }
 
+/// Clean env-only [`Ai`] baseline captured during [`StokeCoreProvider::config`] before any
+/// `config/stoke.yaml` overrides (`ai.provider`, `ai.fallback_providers` -> `"stoke-default"`,
+/// capability routing, or `embeddings_cache`) are applied.
+///
+/// Storing the unmodified env baseline alongside the 5 explicit capability env-var flags lets
+/// [`build_ai_config_for_workspace`] re-derive clean per-workspace or live-reloaded [`Ai`]
+/// routing without leaking host `"stoke-default"` failover chains or dropping `images`/`audio`/
+/// `transcription` routing when those defaults differ from `base.default`.
+#[derive(Debug, Clone)]
+pub struct AiEnvBaseline {
+    /// Clean `Ai::from_env(env)` before any `StokeConfig` overlay.
+    pub ai: Ai,
+    /// Whether `AI_EMBEDDINGS_PROVIDER` was explicitly set (non-empty) in env.
+    pub explicit_embeddings_provider: bool,
+    /// Whether `AI_CLASSIFICATION_PROVIDER` was explicitly set (non-empty) in env.
+    pub explicit_classification_provider: bool,
+    /// Whether `AI_IMAGES_PROVIDER` was explicitly set (non-empty) in env.
+    pub explicit_images_provider: bool,
+    /// Whether `AI_AUDIO_PROVIDER` was explicitly set (non-empty) in env.
+    pub explicit_audio_provider: bool,
+    /// Whether `AI_TRANSCRIPTION_PROVIDER` was explicitly set (non-empty) in env.
+    pub explicit_transcription_provider: bool,
+}
+
+fn is_env_explicitly_set(env: &Env, key: &str) -> bool {
+    env.get::<String>(key)
+        .is_some_and(|val| !val.trim().is_empty())
+}
+
+impl AiEnvBaseline {
+    /// Captures the clean env-only [`Ai`] configuration and explicit capability env-var flags.
+    #[must_use]
+    pub fn from_env(env: &Env) -> Self {
+        Self {
+            ai: Ai::from_env(env),
+            explicit_embeddings_provider: is_env_explicitly_set(env, "AI_EMBEDDINGS_PROVIDER"),
+            explicit_classification_provider: is_env_explicitly_set(
+                env,
+                "AI_CLASSIFICATION_PROVIDER",
+            ),
+            explicit_images_provider: is_env_explicitly_set(env, "AI_IMAGES_PROVIDER"),
+            explicit_audio_provider: is_env_explicitly_set(env, "AI_AUDIO_PROVIDER"),
+            explicit_transcription_provider: is_env_explicitly_set(
+                env,
+                "AI_TRANSCRIPTION_PROVIDER",
+            ),
+        }
+    }
+
+    /// Returns `true` when `env_key` was NOT explicitly set in environment, allowing
+    /// `stoke_config.ai.provider` to route that capability when supported.
+    #[must_use]
+    pub fn capability_uses_default(&self, env_key: &str) -> bool {
+        match env_key {
+            "AI_EMBEDDINGS_PROVIDER" => !self.explicit_embeddings_provider,
+            "AI_CLASSIFICATION_PROVIDER" => !self.explicit_classification_provider,
+            "AI_IMAGES_PROVIDER" => !self.explicit_images_provider,
+            "AI_AUDIO_PROVIDER" => !self.explicit_audio_provider,
+            "AI_TRANSCRIPTION_PROVIDER" => !self.explicit_transcription_provider,
+            _ => true,
+        }
+    }
+}
+
+/// Returns the booted application's [`AiEnvBaseline`] when running inside an active
+/// [`laravel::context::Context`] whose `StokeCoreProvider::config` registered it.
+#[must_use]
+pub fn current_ai_env_baseline() -> Option<AiEnvBaseline> {
+    Context::current()?;
+    let cfg = laravel::config();
+    cfg.get::<AiEnvBaseline>().cloned()
+}
+
 /// Wires `laravel::config::ai::Ai::from_env(env)` together with Stoke's `config/stoke.yaml` /
 /// `STOKE_AI_*` settings (primary provider override, automatic `ProviderConfig::failover(...)`
-/// under `"stoke-default"`, and `embeddings_cache`), never logging or serializing API keys.
+/// under `"stoke-default"`, and `embeddings_cache`), storing the clean [`AiEnvBaseline`] on
+/// `config` (and returning it for container registration) while never logging or serializing API keys.
 pub(crate) fn configure_laravel_ai_from_stoke(
     config: &mut Config,
     env: &Env,
     stoke_config: &StokeConfig,
-) -> Result<(), String> {
-    let mut ai = Ai::from_env(env);
-    apply_stoke_ai_overrides(&mut ai, stoke_config, |key| {
-        env.get::<String>(key)
-            .map(|val| val.trim().is_empty())
-            .unwrap_or(true)
-    })?;
+) -> Result<AiEnvBaseline, String> {
+    let baseline = AiEnvBaseline::from_env(env);
+    let ai = build_ai_config_from_baseline(&baseline, stoke_config)?;
+    config.set(baseline.clone());
     config.set(ai);
-    Ok(())
+    Ok(baseline)
+}
+
+/// Derives an [`Ai`] provider configuration directly from a clean [`AiEnvBaseline`] and
+/// `stoke_config.ai` without leaking any prior workspace's `"stoke-default"` failover chain.
+pub fn build_ai_config_from_baseline(
+    baseline: &AiEnvBaseline,
+    stoke_config: &StokeConfig,
+) -> Result<Ai, String> {
+    let mut ai = baseline.ai.clone();
+    apply_stoke_ai_overrides(&mut ai, stoke_config, |key| {
+        baseline.capability_uses_default(key)
+    })?;
+    Ok(ai)
 }
 
 /// Derives an [`Ai`] provider configuration for an explicitly loaded workspace (`--path <DIR>`)
-/// by overlaying `stoke_config.ai` (primary provider, fallback chain, capability routing, and
-/// embeddings cache) onto a clone of the process's env-loaded `base` [`Ai`] config without
-/// touching global process state or exposing secrets.
+/// or live-reloaded `config/stoke.yaml` by overlaying `stoke_config.ai` (primary provider,
+/// fallback chain, capability routing, and embeddings cache) onto the clean env-only
+/// [`AiEnvBaseline`] (when available inside [`Context::current()`]) — or onto a safely sanitized
+/// clone of `base` with `"stoke-default"` stripped in standalone unit tests — without touching
+/// global process state or exposing secrets.
 pub fn build_ai_config_for_workspace(
     base: &Ai,
     stoke_config: &StokeConfig,
 ) -> Result<Ai, String> {
+    if let Some(baseline) = current_ai_env_baseline() {
+        return build_ai_config_from_baseline(&baseline, stoke_config);
+    }
+
+    let env_defaults = Ai::from_env(&Env::default());
     let mut ai = base.clone();
-    let base_default = base.default.clone();
+
+    // Strip any host-injected `"stoke-default"` failover entry so a `--path` workspace with no
+    // fallback chain never inherits the host workspace's failover provider.
+    let stripped_primary = match ai.providers.remove(INTERNAL_AI_FAILOVER_PROVIDER_NAME) {
+        Some(ProviderConfig::Failover(failover)) => failover
+            .providers
+            .into_iter()
+            .find(|name| {
+                ai.providers
+                    .get(name)
+                    .is_some_and(|cfg| !matches!(cfg, ProviderConfig::Failover(_)))
+            })
+            .unwrap_or_else(|| env_defaults.default.clone()),
+        _ => env_defaults.default.clone(),
+    };
+    if ai.default == INTERNAL_AI_FAILOVER_PROVIDER_NAME {
+        ai.default = stripped_primary;
+    }
+    if ai.default_embeddings == INTERNAL_AI_FAILOVER_PROVIDER_NAME {
+        ai.default_embeddings = env_defaults.default_embeddings.clone();
+    }
+    if ai.default_classification == INTERNAL_AI_FAILOVER_PROVIDER_NAME {
+        ai.default_classification = env_defaults.default_classification.clone();
+    }
+    if ai.default_images == INTERNAL_AI_FAILOVER_PROVIDER_NAME {
+        ai.default_images = env_defaults.default_images.clone();
+    }
+    if ai.default_audio == INTERNAL_AI_FAILOVER_PROVIDER_NAME {
+        ai.default_audio = env_defaults.default_audio.clone();
+    }
+    if ai.default_transcription == INTERNAL_AI_FAILOVER_PROVIDER_NAME {
+        ai.default_transcription = env_defaults.default_transcription.clone();
+    }
+
+    let clean_default = ai.default.clone();
+    let orig_embeddings = ai.default_embeddings.clone();
+    let orig_classification = ai.default_classification.clone();
+    let orig_images = ai.default_images.clone();
+    let orig_audio = ai.default_audio.clone();
+    let orig_transcription = ai.default_transcription.clone();
+
     apply_stoke_ai_overrides(&mut ai, stoke_config, |key| match key {
-        "AI_EMBEDDINGS_PROVIDER" => base.default_embeddings == base_default,
-        "AI_CLASSIFICATION_PROVIDER" => base.default_classification == base_default,
-        "AI_IMAGES_PROVIDER" => base.default_images == base_default,
-        "AI_AUDIO_PROVIDER" => base.default_audio == base_default,
-        "AI_TRANSCRIPTION_PROVIDER" => base.default_transcription == base_default,
+        "AI_EMBEDDINGS_PROVIDER" => {
+            orig_embeddings == env_defaults.default_embeddings || orig_embeddings == clean_default
+        }
+        "AI_CLASSIFICATION_PROVIDER" => {
+            orig_classification == env_defaults.default_classification
+                || orig_classification == clean_default
+        }
+        "AI_IMAGES_PROVIDER" => {
+            orig_images == env_defaults.default_images || orig_images == clean_default
+        }
+        "AI_AUDIO_PROVIDER" => {
+            orig_audio == env_defaults.default_audio || orig_audio == clean_default
+        }
+        "AI_TRANSCRIPTION_PROVIDER" => {
+            orig_transcription == env_defaults.default_transcription
+                || orig_transcription == clean_default
+        }
         _ => true,
     })?;
     Ok(ai)
@@ -671,5 +815,95 @@ mod tests {
         let mut cfg = Config::default();
         let err = configure_laravel_ai_from_stoke(&mut cfg, &env, &stoke_cfg).unwrap_err();
         assert!(err.contains("unknown primary provider 'nonexistent'"));
+    }
+
+    #[test]
+    fn build_ai_config_for_workspace_strips_host_failover_and_routes_media_capabilities() {
+        let env = Env::from_iter([
+            ("ANTHROPIC_API_KEY", "sk-ant-test"),
+            ("OPENAI_API_KEY", "sk-openai-test"),
+            ("GEMINI_API_KEY", "AIzaTestGeminiKey1234567890"),
+        ]);
+
+        // Host configures `anthropic` primary with `openai` fallback -> `"stoke-default"`.
+        let mut host_stoke = StokeConfig::default();
+        host_stoke.ai.enabled = true;
+        host_stoke.ai.provider = Some("anthropic".to_owned());
+        host_stoke.ai.fallback_providers = vec!["openai".to_owned()];
+
+        let mut cfg = Config::default();
+        let baseline =
+            configure_laravel_ai_from_stoke(&mut cfg, &env, &host_stoke).expect("host config");
+        let host_ai = cfg.section::<Ai>();
+        assert_eq!(host_ai.default, INTERNAL_AI_FAILOVER_PROVIDER_NAME);
+
+        // 1. Standalone fallback: target workspace with NO fallback chain must NOT inherit `"stoke-default"`.
+        let mut target_no_fallback = StokeConfig::default();
+        target_no_fallback.ai.enabled = true;
+        target_no_fallback.ai.provider = None;
+        target_no_fallback.ai.fallback_providers.clear();
+
+        let derived_standalone =
+            build_ai_config_for_workspace(host_ai, &target_no_fallback).expect("standalone derive");
+        assert_ne!(derived_standalone.default, INTERNAL_AI_FAILOVER_PROVIDER_NAME);
+        assert!(derived_standalone.provider(INTERNAL_AI_FAILOVER_PROVIDER_NAME).is_none());
+
+        // 2. Baseline-driven derivation with `provider: openai` routes `images`, `audio`,
+        //    `transcription`, and `embeddings` to `openai` even when the framework env defaults
+        //    differed from `base.default` (e.g. `default_audio = eleven` vs `default = anthropic`).
+        let mut openai_stoke = StokeConfig::default();
+        openai_stoke.ai.enabled = true;
+        openai_stoke.ai.provider = Some("openai".to_owned());
+
+        let derived_openai =
+            build_ai_config_from_baseline(&baseline, &openai_stoke).expect("openai baseline derive");
+        assert_eq!(derived_openai.default, "openai");
+        assert_eq!(derived_openai.default_embeddings, "openai");
+        assert_eq!(derived_openai.default_images, "openai");
+        assert_eq!(derived_openai.default_audio, "openai");
+        assert_eq!(derived_openai.default_transcription, "openai");
+        assert!(derived_openai.provider(INTERNAL_AI_FAILOVER_PROVIDER_NAME).is_none());
+
+        // Also works in standalone fallback when given the host's mutated `"stoke-default"` `Ai`.
+        let derived_openai_standalone =
+            build_ai_config_for_workspace(host_ai, &openai_stoke).expect("openai standalone");
+        assert_eq!(derived_openai_standalone.default, "openai");
+        assert_eq!(derived_openai_standalone.default_audio, "openai");
+        assert_eq!(derived_openai_standalone.default_images, "openai");
+        assert_eq!(derived_openai_standalone.default_transcription, "openai");
+        assert!(
+            derived_openai_standalone
+                .provider(INTERNAL_AI_FAILOVER_PROVIDER_NAME)
+                .is_none()
+        );
+
+        // 3. Explicit `AI_AUDIO_PROVIDER=eleven` and `AI_IMAGES_PROVIDER=gemini` env vars are
+        //    preserved even when `stoke_config.ai.provider = openai`.
+        let env_explicit = Env::from_iter([
+            ("OPENAI_API_KEY", "sk-openai-test"),
+            ("GEMINI_API_KEY", "AIzaTestGeminiKey1234567890"),
+            ("ELEVENLABS_API_KEY", "sk_eleven_test_1234567890"),
+            ("AI_AUDIO_PROVIDER", "eleven"),
+            ("AI_IMAGES_PROVIDER", "gemini"),
+        ]);
+        let baseline_explicit = AiEnvBaseline::from_env(&env_explicit);
+        assert!(baseline_explicit.explicit_audio_provider);
+        assert!(baseline_explicit.explicit_images_provider);
+        assert!(!baseline_explicit.explicit_embeddings_provider);
+        assert!(!baseline_explicit.explicit_transcription_provider);
+
+        let derived_explicit = build_ai_config_from_baseline(&baseline_explicit, &openai_stoke)
+            .expect("explicit env vars preserved");
+        assert_eq!(derived_explicit.default, "openai");
+        assert_eq!(derived_explicit.default_embeddings, "openai");
+        assert_eq!(derived_explicit.default_transcription, "openai");
+        assert_eq!(
+            derived_explicit.default_audio, "eleven",
+            "explicit AI_AUDIO_PROVIDER=eleven must not be overridden by stoke_config.ai.provider"
+        );
+        assert_eq!(
+            derived_explicit.default_images, "gemini",
+            "explicit AI_IMAGES_PROVIDER=gemini must not be overridden by stoke_config.ai.provider"
+        );
     }
 }

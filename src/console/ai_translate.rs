@@ -20,9 +20,11 @@ use stoke_core::models::Entry;
 use crate::ai::AiServiceError;
 use crate::ai::agents::translate_entry_with_validation;
 use crate::compat::ai::{AiCapability, build_ai_config_for_workspace, ensure_ai_capability};
+use crate::console::workspace_db::{self, ScopedDatabaseConnection};
 use crate::console::{load_cli_workspace_state, normalized_lock_id};
 use crate::http::handlers::cp::sites::walk_to_root_origin;
 use crate::state::AppState;
+use crate::workflows::ai_translate::persist_translated_draft_with_broadcast;
 use crate::workflows::persist_translated_draft;
 
 /// Per-entry translation outcome emitted by `stoke ai:translate --json`.
@@ -129,7 +131,10 @@ impl AiTranslateCommand {
         );
 
         let lock = laravel::cache::lock(&lock_key, 15.minutes())?;
-        if let Some(code) = lock.get(|| execute_ai_translate(self, console)).await? {
+        if let Some(code) = lock
+            .get(|| Box::pin(execute_ai_translate(self, console)))
+            .await?
+        {
             return Ok(code);
         }
 
@@ -308,6 +313,66 @@ async fn execute_ai_translate(
 
     drop(graph);
 
+    // Isolate SQL persistence for external `--path` workspaces so writes never pollute the host
+    // workspace's database or trigger host Reverb broadcasts, and fail cleanly BEFORE calling
+    // the LLM or writing any flat files if the external DB is missing or unmigrated.
+    let same_workspace = workspace_db::is_same_workspace(state.root()).await;
+    let external_conn_guard: Option<ScopedDatabaseConnection> = if !cmd.dry_run && !same_workspace {
+        let Some(conn_cfg) = workspace_db::build_external_workspace_db_config(state.root()) else {
+            return emit_translate_error(
+                console,
+                cmd.json,
+                &cmd.collection,
+                &target_site,
+                cmd.dry_run,
+                &format!(
+                    "No existing operational database found for external workspace '{}'; run `stoke migrate --force` in that workspace first.",
+                    state.root().display()
+                ),
+                1,
+            );
+        };
+        let conn_name =
+            workspace_db::external_workspace_connection_name("stoke_ai_translate", state.root());
+        let guard = ScopedDatabaseConnection::register(conn_name, conn_cfg);
+        let conn = match laravel::db::manager().connection(guard.name()) {
+            Ok(c) => c,
+            Err(err) => {
+                return emit_translate_error(
+                    console,
+                    cmd.json,
+                    &cmd.collection,
+                    &target_site,
+                    cmd.dry_run,
+                    &format!(
+                        "Failed to open operational database for external workspace '{}': {err}",
+                        state.root().display()
+                    ),
+                    1,
+                );
+            }
+        };
+        if !workspace_db::has_all_tables(&conn, &["editorial_reviews", "revisions", "audit_logs"])
+            .await
+        {
+            return emit_translate_error(
+                console,
+                cmd.json,
+                &cmd.collection,
+                &target_site,
+                cmd.dry_run,
+                &format!(
+                    "Operational database for external workspace '{}' is missing required tables (editorial_reviews, revisions, audit_logs); run `stoke migrate --force` in that workspace first.",
+                    state.root().display()
+                ),
+                1,
+            );
+        }
+        Some(guard)
+    } else {
+        None
+    };
+
     let mut items = Vec::with_capacity(targets.len());
     let mut translated_count = 0usize;
     let mut failed_count = 0usize;
@@ -340,15 +405,31 @@ async fn execute_ai_translate(
                         error: None,
                     });
                 } else {
-                    match persist_translated_draft(
-                        &state,
-                        &validated,
-                        None,
-                        Some("Stoke CLI".to_owned()),
-                        cmd.overwrite,
-                    )
-                    .await
-                    {
+                    let persist_res = if let Some(ref guard) = external_conn_guard {
+                        laravel::db::manager()
+                            .using_connection(
+                                guard.name(),
+                                Box::pin(persist_translated_draft_with_broadcast(
+                                    &state,
+                                    &validated,
+                                    None,
+                                    Some("Stoke CLI".to_owned()),
+                                    cmd.overwrite,
+                                    false,
+                                )),
+                            )
+                            .await
+                    } else {
+                        Box::pin(persist_translated_draft(
+                            &state,
+                            &validated,
+                            None,
+                            Some("Stoke CLI".to_owned()),
+                            cmd.overwrite,
+                        ))
+                        .await
+                    };
+                    match persist_res {
                         Ok(outcome) => {
                             translated_count += 1;
                             items.push(AiTranslateCliItem {
@@ -434,7 +515,7 @@ fn failed_cli_item(
         written: false,
         attempts: 0,
         translator_notes: None,
-        error: Some(err.to_string()),
+        error: Some(crate::services::ai_audit::redact_secrets(&err.to_string())),
     }
 }
 
@@ -447,6 +528,7 @@ fn emit_translate_error(
     message: &str,
     code: u8,
 ) -> laravel::Result<u8> {
+    let safe_message = crate::services::ai_audit::redact_secrets(message);
     if as_json {
         let report = AiTranslateCliReport {
             ok: false,
@@ -455,7 +537,7 @@ fn emit_translate_error(
             dry_run,
             translated: 0,
             failed: 0,
-            error: Some(message.to_owned()),
+            error: Some(safe_message),
             items: Vec::new(),
         };
         let payload = serde_json::to_string_pretty(&report).map_err(|err| {
@@ -463,7 +545,7 @@ fn emit_translate_error(
         })?;
         console.line(payload);
     } else {
-        console.error(message);
+        console.error(safe_message);
     }
     Ok(code)
 }

@@ -176,7 +176,7 @@ When upgrading `laravel-rust` across a minor bump (`0.5.x -> 0.6`):
    - **Database & models:** `laravel::db::migrations!(fn ... = ...)`, `Transaction::driver()`, `Connection`, `SqliteOptions`, `#[derive(laravel::Newtype)]`, `#[model]` auto-derives, lost-connection retry rules on non-transactional writes, and `refresh_database()` in-memory SQLite behavior.
    - **Auth, rate limits & validation:** `Authenticatable`, `UserProvider`, `RequestGuard::user(&mut Request)`, stateless `Auth::validate`, `request.ip_network()`, `Authenticate::via`, `#[laravel::input]`, `Valid<T>`, and `InvalidInput`.
    - **Queue, localization, AI & broadcast:** `Option<JobId>` unique-dispatch results, `laravel::lang` (`get!`, `choice!`, `set_locale`, `lang:publish`), `laravel::ai` zero-config boot & fakes, `#[laravel::console::command]` stream separation (`stdout` vs `stderr`), and `#[event(broadcast(..., immediately))]`.
-6. **Run the verification gate:**
+7. **Run the verification gate:**
    ```bash
    cargo test --test framework_smoke --test migrations_test --test security_suite --test channels_auth --test public_delivery --test skills_consistency
    cargo clippy --workspace --all-targets -- -D warnings

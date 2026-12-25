@@ -24,7 +24,10 @@ use stoke_core::validation::{
 };
 
 pub use crate::ai::sanitize_slug as sanitize_translated_slug;
-use crate::ai::{AiServiceError, ensure_daily_budget_available, merge_usage, sanitize_slug};
+use crate::ai::{
+    AiServiceError, apply_workspace_text_provider, ensure_daily_budget_available, merge_usage,
+    sanitize_slug,
+};
 use crate::compat::ai::{
     AiCapability, StokeTokenBudgetMiddleware, ensure_ai_capability, model_tier_to_laravel,
 };
@@ -330,15 +333,30 @@ pub fn extract_localizable_source(
                 existing_id: Some(existing.id.clone()),
             });
         }
-        if draft_only_policy
-            && matches!(existing.status, EntryStatus::Published | EntryStatus::Scheduled)
-        {
+        // Never overwrite Published or Scheduled localizations with an AI translation draft
+        // (even when `draft_only_policy == false`), because AI translations always write Draft /
+        // InReview status and would silently unpublish live or scheduled content.
+        if matches!(existing.status, EntryStatus::Published | EntryStatus::Scheduled) {
+            let (code, message) = if draft_only_policy {
+                (
+                    "draft_only_protected",
+                    format!(
+                        "Cannot overwrite {} localization '{}' in site '{}' while ai.draft_only_policy is enabled.",
+                        existing.status, existing.id, trimmed_target
+                    ),
+                )
+            } else {
+                (
+                    "live_localization_protected",
+                    format!(
+                        "Cannot overwrite {} localization '{}' in site '{}' with an AI translation draft.",
+                        existing.status, existing.id, trimmed_target
+                    ),
+                )
+            };
             return Err(AiServiceError::Conflict {
-                code: "draft_only_protected",
-                message: format!(
-                    "Cannot overwrite {} localization '{}' in site '{}' while ai.draft_only_policy is enabled.",
-                    existing.status, existing.id, trimmed_target
-                ),
+                code,
+                message,
                 existing_id: Some(existing.id.clone()),
             });
         }
@@ -492,11 +510,12 @@ pub async fn translate_entry_with_validation(
 
     for attempt_idx in 0..=MAX_TRANSLATION_REPAIR_RETRIES {
         let attempts = attempt_idx + 1;
-        let response = agent
-            .clone()
-            .prompt(current_prompt.clone())
-            .await
-            .map_err(|err| AiServiceError::Provider(err.to_string()))?;
+        let pending = apply_workspace_text_provider(
+            agent.clone().prompt(current_prompt.clone()),
+            &live_config.ai,
+            ai_config,
+        );
+        let response = pending.await.map_err(AiServiceError::provider)?;
 
         if response.stopped_by == StoppedBy::Middleware {
             return Err(AiServiceError::BudgetExhausted);
@@ -675,7 +694,32 @@ pub fn apply_translated_patch_to_entry_input(
         data.insert("title".to_owned(), FieldValue::String(title.to_owned()));
     }
 
-    let body_markdown = if source.body_markdown.is_some() {
+    let body_markdown = if source
+        .body_markdown
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        if patch
+            .body_markdown
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            diagnostics.push(ValidationDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                category: DiagnosticCategory::Validation,
+                file: String::new(),
+                field_path: Some("body_markdown".to_owned()),
+                rule: "required".to_owned(),
+                expected: "Non-empty translated Markdown body".to_owned(),
+                actual: truncate_actual(patch.body_markdown.as_deref().unwrap_or("<null>")),
+                message: "Source entry has a non-empty Markdown body; `body_markdown` must be translated and non-empty.".to_owned(),
+                fix_hint: "Translate the source entry's `body_markdown` into the target locale instead of returning null or empty text.".to_owned(),
+            });
+            None
+        } else {
+            patch.body_markdown.clone()
+        }
+    } else if source.body_markdown.is_some() {
         patch.body_markdown.clone()
     } else {
         None
@@ -762,6 +806,48 @@ fn build_repair_prompt(
     ))
 }
 
+/// Maximum length for generated/disambiguated translated slugs (matching `sanitize_slug`).
+pub(crate) const MAX_TRANSLATED_SLUG_LEN: usize = 160;
+
+/// Joins an ASCII slug `base` and `suffix` with `-`, truncating `base` cleanly so the combined
+/// slug never exceeds [`MAX_TRANSLATED_SLUG_LEN`] chars or contains trailing/double hyphens.
+pub(crate) fn bounded_slug_with_suffix(base: &str, suffix: &str) -> String {
+    let suffix_clean = suffix.trim_matches('-');
+    if suffix_clean.is_empty() {
+        let trimmed = base.trim_matches('-');
+        return if trimmed.is_empty() {
+            "entry".to_owned()
+        } else if trimmed.len() <= MAX_TRANSLATED_SLUG_LEN {
+            trimmed.to_owned()
+        } else {
+            trimmed[..MAX_TRANSLATED_SLUG_LEN]
+                .trim_end_matches('-')
+                .to_owned()
+        };
+    }
+
+    let max_prefix = MAX_TRANSLATED_SLUG_LEN.saturating_sub(suffix_clean.len() + 1);
+    let truncated_base = if base.len() > max_prefix {
+        base[..max_prefix].trim_end_matches('-')
+    } else {
+        base.trim_end_matches('-')
+    };
+    let prefix = if truncated_base.is_empty() {
+        "entry"
+    } else {
+        truncated_base
+    };
+
+    let combined = format!("{prefix}-{suffix_clean}");
+    if combined.len() <= MAX_TRANSLATED_SLUG_LEN {
+        combined
+    } else {
+        combined[..MAX_TRANSLATED_SLUG_LEN]
+            .trim_end_matches('-')
+            .to_owned()
+    }
+}
+
 /// Computes a collision-free slug in `(collection, target_site)` excluding `exclude_entry_id`.
 fn resolve_unique_localized_slug_excluding(
     graph: &ContentGraph,
@@ -786,20 +872,20 @@ fn resolve_unique_localized_slug_excluding(
         return base;
     }
 
-    let site_candidate = format!("{base}-{target_site}");
-    if !existing_slugs.contains(site_candidate.as_str()) {
-        return site_candidate;
+    if let Some(safe_site) = sanitize_slug(target_site) {
+        let site_candidate = bounded_slug_with_suffix(&base, &safe_site);
+        if !existing_slugs.contains(site_candidate.as_str()) {
+            return site_candidate;
+        }
     }
 
     for n in 2..=999 {
-        let candidate = format!("{base}-{n}");
+        let candidate = bounded_slug_with_suffix(&base, &n.to_string());
         if !existing_slugs.contains(candidate.as_str()) {
             return candidate;
         }
     }
 
-    format!(
-        "{base}-{}",
-        ulid::Ulid::generate().to_string().to_ascii_lowercase()
-    )
+    let ulid_suffix = ulid::Ulid::generate().to_string().to_ascii_lowercase();
+    bounded_slug_with_suffix(&base, &ulid_suffix)
 }

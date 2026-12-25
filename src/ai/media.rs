@@ -16,7 +16,6 @@
 
 use std::path::Component;
 
-use indexmap::IndexMap;
 use laravel::ai::{
     self, Agent, AgentOptions, BoxedMiddleware, ImageQuality, ImageSize, ImageUsage, Model,
     Schema, StoppedBy, TranscriptionSegment, TranscriptionUsage, Usage, Voice,
@@ -30,7 +29,8 @@ use stoke_core::search::extract_searchable_entry_fields_in_graph;
 use stoke_media::{AssetMeta, AssetMetaUpdate, normalize_asset_rel_path};
 
 use crate::ai::{
-    AiServiceError, ensure_daily_budget_available, sanitize_slug, truncate_prompt_text,
+    AiServiceError, apply_workspace_text_provider, ensure_daily_budget_available, sanitize_slug,
+    truncate_prompt_text,
 };
 use crate::compat::ai::{
     AiCapability, StokeTokenBudgetMiddleware, ensure_ai_alt_text_enabled, ensure_ai_capability,
@@ -239,13 +239,16 @@ pub async fn generate_asset_alt_text_in_locale(
     );
 
     let file_name = normalized.rsplit('/').next().unwrap_or(&normalized);
-    let response = agent
-        .prompt(format!(
-            "Generate concise, accessible alt text and an optional caption for the attached raster image `{file_name}`."
-        ))
-        .attach(attachment)
-        .await
-        .map_err(|err| AiServiceError::Provider(err.to_string()))?;
+    let pending = apply_workspace_text_provider(
+        agent
+            .prompt(format!(
+                "Generate concise, accessible alt text and an optional caption for the attached raster image `{file_name}`."
+            ))
+            .attach(attachment),
+        &live_config.ai,
+        ai_config,
+    );
+    let response = pending.await.map_err(AiServiceError::provider)?;
 
     if response.stopped_by == StoppedBy::Middleware {
         return Err(AiServiceError::BudgetExhausted);
@@ -253,6 +256,11 @@ pub async fn generate_asset_alt_text_in_locale(
 
     let generated = response.output;
     let clean_alt = generated.alt.trim().to_owned();
+    if clean_alt.is_empty() {
+        return Err(AiServiceError::Provider(
+            "AI provider returned empty or whitespace-only alt text.".to_owned(),
+        ));
+    }
     let clean_caption = generated
         .caption
         .as_deref()
@@ -367,9 +375,7 @@ pub async fn transcribe_audio_asset(
         pending = pending.diarize();
     }
 
-    let response = pending
-        .await
-        .map_err(|err| AiServiceError::Provider(err.to_string()))?;
+    let response = pending.await.map_err(AiServiceError::provider)?;
 
     let saved_to_meta = if options.save_to_meta {
         if response.text.len() > MAX_SIDECAR_TRANSCRIPT_BYTES {
@@ -537,9 +543,7 @@ pub async fn narrate_entry_audio(
         pending = pending.instructions(truncate_prompt_text(instr, 500));
     }
 
-    let response = pending
-        .await
-        .map_err(|err| AiServiceError::Provider(err.to_string()))?;
+    let response = pending.await.map_err(AiServiceError::provider)?;
 
     let (normalized_mime, ext) = normalize_audio_output_mime(&response.mime_type).ok_or_else(|| {
         AiServiceError::invalid_input(
@@ -551,18 +555,8 @@ pub async fn narrate_entry_audio(
         )
     })?;
 
-    let safe_collection = sanitize_slug(&entry.collection).unwrap_or_else(|| "entries".to_owned());
-    let safe_slug =
-        sanitize_slug(&entry.slug).unwrap_or_else(|| entry.id.to_ascii_lowercase());
-    let is_default_site = live_config
-        .default_site()
-        .is_some_and(|s| s.handle == entry.site);
-    let target_path = if is_default_site {
-        format!("audio/narrations/{safe_collection}/{safe_slug}.{ext}")
-    } else {
-        let safe_site = sanitize_slug(&entry.site).unwrap_or_else(|| "site".to_owned());
-        format!("audio/narrations/{safe_collection}/{safe_site}-{safe_slug}.{ext}")
-    };
+    let target_stem = narration_asset_stem(&live_config, entry);
+    let target_path = format!("{target_stem}.{ext}");
 
     let allowed_audio_mimes: Vec<String> = AUDIO_ATTACHMENT_MIMES
         .iter()
@@ -583,26 +577,24 @@ pub async fn narrate_entry_audio(
     } else {
         title.trim()
     };
-    let mut custom = IndexMap::new();
-    custom.insert(
-        "source_entry_id".to_owned(),
-        FieldValue::String(entry.id.clone()),
-    );
-    custom.insert(
-        "source_collection".to_owned(),
-        FieldValue::String(entry.collection.clone()),
-    );
     let patch = AssetMetaUpdate::new()
         .with_alt(Some(truncate_prompt_text(
             &format!("Audio narration for {display_title}"),
             160,
         )))
         .with_credit(Some("AI narrated"))
-        .with_custom(custom);
-    let _ = state.media_service.update_meta(&stored.path, patch).await?;
+        .with_custom_entry("source_entry_id", FieldValue::String(entry.id.clone()))
+        .with_custom_entry(
+            "source_collection",
+            FieldValue::String(entry.collection.clone()),
+        );
+    let meta_result = state.media_service.update_meta(&stored.path, patch).await;
 
+    // The audio asset was already written on disk by `upload_with_allowed_mimes`, so invalidate
+    // media caches unconditionally even if sidecar metadata persistence fails.
     state.invalidate_assets_count_cache();
     state.invalidate_media_metadata_cache(Some(&stored.path));
+    let _ = meta_result?;
 
     let byte_len = stored.meta.as_ref().map_or(0, |m| m.bytes);
     Ok(ArticleNarrationResult {
@@ -617,6 +609,28 @@ pub async fn narrate_entry_audio(
         model: response.model,
         usage: response.usage,
     })
+}
+
+/// Computes the deterministic, collision-free asset stem (without file extension) for an
+/// entry's audio narration:
+/// - Default site: `audio/narrations/{collection}/{slug}`
+/// - Non-default site: `audio/narrations/{collection}/{site}/{slug}` (preventing collisions with
+///   default-site entries whose slugs start with `{site}-`).
+#[must_use]
+pub fn narration_asset_stem(config: &stoke_core::config::StokeConfig, entry: &Entry) -> String {
+    let safe_collection = sanitize_slug(&entry.collection).unwrap_or_else(|| "entries".to_owned());
+    let safe_slug = sanitize_slug(&entry.slug)
+        .or_else(|| sanitize_slug(&entry.id))
+        .unwrap_or_else(|| "entry".to_owned());
+    let is_default_site = config
+        .default_site()
+        .is_some_and(|s| s.handle == entry.site);
+    if is_default_site {
+        format!("audio/narrations/{safe_collection}/{safe_slug}")
+    } else {
+        let safe_site = sanitize_slug(&entry.site).unwrap_or_else(|| "site".to_owned());
+        format!("audio/narrations/{safe_collection}/{safe_site}/{safe_slug}")
+    }
 }
 
 fn normalize_audio_output_mime(raw: &str) -> Option<(&'static str, &'static str)> {
@@ -761,9 +775,7 @@ pub async fn generate_image_asset(
         pending = pending.attach(ref_attachment);
     }
 
-    let response = pending
-        .await
-        .map_err(|err| AiServiceError::Provider(err.to_string()))?;
+    let response = pending.await.map_err(AiServiceError::provider)?;
 
     let generated = response.images.into_iter().next().ok_or_else(|| {
         AiServiceError::Provider("AI image provider returned zero images".to_owned())
@@ -777,16 +789,16 @@ pub async fn generate_image_asset(
             })
         })?;
 
-    let stem = options
-        .filename
-        .as_deref()
-        .and_then(sanitize_slug)
-        .unwrap_or_else(|| {
+    let (stem, is_unique_stem) = match options.filename.as_deref().and_then(sanitize_slug) {
+        Some(custom) => (custom, false),
+        None => (
             format!(
                 "ai-{}",
                 ulid::Ulid::generate().to_string().to_ascii_lowercase()
-            )
-        });
+            ),
+            true,
+        ),
+    };
 
     // Pipe bytes strictly through `MediaService::upload_new` (atomic existence check under
     // `write_lock`, eliminating TOCTOU overwrites on concurrent calls with identical filenames)
@@ -799,6 +811,7 @@ pub async fn generate_image_asset(
         ext,
         generated.bytes,
         normalized_mime,
+        is_unique_stem,
     )
     .await?;
 
@@ -822,10 +835,13 @@ pub async fn generate_image_asset(
     if let Some(ref cap) = clean_caption {
         patch = patch.with_caption(Some(cap.clone()));
     }
-    let meta = state.media_service.update_meta(&stored.path, patch).await?;
+    let meta_result = state.media_service.update_meta(&stored.path, patch).await;
 
+    // The image asset was already written on disk by `upload_unique_image_asset`, so invalidate
+    // media caches unconditionally even if sidecar metadata persistence fails.
     state.invalidate_assets_count_cache();
     state.invalidate_media_metadata_cache(Some(&stored.path));
+    let meta = meta_result?;
 
     Ok(GeneratedImageAssetResult {
         path: stored.path,
@@ -959,6 +975,7 @@ async fn upload_unique_image_asset(
     ext: &str,
     bytes: Vec<u8>,
     normalized_mime: &str,
+    is_unique_stem: bool,
 ) -> Result<stoke_media::AssetItem, AiServiceError> {
     let make_rel = |suffix: Option<usize>| -> String {
         let file = match suffix {
@@ -972,15 +989,28 @@ async fn upload_unique_image_asset(
         }
     };
 
-    // Fast path: try the unsuffixed path directly under `MediaService::write_lock`.
-    match state
-        .media_service
-        .upload_new(&make_rel(None), bytes.clone(), Some(normalized_mime))
-        .await
-    {
-        Ok(item) => return Ok(item),
-        Err(stoke_media::MediaError::AssetAlreadyExists(_)) => {}
-        Err(err) => return Err(AiServiceError::Media(err)),
+    let first = make_rel(None);
+    // Zero-copy fast path for freshly generated ULID stems (collision-free by construction).
+    if is_unique_stem {
+        return state
+            .media_service
+            .upload_new(&first, bytes, Some(normalized_mime))
+            .await
+            .map_err(AiServiceError::Media);
+    }
+
+    // For caller-supplied filenames, check existence before cloning `bytes` so already-occupied
+    // paths skip straight to numbered suffixes without an extra multi-megabyte buffer clone.
+    if !state.media_service.disk().exists(&first).await? {
+        match state
+            .media_service
+            .upload_new(&first, bytes.clone(), Some(normalized_mime))
+            .await
+        {
+            Ok(item) => return Ok(item),
+            Err(stoke_media::MediaError::AssetAlreadyExists(_)) => {}
+            Err(err) => return Err(AiServiceError::Media(err)),
+        }
     }
 
     for n in 2..=999 {

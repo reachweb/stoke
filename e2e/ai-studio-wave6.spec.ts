@@ -17,6 +17,19 @@ const DEFAULT_AI_CONFIG = {
     embeddingsEnabled: false,
 } as const;
 
+function extractYamlSection(yaml: string, key: string): string {
+    const lines = yaml.split(/\r?\n/);
+    const header = `${key}:`;
+    const startIdx = lines.findIndex((line) => line === header || line.startsWith(`${header} `));
+    if (startIdx === -1) return '';
+    const sectionLines = [lines[startIdx]];
+    for (let i = startIdx + 1; i < lines.length; i += 1) {
+        if (/^\S+:/.test(lines[i])) break;
+        sectionLines.push(lines[i]);
+    }
+    return sectionLines.join('\n');
+}
+
 let aiSettingsMutated = false;
 
 test.afterEach(async ({ request }) => {
@@ -126,11 +139,12 @@ test('Settings -> AI persists policy switches to config/stoke.yaml with zero sec
     await saveBtn.click();
     await expect(page.getByText('AI settings saved and reloaded.')).toBeVisible();
 
-    // Assert strictly within the `ai:` YAML section (not `git:`/`cache:`)
+    // Assert strictly within the `ai:` YAML section (sliced up to the next top-level key)
     await expect
-        .poll(() => siteFile('config/stoke.yaml'))
-        .toMatch(/^ai:[\s\S]*?^\s+enabled:\s+true/m);
-    expect(siteFile('config/stoke.yaml')).toMatch(/^ai:[\s\S]*?^\s+model_tier:\s+smartest/m);
+        .poll(() => extractYamlSection(siteFile('config/stoke.yaml'), 'ai'))
+        .toMatch(/^ {2}enabled:\s+true\b/m);
+    const aiSection = extractYamlSection(siteFile('config/stoke.yaml'), 'ai');
+    expect(aiSection).toMatch(/^ {2}model_tier:\s+smartest\b/m);
 
     await page.reload();
     await expect(enableSwitch).toHaveAttribute('data-state', 'checked');

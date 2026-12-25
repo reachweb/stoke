@@ -190,7 +190,7 @@ export function useAiStudioSession({
     }, []);
 
     const loadConversation = React.useCallback(
-        async (convId: string) => {
+        async (convId: string, options?: { preserveErrorMessage?: string | null }) => {
             sessionEpochRef.current += 1;
             const epoch = sessionEpochRef.current;
             abortRef.current?.abort();
@@ -201,7 +201,7 @@ export function useAiStudioSession({
             inFlightRef.current = false;
             setStreaming(false);
             setDecidingApproval(false);
-            setErrorMessage(null);
+            setErrorMessage(options?.preserveErrorMessage ?? null);
             setStagedDecisions({});
 
             try {
@@ -254,11 +254,15 @@ export function useAiStudioSession({
     const handleDeleteConversation = React.useCallback(
         async (convId: string, title: string): Promise<boolean> => {
             if (activeConversationIdRef.current === convId) {
-                // Abort any active stream on this conversation first so the server releases
-                // ConversationStreamLock instead of returning `409 conversation_busy`.
+                // Invalidate in-flight SSE/load callbacks and release any approval/stream lock
+                // first so DELETE never races `ConversationStreamLock` or deadlocks `decidingApproval`.
+                sessionEpochRef.current += 1;
                 abortRef.current?.abort();
                 abortRef.current = null;
+                loadAbortRef.current?.abort();
+                loadAbortRef.current = null;
                 setStreaming(false);
+                setDecidingApproval(false);
                 inFlightRef.current = false;
             }
             try {
@@ -300,13 +304,13 @@ export function useAiStudioSession({
         ): Promise<{
             streamErrored: boolean;
             anyToolFailed: boolean;
-            stoppedByMiddleware: boolean;
+            runHalted: boolean;
             errorDetail: string | null;
         }> => {
             let finishedConversationId: string | null = null;
             let streamErrored = false;
             let anyToolFailed = false;
-            let stoppedByMiddleware = false;
+            let runHalted = false;
             let errorDetail: string | null = null;
             const callArgsById = new Map<string, { name: string; args: Record<string, unknown> }>(
                 initialToolArgsById ?? [],
@@ -462,14 +466,30 @@ export function useAiStudioSession({
                             : typeof payload.stoppedBy === 'string'
                               ? payload.stoppedBy
                               : null;
-                    const finalOutput = typeof payload.output === 'string' ? payload.output : null;
-                    if (stoppedBy === 'middleware' && (!finalOutput || !finalOutput.trim())) {
-                        stoppedByMiddleware = true;
-                        const msg =
-                            'AI Studio paused because the daily token budget or step limit was reached.';
-                        errorDetail = msg;
-                        setErrorMessage(msg);
-                        toast.error(msg);
+                    const finalOutput =
+                        typeof payload.output === 'string'
+                            ? payload.output
+                            : typeof payload.text === 'string'
+                              ? payload.text
+                              : null;
+                    if (!finalOutput || !finalOutput.trim()) {
+                        let haltMessage: string | null = null;
+                        if (stoppedBy === 'middleware') {
+                            haltMessage =
+                                'AI Studio paused because the daily token budget was reached.';
+                        } else if (stoppedBy === 'max_steps') {
+                            haltMessage =
+                                'AI Studio paused because the maximum step limit was reached.';
+                        } else if (stoppedBy === 'stop_condition') {
+                            haltMessage =
+                                'AI Studio paused because the run step limit or token budget was reached.';
+                        }
+                        if (haltMessage) {
+                            runHalted = true;
+                            errorDetail = haltMessage;
+                            setErrorMessage(haltMessage);
+                            toast.error(haltMessage);
+                        }
                     }
 
                     setTurns((prev) =>
@@ -486,7 +506,7 @@ export function useAiStudioSession({
             });
 
             if (sessionEpochRef.current !== epoch) {
-                return { streamErrored, anyToolFailed, stoppedByMiddleware, errorDetail };
+                return { streamErrored, anyToolFailed, runHalted, errorDetail };
             }
 
             setTurns((prev) =>
@@ -499,7 +519,7 @@ export function useAiStudioSession({
             // Never fall back to `conversations[0]?.id` if `finishedConversationId` is absent.
             const updatedList = await refreshConversations(signal);
             if (sessionEpochRef.current !== epoch) {
-                return { streamErrored, anyToolFailed, stoppedByMiddleware, errorDetail };
+                return { streamErrored, anyToolFailed, runHalted, errorDetail };
             }
 
             const targetId = finishedConversationId ?? activeConversationIdRef.current;
@@ -514,7 +534,7 @@ export function useAiStudioSession({
                 onEntryMutatedRef.current(mutations);
             }
 
-            return { streamErrored, anyToolFailed, stoppedByMiddleware, errorDetail };
+            return { streamErrored, anyToolFailed, runHalted, errorDetail };
         },
         [refreshConversations],
     );
@@ -571,19 +591,38 @@ export function useAiStudioSession({
                 if (sessionEpochRef.current !== epoch) return;
 
                 if (!resp.ok) {
-                    const errBody = (await resp.json().catch(() => ({}))) as { message?: string };
+                    const errBody = (await resp.json().catch(() => ({}))) as {
+                        error?: string;
+                        message?: string;
+                    };
+                    if (sessionEpochRef.current !== epoch) return;
                     const msg = errBody.message || `AI Studio request failed (${resp.status}).`;
                     setErrorMessage(msg);
-                    setTurns((prev) => prev.filter((t) => t.id !== assistantTurnId));
+                    setTurns((prev) =>
+                        prev.filter((t) => t.id !== userTurnId && t.id !== assistantTurnId),
+                    );
+                    setInputText((cur) => (cur ? cur : rawText));
                     toast.error(msg);
+
+                    const currentConvId = activeConversationIdRef.current;
+                    if (
+                        resp.status === 409 &&
+                        errBody.error === 'approval_required' &&
+                        currentConvId
+                    ) {
+                        abortRef.current = null;
+                        inFlightRef.current = false;
+                        setStreaming(false);
+                        await loadConversation(currentConvId, { preserveErrorMessage: msg });
+                    }
                     return;
                 }
 
+                setActiveConversationSite(site);
                 if (!activeConversationIdRef.current) {
                     setActiveConversationTitle(
                         rawText.length > 44 ? `${rawText.slice(0, 41)}…` : rawText,
                     );
-                    setActiveConversationSite(site);
                 }
 
                 await streamTurnFromResponse(resp, assistantTurnId, epoch, controller.signal);
@@ -619,6 +658,7 @@ export function useAiStudioSession({
             cleanCpPrefix,
             entryContext,
             inputText,
+            loadConversation,
             nextTurnId,
             pendingApprovals.length,
             site,
@@ -684,11 +724,23 @@ export function useAiStudioSession({
                 if (sessionEpochRef.current !== epoch) return;
 
                 if (!resp.ok) {
-                    const errBody = (await resp.json().catch(() => ({}))) as { message?: string };
+                    const errBody = (await resp.json().catch(() => ({}))) as {
+                        error?: string;
+                        message?: string;
+                    };
+                    if (sessionEpochRef.current !== epoch) return;
                     const msg = errBody.message || `Approval request failed (${resp.status}).`;
                     setErrorMessage(msg);
                     setTurns((prev) => prev.filter((t) => t.id !== assistantTurnId));
                     toast.error(msg);
+
+                    if (resp.status === 409 && errBody.error === 'approval_mismatch') {
+                        abortRef.current = null;
+                        inFlightRef.current = false;
+                        setDecidingApproval(false);
+                        setStreaming(false);
+                        await loadConversation(convId, { preserveErrorMessage: msg });
+                    }
                     return;
                 }
 
@@ -705,7 +757,7 @@ export function useAiStudioSession({
                 );
                 if (sessionEpochRef.current !== epoch) return;
 
-                if (!outcome.streamErrored && !outcome.stoppedByMiddleware) {
+                if (!outcome.streamErrored && !outcome.runHalted) {
                     const allRejected = Object.values(decisionsById).every(
                         (d) => d.action === 'reject',
                     );
@@ -746,6 +798,7 @@ export function useAiStudioSession({
             baseApi,
             cleanCpPrefix,
             decidingApproval,
+            loadConversation,
             nextTurnId,
             pendingApprovals,
             site,

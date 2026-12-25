@@ -16,7 +16,7 @@ Stoke is a compiled Rust flat-file CMS built on `laravel-rust`. Content, schemas
 | Collections, entries, terms, globals, navs | `content/` | Markdown + YAML 1.2 | MCP / CP / Git |
 | Public server-rendered templates | `templates/` | MiniJinja HTML | MCP (`scaffold_template`) / Git |
 | Uploaded assets & sidecar metadata | `storage/app/public/assets/` | Binary + `.meta/*.yaml` | `MediaService` / Git |
-| Users, sessions, RBAC, PATs, audit, reviews, FTS5, `entry_embeddings` | SQLite / Postgres | SQL tables | Stoke runtime (never hand-edit) |
+| Users, sessions, RBAC, PATs, audit, reviews, FTS5, `agent_conversations`, `agent_conversation_messages`, `entry_embeddings`, `ai_proposals` | SQLite / Postgres | SQL tables | Stoke runtime (never hand-edit) |
 
 ## Canonical Workspace Layout
 
@@ -155,6 +155,9 @@ ai:
 | `stoke user:create --name "<name>" --email "<email>" [--password "<pw>"] [--super] [--role <handle>] [--json]` | Create a Control Panel user account in the operational database (prompts secretly when `--password` is omitted; minimum 12-character password). |
 | `stoke user:role [--user <id\|email>] [--role <handle>...] [--clear-roles] [--super \| --no-super] [--json]` | Assign/clear RBAC roles or toggle super-admin status (guards against demoting the last super-admin; interactive search when omitted). |
 | `stoke search:reindex [--semantic] [--path <dir>] [--json]` | Rebuild the FTS5 `content_fts` search index (and optional `entry_embeddings` vector index with `--semantic`, skipping unchanged BLAKE3 hashes; isolated lock). |
+| `stoke ai:status [--json]` | Show secret-free AI SDK provider readiness, enabled capabilities, daily token budget usage, and stored `agent_conversations` counts. |
+| `stoke ai:translate <collection> [entry_id] --to <site> [--missing] [--overwrite] [--dry-run] [--path <dir>] [--json]` | Translate `localizable: true` Blueprint fields and body into a target site as Draft / InReview with Blueprint validation and 1 self-healing retry (isolated lock). |
+| `stoke ai:alt-text [--folder <dir>] [--missing] [--apply] [--concurrency <n>] [--path <dir>] [--json]` | Generate accessible alt text and captions for raster assets (dry-run by default; pass `--apply` to write `.meta/*.yaml` sidecars; isolated lock). |
 | `stoke maintenance:prune [--autosaves-days <n>] [--webhooks-days <n>] [--audit-days <n>] [--chunk-size <n>] [--dry-run] [--json]` | Prune aged `draft_autosaves`, `webhook_deliveries`, and `audit_logs` via keyset `chunk_by_id` (scheduled daily via `with_schedule`; isolated lock). |
 | `stoke skills:sync [--check] [--no-overwrite] [--force] [--path <dir>]` | Refresh the 6 Stoke-managed `.agents/skills/stoke-*/SKILL.md` files from the binary after upgrades. |
 

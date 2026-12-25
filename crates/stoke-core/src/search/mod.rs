@@ -121,6 +121,42 @@ pub trait SearchIndex: Send + Sync {
         site: Option<&'a str>,
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<SearchHit>, SearchError>>;
+
+    /// Executes a ranked full-text search with an optional multi-collection allowlist
+    /// (`collections`), pushing membership filters down to the search backend before `limit`
+    /// truncation so multi-collection RBAC callers are never starved by higher-ranked hits in
+    /// unauthorized collections.
+    ///
+    /// - `None` means no collection filter.
+    /// - `Some(&[])` is an empty allowlist and matches zero entries.
+    fn search_scoped<'a>(
+        &'a self,
+        query: &'a str,
+        collections: Option<&'a [&'a str]>,
+        site: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<SearchHit>, SearchError>> {
+        if limit == 0 || collections.is_some_and(<[&str]>::is_empty) {
+            return Box::pin(async { Ok(Vec::new()) });
+        }
+
+        match collections {
+            None => self.search(query, None, site, limit),
+            Some([single]) => self.search(query, Some(*single), site, limit),
+            Some(cols) => {
+                let allowed: HashSet<String> = cols.iter().map(|c| (*c).to_owned()).collect();
+                let fetch_limit = limit.saturating_mul(4).clamp(limit, 250);
+                Box::pin(async move {
+                    let hits = self.search(query, None, site, fetch_limit).await?;
+                    Ok(hits
+                        .into_iter()
+                        .filter(|hit| allowed.contains(&hit.collection))
+                        .take(limit)
+                        .collect())
+                })
+            }
+        }
+    }
 }
 
 /// Async, object-safe, context-free semantic vector search backend trait (`Send + Sync`).

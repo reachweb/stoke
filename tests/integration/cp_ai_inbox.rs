@@ -983,18 +983,20 @@ async fn unauthorized_users_receive_403_across_git_ai_inbox_reviews_and_tokens()
             .json(json!({ "paths": ["content/collections/articles/welcome.md"], "message": "nope" }))
             .await
             .assert_forbidden();
+        // Non-enumeration oracle fix: viewer lacking `entries.view:articles` receives `404`
+        // (not `403` with collection handle) on review approval/rejection.
         app.post(format!("/cp/ai/reviews/{review_id}/approve"))
             .acting_as(&viewer)
             .header("accept", "application/json")
             .json(json!({}))
             .await
-            .assert_forbidden();
+            .assert_not_found();
         app.post(format!("/cp/ai/reviews/{review_id}/reject"))
             .acting_as(&viewer)
             .header("accept", "application/json")
             .json(json!({}))
             .await
-            .assert_forbidden();
+            .assert_not_found();
         app.get("/cp/settings/tokens")
             .acting_as(&viewer)
             .header("accept", "application/json")
@@ -2025,6 +2027,923 @@ async fn wave6_ai_proposals_alt_text_and_seo_respect_rbac_and_defer_disk_writes(
         reject_resp.assert_ok();
         let after_reject = app::models::AiProposal::find_or_fail(reject_proposal.id).await?;
         assert_eq!(after_reject.status, "rejected");
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn ai_inbox_enforces_cross_collection_rbac_activity_scoping_actor_names_and_passed_window()
+-> laravel::Result<()> {
+    use app::models::AuditLog;
+
+    let dir = build_workspace(true);
+    // Add a restricted `secrets` collection alongside `articles`.
+    write_file(
+        dir.path(),
+        "blueprints/collections/secrets/secret.yaml",
+        r#"
+handle: secret
+title: Secret
+sections:
+  main:
+    display: Content
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+"#,
+    );
+    write_file(
+        dir.path(),
+        "content/collections/secrets/collection.yaml",
+        r#"
+title: Secrets
+route: /secrets/{slug}
+template: articles/show.html
+default_blueprint: collections/secrets/secret
+"#,
+    );
+    write_file(
+        dir.path(),
+        "content/collections/secrets/executive-memo.md",
+        r#"---
+id: 01JW4SECRETENTRY0000000001
+blueprint: collections/secrets/secret
+slug: executive-memo
+status: in_review
+title: Confidential Acquisition Memo
+---
+
+Top-secret acquisition terms that must never leak.
+"#,
+    );
+
+    let app = build_app(dir.path());
+
+    app.scope(async || {
+        let admin = create_super_admin().await?;
+        let scoped_role = create!(Role {
+            handle: "articles_ai_viewer",
+            title: "Articles AI Viewer",
+            permissions: json!(["ai.view", "entries.view:articles"]),
+        })
+        .await?;
+        let scoped_user = create!(User {
+            name: "Articles Editor",
+            email: "articles-editor@fieldnotes.dev",
+            password: "password-secret-123",
+        })
+        .await?;
+        assign_role(&scoped_user, &scoped_role).await?;
+
+        let no_inbox_role = create!(Role {
+            handle: "plain_reader",
+            title: "Plain Reader",
+            permissions: json!(["entries.view:articles"]),
+        })
+        .await?;
+        let no_inbox_user = create!(User {
+            name: "Plain Reader",
+            email: "plain-reader@fieldnotes.dev",
+            password: "password-secret-123",
+        })
+        .await?;
+        assign_role(&no_inbox_user, &no_inbox_role).await?;
+
+        // Seed 1 pending + 1 decided review in `articles`, and 1 pending + 1 decided in `secrets`.
+        let art_review = create!(EditorialReview {
+            entry_id: "01JW4EXISTDRAFT00000000001",
+            collection: "articles",
+            site: "default",
+            status: "in_review",
+            author_id: Some(admin.id),
+            notes: Some("Article draft review".to_owned()),
+        })
+        .await?;
+        let _art_decided = create!(EditorialReview {
+            entry_id: "01JW4WELCOME00000000000001",
+            collection: "articles",
+            site: "default",
+            status: "approved",
+            author_id: Some(admin.id),
+            reviewer_id: Some(admin.id),
+            notes: Some("Approved article review".to_owned()),
+        })
+        .await?;
+        let secret_review = create!(EditorialReview {
+            entry_id: "01JW4SECRETENTRY0000000001",
+            collection: "secrets",
+            site: "default",
+            status: "in_review",
+            author_id: Some(admin.id),
+            notes: Some("Secret executive review notes".to_owned()),
+            feedback: Some("Confidential feedback".to_owned()),
+        })
+        .await?;
+        let _secret_decided = create!(EditorialReview {
+            entry_id: "01JW4SECRETENTRY0000000001",
+            collection: "secrets",
+            site: "default",
+            status: "rejected",
+            author_id: Some(admin.id),
+            reviewer_id: Some(admin.id),
+            notes: Some("Secret rejected note".to_owned()),
+        })
+        .await?;
+
+        // Seed mixed activity rows: allowed collection, restricted collection, own task,
+        // other user's task, asset action, and a settings update for `lastSaved.actor`.
+        create!(AuditLog {
+            actor_type: "mcp_agent",
+            actor_id: Some("local_stdio".to_owned()),
+            transport: Some("stdio".to_owned()),
+            action: "mcp.tool.upsert_entry",
+            target_path: Some("content/collections/articles/existing-draft.md".to_owned()),
+            diff_summary: Some("Updated articles draft".to_owned()),
+            outcome: "ok",
+            duration_ms: Some(15),
+        })
+        .await?;
+        create!(AuditLog {
+            actor_type: "mcp_agent",
+            actor_id: Some("local_stdio".to_owned()),
+            transport: Some("stdio".to_owned()),
+            action: "mcp.tool.upsert_entry",
+            target_path: Some("content/collections/secrets/executive-memo.md".to_owned()),
+            diff_summary: Some("Updated Confidential Acquisition Memo".to_owned()),
+            outcome: "ok",
+            duration_ms: Some(15),
+        })
+        .await?;
+        create!(AuditLog {
+            actor_type: "ai_sdk",
+            actor_id: Some(format!("user:{}", scoped_user.id)),
+            transport: Some("laravel_ai".to_owned()),
+            action: "ai.task.awaiting_approval",
+            target_path: Some("ai_task:01OWNER0000000000000000001".to_owned()),
+            diff_summary: Some(json!({ "task_id": "01OWNER0000000000000000001" }).to_string()),
+            outcome: "awaiting_approval",
+            duration_ms: None,
+        })
+        .await?;
+        create!(AuditLog {
+            actor_type: "ai_sdk",
+            actor_id: Some(format!("user:{}", admin.id)),
+            transport: Some("laravel_ai".to_owned()),
+            action: "ai.task.awaiting_approval",
+            target_path: Some("ai_task:01OTHER0000000000000000002".to_owned()),
+            diff_summary: Some(
+                json!({ "task_id": "01OTHER0000000000000000002", "secret": "admin-only-task" })
+                    .to_string(),
+            ),
+            outcome: "awaiting_approval",
+            duration_ms: None,
+        })
+        .await?;
+        create!(AuditLog {
+            actor_type: "human",
+            actor_id: Some(admin.id.to_string()),
+            transport: Some("cp".to_owned()),
+            action: "cp.ai.assets.alt_text_bulk",
+            target_path: Some("stories".to_owned()),
+            diff_summary: Some(json!({ "folder": "stories", "staged": 2 }).to_string()),
+            outcome: "ok",
+            duration_ms: None,
+        })
+        .await?;
+        create!(AuditLog {
+            actor_type: "human",
+            actor_id: Some(admin.id.to_string()),
+            transport: Some("cp".to_owned()),
+            action: "cp.settings.ai.update",
+            target_path: Some("config/stoke.yaml".to_owned()),
+            diff_summary: Some("Updated AI settings".to_owned()),
+            outcome: "ok",
+            duration_ms: None,
+        })
+        .await?;
+
+        // 1. Scoped viewer sees ONLY `articles` reviews & allowed activity, with resolved User.name!
+        let scoped_resp = app
+            .get("/cp/ai-inbox")
+            .acting_as(&scoped_user)
+            .header("accept", "application/json")
+            .await;
+        scoped_resp.assert_ok();
+        let scoped_text = scoped_resp.text();
+        assert!(!scoped_text.contains("Confidential Acquisition Memo"));
+        assert!(!scoped_text.contains("Top-secret acquisition terms"));
+        assert!(!scoped_text.contains("Secret executive review notes"));
+        assert!(!scoped_text.contains("admin-only-task"));
+        assert!(!scoped_text.contains("01OTHER0000000000000000002"));
+        assert!(!scoped_text.contains("cp.ai.assets.alt_text_bulk"));
+
+        let scoped_json: Value = serde_json::from_str(&scoped_text).unwrap();
+        let scoped_reviews = scoped_json["reviews"].as_array().unwrap();
+        assert_eq!(scoped_reviews.len(), 2);
+        assert!(scoped_reviews.iter().all(|r| r["collection"] == "articles"));
+        assert_eq!(scoped_json["summary"]["heldCount"], 1);
+
+        let scoped_activity = scoped_json["activity"].as_array().unwrap();
+        assert_eq!(scoped_activity.len(), 2);
+        assert_eq!(scoped_json["summary"]["totalCalls"], 2);
+        assert_eq!(scoped_json["summary"]["mcpCount"], 1);
+        assert_eq!(scoped_json["summary"]["builtinAiCount"], 1);
+        assert_eq!(scoped_json["summary"]["passedCount"], 1);
+        assert_eq!(scoped_json["summary"]["failedCount"], 0);
+        let own_task_row = scoped_activity
+            .iter()
+            .find(|r| r["targetPath"] == "ai_task:01OWNER0000000000000000001")
+            .expect("viewer sees own ai_task row");
+        assert_eq!(own_task_row["actorLabel"], "Articles Editor");
+
+        // 2. Non-enumeration oracle eliminated on review approve/reject:
+        //    restricted collection -> 404 (no collection leak), viewable collection -> 403.
+        let secret_approve = app
+            .post(format!("/cp/ai/reviews/{}/approve", secret_review.id))
+            .acting_as(&scoped_user)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        secret_approve.assert_not_found();
+        assert!(!secret_approve.text().contains("secrets"));
+
+        let secret_reject = app
+            .post(format!("/cp/ai/reviews/{}/reject", secret_review.id))
+            .acting_as(&scoped_user)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        secret_reject.assert_not_found();
+        assert!(!secret_reject.text().contains("secrets"));
+
+        app.post(format!("/cp/ai/reviews/{}/approve", art_review.id))
+            .acting_as(&scoped_user)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await
+            .assert_forbidden();
+
+        // 3. `GET /cp/settings/ai` resolves numeric `actor_id` to `User.name` ("Samira Malik").
+        let ai_settings_resp = app
+            .get("/cp/settings/ai")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .await;
+        ai_settings_resp.assert_ok();
+        assert_eq!(ai_settings_resp.json()["lastSaved"]["actor"], "Samira Malik");
+
+        // 4. Shared Inertia props gate `aiPendingCount` on `AI_INBOX_VIEW_PERMISSIONS`.
+        let plain_page = app
+            .get("/cp/collections/articles")
+            .acting_as(&no_inbox_user)
+            .await;
+        plain_page.assert_ok();
+        let plain_inertia = laravel::inertia::AssertablePage::from_body(&plain_page.text());
+        assert_eq!(plain_inertia.page().props["aiPendingCount"], 0);
+
+        let admin_page = app
+            .get("/cp/collections/articles")
+            .acting_as(&admin)
+            .await;
+        admin_page.assert_ok();
+        let admin_inertia = laravel::inertia::AssertablePage::from_body(&admin_page.text());
+        assert_eq!(admin_inertia.page().props["aiPendingCount"], 2);
+
+        // 5. Window consistency for `summary.passedCount` when `awaiting_approval` rows sit
+        //    outside the newest 150 activity rows.
+        db::transaction(async move |_tx| {
+            // Insert 15 awaiting_approval rows FIRST, then 160 ok rows + 3 error rows so the 15
+            // awaiting_approval rows fall strictly outside the 150-row activity page.
+            for i in 0..15 {
+                create!(AuditLog {
+                    actor_type: "ai_sdk",
+                    actor_id: Some("StokeEditorialAgent".to_owned()),
+                    transport: Some("laravel_ai".to_owned()),
+                    action: "ai.tool.approval_requested",
+                    target_path: Some(format!("ai:invocation:await-{i}")),
+                    diff_summary: Some("{}".to_owned()),
+                    outcome: "awaiting_approval",
+                    duration_ms: None,
+                })
+                .await?;
+            }
+            for i in 0..160 {
+                create!(AuditLog {
+                    actor_type: "mcp_agent",
+                    actor_id: Some("local_stdio".to_owned()),
+                    transport: Some("stdio".to_owned()),
+                    action: "mcp.tool.list_collections",
+                    target_path: None::<String>,
+                    diff_summary: Some(format!("ok-{i}")),
+                    outcome: "ok",
+                    duration_ms: Some(2),
+                })
+                .await?;
+            }
+            for i in 0..3 {
+                create!(AuditLog {
+                    actor_type: "mcp_agent",
+                    actor_id: Some("local_stdio".to_owned()),
+                    transport: Some("stdio".to_owned()),
+                    action: "mcp.tool.upsert_entry",
+                    target_path: None::<String>,
+                    diff_summary: Some(format!("err-{i}")),
+                    outcome: "error",
+                    duration_ms: Some(2),
+                })
+                .await?;
+            }
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+
+        let admin_inbox: Value = app
+            .get("/cp/ai-inbox")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .await
+            .json();
+        // Prior 5 AI/MCP logs (3 ok + 2 awaiting_approval) + 15 awaiting_approval + 160 ok + 3 err
+        // = 183 total, 3 failed, 17 awaiting_approval, 163 passed!
+        assert_eq!(admin_inbox["summary"]["totalCalls"], 183);
+        assert_eq!(admin_inbox["summary"]["failedCount"], 3);
+        assert_eq!(admin_inbox["summary"]["passedCount"], 163);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn seo_proposal_updates_nested_seo_group_and_approve_all_batches_single_git_commit()
+-> laravel::Result<()> {
+    let dir = build_workspace(true);
+    // Enable `git.auto_commit: true` and add a `guides` collection with a nested `seo` group.
+    write_file(
+        dir.path(),
+        "config/stoke.yaml",
+        r#"
+brand:
+  name: Fieldnotes Journal
+  cp_prefix: /cp
+mcp:
+  enabled: true
+  http_path: /mcp
+  allowed_origins:
+    - http://localhost:8000
+  draft_only_policy: true
+  rate_limit_rpm: 120
+git:
+  enabled: true
+  branch: main
+  auto_commit: true
+storage:
+  asset_root: content/assets
+sites:
+  - handle: default
+    name: Fieldnotes Journal
+    locale: en
+    url_prefix: /
+    url: http://localhost:8000
+    default: true
+"#,
+    );
+    write_file(
+        dir.path(),
+        "blueprints/collections/guides/guide.yaml",
+        r#"
+handle: guide
+title: Guide
+sections:
+  main:
+    display: Content
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+      - handle: seo
+        display: SEO
+        type: group
+        config:
+          fields:
+            - handle: title
+              display: Meta Title
+              type: text
+            - handle: description
+              display: Meta Description
+              type: textarea
+"#,
+    );
+    write_file(
+        dir.path(),
+        "content/collections/guides/collection.yaml",
+        r#"
+title: Guides
+route: /guides/{slug}
+template: articles/show.html
+default_blueprint: collections/guides/guide
+"#,
+    );
+    write_file(
+        dir.path(),
+        "content/collections/guides/getting-started.md",
+        r#"---
+id: 01JW4GUIDENESTED0000000001
+blueprint: collections/guides/guide
+slug: getting-started
+status: draft
+title: Getting Started Guide
+seo:
+  title: Legacy Nested SEO Title
+  description: Legacy nested SEO description.
+---
+
+Guide body text.
+"#,
+    );
+    init_git_repo(dir.path());
+    let app = build_app(dir.path());
+
+    app.scope(async || {
+        let admin = create_super_admin().await?;
+        let state = laravel::resolve::<app::state::AppState>().await?;
+
+        // 1. Nested `seo` group proposal reads `beforeTitle`/`beforeDescription` and updates
+        //    `next_data["seo"]` cleanly without writing duplicate top-level keys.
+        let nested_seo_prop = create!(app::models::AiProposal {
+            kind: "seo_metadata",
+            status: "pending",
+            target_key: "01JW4GUIDENESTED0000000001".to_owned(),
+            collection: Some("guides".to_owned()),
+            site: Some("default".to_owned()),
+            payload_json: json!({
+                "seoTitle": "Refreshed Nested SEO Title",
+                "seoDescription": "Refreshed nested SEO description for search."
+            })
+            .to_string(),
+            requested_by_user_id: Some(admin.id),
+            decided_by_user_id: None::<i64>,
+            decided_at: None::<laravel::time::Timestamp>,
+        })
+        .await?;
+
+        let inbox: Value = app
+            .get("/cp/ai-inbox")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .await
+            .json();
+        let shown = inbox["seoProposals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"].as_i64() == Some(nested_seo_prop.id))
+            .expect("nested seo proposal visible");
+        assert_eq!(shown["beforeTitle"], "Legacy Nested SEO Title");
+        assert_eq!(shown["beforeDescription"], "Legacy nested SEO description.");
+
+        app.post(format!("/cp/ai/proposals/{}/approve", nested_seo_prop.id))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await
+            .assert_ok();
+
+        let graph = state.content_store.load();
+        let guide = graph
+            .entries_by_id
+            .get("01JW4GUIDENESTED0000000001")
+            .expect("guide entry");
+        assert!(guide.data.get("seo_title").is_none());
+        assert!(guide.data.get("seo_description").is_none());
+        let seo_map = match guide.data.get("seo") {
+            Some(stoke_core::schema::FieldValue::Map(m)) => m,
+            other => panic!("expected nested seo FieldValue::Map, got {other:?}"),
+        };
+        assert_eq!(
+            seo_map.get("title"),
+            Some(&stoke_core::schema::FieldValue::String(
+                "Refreshed Nested SEO Title".to_owned()
+            ))
+        );
+        assert_eq!(
+            seo_map.get("description"),
+            Some(&stoke_core::schema::FieldValue::String(
+                "Refreshed nested SEO description for search.".to_owned()
+            ))
+        );
+
+        // 2. Batch `approve-all` stages 2 alt-text proposals and creates strictly 1 Git commit!
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([27, 27, 31, 255]));
+        let mut png_bytes = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png_bytes, image::ImageFormat::Png).unwrap();
+        let bytes = png_bytes.into_inner();
+        let a1 = state
+            .media_service
+            .upload("stories/one.png", bytes.clone(), Some("image/png"))
+            .await
+            .unwrap();
+        let a2 = state
+            .media_service
+            .upload("stories/two.png", bytes, Some("image/png"))
+            .await
+            .unwrap();
+
+        let git_commit_count = || -> usize {
+            let out = Command::new("git")
+                .args(["rev-list", "--count", "HEAD"])
+                .current_dir(dir.path())
+                .output()
+                .expect("git rev-list");
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse()
+                .expect("commit count")
+        };
+        let commits_before = git_commit_count();
+
+        for (path, alt) in [(&a1.path, "First approved alt"), (&a2.path, "Second approved alt")] {
+            create!(app::models::AiProposal {
+                kind: "alt_text",
+                status: "pending",
+                target_key: path.clone(),
+                collection: None::<String>,
+                site: Some("default".to_owned()),
+                payload_json: json!({ "alt": alt }).to_string(),
+                requested_by_user_id: Some(admin.id),
+                decided_by_user_id: None::<i64>,
+                decided_at: None::<laravel::time::Timestamp>,
+            })
+            .await?;
+        }
+
+        let batch_resp = app
+            .post("/cp/ai/proposals/approve-all")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "kind": "alt_text" }))
+            .await;
+        batch_resp.assert_ok();
+        assert_eq!(batch_resp.json()["approvedCount"], 2);
+        assert_eq!(
+            git_commit_count(),
+            commits_before + 1,
+            "approve-all must batch all approved sidecars into a single git auto-commit"
+        );
+        let head_files = String::from_utf8_lossy(
+            &Command::new("git")
+                .args(["show", "--name-only", "--format=", "HEAD"])
+                .current_dir(dir.path())
+                .output()
+                .expect("git show")
+                .stdout,
+        )
+        .into_owned();
+        assert!(head_files.contains("content/assets/stories/.meta/one.png.yaml"), "{head_files}");
+        assert!(head_files.contains("content/assets/stories/.meta/two.png.yaml"), "{head_files}");
+
+        // 3. `assets::index` exposes `missingRasterAltCount` & `filters.recursive`, and
+        //    `assets::destroy` normalizes paths before cleaning up pending `ai_proposals`.
+        let mut png_bytes2 = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png_bytes2, image::ImageFormat::Png).unwrap();
+        let b2 = png_bytes2.into_inner();
+        let _root_missing = state
+            .media_service
+            .upload("gallery/cover.png", b2.clone(), Some("image/png"))
+            .await
+            .unwrap();
+        let _nested_missing = state
+            .media_service
+            .upload("gallery/sub/detail.png", b2, Some("image/png"))
+            .await
+            .unwrap();
+        let _svg_missing = state
+            .media_service
+            .upload_with_allowed_mimes(
+                "gallery/badge.svg",
+                br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>"#.to_vec(),
+                Some("image/svg+xml"),
+                &["image/svg+xml".to_owned()],
+            )
+            .await
+            .unwrap();
+
+        let non_rec: Value = app
+            .get("/cp/assets?folder=gallery&recursive=false")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .await
+            .json();
+        assert_eq!(non_rec["filters"]["recursive"], false);
+        assert_eq!(non_rec["summary"]["missingAltCount"], 2);
+        assert_eq!(non_rec["summary"]["missingRasterAltCount"], 1);
+
+        let rec: Value = app
+            .get("/cp/assets?folder=gallery&recursive=true")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .await
+            .json();
+        assert_eq!(rec["filters"]["recursive"], true);
+        assert_eq!(rec["summary"]["missingAltCount"], 3);
+        assert_eq!(rec["summary"]["missingRasterAltCount"], 2);
+
+        let cover_prop = create!(app::models::AiProposal {
+            kind: "alt_text",
+            status: "pending",
+            target_key: "gallery/cover.png".to_owned(),
+            collection: None::<String>,
+            site: Some("default".to_owned()),
+            payload_json: json!({ "alt": "Cover alt" }).to_string(),
+            requested_by_user_id: Some(admin.id),
+            decided_by_user_id: None::<i64>,
+            decided_at: None::<laravel::time::Timestamp>,
+        })
+        .await?;
+
+        let del_resp = app
+            .delete("/cp/assets")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "path": "./gallery//cover.png" }))
+            .await;
+        del_resp.assert_ok();
+        assert_eq!(del_resp.json()["deleted"], "gallery/cover.png");
+        assert_eq!(
+            app::models::AiProposal::find_or_fail(cover_prop.id)
+                .await?
+                .status,
+            "rejected"
+        );
+
+        // 4. `POST /cp/settings/reindex` (`semantic: true`) checks capability before rate limit
+        //    and never leaks raw error strings.
+        let disabled_reindex = app
+            .post("/cp/settings/reindex")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "semantic": true }))
+            .await;
+        disabled_reindex.assert_status(503);
+        assert_eq!(disabled_reindex.json()["error"], "ai_not_configured");
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn wave1_workflows_non_crowding_semantic_reindex_budget_and_ai_action_guards()
+-> laravel::Result<()> {
+    use app::ai::agents::StokeEditorialAgent;
+    use app::compat::ai::record_daily_token_usage;
+    use app::workflows::AiEditorialTaskWorkflow;
+    use laravel::ai::{self, Agent as _, ClassificationReply, Reply};
+
+    let dir = build_workspace(true);
+    // Enable AI + embeddings + budget in config for this test workspace.
+    let app = app::app::configure_with_root(dir.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("WORKFLOW_STORE", "database"),
+            ("APP_URL", "http://localhost:8000"),
+            ("BROADCAST_CONNECTION", "reverb"),
+            ("REVERB_APP_ID", "stoke-w1-test"),
+            ("REVERB_APP_KEY", "stoke-w1-key"),
+            ("REVERB_APP_SECRET", "stoke-w1-secret"),
+            ("REVERB_HOST", "127.0.0.1"),
+            ("REVERB_PORT", "8080"),
+            ("REVERB_SCHEME", "http"),
+            ("STOKE_AI_ENABLED", "true"),
+            ("STOKE_AI_PROVIDER", "openai"),
+            ("AI_CLASSIFICATION_PROVIDER", "gemini"),
+            ("OPENAI_API_KEY", "sk-test-fake-w1-key"),
+            ("GEMINI_API_KEY", "test-fake-gemini-key"),
+            ("STOKE_AI_AUDIO_NARRATION_ENABLED", "true"),
+            ("STOKE_AI_EMBEDDINGS_ENABLED", "true"),
+            ("STOKE_AI_EMBEDDINGS_DIMENSIONS", "4"),
+            ("STOKE_AI_DAILY_TOKEN_BUDGET", "100000"),
+            ("STOKE_AI_RATE_LIMIT_RPM", "120"),
+        ])
+        .refresh_database()
+        .create();
+
+    app.scope(async || {
+        let _broadcasts = broadcast::fake();
+        let admin = create_super_admin().await?;
+
+        // 1. Active `Waiting` task MUST NOT be crowded out by 10 newer completed runs (or other
+        //    users' runs), and `wf.subtitle` must not duplicate `createdRelative`.
+        let owner_role = create!(Role {
+            handle: "task_owner",
+            title: "Task Owner",
+            permissions: json!(["ai.view", "entries.view:articles", "entries.delete:articles"]),
+        })
+        .await?;
+        let owner = create!(User {
+            name: "Task Owner",
+            email: "task-owner-w1@fieldnotes.dev",
+            password: "password-secret-123",
+        })
+        .await?;
+        assign_role(&owner, &owner_role).await?;
+
+        let paused_task_id = "01JW1PAUSEDACTIVE000000001".to_owned();
+        let pause_fake = StokeEditorialAgent::fake()
+            .script([Reply::call(
+                "delete_entry",
+                json!({ "id": "01JW4EXISTDRAFT00000000001", "force": true }),
+            )])
+            .prevent_stray_prompts();
+        let paused_run = app
+            .workflow(AiEditorialTaskWorkflow {
+                task_id: paused_task_id.clone(),
+                user_id: owner.id,
+                active_site: "default".to_owned(),
+                prompt: "Pause for approval".to_owned(),
+            })
+            .await;
+        paused_run.assert_waiting_for(app::workflows::ai_editorial_task_token(&paused_task_id));
+        drop(pause_fake);
+
+        // Create 10 newer completed runs (mix of owner + admin) that previously crowded out the
+        // older Waiting run under `limit(10)`.
+        for i in 0..10 {
+            let done_fake = StokeEditorialAgent::fake()
+                .script([Reply::text(format!("Done #{i}"))])
+                .prevent_stray_prompts();
+            let uid = if i % 2 == 0 { admin.id } else { owner.id };
+            let wf = app
+                .workflow(AiEditorialTaskWorkflow {
+                    task_id: format!("01JW1DONE00000000000000{i:02}"),
+                    user_id: uid,
+                    active_site: "default".to_owned(),
+                    prompt: format!("Quick check {i}"),
+                })
+                .await;
+            wf.assert_completed();
+            drop(done_fake);
+        }
+
+        let owner_inbox: Value = app
+            .get("/cp/ai-inbox")
+            .acting_as(&owner)
+            .header("accept", "application/json")
+            .await
+            .json();
+        let workflows = owner_inbox["workflows"].as_array().unwrap();
+        let paused_wf = workflows
+            .iter()
+            .find(|w| w["taskId"].as_str() == Some(paused_task_id.as_str()))
+            .expect("active Waiting workflow must not be crowded out by 10 newer completed runs");
+        assert_eq!(paused_wf["status"], "waiting");
+        assert_eq!(paused_wf["awaitingApproval"], true);
+        let subtitle = paused_wf["subtitle"].as_str().unwrap();
+        assert_eq!(subtitle, "1 tool call awaiting approval");
+        assert!(
+            !subtitle.contains("·"),
+            "workflow subtitle must not duplicate createdRelative: {subtitle}"
+        );
+
+        // 2. Turn 1 `POST /cp/api/ai/chat` sets `X-Accel-Buffering: no` and persists the
+        //    pre-created conversation with derived title cleanly.
+        let chat_fake = StokeEditorialAgent::fake()
+            .script([Reply::text("First turn locked cleanly.")])
+            .prevent_stray_prompts();
+        let chat_resp = app
+            .post("/cp/api/ai/chat")
+            .acting_as(&admin)
+            .json(json!({ "message": "Summarize Fieldnotes architecture" }))
+            .await;
+        chat_resp.assert_ok();
+        assert_eq!(chat_resp.header("x-accel-buffering"), Some("no"));
+        drop(chat_fake);
+
+        let convs: Value = app
+            .get("/cp/api/ai/conversations")
+            .acting_as(&admin)
+            .await
+            .json();
+        let conv_list = convs["conversations"].as_array().unwrap();
+        assert_eq!(conv_list.len(), 1);
+        assert_eq!(conv_list[0]["title"], "Summarize Fieldnotes architecture");
+
+        // 3. `entry_classify` allows `entries.edit:articles` (without explicit `entries.view`),
+        //    and `entry_narrate` requires `assets.edit` to overwrite an existing narration file.
+        let edit_upload_role = create!(Role {
+            handle: "edit_and_upload_only",
+            title: "Edit and Upload Only",
+            permissions: json!(["entries.edit:articles", "assets.upload"]),
+        })
+        .await?;
+        let edit_uploader = create!(User {
+            name: "Edit Uploader",
+            email: "edit-uploader@fieldnotes.dev",
+            password: "password-secret-123",
+        })
+        .await?;
+        assign_role(&edit_uploader, &edit_upload_role).await?;
+
+        let _cls_fake = ai::fake_classification().reply(
+            ClassificationReply::new()
+                .boolean("has_placeholders", 0.04)
+                .boolean("matches_tone", 0.94)
+                .score("clarity", 2.7, [0.02, 0.08, 0.18, 0.72])
+                .score("seo_readiness", 2.4, [0.05, 0.10, 0.30, 0.55]),
+        );
+        let classify_resp = app
+            .post("/cp/api/ai/entries/articles/01JW4EXISTDRAFT00000000001/classify")
+            .acting_as(&edit_uploader)
+            .header("accept", "application/json")
+            .json(json!({ "includeReadiness": true, "includeTaxonomies": false }))
+            .await;
+        classify_resp.assert_ok();
+
+        let state = laravel::resolve::<app::state::AppState>().await?;
+        let mp3 = [
+            b'I', b'D', b'3', 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFB, 0x90, 0x00,
+            0x00, 0x00,
+        ];
+        state
+            .media_service
+            .upload_with_allowed_mimes(
+                "audio/narrations/articles/existing-draft.mp3",
+                mp3.to_vec(),
+                Some("audio/mpeg"),
+                &["audio/mpeg".to_owned()],
+            )
+            .await
+            .expect("seed existing narration");
+
+        let narrate_overwrite = app
+            .post("/cp/api/ai/entries/articles/01JW4EXISTDRAFT00000000001/narrate")
+            .acting_as(&edit_uploader)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        narrate_overwrite.assert_forbidden();
+        assert_eq!(narrate_overwrite.json()["permission"], "assets.edit");
+
+        // 4. `asset_alt_text_bulk` returns `502` (`ok: false`) and does NOT broadcast
+        //    `ai.alt_text.staged` when all targets fail (`staged.is_empty() && failedCount > 0`).
+        let broadcasts_before_bulk = _broadcasts.broadcast_named("mcp.action").len();
+        let fail_bulk = app
+            .post("/cp/api/ai/assets/alt-text/bulk")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "paths": ["nonexistent/missing.png"], "scope": "selected" }))
+            .await;
+        fail_bulk.assert_status(502);
+        let fail_bulk_json: Value = fail_bulk.json();
+        assert_eq!(fail_bulk_json["ok"], false);
+        assert_eq!(fail_bulk_json["stagedCount"], 0);
+        assert_eq!(fail_bulk_json["failedCount"], 1);
+        assert_eq!(
+            _broadcasts.broadcast_named("mcp.action").len(),
+            broadcasts_before_bulk,
+            "failed bulk alt-text run with 0 staged proposals must not broadcast awaiting_approval"
+        );
+
+        // 5. `POST /cp/settings/reindex` (`semantic: true`):
+        //    (a) Provider/backend failure returns 500 with static client-safe message (no raw error leak).
+        let _emb_fail = ai::fake_embeddings().reply_with(|req| {
+            req.inputs
+                .iter()
+                .map(|_| ai::Embedding::new(vec![1.0_f32]))
+                .collect()
+        });
+        let fail_reindex = app
+            .post("/cp/settings/reindex")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "semantic": true }))
+            .await;
+        fail_reindex.assert_status(500);
+        assert_eq!(fail_reindex.json()["error"], "semantic_reindex_failed");
+        assert_eq!(
+            fail_reindex.json()["message"],
+            "Failed to rebuild semantic embeddings."
+        );
+        assert!(!fail_reindex.text().contains("dimension mismatch"));
+        drop(_emb_fail);
+
+        //    (b) Exhausted daily budget returns 429 `ai_budget_exhausted` before rate limit/lock.
+        record_daily_token_usage(100_000).await?;
+        let budget_reindex = app
+            .post("/cp/settings/reindex")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "semantic": true }))
+            .await;
+        budget_reindex.assert_status(429);
+        assert_eq!(budget_reindex.json()["error"], "ai_budget_exhausted");
 
         Ok(())
     })

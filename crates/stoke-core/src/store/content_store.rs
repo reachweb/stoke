@@ -2022,12 +2022,18 @@ impl ContentStore {
         let digest = blake3::hash(yaml.as_bytes()).to_hex().to_string();
         let yaml_to_write = yaml;
 
-        tokio::task::spawn_blocking(move || atomic_write_string(&abs_path, &yaml_to_write))
-            .await
-            .map_err(|err| StoreError::Io {
-                path: PathBuf::from("config/stoke.yaml"),
-                source: std::io::Error::other(format!("config writer task failed: {err}")),
-            })??;
+        self.record_self_write(Path::new("config/stoke.yaml"), &digest);
+        if let Err(err) =
+            tokio::task::spawn_blocking(move || atomic_write_string(&abs_path, &yaml_to_write))
+                .await
+                .map_err(|err| StoreError::Io {
+                    path: PathBuf::from("config/stoke.yaml"),
+                    source: std::io::Error::other(format!("config writer task failed: {err}")),
+                })?
+        {
+            self.clear_self_echo(Path::new("config/stoke.yaml"));
+            return Err(err.into());
+        }
 
         let generation = self.reload_full_locked().await?;
         let effective = (*self.config.load_full()).clone();
@@ -4559,5 +4565,27 @@ sites:
             .await
             .unwrap();
         assert_eq!(resaved.content_hash, saved.content_hash);
+    }
+
+    #[tokio::test]
+    async fn update_config_records_self_write_echo_before_writing_disk() {
+        let dir = TempDir::new().unwrap();
+        let store = ContentStore::open(dir.path().to_path_buf(), StokeConfig::default())
+            .await
+            .unwrap();
+
+        let (updated, digest, _gen) = store
+            .update_config(|cfg| {
+                cfg.brand.name = "Echo Guard Brand".to_owned();
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(updated.brand.name, "Echo Guard Brand");
+        assert!(
+            store.is_self_echo(Path::new("config/stoke.yaml"), Some(&digest)),
+            "update_config must retain matching config/stoke.yaml self-write echo to avoid ContentWatcher double-reload"
+        );
     }
 }

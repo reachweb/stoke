@@ -14,6 +14,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AudioTranscriptInspector } from '@/components/media/AudioTranscriptInspector';
 import { GenerateAltTextDialog } from '@/components/media/GenerateAltTextDialog';
 import { GenerateImageSlideout } from '@/components/media/GenerateImageSlideout';
+import {
+    SettingsDesktopNavRail,
+    SettingsMobileNavBar,
+} from '@/components/settings/SettingsNavRail';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { resetSaveScopeRegistryForTest } from '@/hooks/useHotkeys';
 import type { SettingsAiPayload } from '@/types/ai';
@@ -474,6 +478,216 @@ describe('Assets Wave 6 AI components', () => {
             'fieldnotes-episode-14-quiet-editorial-tools.mp3',
         );
     });
+
+    it('sends recursive flag for missing scope, omits it for selected scope, uses neutral toast on 0 staged, and shows Tier: cheapest', async () => {
+        const fetchMock = vi.fn().mockImplementation(async () =>
+            new Response(
+                JSON.stringify({
+                    ok: true,
+                    stagedCount: 0,
+                    failedCount: 0,
+                    message: 'No eligible raster images missing alt text.',
+                }),
+                { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+        );
+        vi.stubGlobal('fetch', fetchMock);
+
+        const onOpenChange = vi.fn();
+        const { rerender } = render(
+            <GenerateAltTextDialog
+                open
+                onOpenChange={onOpenChange}
+                cpPrefix="/cp"
+                folder="stories"
+                recursive={false}
+                missingAltCount={2}
+                selectedAsset={makeRasterAsset()}
+                sites={[SITE_EN]}
+                modelTier="smartest"
+            />,
+        );
+
+        // Info strip accurately reflects AssetAltTextAgent's cheapest tier
+        expect(screen.getByTestId('generate-alt-text-dialog')).toHaveTextContent('Tier: cheapest');
+        expect(screen.getByTestId('generate-alt-text-dialog')).not.toHaveTextContent(
+            'Tier: smartest',
+        );
+
+        fireEvent.click(screen.getByTestId('start-alt-text-workflow-btn'));
+        await waitFor(() => {
+            expect(mocks.toast).toHaveBeenCalledWith('No eligible raster images missing alt text.');
+            expect(screen.getByTestId('start-alt-text-workflow-btn')).toBeEnabled();
+        });
+
+        const missingBody = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body ?? '{}'));
+        expect(missingBody).toEqual({
+            folder: 'stories',
+            scope: 'missing',
+            paths: [],
+            language: 'en',
+            recursive: false,
+        });
+        expect(mocks.toastSuccess).not.toHaveBeenCalled();
+
+        // Switch scope to selected -> recursive must not be sent
+        rerender(
+            <GenerateAltTextDialog
+                open
+                onOpenChange={onOpenChange}
+                cpPrefix="/cp"
+                folder="stories"
+                recursive={false}
+                missingAltCount={2}
+                selectedAsset={makeRasterAsset()}
+                sites={[SITE_EN]}
+                modelTier="smartest"
+            />,
+        );
+        fireEvent.click(screen.getByLabelText(/Selected assets/i));
+        fireEvent.click(screen.getByTestId('start-alt-text-workflow-btn'));
+        await waitFor(() => {
+            expect(fetchMock).toHaveBeenCalledTimes(2);
+            expect(mocks.toast).toHaveBeenCalledTimes(2);
+        });
+
+        const selectedBody = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body ?? '{}'));
+        expect(selectedBody).toEqual({
+            folder: 'stories',
+            scope: 'selected',
+            paths: ['stories/morning-light.jpg'],
+            language: 'en',
+        });
+        expect(selectedBody).not.toHaveProperty('recursive');
+    });
+
+    it('falls back to saving plain transcript without segments when PUT /cp/assets/meta returns 422', async () => {
+        const audioAsset = makeAudioAsset({
+            transcript: 'Full interview transcript.',
+            transcriptSegments: [
+                {
+                    speaker: 'Speaker 1',
+                    startSeconds: 0,
+                    endSeconds: 10,
+                    text: 'Full interview transcript.',
+                },
+            ],
+        });
+        let metaCalls = 0;
+        const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+            if (url.endsWith('/assets/meta') && init?.method === 'PUT') {
+                metaCalls += 1;
+                if (metaCalls === 1) {
+                    return new Response(
+                        JSON.stringify({
+                            ok: false,
+                            message:
+                                'Combined transcript and diarized segments exceed the sidecar metadata size limit.',
+                        }),
+                        { status: 422, headers: { 'Content-Type': 'application/json' } },
+                    );
+                }
+                return new Response(
+                    JSON.stringify({
+                        ok: true,
+                        asset: {
+                            ...audioAsset,
+                            transcript: 'Full interview transcript.',
+                            transcriptSegments: [],
+                        },
+                        message: 'Asset details saved.',
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        });
+        vi.stubGlobal('fetch', fetchMock);
+
+        const onAssetUpdated = vi.fn();
+        render(
+            <AudioTranscriptInspector
+                asset={audioAsset}
+                cpPrefix="/cp"
+                canEdit
+                aiTranscriptionEnabled
+                onAssetUpdated={onAssetUpdated}
+            />,
+        );
+
+        fireEvent.click(screen.getByTestId('save-transcript-meta-btn'));
+        await waitFor(() => expect(onAssetUpdated).toHaveBeenCalledTimes(1));
+
+        expect(metaCalls).toBe(2);
+        const firstPayload = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body ?? '{}'));
+        const retryPayload = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body ?? '{}'));
+        expect(firstPayload.transcriptSegments).toHaveLength(1);
+        expect(retryPayload).toEqual({
+            path: audioAsset.path,
+            transcript: 'Full interview transcript.',
+            transcriptSegments: [],
+        });
+        expect(mocks.toastWarning).toHaveBeenCalledWith(
+            'Saved full transcript text without per-segment timestamps (sidecar metadata limit reached).',
+        );
+        expect(mocks.toastError).not.toHaveBeenCalled();
+    });
+
+    it('syncs generated image to Assets on unmount dismissal and tracks dirty state in GenerateImageSlideout', async () => {
+        const fetchMock = vi.fn(async () =>
+            new Response(
+                JSON.stringify({
+                    ok: true,
+                    path: 'generated/escape-sync.png',
+                    url: '/cp/assets/file/generated/escape-sync.png',
+                    mimeType: 'image/png',
+                    width: 1024,
+                    height: 1024,
+                    bytes: 48000,
+                    alt: 'Initial generated alt',
+                    credit: 'AI generated',
+                }),
+                { status: 201, headers: { 'Content-Type': 'application/json' } },
+            ),
+        );
+        vi.stubGlobal('fetch', fetchMock);
+
+        const onDirtyChange = vi.fn();
+        const onRegisterSaveHandler = vi.fn();
+        const onGeneratedSaved = vi.fn();
+        const { unmount } = render(
+            <GenerateImageSlideout
+                cpPrefix="/cp"
+                defaultFolder="generated"
+                folders={[]}
+                canEditMeta
+                onDirtyChange={onDirtyChange}
+                onRegisterSaveHandler={onRegisterSaveHandler}
+                onGeneratedSaved={onGeneratedSaved}
+                onClose={vi.fn()}
+            />,
+        );
+
+        fireEvent.change(screen.getByTestId('gen-image-prompt'), {
+            target: { value: 'Calm wooden table by a sunlit window' },
+        });
+        fireEvent.click(screen.getByTestId('gen-image-submit-btn'));
+        expect(await screen.findByTestId('gen-image-preview')).toBeInTheDocument();
+
+        // Save handler registered once a generated result exists
+        expect(onRegisterSaveHandler).toHaveBeenCalledWith(expect.any(Function));
+
+        // Editing alt text marks the slideout layer dirty
+        fireEvent.change(screen.getByTestId('gen-image-alt-input'), {
+            target: { value: 'Edited alt before Escape dismiss' },
+        });
+        expect(onDirtyChange).toHaveBeenCalledWith(true, 1);
+
+        // Dismissing via Escape/scrim (unmounting without clicking Save) still syncs Assets
+        unmount();
+        expect(onGeneratedSaved).toHaveBeenCalledTimes(1);
+        expect(onGeneratedSaved).toHaveBeenCalledWith('generated/escape-sync.png');
+    });
 });
 
 // ===========================================================================
@@ -727,6 +941,151 @@ describe('AiInbox/Index.tsx Wave 6 tabs, workflows, and source filter', () => {
         expect(screen.getByText('upsert_entry')).toBeInTheDocument();
         expect(screen.queryByText('Bulk alt text')).not.toBeInTheDocument();
     });
+
+    it('renders accurate mixed-decision batch label for owners and clean Reject all path for non-owner AI admins', async () => {
+        const base = makeWave6InboxPayload();
+        const multiPayload: AiInboxPayload = {
+            ...base,
+            activity: [
+                {
+                    ...base.activity[1],
+                    linkedReviewId: 99,
+                },
+            ],
+            workflows: [
+                {
+                    runId: 'wf_owner',
+                    workflow: 'stoke.ai_editorial_task',
+                    kind: 'editorial_task',
+                    taskId: '01JOWNER',
+                    title: 'Owner multi-call task',
+                    subtitle: 'site: default · awaiting approval',
+                    status: 'waiting',
+                    awaitingApproval: true,
+                    pendingApprovals: [
+                        {
+                            id: 'call_a',
+                            tool: 'upsert_entry_draft',
+                            arguments: { title: 'Draft A' },
+                            reason: 'Draft-only policy',
+                        },
+                        {
+                            id: 'call_b',
+                            tool: 'upsert_entry_draft',
+                            arguments: { title: 'Draft B' },
+                            reason: 'Draft-only policy',
+                        },
+                    ],
+                    canApprove: true,
+                    canReject: true,
+                    canCancel: true,
+                    decideUrl: '/cp/api/ai/tasks/01JOWNER/decide',
+                    cancelUrl: '/cp/ai/workflows/wf_owner/cancel',
+                    createdRelative: '1m ago',
+                },
+                {
+                    runId: 'wf_admin',
+                    workflow: 'stoke.ai_editorial_task',
+                    kind: 'editorial_task',
+                    taskId: '01JADMIN',
+                    title: 'Another editor multi-call task',
+                    subtitle: 'site: default · awaiting approval',
+                    status: 'waiting',
+                    awaitingApproval: true,
+                    pendingApprovals: [
+                        {
+                            id: 'call_c',
+                            tool: 'upsert_entry_draft',
+                            arguments: { title: 'Draft C' },
+                            reason: 'Draft-only policy',
+                        },
+                        {
+                            id: 'call_d',
+                            tool: 'upsert_entry_draft',
+                            arguments: { title: 'Draft D' },
+                            reason: 'Draft-only policy',
+                        },
+                    ],
+                    canApprove: false,
+                    canReject: true,
+                    canCancel: true,
+                    decideUrl: '/cp/api/ai/tasks/01JADMIN/decide',
+                    cancelUrl: '/cp/ai/workflows/wf_admin/cancel',
+                    createdRelative: '2m ago',
+                },
+            ],
+        };
+        mockPageProps = { ...baseSharedProps(true), ...multiPayload };
+        const fetchMock = vi.fn().mockImplementation(async () =>
+            new Response(JSON.stringify({ ok: true, message: 'Done.' }), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+            }),
+        );
+        vi.stubGlobal('fetch', fetchMock);
+
+        renderWithTooltip(<AiInboxPage />);
+
+        // Owner batch bar starts as "Approve all (2)", then switches to mixed-decision label
+        const ownerSubmit = screen.getByTestId('workflow-batch-submit-wf_owner');
+        expect(ownerSubmit).toHaveTextContent('Approve all (2)');
+
+        fireEvent.click(screen.getByTestId('ai-approval-reject-call_a'));
+        expect(ownerSubmit).toHaveTextContent('Submit (1 decided, 1 approve)');
+
+        fireEvent.click(ownerSubmit);
+        await waitFor(() => {
+            expect(fetchMock).toHaveBeenCalledWith(
+                '/cp/api/ai/tasks/01JOWNER/decide',
+                expect.objectContaining({ method: 'POST' }),
+            );
+            expect(mocks.reload).toHaveBeenCalledTimes(1);
+            expect(screen.getByTestId('workflow-batch-reject-wf_admin')).toBeEnabled();
+        });
+        const ownerCall = fetchMock.mock.calls.find(([u]) =>
+            String(u).endsWith('/tasks/01JOWNER/decide'),
+        );
+        expect(JSON.parse(String(ownerCall?.[1]?.body ?? '{}'))).toEqual({
+            byId: {
+                call_a: { action: 'reject' },
+                call_b: { action: 'approve' },
+            },
+        });
+
+        // Non-owner AI admin sees no dead-end staging counter or "Queue reject" label
+        expect(screen.queryByTestId('workflow-batch-submit-wf_admin')).not.toBeInTheDocument();
+        expect(screen.getByTestId('workflow-batch-bar-wf_admin')).toHaveTextContent(
+            '2 pending calls · Only the task owner can approve',
+        );
+        expect(screen.getByTestId('ai-approval-reject-call_c')).toHaveTextContent('Reject');
+        expect(screen.getByTestId('ai-approval-reject-call_c')).not.toHaveTextContent(
+            'Queue reject',
+        );
+
+        fireEvent.click(screen.getByTestId('workflow-batch-reject-wf_admin'));
+        await waitFor(() => {
+            expect(fetchMock).toHaveBeenCalledWith(
+                '/cp/api/ai/tasks/01JADMIN/decide',
+                expect.objectContaining({ method: 'POST' }),
+            );
+            expect(mocks.reload).toHaveBeenCalledTimes(2);
+        });
+        const adminCall = fetchMock.mock.calls.find(([u]) =>
+            String(u).endsWith('/tasks/01JADMIN/decide'),
+        );
+        expect(JSON.parse(String(adminCall?.[1]?.body ?? '{}'))).toEqual({
+            byId: {
+                call_c: { action: 'reject' },
+                call_d: { action: 'reject' },
+            },
+        });
+
+        // Clickable activity row exposes semantic button role and descriptive aria-label
+        fireEvent.click(screen.getByTestId('inbox-tab-activity'));
+        const activityRow = screen.getByTestId('activity-row-2');
+        expect(activityRow).toHaveAttribute('role', 'button');
+        expect(activityRow).toHaveAttribute('aria-label', expect.stringContaining('upsert_entry'));
+    });
 });
 
 // ===========================================================================
@@ -945,5 +1304,83 @@ describe('Settings/Ai.tsx', () => {
             />,
         );
         expect(screen.getByText('01:35')).toBeInTheDocument();
+    });
+
+    it('syncs effective body.ai when envOverrides revert a toggle so Settings/Ai never stays stuck dirty', async () => {
+        mockPageProps = { ...baseSharedProps(true), ...sampleSettingsAi };
+        const fetchMock = vi.fn(async () =>
+            new Response(
+                JSON.stringify({
+                    ok: true,
+                    ai: {
+                        enabled: true,
+                        draftOnlyPolicy: true,
+                        modelTier: 'balanced',
+                        embeddingsEnabled: true,
+                    },
+                    envOverrides: ['STOKE_AI_ENABLED'],
+                    message:
+                        'Saved to config/stoke.yaml, but environment override(s) remain active: STOKE_AI_ENABLED.',
+                }),
+                { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+        );
+        vi.stubGlobal('fetch', fetchMock);
+
+        renderWithTooltip(<SettingsAiPage />);
+        const enableSwitch = screen.getByTestId('switch-ai-enabled');
+        const saveBtn = screen.getByTestId('settings-ai-save-btn');
+        const reindexBtn = screen.getByTestId('btn-reindex-embeddings');
+
+        expect(enableSwitch).toHaveAttribute('data-state', 'checked');
+        expect(reindexBtn).toBeEnabled();
+
+        // Toggle Enable AI off -> form becomes dirty and Reindex disables
+        fireEvent.click(enableSwitch);
+        expect(enableSwitch).toHaveAttribute('data-state', 'unchecked');
+        expect(screen.getByTestId('settings-ai-dirty-indicator')).toBeInTheDocument();
+        expect(saveBtn).toBeEnabled();
+        expect(reindexBtn).toBeDisabled();
+
+        // Save -> server responds with env-overridden `body.ai.enabled: true`
+        fireEvent.click(saveBtn);
+        await waitFor(() => {
+            expect(mocks.toastWarning).toHaveBeenCalled();
+            expect(reindexBtn).toBeEnabled();
+        });
+
+        // Effective state snaps back cleanly so Unsaved clears and Reindex re-enables
+        expect(enableSwitch).toHaveAttribute('data-state', 'checked');
+        expect(screen.queryByTestId('settings-ai-dirty-indicator')).not.toBeInTheDocument();
+        expect(saveBtn).toBeDisabled();
+        expect(mocks.reload).toHaveBeenCalled();
+    });
+
+    it('keeps MCP tokens as a clickable link in SettingsNavRail when activeKey is mcp on Settings/Index', () => {
+        const onSelectIndexTab = vi.fn();
+        render(
+            <>
+                <SettingsDesktopNavRail
+                    activeKey="mcp"
+                    settingsUrl="/cp/settings"
+                    aiSettingsUrl="/cp/settings/ai"
+                    tokensUrl="/cp/settings/tokens"
+                    onSelectIndexTab={onSelectIndexTab}
+                />
+                <SettingsMobileNavBar
+                    activeKey="mcp"
+                    settingsUrl="/cp/settings"
+                    aiSettingsUrl="/cp/settings/ai"
+                    tokensUrl="/cp/settings/tokens"
+                    onSelectIndexTab={onSelectIndexTab}
+                />
+            </>,
+        );
+
+        const mcpLinks = screen.getAllByRole('link', { name: 'MCP tokens' });
+        expect(mcpLinks).toHaveLength(2);
+        for (const link of mcpLinks) {
+            expect(link).toHaveAttribute('href', '/cp/settings/tokens');
+        }
     });
 });

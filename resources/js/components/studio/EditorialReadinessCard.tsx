@@ -31,7 +31,7 @@ import type {
 export interface EditorialReadinessCardProps {
     readiness: EditorialReadinessDto | null;
     taxonomies: readonly TaxonomyTermSuggestionsDto[];
-    /** Lowercase slugs / IDs of terms already assigned to the entry so suggestions never duplicate them. */
+    /** Lowercase taxonomy-scoped keys (`${taxonomy}:${slug}` / `${taxonomy}:${termId}`) or term IDs already assigned to the entry. */
     assignedTermValues: ReadonlySet<string>;
     loading?: boolean;
     disabled?: boolean;
@@ -99,21 +99,33 @@ export function EditorialReadinessCard({
 
     // Flatten and filter out any tag/term already present on the entry (`frame:y09kmyp1b6`).
     const suggestedItems = React.useMemo(() => {
-        const out: Array<{ taxonomy: string; term: SuggestedTaxonomyTermDto }> = [];
+        const out: Array<{
+            taxonomy: string;
+            taxonomyTitle: string;
+            term: SuggestedTaxonomyTermDto;
+        }> = [];
         const seen = new Set<string>();
         for (const group of taxonomies) {
+            const taxKey = group.taxonomy.toLowerCase();
             for (const term of group.suggestions) {
                 const slugKey = term.slug.toLowerCase();
                 const idKey = term.termId.toLowerCase();
+                const scopedSlugKey = `${taxKey}:${slugKey}`;
+                const scopedIdKey = `${taxKey}:${idKey}`;
                 if (
-                    assignedTermValues.has(slugKey) ||
+                    assignedTermValues.has(scopedSlugKey) ||
+                    assignedTermValues.has(scopedIdKey) ||
                     assignedTermValues.has(idKey) ||
-                    seen.has(`${group.taxonomy}:${slugKey}`)
+                    seen.has(scopedSlugKey)
                 ) {
                     continue;
                 }
-                seen.add(`${group.taxonomy}:${slugKey}`);
-                out.push({ taxonomy: group.taxonomy, term });
+                seen.add(scopedSlugKey);
+                out.push({
+                    taxonomy: group.taxonomy,
+                    taxonomyTitle: group.taxonomyTitle || group.taxonomy,
+                    term,
+                });
             }
         }
         return out;
@@ -300,16 +312,18 @@ export function EditorialReadinessCard({
                                 data-testid="suggested-tags-list"
                                 className="flex flex-wrap gap-1.5"
                             >
-                                {suggestedItems.map(({ taxonomy, term }) => {
+                                {suggestedItems.map(({ taxonomy, taxonomyTitle, term }) => {
                                     const pct = Math.round(
                                         (Number.isFinite(term.probability) ? term.probability : 0) *
                                             100,
                                     );
+                                    const termLabel = term.title || term.slug;
                                     return (
                                         <button
                                             key={`${taxonomy}:${term.slug}`}
                                             type="button"
                                             disabled={termEditDisabled}
+                                            aria-label={`Add ${termLabel} to ${taxonomyTitle} (${pct}% confidence)`}
                                             data-testid={`suggested-tag-${term.slug}`}
                                             onClick={() => onAddSuggestedTerm(taxonomy, term)}
                                             className="inline-flex h-6 items-center gap-1 rounded-sm border border-border bg-surface px-2 text-[11.5px] text-ink transition-colors hover:border-border-strong hover:bg-subtle disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"

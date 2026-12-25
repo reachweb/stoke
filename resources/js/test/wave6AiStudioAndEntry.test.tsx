@@ -10,6 +10,7 @@
 import * as React from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { buildProposedFieldDiffs } from '@/components/studio/AiApprovalCard';
 import {
     AiApprovalCard,
     AiStudioDrawerBody,
@@ -21,8 +22,10 @@ import { resetSaveScopeRegistryForTest } from '@/hooks/useHotkeys';
 import {
     consumeAiSseResponse,
     hydrateConversationTurns,
+    stripEntryContextTag,
     summarizeToolOutput,
 } from '@/lib/aiStream';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import type { EntryEditorPayload, EntryLocale } from '@/types/blueprint';
 import type { SharedAiConfig, SharedPageProps, SharedSite } from '@/types/inertia';
 
@@ -378,6 +381,9 @@ describe('aiStream.ts SSE parser & conversation hydration', () => {
         expect(summarizeToolOutput('upsert_entry_draft', { kind: 'text', value: 'x' }, true, false)).toBe(
             'failed',
         );
+        expect(
+            summarizeToolOutput('check_broken_links', { kind: 'json', value: { broken_link_count: 3 } }),
+        ).toBe('3 broken');
         expect(summarizeToolOutput('check_broken_links', { kind: 'json', value: { broken_count: 2 } })).toBe(
             '2 broken',
         );
@@ -387,9 +393,18 @@ describe('aiStream.ts SSE parser & conversation hydration', () => {
         expect(summarizeToolOutput('search_content', { kind: 'json', value: { total: 1 } })).toBe(
             '1 related entry',
         );
-        expect(summarizeToolOutput('list_collections', { kind: 'json', value: { collections: [1, 2] } })).toBe(
-            '2 collections',
-        );
+        expect(
+            summarizeToolOutput('list_collections', {
+                kind: 'json',
+                value: { count: 2, collections: [1, 2] },
+            }),
+        ).toBe('2 collections');
+        expect(
+            summarizeToolOutput('list_collections', {
+                kind: 'json',
+                value: { count: 1, collections: [1] },
+            }),
+        ).toBe('1 collection');
         expect(summarizeToolOutput('query_entries', { kind: 'json', value: { entries: [1] } })).toBe(
             '1 entry',
         );
@@ -462,6 +477,79 @@ describe('aiStream.ts SSE parser & conversation hydration', () => {
         expect(turns[1].tools[0].status).toBe('done');
         expect(turns[1].tools[0].summary).toBe('0 broken');
     });
+
+    it('parses tool_input_error using laravel::ai wire keys (error + tool_name) with fallback to message + name', async () => {
+        const resp = makeSseResponse([
+            'event: tool_input_error\ndata: {"type":"tool_input_error","id":"call_trunc","tool_name":"upsert_entry_draft","error":"JSON truncated at byte 128"}\n\n',
+            'event: tool_input_error\ndata: {"type":"tool_input_error","name":"update_asset_meta","message":"Invalid focal_point"}\n\n',
+        ]);
+
+        const onToolInputError = vi.fn();
+        await consumeAiSseResponse(resp, { onToolInputError });
+
+        expect(onToolInputError).toHaveBeenNthCalledWith(1, {
+            id: 'call_trunc',
+            name: 'upsert_entry_draft',
+            message: 'JSON truncated at byte 128',
+        });
+        expect(onToolInputError).toHaveBeenNthCalledWith(2, {
+            id: undefined,
+            name: 'update_asset_meta',
+            message: 'Invalid focal_point',
+        });
+    });
+
+    it('strips both complete and 100-char truncated [Open entry: ...] markers', () => {
+        expect(
+            stripEntryContextTag(
+                'Tighten intro\n\n[Open entry: collection="articles", id="01J1", slug="quiet-tools", site="default"]',
+            ),
+        ).toBe('Tighten intro');
+        expect(
+            stripEntryContextTag(
+                'Please check all internal links and tighten the summary\n\n[Open entry: collection="articles", id="01J',
+            ),
+        ).toBe('Please check all internal links and tighten the summary');
+    });
+
+    it('copyTextToClipboard mounts fallback textarea inside open dialog and restores activeElement focus', async () => {
+        const origClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+        const origExecCommand = document.execCommand;
+        Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+
+        const dialog = document.createElement('div');
+        dialog.setAttribute('role', 'dialog');
+        const triggerBtn = document.createElement('button');
+        triggerBtn.type = 'button';
+        triggerBtn.textContent = 'Copy';
+        dialog.appendChild(triggerBtn);
+        document.body.appendChild(dialog);
+        triggerBtn.focus();
+
+        let textareaParentInsideDialog = false;
+        let selectedValue = '';
+        document.execCommand = vi.fn(() => {
+            const area = dialog.querySelector('textarea');
+            textareaParentInsideDialog = Boolean(area && area.parentElement === dialog);
+            selectedValue = area?.value ?? '';
+            return true;
+        });
+
+        try {
+            const ok = await copyTextToClipboard('Copied token value');
+            expect(ok).toBe(true);
+            expect(textareaParentInsideDialog).toBe(true);
+            expect(selectedValue).toBe('Copied token value');
+            expect(dialog.querySelector('textarea')).toBeNull();
+            expect(document.activeElement).toBe(triggerBtn);
+        } finally {
+            document.execCommand = origExecCommand;
+            if (origClipboard) {
+                Object.defineProperty(navigator, 'clipboard', origClipboard);
+            }
+            dialog.remove();
+        }
+    });
 });
 
 // ===========================================================================
@@ -476,7 +564,7 @@ describe('EditorialReadinessCard & LocalizationPanel AI triggers', () => {
             <EditorialReadinessCard
                 readiness={null}
                 taxonomies={[]}
-                assignedTermValues={new Set(['design'])}
+                assignedTermValues={new Set(['tags:design'])}
                 onCheck={onCheck}
                 onAddSuggestedTerm={onAddSuggestedTerm}
             />,
@@ -514,21 +602,37 @@ describe('EditorialReadinessCard & LocalizationPanel AI triggers', () => {
                             {
                                 slug: 'design',
                                 title: 'Design',
-                                termId: 'design',
+                                termId: 'tags::design',
                                 probability: 0.96,
                                 confidence: 0.94,
                             },
                             {
                                 slug: 'guide',
                                 title: 'Guide',
-                                termId: 'guide',
+                                termId: 'tags::guide',
                                 probability: 0.88,
                                 confidence: 0.88,
                             },
                         ],
                     },
+                    {
+                        taxonomy: 'categories',
+                        taxonomyTitle: 'Categories',
+                        threshold: 0.65,
+                        totalTerms: 1,
+                        truncated: false,
+                        suggestions: [
+                            {
+                                slug: 'design',
+                                title: 'Design',
+                                termId: 'categories::design',
+                                probability: 0.82,
+                                confidence: 0.82,
+                            },
+                        ],
+                    },
                 ]}
-                assignedTermValues={new Set(['design'])}
+                assignedTermValues={new Set(['tags:design'])}
                 onCheck={onCheck}
                 onAddSuggestedTerm={onAddSuggestedTerm}
             />,
@@ -540,9 +644,22 @@ describe('EditorialReadinessCard & LocalizationPanel AI triggers', () => {
         expect(screen.getByText('Needs work')).toBeInTheDocument();
         expect(screen.getByText('Detected')).toBeInTheDocument();
 
-        // Already-assigned "design" is filtered out; "guide" pill is clickable with confidence %
-        expect(screen.queryByTestId('suggested-tag-design')).not.toBeInTheDocument();
+        // Already-assigned `tags:design` is filtered out, while `categories:design` stays visible.
+        expect(
+            screen.queryByRole('button', { name: 'Add Design to Tags (96% confidence)' }),
+        ).not.toBeInTheDocument();
+        const categoryDesignBtn = screen.getByRole('button', {
+            name: 'Add Design to Categories (82% confidence)',
+        });
+        expect(categoryDesignBtn).toBeInTheDocument();
+        fireEvent.click(categoryDesignBtn);
+        expect(onAddSuggestedTerm).toHaveBeenCalledWith(
+            'categories',
+            expect.objectContaining({ slug: 'design', termId: 'categories::design' }),
+        );
+
         const guideBtn = screen.getByTestId('suggested-tag-guide');
+        expect(guideBtn).toHaveAttribute('aria-label', 'Add Guide to Tags (88% confidence)');
         expect(guideBtn).toHaveTextContent('guide');
         expect(guideBtn).toHaveTextContent('88%');
         fireEvent.click(guideBtn);
@@ -1083,5 +1200,560 @@ describe('Entries/Edit.tsx Wave 6 AI surfaces', () => {
         expect(screen.getByTestId('ai-approval-edit-textarea-call_edit_keep')).toHaveValue(
             '{"title":"User typing"}',
         );
+    });
+
+    it('emits all sensitive approval args, deduplicates colliding data.* keys, and preserves batch-mode edited args', async () => {
+        const upsertDiffs = buildProposedFieldDiffs(
+            {
+                id: 'call_meta',
+                tool: 'upsert_entry_draft',
+                arguments: {
+                    collection: 'articles',
+                    site: 'default',
+                    id: '01J1',
+                    blueprint: 'article',
+                    published_at: '2026-12-25T10:00:00Z',
+                    origin_id: '01J0',
+                    expected_etag: 'etag-1',
+                    commit_message: 'Tighten copy',
+                    slug: 'quiet-tools',
+                    data: {
+                        id: 'external-ref-7',
+                        slug: 'inner-slug',
+                        title: 'Updated title',
+                    },
+                    extra_flag: true,
+                },
+            },
+            { title: 'Old title' },
+        );
+
+        const handles = upsertDiffs.map((d) => d.handle);
+        expect(new Set(handles).size).toBe(handles.length);
+        expect(handles).toEqual(
+            expect.arrayContaining([
+                'collection',
+                'site',
+                'id',
+                'blueprint',
+                'published_at',
+                'origin_id',
+                'expected_etag',
+                'commit_message',
+                'slug',
+                'data.id',
+                'data.slug',
+                'title',
+                'extra_flag',
+            ]),
+        );
+
+        const assetDiffs = buildProposedFieldDiffs({
+            id: 'call_asset',
+            tool: 'update_asset_meta',
+            arguments: {
+                path: 'stories/hero.jpg',
+                alt: 'Autumn desk',
+                focal_point: [0.4, 0.25],
+                custom_meta: 'kept',
+            },
+        });
+        expect(assetDiffs.map((d) => d.handle)).toEqual([
+            'path',
+            'alt',
+            'focal_point',
+            'custom_meta',
+        ]);
+
+        // Batch-mode edited args appear in diff preview and persist when re-opening Edit args
+        const onDecide = vi.fn();
+        const approval = {
+            id: 'call_batch_edit',
+            tool: 'upsert_entry_draft',
+            arguments: { title: 'Original Batch Title' },
+            reason: 'Review draft',
+        };
+        const { rerender } = render(
+            <AiApprovalCard
+                approval={approval}
+                currentEntryData={{ title: 'Current Title' }}
+                batchMode
+                stagedDecision={null}
+                onDecide={onDecide}
+            />,
+        );
+        fireEvent.click(screen.getByTestId('ai-approval-edit-call_batch_edit'));
+        fireEvent.change(screen.getByTestId('ai-approval-edit-textarea-call_batch_edit'), {
+            target: { value: JSON.stringify({ title: 'Queued Batch Title' }) },
+        });
+        fireEvent.click(screen.getByTestId('ai-approval-save-edit-call_batch_edit'));
+        await waitFor(() => {
+            expect(onDecide).toHaveBeenCalledWith('call_batch_edit', {
+                action: 'edit',
+                arguments: { title: 'Queued Batch Title' },
+            });
+            expect(
+                screen.queryByTestId('ai-approval-edit-textarea-call_batch_edit'),
+            ).not.toBeInTheDocument();
+        });
+
+        rerender(
+            <AiApprovalCard
+                approval={approval}
+                currentEntryData={{ title: 'Current Title' }}
+                batchMode
+                stagedDecision={{ action: 'edit', arguments: { title: 'Queued Batch Title' } }}
+                onDecide={onDecide}
+            />,
+        );
+        const card = screen.getByTestId('ai-approval-card-call_batch_edit');
+        expect(card).toHaveTextContent('Queued Batch');
+        expect(card).not.toHaveTextContent('Original Batch');
+
+        fireEvent.click(screen.getByTestId('ai-approval-edit-call_batch_edit'));
+        expect(screen.getByTestId('ai-approval-edit-textarea-call_batch_edit')).toHaveValue(
+            JSON.stringify({ title: 'Queued Batch Title' }, null, 2),
+        );
+    });
+
+    it('reports stopped_by max_steps & stop_condition halts without false approval success toasts', async () => {
+        for (const scenario of [
+            {
+                stoppedBy: 'max_steps',
+                expectedMessage: 'AI Studio paused because the maximum step limit was reached.',
+            },
+            {
+                stoppedBy: 'stop_condition',
+                expectedMessage:
+                    'AI Studio paused because the run step limit or token budget was reached.',
+            },
+        ]) {
+            vi.clearAllMocks();
+            const fetchMock = vi.fn(async (url: string) => {
+                if (url.includes('/conversations?')) {
+                    return new Response(JSON.stringify({ conversations: [] }), {
+                        status: 200,
+                        headers: { 'Content-Type': 'application/json' },
+                    });
+                }
+                if (url.includes('/api/ai/chat')) {
+                    return makeSseResponse([
+                        `event: tool_approval_request\ndata: ${JSON.stringify({
+                            type: 'tool_approval_request',
+                            pending_approvals: [
+                                {
+                                    id: 'call_halt',
+                                    tool: 'upsert_entry_draft',
+                                    arguments: { title: 'Draft' },
+                                },
+                            ],
+                        })}\n\n`,
+                        `event: finished\ndata: ${JSON.stringify({
+                            type: 'finished',
+                            conversation_id: 'conv_halt',
+                            output: '',
+                        })}\n\n`,
+                    ]);
+                }
+                if (url.includes('/conversations/conv_halt/approvals')) {
+                    return makeSseResponse([
+                        `event: finished\ndata: ${JSON.stringify({
+                            type: 'finished',
+                            conversation_id: 'conv_halt',
+                            stopped_by: scenario.stoppedBy,
+                            output: '   ',
+                        })}\n\n`,
+                    ]);
+                }
+                return new Response(JSON.stringify({ ok: true }), { status: 200 });
+            });
+            vi.stubGlobal('fetch', fetchMock);
+
+            const { unmount } = render(
+                <AiStudioDrawerBody
+                    cpPrefix="/cp"
+                    site="default"
+                    modelTier="balanced"
+                    draftOnlyPolicy
+                    onClose={vi.fn()}
+                />,
+            );
+
+            fireEvent.change(screen.getByTestId('ai-studio-composer-input'), {
+                target: { value: 'Update entry' },
+            });
+            fireEvent.click(screen.getByTestId('ai-studio-send-btn'));
+            fireEvent.click(await screen.findByTestId('ai-approval-approve-call_halt'));
+
+            expect(await screen.findByRole('alert')).toHaveTextContent(scenario.expectedMessage);
+            expect(mocks.toastError).toHaveBeenCalledWith(scenario.expectedMessage);
+            expect(mocks.toastSuccess).not.toHaveBeenCalledWith(
+                'Approved and applied tool action.',
+            );
+            unmount();
+        }
+    });
+
+    it('recovers from 409 approval_mismatch and 409 approval_required by resyncing conversation state', async () => {
+        let approvalResynced = false;
+        const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+            if (url.includes('/conversations?')) {
+                return new Response(
+                    JSON.stringify({
+                        conversations: [
+                            {
+                                id: 'conv_409',
+                                title: 'Stale approval thread',
+                                meta: { site: 'default' },
+                                messageCount: 2,
+                                awaitingApproval: false,
+                                pendingApprovalCount: 0,
+                                createdAt: '2026-12-20T09:00:00Z',
+                                updatedAt: '2026-12-20T09:05:00Z',
+                            },
+                        ],
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            if (url.includes('/api/ai/chat') && init?.method === 'POST') {
+                const parsed = JSON.parse(String(init.body ?? '{}')) as {
+                    conversationId?: string;
+                };
+                if (!parsed.conversationId) {
+                    return makeSseResponse([
+                        `event: tool_approval_request\ndata: ${JSON.stringify({
+                            type: 'tool_approval_request',
+                            pending_approvals: [
+                                {
+                                    id: 'call_stale',
+                                    tool: 'upsert_entry_draft',
+                                    arguments: { title: 'Stale edit' },
+                                },
+                            ],
+                        })}\n\n`,
+                        `event: finished\ndata: ${JSON.stringify({
+                            type: 'finished',
+                            conversation_id: 'conv_409',
+                            output: '',
+                        })}\n\n`,
+                    ]);
+                }
+                return new Response(
+                    JSON.stringify({
+                        error: 'approval_required',
+                        message: 'This conversation has pending tool approvals.',
+                    }),
+                    { status: 409, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            if (url.includes('/conversations/conv_409/approvals')) {
+                return new Response(
+                    JSON.stringify({
+                        error: 'approval_mismatch',
+                        message: 'These tool calls were already decided.',
+                    }),
+                    { status: 409, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            if (url.endsWith('/conversations/conv_409')) {
+                if (!approvalResynced) {
+                    approvalResynced = true;
+                    return new Response(
+                        JSON.stringify({
+                            ok: true,
+                            conversation: {
+                                id: 'conv_409',
+                                title: 'Stale approval thread',
+                                meta: { site: 'default' },
+                                awaitingApproval: false,
+                                createdAt: '2026-12-20T09:00:00Z',
+                                updatedAt: '2026-12-20T09:06:00Z',
+                            },
+                            messages: [
+                                {
+                                    id: 1,
+                                    agent: 'StokeEditorialAgent',
+                                    role: 'assistant',
+                                    status: 'complete',
+                                    content: 'Resolved in another tab.',
+                                    createdAt: '2026-12-20T09:06:00Z',
+                                },
+                            ],
+                            pendingApprovals: [],
+                            pagination: { limit: 50, hasMore: false, nextBeforeId: null },
+                        }),
+                        { status: 200, headers: { 'Content-Type': 'application/json' } },
+                    );
+                }
+                return new Response(
+                    JSON.stringify({
+                        ok: true,
+                        conversation: {
+                            id: 'conv_409',
+                            title: 'Stale approval thread',
+                            meta: { site: 'default' },
+                            awaitingApproval: true,
+                            createdAt: '2026-12-20T09:00:00Z',
+                            updatedAt: '2026-12-20T09:07:00Z',
+                        },
+                        messages: [],
+                        pendingApprovals: [
+                            {
+                                id: 'call_from_server',
+                                tool: 'upsert_entry_draft',
+                                arguments: { title: 'Pending server write' },
+                            },
+                        ],
+                        pagination: { limit: 50, hasMore: false, nextBeforeId: null },
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        });
+        vi.stubGlobal('fetch', fetchMock);
+
+        render(
+            <AiStudioDrawerBody
+                cpPrefix="/cp"
+                site="default"
+                modelTier="balanced"
+                draftOnlyPolicy
+                onClose={vi.fn()}
+            />,
+        );
+
+        // Turn 1 yields a pending approval
+        const composer = screen.getByTestId('ai-studio-composer-input');
+        fireEvent.change(composer, { target: { value: 'Start edit' } });
+        fireEvent.click(screen.getByTestId('ai-studio-send-btn'));
+        fireEvent.click(await screen.findByTestId('ai-approval-approve-call_stale'));
+
+        // 409 approval_mismatch triggers resync: stale card clears, composer unlocks, alert persists
+        expect(await screen.findByText('Resolved in another tab.')).toBeInTheDocument();
+        expect(screen.queryByTestId('ai-approval-card-call_stale')).not.toBeInTheDocument();
+        expect(composer).not.toBeDisabled();
+        expect(screen.getByRole('alert')).toHaveTextContent(
+            'These tool calls were already decided.',
+        );
+
+        // Next chat send gets 409 approval_required: failed user bubble removed, inputText restored,
+        // and server's pending approval card surfaces cleanly.
+        fireEvent.change(composer, { target: { value: 'Write a conclusion' } });
+        fireEvent.click(screen.getByTestId('ai-studio-send-btn'));
+
+        expect(await screen.findByTestId('ai-approval-card-call_from_server')).toBeInTheDocument();
+        expect(composer).toHaveValue('Write a conclusion');
+        expect(
+            screen.queryByText('Write a conclusion', { selector: 'div' }),
+        ).not.toBeInTheDocument();
+        expect(screen.getByRole('alert')).toHaveTextContent(
+            'This conversation has pending tool approvals.',
+        );
+    });
+
+    it('unblocks decidingApproval if DELETE fails during an active approval and guards IME Enter & cross-site diffs', async () => {
+        const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+            if (url.includes('/conversations?')) {
+                return new Response(
+                    JSON.stringify({
+                        conversations: [
+                            {
+                                id: 'conv_en',
+                                title: 'English thread',
+                                meta: { site: 'default' },
+                                messageCount: 2,
+                                awaitingApproval: true,
+                                pendingApprovalCount: 1,
+                                createdAt: '2026-12-20T09:00:00Z',
+                                updatedAt: '2026-12-20T09:05:00Z',
+                            },
+                        ],
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            if (url.endsWith('/conversations/conv_en') && init?.method === 'DELETE') {
+                return new Response(JSON.stringify({ message: 'Delete failed.' }), {
+                    status: 500,
+                    headers: { 'Content-Type': 'application/json' },
+                });
+            }
+            if (url.endsWith('/conversations/conv_en')) {
+                return new Response(
+                    JSON.stringify({
+                        ok: true,
+                        conversation: {
+                            id: 'conv_en',
+                            title: 'English thread',
+                            meta: { site: 'default' },
+                            awaitingApproval: true,
+                            createdAt: '2026-12-20T09:00:00Z',
+                            updatedAt: '2026-12-20T09:05:00Z',
+                        },
+                        messages: [],
+                        pendingApprovals: [
+                            {
+                                id: 'call_en_1',
+                                tool: 'upsert_entry_draft',
+                                arguments: {
+                                    collection: 'articles',
+                                    slug: 'quiet-tools',
+                                    data: { summary: 'English summary update' },
+                                },
+                                reason: 'English draft write',
+                            },
+                        ],
+                        pagination: { limit: 50, hasMore: false, nextBeforeId: null },
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            if (url.includes('/conversations/conv_en/approvals')) {
+                return new Promise<Response>((_resolve, reject) => {
+                    init?.signal?.addEventListener('abort', () => {
+                        reject(new DOMException('Aborted', 'AbortError'));
+                    });
+                });
+            }
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        });
+        vi.stubGlobal('fetch', fetchMock);
+
+        render(
+            <AiStudioDrawerBody
+                cpPrefix="/cp"
+                site="fr"
+                modelTier="balanced"
+                draftOnlyPolicy
+                entryContext={{
+                    entryId: '01JFR',
+                    collection: 'articles',
+                    collectionTitle: 'Articles',
+                    site: 'fr',
+                    title: 'Outils calmes',
+                    slug: 'quiet-tools',
+                    currentData: { summary: 'Ancien résumé français' },
+                }}
+                onClose={vi.fn()}
+            />,
+        );
+
+        // Conversation switcher has descriptive aria-label
+        const switcher = screen.getByTestId('ai-studio-conversation-switcher');
+        expect(switcher).toHaveAttribute('aria-label', 'Switch conversation: New conversation');
+
+        // IME composition Enter (keyCode 229) must not submit the composer
+        const composer = screen.getByTestId('ai-studio-composer-input');
+        fireEvent.change(composer, { target: { value: '日本語' } });
+        fireEvent.keyDown(composer, { key: 'Enter', keyCode: 229 });
+        expect(fetchMock).not.toHaveBeenCalledWith(
+            expect.stringContaining('/api/ai/chat'),
+            expect.anything(),
+        );
+
+        // Load cross-site English conversation while viewing French entry
+        await waitFor(() =>
+            expect(fetchMock).toHaveBeenCalledWith(
+                expect.stringContaining('/api/ai/conversations?'),
+                expect.anything(),
+            ),
+        );
+        fireEvent.keyDown(switcher, { key: 'Enter' });
+        fireEvent.click(await screen.findByText('English thread'));
+
+        // Approval omitting `args.site` defaults to conversation site (`default`), NOT `fr` entry
+        const enCard = await screen.findByTestId('ai-approval-card-call_en_1');
+        expect(enCard).toHaveTextContent('English summary update');
+        expect(enCard).not.toHaveTextContent('Ancien résumé français');
+
+        // Start approval (stays pending), then trigger active conversation delete that returns 500:
+        // `decidingApproval` must be reset so Approve button is not permanently locked.
+        fireEvent.click(screen.getByTestId('ai-approval-approve-call_en_1'));
+        expect(screen.getByTestId('ai-approval-approve-call_en_1')).toBeDisabled();
+
+        fireEvent.click(screen.getByTestId('ai-studio-delete-conv-btn'));
+        fireEvent.click(screen.getByTestId('ai-studio-confirm-delete-conv-btn'));
+
+        await waitFor(() => {
+            expect(mocks.toastError).toHaveBeenCalledWith('Delete failed.');
+        });
+        expect(screen.getByTestId('ai-approval-approve-call_en_1')).not.toBeDisabled();
+    });
+
+    it('keeps AI Studio entryContext live across editor edits and resets slideout stack on entry navigation', async () => {
+        setupSharedProps(makeEnabledAiConfig());
+        const payload = makeEntryPayload();
+
+        const fetchMock = vi.fn(async (url: string) => {
+            if (url.includes('/api/ai/conversations?')) {
+                return new Response(JSON.stringify({ conversations: [] }), {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                });
+            }
+            if (url.includes('/api/ai/chat')) {
+                return makeSseResponse([
+                    `event: tool_approval_request\ndata: ${JSON.stringify({
+                        type: 'tool_approval_request',
+                        pending_approvals: [
+                            {
+                                id: 'call_live_diff',
+                                tool: 'upsert_entry_draft',
+                                arguments: {
+                                    id: '01JARTICLE0000000000000001',
+                                    data: { summary: 'AI tightened summary.' },
+                                },
+                                reason: 'Tighten summary',
+                            },
+                        ],
+                    })}\n\n`,
+                    `event: finished\ndata: ${JSON.stringify({
+                        type: 'finished',
+                        conversation_id: 'conv_live',
+                        output: '',
+                    })}\n\n`,
+                ]);
+            }
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        });
+        vi.stubGlobal('fetch', fetchMock);
+
+        const { rerender } = renderWithTooltip(<EntriesEditPage {...payload} />);
+
+        // Open AI Studio drawer first, then edit the summary in the editor
+        fireEvent.keyDown(window, { key: 'j', metaKey: true });
+        expect(await screen.findByTestId('ai-studio-drawer')).toBeInTheDocument();
+
+        const summaryInput = screen.getByDisplayValue('Notes on calm interfaces.');
+        fireEvent.change(summaryInput, { target: { value: 'Live edited summary.' } });
+
+        fireEvent.change(screen.getByTestId('ai-studio-composer-input'), {
+            target: { value: 'Tighten the summary' },
+        });
+        fireEvent.click(screen.getByTestId('ai-studio-send-btn'));
+
+        // Approval diff must compare against the live edited summary, not the initial snapshot
+        const diffCard = await screen.findByTestId('ai-approval-card-call_live_diff');
+        expect(diffCard).toHaveTextContent('Live edited');
+        expect(diffCard).not.toHaveTextContent('Notes on calm interfaces.');
+
+        // Navigating to a different entry remounts SlideoutStackProvider and closes AI Studio
+        const otherPayload: EntryEditorPayload = {
+            ...payload,
+            entry: {
+                ...payload.entry,
+                id: '01JARTICLE0000000000000002',
+                slug: 'another-entry',
+                data: { ...payload.entry.data, title: 'Another entry' },
+            },
+        };
+        rerender(
+            <TooltipProvider>
+                <EntriesEditPage {...otherPayload} />
+            </TooltipProvider>,
+        );
+        expect(screen.queryByTestId('ai-studio-drawer')).not.toBeInTheDocument();
     });
 });

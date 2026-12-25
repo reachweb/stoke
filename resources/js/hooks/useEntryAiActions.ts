@@ -378,13 +378,50 @@ export function useEntryAiActions({
         const set = new Set<string>();
         for (const f of allFields) {
             if (f.type !== 'terms') continue;
+            const single =
+                typeof f.config?.taxonomy === 'string' && f.config.taxonomy.trim()
+                    ? f.config.taxonomy.trim().toLowerCase()
+                    : null;
+            const multi = Array.isArray(f.config?.taxonomies)
+                ? f.config.taxonomies
+                      .filter((t): t is string => typeof t === 'string' && Boolean(t.trim()))
+                      .map((t) => t.trim().toLowerCase())
+                : [];
+            const fieldTaxonomies = Array.from(
+                new Set(
+                    single
+                        ? [single, ...multi]
+                        : multi.length > 0
+                          ? multi
+                          : [f.handle.toLowerCase()],
+                ),
+            );
+
+            const rawValues: string[] = [];
             const val = watchedData[f.handle];
             if (typeof val === 'string' && val.trim()) {
-                set.add(val.trim().toLowerCase());
+                rawValues.push(val.trim().toLowerCase());
             } else if (Array.isArray(val)) {
                 for (const item of val) {
                     if (typeof item === 'string' && item.trim()) {
-                        set.add(item.trim().toLowerCase());
+                        rawValues.push(item.trim().toLowerCase());
+                    }
+                }
+            }
+
+            for (const raw of rawValues) {
+                if (raw.includes('::')) {
+                    set.add(raw);
+                    const [tax, ...rest] = raw.split('::');
+                    const slug = rest.join('::');
+                    if (tax && slug) {
+                        set.add(`${tax}:${slug}`);
+                    }
+                } else if (raw.includes(':')) {
+                    set.add(raw);
+                } else {
+                    for (const tax of fieldTaxonomies) {
+                        set.add(`${tax}:${raw}`);
                     }
                 }
             }

@@ -33,8 +33,9 @@ use stoke_core::search::{SearchError, SearchIndex, SemanticSearchIndex};
 use stoke_core::store::StoreError;
 use stoke_templates::{FilesystemAssetChecker, ProjectValidator};
 
+use crate::ai::ensure_daily_budget_available;
 use crate::compat::ai::{
-    AiCapability, build_ai_config_for_workspace, build_ai_status_report,
+    AiCapability, build_ai_config_for_workspace, build_ai_status_report, ensure_ai_capability,
 };
 use crate::compat::inertia::{FieldError, render_cp, to_invalid_input};
 use crate::compat::workflow::jiff_to_chrono;
@@ -540,6 +541,16 @@ pub async fn update(
     )
     .await;
 
+    state
+        .auto_commit_if_enabled(
+            &["config/stoke.yaml".to_owned()],
+            "config",
+            "update",
+            "settings",
+            &stoke_git::GitAuthor::new(&user.name, &user.email),
+        )
+        .await;
+
     let cp_prefix = original_cp_prefix.trim_end_matches('/');
     let message = "Settings saved and reloaded.";
     if wants_json_api(&request) {
@@ -900,7 +911,7 @@ pub async fn ai_index(
     let (backend_label, indexed_entries, last_synced_label) =
         load_semantic_search_metrics(total_entries).await;
 
-    let last_saved = AuditLog::query()
+    let last_saved_row = AuditLog::query()
         .filter(
             AuditLog::action.eq("cp.settings.ai.update") | AuditLog::action.eq("cp.settings.update"),
         )
@@ -908,16 +919,35 @@ pub async fn ai_index(
         .first()
         .await
         .ok()
-        .flatten()
-        .map(|row| {
-            let dt = jiff_to_chrono(row.created_at).unwrap_or_else(|_| Utc::now());
-            json!({
-                "dateLabel": dt.format("%b %-d").to_string(),
-                "relativeLabel": format_relative_time(dt, Utc::now()),
-                "actor": row.actor_id.unwrap_or_else(|| "Admin".to_owned()),
-                "commitHash": row.after_hash.as_deref().map(|h| h.chars().take(7).collect::<String>()),
-            })
-        });
+        .flatten();
+    let last_saved = if let Some(row) = last_saved_row {
+        let dt = jiff_to_chrono(row.created_at).unwrap_or_else(|_| Utc::now());
+        let actor = match row.actor_id.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                let numeric = trimmed.strip_prefix("user:").unwrap_or(trimmed);
+                if !numeric.is_empty()
+                    && numeric.bytes().all(|b| b.is_ascii_digit())
+                    && let Ok(uid) = numeric.parse::<i64>()
+                    && uid > 0
+                    && let Ok(Some(found)) = User::find(uid).await
+                {
+                    found.name
+                } else {
+                    raw.to_owned()
+                }
+            }
+            None => "Admin".to_owned(),
+        };
+        Some(json!({
+            "dateLabel": dt.format("%b %-d").to_string(),
+            "relativeLabel": format_relative_time(dt, Utc::now()),
+            "actor": actor,
+            "commitHash": row.after_hash.as_deref().map(|h| h.chars().take(7).collect::<String>()),
+        }))
+    } else {
+        None
+    };
 
     let ai_settings = json!({
         "enabled": config.ai.enabled,
@@ -1061,6 +1091,16 @@ pub async fn ai_update(
     )
     .await;
 
+    state
+        .auto_commit_if_enabled(
+            &["config/stoke.yaml".to_owned()],
+            "config",
+            "update",
+            "ai-settings",
+            &stoke_git::GitAuthor::new(&user.name, &user.email),
+        )
+        .await;
+
     let cp_prefix = original_cp_prefix.trim_end_matches('/');
     let message = if env_overrides.is_empty() {
         "AI settings saved and reloaded.".to_owned()
@@ -1117,6 +1157,15 @@ pub async fn reindex_search(
 
     if payload.semantic {
         let live_cfg = state.content_store.config();
+        let app_cfg = laravel::config();
+        let ai_cfg = app_cfg.section::<Ai>();
+        if let Err(err) = ensure_ai_capability(&live_cfg, ai_cfg, AiCapability::Embeddings) {
+            return Ok(err.into_cp_response());
+        }
+        if let Err(err) = ensure_daily_budget_available(&live_cfg.ai).await {
+            return Ok(err.into_cp_response());
+        }
+
         let rpm = live_cfg.ai.rate_limit_rpm.clamp(1, 6);
         if let Err(resp) = enforce_ai_rate_limit(user.id, "settings.reindex_embeddings", rpm).await
         {
@@ -1148,10 +1197,21 @@ pub async fn reindex_search(
                         )));
                     }
                     Err(err) => {
+                        let lower = err.to_string().to_ascii_lowercase();
+                        if lower.contains("daily workspace ai token budget exhausted")
+                            || lower.contains("budget exhausted")
+                        {
+                            return Ok(Err((
+                                StatusCode::TOO_MANY_REQUESTS,
+                                "ai_budget_exhausted",
+                                "The workspace daily AI token budget has been exhausted.".to_owned(),
+                            )));
+                        }
+                        tracing::error!(error = %err, "semantic embeddings reindex failed");
                         return Ok(Err((
                             StatusCode::INTERNAL_SERVER_ERROR,
                             "semantic_reindex_failed",
-                            format!("Failed to rebuild semantic embeddings: {err}"),
+                            "Failed to rebuild semantic embeddings.".to_owned(),
                         )));
                     }
                 };

@@ -34,10 +34,11 @@ use stoke_core::search::{
     BoxFuture, MAX_SEARCH_QUERY_CHARS, SearchError, SemanticHit, SemanticRebuildReport,
     SemanticSearchIndex, extract_searchable_entry_fields_in_graph, sanitize_snippet_with_sentinels,
 };
-use stoke_core::store::{ContentGraph, ContentStore, StoreEvent};
+use stoke_core::store::{ContentGraph, ContentStore, MAX_LINEAGE_HOPS, StoreEvent};
 
 use crate::compat::ai::{
-    AiCapability, ensure_ai_capability, has_daily_token_budget_remaining,
+    AiCapability, AiEnvBaseline, build_ai_config_for_workspace, build_ai_config_from_baseline,
+    current_ai_env_baseline, ensure_ai_capability, has_daily_token_budget_remaining,
     provider_name_for_capability,
 };
 use crate::models::EntryEmbedding;
@@ -224,6 +225,15 @@ fn is_entry_publicly_visible_now(entry: &Entry, now: DateTime<Utc>) -> bool {
     entry.status == EntryStatus::Published && entry.published_at.is_none_or(|dt| dt <= now)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmbeddingStorageMode {
+    /// PostgreSQL with native `pgvector` `vector(1536)` column and HNSW cosine index.
+    PgVector,
+    /// SQLite or vanilla PostgreSQL without `pgvector`: packed little-endian `f32` bytes in
+    /// `embedding_blob` (`BLOB` / `BYTEA`).
+    Blob,
+}
+
 #[derive(Debug, Clone)]
 struct EmbeddingTargetInfo {
     provider: String,
@@ -257,55 +267,94 @@ struct ExistingEmbeddingMeta {
     vector_present: i64,
 }
 
+#[derive(Debug, FromRow)]
+struct ExistingBlobEmbedding {
+    id: i64,
+    collection: String,
+    status: String,
+    content_hash: String,
+    provider: String,
+    model: String,
+    dimensions: i32,
+    embedding_blob: Option<Vec<u8>>,
+}
+
+#[derive(Debug, FromRow)]
+struct BlobEmbeddingScanRow {
+    id: i64,
+    entry_id: String,
+    collection: String,
+    site: String,
+    dimensions: i32,
+    embedding_blob: Option<Vec<u8>>,
+}
+
 /// `laravel::ai::embeddings`-backed [`SemanticSearchIndex`] supporting PostgreSQL `pgvector`
-/// HNSW `similar_to` and SQLite packed little-endian `f32` `BLOB` cosine similarity.
+/// HNSW `similar_to` and SQLite / vanilla PostgreSQL packed little-endian `f32` `BLOB`/`BYTEA`
+/// cosine similarity.
+///
+/// Reads `self.content_store.config()` dynamically via `ArcSwap` by default so live CP Settings /
+/// `config/stoke.yaml` reloads take effect immediately (including on long-lived HTTP `/mcp`
+/// runtimes).
 #[derive(Clone)]
 pub struct LaravelSemanticSearch {
     ctx: Context,
-    stoke_config: Arc<StokeConfig>,
     content_store: Arc<ContentStore>,
+    config_override: Option<Arc<StokeConfig>>,
     connection: Option<String>,
+    ai_env_baseline: Option<AiEnvBaseline>,
     host_ai_snapshot: Option<Ai>,
     ai_config_override: Option<Ai>,
+    storage_mode: Arc<tokio::sync::OnceCell<EmbeddingStorageMode>>,
 }
 
 impl std::fmt::Debug for LaravelSemanticSearch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let cfg = self.active_config();
         f.debug_struct("LaravelSemanticSearch")
-            .field("enabled", &self.stoke_config.ai.embeddings.enabled)
-            .field("dimensions", &self.stoke_config.ai.embeddings.dimensions)
+            .field("enabled", &cfg.ai.embeddings.enabled)
+            .field("dimensions", &cfg.ai.embeddings.dimensions)
             .field("connection", &self.connection)
+            .field("has_config_override", &self.config_override.is_some())
             .finish_non_exhaustive()
     }
 }
 
 impl LaravelSemanticSearch {
-    /// Creates a new [`LaravelSemanticSearch`] bound to a booted Laravel [`Context`].
+    /// Creates a new [`LaravelSemanticSearch`] reading live `config/stoke.yaml` updates directly
+    /// from `content_store` via `ArcSwap`.
+    #[must_use]
+    pub fn from_store(ctx: Context, content_store: Arc<ContentStore>) -> Self {
+        let ai_env_baseline = current_ai_env_baseline();
+        let host_ai_snapshot = Context::current().map(|_| laravel::config().section::<Ai>().clone());
+        Self {
+            ctx,
+            content_store,
+            config_override: None,
+            connection: None,
+            ai_env_baseline,
+            host_ai_snapshot,
+            ai_config_override: None,
+            storage_mode: Arc::new(tokio::sync::OnceCell::new()),
+        }
+    }
+
+    /// Creates a new [`LaravelSemanticSearch`] bound to a booted Laravel [`Context`] with an
+    /// explicit [`StokeConfig`] override (for standalone/CLI tests that pin a fixed config).
     #[must_use]
     pub fn new(
         ctx: Context,
         stoke_config: Arc<StokeConfig>,
         content_store: Arc<ContentStore>,
     ) -> Self {
-        let host_ai_snapshot = Context::current().map(|_| laravel::config().section::<Ai>().clone());
-        Self {
-            ctx,
-            stoke_config,
-            content_store,
-            connection: None,
-            host_ai_snapshot,
-            ai_config_override: None,
-        }
+        Self::from_store(ctx, content_store).with_config_override(stoke_config)
     }
 
-    /// Creates a [`LaravelSemanticSearch`] from [`AppState`] and an explicit [`Context`].
+    /// Creates a [`LaravelSemanticSearch`] from [`AppState`] and an explicit [`Context`] that
+    /// reads `state.content_store.config()` dynamically on every call.
     #[must_use]
     pub fn from_state(state: &AppState, ctx: Context) -> Self {
-        Self::new(
-            ctx,
-            state.content_store.config(),
-            Arc::clone(&state.content_store),
-        )
+        Self::from_store(ctx, Arc::clone(&state.content_store))
     }
 
     /// Creates a [`LaravelSemanticSearch`] from [`AppState`] using [`Context::current()`],
@@ -315,12 +364,20 @@ impl LaravelSemanticSearch {
         Context::current().map(|ctx| Self::from_state(state, ctx))
     }
 
+    /// Pins an explicit [`StokeConfig`] override instead of reading `content_store.config()` live.
+    #[must_use]
+    pub fn with_config_override(mut self, stoke_config: Arc<StokeConfig>) -> Self {
+        self.config_override = Some(stoke_config);
+        self
+    }
+
     /// Scopes all SQL queries and writes to a named connection registered on `db::manager()`
     /// (used when `stoke search:reindex --path <DIR>` or `stoke mcp --path <DIR>` targets an
     /// external workspace).
     #[must_use]
     pub fn with_connection(mut self, connection: impl Into<String>) -> Self {
         self.connection = Some(connection.into());
+        self.storage_mode = Arc::new(tokio::sync::OnceCell::new());
         self
     }
 
@@ -329,6 +386,13 @@ impl LaravelSemanticSearch {
     pub fn with_ai_config(mut self, ai_config: Ai) -> Self {
         self.ai_config_override = Some(ai_config);
         self
+    }
+
+    fn active_config(&self) -> Arc<StokeConfig> {
+        self.config_override
+            .as_ref()
+            .map(Arc::clone)
+            .unwrap_or_else(|| self.content_store.config())
     }
 
     async fn run_scoped<T, Fut>(&self, fut: Fut) -> Result<T, SearchError>
@@ -347,15 +411,20 @@ impl LaravelSemanticSearch {
         .await
     }
 
-    fn resolve_target_in_scope(&self) -> Result<EmbeddingTargetInfo, SearchError> {
+    fn resolve_target_in_scope(&self) -> Result<(Arc<StokeConfig>, EmbeddingTargetInfo), SearchError> {
+        let stoke_config = self.active_config();
         let cfg = laravel::config();
         let host_ai = cfg.section::<Ai>();
-        let effective_ai = self.ai_config_override.as_ref().unwrap_or(host_ai);
+        let effective_ai = match self.ai_config_override.as_ref() {
+            Some(ai) => ai.clone(),
+            None => build_ai_config_for_workspace(host_ai, &stoke_config)
+                .map_err(SearchError::NotConfigured)?,
+        };
 
-        ensure_ai_capability(&self.stoke_config, effective_ai, AiCapability::Embeddings)
+        ensure_ai_capability(&stoke_config, &effective_ai, AiCapability::Embeddings)
             .map_err(|err| SearchError::NotConfigured(err.to_string()))?;
 
-        let provider = provider_name_for_capability(effective_ai, AiCapability::Embeddings)
+        let provider = provider_name_for_capability(&effective_ai, AiCapability::Embeddings)
             .trim()
             .to_owned();
         let model = effective_ai
@@ -370,7 +439,7 @@ impl LaravelSemanticSearch {
             })?
             .to_owned();
 
-        let dimensions = self.stoke_config.ai.embeddings.dimensions;
+        let dimensions = stoke_config.ai.embeddings.dimensions;
         if dimensions == 0 {
             return Err(SearchError::Backend(
                 "ai.embeddings.dimensions must be greater than zero".to_owned(),
@@ -385,16 +454,54 @@ impl LaravelSemanticSearch {
         let model_override =
             (provider_override.is_some() || model != host_model).then(|| model.clone());
 
-        Ok(EmbeddingTargetInfo {
-            provider,
-            model,
-            dimensions,
-            provider_override,
-            model_override,
-        })
+        Ok((
+            stoke_config,
+            EmbeddingTargetInfo {
+                provider,
+                model,
+                dimensions,
+                provider_override,
+                model_override,
+            },
+        ))
     }
 
-    async fn active_connection_and_driver(&self) -> Result<(db::Connection, Driver), SearchError> {
+    async fn detect_storage_mode(conn: &db::Connection) -> Result<EmbeddingStorageMode, SearchError> {
+        if conn.driver() != Driver::Postgres {
+            return Ok(EmbeddingStorageMode::Blob);
+        }
+
+        let col_type: Option<String> = db::query!(
+            conn,
+            "SELECT t.typname::text \
+             FROM pg_attribute a \
+             JOIN pg_type t ON t.oid = a.atttypid \
+             WHERE a.attrelid = to_regclass('entry_embeddings') \
+               AND a.attname = 'embedding' \
+               AND NOT a.attisdropped \
+               AND a.attnum > 0"
+        )
+        .scalar()
+        .await
+        .map_err(|err| {
+            SearchError::Backend(format!(
+                "failed to inspect PostgreSQL entry_embeddings.embedding column type: {err}"
+            ))
+        })?;
+
+        if col_type
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("vector"))
+        {
+            Ok(EmbeddingStorageMode::PgVector)
+        } else {
+            Ok(EmbeddingStorageMode::Blob)
+        }
+    }
+
+    async fn active_connection_and_storage_mode(
+        &self,
+    ) -> Result<(db::Connection, EmbeddingStorageMode), SearchError> {
         let conn = if let Some(ref name) = self.connection {
             db::manager().connection(name)
         } else {
@@ -416,21 +523,24 @@ impl LaravelSemanticSearch {
             ));
         }
 
-        let driver = conn.driver();
-        Ok((conn, driver))
+        let mode = *self
+            .storage_mode
+            .get_or_try_init(|| Self::detect_storage_mode(&conn))
+            .await?;
+        Ok((conn, mode))
     }
 
-    fn validate_driver_dimensions(driver: Driver, dims: u32) -> Result<(), SearchError> {
-        if driver == Driver::Postgres && dims != PGVECTOR_EMBEDDING_DIMENSIONS {
+    fn validate_storage_dimensions(mode: EmbeddingStorageMode, dims: u32) -> Result<(), SearchError> {
+        if mode == EmbeddingStorageMode::PgVector && dims != PGVECTOR_EMBEDDING_DIMENSIONS {
             return Err(SearchError::Backend(format!(
-                "PostgreSQL entry_embeddings vector column requires {PGVECTOR_EMBEDDING_DIMENSIONS} dimensions, but ai.embeddings.dimensions is {dims}"
+                "PostgreSQL pgvector entry_embeddings column requires {PGVECTOR_EMBEDDING_DIMENSIONS} dimensions, but ai.embeddings.dimensions is {dims}"
             )));
         }
         Ok(())
     }
 
-    async fn check_daily_budget(&self) -> Result<(), SearchError> {
-        match has_daily_token_budget_remaining(&self.stoke_config.ai).await {
+    async fn check_daily_budget(&self, stoke_config: &StokeConfig) -> Result<(), SearchError> {
+        match has_daily_token_budget_remaining(&stoke_config.ai).await {
             Ok(true) => Ok(()),
             Ok(false) => Err(SearchError::Backend(
                 "daily workspace AI token budget exhausted".to_owned(),
@@ -443,12 +553,12 @@ impl LaravelSemanticSearch {
 
     async fn fetch_existing_meta(
         conn: &db::Connection,
-        driver: Driver,
+        mode: EmbeddingStorageMode,
         expected_dims: u32,
     ) -> Result<Vec<ExistingEmbeddingMeta>, SearchError> {
         let expected_blob_len = i64::from(expected_dims).saturating_mul(4);
-        let rows = match driver {
-            Driver::Postgres => {
+        let rows = match mode {
+            EmbeddingStorageMode::PgVector => {
                 db::query!(
                     conn,
                     "SELECT id, entry_id, site, collection, status, content_hash, provider, model, dimensions, \
@@ -458,7 +568,7 @@ impl LaravelSemanticSearch {
                 .select_as::<ExistingEmbeddingMeta>()
                 .await
             }
-            _ => {
+            EmbeddingStorageMode::Blob => {
                 db::query!(
                     conn,
                     "SELECT id, entry_id, site, collection, status, content_hash, provider, model, dimensions, \
@@ -478,7 +588,7 @@ impl LaravelSemanticSearch {
     }
 
     async fn persist_chunk_upserts(
-        driver: Driver,
+        mode: EmbeddingStorageMode,
         docs: &[PendingDocument],
         vectors: &[laravel::ai::Embedding],
         provider: &str,
@@ -517,25 +627,39 @@ impl LaravelSemanticSearch {
                 )));
             }
 
-            let (pg_vec, sqlite_blob): (Option<Vector>, Option<Vec<u8>>) = match driver {
-                Driver::Postgres => (Some(Vector::from(slice.to_vec())), None),
-                _ => (None, Some(pack_f32_le(slice))),
+            let row_vals = match mode {
+                EmbeddingStorageMode::PgVector => values! {
+                    entry_id: doc.entry_id.clone(),
+                    collection: doc.collection.clone(),
+                    site: doc.site.clone(),
+                    status: doc.status.clone(),
+                    content_hash: doc.content_hash.clone(),
+                    provider: provider.to_owned(),
+                    model: model.to_owned(),
+                    dimensions: dims_i32,
+                    embedding: Some(Vector::from(slice.to_vec())),
+                    embedding_blob: Option::<Vec<u8>>::None,
+                    created_at: now,
+                    updated_at: now,
+                },
+                // Use `Option::<String>::None` for `embedding` so vanilla PostgreSQL (`TEXT`
+                // column without `pgvector`) never receives a `vector` OID parameter.
+                EmbeddingStorageMode::Blob => values! {
+                    entry_id: doc.entry_id.clone(),
+                    collection: doc.collection.clone(),
+                    site: doc.site.clone(),
+                    status: doc.status.clone(),
+                    content_hash: doc.content_hash.clone(),
+                    provider: provider.to_owned(),
+                    model: model.to_owned(),
+                    dimensions: dims_i32,
+                    embedding: Option::<String>::None,
+                    embedding_blob: Some(pack_f32_le(slice)),
+                    created_at: now,
+                    updated_at: now,
+                },
             };
-
-            upsert_rows.push(values! {
-                entry_id: doc.entry_id.clone(),
-                collection: doc.collection.clone(),
-                site: doc.site.clone(),
-                status: doc.status.clone(),
-                content_hash: doc.content_hash.clone(),
-                provider: provider.to_owned(),
-                model: model.to_owned(),
-                dimensions: dims_i32,
-                embedding: pg_vec,
-                embedding_blob: sqlite_blob,
-                created_at: now,
-                updated_at: now,
-            });
+            upsert_rows.push(row_vals);
         }
 
         db::transaction(async move |_tx| {
@@ -567,24 +691,32 @@ impl LaravelSemanticSearch {
 
 impl SemanticSearchIndex for LaravelSemanticSearch {
     fn is_enabled(&self) -> bool {
-        if !self.stoke_config.ai.enabled || !self.stoke_config.ai.embeddings.enabled {
+        let stoke_config = self.active_config();
+        if !stoke_config.ai.enabled || !stoke_config.ai.embeddings.enabled {
             return false;
         }
-        if let Some(ref ai) = self.ai_config_override {
-            return ensure_ai_capability(&self.stoke_config, ai, AiCapability::Embeddings).is_ok();
-        }
-        if Context::current().is_some() {
+        let effective_ai = if let Some(ref ai) = self.ai_config_override {
+            ai.clone()
+        } else if Context::current().is_some() {
             let cfg = laravel::config();
-            return ensure_ai_capability(
-                &self.stoke_config,
-                cfg.section::<Ai>(),
-                AiCapability::Embeddings,
-            )
-            .is_ok();
-        }
-        self.host_ai_snapshot.as_ref().is_some_and(|ai| {
-            ensure_ai_capability(&self.stoke_config, ai, AiCapability::Embeddings).is_ok()
-        })
+            match build_ai_config_for_workspace(cfg.section::<Ai>(), &stoke_config) {
+                Ok(ai) => ai,
+                Err(_) => return false,
+            }
+        } else if let Some(ref baseline) = self.ai_env_baseline {
+            match build_ai_config_from_baseline(baseline, &stoke_config) {
+                Ok(ai) => ai,
+                Err(_) => return false,
+            }
+        } else if let Some(ref ai) = self.host_ai_snapshot {
+            match build_ai_config_for_workspace(ai, &stoke_config) {
+                Ok(ai) => ai,
+                Err(_) => return false,
+            }
+        } else {
+            return false;
+        };
+        ensure_ai_capability(&stoke_config, &effective_ai, AiCapability::Embeddings).is_ok()
     }
 
     fn upsert_entry<'a>(
@@ -601,9 +733,9 @@ impl SemanticSearchIndex for LaravelSemanticSearch {
 
         Box::pin(async move {
             self.run_scoped(async move {
-                let target = self.resolve_target_in_scope()?;
-                let (_conn, driver) = self.active_connection_and_driver().await?;
-                Self::validate_driver_dimensions(driver, target.dimensions)?;
+                let (stoke_config, target) = self.resolve_target_in_scope()?;
+                let (_conn, mode) = self.active_connection_and_storage_mode().await?;
+                Self::validate_storage_dimensions(mode, target.dimensions)?;
 
                 let dims_i32 = i32::try_from(target.dimensions).map_err(|_| {
                     SearchError::Backend(format!(
@@ -612,55 +744,122 @@ impl SemanticSearchIndex for LaravelSemanticSearch {
                     ))
                 })?;
 
-                let existing = EntryEmbedding::query()
-                    .filter(EntryEmbedding::entry_id.eq(&entry_id))
-                    .filter(EntryEmbedding::site.eq(&site))
-                    .first()
-                    .await
-                    .map_err(|err| {
-                        SearchError::Backend(format!("failed to query entry_embeddings: {err}"))
-                    })?;
-
-                if let Some(mut row_existing) = existing {
-                    let vector_valid = match driver {
-                        Driver::Postgres => row_existing
-                            .embedding
-                            .as_deref()
-                            .is_some_and(|v| v.len() == target.dimensions as usize),
-                        _ => row_existing.embedding_blob.as_deref().is_some_and(|b| {
-                            unpack_f32_le_expected_dims(b, target.dimensions as usize).is_some()
-                        }),
-                    };
-
-                    if vector_valid
-                        && row_existing.content_hash == content_hash
-                        && row_existing.provider == target.provider
-                        && row_existing.model == target.model
-                        && row_existing.dimensions == dims_i32
-                    {
-                        if row_existing.status != status || row_existing.collection != collection {
-                            let new_status = status.clone();
-                            let new_collection = collection.clone();
-                            db::transaction(async move |_tx| {
-                                update!(row_existing {
-                                    status: new_status,
-                                    collection: new_collection,
-                                })
-                                .await?;
-                                Ok::<_, laravel::Error>(())
-                            })
+                match mode {
+                    EmbeddingStorageMode::PgVector => {
+                        let existing = EntryEmbedding::query()
+                            .filter(EntryEmbedding::entry_id.eq(&entry_id))
+                            .filter(EntryEmbedding::site.eq(&site))
+                            .first()
                             .await
                             .map_err(|err| {
                                 SearchError::Backend(format!(
-                                    "failed to update entry_embeddings metadata: {err}"
+                                    "failed to query entry_embeddings: {err}"
                                 ))
                             })?;
+
+                        if let Some(mut row_existing) = existing {
+                            let vector_valid = row_existing
+                                .embedding
+                                .as_deref()
+                                .is_some_and(|v| v.len() == target.dimensions as usize);
+                            if vector_valid
+                                && row_existing.content_hash == content_hash
+                                && row_existing.provider == target.provider
+                                && row_existing.model == target.model
+                                && row_existing.dimensions == dims_i32
+                            {
+                                if row_existing.status != status
+                                    || row_existing.collection != collection
+                                {
+                                    let new_status = status.clone();
+                                    let new_collection = collection.clone();
+                                    db::transaction(async move |_tx| {
+                                        update!(row_existing {
+                                            status: new_status,
+                                            collection: new_collection,
+                                        })
+                                        .await?;
+                                        Ok::<_, laravel::Error>(())
+                                    })
+                                    .await
+                                    .map_err(|err| {
+                                        SearchError::Backend(format!(
+                                            "failed to update entry_embeddings metadata: {err}"
+                                        ))
+                                    })?;
+                                }
+                                return Ok(false);
+                            }
                         }
-                        return Ok(false);
+                    }
+                    EmbeddingStorageMode::Blob => {
+                        let existing: Option<ExistingBlobEmbedding> =
+                            db::table("entry_embeddings")
+                                .select([
+                                    "id",
+                                    "collection",
+                                    "status",
+                                    "content_hash",
+                                    "provider",
+                                    "model",
+                                    "dimensions",
+                                    "embedding_blob",
+                                ])
+                                .filter(EntryEmbedding::entry_id.eq(&entry_id))
+                                .filter(EntryEmbedding::site.eq(&site))
+                                .first()
+                                .await
+                                .map_err(|err| {
+                                    SearchError::Backend(format!(
+                                        "failed to query entry_embeddings: {err}"
+                                    ))
+                                })?;
+
+                        if let Some(row_existing) = existing {
+                            let vector_valid = row_existing.embedding_blob.as_deref().is_some_and(
+                                |b| {
+                                    unpack_f32_le_expected_dims(b, target.dimensions as usize)
+                                        .is_some()
+                                },
+                            );
+                            if vector_valid
+                                && row_existing.content_hash == content_hash
+                                && row_existing.provider == target.provider
+                                && row_existing.model == target.model
+                                && row_existing.dimensions == dims_i32
+                            {
+                                if row_existing.status != status
+                                    || row_existing.collection != collection
+                                {
+                                    let row_id = row_existing.id;
+                                    let new_status = status.clone();
+                                    let new_collection = collection.clone();
+                                    let now = laravel::now().timestamp();
+                                    db::transaction(async move |_tx| {
+                                        db::table("entry_embeddings")
+                                            .filter(EntryEmbedding::id.eq(row_id))
+                                            .update(values! {
+                                                status: new_status,
+                                                collection: new_collection,
+                                                updated_at: now,
+                                            })
+                                            .await?;
+                                        Ok::<_, laravel::Error>(())
+                                    })
+                                    .await
+                                    .map_err(|err| {
+                                        SearchError::Backend(format!(
+                                            "failed to update entry_embeddings metadata: {err}"
+                                        ))
+                                    })?;
+                                }
+                                return Ok(false);
+                            }
+                        }
                     }
                 }
 
-                self.check_daily_budget().await?;
+                self.check_daily_budget(&stoke_config).await?;
 
                 let mut pending = laravel::ai::embed(doc_text.as_str())
                     .for_document()
@@ -671,7 +870,7 @@ impl SemanticSearchIndex for LaravelSemanticSearch {
                 if let Some(ref model) = target.model_override {
                     pending = pending.model(model.clone());
                 }
-                pending = if self.stoke_config.ai.embeddings.cache_ttl_days > 0 {
+                pending = if stoke_config.ai.embeddings.cache_ttl_days > 0 {
                     pending.cache()
                 } else {
                     pending.without_cache()
@@ -693,7 +892,7 @@ impl SemanticSearchIndex for LaravelSemanticSearch {
                 // canonicalized/versioned upstream response names (e.g. `models/...`) never
                 // break incremental BLAKE3 hash-skip or query-time SQL filters.
                 Self::persist_chunk_upserts(
-                    driver,
+                    mode,
                     &[doc],
                     &[response.embedding],
                     &target.provider,
@@ -780,9 +979,9 @@ impl SemanticSearchIndex for LaravelSemanticSearch {
 
         Box::pin(async move {
             self.run_scoped(async move {
-                let target = self.resolve_target_in_scope()?;
-                let (conn, driver) = self.active_connection_and_driver().await?;
-                Self::validate_driver_dimensions(driver, target.dimensions)?;
+                let (stoke_config, target) = self.resolve_target_in_scope()?;
+                let (conn, mode) = self.active_connection_and_storage_mode().await?;
+                Self::validate_storage_dimensions(mode, target.dimensions)?;
 
                 let dims_i32 = i32::try_from(target.dimensions).map_err(|_| {
                     SearchError::Backend(format!(
@@ -792,7 +991,7 @@ impl SemanticSearchIndex for LaravelSemanticSearch {
                 })?;
 
                 let existing_rows =
-                    Self::fetch_existing_meta(&conn, driver, target.dimensions).await?;
+                    Self::fetch_existing_meta(&conn, mode, target.dimensions).await?;
                 let existing_by_key: HashMap<(String, String), ExistingEmbeddingMeta> =
                     existing_rows
                         .into_iter()
@@ -871,7 +1070,7 @@ impl SemanticSearchIndex for LaravelSemanticSearch {
                     return Ok(report);
                 }
 
-                self.check_daily_budget().await?;
+                self.check_daily_budget(&stoke_config).await?;
 
                 let texts: Vec<String> = to_embed.iter().map(|d| d.text.clone()).collect();
                 let mut pending = laravel::ai::embeddings(texts)
@@ -885,7 +1084,7 @@ impl SemanticSearchIndex for LaravelSemanticSearch {
                 if let Some(ref model) = target.model_override {
                     pending = pending.model(model.clone());
                 }
-                pending = if self.stoke_config.ai.embeddings.cache_ttl_days > 0 {
+                pending = if stoke_config.ai.embeddings.cache_ttl_days > 0 {
                     pending.cache()
                 } else {
                     pending.without_cache()
@@ -909,7 +1108,7 @@ impl SemanticSearchIndex for LaravelSemanticSearch {
 
                     let slice_docs = &to_embed[start..end];
                     Self::persist_chunk_upserts(
-                        driver,
+                        mode,
                         slice_docs,
                         &batch.embeddings,
                         &target.provider,
@@ -922,7 +1121,7 @@ impl SemanticSearchIndex for LaravelSemanticSearch {
                     // Re-check daily token budget between streamed batches so large corpus
                     // rebuilds halt promptly when workspace spend reaches the configured cap.
                     if report.indexed < to_embed.len() {
-                        self.check_daily_budget().await?;
+                        self.check_daily_budget(&stoke_config).await?;
                     }
                 }
 
@@ -1033,9 +1232,9 @@ impl LaravelSemanticSearch {
             self.run_scoped(async move {
                 // Always verify AI embeddings readiness first so disabled workspaces return
                 // `SearchError::NotConfigured` consistently.
-                let target = self.resolve_target_in_scope()?;
-                let (_conn, driver) = self.active_connection_and_driver().await?;
-                Self::validate_driver_dimensions(driver, target.dimensions)?;
+                let (stoke_config, target) = self.resolve_target_in_scope()?;
+                let (_conn, mode) = self.active_connection_and_storage_mode().await?;
+                Self::validate_storage_dimensions(mode, target.dimensions)?;
 
                 if !min_similarity.is_finite() {
                     return Err(SearchError::InvalidQuery(
@@ -1052,7 +1251,7 @@ impl LaravelSemanticSearch {
                     return Ok(Vec::new());
                 }
 
-                self.check_daily_budget().await?;
+                self.check_daily_budget(&stoke_config).await?;
 
                 let mut pending = laravel::ai::embed(trimmed_query.as_str())
                     .for_query()
@@ -1063,7 +1262,7 @@ impl LaravelSemanticSearch {
                 if let Some(ref model) = target.model_override {
                     pending = pending.model(model.clone());
                 }
-                pending = if self.stoke_config.ai.embeddings.cache_ttl_days > 0 {
+                pending = if stoke_config.ai.embeddings.cache_ttl_days > 0 {
                     pending.cache()
                 } else {
                     pending.without_cache()
@@ -1092,8 +1291,8 @@ impl LaravelSemanticSearch {
                 let graph = self.content_store.load();
                 let now = Utc::now();
 
-                match driver {
-                    Driver::Postgres => {
+                match mode {
+                    EmbeddingStorageMode::PgVector => {
                         let fetch_limit = if published_only {
                             limit.saturating_mul(4).clamp(limit, 250)
                         } else {
@@ -1171,14 +1370,22 @@ impl LaravelSemanticSearch {
                         hits.truncate(limit);
                         Ok(hits)
                     }
-                    _ => {
+                    EmbeddingStorageMode::Blob => {
                         let query_vec_arc = Arc::new(query_vec.to_vec());
                         let mut top_heap: BinaryHeap<WorstFirstHit> =
                             BinaryHeap::with_capacity(limit.saturating_add(1));
                         let mut last_id: i64 = 0;
 
                         loop {
-                            let mut q = EntryEmbedding::query()
+                            let mut q = db::table("entry_embeddings")
+                                .select([
+                                    "id",
+                                    "entry_id",
+                                    "collection",
+                                    "site",
+                                    "dimensions",
+                                    "embedding_blob",
+                                ])
                                 .filter(EntryEmbedding::id.gt(last_id))
                                 .filter(EntryEmbedding::embedding_blob.is_not_null())
                                 .filter(EntryEmbedding::dimensions.eq(dims_i32))
@@ -1202,14 +1409,14 @@ impl LaravelSemanticSearch {
                                 q = q.filter(EntryEmbedding::status.eq("published"));
                             }
 
-                            let chunk = q
+                            let chunk: Vec<BlobEmbeddingScanRow> = q
                                 .order_by(EntryEmbedding::id.asc())
                                 .limit(SQLITE_VECTOR_SCAN_CHUNK_SIZE)
                                 .get()
                                 .await
                                 .map_err(|err| {
                                     SearchError::Backend(format!(
-                                        "SQLite entry_embeddings query failed: {err}"
+                                        "entry_embeddings blob scan query failed: {err}"
                                     ))
                                 })?;
 
@@ -1370,7 +1577,7 @@ impl ReindexEntryEmbeddingJob {
 
     async fn handle(self, state: Inject<AppState>) -> laravel::Result<()> {
         let live_config = state.content_store.config();
-        if !live_config.ai.enabled || !live_config.ai.embeddings.enabled {
+        if !live_config.ai.embeddings.enabled {
             return Ok(());
         }
         let Some(semantic) = LaravelSemanticSearch::from_state_in_current_context(&state) else {
@@ -1383,6 +1590,9 @@ impl ReindexEntryEmbeddingJob {
             .get(&self.entry_id)
             .filter(|e| e.site == self.site)
         {
+            if !live_config.ai.enabled {
+                return Ok(());
+            }
             match semantic.upsert_entry(entry, &graph).await {
                 Ok(_) => Ok(()),
                 Err(SearchError::NotConfigured(msg)) => {
@@ -1398,12 +1608,96 @@ impl ReindexEntryEmbeddingJob {
                 Err(err) => Err(std::io::Error::other(err.to_string()).into()),
             }
         } else {
+            // Prune deleted entry rows directly from SQL with zero external API calls.
             match semantic.remove_entry(&self.entry_id, Some(&self.site)).await {
                 Ok(_) | Err(SearchError::NotConfigured(_)) => Ok(()),
                 Err(err) => Err(std::io::Error::other(err.to_string()).into()),
             }
         }
     }
+}
+
+/// Unique debounced job reconciling all operational `entry_embeddings` rows against the active
+/// [`ContentGraph`] after a full [`StoreEvent::GraphReloaded`] (e.g. external edits, `git pull`,
+/// or `config/stoke.yaml` reload) when `ai.embeddings.auto_index_on_save` is enabled.
+///
+/// Keyed by `"workspace"` with `unique_for = 5.minutes()` so bursts of reloads collapse into a
+/// single incremental BLAKE3-hashed `rebuild_all` pass while respecting `Option<JobId>`.
+#[derive(Debug, Clone, Queueable)]
+pub struct ReconcileSemanticEmbeddingsJob {
+    /// `ContentGraph::generation` that triggered this reconciliation pass.
+    pub generation: u64,
+}
+
+impl ReconcileSemanticEmbeddingsJob {
+    /// Constructs a new [`ReconcileSemanticEmbeddingsJob`] for `generation`.
+    #[must_use]
+    pub const fn new(generation: u64) -> Self {
+        Self { generation }
+    }
+}
+
+#[laravel::queue::job(queue = "ai", tries = 3, unique_for = 5.minutes())]
+impl ReconcileSemanticEmbeddingsJob {
+    fn unique_id(&self) -> String {
+        "workspace".to_owned()
+    }
+
+    async fn handle(self, state: Inject<AppState>) -> laravel::Result<()> {
+        let live_config = state.content_store.config();
+        if !live_config.ai.enabled
+            || !live_config.ai.embeddings.enabled
+            || !live_config.ai.embeddings.auto_index_on_save
+        {
+            return Ok(());
+        }
+        let Some(semantic) = LaravelSemanticSearch::from_state_in_current_context(&state) else {
+            return Ok(());
+        };
+
+        let graph = state.content_store.load();
+        match semantic.rebuild_all(&graph).await {
+            Ok(report) => {
+                tracing::debug!(
+                    target: "stoke::search::semantic",
+                    generation = self.generation,
+                    indexed = report.indexed,
+                    skipped = report.skipped,
+                    removed = report.removed,
+                    "reconciled semantic embeddings after GraphReloaded"
+                );
+                Ok(())
+            }
+            Err(SearchError::NotConfigured(msg)) => {
+                tracing::debug!(
+                    target: "stoke::search::semantic",
+                    generation = self.generation,
+                    reason = %msg,
+                    "skipping ReconcileSemanticEmbeddingsJob because semantic search is not configured"
+                );
+                Ok(())
+            }
+            Err(err) => Err(std::io::Error::other(err.to_string()).into()),
+        }
+    }
+}
+
+/// Out-of-context auto-index work item forwarded from [`ContentStore`] hooks (e.g.
+/// `ContentWatcher`) into [`spawn_auto_index_out_of_context_worker`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoIndexEvent {
+    /// Incrementally upsert or prune a single `(entry_id, site)` embedding.
+    Entry {
+        /// Entry unique ID.
+        entry_id: String,
+        /// Site handle.
+        site: String,
+    },
+    /// Reconcile the workspace's `entry_embeddings` after a `StoreEvent::GraphReloaded`.
+    Reconcile {
+        /// `ContentGraph::generation` that triggered the reload.
+        generation: u64,
+    },
 }
 
 /// Dispatches [`ReindexEntryEmbeddingJob`] for `(entry_id, site)` inside an active Laravel
@@ -1440,9 +1734,72 @@ pub async fn dispatch_reindex_entry_embedding(entry_id: String, site: String) {
     }
 }
 
-/// Attaches a [`ContentStore`] reactive hook that queues [`ReindexEntryEmbeddingJob`] on
-/// `EntryUpserted` and `EntryDeleted` events (plus any localized sibling entries inheriting fields
-/// via `origin_id`) when `ai.embeddings.auto_index_on_save` is enabled.
+/// Dispatches [`ReconcileSemanticEmbeddingsJob`] inside an active Laravel context, respecting
+/// `v0.5.0`'s `Option<JobId>` unique-lock absorption.
+pub async fn dispatch_reconcile_semantic_embeddings(generation: u64) {
+    let job = ReconcileSemanticEmbeddingsJob::new(generation);
+    match job.dispatch().await {
+        Ok(Some(job_id)) => {
+            tracing::debug!(
+                target: "stoke::search::semantic",
+                generation,
+                job_id = %job_id,
+                "queued ReconcileSemanticEmbeddingsJob"
+            );
+        }
+        Ok(None) => {
+            tracing::debug!(
+                target: "stoke::search::semantic",
+                generation,
+                "ReconcileSemanticEmbeddingsJob absorbed by unique_for lock"
+            );
+        }
+        Err(err) => {
+            tracing::warn!(
+                target: "stoke::search::semantic",
+                generation,
+                error = %err,
+                "failed to dispatch ReconcileSemanticEmbeddingsJob"
+            );
+        }
+    }
+}
+
+fn entry_inherits_from(graph: &ContentGraph, candidate: &Entry, ancestor_id: &str) -> bool {
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut current = candidate;
+    visited.insert(current.id.as_str());
+
+    for _ in 0..MAX_LINEAGE_HOPS {
+        let Some(oid) = current.origin_id.as_deref() else {
+            return false;
+        };
+        if oid == ancestor_id {
+            return true;
+        }
+        if !visited.insert(oid) {
+            return false;
+        }
+        let Some(parent) = graph.entries_by_id.get(oid) else {
+            return false;
+        };
+        current = parent.as_ref();
+    }
+
+    false
+}
+
+/// Attaches a [`ContentStore`] reactive hook keeping `entry_embeddings` synchronized:
+///
+/// - On `StoreEvent::EntryDeleted`: always queues SQL row pruning when `ai.embeddings.enabled` is
+///   true (independent of `auto_index_on_save`, with zero external API calls), and also queues
+///   transitive `origin_id` descendants (up to `MAX_LINEAGE_HOPS`) when `auto_index_on_save` is on.
+/// - On `StoreEvent::EntryUpserted`: when `ai.enabled && ai.embeddings.enabled &&
+///   ai.embeddings.auto_index_on_save`, queues the entry plus all transitive `origin_id`
+///   descendants up to `MAX_LINEAGE_HOPS`.
+/// - On `StoreEvent::GraphReloaded`: when `ai.enabled && ai.embeddings.enabled &&
+///   ai.embeddings.auto_index_on_save`, dispatches a unique debounced
+///   [`ReconcileSemanticEmbeddingsJob`].
 ///
 /// Mirrors `WebhookDispatcher::attach_store_hook`:
 /// - Inside an active Laravel context, defers dispatch via `context::on_finish_for` so in-flight
@@ -1451,69 +1808,128 @@ pub async fn dispatch_reindex_entry_embedding(entry_id: String, site: String) {
 ///   `out_of_context_tx` when supplied.
 pub fn attach_auto_index_store_hook(
     store: &ContentStore,
-    out_of_context_tx: Option<tokio::sync::mpsc::Sender<(String, String)>>,
+    out_of_context_tx: Option<tokio::sync::mpsc::Sender<AutoIndexEvent>>,
 ) {
     store.register_event_hook(Arc::new(move |store_event, graph| {
-        if !graph.config.ai.enabled
-            || !graph.config.ai.embeddings.enabled
-            || !graph.config.ai.embeddings.auto_index_on_save
-        {
+        if !graph.config.ai.embeddings.enabled {
             return;
         }
-        let primary = match store_event {
+        let auto_index =
+            graph.config.ai.enabled && graph.config.ai.embeddings.auto_index_on_save;
+
+        match store_event {
+            StoreEvent::GraphReloaded { generation } => {
+                if !auto_index {
+                    return;
+                }
+                let reload_gen = *generation;
+                if Context::current().is_some() {
+                    context::on_finish_for(
+                        "stoke.semantic_reconcile:workspace",
+                        move || async move {
+                            dispatch_reconcile_semantic_embeddings(reload_gen).await;
+                            Ok(())
+                        },
+                    );
+                } else if let Some(tx) = &out_of_context_tx
+                    && let Err(err) = tx.try_send(AutoIndexEvent::Reconcile {
+                        generation: reload_gen,
+                    })
+                {
+                    tracing::warn!(
+                        target: "stoke::search::semantic",
+                        generation = reload_gen,
+                        error = %err,
+                        "dropped out-of-context semantic reconcile event because channel is full or closed"
+                    );
+                }
+            }
             StoreEvent::EntryUpserted {
                 entry_id, site, ..
+            } => {
+                if !auto_index {
+                    return;
+                }
+                let mut targets: Vec<(String, String)> = vec![(entry_id.clone(), site.clone())];
+                for candidate in graph.entries_by_id.values() {
+                    if candidate.id != *entry_id
+                        && entry_inherits_from(graph, candidate, entry_id)
+                    {
+                        targets.push((candidate.id.clone(), candidate.site.clone()));
+                    }
+                }
+                targets.sort();
+                targets.dedup();
+                enqueue_auto_index_targets(targets, out_of_context_tx.as_ref());
             }
-            | StoreEvent::EntryDeleted {
+            StoreEvent::EntryDeleted {
                 entry_id, site, ..
-            } => Some((entry_id.clone(), site.clone())),
-            _ => None,
-        };
-        let Some((primary_id, primary_site)) = primary else {
-            return;
-        };
-
-        let mut targets: Vec<(String, String)> = vec![(primary_id.clone(), primary_site.clone())];
-        for sibling in graph.entries_by_id.values() {
-            if sibling.origin_id.as_deref() == Some(primary_id.as_str())
-                && (sibling.id != primary_id || sibling.site != primary_site)
-            {
-                targets.push((sibling.id.clone(), sibling.site.clone()));
+            } => {
+                // Always prune deleted entries from SQL when embeddings are enabled, independent
+                // of `auto_index_on_save` (requires zero external API calls). Only enqueue
+                // transitive descendants when `auto_index_on_save` is enabled.
+                let mut targets: Vec<(String, String)> = vec![(entry_id.clone(), site.clone())];
+                if auto_index {
+                    for candidate in graph.entries_by_id.values() {
+                        if candidate.id != *entry_id
+                            && entry_inherits_from(graph, candidate, entry_id)
+                        {
+                            targets.push((candidate.id.clone(), candidate.site.clone()));
+                        }
+                    }
+                    targets.sort();
+                    targets.dedup();
+                }
+                enqueue_auto_index_targets(targets, out_of_context_tx.as_ref());
             }
-        }
-        targets.sort();
-        targets.dedup();
-
-        for (entry_id, site) in targets {
-            if Context::current().is_some() {
-                let finish_key = format!("stoke.semantic_reindex:{entry_id}:{site}");
-                context::on_finish_for(&finish_key, move || async move {
-                    dispatch_reindex_entry_embedding(entry_id, site).await;
-                    Ok(())
-                });
-            } else if let Some(tx) = &out_of_context_tx
-                && let Err(err) = tx.try_send((entry_id.clone(), site.clone()))
-            {
-                tracing::warn!(
-                    target: "stoke::search::semantic",
-                    entry_id = %entry_id,
-                    site = %site,
-                    error = %err,
-                    "dropped out-of-context auto-index embedding event because channel is full or closed"
-                );
-            }
+            _ => {}
         }
     }));
+}
+
+fn enqueue_auto_index_targets(
+    targets: Vec<(String, String)>,
+    out_of_context_tx: Option<&tokio::sync::mpsc::Sender<AutoIndexEvent>>,
+) {
+    for (entry_id, site) in targets {
+        if Context::current().is_some() {
+            let finish_key = format!("stoke.semantic_reindex:{entry_id}:{site}");
+            context::on_finish_for(&finish_key, move || async move {
+                dispatch_reindex_entry_embedding(entry_id, site).await;
+                Ok(())
+            });
+        } else if let Some(tx) = out_of_context_tx
+            && let Err(err) = tx.try_send(AutoIndexEvent::Entry {
+                entry_id: entry_id.clone(),
+                site: site.clone(),
+            })
+        {
+            tracing::warn!(
+                target: "stoke::search::semantic",
+                entry_id = %entry_id,
+                site = %site,
+                error = %err,
+                "dropped out-of-context auto-index embedding event because channel is full or closed"
+            );
+        }
+    }
 }
 
 /// Spawns a bounded background consumer for out-of-context auto-index events (e.g. `ContentWatcher`
 /// during `stoke serve`).
 pub fn spawn_auto_index_out_of_context_worker(
-    mut rx: tokio::sync::mpsc::Receiver<(String, String)>,
+    mut rx: tokio::sync::mpsc::Receiver<AutoIndexEvent>,
 ) -> tokio::task::JoinHandle<()> {
     laravel::task::spawn(async move {
-        while let Some((entry_id, site)) = rx.recv().await {
-            dispatch_reindex_entry_embedding(entry_id, site).await;
+        while let Some(event) = rx.recv().await {
+            match event {
+                AutoIndexEvent::Entry { entry_id, site } => {
+                    dispatch_reindex_entry_embedding(entry_id, site).await;
+                }
+                AutoIndexEvent::Reconcile { generation } => {
+                    dispatch_reconcile_semantic_embeddings(generation).await;
+                }
+            }
         }
     })
 }

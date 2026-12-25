@@ -899,7 +899,15 @@ impl MediaService {
 
         if let Some(raw_declared) = declared_mime {
             let normalized_declared = normalize_declared_mime(raw_declared);
-            if normalized_declared != detected_mime {
+            let webm_compat = Path::new(file_name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("webm"))
+                && matches!(
+                    (normalized_declared.as_str(), detected_mime.as_str()),
+                    ("audio/webm", "video/webm") | ("video/webm", "audio/webm")
+                );
+            if normalized_declared != detected_mime && !webm_compat {
                 return Err(MediaError::MimeMismatch {
                     declared: raw_declared.to_owned(),
                     detected: detected_mime,
@@ -2380,5 +2388,108 @@ sections:
             .await
             .unwrap();
         assert_eq!(moved.path, "heroes/banner-final.jpg");
+    }
+
+    /// Helper to build a minimal valid WebM container with EBML header (`DocType = "webm"`),
+    /// an unknown-size `Segment` (matching browser `MediaRecorder` captures), and `Tracks`
+    /// containing the specified `(track_type, codec_id)` entries.
+    fn make_webm_with_tracks(tracks: &[(u8, &[u8])]) -> Vec<u8> {
+        fn ebml_vint_1b(len: usize) -> u8 {
+            let b = u8::try_from(len).expect("len fits in u8");
+            assert!(b < 127);
+            0x80 | b
+        }
+
+        let mut out = Vec::new();
+        // EBML header: DocType = "webm"
+        out.extend_from_slice(b"\x1A\x45\xDF\xA3\x87\x42\x82\x84webm");
+        // Segment (0x18538067) with unknown VINT size (0x01FFFFFFFFFFFFFF)
+        out.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+
+        let mut tracks_body = Vec::new();
+        for &(track_type, codec_id) in tracks {
+            let mut entry_body = Vec::new();
+            // TrackType (0x83), size 1
+            entry_body.extend_from_slice(&[0x83, 0x81, track_type]);
+            // CodecID (0x86)
+            entry_body.push(0x86);
+            entry_body.push(ebml_vint_1b(codec_id.len()));
+            entry_body.extend_from_slice(codec_id);
+
+            // TrackEntry (0xAE)
+            tracks_body.push(0xAE);
+            tracks_body.push(ebml_vint_1b(entry_body.len()));
+            tracks_body.extend_from_slice(&entry_body);
+        }
+
+        // Tracks (0x1654AE6B)
+        out.extend_from_slice(&[0x16, 0x54, 0xAE, 0x6B]);
+        out.push(ebml_vint_1b(tracks_body.len()));
+        out.extend_from_slice(&tracks_body);
+        out
+    }
+
+    #[tokio::test]
+    async fn audio_only_webm_recordings_sniff_and_upload_as_audio_webm_while_video_webm_stays_video() {
+        let opus_webm = make_webm_with_tracks(&[(2, b"A_OPUS")]);
+        let vorbis_webm = make_webm_with_tracks(&[(2, b"A_VORBIS")]);
+        let video_webm = make_webm_with_tracks(&[(1, b"V_VP9"), (2, b"A_OPUS")]);
+
+        assert_eq!(
+            sniff_mime_type(&opus_webm, "recording.webm").unwrap(),
+            "audio/webm"
+        );
+        assert_eq!(
+            sniff_mime_type(&vorbis_webm, "interview.webm").unwrap(),
+            "audio/webm"
+        );
+        assert_eq!(
+            sniff_mime_type(&video_webm, "clip.webm").unwrap(),
+            "video/webm"
+        );
+        // Video WebM disguised as `.weba` must fail extension consistency.
+        assert!(matches!(
+            sniff_mime_type(&video_webm, "disguised.weba"),
+            Err(MediaError::MimeMismatch { .. })
+        ));
+
+        let dir = TempDir::new().unwrap();
+        let audio_only_cfg = MediaConfig {
+            allowed_mime_types: vec!["audio/*".to_owned()],
+            ..Default::default()
+        };
+        let audio_svc = MediaService::new(
+            "public",
+            Arc::new(LocalMediaDisk::new(dir.path())),
+            audio_only_cfg,
+        );
+
+        // Browser MediaRecorder `.webm` upload with `audio/webm;codecs=opus` succeeds.
+        let rec = audio_svc
+            .upload(
+                "audio/voice-note.webm",
+                opus_webm.clone(),
+                Some("audio/webm;codecs=opus"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rec.meta.as_ref().unwrap().mime, "audio/webm");
+
+        // OS-guessed `video/webm` declared MIME on audio-only `.webm` still uploads as `audio/webm`.
+        let rec2 = audio_svc
+            .upload("audio/os-guessed.webm", vorbis_webm, Some("video/webm"))
+            .await
+            .unwrap();
+        assert_eq!(rec2.meta.as_ref().unwrap().mime, "audio/webm");
+
+        // True video `.webm` cannot bypass an `audio/*` allowlist even if declared `audio/webm`.
+        let err = audio_svc
+            .upload("audio/sneaky-video.webm", video_webm, Some("audio/webm"))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            MediaError::DisallowedMimeType { ref mime } if mime == "video/webm"
+        ));
     }
 }

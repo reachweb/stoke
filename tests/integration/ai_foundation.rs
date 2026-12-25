@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use app::compat::ai::{
-    AiAttachmentError, AiCapability, AiStatusReport, AiUnavailable, StokeTokenBudgetMiddleware,
-    check_ai_user_rate_limit, daily_token_budget_key, daily_token_usage,
+    AiAttachmentError, AiCapability, AiEnvBaseline, AiStatusReport, AiUnavailable,
+    StokeTokenBudgetMiddleware, build_ai_config_for_workspace, check_ai_user_rate_limit,
+    current_ai_env_baseline, daily_token_budget_key, daily_token_usage,
     ensure_ai_alt_text_enabled, ensure_ai_capability, safe_asset_attachment,
 };
 use app::console::MaintenancePruneReport;
@@ -1154,4 +1155,68 @@ async fn ai_status_command_reports_json_and_text_without_ever_leaking_api_keys()
         serde_json::from_str(unmigrated_res.output()).expect("valid unmigrated ai:status json");
     assert!(!unmigrated_report.conversations_table_present);
     assert_eq!(unmigrated_report.conversations_count, None);
+}
+
+#[tokio::test]
+async fn workspace_ai_config_uses_clean_env_baseline_without_leaking_host_failover() {
+    let dir = TempDir::new().expect("temp dir");
+    let app = foundation_app(
+        dir.path(),
+        &[
+            ("STOKE_AI_ENABLED", "true"),
+            ("STOKE_AI_PROVIDER", "anthropic"),
+            ("STOKE_AI_FALLBACK_PROVIDERS", "openai"),
+            ("ANTHROPIC_API_KEY", "sk-ant-host-key"),
+            ("OPENAI_API_KEY", "sk-openai-host-key"),
+            ("AI_IMAGES_PROVIDER", "openai"),
+        ],
+    );
+
+    app.scope(async || {
+        // Singleton `AiEnvBaseline` is registered in both `Config` and the service container.
+        let from_config = current_ai_env_baseline().expect("AiEnvBaseline registered in Config");
+        let from_container = laravel::resolve::<AiEnvBaseline>()
+            .await
+            .expect("AiEnvBaseline registered in container");
+        assert!(from_config.explicit_images_provider);
+        assert!(!from_config.explicit_audio_provider);
+        assert!(!from_config.explicit_transcription_provider);
+        assert!(from_container.explicit_images_provider);
+        assert!(
+            from_config
+                .ai
+                .provider(INTERNAL_AI_FAILOVER_PROVIDER_NAME)
+                .is_none()
+        );
+
+        let app_cfg = laravel::config();
+        let host_ai = app_cfg.section::<Ai>();
+        assert_eq!(host_ai.default, INTERNAL_AI_FAILOVER_PROVIDER_NAME);
+
+        // 1. Target workspace with no provider/fallbacks must NOT inherit host `"stoke-default"`.
+        let mut ext_default = StokeConfig::default();
+        ext_default.ai.enabled = true;
+        let derived_default =
+            build_ai_config_for_workspace(host_ai, &ext_default).expect("derive default workspace");
+        assert_ne!(derived_default.default, INTERNAL_AI_FAILOVER_PROVIDER_NAME);
+        assert!(
+            derived_default
+                .provider(INTERNAL_AI_FAILOVER_PROVIDER_NAME)
+                .is_none(),
+            "host stoke-default failover must never leak into --path workspaces"
+        );
+
+        // 2. Target workspace with `provider: openai` routes `audio` & `transcription` to `openai`
+        //    while respecting explicit `AI_IMAGES_PROVIDER=openai`.
+        let mut ext_openai = StokeConfig::default();
+        ext_openai.ai.enabled = true;
+        ext_openai.ai.provider = Some("openai".to_owned());
+        let derived_openai =
+            build_ai_config_for_workspace(host_ai, &ext_openai).expect("derive openai workspace");
+        assert_eq!(derived_openai.default, "openai");
+        assert_eq!(derived_openai.default_audio, "openai");
+        assert_eq!(derived_openai.default_transcription, "openai");
+        assert_eq!(derived_openai.default_images, "openai");
+    })
+    .await;
 }

@@ -250,11 +250,13 @@ async fn execute_cp_entry_search(
             .search_index()
             .await
             .map_err(|err| std::io::Error::other(format!("search index unavailable: {err}")))?;
-        let single_col = allowed_collections
-            .as_deref()
-            .and_then(|cols| (cols.len() == 1).then_some(cols[0]));
         let raw_hits = fts
-            .search(query, single_col, Some(active_site), fetch_limit)
+            .search_scoped(
+                query,
+                allowed_collections.as_deref(),
+                Some(active_site),
+                fetch_limit,
+            )
             .await
             .map_err(|err| std::io::Error::other(format!("FTS5 search query failed: {err}")))?;
         let authorized: Vec<SearchHit> = raw_hits
@@ -274,7 +276,7 @@ async fn execute_cp_entry_search(
         if !semantic.is_enabled() {
             return None;
         }
-        let live_rpm = state.content_store.config().ai.rate_limit_rpm;
+        let live_rpm = graph.config.ai.rate_limit_rpm;
         if let Err(err) = check_ai_user_rate_limit(user.id, "search", live_rpm).await {
             tracing::debug!(
                 target: "stoke::search::cp",
@@ -369,12 +371,13 @@ pub async fn search(
     let started = Instant::now();
     let (query, requested_mode, min_similarity) = extract_search_params(&request);
     let query_lower = query.to_ascii_lowercase();
-    let cp_prefix = state.config.brand.cp_prefix.trim_end_matches('/');
+    let graph = state.content_store.load();
+    let cp_prefix = graph.config.brand.cp_prefix.trim_end_matches('/');
     let active_site = session
         .get::<String>(ACTIVE_SITE_SESSION_KEY)
-        .filter(|handle| state.config.sites.iter().any(|s| s.handle == *handle))
+        .filter(|handle| graph.config.sites.iter().any(|s| s.handle == *handle))
         .unwrap_or_else(|| {
-            state
+            graph
                 .config
                 .default_site()
                 .map_or_else(|| "default".to_owned(), |s| s.handle.clone())
@@ -388,8 +391,6 @@ pub async fn search(
     } else {
         user.roles().get().await.unwrap_or_default()
     };
-
-    let graph = state.content_store.load();
 
     // 1. Entries via SQLite FTS5 BM25 + optional semantic/hybrid RRF (strictly collection-RBAC scoped).
     let mut entries = Vec::new();

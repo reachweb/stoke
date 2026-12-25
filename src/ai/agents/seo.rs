@@ -186,10 +186,13 @@ pub async fn generate_seo_meta_for_entry(
         &live_config.ai,
     );
 
-    let response = agent
-        .prompt(prompt)
-        .await
-        .map_err(|err| AiServiceError::Provider(err.to_string()))?;
+    let response = crate::ai::apply_workspace_text_provider(
+        agent.prompt(prompt),
+        &live_config.ai,
+        ai_config,
+    )
+    .await
+    .map_err(AiServiceError::provider)?;
 
     if response.stopped_by == StoppedBy::Middleware {
         return Err(AiServiceError::BudgetExhausted);

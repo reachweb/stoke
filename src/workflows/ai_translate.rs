@@ -26,7 +26,8 @@ use stoke_core::schema::{CoercionOptions, EntryStatus, FieldValue, coerce_data_f
 use stoke_core::search::SearchIndex;
 use stoke_core::store::{ContentGraph, StoreError};
 
-use crate::ai::AiServiceError;
+use crate::ai::{AiServiceError, sanitize_slug};
+use crate::ai::agents::translator::bounded_slug_with_suffix;
 use crate::ai::agents::{
     TranslationValidationResult, apply_translated_patch_to_entry_input,
     extract_localizable_source, translate_entry_with_validation,
@@ -162,8 +163,13 @@ fn map_translate_step_error(err: AiServiceError) -> laravel::Error {
         | AiServiceError::NotFound { .. }
         | AiServiceError::Conflict { .. }
         | AiServiceError::ValidationFailed { .. } => fatal(err),
-        // Provider/network errors may succeed on retry.
-        AiServiceError::Provider(_) | AiServiceError::Internal(_) => err.into(),
+        // Provider/network errors may succeed on retry; redact any leaked secrets before journaling.
+        AiServiceError::Provider(msg) => {
+            AiServiceError::Provider(crate::services::ai_audit::sanitize_error(&msg)).into()
+        }
+        AiServiceError::Internal(msg) => {
+            AiServiceError::Internal(crate::services::ai_audit::sanitize_error(&msg)).into()
+        }
     }
 }
 
@@ -188,6 +194,27 @@ pub async fn persist_translated_draft(
     requested_by_user_id: Option<i64>,
     requested_by_name: Option<String>,
     overwrite_existing: bool,
+) -> Result<AiTranslateOutcome, AiServiceError> {
+    Box::pin(persist_translated_draft_with_broadcast(
+        state,
+        translated,
+        requested_by_user_id,
+        requested_by_name,
+        overwrite_existing,
+        true,
+    ))
+    .await
+}
+
+/// Internal variant of [`persist_translated_draft`] allowing external `--path` CLI invocations
+/// to disable host Reverb broadcasts while still persisting flat files and isolated SQL rows.
+pub(crate) async fn persist_translated_draft_with_broadcast(
+    state: &AppState,
+    translated: &TranslationValidationResult,
+    requested_by_user_id: Option<i64>,
+    requested_by_name: Option<String>,
+    overwrite_existing: bool,
+    emit_broadcasts: bool,
 ) -> Result<AiTranslateOutcome, AiServiceError> {
     let graph = state.content_store.load();
     let draft_only_policy = state.content_store.config().ai.draft_only_policy;
@@ -242,8 +269,7 @@ pub async fn persist_translated_draft(
     .into_iter()
     .find(|loc| loc.site == translated.target_site);
 
-    let reused_saved: Option<Arc<Entry>> = if !overwrite_existing
-        && let Some(ref existing) = existing_for_target
+    let reused_saved: Option<Arc<Entry>> = if let Some(ref existing) = existing_for_target
         && existing_matches_translated_patch(
             &graph,
             collection_cfg,
@@ -320,7 +346,7 @@ pub async fn persist_translated_draft(
             .map(|name| format!("{name} (AI Translator)"))
             .unwrap_or_else(|| "Stoke AI Translator".to_owned());
 
-        let (upsert_input, _resolved_slug, structural_diags) =
+        let (mut upsert_input, _resolved_slug, structural_diags) =
             apply_translated_patch_to_entry_input(
                 &graph,
                 collection_cfg,
@@ -339,6 +365,24 @@ pub async fn persist_translated_draft(
             });
         }
 
+        // Optimistic concurrency guard for overwrites: pin Step-2 writes to the exact target
+        // entry ID and ETag observed in Step 1 (`translate_fields`), so a concurrent human edit
+        // between Step 1 and Step 2 fails closed with `409 etag_mismatch` instead of silently
+        // clobbering human work.
+        if overwrite_existing {
+            if source.existing_target_id != translated.existing_target_id {
+                return Err(AiServiceError::Conflict {
+                    code: "etag_mismatch",
+                    message: format!(
+                        "Target localization in site '{}' changed concurrently since translation began.",
+                        translated.target_site
+                    ),
+                    existing_id: source.existing_target_id.clone(),
+                });
+            }
+            upsert_input.expected_etag = translated.existing_target_etag.clone();
+        }
+
         // Defense in depth: guarantee AI translation writes NEVER publish or schedule live.
         debug_assert!(matches!(
             upsert_input.status,
@@ -353,6 +397,16 @@ pub async fn persist_translated_draft(
                     message: "Translated entry failed Blueprint or V2.4 readback validation."
                         .to_owned(),
                     diagnostics,
+                });
+            }
+            Err(StoreError::EtagMismatch { expected, actual }) => {
+                return Err(AiServiceError::Conflict {
+                    code: "etag_mismatch",
+                    message: format!(
+                        "Target localization changed concurrently (expected ETag '{expected}', found {}).",
+                        actual.as_deref().unwrap_or("<none>")
+                    ),
+                    existing_id: source.existing_target_id.clone(),
                 });
             }
             Err(StoreError::AlreadyExists { id, .. }) => {
@@ -506,7 +560,8 @@ pub async fn persist_translated_draft(
     .map_err(|err| AiServiceError::Internal(format!("failed to persist translation review: {err}")))?;
 
     // Post-commit cache invalidation & real-time Reverb broadcasts (skip duplicate broadcasts
-    // when an idempotent retry discovered the exact review already committed).
+    // when an idempotent retry discovered the exact review already committed, and skip host
+    // Reverb broadcasts when writing to an external `--path` CLI workspace).
     if !already_existed {
         state
             .html_cache
@@ -518,17 +573,19 @@ pub async fn persist_translated_draft(
             guard.clear();
         }
 
-        let title = entry_display_title(&saved);
-        broadcast_review_updated(
-            review_row.id,
-            &saved.id,
-            &saved.collection,
-            &saved.site,
-            "in_review",
-            None,
-        )
-        .await;
-        broadcast_entry_saved(&saved, &title).await;
+        if emit_broadcasts {
+            let title = entry_display_title(&saved);
+            broadcast_review_updated(
+                review_row.id,
+                &saved.id,
+                &saved.collection,
+                &saved.site,
+                "in_review",
+                None,
+            )
+            .await;
+            broadcast_entry_saved(&saved, &title).await;
+        }
     }
 
     Ok(AiTranslateOutcome {
@@ -551,10 +608,42 @@ pub async fn persist_translated_draft(
     })
 }
 
+/// Returns `true` when `existing_slug` equals `translated_resolved_slug` or is a valid
+/// collision-disambiguated variant derived from `base_slug` (e.g., `base-{site}`, `base-2`,
+/// or `base-{ulid}`).
+fn slug_matches_translated_base(
+    existing_slug: &str,
+    translated_resolved_slug: &str,
+    base_slug: &str,
+    target_site: &str,
+) -> bool {
+    if existing_slug == translated_resolved_slug || existing_slug == base_slug {
+        return true;
+    }
+    if let Some(safe_site) = sanitize_slug(target_site)
+        && existing_slug == bounded_slug_with_suffix(base_slug, &safe_site)
+    {
+        return true;
+    }
+    if (2..=999).any(|n| existing_slug == bounded_slug_with_suffix(base_slug, &n.to_string())) {
+        return true;
+    }
+    if let Some((prefix, tail)) = existing_slug.rsplit_once('-')
+        && !prefix.is_empty()
+        && tail.len() == 26
+        && ulid::Ulid::from_string(tail).is_ok()
+        && existing_slug == bounded_slug_with_suffix(base_slug, tail)
+    {
+        return true;
+    }
+    false
+}
+
 /// Returns `true` ONLY when `existing` in `target_site` matches the exact localized content
-/// produced by `translated.patch` (slug, status, lineage, coerced localizable `data`, and
-/// normalized `body_markdown`). This makes Step-2 workflow retries crash-safe without ever
-/// hijacking an unrelated human-authored draft that happens to share the same slug.
+/// produced by `translated.patch` (status, lineage, resolved or disambiguated slug, coerced
+/// localizable `data`, and normalized `body_markdown`). This makes Step-2 workflow retries
+/// crash-safe (for both fresh creates and overwrites) without ever hijacking an unrelated
+/// human-authored draft.
 fn existing_matches_translated_patch(
     graph: &ContentGraph,
     collection_cfg: &CollectionConfig,
@@ -564,10 +653,26 @@ fn existing_matches_translated_patch(
     expected_status: EntryStatus,
     draft_only_policy: bool,
 ) -> bool {
-    if existing.slug != translated.resolved_slug
-        || existing.status != expected_status
+    if existing.status != expected_status
         || existing.origin_id.as_deref() != Some(translated.origin_entry_id.as_str())
     {
+        return false;
+    }
+
+    let base_slug = translated
+        .patch
+        .slug
+        .as_deref()
+        .and_then(sanitize_slug)
+        .or_else(|| sanitize_slug(&source_entry.slug))
+        .unwrap_or_else(|| "entry".to_owned());
+
+    if !slug_matches_translated_base(
+        &existing.slug,
+        &translated.resolved_slug,
+        &base_slug,
+        &translated.target_site,
+    ) {
         return false;
     }
 
@@ -581,7 +686,7 @@ fn existing_matches_translated_patch(
         return false;
     };
 
-    let Ok((candidate_input, _resolved_slug, diags)) = apply_translated_patch_to_entry_input(
+    let Ok((mut candidate_input, _resolved_slug, diags)) = apply_translated_patch_to_entry_input(
         graph,
         collection_cfg,
         &source,
@@ -594,6 +699,16 @@ fn existing_matches_translated_patch(
     };
     if !diags.is_empty() {
         return false;
+    }
+
+    // Align the candidate's slug (already verified above to match the translated base slug or
+    // its collision-disambiguated variant) so blueprints that declare a `"slug"` field compare
+    // every content field strictly without false-negative mismatches after disambiguation.
+    candidate_input.slug = existing.slug.clone();
+    if candidate_input.data.contains_key("slug") {
+        candidate_input
+            .data
+            .insert("slug".to_owned(), FieldValue::String(existing.slug.clone()));
     }
 
     let norm_body = |b: Option<&str>| -> Option<String> {

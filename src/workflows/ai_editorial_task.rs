@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use futures_util::StreamExt as _;
 use laravel::ai::{
-    Agent as _, ApprovalMismatch, Decisions, Event, FinishReason, PendingApproval,
+    Agent as _, ApprovalMismatch, Decision, Decisions, Event, FinishReason, PendingApproval,
     Response as AiResponse, StoppedBy, Stream as AiStream, Usage,
 };
 use laravel::broadcast;
@@ -233,6 +233,25 @@ impl AiEditorialTaskOutcome {
             usage: total_usage,
         }
     }
+
+    /// Outcome when the workspace daily AI token budget was already exhausted before a turn began.
+    fn budget_exhausted(
+        task_id: &str,
+        previous: Option<&AiResponse<String>>,
+        approval_rounds: usize,
+        total_usage: Usage,
+    ) -> Self {
+        Self {
+            task_id: task_id.to_owned(),
+            status: "budget_exhausted".to_owned(),
+            output: previous.map(|r| r.output.clone()).unwrap_or_default(),
+            provider: previous.map(|r| r.provider.clone()).unwrap_or_default(),
+            model: previous.map(|r| r.model.clone()).unwrap_or_default(),
+            steps: previous.map_or(0, |r| r.steps.len()),
+            approval_rounds,
+            usage: total_usage,
+        }
+    }
 }
 
 /// Journaled result of one agent turn.
@@ -240,6 +259,8 @@ impl AiEditorialTaskOutcome {
 #[serde(rename_all = "snake_case")]
 enum AgentTurn {
     Finished(Box<AiResponse<String>>),
+    /// Workspace daily AI token budget was exhausted before this turn could execute.
+    BudgetExhausted,
     /// An earlier worker started this turn and never recorded its result.
     Interrupted,
 }
@@ -253,7 +274,7 @@ enum AgentTurn {
 async fn run_agent_turn<'r>(
     run: &'r Run,
     step_name: &str,
-    turn: impl Future<Output = laravel::Result<AiResponse<String>>> + Send + 'r,
+    turn: impl Future<Output = laravel::Result<Option<AiResponse<String>>>> + Send + 'r,
 ) -> laravel::Result<AgentTurn> {
     let attempt = ulid::Ulid::generate().to_string();
     let marker = attempt.clone();
@@ -265,11 +286,25 @@ async fn run_agent_turn<'r>(
         if started_by != attempt {
             return Ok(AgentTurn::Interrupted);
         }
-        turn.await
-            .map(|response| AgentTurn::Finished(Box::new(response)))
+        match turn.await? {
+            Some(response) => Ok(AgentTurn::Finished(Box::new(response))),
+            None => Ok(AgentTurn::BudgetExhausted),
+        }
     })
     .tries(1)
     .await
+}
+
+/// Returns `true` when every pending approval is rejected with `reason: None`, which
+/// `laravel::ai`'s approval loop terminates immediately without calling any LLM or spending tokens.
+fn is_bare_all_reject(pending: &[PendingApproval], decisions: &Decisions) -> bool {
+    !pending.is_empty()
+        && pending.iter().all(|item| {
+            matches!(
+                decisions.decision_for(&item.id),
+                Some(Decision::Reject { reason: None })
+            )
+        })
 }
 
 /// Maps why the agent loop stopped to a terminal task status, so a run cut short by a step or
@@ -325,14 +360,28 @@ impl AiEditorialTaskWorkflow {
         let mut approval_rounds: usize = 0;
 
         let first_turn = run_agent_turn(run, "agent_run_0", async {
-            let agent = build_live_editorial_agent(&state, self.user_id, &self.active_site).await?;
+            let LiveAgentReady::Ready(agent) =
+                build_live_editorial_agent(&state, self.user_id, &self.active_site, true).await?
+            else {
+                return Ok(None);
+            };
             stream_to_task_channel(agent.prompt(&self.prompt).stream(), &self.task_id)
                 .await
+                .map(Some)
                 .map_err(map_agent_step_error)
         })
         .await;
         let mut current = match first_turn {
             Ok(AgentTurn::Finished(response)) => *response,
+            Ok(AgentTurn::BudgetExhausted) => {
+                finish_task_attributes(run, "budget_exhausted");
+                return Ok(AiEditorialTaskOutcome::budget_exhausted(
+                    &self.task_id,
+                    None,
+                    approval_rounds,
+                    total_usage,
+                ));
+            }
             Ok(AgentTurn::Interrupted) => {
                 finish_task_attributes(run, "interrupted");
                 return Ok(AiEditorialTaskOutcome::interrupted(
@@ -364,7 +413,7 @@ impl AiEditorialTaskWorkflow {
             run.set_attribute("approval_round", approval_rounds.to_string());
             set_pending_call_ids(run, &current.pending_approvals);
 
-            let _: Vec<PendingApproval> = run
+            let pause_res: laravel::Result<Vec<PendingApproval>> = run
                 .step(approval_pause_step_name(approval_rounds), async {
                     record_task_approval_pause(
                         &self.task_id,
@@ -376,11 +425,21 @@ impl AiEditorialTaskWorkflow {
                     Ok(current.pending_approvals.clone())
                 })
                 .tries(2)
-                .await?;
+                .await;
+            if let Err(err) = pause_res {
+                finish_task_attributes(run, "failed");
+                return Err(err);
+            }
 
             let token = ai_editorial_task_round_token(&self.task_id, approval_rounds);
             let maybe_decisions: Option<Decisions> =
-                run.wait_for(token).timeout(7.days()).await?;
+                match run.wait_for(token).timeout(7.days()).await {
+                    Ok(decisions) => decisions,
+                    Err(err) => {
+                        finish_task_attributes(run, "failed");
+                        return Err(err);
+                    }
+                };
 
             let Some(decisions) = maybe_decisions else {
                 finish_task_attributes(run, "timed_out");
@@ -397,21 +456,40 @@ impl AiEditorialTaskWorkflow {
             set_pending_call_ids(run, &[]);
 
             let paused_messages = current.messages.clone();
+            let check_budget = !is_bare_all_reject(&current.pending_approvals, &decisions);
             let resumed_turn =
                 run_agent_turn(run, &format!("agent_resume_{approval_rounds}"), async {
-                    let agent =
-                        build_live_editorial_agent(&state, self.user_id, &self.active_site).await?;
+                    let LiveAgentReady::Ready(agent) = build_live_editorial_agent(
+                        &state,
+                        self.user_id,
+                        &self.active_site,
+                        check_budget,
+                    )
+                    .await?
+                    else {
+                        return Ok(None);
+                    };
                     stream_to_task_channel(
                         agent.resume_approvals(paused_messages, decisions).stream(),
                         &self.task_id,
                     )
                     .await
+                    .map(Some)
                     .map_err(map_agent_step_error)
                 })
                 .await;
             approval_rounds += 1;
             current = match resumed_turn {
                 Ok(AgentTurn::Finished(response)) => *response,
+                Ok(AgentTurn::BudgetExhausted) => {
+                    finish_task_attributes(run, "budget_exhausted");
+                    return Ok(AiEditorialTaskOutcome::budget_exhausted(
+                        &self.task_id,
+                        Some(&current),
+                        approval_rounds,
+                        total_usage,
+                    ));
+                }
                 Ok(AgentTurn::Interrupted) => {
                     finish_task_attributes(run, "interrupted");
                     return Ok(AiEditorialTaskOutcome::interrupted(
@@ -532,7 +610,7 @@ async fn stream_to_task_channel(
             let send = async { broadcast::private(&channel).send_now(event.event_name(), payload).await };
             let error = match tokio::time::timeout(TASK_BROADCAST_TIMEOUT, send).await {
                 Ok(Ok(_)) => None,
-                Ok(Err(err)) => Some(err.to_string()),
+                Ok(Err(err)) => Some(crate::services::ai_audit::sanitize_error(&err.to_string())),
                 Err(_) => Some("timed out".to_owned()),
             };
             if let Some(error) = error {
@@ -639,8 +717,14 @@ async fn load_live_editor_session(
     })
 }
 
+enum LiveAgentReady {
+    Ready(StokeEditorialAgent),
+    BudgetExhausted,
+}
+
 /// Reloads the task owner's live [`User`] record and RBAC [`Role`]s from SQL, checks AI
-/// capability & workspace token budget, and builds a fresh [`StokeEditorialAgent`].
+/// capability & (when `check_budget == true`) workspace token budget, and builds a fresh
+/// [`StokeEditorialAgent`].
 ///
 /// Reloading roles on every step/resume guarantees that revoked permissions or deleted users
 /// fail closed immediately even when a task sat suspended for days.
@@ -648,7 +732,8 @@ async fn build_live_editorial_agent(
     state: &AppState,
     user_id: i64,
     active_site: &str,
-) -> laravel::Result<StokeEditorialAgent> {
+    check_budget: bool,
+) -> laravel::Result<LiveAgentReady> {
     let session = load_live_editor_session(state, user_id, active_site).await?;
 
     let app_cfg = laravel::config();
@@ -656,21 +741,35 @@ async fn build_live_editorial_agent(
     let live_config = state.content_store.config();
     ensure_ai_capability(&live_config, ai_cfg, AiCapability::Text)
         .map_err(|err| fatal(err.into_laravel_error()))?;
-    ensure_daily_budget_available(&live_config.ai)
-        .await
-        .map_err(fatal)?;
+    if check_budget {
+        match ensure_daily_budget_available(&live_config.ai).await {
+            Ok(()) => {}
+            Err(crate::ai::AiServiceError::BudgetExhausted) => {
+                return Ok(LiveAgentReady::BudgetExhausted);
+            }
+            Err(err) => return Err(fatal(err)),
+        }
+    }
 
-    Ok(StokeEditorialAgent::for_editor(
+    Ok(LiveAgentReady::Ready(StokeEditorialAgent::for_editor(
         Arc::new(state.clone()),
         session,
-    ))
+    )))
 }
 
 fn map_agent_step_error(err: laravel::Error) -> laravel::Error {
-    if err.is::<ApprovalMismatch>() || err.status().is_client_error() {
-        return fatal(err);
+    let is_fatal = err.is::<ApprovalMismatch>() || err.status().is_client_error();
+    let status = err.status().as_u16();
+    let sanitized = crate::services::ai_audit::sanitize_error(&err.to_string());
+    let safe_err = if status >= 400 {
+        laravel::Error::new(status, std::io::Error::other(sanitized))
+    } else {
+        laravel::Error::msg(sanitized)
+    };
+    if is_fatal {
+        return fatal(safe_err);
     }
-    err
+    safe_err
 }
 
 /// Records the approval pause as an operational `AuditLog` row.
@@ -771,5 +870,51 @@ mod tests {
         assert_eq!(payload["truncated"], json!(true));
         assert_eq!(payload["pending_approvals"][0]["id"], "call_1");
         assert!(payload["pending_approvals"][0].get("arguments").is_none());
+    }
+
+    #[test]
+    fn map_agent_step_error_redacts_upstream_secrets() {
+        let raw = laravel::Error::new(
+            401,
+            std::io::Error::other(
+                "HTTP 401 from https://admin:topsecret@proxy.example.com/v1 with Authorization: Bearer sk-proj-supersecret1234567890",
+            ),
+        );
+        let mapped = map_agent_step_error(raw);
+        let msg = mapped.to_string();
+        assert!(!msg.contains("topsecret"), "URL password leaked: {msg}");
+        assert!(
+            !msg.contains("sk-proj-supersecret1234567890"),
+            "Bearer API key leaked: {msg}"
+        );
+        assert!(msg.contains("[redacted]"), "expected redaction marker: {msg}");
+    }
+
+    #[test]
+    fn is_bare_all_reject_matches_only_reasonless_rejections_for_all_pending_calls() {
+        let p = vec![pending("call_1".to_owned()), pending("call_2".to_owned())];
+        let bare_reject_all = Decisions {
+            by_id: std::collections::BTreeMap::new(),
+            fallback: Some(Decision::Reject { reason: None }),
+        };
+
+        assert!(is_bare_all_reject(&p, &bare_reject_all));
+        assert!(!is_bare_all_reject(
+            &p,
+            &Decisions::reject_all("Use another slug")
+        ));
+        assert!(!is_bare_all_reject(&p, &Decisions::approve_all()));
+        assert!(!is_bare_all_reject(&[], &bare_reject_all));
+
+        let mut mixed = std::collections::BTreeMap::new();
+        mixed.insert("call_1".to_owned(), Decision::Reject { reason: None });
+        mixed.insert("call_2".to_owned(), Decision::Approve);
+        assert!(!is_bare_all_reject(
+            &p,
+            &Decisions {
+                by_id: mixed,
+                fallback: None,
+            }
+        ));
     }
 }

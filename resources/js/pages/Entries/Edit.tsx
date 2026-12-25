@@ -50,7 +50,11 @@ import {
     type ConflictLatestEntry,
     type EntryConflictState,
 } from '@/components/studio/ConflictResolutionModal';
-import { AiStudioDrawerBody } from '@/components/studio/AiStudioDrawer';
+import {
+    AiStudioDrawerBody,
+    type AiEntryMutationEvent,
+    type AiStudioEntryContext,
+} from '@/components/studio/AiStudioDrawer';
 import { EditorialReadinessCard } from '@/components/studio/EditorialReadinessCard';
 import {
     LivePreviewPane,
@@ -148,6 +152,67 @@ import type { SharedPageProps, SharedSite } from '@/types/inertia';
 
 const INSPECTOR_STORAGE_KEY = 'stoke-inspector-open';
 const AUTOSAVE_DEBOUNCE_MS = 30_000;
+
+interface AiStudioLiveSnapshot {
+    cpPrefix: string;
+    site: string;
+    modelTier: string;
+    draftOnlyPolicy: boolean;
+    entryContext: AiStudioEntryContext;
+    onEntryMutated: (mutations: AiEntryMutationEvent[]) => void;
+}
+
+interface AiStudioLiveStore {
+    getSnapshot: () => AiStudioLiveSnapshot;
+    subscribe: (listener: () => void) => () => void;
+    update: (next: AiStudioLiveSnapshot) => void;
+}
+
+function createAiStudioLiveStore(initial: AiStudioLiveSnapshot): AiStudioLiveStore {
+    let current = initial;
+    const listeners = new Set<() => void>();
+    return {
+        getSnapshot: () => current,
+        subscribe: (listener) => {
+            listeners.add(listener);
+            return () => {
+                listeners.delete(listener);
+            };
+        },
+        update: (next) => {
+            if (Object.is(current, next)) return;
+            current = next;
+            for (const listener of listeners) {
+                listener();
+            }
+        },
+    };
+}
+
+function LiveAiStudioDrawerBody({
+    store,
+    onClose,
+}: {
+    store: AiStudioLiveStore;
+    onClose: () => void;
+}) {
+    const snapshot = React.useSyncExternalStore(
+        store.subscribe,
+        store.getSnapshot,
+        store.getSnapshot,
+    );
+    return (
+        <AiStudioDrawerBody
+            cpPrefix={snapshot.cpPrefix}
+            site={snapshot.site}
+            modelTier={snapshot.modelTier}
+            draftOnlyPolicy={snapshot.draftOnlyPolicy}
+            entryContext={snapshot.entryContext}
+            onEntryMutated={snapshot.onEntryMutated}
+            onClose={onClose}
+        />
+    );
+}
 
 const STATUS_OPTIONS = [
     { value: 'draft', label: 'Draft' },
@@ -1959,14 +2024,56 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
         [slideoutLayers],
     );
 
+    const liveAiStudioSnapshot = React.useMemo<AiStudioLiveSnapshot>(
+        () => ({
+            cpPrefix,
+            site: entry.site,
+            modelTier: aiConfig?.modelTier ?? 'balanced',
+            draftOnlyPolicy: aiConfig?.draftOnlyPolicy ?? true,
+            entryContext: {
+                entryId: entry.id,
+                collection: collection.handle,
+                collectionTitle: collection.title,
+                site: entry.site,
+                title: pageHeadingTitle,
+                slug: watchedSlug || entry.slug,
+                currentData: watchedData,
+                bodyMarkdown: watchedBodyMarkdown,
+            },
+            onEntryMutated: handleAiEntryMutated,
+        }),
+        [
+            aiConfig?.draftOnlyPolicy,
+            aiConfig?.modelTier,
+            collection.handle,
+            collection.title,
+            cpPrefix,
+            entry.id,
+            entry.site,
+            entry.slug,
+            handleAiEntryMutated,
+            pageHeadingTitle,
+            watchedBodyMarkdown,
+            watchedData,
+            watchedSlug,
+        ],
+    );
+
+    const [aiStudioStore] = React.useState<AiStudioLiveStore>(() =>
+        createAiStudioLiveStore(liveAiStudioSnapshot),
+    );
+
+    React.useEffect(() => {
+        aiStudioStore.update(liveAiStudioSnapshot);
+    }, [aiStudioStore, liveAiStudioSnapshot]);
+
     const toggleAiStudio = React.useCallback(() => {
         if (!aiTextReady) return;
         if (slideoutLayers.some((layer) => layer.id === 'ai-studio-drawer')) {
             requestCloseSlideout('ai-studio-drawer');
             return;
         }
-        const currentData = (form.getValues('data') as Record<string, unknown>) ?? {};
-        const currentBodyMarkdown = form.getValues('bodyMarkdown') ?? '';
+        aiStudioStore.update(liveAiStudioSnapshot);
         openCustomSlideout({
             id: 'ai-studio-drawer',
             title: 'AI Studio',
@@ -1975,38 +2082,13 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
             hideDefaultHeader: true,
             hideTrail: true,
             renderContent: ({ close }) => (
-                <AiStudioDrawerBody
-                    cpPrefix={cpPrefix}
-                    site={entry.site}
-                    modelTier={aiConfig?.modelTier ?? 'balanced'}
-                    draftOnlyPolicy={aiConfig?.draftOnlyPolicy ?? true}
-                    entryContext={{
-                        entryId: entry.id,
-                        collection: collection.handle,
-                        collectionTitle: collection.title,
-                        site: entry.site,
-                        title: pageHeadingTitle,
-                        slug: form.getValues('slug') || entry.slug,
-                        currentData,
-                        bodyMarkdown: currentBodyMarkdown,
-                    }}
-                    onEntryMutated={handleAiEntryMutated}
-                    onClose={close}
-                />
+                <LiveAiStudioDrawerBody store={aiStudioStore} onClose={close} />
             ),
         });
     }, [
-        aiConfig?.draftOnlyPolicy,
-        aiConfig?.modelTier,
+        aiStudioStore,
         aiTextReady,
-        collection.handle,
-        collection.title,
-        cpPrefix,
-        entry.id,
-        entry.site,
-        entry.slug,
-        form,
-        handleAiEntryMutated,
+        liveAiStudioSnapshot,
         openCustomSlideout,
         pageHeadingTitle,
         requestCloseSlideout,
@@ -3931,7 +4013,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
  */
 export default function EntriesEdit(props: EntryEditorPayload) {
     return (
-        <SlideoutStackProvider>
+        <SlideoutStackProvider key={`${props.entry.id ?? 'new'}:${props.entry.site}`}>
             <EntryEditorWorkspace {...props} />
             <SlideoutStackHost rootLabel={props.collection.title} />
         </SlideoutStackProvider>

@@ -278,6 +278,14 @@ export default function AiInboxPage() {
         Record<string, Record<string, AiApprovalDecisionPayload>>
     >({});
     const tabRefs = React.useRef<Array<HTMLButtonElement | null>>([]);
+    const mountedRef = React.useRef(true);
+
+    React.useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+            mountedRef.current = false;
+        };
+    }, []);
 
     const anyAltActionBusy = approvingAllAlt || busyProposalId !== null;
 
@@ -340,7 +348,9 @@ export default function AiInboxPage() {
 
     // Graceful HTTP polling fallback whenever Reverb WebSockets are disabled or offline.
     const { status: realtimeStatus, isPolling } = usePollingFallback(() => {
-        router.reload({ only: LIVE_RELOAD_PROPS });
+        if (mountedRef.current) {
+            router.reload({ only: LIVE_RELOAD_PROPS });
+        }
     }, 4000);
 
     const selectedReview = React.useMemo(
@@ -435,7 +445,7 @@ export default function AiInboxPage() {
     );
 
     const handleApprove = async (review: AiReviewItemDto) => {
-        if (approvingId !== null || !review.canApprove) return;
+        if (approvingId !== null || rejecting || !review.canApprove) return;
         setApprovingId(review.id);
         setActionError(null);
         try {
@@ -449,10 +459,12 @@ export default function AiInboxPage() {
                 },
                 { cpPrefix },
             );
+            if (!mountedRef.current) return;
             const body = (await resp.json().catch(() => ({}))) as {
                 ok?: boolean;
                 message?: string;
             };
+            if (!mountedRef.current) return;
             if (!resp.ok || !body.ok) {
                 const msg = body.message || `Approval failed (HTTP ${resp.status}).`;
                 setActionError(msg);
@@ -462,17 +474,20 @@ export default function AiInboxPage() {
             toast.success(body.message || `Approved and published "${review.entryTitle}".`);
             router.reload({ only: LIVE_RELOAD_PROPS });
         } catch {
+            if (!mountedRef.current) return;
             const msg = 'Network error while approving draft.';
             setActionError(msg);
             toast.error(msg);
         } finally {
-            setApprovingId(null);
+            if (mountedRef.current) {
+                setApprovingId(null);
+            }
         }
     };
 
     const handleRejectConfirm = async (force: boolean = false) => {
         const target = rejectTarget;
-        if (!target || rejecting) return;
+        if (!target || rejecting || approvingId !== null) return;
         setRejecting(true);
         setActionError(null);
         try {
@@ -489,12 +504,14 @@ export default function AiInboxPage() {
                 },
                 { cpPrefix },
             );
+            if (!mountedRef.current) return;
             const body = (await resp.json().catch(() => ({}))) as {
                 ok?: boolean;
                 error?: string;
                 message?: string;
                 backlinks?: BacklinkWarningItem[];
             };
+            if (!mountedRef.current) return;
             if (resp.status === 409 && body.error === 'backlinks_exist' && body.backlinks) {
                 setRejectBacklinks(body.backlinks);
                 toast.error(body.message || 'Other entries link to this draft.');
@@ -512,11 +529,14 @@ export default function AiInboxPage() {
             setRejectBacklinks(null);
             router.reload({ only: LIVE_RELOAD_PROPS });
         } catch {
+            if (!mountedRef.current) return;
             const msg = 'Network error while rejecting draft.';
             setActionError(msg);
             toast.error(msg);
         } finally {
-            setRejecting(false);
+            if (mountedRef.current) {
+                setRejecting(false);
+            }
         }
     };
 
@@ -537,10 +557,12 @@ export default function AiInboxPage() {
                 },
                 { cpPrefix },
             );
+            if (!mountedRef.current) return;
             const body = (await resp.json().catch(() => ({}))) as {
                 ok?: boolean;
                 message?: string;
             };
+            if (!mountedRef.current) return;
             if (!resp.ok || !body.ok) {
                 toast.error(body.message || `Could not submit workflow decision (${resp.status}).`);
                 return;
@@ -560,9 +582,13 @@ export default function AiInboxPage() {
             });
             router.reload({ only: LIVE_RELOAD_PROPS });
         } catch {
-            toast.error('Network error while submitting workflow decision.');
+            if (mountedRef.current) {
+                toast.error('Network error while submitting workflow decision.');
+            }
         } finally {
-            setBusyWorkflowRunId(null);
+            if (mountedRef.current) {
+                setBusyWorkflowRunId(null);
+            }
         }
     };
 
@@ -573,6 +599,14 @@ export default function AiInboxPage() {
     ) => {
         if (workflow.pendingApprovals.length <= 1) {
             await submitWorkflowDecisions(workflow, { [callId]: decision });
+            return;
+        }
+        if (!workflow.canApprove) {
+            const byId: Record<string, AiApprovalDecisionPayload> = {};
+            for (const a of workflow.pendingApprovals) {
+                byId[a.id] = { action: 'reject', reason: decision.reason };
+            }
+            await submitWorkflowDecisions(workflow, byId);
             return;
         }
         setWorkflowStagedDecisions((prev) => ({
@@ -598,10 +632,12 @@ export default function AiInboxPage() {
                 },
                 { cpPrefix },
             );
+            if (!mountedRef.current) return;
             const body = (await resp.json().catch(() => ({}))) as {
                 ok?: boolean;
                 message?: string;
             };
+            if (!mountedRef.current) return;
             if (!resp.ok || !body.ok) {
                 toast.error(body.message || `Could not cancel workflow (${resp.status}).`);
                 return;
@@ -609,9 +645,13 @@ export default function AiInboxPage() {
             toast.success(body.message || 'Workflow cancelled.');
             router.reload({ only: LIVE_RELOAD_PROPS });
         } catch {
-            toast.error('Network error while cancelling workflow.');
+            if (mountedRef.current) {
+                toast.error('Network error while cancelling workflow.');
+            }
         } finally {
-            setBusyWorkflowRunId(null);
+            if (mountedRef.current) {
+                setBusyWorkflowRunId(null);
+            }
         }
     };
 
@@ -634,10 +674,12 @@ export default function AiInboxPage() {
                 },
                 { cpPrefix },
             );
+            if (!mountedRef.current) return;
             const body = (await resp.json().catch(() => ({}))) as {
                 ok?: boolean;
                 message?: string;
             };
+            if (!mountedRef.current) return;
             if (!resp.ok || !body.ok) {
                 toast.error(body.message || `Could not approve alt text (${resp.status}).`);
                 return;
@@ -645,9 +687,13 @@ export default function AiInboxPage() {
             toast.success(body.message || `Saved alt text for "${proposal.filename}".`);
             router.reload({ only: LIVE_RELOAD_PROPS });
         } catch {
-            toast.error('Network error while approving alt text.');
+            if (mountedRef.current) {
+                toast.error('Network error while approving alt text.');
+            }
         } finally {
-            setBusyProposalId(null);
+            if (mountedRef.current) {
+                setBusyProposalId(null);
+            }
         }
     };
 
@@ -665,10 +711,12 @@ export default function AiInboxPage() {
                 },
                 { cpPrefix },
             );
+            if (!mountedRef.current) return;
             const body = (await resp.json().catch(() => ({}))) as {
                 ok?: boolean;
                 message?: string;
             };
+            if (!mountedRef.current) return;
             if (!resp.ok || !body.ok) {
                 toast.error(body.message || `Could not reject proposal (${resp.status}).`);
                 return;
@@ -676,9 +724,13 @@ export default function AiInboxPage() {
             toast.success(body.message || `Rejected ${label}.`);
             router.reload({ only: LIVE_RELOAD_PROPS });
         } catch {
-            toast.error('Network error while rejecting proposal.');
+            if (mountedRef.current) {
+                toast.error('Network error while rejecting proposal.');
+            }
         } finally {
-            setBusyProposalId(null);
+            if (mountedRef.current) {
+                setBusyProposalId(null);
+            }
         }
     };
 
@@ -710,12 +762,14 @@ export default function AiInboxPage() {
                 },
                 { cpPrefix },
             );
+            if (!mountedRef.current) return;
             const body = (await resp.json().catch(() => ({}))) as {
                 ok?: boolean;
                 approvedCount?: number;
                 failedCount?: number;
                 message?: string;
             };
+            if (!mountedRef.current) return;
             if (!resp.ok || !body.ok) {
                 toast.error(body.message || `Bulk approval failed (${resp.status}).`);
                 return;
@@ -736,9 +790,13 @@ export default function AiInboxPage() {
             }
             router.reload({ only: LIVE_RELOAD_PROPS });
         } catch {
-            toast.error('Network error while approving all alt-text proposals.');
+            if (mountedRef.current) {
+                toast.error('Network error while approving all alt-text proposals.');
+            }
         } finally {
-            setApprovingAllAlt(false);
+            if (mountedRef.current) {
+                setApprovingAllAlt(false);
+            }
         }
     };
 
@@ -763,10 +821,12 @@ export default function AiInboxPage() {
                 },
                 { cpPrefix },
             );
+            if (!mountedRef.current) return;
             const body = (await resp.json().catch(() => ({}))) as {
                 ok?: boolean;
                 message?: string;
             };
+            if (!mountedRef.current) return;
             if (!resp.ok || !body.ok) {
                 toast.error(body.message || `Could not apply SEO metadata (${resp.status}).`);
                 return;
@@ -774,9 +834,13 @@ export default function AiInboxPage() {
             toast.success(body.message || `Applied SEO update to "${proposal.entryTitle}".`);
             router.reload({ only: LIVE_RELOAD_PROPS });
         } catch {
-            toast.error('Network error while applying SEO metadata.');
+            if (mountedRef.current) {
+                toast.error('Network error while applying SEO metadata.');
+            }
         } finally {
-            setBusyProposalId(null);
+            if (mountedRef.current) {
+                setBusyProposalId(null);
+            }
         }
     };
 
@@ -992,6 +1056,8 @@ export default function AiInboxPage() {
                                                     wf.pendingApprovals.length > 0 && (() => {
                                                         const isMulti =
                                                             wf.pendingApprovals.length > 1;
+                                                        const canBatchStage =
+                                                            isMulti && wf.canApprove;
                                                         const stagedMap =
                                                             workflowStagedDecisions[wf.runId] ?? {};
                                                         const decidedCount =
@@ -999,9 +1065,19 @@ export default function AiInboxPage() {
                                                                 Boolean(stagedMap[a.id]),
                                                             ).length;
                                                         const allDecided =
-                                                            isMulti &&
+                                                            canBatchStage &&
                                                             decidedCount ===
                                                                 wf.pendingApprovals.length;
+                                                        const remainingToApprove =
+                                                            wf.pendingApprovals.length -
+                                                            decidedCount;
+                                                        const batchSubmitLabel = isBusy
+                                                            ? 'Submitting…'
+                                                            : allDecided
+                                                              ? `Submit all (${wf.pendingApprovals.length})`
+                                                              : decidedCount > 0
+                                                                ? `Submit (${decidedCount} decided, ${remainingToApprove} approve)`
+                                                                : `Approve all (${wf.pendingApprovals.length})`;
                                                         return (
                                                             <div className="space-y-2.5 pt-1">
                                                                 {wf.pendingApprovals.map(
@@ -1009,15 +1085,24 @@ export default function AiInboxPage() {
                                                                         <AiApprovalCard
                                                                             key={approval.id}
                                                                             approval={approval}
-                                                                            busy={isBusy}
+                                                                            busy={
+                                                                                isBusy ||
+                                                                                (!wf.canApprove &&
+                                                                                    !wf.canReject)
+                                                                            }
                                                                             canApprove={
                                                                                 wf.canApprove
                                                                             }
-                                                                            batchMode={isMulti}
+                                                                            batchMode={
+                                                                                canBatchStage
+                                                                            }
                                                                             stagedDecision={
-                                                                                stagedMap[
-                                                                                    approval.id
-                                                                                ] ?? null
+                                                                                canBatchStage
+                                                                                    ? (stagedMap[
+                                                                                          approval
+                                                                                              .id
+                                                                                      ] ?? null)
+                                                                                    : null
                                                                             }
                                                                             onDecide={(
                                                                                 callId,
@@ -1038,17 +1123,9 @@ export default function AiInboxPage() {
                                                                         className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-ai-border bg-ai-soft/40 px-3 py-2"
                                                                     >
                                                                         <span className="text-[12px] font-medium text-ink">
-                                                                            {
-                                                                                wf.pendingApprovals
-                                                                                    .length
-                                                                            }{' '}
-                                                                            pending calls ·{' '}
-                                                                            {decidedCount}/
-                                                                            {
-                                                                                wf.pendingApprovals
-                                                                                    .length
-                                                                            }{' '}
-                                                                            decided
+                                                                            {wf.canApprove
+                                                                                ? `${wf.pendingApprovals.length} pending calls · ${decidedCount}/${wf.pendingApprovals.length} decided`
+                                                                                : `${wf.pendingApprovals.length} pending calls · Only the task owner can approve`}
                                                                         </span>
                                                                         <div className="flex items-center gap-1.5">
                                                                             {wf.canApprove && (
@@ -1082,39 +1159,42 @@ export default function AiInboxPage() {
                                                                                     }}
                                                                                     className="h-7 px-2.5 text-[12px]"
                                                                                 >
-                                                                                    {isBusy
-                                                                                        ? 'Submitting…'
-                                                                                        : allDecided
-                                                                                          ? `Submit all (${wf.pendingApprovals.length})`
-                                                                                          : `Approve all (${wf.pendingApprovals.length})`}
+                                                                                    {
+                                                                                        batchSubmitLabel
+                                                                                    }
                                                                                 </Button>
                                                                             )}
-                                                                            <Button
-                                                                                type="button"
-                                                                                variant="outline"
-                                                                                size="sm"
-                                                                                disabled={isBusy}
-                                                                                data-testid={`workflow-batch-reject-${wf.runId}`}
-                                                                                onClick={() => {
-                                                                                    const byId: Record<
-                                                                                        string,
-                                                                                        AiApprovalDecisionPayload
-                                                                                    > = {};
-                                                                                    for (const a of wf.pendingApprovals) {
-                                                                                        byId[a.id] =
-                                                                                            {
+                                                                            {wf.canReject && (
+                                                                                <Button
+                                                                                    type="button"
+                                                                                    variant="outline"
+                                                                                    size="sm"
+                                                                                    disabled={
+                                                                                        isBusy
+                                                                                    }
+                                                                                    data-testid={`workflow-batch-reject-${wf.runId}`}
+                                                                                    onClick={() => {
+                                                                                        const byId: Record<
+                                                                                            string,
+                                                                                            AiApprovalDecisionPayload
+                                                                                        > = {};
+                                                                                        for (const a of wf.pendingApprovals) {
+                                                                                            byId[
+                                                                                                a.id
+                                                                                            ] = {
                                                                                                 action: 'reject',
                                                                                             };
-                                                                                    }
-                                                                                    void submitWorkflowDecisions(
-                                                                                        wf,
-                                                                                        byId,
-                                                                                    );
-                                                                                }}
-                                                                                className="h-7 border-danger-border px-2.5 text-[12px] text-danger hover:bg-danger-soft hover:text-danger"
-                                                                            >
-                                                                                Reject all
-                                                                            </Button>
+                                                                                        }
+                                                                                        void submitWorkflowDecisions(
+                                                                                            wf,
+                                                                                            byId,
+                                                                                        );
+                                                                                    }}
+                                                                                    className="h-7 border-danger-border px-2.5 text-[12px] text-danger hover:bg-danger-soft hover:text-danger"
+                                                                                >
+                                                                                    Reject all
+                                                                                </Button>
+                                                                            )}
                                                                         </div>
                                                                     </div>
                                                                 )}
@@ -1359,7 +1439,15 @@ export default function AiInboxPage() {
                                                         <tr
                                                             key={row.id}
                                                             data-testid={`activity-row-${row.id}`}
+                                                            role={
+                                                                rowClickable ? 'button' : undefined
+                                                            }
                                                             tabIndex={rowClickable ? 0 : undefined}
+                                                            aria-label={
+                                                                rowClickable
+                                                                    ? `Review ${row.toolName}: ${row.subtitle || row.targetPath || row.summary}`
+                                                                    : undefined
+                                                            }
                                                             onClick={() => {
                                                                 if (row.linkedReviewId !== null) {
                                                                     setSelectedReviewId(
@@ -1652,7 +1740,22 @@ export default function AiInboxPage() {
                                                         return (
                                                             <li
                                                                 key={item.id}
+                                                                role={
+                                                                    clickable
+                                                                        ? 'button'
+                                                                        : undefined
+                                                                }
                                                                 tabIndex={clickable ? 0 : undefined}
+                                                                aria-label={
+                                                                    clickable
+                                                                        ? `Inspect review for ${item.toolName}: ${item.subtitle || item.targetPath || item.summary}`
+                                                                        : undefined
+                                                                }
+                                                                aria-pressed={
+                                                                    clickable
+                                                                        ? isSelectedReview
+                                                                        : undefined
+                                                                }
                                                                 onClick={() => {
                                                                     if (
                                                                         item.linkedReviewId !== null
@@ -1962,7 +2065,8 @@ export default function AiInboxPage() {
                                                     size="sm"
                                                     disabled={
                                                         !selectedReview.canApprove ||
-                                                        approvingId !== null
+                                                        approvingId !== null ||
+                                                        rejecting
                                                     }
                                                     onClick={() =>
                                                         void handleApprove(selectedReview)
@@ -2006,7 +2110,11 @@ export default function AiInboxPage() {
                                                 type="button"
                                                 variant="ghost"
                                                 size="sm"
-                                                disabled={!selectedReview.canReject || rejecting}
+                                                disabled={
+                                                    !selectedReview.canReject ||
+                                                    approvingId !== null ||
+                                                    rejecting
+                                                }
                                                 onClick={() => {
                                                     setRejectBacklinks(null);
                                                     setRejectReason('');
@@ -2398,7 +2506,7 @@ export default function AiInboxPage() {
                                                         value={seoTitleDraft}
                                                         disabled={
                                                             !selectedSeoProposal.canDecide ||
-                                                            busyProposalId !== null
+                                                            anyAltActionBusy
                                                         }
                                                         onChange={(e) =>
                                                             setSeoTitleDraft(e.target.value)
@@ -2433,7 +2541,7 @@ export default function AiInboxPage() {
                                                         value={seoDescDraft}
                                                         disabled={
                                                             !selectedSeoProposal.canDecide ||
-                                                            busyProposalId !== null
+                                                            anyAltActionBusy
                                                         }
                                                         onChange={(e) =>
                                                             setSeoDescDraft(e.target.value)
@@ -2522,7 +2630,7 @@ export default function AiInboxPage() {
                                                     size="sm"
                                                     disabled={
                                                         !selectedSeoProposal.canDecide ||
-                                                        busyProposalId !== null
+                                                        anyAltActionBusy
                                                     }
                                                     data-testid="btn-reject-seo-proposal"
                                                     onClick={() =>

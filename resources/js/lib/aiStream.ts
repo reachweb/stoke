@@ -84,11 +84,13 @@ export function summarizeToolOutput(toolName: string, output: unknown, failed?: 
         }
         if (toolName === 'check_broken_links') {
             const broken =
-                typeof obj.broken_count === 'number'
-                    ? obj.broken_count
-                    : Array.isArray(obj.broken_links)
-                      ? obj.broken_links.length
-                      : null;
+                typeof obj.broken_link_count === 'number'
+                    ? obj.broken_link_count
+                    : typeof obj.broken_count === 'number'
+                      ? obj.broken_count
+                      : Array.isArray(obj.broken_links)
+                        ? obj.broken_links.length
+                        : null;
             if (broken !== null) return `${broken} broken`;
         }
         if (toolName === 'search_content') {
@@ -105,9 +107,6 @@ export function summarizeToolOutput(toolName: string, output: unknown, failed?: 
             const errs = typeof obj.error_count === 'number' ? obj.error_count : null;
             if (errs !== null) return `${errs} ${errs === 1 ? 'error' : 'errors'}`;
         }
-        if (typeof obj.count === 'number') {
-            return `${obj.count} ${obj.count === 1 ? 'item' : 'items'}`;
-        }
         if (Array.isArray(obj.entries)) {
             return `${obj.entries.length} ${obj.entries.length === 1 ? 'entry' : 'entries'}`;
         }
@@ -115,7 +114,10 @@ export function summarizeToolOutput(toolName: string, output: unknown, failed?: 
             return `${obj.assets.length} ${obj.assets.length === 1 ? 'asset' : 'assets'}`;
         }
         if (Array.isArray(obj.collections)) {
-            return `${obj.collections.length} collections`;
+            return `${obj.collections.length} ${obj.collections.length === 1 ? 'collection' : 'collections'}`;
+        }
+        if (typeof obj.count === 'number') {
+            return `${obj.count} ${obj.count === 1 ? 'item' : 'items'}`;
         }
         if (typeof obj.status === 'string') {
             return obj.status;
@@ -251,12 +253,26 @@ export function dispatchSseFrame(frame: ParsedSseFrame, callbacks: StreamAiCallb
 
     if (eventType === 'tool_input_error') {
         const message =
-            payload && typeof payload.message === 'string' && payload.message.trim()
-                ? payload.message.trim()
-                : 'Tool arguments were truncated or invalid.';
+            payload && typeof payload.error === 'string' && payload.error.trim()
+                ? payload.error.trim()
+                : payload && typeof payload.message === 'string' && payload.message.trim()
+                  ? payload.message.trim()
+                  : 'Tool arguments were truncated or invalid.';
+        const toolName =
+            payload && typeof payload.tool_name === 'string' && payload.tool_name.trim()
+                ? payload.tool_name.trim()
+                : payload && typeof payload.name === 'string' && payload.name.trim()
+                  ? payload.name.trim()
+                  : undefined;
+        const callId =
+            payload && typeof payload.id === 'string' && payload.id.trim()
+                ? payload.id
+                : payload && typeof payload.tool_call_id === 'string' && payload.tool_call_id.trim()
+                  ? payload.tool_call_id
+                  : undefined;
         callbacks.onToolInputError?.({
-            id: payload && typeof payload.id === 'string' ? payload.id : undefined,
-            name: payload && typeof payload.name === 'string' ? payload.name : undefined,
+            id: callId,
+            name: toolName,
             message,
         });
         return;
@@ -336,7 +352,7 @@ export async function consumeAiSseResponse(
     }
 }
 
-const ENTRY_CONTEXT_MARKER_RE = /\n?\n?\[Open entry:[^\]]*\]\n?\n?/g;
+const ENTRY_CONTEXT_MARKER_RE = /\n?\n?\[Open entry:[^\]]*(?:\]|$)\n?\n?/g;
 
 /**
  * Strips machine-appended `[Open entry: ...]` context tags from stored user prompts so

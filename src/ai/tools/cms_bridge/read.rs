@@ -96,7 +96,29 @@ pub async fn get_blueprint(
     key: String,
 ) -> laravel::Result<Value> {
     let graph = agent.state.content_store.load();
-    let (canonical_key, blueprint) = resolve_blueprint_for_schema(&graph, &key)?;
+    let normalized = key.trim().trim_matches('/');
+    let is_prefixed_key = normalized.starts_with("collections/")
+        || normalized.starts_with("globals/")
+        || normalized.starts_with("taxonomies/")
+        || normalized.starts_with("blocks/")
+        || normalized.starts_with("fieldsets/");
+    if is_prefixed_key && !agent.session.can_view_blueprint(&graph, normalized) {
+        return Err(tool_forbidden(format!(
+            "Permission denied: you do not have access to blueprint '{normalized}'."
+        )));
+    }
+    if !normalized.is_empty()
+        && !normalized.contains('/')
+        && !agent
+            .session
+            .can_view_blueprint(&graph, &format!("blocks/{normalized}"))
+    {
+        return Err(tool_forbidden(format!(
+            "Permission denied: you do not have access to blueprint 'blocks/{normalized}'."
+        )));
+    }
+
+    let (canonical_key, blueprint) = resolve_blueprint_for_schema(&graph, normalized)?;
 
     if !agent.session.can_view_blueprint(&graph, &canonical_key) {
         return Err(tool_forbidden(format!(
@@ -333,7 +355,6 @@ pub async fn get_entry(
             if let Some(rest) = ref_id.strip_prefix("navigation:") {
                 let nav_handle = rest.rsplit('/').next().unwrap_or("");
                 agent.session.can_view_navigation(nav_handle)
-                    || agent.session.has_any_content_view_access(&graph)
             } else {
                 graph
                     .entry(ref_id)
@@ -475,11 +496,13 @@ pub async fn search_content(
             .search_index()
             .await
             .map_err(|err| tool_internal(format!("FTS5 search index unavailable: {err}")))?;
-        let single_col = allowed_collections
-            .as_deref()
-            .and_then(|cols| (cols.len() == 1).then_some(cols[0]));
         let raw_hits = fts
-            .search(&trimmed_query, single_col, Some(&effective_site), fetch_limit)
+            .search_scoped(
+                &trimmed_query,
+                allowed_collections.as_deref(),
+                Some(&effective_site),
+                fetch_limit,
+            )
             .await
             .map_err(|err| tool_internal(format!("FTS5 search query failed: {err}")))?;
 
@@ -531,9 +554,10 @@ pub async fn search_content(
             ),
             Err(SearchError::NotConfigured(_)) => None,
             Err(err) => {
+                let safe_err = crate::services::ai_audit::sanitize_error(&err.to_string());
                 tracing::warn!(
                     target: "stoke::ai::tools",
-                    error = %err,
+                    error = %safe_err,
                     "semantic search failed inside editorial agent tool; falling back to FTS5"
                 );
                 None

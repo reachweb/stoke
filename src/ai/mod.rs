@@ -106,6 +106,13 @@ impl AiServiceError {
         }
     }
 
+    /// Constructs a redacted upstream provider error so secrets (Bearer tokens, API keys,
+    /// URL userinfo, or credential headers) never leak into logs, workflow tables, or CLI output.
+    #[must_use]
+    pub fn provider(err: impl std::fmt::Display) -> Self {
+        Self::Provider(crate::services::ai_audit::sanitize_error(&err.to_string()))
+    }
+
     /// Maps this error to a private, non-cacheable CP JSON error response
     /// (`Cache-Control: private, no-store`, `X-Content-Type-Options: nosniff`) without leaking
     /// provider secrets or internal stack details.
@@ -164,7 +171,8 @@ impl AiServiceError {
                 )
             }
             Self::Provider(err) => {
-                tracing::warn!(target: "stoke::ai", error = %err, "AI provider error");
+                let safe = crate::services::ai_audit::sanitize_error(err);
+                tracing::warn!(target: "stoke::ai", error = %safe, "AI provider error");
                 cp_json_error(
                     StatusCode::BAD_GATEWAY,
                     "ai_provider_error",
@@ -172,7 +180,8 @@ impl AiServiceError {
                 )
             }
             Self::Internal(err) => {
-                tracing::error!(target: "stoke::ai", error = %err, "AI service internal error");
+                let safe = crate::services::ai_audit::sanitize_error(err);
+                tracing::error!(target: "stoke::ai", error = %safe, "AI service internal error");
                 cp_json_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal_error",
@@ -293,6 +302,58 @@ pub fn sanitize_slug(raw: &str) -> Option<String> {
     } else {
         Some(cleaned)
     }
+}
+
+/// Applies workspace `ai.provider` and `ai.fallback_providers` (from live `config/stoke.yaml`
+/// or `--path` workspace overrides) onto a [`laravel::ai::PendingPrompt`] so runtime settings
+/// updates and external `--path` workspace overrides take effect at inference time.
+///
+/// Works seamlessly with `laravel::ai::fake()` / `Agent::fake()` because active test fakes
+/// intercept prompts before provider registry resolution.
+pub(crate) fn apply_workspace_text_provider<A: laravel::ai::Agent>(
+    mut pending: laravel::ai::PendingPrompt<A>,
+    stoke_ai: &stoke_core::config::AiConfig,
+    ai_config: &laravel::config::ai::Ai,
+) -> laravel::ai::PendingPrompt<A> {
+    let mut primary: Option<&str> = stoke_ai
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if primary.is_none() {
+        let default_name = ai_config.default.trim();
+        if !default_name.is_empty()
+            && default_name != stoke_core::config::INTERNAL_AI_FAILOVER_PROVIDER_NAME
+        {
+            primary = Some(default_name);
+        } else if let Some(laravel::config::ai::ProviderConfig::Failover(failover)) =
+            ai_config.provider(default_name)
+        {
+            primary = failover
+                .providers
+                .first()
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+        }
+    }
+
+    let mut seen: Vec<&str> = Vec::new();
+    if let Some(p) = primary {
+        pending = pending.provider(p.to_owned());
+        seen.push(p);
+    }
+
+    for fb in &stoke_ai.fallback_providers {
+        let trimmed = fb.trim();
+        if !trimmed.is_empty() && !seen.contains(&trimmed) {
+            pending = pending.fallback(trimmed.to_owned());
+            seen.push(trimmed);
+        }
+    }
+
+    pending
 }
 
 /// Accumulates token usage from `delta` into `acc` using saturating arithmetic.

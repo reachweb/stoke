@@ -92,18 +92,32 @@ impl McpAuditSink for SqlAuditSink {
                     let target_for_git = event.target_path.clone();
                     let actor_for_git = event.actor_id.clone();
 
-                    create!(AuditLog {
-                        actor_type: event.actor_type,
-                        actor_id: event.actor_id,
-                        transport: event.transport,
-                        action: event.action,
-                        target_path: event.target_path,
-                        diff_summary: event.diff_summary,
-                        before_hash: event.before_hash,
-                        after_hash: event.after_hash,
-                        outcome: event.outcome,
-                        duration_ms: event.duration_ms,
-                        created_at: created_at,
+                    let actor_type = event.actor_type;
+                    let actor_id = event.actor_id;
+                    let transport = event.transport;
+                    let action = event.action;
+                    let target_path = event.target_path;
+                    let diff_summary = event.diff_summary;
+                    let before_hash = event.before_hash;
+                    let after_hash = event.after_hash;
+                    let outcome = event.outcome;
+                    let duration_ms = event.duration_ms;
+
+                    laravel::db::transaction(async move |_tx| {
+                        create!(AuditLog {
+                            actor_type: actor_type,
+                            actor_id: actor_id,
+                            transport: transport,
+                            action: action,
+                            target_path: target_path,
+                            diff_summary: diff_summary,
+                            before_hash: before_hash,
+                            after_hash: after_hash,
+                            outcome: outcome,
+                            duration_ms: duration_ms,
+                            created_at: created_at,
+                        })
+                        .await
                     })
                     .await
                     .map_err(|err| format!("failed to persist audit_logs row: {err}"))?;
@@ -408,7 +422,8 @@ pub async fn build_http_mcp_server_with_policy_flag(
         .map_err(|err| format!("failed to initialize MCP FTS5 search index: {err}"))?;
 
     let search_index: Arc<dyn SearchIndex> = fts;
-    let policy = McpPolicy::from_config(&state.config.mcp, false, false);
+    let live_cfg = state.content_store.config();
+    let policy = McpPolicy::from_config(&live_cfg.mcp, false, false);
     let audit_sink: Arc<dyn McpAuditSink> = Arc::new(CompositeAuditSink::new(
         Arc::new(SqlAuditSink::new(ctx.clone())),
         Arc::new(ReverbMcpEventHook::new(ctx.clone())),

@@ -33,6 +33,7 @@ Isolate CP handlers and services from `0.x` beta framework churn by routing thro
 | `src/compat/inertia.rs` | `FieldError`, `normalize_field_path` (converts `data.blocks[1].cta_url` -> `data.blocks.1.cta_url` for Inertia error bags), page rendering, `defer`, and Reverb live props (`live_on_private`, `live_on_event`). |
 | `src/compat/workflow.rs` | `WorkflowRunStatus` (`#[derive(laravel::Enum)]`), nanosecond-exact `chrono_to_jiff` / `jiff_to_chrono`, `review_token`, and `WorkflowController` (`WorkflowController::find`, `WorkflowController::list_runs`, `WorkflowController::resume`, `WorkflowController::cancel`, `WorkflowController::retry`). |
 | `src/compat/storage.rs` | `StokeDisk` async trait, `LaravelStorageDisk` (uses `get_with_limit`, bypassing `Disk::get()`'s 8 MiB cap), and `LocalFsDisk` (context-free for `stoke-media` & `stoke mcp`). |
+| `src/compat/ai/` | `AiCapability`, `AiUnavailable` (`503 ai_not_configured` / `403 ai_capability_disabled`), `ensure_ai_capability`, `ensure_ai_alt_text_enabled`, `StokeTokenBudgetMiddleware`, per-user AI rate limiting, bounded `safe_asset_attachment`, and secret-free `AiStatusReport` (keeping `crates/stoke-*` free of `laravel::ai`). |
 
 ### Critical Inertia & Context Invariants
 
@@ -45,7 +46,8 @@ Isolate CP handlers and services from `0.x` beta framework churn by routing thro
 
 | Channel | Type | Purpose / Event |
 | :--- | :--- | :--- |
-| `cp.ai.inbox` | Private | Broadcasts `McpActionLogged` (event name `mcp.action.logged`, `immediately`) whenever an MCP tool or resource call completes, powering `.live()` AI/MCP Inbox props. |
+| `cp.ai.inbox` | Private | Broadcasts `McpActionLogged` (`mcp.action.logged`, `immediately`) on MCP tool/resource calls and `EditorialReviewUpdated` (`editorial.review.updated`, `immediately`) on editorial/AI review changes, powering `.live()` AI/MCP Inbox props. |
+| `cp.ai.task.{task_id}` | Private | Streams durable `AiEditorialTaskWorkflow` events (tool calls, approval requests, step finishes, final output) to the owning CP user or AI/super administrators (`GET/POST /cp/api/ai/tasks/{task_id}*`). |
 | `cp.collection.{handle}` | Private | Broadcasts `EntrySaved` (`entry.saved`) whenever an entry is created, updated, or deleted, powering `live_on_private::<EntrySaved>` real-time collection tables on `Entries/Index`. |
 | `cp.preview.{token}` | Private | Pushes instant split-screen Live Preview HTML/reload notifications from editor drafts without writing to disk. |
 | `cp.entry.{collection}.{id}` | Presence | Tracks active editors and soft-lock indicators on open entries. |
@@ -54,7 +56,7 @@ Authorize private and presence channels in `src/routes/channels.rs` checking aut
 
 ## Precognition & CSRF Recovery
 
-- Mutating CP forms (`/cp/setup`, `/cp/settings`, `/cp/settings/tokens`, `/cp/assets/folders`, `/cp/blueprints`, `/cp/api/taxonomies/{handle}/terms`, `/cp/collections/{handle}` store/update) support Laravel Precognition (`.precognitive()`), executing validation inside `FromRequest` extractors with zero disk/DB/broadcast side effects.
+- Mutating CP forms (`/cp/setup`, `/cp/settings`, `/cp/settings/ai`, `/cp/settings/tokens`, `/cp/assets/folders`, `/cp/blueprints`, `/cp/api/taxonomies/{handle}/terms`, `/cp/collections/{handle}` store/update) support Laravel Precognition (`.precognitive()`), executing validation inside `FromRequest` extractors with zero disk/DB/broadcast side effects.
 - Frontend fetch helpers (`resources/js/lib/csrf.ts` `cpFetch`, `resources/js/lib/precognition.ts`) handle `403` + `X-CSRF-Error: token-mismatch` via single-flight `GET {cpPrefix}/csrf` refresh and graceful retry without clearing unsaved editor state.
 
 ## Durable Editorial Workflows

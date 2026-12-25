@@ -208,8 +208,16 @@ fn detect_supported_magic(bytes: &[u8], file_name: &str) -> Option<&'static str>
     None
 }
 
-/// Parses an EBML Header (`0x1A 0x45 0xDF 0xA3`) and verifies its `DocType` element (`0x42 0x82`)
-/// is strictly `"webm"`, rejecting Matroska (`.mkv`) or arbitrary EBML containers.
+#[derive(Debug, Default, Clone, Copy)]
+struct WebmTrackKinds {
+    has_video: bool,
+    has_audio: bool,
+}
+
+/// Parses an EBML Header (`0x1A 0x45 0xDF 0xA3`), verifies its `DocType` element (`0x42 0x82`)
+/// is strictly `"webm"`, and inspects `Segment` (`0x18538067`) -> `Tracks` (`0x1654AE6B`) ->
+/// `TrackEntry` (`0xAE`) `TrackType` (`0x83`) / `CodecID` (`0x86`) elements so audio-only
+/// `.webm` recordings (`A_OPUS`, `A_VORBIS`, no `V_*` video tracks) sniff as `"audio/webm"`.
 fn detect_ebml_webm(bytes: &[u8], file_name: &str) -> Option<&'static str> {
     if bytes.len() < 8 || bytes[0..4] != [0x1A, 0x45, 0xDF, 0xA3] {
         return None;
@@ -217,10 +225,8 @@ fn detect_ebml_webm(bytes: &[u8], file_name: &str) -> Option<&'static str> {
 
     let (header_size, size_len) = decode_ebml_vint_size(&bytes[4..])?;
     let body_start = 4 + size_len;
-    let header_end = body_start
-        .saturating_add(usize::try_from(header_size).unwrap_or(256))
-        .min(bytes.len())
-        .min(512);
+    let ebml_end = body_start.saturating_add(usize::try_from(header_size).unwrap_or(256));
+    let header_end = ebml_end.min(bytes.len()).min(512);
 
     let mut cursor = body_start;
     let mut is_webm = false;
@@ -251,6 +257,16 @@ fn detect_ebml_webm(bytes: &[u8], file_name: &str) -> Option<&'static str> {
         return None;
     }
 
+    if ebml_end < bytes.len() {
+        let tracks = inspect_webm_tracks(bytes, ebml_end);
+        if tracks.has_video {
+            return Some("video/webm");
+        }
+        if tracks.has_audio {
+            return Some("audio/webm");
+        }
+    }
+
     let is_weba = Path::new(file_name)
         .extension()
         .and_then(|e| e.to_str())
@@ -260,6 +276,189 @@ fn detect_ebml_webm(bytes: &[u8], file_name: &str) -> Option<&'static str> {
     } else {
         Some("video/webm")
     }
+}
+
+/// Inspects WebM `Segment` (`0x18538067`) -> `Tracks` (`0x1654AE6B`) -> `TrackEntry` (`0xAE`)
+/// elements within a bounded prefix (`64 KiB`) and strict step caps, supporting unknown-size
+/// VINT segments produced by browser `MediaRecorder` audio captures.
+fn inspect_webm_tracks(bytes: &[u8], after_ebml_header: usize) -> WebmTrackKinds {
+    const MAX_SCAN_BYTES: usize = 64 * 1024;
+    const MAX_TOP_ELEMENTS: usize = 16;
+    const MAX_SEGMENT_CHILDREN: usize = 64;
+    const MAX_TRACK_ENTRIES: usize = 64;
+    const MAX_TRACK_FIELDS: usize = 128;
+
+    let scan_end = bytes.len().min(MAX_SCAN_BYTES);
+    let mut cursor = after_ebml_header;
+    let mut kinds = WebmTrackKinds::default();
+
+    let mut seg_limit = None;
+    let mut top_steps = 0usize;
+    while cursor < scan_end && top_steps < MAX_TOP_ELEMENTS {
+        top_steps += 1;
+        let Some((elem_id, id_len)) = decode_ebml_element_id(&bytes[cursor..scan_end]) else {
+            break;
+        };
+        cursor += id_len;
+        let Some((elem_size, size_len)) =
+            decode_ebml_vint_size_allow_unknown(&bytes[cursor..scan_end])
+        else {
+            break;
+        };
+        cursor += size_len;
+
+        if elem_id == 0x1853_8067 {
+            let end = match elem_size {
+                Some(sz) => cursor
+                    .saturating_add(usize::try_from(sz).unwrap_or(usize::MAX))
+                    .min(scan_end),
+                None => scan_end,
+            };
+            seg_limit = Some(end);
+            break;
+        }
+
+        let Some(len) = elem_size.and_then(|sz| usize::try_from(sz).ok()) else {
+            break;
+        };
+        let Some(next) = cursor.checked_add(len) else {
+            break;
+        };
+        if next > scan_end {
+            break;
+        }
+        cursor = next;
+    }
+
+    let Some(segment_end) = seg_limit else {
+        return kinds;
+    };
+
+    let mut seg_steps = 0usize;
+    while cursor < segment_end && seg_steps < MAX_SEGMENT_CHILDREN {
+        seg_steps += 1;
+        let Some((elem_id, id_len)) = decode_ebml_element_id(&bytes[cursor..segment_end]) else {
+            break;
+        };
+        cursor += id_len;
+        let Some((elem_size, size_len)) =
+            decode_ebml_vint_size_allow_unknown(&bytes[cursor..segment_end])
+        else {
+            break;
+        };
+        cursor += size_len;
+
+        // `Cluster` (`0x1F43B675`) begins media frames; stop scanning once reached.
+        if elem_id == 0x1F43_B675 {
+            break;
+        }
+
+        if elem_id == 0x1654_AE6B {
+            let tracks_end = match elem_size {
+                Some(sz) => cursor
+                    .saturating_add(usize::try_from(sz).unwrap_or(usize::MAX))
+                    .min(segment_end),
+                None => segment_end,
+            };
+            let mut t_cursor = cursor;
+            let mut track_count = 0usize;
+            while t_cursor < tracks_end && track_count < MAX_TRACK_ENTRIES {
+                track_count += 1;
+                let Some((t_id, t_id_len)) = decode_ebml_element_id(&bytes[t_cursor..tracks_end])
+                else {
+                    break;
+                };
+                t_cursor += t_id_len;
+                let Some((t_size, t_size_len)) =
+                    decode_ebml_vint_size_allow_unknown(&bytes[t_cursor..tracks_end])
+                else {
+                    break;
+                };
+                t_cursor += t_size_len;
+                let Some(t_len) = t_size.and_then(|sz| usize::try_from(sz).ok()) else {
+                    break;
+                };
+                let Some(entry_end) = t_cursor.checked_add(t_len) else {
+                    break;
+                };
+                if entry_end > tracks_end {
+                    break;
+                }
+                if t_id == 0xAE {
+                    let mut f_cursor = t_cursor;
+                    let mut field_count = 0usize;
+                    while f_cursor < entry_end && field_count < MAX_TRACK_FIELDS {
+                        field_count += 1;
+                        let Some((f_id, f_id_len)) =
+                            decode_ebml_element_id(&bytes[f_cursor..entry_end])
+                        else {
+                            break;
+                        };
+                        f_cursor += f_id_len;
+                        let Some((f_size, f_size_len)) =
+                            decode_ebml_vint_size(&bytes[f_cursor..entry_end])
+                        else {
+                            break;
+                        };
+                        f_cursor += f_size_len;
+                        let Some(f_len) = usize::try_from(f_size).ok() else {
+                            break;
+                        };
+                        let Some(field_end) = f_cursor.checked_add(f_len) else {
+                            break;
+                        };
+                        if field_end > entry_end {
+                            break;
+                        }
+                        match f_id {
+                            // `TrackType` (`0x83`): 1 = video, 2 = audio.
+                            0x83 => {
+                                if let Some(track_type) =
+                                    decode_ebml_uint(&bytes[f_cursor..field_end])
+                                {
+                                    match track_type {
+                                        1 => kinds.has_video = true,
+                                        2 => kinds.has_audio = true,
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            // `CodecID` (`0x86`): `A_OPUS`/`A_VORBIS` vs `V_VP8`/`V_VP9`/`V_AV1`.
+                            0x86 => {
+                                let raw = &bytes[f_cursor..field_end];
+                                let trimmed = match raw.iter().position(|&b| b == 0) {
+                                    Some(idx) => &raw[..idx],
+                                    None => raw,
+                                };
+                                if trimmed.starts_with(b"V_") {
+                                    kinds.has_video = true;
+                                } else if trimmed.starts_with(b"A_") {
+                                    kinds.has_audio = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                        f_cursor = field_end;
+                    }
+                }
+                t_cursor = entry_end;
+            }
+            break;
+        }
+
+        let Some(len) = elem_size.and_then(|sz| usize::try_from(sz).ok()) else {
+            break;
+        };
+        let Some(next) = cursor.checked_add(len) else {
+            break;
+        };
+        if next > segment_end {
+            break;
+        }
+        cursor = next;
+    }
+
+    kinds
 }
 
 fn decode_ebml_element_id(slice: &[u8]) -> Option<(u32, usize)> {
@@ -279,6 +478,11 @@ fn decode_ebml_element_id(slice: &[u8]) -> Option<(u32, usize)> {
 }
 
 fn decode_ebml_vint_size(slice: &[u8]) -> Option<(u64, usize)> {
+    let (size, width) = decode_ebml_vint_size_allow_unknown(slice)?;
+    Some((size?, width))
+}
+
+fn decode_ebml_vint_size_allow_unknown(slice: &[u8]) -> Option<(Option<u64>, usize)> {
     let first = *slice.first()?;
     if first == 0 {
         return None;
@@ -292,7 +496,23 @@ fn decode_ebml_vint_size(slice: &[u8]) -> Option<(u64, usize)> {
     for &b in &slice[1..width] {
         val = (val << 8) | u64::from(b);
     }
-    Some((val, width))
+    let unknown_marker = (1u64 << (7 * width)) - 1;
+    if val == unknown_marker {
+        Some((None, width))
+    } else {
+        Some((Some(val), width))
+    }
+}
+
+fn decode_ebml_uint(slice: &[u8]) -> Option<u64> {
+    if slice.len() > 8 {
+        return None;
+    }
+    let mut val = 0u64;
+    for &b in slice {
+        val = (val << 8) | u64::from(b);
+    }
+    Some(val)
 }
 
 fn detect_iso_bmff(bytes: &[u8]) -> Option<&'static str> {
@@ -469,7 +689,7 @@ fn extension_matches_mime(ext: &str, mime: &str) -> bool {
         "audio/flac" => ext == "flac",
         "audio/mpeg" => ext == "mp3",
         "audio/mp4" => matches!(ext, "m4a" | "mp4"),
-        "audio/webm" => ext == "weba",
+        "audio/webm" => matches!(ext, "weba" | "webm"),
         "video/webm" => ext == "webm",
         _ => false,
     }

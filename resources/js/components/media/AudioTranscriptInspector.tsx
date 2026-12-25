@@ -44,6 +44,17 @@ const WAVEFORM_BARS = [
     38, 26, 54, 70, 42, 32, 58, 46, 28, 40, 24,
 ];
 const EMPTY_SEGMENTS: AudioTranscriptSegmentDto[] = [];
+const MAX_SIDECAR_TRANSCRIPT_SEGMENTS = 500;
+const MAX_SIDECAR_TRANSCRIPT_BYTES = 40 * 1024;
+const SIDECAR_FALLBACK_WARNING =
+    'Saved full transcript text without per-segment timestamps (sidecar metadata limit reached).';
+
+function utf8ByteLength(value: string): number {
+    if (typeof TextEncoder !== 'undefined') {
+        return new TextEncoder().encode(value).length;
+    }
+    return value.length;
+}
 
 function formatSecondsMmSs(raw: number | undefined | null): string {
     if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) {
@@ -274,13 +285,88 @@ export function AudioTranscriptInspector({
     const handleSaveToMetadata = async () => {
         if (!canEdit || savingMeta || !effectiveTranscript) return;
         const requestPath = asset.path;
+        const metaUrl = `${cleanPrefix}/assets/meta`;
+        const segmentsExceedSidecarBudget =
+            segments.length > MAX_SIDECAR_TRANSCRIPT_SEGMENTS ||
+            (segments.length > 0 &&
+                utf8ByteLength(effectiveTranscript) + utf8ByteLength(JSON.stringify(segments)) >
+                    MAX_SIDECAR_TRANSCRIPT_BYTES);
+
         setSavingMeta(true);
         try {
+            if (segments.length > 0 && segmentsExceedSidecarBudget) {
+                const fallback = await updateAssetMeta({
+                    path: requestPath,
+                    transcript: effectiveTranscript,
+                    transcriptSegments: [],
+                    metaUrl,
+                });
+                if (!mountedRef.current) return;
+                onAssetUpdated(fallback.asset);
+                if (activePathRef.current === requestPath) {
+                    setHasUnsavedTranscript(false);
+                    toast.warning(SIDECAR_FALLBACK_WARNING);
+                }
+                return;
+            }
+
+            if (segments.length > 0) {
+                const resp = await cpFetch(
+                    metaUrl,
+                    {
+                        method: 'PUT',
+                        credentials: 'same-origin',
+                        headers: buildJsonHeaders(),
+                        body: JSON.stringify({
+                            path: requestPath,
+                            transcript: effectiveTranscript,
+                            transcriptSegments: segments,
+                        }),
+                    },
+                    { cpPrefix: cleanPrefix },
+                );
+                if (!mountedRef.current) return;
+
+                if (resp.status === 422) {
+                    const fallback = await updateAssetMeta({
+                        path: requestPath,
+                        transcript: effectiveTranscript,
+                        transcriptSegments: [],
+                        metaUrl,
+                    });
+                    if (!mountedRef.current) return;
+                    onAssetUpdated(fallback.asset);
+                    if (activePathRef.current === requestPath) {
+                        setHasUnsavedTranscript(false);
+                        toast.warning(SIDECAR_FALLBACK_WARNING);
+                    }
+                    return;
+                }
+
+                const body = (await resp.json().catch(() => ({}))) as {
+                    ok?: boolean;
+                    asset?: AssetItemDto;
+                    message?: string;
+                };
+                if (!mountedRef.current) return;
+                if (!resp.ok || !body.asset) {
+                    throw new Error(
+                        body.message || `Failed to save asset metadata (${resp.status}).`,
+                    );
+                }
+                onAssetUpdated(body.asset);
+                if (activePathRef.current === requestPath) {
+                    setHasUnsavedTranscript(false);
+                    toast.success(`Saved transcript to ${sidecarDisplayPath(requestPath)}.`);
+                }
+                return;
+            }
+
             const res = await updateAssetMeta({
                 path: requestPath,
                 transcript: effectiveTranscript,
-                transcriptSegments: segments,
-                metaUrl: `${cleanPrefix}/assets/meta`,
+                transcriptSegments: [],
+                metaUrl,
             });
             if (!mountedRef.current) return;
             onAssetUpdated(res.asset);

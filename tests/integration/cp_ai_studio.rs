@@ -3356,3 +3356,548 @@ async fn interrupted_tool_calls_are_not_offered_for_approval() -> laravel::Resul
     })
     .await
 }
+
+// ============================================================================
+// Wave 1 Fixer B Regression Suite (Diagnostics RBAC, Blueprint 403/404 Oracle,
+// Navigation Backlink RBAC, Multi-Collection FTS5 Scoping, Approval-Gate
+// Site/ID Parity, Review Deduplication, Task Budget & Bare All-Reject)
+// ============================================================================
+
+#[laravel::test]
+async fn wave1_fixer_b_rbac_diagnostics_blueprint_oracle_backlinks_and_fts_scoping()
+-> laravel::Result<()> {
+    let dir = build_studio_workspace();
+    let root = dir.path();
+
+    // Add a second allowed collection (`notes`) so multi-collection RBAC (`allowed.len() == 2`)
+    // is exercised against SQLite FTS5 `search_scoped` while 60 higher-ranked `pages` entries
+    // try to starve the result set.
+    fs::create_dir_all(root.join("blueprints/collections/notes")).unwrap();
+    fs::create_dir_all(root.join("content/collections/notes/en")).unwrap();
+    fs::write(
+        root.join("blueprints/collections/notes/note.yaml"),
+        "handle: note\nnamespace: collections/notes\ntitle: Note\nsections:\n  main:\n    display: Content\n    placement: main\n    fields:\n      - handle: title\n        display: Title\n        type: text\n        required: true\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("content/collections/notes/collection.yaml"),
+        "title: Notes\nroute: /notes/{slug}\ndefault_blueprint: collections/notes/note\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("content/collections/notes/en/short-note.md"),
+        "---\nid: 01JW5NOTE00000000000000001\nblueprint: collections/notes/note\nsite: en\nslug: short-note\nstatus: draft\ntitle: Unrelated Short Note\n---\nNothing matching here.\n",
+    )
+    .unwrap();
+
+    // Seed 60 `pages` entries packed with the keyword `nebula` so naive global LIMIT 50 would
+    // starve the single `articles` entry mentioning `nebula`!
+    for i in 0..60 {
+        fs::write(
+            root.join(format!("content/collections/pages/en/nebula-page-{i:02}.md")),
+            format!(
+                "---\nid: 01JW5NEBPAG000000000000{i:03}\nblueprint: collections/pages/page\nsite: en\nslug: nebula-page-{i:02}\nstatus: published\npublished_at: 2026-12-01T10:00:00Z\ntitle: Nebula Nebula Nebula Page {i:02}\n---\nNebula nebula nebula restricted page {i:02}.\n"
+            ),
+        )
+        .unwrap();
+    }
+    fs::write(
+        root.join("content/collections/articles/en/nebula-article.md"),
+        "---\nid: 01JW5NEBART000000000000001\nblueprint: collections/articles/article\nsite: en\nslug: nebula-article\nstatus: draft\ntitle: Field Report on Nebula\n---\nA single mention of nebula in articles.\n",
+    )
+    .unwrap();
+
+    // Seed an invalid entry in restricted `pages` AND a broken navigation tree in
+    // `content/trees/navigations/en/main.yaml` (pointing to a missing entry ID) to verify
+    // `filter_diagnostics_for_session` RBAC isolation!
+    fs::write(
+        root.join("content/collections/pages/en/broken-page.md"),
+        "---\nid: 01JW5BRKPAG000000000000001\nblueprint: collections/pages/page\nsite: en\nslug: broken-page\nstatus: draft\n---\nMissing required title field in restricted pages.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("content/trees/navigations/en/main.yaml"),
+        format!(
+            "title: Main Navigation\ntree:\n  - id: nav_1\n    title: Winter Draft Link\n    entry_id: {ARTICLE_DRAFT_ID}\n  - id: nav_broken\n    title: Missing Target\n    entry_id: 01JW5MISSINGENTRY000000000\n"
+        ),
+    )
+    .unwrap();
+
+    let app = studio_app(root, &[]);
+
+    app.scope(async || {
+        let _broadcasts = broadcast::fake();
+
+        // User A: ONLY `blueprints.manage` (no collection, navigation, or settings access).
+        let bp_manager = create_user_with_permissions(
+            "Blueprint Manager",
+            "bp-mgr@fieldnotes.dev",
+            "bp_only",
+            json!(["blueprints.manage"]),
+        )
+        .await?;
+
+        // User B: `entries.view:articles` + `entries.view:notes` (NO `pages`, NO `navigations.view`).
+        let articles_notes_reader = create_user_with_permissions(
+            "Articles Reader",
+            "art-notes@fieldnotes.dev",
+            "art_notes_reader",
+            json!(["entries.view:articles", "entries.view:notes"]),
+        )
+        .await?;
+
+        // User C: `entries.view:articles` + `navigations.view:main`.
+        let nav_reader = create_user_with_permissions(
+            "Nav Reader",
+            "nav-reader@fieldnotes.dev",
+            "nav_reader",
+            json!(["entries.view:articles", "navigations.view:main"]),
+        )
+        .await?;
+
+        // 1. [P0 #2] `blueprints.manage` user running `validate_project` MUST NOT see
+        //    `content/collections/pages/*` or `content/trees/navigations/*` diagnostics!
+        let _fake_bp = StokeEditorialAgent::fake()
+            .script([
+                Reply::call("validate_project", json!({ "scope": "all" })),
+                Reply::text("Checked."),
+            ])
+            .prevent_stray_prompts();
+        let (bp_events, _) =
+            studio_chat(&app, &bp_manager, json!({ "message": "Validate project" })).await;
+        let bp_val = &tool_results(&bp_events)[0]["output"]["value"];
+        let bp_files: Vec<&str> = bp_val["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| d["file"].as_str())
+            .collect();
+        assert!(
+            !bp_files.iter().any(|f| f.starts_with("content/collections/pages/")),
+            "blueprints.manage must NOT leak restricted collection content diagnostics: {bp_files:?}"
+        );
+        assert!(
+            !bp_files
+                .iter()
+                .any(|f| f.starts_with("content/trees/navigations/")),
+            "blueprints.manage must NOT leak navigation tree diagnostics: {bp_files:?}"
+        );
+
+        // User C (with `navigations.view:main`) DOES see `content/trees/navigations/en/main.yaml`
+        // AND sees `navigation:en/main` in `get_entry` backlinks.
+        let _fake_nav = StokeEditorialAgent::fake()
+            .script([
+                Reply::call("validate_project", json!({ "scope": "all" })),
+                Reply::call("get_entry", json!({ "id": ARTICLE_DRAFT_ID })),
+                Reply::text("Done."),
+            ])
+            .prevent_stray_prompts();
+        let (nav_events, _) = studio_chat(
+            &app,
+            &nav_reader,
+            json!({ "message": "Validate and inspect draft" }),
+        )
+        .await;
+        let nav_results = tool_results(&nav_events);
+        let nav_diag_files: Vec<&str> = nav_results[0]["output"]["value"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| d["file"].as_str())
+            .collect();
+        assert!(
+            nav_diag_files
+                .iter()
+                .any(|f| f.contains("content/trees/navigations/en/main.yaml")),
+            "user with navigations.view:main should see nav diagnostics: {nav_diag_files:?}"
+        );
+        let nav_backlinks: Vec<&str> = nav_results[1]["output"]["value"]["backlinks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(
+            nav_backlinks.contains(&"navigation:en/main"),
+            "user with navigations.view:main should see navigation backlink: {nav_backlinks:?}"
+        );
+
+        // 2. [P2 #13.8, #13.10 & P1 #5] Articles+Notes reader:
+        //    - `get_blueprint` on BOTH existing & non-existent `collections/pages/*` returns 403
+        //      (zero 403-vs-404 oracle!).
+        //    - `get_entry` hides `navigation:en/main` backlink (no `navigations.view`).
+        //    - `search_content` (`mode: "keyword"`, `limit: 5`, across 2 allowed collections)
+        //      pushes collection RBAC into SQLite FTS5 `search_scoped` and finds `nebula-article`
+        //      despite 60 higher-ranked `pages` hits!
+        let _fake_reader = StokeEditorialAgent::fake()
+            .script([
+                Reply::call("get_blueprint", json!({ "key": "collections/pages/page" })),
+                Reply::call(
+                    "get_blueprint",
+                    json!({ "key": "collections/pages/nonexistent-secret" }),
+                ),
+                Reply::call("get_entry", json!({ "id": ARTICLE_DRAFT_ID })),
+                Reply::call(
+                    "search_content",
+                    json!({ "query": "nebula", "mode": "keyword", "limit": 5 }),
+                ),
+                Reply::text("Checked reader tools."),
+            ])
+            .prevent_stray_prompts();
+        let (reader_events, _) = studio_chat(
+            &app,
+            &articles_notes_reader,
+            json!({ "message": "Check blueprints, entry, and search nebula" }),
+        )
+        .await;
+        let reader_results = tool_results(&reader_events);
+        assert_eq!(reader_results[0]["failed"], json!(true));
+        assert!(
+            reader_results[0]["output"]["value"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Permission denied"),
+            "existing restricted blueprint must fail with Permission denied: {}",
+            reader_results[0]
+        );
+        assert_eq!(reader_results[1]["failed"], json!(true));
+        assert!(
+            reader_results[1]["output"]["value"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Permission denied"),
+            "non-existent restricted blueprint must ALSO fail with Permission denied (no 403/404 oracle): {}",
+            reader_results[1]
+        );
+
+        let reader_backlinks: Vec<&str> = reader_results[2]["output"]["value"]["backlinks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(
+            !reader_backlinks.contains(&"navigation:en/main"),
+            "navigation backlink must be hidden without navigations.view: {reader_backlinks:?}"
+        );
+
+        let hits = reader_results[3]["output"]["value"]["hits"]
+            .as_array()
+            .expect("search hits");
+        assert!(
+            hits.iter()
+                .any(|h| h["entry_id"] == "01JW5NEBART000000000000001"),
+            "multi-collection FTS5 search_scoped must not be starved by 60 restricted pages hits: {hits:?}"
+        );
+        assert!(
+            hits.iter().all(|h| h["collection"] != "pages"),
+            "restricted pages hits must never leak: {hits:?}"
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn wave1_fixer_b_approval_gate_parity_and_review_dedup() -> laravel::Result<()> {
+    let dir = build_studio_workspace();
+    let app = studio_app(dir.path(), &[("STOKE_AI_DRAFT_ONLY_POLICY", "false")]);
+
+    app.scope(async || {
+        let _broadcasts = broadcast::fake();
+        let admin = create_admin_user("Parity Admin", "parity@fieldnotes.dev").await?;
+        let state = laravel::resolve::<AppState>().await?;
+
+        // 1. [P0 #3] Stale/unconfigured `active_site` in EditorSession MUST still trigger approval
+        //    when `site` is omitted and `slug` matches a published entry in the default site (`en`).
+        let stale_session = EditorSession {
+            user_id: admin.id,
+            is_super_admin: true,
+            roles: Vec::new(),
+            active_site: "removed_site".to_owned(),
+            draft_only_policy: false,
+        };
+        let stale_agent =
+            StokeEditorialAgent::for_editor(Arc::new((*state).clone()), stale_session);
+        let _fake_stale = StokeEditorialAgent::fake()
+            .script([Reply::call(
+                "upsert_entry_draft",
+                json!({
+                    "collection": "articles",
+                    "slug": "published-guide",
+                    "data": { "title": "Attempted Bypass" }
+                }),
+            )])
+            .prevent_stray_prompts();
+        let stale_resp = stale_agent
+            .prompt("Update published guide without site")
+            .await?;
+        assert!(
+            stale_resp.is_awaiting_approval(),
+            "stale active_site must resolve via effective_site_handle and require approval for published entry"
+        );
+
+        // 2. [P0 #3] Explicit unknown `id` with a published `slug` must NOT fall back to slug lookup
+        //    and mutate the published entry!
+        let normal_session = EditorSession {
+            user_id: admin.id,
+            is_super_admin: true,
+            roles: Vec::new(),
+            active_site: "en".to_owned(),
+            draft_only_policy: false,
+        };
+        let normal_agent =
+            StokeEditorialAgent::for_editor(Arc::new((*state).clone()), normal_session);
+        let _fake_id = StokeEditorialAgent::fake()
+            .script([
+                Reply::call(
+                    "upsert_entry_draft",
+                    json!({
+                        "collection": "articles",
+                        "id": "01JW5UNKNOWNID000000000000",
+                        "slug": "published-guide",
+                        "data": { "title": "Hijack Attempt" }
+                    }),
+                ),
+                Reply::text("Done."),
+            ])
+            .prevent_stray_prompts();
+        let id_resp = normal_agent
+            .prompt("Try explicit unknown ID with published slug")
+            .await?;
+        assert!(!id_resp.is_awaiting_approval());
+        let pub_after = state
+            .content_store
+            .load()
+            .entry(ARTICLE_PUB_ID)
+            .expect("published guide intact")
+            .clone();
+        assert_eq!(
+            pub_after.data.get("title"),
+            Some(&FieldValue::String("Published Flat-File Guide".to_owned())),
+            "published entry must never be mutated via explicit-ID slug fallback"
+        );
+
+        // 3. [P1 #4] Repeated policy-downgraded writes under `draft_only_policy` update the
+        //    existing open `in_review` `EditorialReview` in place, preserve its pre-AI
+        //    `base_etag`/`base_revision_id`, and skip inserting a Revision on a no-op save.
+        let original_draft_etag = state
+            .content_store
+            .load()
+            .entry(ARTICLE_DRAFT_ID)
+            .expect("draft")
+            .content_hash
+            .clone();
+        let draft_only_session = EditorSession {
+            user_id: admin.id,
+            is_super_admin: true,
+            roles: Vec::new(),
+            active_site: "en".to_owned(),
+            draft_only_policy: true,
+        };
+
+        // First downgraded write on ARTICLE_DRAFT_ID (approve the write tool call).
+        let agent1 =
+            StokeEditorialAgent::for_editor(Arc::new((*state).clone()), draft_only_session.clone());
+        let _f1 = StokeEditorialAgent::fake()
+            .script([Reply::call(
+                "upsert_entry_draft",
+                json!({
+                    "collection": "articles",
+                    "id": ARTICLE_DRAFT_ID,
+                    "slug": "winter-draft",
+                    "status": "published",
+                    "data": { "title": "Winter Draft v1" },
+                    "commit_message": "First downgraded revision"
+                }),
+            )])
+            .script([Reply::text("Saved v1.")])
+            .prevent_stray_prompts();
+        let paused1 = agent1.clone().prompt("Publish v1").await?;
+        assert!(paused1.is_awaiting_approval());
+        let _done1 = agent1
+            .resume_approvals(paused1.messages, Decisions::approve_all())
+            .await?;
+
+        let reviews_after_1 = EditorialReview::query()
+            .filter(EditorialReview::entry_id.eq(ARTICLE_DRAFT_ID))
+            .filter(EditorialReview::status.eq("in_review"))
+            .get()
+            .await?;
+        assert_eq!(reviews_after_1.len(), 1);
+        let original_review_id = reviews_after_1[0].id;
+        let original_base_rev = reviews_after_1[0].base_revision_id;
+        assert_eq!(
+            reviews_after_1[0].base_etag.as_deref(),
+            Some(original_draft_etag.as_str())
+        );
+        assert!(original_base_rev.is_some());
+
+        // Second downgraded write with new content -> updates SAME open review in place!
+        let agent2 =
+            StokeEditorialAgent::for_editor(Arc::new((*state).clone()), draft_only_session.clone());
+        let _f2 = StokeEditorialAgent::fake()
+            .script([Reply::call(
+                "upsert_entry_draft",
+                json!({
+                    "collection": "articles",
+                    "id": ARTICLE_DRAFT_ID,
+                    "slug": "winter-draft",
+                    "status": "published",
+                    "data": { "title": "Winter Draft v2" },
+                    "commit_message": "Second downgraded revision"
+                }),
+            )])
+            .script([Reply::text("Saved v2.")])
+            .prevent_stray_prompts();
+        let paused2 = agent2.clone().prompt("Publish v2").await?;
+        assert!(paused2.is_awaiting_approval());
+        let _done2 = agent2
+            .resume_approvals(paused2.messages, Decisions::approve_all())
+            .await?;
+
+        let reviews_after_2 = EditorialReview::query()
+            .filter(EditorialReview::entry_id.eq(ARTICLE_DRAFT_ID))
+            .filter(EditorialReview::status.eq("in_review"))
+            .get()
+            .await?;
+        assert_eq!(
+            reviews_after_2.len(),
+            1,
+            "repeated downgraded write must NOT create a duplicate open EditorialReview"
+        );
+        assert_eq!(reviews_after_2[0].id, original_review_id);
+        assert_eq!(
+            reviews_after_2[0].notes.as_deref(),
+            Some("Second downgraded revision")
+        );
+        assert_eq!(
+            reviews_after_2[0].base_etag.as_deref(),
+            Some(original_draft_etag.as_str()),
+            "original pre-AI base_etag must be preserved"
+        );
+        assert_eq!(
+            reviews_after_2[0].base_revision_id, original_base_rev,
+            "original pre-AI base_revision_id must be preserved"
+        );
+
+        let rev_count_before_noop = Revision::query()
+            .filter(Revision::entry_id.eq(ARTICLE_DRAFT_ID))
+            .count()
+            .await?;
+
+        // Third write with identical content (no-op save) -> skips inserting a new Revision!
+        let agent3 =
+            StokeEditorialAgent::for_editor(Arc::new((*state).clone()), draft_only_session);
+        let _f3 = StokeEditorialAgent::fake()
+            .script([Reply::call(
+                "upsert_entry_draft",
+                json!({
+                    "collection": "articles",
+                    "id": ARTICLE_DRAFT_ID,
+                    "slug": "winter-draft",
+                    "status": "published",
+                    "data": { "title": "Winter Draft v2" },
+                    "commit_message": "No-op save"
+                }),
+            )])
+            .script([Reply::text("No-op done.")])
+            .prevent_stray_prompts();
+        let paused3 = agent3.clone().prompt("Publish v2 again").await?;
+        assert!(paused3.is_awaiting_approval());
+        let _done3 = agent3
+            .resume_approvals(paused3.messages, Decisions::approve_all())
+            .await?;
+
+        let rev_count_after_noop = Revision::query()
+            .filter(Revision::entry_id.eq(ARTICLE_DRAFT_ID))
+            .count()
+            .await?;
+        assert_eq!(
+            rev_count_after_noop, rev_count_before_noop,
+            "no-op save must not insert a redundant Revision row"
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn wave1_fixer_b_editorial_task_budget_exhausted_and_bare_all_reject() -> laravel::Result<()> {
+    let dir = build_studio_workspace();
+    let app = studio_app(dir.path(), &[("STOKE_AI_DAILY_TOKEN_BUDGET", "100")]);
+
+    app.scope(async || {
+        let _broadcasts = broadcast::fake();
+        let admin = create_admin_user("Budget Admin", "budget-task@fieldnotes.dev").await?;
+
+        // 1. Bare all-reject resumption succeeds even after daily token budget is exhausted!
+        let task_reject = "task_bare_reject_01".to_owned();
+        let reject_token = ai_editorial_task_token(&task_reject);
+        let _fake_reject = StokeEditorialAgent::fake()
+            .script([Reply::call(
+                "delete_entry",
+                json!({ "id": ARTICLE_DRAFT_ID, "force": true }),
+            )])
+            .prevent_stray_prompts();
+
+        let wf_reject = app
+            .workflow(AiEditorialTaskWorkflow {
+                task_id: task_reject.clone(),
+                user_id: admin.id,
+                active_site: "en".to_owned(),
+                prompt: "Delete winter draft.".to_owned(),
+            })
+            .await;
+        wf_reject.assert_waiting_for(&reject_token);
+
+        // Exhaust the workspace daily token budget while the task is paused.
+        record_daily_token_usage(100).await?;
+
+        // Resuming with bare all-reject (reason: None) makes zero LLM calls and completes cleanly!
+        let bare_reject_all = Decisions {
+            by_id: BTreeMap::new(),
+            fallback: Some(Decision::Reject { reason: None }),
+        };
+        let wf_reject_done = wf_reject.resume(reject_token, bare_reject_all).await;
+        wf_reject_done.assert_completed();
+        let reject_outcome: AiEditorialTaskOutcome = wf_reject_done
+            .info()
+            .expect("reject run info")
+            .output()?
+            .expect("reject outcome");
+        assert_eq!(reject_outcome.status, "completed");
+
+        // 2. Starting a new task when budget is ALREADY exhausted finishes cleanly with
+        //    `status: "budget_exhausted"` (NOT failed!).
+        let task_budget = "task_budget_pre0_01".to_owned();
+        let _fake_unused = StokeEditorialAgent::fake().prevent_stray_prompts();
+        let wf_budget = app
+            .workflow(AiEditorialTaskWorkflow {
+                task_id: task_budget.clone(),
+                user_id: admin.id,
+                active_site: "en".to_owned(),
+                prompt: "Draft a new post.".to_owned(),
+            })
+            .await;
+        wf_budget.assert_completed();
+        let budget_outcome: AiEditorialTaskOutcome = wf_budget
+            .info()
+            .expect("budget run info")
+            .output()?
+            .expect("budget outcome");
+        assert_eq!(budget_outcome.status, "budget_exhausted");
+        let show = app
+            .get(format!("/cp/api/ai/tasks/{task_budget}"))
+            .acting_as(&admin)
+            .await;
+        show.assert_ok();
+        assert_eq!(show.json()["taskStatus"], "budget_exhausted");
+        assert_eq!(show.json()["outcome"]["status"], "budget_exhausted");
+
+        Ok(())
+    })
+    .await
+}

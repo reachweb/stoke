@@ -5,7 +5,7 @@
 //! `404` when callers lack view permissions), optimistic concurrency (`expected_etag`),
 //! single-pass backlink counting, guarded rollbacks, and post-write lineage/sitemap/Git hooks.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use laravel::auth::Authenticated;
@@ -89,7 +89,7 @@ pub(crate) fn user_can_view_collection(user: &User, roles: &[Role], collection: 
     )
 }
 
-fn user_can_view_assets(user: &User, roles: &[Role]) -> bool {
+pub(crate) fn user_can_view_assets(user: &User, roles: &[Role]) -> bool {
     roles_allow_any(
         user,
         roles,
@@ -144,38 +144,131 @@ fn user_can_approve_seo_for_entry(
     true
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SeoFieldTarget {
+    TopLevel(String),
+    NestedGroup { group: String, subfield: String },
+}
+
+fn apply_seo_field_target(
+    data: &mut indexmap::IndexMap<String, FieldValue>,
+    target: SeoFieldTarget,
+    value: String,
+) {
+    match target {
+        SeoFieldTarget::TopLevel(handle) => {
+            data.insert(handle, FieldValue::String(value));
+        }
+        SeoFieldTarget::NestedGroup { group, subfield } => {
+            let entry = data
+                .entry(group)
+                .or_insert_with(|| FieldValue::Map(indexmap::IndexMap::new()));
+            if let FieldValue::Map(map) = entry {
+                map.insert(subfield, FieldValue::String(value));
+            } else {
+                let mut map = indexmap::IndexMap::new();
+                map.insert(subfield, FieldValue::String(value));
+                *entry = FieldValue::Map(map);
+            }
+        }
+    }
+}
+
+fn extract_nested_seo_group_str(
+    data: &indexmap::IndexMap<String, FieldValue>,
+    keys: &[&str],
+) -> Option<String> {
+    let Some(FieldValue::Map(seo_obj)) = data.get("seo") else {
+        return None;
+    };
+    for &key in keys {
+        if let Some(FieldValue::String(s)) = seo_obj.get(key)
+            && !s.trim().is_empty()
+        {
+            return Some(s.trim().to_owned());
+        }
+    }
+    None
+}
+
 fn resolve_entry_seo_field_handles(
     graph: &ContentGraph,
     entry: &Entry,
-) -> (Option<String>, Option<String>) {
+) -> (Option<SeoFieldTarget>, Option<SeoFieldTarget>) {
     let bp = graph
         .collections
         .get(&entry.collection)
         .map(|col| resolve_blueprint_for_collection(graph, col, Some(&entry.blueprint)));
-    let handles: Vec<String> = bp
+    let fields = bp
         .as_ref()
         .map(|b| {
             resolve_blueprint_dto(graph, b)
                 .sections
                 .into_iter()
                 .flat_map(|s| s.fields)
-                .map(|f| f.handle)
-                .collect()
+                .collect::<Vec<_>>()
         })
         .unwrap_or_default();
 
-    let pick = |candidates: &[&str]| -> Option<String> {
-        for &c in candidates {
-            if handles.iter().any(|h| h == c) || entry.data.contains_key(c) {
-                return Some(c.to_owned());
+    let seo_group_subfields: Option<Vec<&str>> = fields
+        .iter()
+        .find(|f| f.handle == "seo" && f.field_type == "group")
+        .map(|g| g.fields.iter().map(|sf| sf.handle.as_str()).collect());
+
+    let pick = |top_candidates: &[&str], group_candidates: &[&str]| -> Option<SeoFieldTarget> {
+        // 1. Prefer an explicit top-level SEO field declared on the Blueprint.
+        for &c in top_candidates {
+            if fields.iter().any(|f| f.field_type != "group" && f.handle == c) {
+                return Some(SeoFieldTarget::TopLevel(c.to_owned()));
             }
         }
-        Some(candidates[candidates.len() - 1].to_owned())
+        // 2. Detect a Blueprint-declared `seo` group field and match its subfields.
+        if let Some(ref subfields) = seo_group_subfields {
+            for &c in group_candidates {
+                if subfields.contains(&c) {
+                    return Some(SeoFieldTarget::NestedGroup {
+                        group: "seo".to_owned(),
+                        subfield: c.to_owned(),
+                    });
+                }
+            }
+        }
+        // 3. Fall back to existing entry frontmatter keys (top-level or nested `seo` map).
+        for &c in top_candidates {
+            if entry.data.contains_key(c) {
+                return Some(SeoFieldTarget::TopLevel(c.to_owned()));
+            }
+        }
+        if let Some(FieldValue::Map(seo_map)) = entry.data.get("seo") {
+            for &c in group_candidates {
+                if seo_map.contains_key(c) {
+                    return Some(SeoFieldTarget::NestedGroup {
+                        group: "seo".to_owned(),
+                        subfield: c.to_owned(),
+                    });
+                }
+            }
+        }
+        // 4. Default canonical top-level fallback.
+        Some(SeoFieldTarget::TopLevel(
+            top_candidates[top_candidates.len() - 1].to_owned(),
+        ))
     };
 
     (
-        pick(&["seo_meta_title", "meta_title", "seo_title"]),
-        pick(&["seo_meta_description", "meta_description", "seo_description"]),
+        pick(
+            &["seo_meta_title", "meta_title", "seo_title"],
+            &["seo_meta_title", "meta_title", "seo_title", "title"],
+        ),
+        pick(
+            &["seo_meta_description", "meta_description", "seo_description"],
+            &[
+                "seo_meta_description",
+                "meta_description",
+                "seo_description",
+                "description",
+            ],
+        ),
     )
 }
 
@@ -251,7 +344,8 @@ async fn apply_validated_alt_text(
     norm_path: &str,
     alt: &str,
     caption: Option<String>,
-) -> Result<(), Response> {
+    auto_commit: bool,
+) -> Result<Option<String>, Response> {
     let mut patch = AssetMetaUpdate::new().with_alt(Some(alt.to_owned()));
     if let Some(cap) = caption {
         patch = patch.with_caption(Some(cap));
@@ -283,18 +377,25 @@ async fn apply_validated_alt_text(
     )
     .await;
 
-    if let Ok(sidecar_rel) = stoke_media::sidecar_path_for(norm_path) {
-        let asset_root = state
-            .content_store
-            .config()
-            .storage
-            .asset_root
-            .trim_end_matches('/')
-            .to_owned();
-        let git_path = format!("{asset_root}/{sidecar_rel}");
+    let git_path = stoke_media::sidecar_path_for(norm_path)
+        .ok()
+        .map(|sidecar_rel| {
+            let asset_root = state
+                .content_store
+                .config()
+                .storage
+                .asset_root
+                .trim_end_matches('/')
+                .to_owned();
+            format!("{asset_root}/{sidecar_rel}")
+        });
+
+    if auto_commit
+        && let Some(ref path) = git_path
+    {
         state
             .auto_commit_if_enabled(
-                &[git_path],
+                std::slice::from_ref(path),
                 "assets",
                 "update",
                 norm_path,
@@ -303,7 +404,7 @@ async fn apply_validated_alt_text(
             .await;
     }
 
-    Ok(())
+    Ok(git_path)
 }
 
 /// Loads pending `alt_text` and `seo_metadata` proposals separately (avoiding cross-kind
@@ -501,11 +602,13 @@ pub(crate) async fn load_pending_ai_proposals(
         let before_title = extract_entry_seo_str(
             &entry.data,
             &["seo_meta_title", "meta_title", "seo_title"],
-        );
+        )
+        .or_else(|| extract_nested_seo_group_str(&entry.data, &["title"]));
         let before_description = extract_entry_seo_str(
             &entry.data,
             &["seo_meta_description", "meta_description", "seo_description"],
-        );
+        )
+        .or_else(|| extract_nested_seo_group_str(&entry.data, &["description"]));
         let missing_summary = match (before_title.is_some(), before_description.is_some()) {
             (false, false) => "Missing title & description".to_owned(),
             (false, true) => "Missing title".to_owned(),
@@ -841,10 +944,18 @@ pub async fn approve_proposal(
     let message = match proposal.kind.as_str() {
         "alt_text" => {
             let (norm_path, alt, caption) = prevalidated_alt.expect("prevalidated alt_text");
-            match apply_validated_alt_text(&state, &user, proposal_id, &norm_path, &alt, caption)
-                .await
+            match apply_validated_alt_text(
+                &state,
+                &user,
+                proposal_id,
+                &norm_path,
+                &alt,
+                caption,
+                true,
+            )
+            .await
             {
-                Ok(()) => format!("Saved approved alt text to .meta/{norm_path}.yaml."),
+                Ok(_) => format!("Saved approved alt text to .meta/{norm_path}.yaml."),
                 Err(resp) => {
                     rollback_claimed_proposal(proposal_id).await;
                     return Ok(resp);
@@ -853,18 +964,18 @@ pub async fn approve_proposal(
         }
         "seo_metadata" => {
             let (next_title, next_desc, existing) = prevalidated_seo.expect("prevalidated seo");
-            let (title_handle, desc_handle) =
+            let (title_target, desc_target) =
                 resolve_entry_seo_field_handles(&graph_snapshot, &existing);
             let mut next_data = existing.data.clone();
-            if let Some(th) = title_handle
+            if let Some(target) = title_target
                 && !next_title.is_empty()
             {
-                next_data.insert(th, FieldValue::String(next_title));
+                apply_seo_field_target(&mut next_data, target, next_title);
             }
-            if let Some(dh) = desc_handle
+            if let Some(target) = desc_target
                 && !next_desc.is_empty()
             {
-                next_data.insert(dh, FieldValue::String(next_desc));
+                apply_seo_field_target(&mut next_data, target, next_desc);
             }
             let before_hash = existing.content_hash.clone();
             let upsert_result = state
@@ -1174,6 +1285,8 @@ pub async fn approve_all_proposals(
 
     let mut approved_count: usize = 0;
     let mut failed_count: usize = 0;
+    let mut git_paths: Vec<String> = Vec::new();
+    let mut seen_git_paths: HashSet<String> = HashSet::new();
     let now_ts = chrono_to_jiff(Utc::now()).unwrap_or_else(|_| laravel::now().timestamp());
 
     for prop in pending {
@@ -1207,13 +1320,42 @@ pub async fn approve_all_proposals(
         if claimed == 0 {
             continue;
         }
-        match apply_validated_alt_text(&state, &user, prop_id, &norm_path, &alt, caption).await {
-            Ok(()) => approved_count += 1,
+        match apply_validated_alt_text(&state, &user, prop_id, &norm_path, &alt, caption, false)
+            .await
+        {
+            Ok(maybe_git_path) => {
+                approved_count += 1;
+                if let Some(gp) = maybe_git_path
+                    && seen_git_paths.insert(gp.clone())
+                {
+                    git_paths.push(gp);
+                }
+            }
             Err(_) => {
                 rollback_claimed_proposal(prop_id).await;
                 failed_count += 1;
             }
         }
+    }
+
+    if !git_paths.is_empty() {
+        let label = format!(
+            "{approved_count} {}",
+            if approved_count == 1 {
+                "asset"
+            } else {
+                "assets"
+            }
+        );
+        state
+            .auto_commit_if_enabled(
+                &git_paths,
+                "assets",
+                "approve-alt-text",
+                &label,
+                &stoke_git::GitAuthor::new(&user.name, &user.email),
+            )
+            .await;
     }
 
     let remaining_count = AiProposal::query()

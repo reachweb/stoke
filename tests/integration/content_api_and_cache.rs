@@ -756,6 +756,16 @@ async fn content_api_collections_single_entry_globals_navs_search_and_isolation(
     let empty_json: Value = empty_search.json();
     assert_eq!(empty_json["meta"]["total"], 0);
     assert!(empty_json["data"].as_array().unwrap().is_empty());
+
+    // Nonexistent collection search short-circuits to empty 200 OK cleanly
+    let empty_col_search = fixture
+        .app
+        .get("/api/v1/content/search?q=rust&collection=nonexistent&mode=hybrid")
+        .await;
+    empty_col_search.assert_ok();
+    let empty_col_json: Value = empty_col_search.json();
+    assert_eq!(empty_col_json["meta"]["total"], 0);
+    assert!(empty_col_json["data"].as_array().unwrap().is_empty());
 }
 
 // =============================================================================

@@ -654,6 +654,40 @@ pub async fn search_content(state: Inject<AppState>, request: Request) -> Respon
         visible_entries.push(entry);
     }
 
+    // Short-circuit empty/unknown collections before rate-limiting or invoking the embedding API.
+    if visible_entries.is_empty() {
+        let (mode_label, fallback) = match requested_mode {
+            PublicSearchMode::Keyword => ("keyword", false),
+            PublicSearchMode::Hybrid => {
+                if state.semantic_search().is_enabled() {
+                    ("hybrid", false)
+                } else {
+                    ("keyword", true)
+                }
+            }
+            PublicSearchMode::Semantic => {
+                if state.semantic_search().is_enabled() {
+                    ("semantic", false)
+                } else {
+                    ("keyword", true)
+                }
+            }
+        };
+        return api_json_response(
+            StatusCode::OK,
+            json!({
+                "query": raw_query,
+                "data": [],
+                "meta": {
+                    "total": 0,
+                    "limit": limit,
+                    "mode": mode_label,
+                    "fallback": fallback,
+                }
+            }),
+        );
+    }
+
     // Lazily evaluate keyword scoring + snippet generation so `mode=semantic` avoids scanning
     // the full content graph unless fallback is needed.
     let compute_keyword_hits = || -> Vec<SearchHit> {
@@ -704,7 +738,7 @@ pub async fn search_content(state: Inject<AppState>, request: Request) -> Respon
                 let allowed_by_rate_limit = if semantic.is_enabled() {
                     let ip_bucket = request.ip_network();
                     let rate_key = format!("content_api:semantic_search:{ip_bucket}");
-                    let rpm = state.config.ai.rate_limit_rpm.max(1);
+                    let rpm = graph.config.ai.rate_limit_rpm.max(1);
                     matches!(
                         rate_limit::attempt(&rate_key, Limit::per_minute(rpm)).await,
                         Ok(Ok(_))

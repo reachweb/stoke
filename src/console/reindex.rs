@@ -87,8 +87,27 @@ pub struct SearchReindexCommand {
 impl SearchReindexCommand {
     async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
         let as_json = self.json;
-        let lock = laravel::cache::lock(REINDEX_ISOLATION_LOCK_KEY, 10.minutes())?;
-        if let Some(code) = lock.get(|| execute_reindex(self, console)).await? {
+        let lock = match laravel::cache::lock(REINDEX_ISOLATION_LOCK_KEY, 10.minutes()) {
+            Ok(lock) => lock,
+            Err(err) => {
+                return emit_reindex_error(
+                    console,
+                    as_json,
+                    &format!("Failed to initialize search:reindex lock: {err}"),
+                );
+            }
+        };
+        let lock_res = match lock.get(|| execute_reindex(self, console)).await {
+            Ok(res) => res,
+            Err(err) => {
+                return emit_reindex_error(
+                    console,
+                    as_json,
+                    &format!("Failed while running search:reindex: {err}"),
+                );
+            }
+        };
+        if let Some(code) = lock_res {
             return Ok(code);
         }
 
@@ -157,7 +176,16 @@ async fn execute_reindex(cmd: SearchReindexCommand, console: &mut Console) -> la
     }
 
     let sql_fts_synced =
-        sync_operational_content_fts(&graph, state.root(), cmd.json, console).await?;
+        match sync_operational_content_fts(&graph, state.root(), cmd.json, console).await {
+            Ok(synced) => synced,
+            Err(err) => {
+                return emit_reindex_error(
+                    console,
+                    cmd.json,
+                    &format!("Failed to sync operational SQL FTS table: {err}"),
+                );
+            }
+        };
 
     let semantic = if cmd.semantic {
         match rebuild_semantic_embeddings(&state, &graph).await {
@@ -212,10 +240,11 @@ async fn execute_reindex(cmd: SearchReindexCommand, console: &mut Console) -> la
 }
 
 fn emit_reindex_error(console: &mut Console, as_json: bool, message: &str) -> laravel::Result<u8> {
+    let safe_message = crate::services::ai_audit::redact_secrets(message);
     if as_json {
         let report = SearchReindexReport {
             ok: false,
-            error: Some(message.to_owned()),
+            error: Some(safe_message),
             indexed_entries: 0,
             indexed_terms: 0,
             sql_fts_synced: false,
@@ -227,7 +256,7 @@ fn emit_reindex_error(console: &mut Console, as_json: bool, message: &str) -> la
         })?;
         console.line(payload);
     } else {
-        console.error(message);
+        console.error(safe_message);
     }
     Ok(1)
 }
@@ -345,7 +374,7 @@ async fn rebuild_semantic_embeddings(
     let report = semantic
         .rebuild_all(graph)
         .await
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| crate::services::ai_audit::sanitize_error(&err.to_string()))?;
     Ok(SemanticReindexSummary {
         indexed: report.indexed,
         skipped: report.skipped,

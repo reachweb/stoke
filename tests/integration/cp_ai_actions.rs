@@ -38,7 +38,7 @@ use app::state::AppState;
 use app::workflows::{AiTranslateEntryWorkflow, AiTranslateOutcome};
 use laravel::Application;
 use laravel::ai::{
-    self, ClassificationReply, GeneratedImage, Reply, TranscriptionSegment,
+    self, Agent as _, ClassificationReply, GeneratedImage, Reply, TranscriptionSegment,
 };
 use laravel::broadcast;
 use laravel::db;
@@ -2339,6 +2339,640 @@ Articles about independent publishing.
         assert_no_store_headers(&budget_translate);
         assert_eq!(budget_translate.json()["error"], "ai_budget_exhausted");
         wf_fake.assert_nothing_started();
+
+        Ok(())
+    })
+    .await
+}
+
+// ============================================================================
+// Wave 1 Fixer B Regression Suite (Translator Protection, ETag/Retry, Slug &
+// Body Guards, Provider Overrides, Secret Redaction, Media/Classify, CLI --path)
+// ============================================================================
+
+#[laravel::test]
+async fn wave1_fixer_b_translator_protection_etag_slug_body_and_provider_routing()
+-> laravel::Result<()> {
+    let dir = build_wave3_workspace();
+    let root = dir.path();
+
+    // Add a site handle containing an underscore (`fr_ca`) to verify slug collision sanitization.
+    let cfg_path = root.join("config/stoke.yaml");
+    let cfg_raw = fs::read_to_string(&cfg_path).unwrap().replace(
+        "media:",
+        "  - handle: fr_ca\n    name: French Canada\n    locale: fr-CA\n    url_prefix: /fr-ca\n    url: https://fieldnotes.dev\n    default: false\n    fallback_site: en\nmedia:",
+    );
+    fs::write(&cfg_path, cfg_raw).unwrap();
+    fs::create_dir_all(root.join("content/collections/articles/fr_ca")).unwrap();
+    fs::write(
+        root.join("content/collections/articles/collection.yaml"),
+        "title: Articles\nroute: /articles/{slug}\ntemplate: articles/show\ndefault_blueprint: collections/articles/article\nsites:\n  - en\n  - fr\n  - fr_ca\ntaxonomies:\n  - categories\n  - tags\n",
+    )
+    .unwrap();
+
+    // Run with `STOKE_AI_DRAFT_ONLY=false`, primary provider `anthropic`, fallback `openai`.
+    let mut envs = enabled_ai_envs();
+    envs.retain(|(k, _)| *k != "STOKE_AI_DRAFT_ONLY" && *k != "STOKE_AI_PROVIDER");
+    envs.push(("STOKE_AI_DRAFT_ONLY", "false"));
+    envs.push(("STOKE_AI_PROVIDER", "anthropic"));
+    envs.push(("STOKE_AI_FALLBACK_PROVIDERS", "openai"));
+    envs.push(("ANTHROPIC_API_KEY", "sk-ant-test-wave1-fixer-b-secret"));
+
+    let app = wave3_app(root, &envs);
+
+    app.scope(async || {
+        let _broadcasts = broadcast::fake();
+        let state = laravel::resolve::<AppState>().await?;
+        let app_cfg = laravel::config();
+        let ai_cfg = app_cfg.section::<laravel::config::ai::Ai>();
+
+        // 1. [P0 #1] Unconditionally protect Published & Scheduled localizations even when
+        //    `draft_only_policy == false` (`live_localization_protected`), while still returning
+        //    `draft_only_protected` when `draft_only_policy == true`.
+        let published_fr_id = "01JW3FRPUB0000000000000001";
+        fs::write(
+            root.join("content/collections/articles/fr/pub-fr.md"),
+            format!(
+                "---\nid: {published_fr_id}\nblueprint: collections/articles/article\nsite: fr\norigin_id: {ARTICLE_ID}\nslug: pub-fr\nstatus: published\npublished_at: 2026-12-12T10:00:00Z\ntitle: Article Publié\nsummary: Résumé publié protégé contre écrasement.\n---\nCorps publié.\n"
+            ),
+        )
+        .unwrap();
+        state.content_store.reload_full().await.expect("reload");
+
+        {
+            let graph = state.content_store.load();
+            let src = graph.entry(ARTICLE_ID).expect("origin").as_ref();
+
+            let err_live = app::ai::agents::extract_localizable_source(
+                &graph, src, "fr", true, false,
+            )
+            .expect_err("published localization must be protected even with draft_only=false");
+            match err_live {
+                app::ai::AiServiceError::Conflict { code, .. } => {
+                    assert_eq!(code, "live_localization_protected");
+                }
+                other => panic!("expected Conflict live_localization_protected, got {other:?}"),
+            }
+
+            let err_draft_only = app::ai::agents::extract_localizable_source(
+                &graph, src, "fr", true, true,
+            )
+            .expect_err("published localization protected under draft_only=true");
+            match err_draft_only {
+                app::ai::AiServiceError::Conflict { code, .. } => {
+                    assert_eq!(code, "draft_only_protected");
+                }
+                other => panic!("expected Conflict draft_only_protected, got {other:?}"),
+            }
+        }
+
+        // Also check Scheduled localization protection when draft_only_policy == false.
+        fs::write(
+            root.join("content/collections/articles/fr/pub-fr.md"),
+            format!(
+                "---\nid: {published_fr_id}\nblueprint: collections/articles/article\nsite: fr\norigin_id: {ARTICLE_ID}\nslug: pub-fr\nstatus: scheduled\npublished_at: 2027-06-01T10:00:00Z\ntitle: Article Planifié\nsummary: Résumé planifié protégé contre écrasement.\n---\nCorps planifié.\n"
+            ),
+        )
+        .unwrap();
+        state.content_store.reload_full().await.expect("reload");
+        {
+            let graph = state.content_store.load();
+            let src = graph.entry(ARTICLE_ID).expect("origin").as_ref();
+            let err_sched = app::ai::agents::extract_localizable_source(
+                &graph, src, "fr", true, false,
+            )
+            .expect_err("scheduled localization must be protected even with draft_only=false");
+            assert!(matches!(
+                err_sched,
+                app::ai::AiServiceError::Conflict {
+                    code: "live_localization_protected",
+                    ..
+                }
+            ));
+        }
+
+        // Convert `pub-fr.md` to a Draft localization so we can test overwrite ETag protection & retry.
+        fs::write(
+            root.join("content/collections/articles/fr/pub-fr.md"),
+            format!(
+                "---\nid: {published_fr_id}\nblueprint: collections/articles/article\nsite: fr\norigin_id: {ARTICLE_ID}\nslug: pub-fr\nstatus: draft\ntitle: Brouillon Initial\nsummary: Résumé brouillon initial avant traduction.\n---\nCorps brouillon initial.\n"
+            ),
+        )
+        .unwrap();
+        state.content_store.reload_full().await.expect("reload");
+
+        // 2. [P1 #7 & #9] Translator honors workspace `ai.provider` (`anthropic`) AND rejects
+        //    dropped `body_markdown` on attempt 1 (triggering repair loop on attempt 2)!
+        let make_valid_fields = || {
+            BTreeMap::from([
+                ("title".to_owned(), json!("Architecture CMS Fichiers Plats")),
+                (
+                    "summary".to_owned(),
+                    json!("Architecture déterministe pour fichiers Markdown et YAML atomiques."),
+                ),
+                (
+                    "blocks".to_owned(),
+                    json!([{
+                        "id": BLOCK_HERO_ID,
+                        "type": "callout",
+                        "enabled": true,
+                        "heading": "Écritures Atomiques",
+                        "body": "Chaque écriture passe par SafePath."
+                    }]),
+                ),
+                (
+                    "rich".to_owned(),
+                    json!([
+                        {
+                            "kind": "prose",
+                            "node": {
+                                "type": "paragraph",
+                                "content": [{ "type": "text", "text": "Les fichiers plats restent lisibles." }]
+                            }
+                        },
+                        {
+                            "kind": "set",
+                            "id": AESOP_SET_ID,
+                            "type": "callout",
+                            "enabled": true,
+                            "values": {
+                                "heading": "Invariant Clé",
+                                "body": "Ne jamais muter les identifiants."
+                            }
+                        }
+                    ]),
+                ),
+            ])
+        };
+
+        let dropped_body_patch = TranslatedEntryPatch {
+            title: Some("Architecture CMS Fichiers Plats".to_owned()),
+            slug: Some("pub-fr".to_owned()),
+            fields: make_valid_fields(),
+            body_markdown: Some("   ".to_owned()), // whitespace-only -> MUST fail guard!
+            translator_notes: None,
+        };
+        let valid_patch = TranslatedEntryPatch {
+            title: Some("Architecture CMS Fichiers Plats".to_owned()),
+            slug: Some("pub-fr".to_owned()),
+            fields: make_valid_fields(),
+            body_markdown: Some("Stoke stocke le contenu en Markdown propre.".to_owned()),
+            translator_notes: Some("Translated cleanly.".to_owned()),
+        };
+
+        let trans_fake = TranslatorAgent::fake()
+            .script([Reply::output(dropped_body_patch)])
+            .script([Reply::output(valid_patch.clone())])
+            .prevent_stray_prompts();
+
+        let src_entry = state.content_store.load().entry(ARTICLE_ID).unwrap().clone();
+        let validated = app::ai::agents::translate_entry_with_validation(
+            &state, &src_entry, "fr", true, ai_cfg,
+        )
+        .await
+        .expect("attempt 2 should recover dropped body_markdown");
+        assert_eq!(validated.attempts, 2);
+        assert_eq!(
+            trans_fake.recorded()[0].provider, "anthropic",
+            "TranslatorAgent must pass workspace ai.provider onto PendingPrompt"
+        );
+        assert!(
+            trans_fake.recorded()[1].text.contains("body_markdown"),
+            "repair prompt must include body_markdown diagnostic"
+        );
+
+        // 3. [P1 #8] Overwrite ETag protection: if a human modifies the draft between Step 1 and
+        //    Step 2, `persist_translated_draft(..., overwrite_existing = true)` fails closed with
+        //    `409 etag_mismatch` instead of clobbering the human's edit!
+        fs::write(
+            root.join("content/collections/articles/fr/pub-fr.md"),
+            format!(
+                "---\nid: {published_fr_id}\nblueprint: collections/articles/article\nsite: fr\norigin_id: {ARTICLE_ID}\nslug: pub-fr\nstatus: draft\ntitle: Human Concurrent Edit\nsummary: Human edited this draft while LLM was running.\n---\nHuman markdown body.\n"
+            ),
+        )
+        .unwrap();
+        state.content_store.reload_full().await.expect("reload");
+
+        let etag_err = app::workflows::persist_translated_draft(
+            &state, &validated, None, None, true,
+        )
+        .await
+        .expect_err("concurrent edit must fail closed with etag_mismatch");
+        assert!(
+            matches!(
+                etag_err,
+                app::ai::AiServiceError::Conflict {
+                    code: "etag_mismatch",
+                    ..
+                }
+            ),
+            "expected Conflict etag_mismatch, got {etag_err:?}"
+        );
+
+        // Now re-translate cleanly (getting the latest ETag) and verify overwrite + Step-2 retry
+        // idempotency (including when slug was disambiguated to `{base}-fr`!).
+        let mut fresh_validated = validated.clone();
+        fresh_validated.existing_target_etag = state
+            .content_store
+            .load()
+            .entry(published_fr_id)
+            .map(|e| e.content_hash.clone());
+        let first_overwrite = app::workflows::persist_translated_draft(
+            &state, &fresh_validated, None, None, true,
+        )
+        .await
+        .expect("first overwrite succeeds");
+        // Calling Step-2 persistence a second time with the SAME stale `existing_target_etag`
+        // (simulating workflow retry after disk write) MUST detect content match and reuse cleanly!
+        let second_overwrite = app::workflows::persist_translated_draft(
+            &state, &fresh_validated, None, None, true,
+        )
+        .await
+        .expect("overwrite retry must be idempotent");
+        assert_eq!(first_overwrite.entry_id, second_overwrite.entry_id);
+        assert_eq!(first_overwrite.review_id, second_overwrite.review_id);
+
+        // Also verify disambiguated slug (`{base}-fr_ca` -> `{base}-fr-ca`, <= 160 chars)!
+        let long_slug = "a".repeat(158);
+        fs::write(
+            root.join(format!("content/collections/articles/fr_ca/{long_slug}.md")),
+            format!(
+                "---\nid: 01JW3COLLIDE00000000000001\nblueprint: collections/articles/article\nsite: fr_ca\nslug: {long_slug}\nstatus: draft\ntitle: Colliding Article\nsummary: Occupies the long 158-char slug in fr_ca.\nauthor_handle: someone\n---\nCollision body.\n"
+            ),
+        )
+        .unwrap();
+        state.content_store.reload_full().await.expect("reload");
+        {
+            let graph = state.content_store.load();
+            let col_cfg = graph.collections.get("articles").unwrap();
+            let source_ca = app::ai::agents::extract_localizable_source(
+                &graph, &src_entry, "fr_ca", false, false,
+            )
+            .expect("source_ca");
+            let mut long_patch = valid_patch.clone();
+            long_patch.slug = Some(long_slug.clone());
+            let (_input, resolved_slug, diags) =
+                app::ai::agents::apply_translated_patch_to_entry_input(
+                    &graph, col_cfg, &source_ca, &long_patch, "fr_ca", false, None,
+                )
+                .expect("apply patch");
+            assert!(diags.is_empty(), "unexpected diags: {diags:?}");
+            assert!(
+                resolved_slug.len() <= 160,
+                "slug must stay <= 160 chars, got len {}",
+                resolved_slug.len()
+            );
+            assert!(
+                resolved_slug.ends_with("-fr-ca"),
+                "expected sanitized -fr-ca suffix without underscore, got {resolved_slug}"
+            );
+            assert!(!resolved_slug.contains('_'));
+        }
+
+        // 4. [P1 #7 & P2 #13.5] AssetAltTextAgent honors workspace `ai.provider` (`anthropic`) and
+        //    rejects whitespace-only generated alt text with `AiServiceError::Provider`.
+        let alt_fake = AssetAltTextAgent::fake()
+            .script([Reply::output(GeneratedAssetMeta {
+                alt: "   \t  ".to_owned(),
+                caption: None,
+            })])
+            .prevent_stray_prompts();
+        let blank_alt_err = app::ai::media::generate_asset_alt_text(
+            &state,
+            "heroes/forest-trail.png",
+            false,
+            ai_cfg,
+        )
+        .await
+        .expect_err("whitespace-only alt text must fail");
+        assert!(matches!(blank_alt_err, app::ai::AiServiceError::Provider(_)));
+        assert_eq!(alt_fake.recorded()[0].provider, "anthropic");
+
+        // 5. [P1 #10] AiServiceError::provider redacts secrets before storage/logging.
+        let redacted = app::ai::AiServiceError::provider(
+            "401 Unauthorized: Bearer sk-secret-token-99999 from https://user:pw123@proxy.local/v1",
+        );
+        let msg = redacted.to_string();
+        assert!(!msg.contains("sk-secret-token-99999"));
+        assert!(!msg.contains("pw123"));
+
+        // 6. [P2 #13.4] Non-default site narration uses `audio/narrations/{collection}/{site}/{slug}.{ext}`
+        //    and preserves existing `custom["transcript"]` via `.with_custom_entry(...)`.
+        let aud_fake = ai::fake_audio()
+            .reply_with_mime(tiny_mp3_bytes(), "audio/mpeg")
+            .reply_with_mime(tiny_mp3_bytes(), "audio/mpeg")
+            .prevent_stray_audio();
+        let fr_entry = state
+            .content_store
+            .load()
+            .entry(published_fr_id)
+            .unwrap()
+            .clone();
+        let first_narr = app::ai::media::narrate_entry_audio(
+            &state,
+            &fr_entry,
+            app::ai::media::NarrateEntryOptions::default(),
+            ai_cfg,
+        )
+        .await
+        .expect("first narration");
+        assert_eq!(first_narr.path, "audio/narrations/articles/fr/pub-fr.mp3");
+
+        // Seed a custom transcript key on the narration sidecar, then re-narrate: transcript MUST remain!
+        state
+            .media_service
+            .update_meta(
+                &first_narr.path,
+                stoke_media::AssetMetaUpdate::new().with_custom_entry(
+                    "transcript",
+                    FieldValue::String("Preserved transcript text.".to_owned()),
+                ),
+            )
+            .await
+            .expect("add custom transcript");
+        let second_narr = app::ai::media::narrate_entry_audio(
+            &state,
+            &fr_entry,
+            app::ai::media::NarrateEntryOptions::default(),
+            ai_cfg,
+        )
+        .await
+        .expect("second narration");
+        let meta = state
+            .media_service
+            .get_meta(&second_narr.path)
+            .await
+            .expect("get meta")
+            .expect("meta present");
+        assert_eq!(
+            meta.custom.get("transcript"),
+            Some(&FieldValue::String("Preserved transcript text.".to_owned())),
+            "re-narrating must preserve existing custom sidecar keys"
+        );
+        aud_fake.assert_generated_times(2);
+
+        // 7. [P2 #13.6] `pick_best_taxonomy_term` rejects NaN threshold; `verify_asset_alt_text`
+        //    enforces MAX_VERIFY_ALT_CHARS on stored `.meta/*.yaml` alt text.
+        let nan_err = pick_best_taxonomy_term(&[], "Categories", "Some content", f64::NAN)
+            .await
+            .expect_err("NaN threshold must be rejected");
+        assert!(matches!(
+            nan_err,
+            app::ai::AiServiceError::InvalidInput {
+                field: Some(ref f),
+                ..
+            } if f == "threshold"
+        ));
+
+        state
+            .media_service
+            .update_meta(
+                "heroes/annotated.png",
+                stoke_media::AssetMetaUpdate::new().with_alt(Some("x".repeat(1_200))),
+            )
+            .await
+            .expect("write oversized stored alt");
+        let oversized_alt_err = app::ai::classify::verify_asset_alt_text(
+            &state,
+            "heroes/annotated.png",
+            None,
+            None,
+            ai_cfg,
+        )
+        .await
+        .expect_err("stored alt text > 1000 chars must be rejected");
+        assert!(matches!(
+            oversized_alt_err,
+            app::ai::AiServiceError::InvalidInput {
+                field: Some(ref f),
+                ..
+            } if f == "alt"
+        ));
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn wave1_fixer_b_cli_external_path_isolation_and_dotenv_loading() -> laravel::Result<()> {
+    let host_dir = build_wave3_workspace();
+    // Do not enable `.refresh_database()` here because `refresh_database` wraps even dynamically
+    // added `db::manager().add_connection(...)` pools in a rollback-on-close test transaction,
+    // which would roll back the external SQLite file when `ScopedDatabaseConnection` drops.
+    let mut host_envs: Vec<(&str, &str)> = vec![
+        ("APP_ENV", "testing"),
+        ("APP_KEY", "base64:dGVzdC1zdG9rZS1haS1mb3VuZGF0aW9uLWtleS0zMmI="),
+        ("DB_CONNECTION", "sqlite"),
+        ("DATABASE_URL", "sqlite::memory:"),
+        ("CACHE_STORE", "memory"),
+        ("BROADCAST_CONNECTION", "reverb"),
+        ("REVERB_APP_ID", "stoke-w3-test"),
+        ("REVERB_APP_KEY", "stoke-w3-key"),
+        ("REVERB_APP_SECRET", "stoke-w3-secret"),
+        ("REVERB_HOST", "127.0.0.1"),
+        ("REVERB_PORT", "8080"),
+        ("REVERB_SCHEME", "http"),
+    ];
+    host_envs.extend_from_slice(&enabled_ai_envs());
+    let app = app::app::configure_with_root(host_dir.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs(host_envs)
+        .create();
+    app.command("migrate --force").await.assert_successful();
+
+    // Build an external workspace in a separate TempDir.
+    let ext_dir = build_wave3_workspace();
+    let ext_root = ext_dir.path();
+    fs::write(
+        ext_root.join(".env"),
+        "STOKE_AI_ENABLED=true\nSTOKE_AI_PROVIDER=openai\nSTOKE_AI_DRAFT_ONLY=true\n",
+    )
+    .unwrap();
+
+    // 1. External workspace WITHOUT an operational SQLite DB fails cleanly BEFORE any disk write.
+    let no_db_out = app
+        .command(&format!(
+            "ai:translate articles {ARTICLE_ID} --to fr --path {} --json",
+            ext_root.display()
+        ))
+        .await;
+    no_db_out.assert_exit_code(1);
+    let no_db_report: AiTranslateCliReport =
+        serde_json::from_str(no_db_out.output()).expect("valid json error report");
+    assert!(!no_db_report.ok);
+    assert!(
+        no_db_report
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("No existing operational database")
+    );
+    assert!(
+        fs::read_dir(ext_root.join("content/collections/articles/fr"))
+            .unwrap()
+            .next()
+            .is_none(),
+        "must not write flat files when external SQL DB is missing"
+    );
+    assert!(!ext_root.join("storage/stoke.sqlite").exists());
+
+    // 2. External workspace with an UNMIGRATED SQLite file (missing editorial_reviews/revisions)
+    //    also fails cleanly BEFORE any disk write!
+    let ext_db_path = ext_root.join("storage/stoke.sqlite");
+    fs::create_dir_all(ext_db_path.parent().unwrap()).unwrap();
+    app.scope(async || {
+        let conn = db::manager()
+            .connect(laravel::config::database::ConnectionConfig::sqlite(
+                laravel::config::database::SqliteOptions::new()
+                    .filename(&ext_db_path)
+                    .create_if_missing(true),
+            ))
+            .expect("create empty ext sqlite");
+        db::query!(&conn, "CREATE TABLE dummy_only (id INTEGER PRIMARY KEY)")
+            .statement()
+            .await
+            .expect("materialize ext sqlite file");
+        conn.close().await;
+    })
+    .await;
+
+    let unmigrated_out = app
+        .command(&format!(
+            "ai:translate articles {ARTICLE_ID} --to fr --path {} --json",
+            ext_root.display()
+        ))
+        .await;
+    unmigrated_out.assert_exit_code(1);
+    let unmigrated_report: AiTranslateCliReport =
+        serde_json::from_str(unmigrated_out.output()).expect("valid json error report");
+    assert!(!unmigrated_report.ok);
+    assert!(
+        unmigrated_report
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("missing required tables")
+    );
+    assert!(
+        fs::read_dir(ext_root.join("content/collections/articles/fr"))
+            .unwrap()
+            .next()
+            .is_none(),
+        "must not write flat files when external SQL DB lacks editorial_reviews/revisions"
+    );
+
+    // 3. Migrate the external SQLite DB -> `stoke ai:translate --path <EXT>` writes flat file
+    //    into <EXT>, writes EditorialReview/Revision/AuditLog strictly into <EXT>'s DB, leaves
+    //    HOST DB untouched, and emits ZERO host Reverb broadcasts!
+    let ext_app = app::app::configure_with_root(ext_root)
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("APP_ENV", "testing"),
+            ("APP_KEY", "base64:dGVzdC1zdG9rZS1leHQtZGIgbWlncmF0ZS1rZXk="),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", &format!("sqlite:{}", ext_db_path.display())),
+        ])
+        .create();
+    ext_app.command("migrate --force").await.assert_successful();
+
+    let patch = TranslatedEntryPatch {
+        title: Some("Architecture Fichiers Plats Externe".to_owned()),
+        slug: Some("architecture-externe".to_owned()),
+        fields: BTreeMap::from([
+            ("title".to_owned(), json!("Architecture Fichiers Plats Externe")),
+            (
+                "summary".to_owned(),
+                json!("Traduction isolée pour espace de travail externe."),
+            ),
+            (
+                "blocks".to_owned(),
+                json!([{
+                    "id": BLOCK_HERO_ID,
+                    "type": "callout",
+                    "enabled": true,
+                    "heading": "Écritures Atomiques",
+                    "body": "Chaque écriture passe par SafePath."
+                }]),
+            ),
+            (
+                "rich".to_owned(),
+                json!([
+                    {
+                        "kind": "prose",
+                        "node": {
+                            "type": "paragraph",
+                            "content": [{ "type": "text", "text": "Les fichiers plats restent lisibles." }]
+                        }
+                    },
+                    {
+                        "kind": "set",
+                        "id": AESOP_SET_ID,
+                        "type": "callout",
+                        "enabled": true,
+                        "values": {
+                            "heading": "Invariant Clé",
+                            "body": "Ne jamais muter les identifiants."
+                        }
+                    }
+                ]),
+            ),
+        ]),
+        body_markdown: Some("Contenu traduit pour le site externe.".to_owned()),
+        translator_notes: None,
+    };
+
+    app.scope(async || {
+        let broadcasts = broadcast::fake();
+        let _fake = TranslatorAgent::fake()
+            .script([Reply::output(patch)])
+            .prevent_stray_prompts();
+
+        let ok_out = app
+            .command(&format!(
+                "ai:translate articles {ARTICLE_ID} --to fr --path {} --json",
+                ext_root.display()
+            ))
+            .await;
+        ok_out.assert_successful();
+        let report: AiTranslateCliReport =
+            serde_json::from_str(ok_out.output()).expect("valid json report");
+        assert!(report.ok);
+        assert_eq!(report.translated, 1);
+        assert_eq!(report.failed, 0);
+
+        // External disk file was written; host disk has no French file.
+        assert!(
+            ext_root
+                .join("content/collections/articles/fr/architecture-externe.md")
+                .is_file()
+        );
+        assert!(
+            fs::read_dir(host_dir.path().join("content/collections/articles/fr"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+
+        // Host DB has ZERO editorial_reviews; external DB has 1!
+        assert_eq!(EditorialReview::query().count().await?, 0);
+
+        let ext_conn = db::manager()
+            .connect(laravel::config::database::ConnectionConfig::sqlite(
+                laravel::config::database::SqliteOptions::new()
+                    .filename(&ext_db_path)
+                    .create_if_missing(false),
+            ))
+            .expect("open ext sqlite");
+        let ext_reviews: Vec<(i64,)> = db::query!(&ext_conn, "SELECT COUNT(*) FROM editorial_reviews")
+            .select_as()
+            .await?;
+        ext_conn.close().await;
+        assert_eq!(ext_reviews[0].0, 1);
+
+        // Host Reverb broadcasts were skipped for external workspace!
+        assert!(broadcasts.broadcast_named("EditorialReviewUpdated").is_empty());
+        assert!(broadcasts.broadcast_named("EntrySaved").is_empty());
 
         Ok(())
     })

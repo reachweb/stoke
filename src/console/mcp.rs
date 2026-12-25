@@ -22,7 +22,8 @@ use tracing_subscriber::EnvFilter;
 
 use crate::compat::ai::build_ai_config_for_workspace;
 use crate::console::workspace_db::{
-    parse_dotenv_file, resolve_workspace_signing_key, resolve_workspace_sql_connection_for_tables,
+    is_same_workspace, parse_dotenv_file, probe_workspace_sql_connection,
+    resolve_workspace_signing_key,
 };
 use crate::services::mcp_sinks::{ReverbMcpEventHook, SqlAuditSink, SqlEditorialReviewSink};
 use crate::services::semantic_search::LaravelSemanticSearch;
@@ -207,58 +208,69 @@ pub async fn build_mcp_server_from_state(
         policy,
     );
 
-    // Attach read-only semantic vector search when running inside a booted application context
-    // with embeddings enabled and a reachable migrated database (safe under `--read-only`).
+    // Attach read-only semantic vector search and operational SQL audit/editorial review sinks
+    // using a SINGLE workspace DB probe so external `--path` pools never collide or get torn down
+    // while in use, and invalid external AI configs never open or leak a DB pool.
     if let Some(ctx) = laravel::context::Context::current() {
-        if state.config.ai.enabled
-            && state.config.ai.embeddings.enabled
-            && let Some(connection_opt) = resolve_workspace_sql_connection_for_tables(
-                state.root(),
-                STDIO_CONN_PREFIX,
-                &["entry_embeddings"],
-            )
-            .await
-        {
-            let mut semantic = LaravelSemanticSearch::from_state(state, ctx.clone());
-            let mut attach_semantic = true;
-            if let Some(ref conn_name) = connection_opt {
-                semantic = semantic.with_connection(conn_name.clone());
-                let host_ai = laravel::config().section::<Ai>().clone();
-                match build_ai_config_for_workspace(&host_ai, &state.config) {
-                    Ok(ws_ai) => {
-                        semantic = semantic.with_ai_config(ws_ai);
-                    }
-                    Err(err) => {
-                        // Fail closed: never inherit the host workspace's AI provider when an
-                        // external `--path` workspace has invalid AI configuration.
-                        tracing::warn!(
-                            target: "stoke::mcp",
-                            root = %state.root().display(),
-                            error = %err,
-                            "disabling semantic search for external MCP workspace due to invalid AI configuration"
-                        );
-                        attach_semantic = false;
-                    }
+        let same_workspace = is_same_workspace(state.root()).await;
+
+        let mut want_semantic = state.config.ai.enabled && state.config.ai.embeddings.enabled;
+        let mut external_ws_ai: Option<Ai> = None;
+        if want_semantic && !same_workspace {
+            let host_ai = laravel::config().section::<Ai>().clone();
+            match build_ai_config_for_workspace(&host_ai, &state.config) {
+                Ok(ws_ai) => {
+                    external_ws_ai = Some(ws_ai);
                 }
-            }
-            if attach_semantic {
-                let semantic_arc: Arc<dyn SemanticSearchIndex> = Arc::new(semantic);
-                server = server.with_semantic_search(semantic_arc);
+                Err(err) => {
+                    // Fail closed before touching any database pool: never inherit the host
+                    // workspace's AI provider when an external `--path` workspace has invalid AI config.
+                    tracing::warn!(
+                        target: "stoke::mcp",
+                        root = %state.root().display(),
+                        error = %err,
+                        "disabling semantic search for external MCP workspace due to invalid AI configuration"
+                    );
+                    want_semantic = false;
+                }
             }
         }
 
-        // Connect operational SQL audit & editorial review sinks when running inside a booted
-        // application context with a migrated database (skipped under `--read-only` so read-only
-        // sessions perform zero disk writes).
-        if !policy.read_only {
-            match resolve_workspace_sql_connection_for_tables(
-                state.root(),
-                STDIO_CONN_PREFIX,
-                &["editorial_reviews", "audit_logs"],
-            )
-            .await
+        let want_ops = !policy.read_only;
+
+        let mut table_sets: Vec<&[&str]> = Vec::new();
+        let semantic_idx = if want_semantic {
+            let idx = table_sets.len();
+            table_sets.push(&["entry_embeddings"]);
+            Some(idx)
+        } else {
+            None
+        };
+        let ops_idx = if want_ops {
+            let idx = table_sets.len();
+            table_sets.push(&["editorial_reviews", "audit_logs"]);
+            Some(idx)
+        } else {
+            None
+        };
+
+        if !table_sets.is_empty() {
+            if let Some((connection_opt, probes)) =
+                probe_workspace_sql_connection(state.root(), STDIO_CONN_PREFIX, &table_sets).await
             {
-                Some(connection_opt) => {
+                if semantic_idx.is_some_and(|i| probes[i]) {
+                    let mut semantic = LaravelSemanticSearch::from_state(state, ctx.clone());
+                    if let Some(ref conn_name) = connection_opt {
+                        semantic = semantic.with_connection(conn_name.clone());
+                    }
+                    if let Some(ws_ai) = external_ws_ai {
+                        semantic = semantic.with_ai_config(ws_ai);
+                    }
+                    let semantic_arc: Arc<dyn SemanticSearchIndex> = Arc::new(semantic);
+                    server = server.with_semantic_search(semantic_arc);
+                }
+
+                if ops_idx.is_some_and(|i| probes[i]) {
                     let mut sql_audit = SqlAuditSink::new(ctx.clone());
                     let mut sql_review = SqlEditorialReviewSink::new(ctx.clone());
                     if let Some(ref conn_name) = connection_opt {
@@ -273,15 +285,19 @@ pub async fn build_mcp_server_from_state(
                     server = server
                         .with_audit_sink(audit_sink)
                         .with_review_sink(review_sink);
-                }
-                None if policy.draft_only_policy => {
+                } else if want_ops && policy.draft_only_policy {
                     tracing::warn!(
                         target: "stoke::mcp",
                         root = %state.root().display(),
                         "draft-only stdio session has no migrated operational database; downgraded drafts will not appear in /cp/ai-inbox until `stoke migrate --force` is run"
                     );
                 }
-                None => {}
+            } else if want_ops && policy.draft_only_policy {
+                tracing::warn!(
+                    target: "stoke::mcp",
+                    root = %state.root().display(),
+                    "draft-only stdio session has no migrated operational database; downgraded drafts will not appear in /cp/ai-inbox until `stoke migrate --force` is run"
+                );
             }
         }
     }
@@ -589,5 +605,104 @@ mod tests {
             external_workspace_connection_name(STDIO_CONN_PREFIX, dir_a.path()),
             external_workspace_connection_name(STDIO_CONN_PREFIX, dir_b.path())
         );
+    }
+
+    #[tokio::test]
+    async fn external_mcp_workspace_probing_does_not_teardown_semantic_pool_or_leak_on_bad_ai_config()
+    {
+        use crate::console::workspace_db::external_workspace_connection_name;
+        use laravel::config::database::{ConnectionConfig as DbConnectionConfig, SqliteOptions};
+
+        let host_dir = build_mcp_fixture(false);
+        let app = crate::app::configure_with_root(host_dir.path())
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_envs([
+                ("APP_ENV", "testing"),
+                (
+                    "APP_KEY",
+                    "base64:dGVzdC1zdG9rZS1tY3AtcG9vbC10ZXN0LWtleS0zMmI=",
+                ),
+                ("DB_CONNECTION", "sqlite"),
+                ("DATABASE_URL", "sqlite::memory:"),
+                ("OPENAI_API_KEY", "sk-test-mcp-stdio-key"),
+            ])
+            .create();
+        app.command("migrate --force").await.assert_successful();
+
+        // 1. External workspace WITH `entry_embeddings` ONLY (missing `editorial_reviews`/`audit_logs`):
+        //    probing ops tables must NOT tear down the connection needed by semantic search!
+        let ext_semantic_only = build_mcp_fixture(false);
+        write_file(
+            ext_semantic_only.path(),
+            "config/stoke.yaml",
+            "brand:\n  name: Ext Semantic\nai:\n  enabled: true\n  provider: openai\n  embeddings:\n    enabled: true\nsites:\n  - handle: default\n    name: Default\n    locale: en\n    url_prefix: /\n    url: https://example.com\n    default: true\n",
+        );
+        let ext_db_path = ext_semantic_only.path().join("storage/stoke.sqlite");
+        fs::create_dir_all(ext_db_path.parent().unwrap()).expect("create storage dir");
+
+        app.scope(async || {
+            let conn = laravel::db::manager()
+                .connect(DbConnectionConfig::sqlite(
+                    SqliteOptions::new()
+                        .filename(&ext_db_path)
+                        .create_if_missing(true),
+                ))
+                .expect("create ext sqlite");
+            laravel::db::query!(&conn, "CREATE TABLE entry_embeddings (id INTEGER PRIMARY KEY)")
+                .statement()
+                .await
+                .expect("create entry_embeddings");
+            conn.close().await;
+
+            let _srv = build_mcp_server_for_workspace(ext_semantic_only.path(), false, false)
+                .await
+                .expect("build mcp server for semantic-only external workspace");
+
+            let expected_conn =
+                external_workspace_connection_name(STDIO_CONN_PREFIX, ext_semantic_only.path());
+            assert!(
+                laravel::db::manager().connection(&expected_conn).is_ok(),
+                "semantic connection must remain registered when ops tables are absent"
+            );
+            laravel::db::manager().remove_connection(&expected_conn);
+        })
+        .await;
+
+        // 2. External read-only workspace with invalid AI provider must NOT leak any DB connection.
+        let ext_bad_ai = build_mcp_fixture(false);
+        write_file(
+            ext_bad_ai.path(),
+            "config/stoke.yaml",
+            "brand:\n  name: Ext Bad AI\nai:\n  enabled: true\n  provider: nonexistent_provider\n  embeddings:\n    enabled: true\nsites:\n  - handle: default\n    name: Default\n    locale: en\n    url_prefix: /\n    url: https://example.com\n    default: true\n",
+        );
+        let bad_db_path = ext_bad_ai.path().join("storage/stoke.sqlite");
+        fs::create_dir_all(bad_db_path.parent().unwrap()).expect("create storage dir");
+
+        app.scope(async || {
+            let conn = laravel::db::manager()
+                .connect(DbConnectionConfig::sqlite(
+                    SqliteOptions::new()
+                        .filename(&bad_db_path)
+                        .create_if_missing(true),
+                ))
+                .expect("create bad ai sqlite");
+            laravel::db::query!(&conn, "CREATE TABLE entry_embeddings (id INTEGER PRIMARY KEY)")
+                .statement()
+                .await
+                .expect("create entry_embeddings");
+            conn.close().await;
+
+            let _srv = build_mcp_server_for_workspace(ext_bad_ai.path(), true, false)
+                .await
+                .expect("build read-only mcp server with invalid external ai config");
+
+            let leaked_conn =
+                external_workspace_connection_name(STDIO_CONN_PREFIX, ext_bad_ai.path());
+            assert!(
+                laravel::db::manager().connection(&leaked_conn).is_err(),
+                "invalid external AI config must not open or leak a database connection"
+            );
+        })
+        .await;
     }
 }

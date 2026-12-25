@@ -375,7 +375,7 @@ async fn run_bounded_alt_text(
                         generated_alt: None,
                         generated_caption: None,
                         applied: false,
-                        error: Some(err.to_string()),
+                        error: Some(crate::services::ai_audit::redact_secrets(&err.to_string())),
                     },
                 };
                 (idx, item)
@@ -423,6 +423,7 @@ fn emit_alt_text_error(
     message: &str,
     code: u8,
 ) -> laravel::Result<u8> {
+    let safe_message = crate::services::ai_audit::redact_secrets(message);
     if as_json {
         let report = AiAltTextCliReport {
             ok: false,
@@ -435,7 +436,7 @@ fn emit_alt_text_error(
             updated: 0,
             skipped: 0,
             failed: 0,
-            error: Some(message.to_owned()),
+            error: Some(safe_message),
             items: Vec::new(),
         };
         let payload = serde_json::to_string_pretty(&report).map_err(|err| {
@@ -443,7 +444,7 @@ fn emit_alt_text_error(
         })?;
         console.line(payload);
     } else {
-        console.error(message);
+        console.error(safe_message);
     }
     Ok(code)
 }

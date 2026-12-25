@@ -102,6 +102,16 @@ impl HelpCommand {
     }
 }
 
+/// Returns `true` for safe no-value global CLI flags (`-q`, `--quiet`, `-n`, `--no-interaction`,
+/// `--verbose`, and short `-v`/`-q`/`-n` clusters) that may precede a subcommand without taking
+/// a positional value argument.
+fn is_safe_no_value_global_flag(arg: &str) -> bool {
+    matches!(arg, "-q" | "--quiet" | "-n" | "--no-interaction" | "--verbose")
+        || arg.strip_prefix('-').is_some_and(|flags| {
+            !flags.is_empty() && flags.chars().all(|c| matches!(c, 'v' | 'q' | 'n'))
+        })
+}
+
 /// Returns `true` when CLI arguments ask for top-level `stoke --version` / `stoke -V`
 /// (ignoring leading global verbosity/interaction flags, stopping at `--` or any subcommand).
 #[must_use]
@@ -120,12 +130,7 @@ where
         if matches!(arg, "-V" | "--version") {
             return true;
         }
-        if matches!(arg, "-q" | "--quiet" | "-n" | "--no-interaction")
-            || arg.strip_prefix('-').is_some_and(|flags| {
-                !flags.is_empty() && flags.chars().all(|c| matches!(c, 'v' | 'q' | 'n'))
-            })
-            || arg == "--verbose"
-        {
+        if is_safe_no_value_global_flag(arg) {
             continue;
         }
         return false;
@@ -205,8 +210,8 @@ pub(crate) fn normalized_lock_id(path: &std::path::Path) -> String {
 }
 
 /// Loads a standalone [`crate::state::AppState`] for an explicit CLI `--path <DIR>` workspace
-/// override, validating directory existence and reading `<DIR>/config/stoke.yaml` with process
-/// env overrides.
+/// override, validating directory existence and reading `<DIR>/.env` + `<DIR>/config/stoke.yaml`
+/// with process env overrides and workspace signing key resolution (matching `mcp.rs` & `reindex.rs`).
 pub(crate) fn load_cli_workspace_state(
     dir: &std::path::Path,
 ) -> Result<crate::state::AppState, String> {
@@ -216,10 +221,14 @@ pub(crate) fn load_cli_workspace_state(
             dir.display()
         ));
     }
+    let dotenv = workspace_db::parse_dotenv_file(&dir.join(".env"));
     let config_path = dir.join("config/stoke.yaml");
-    let config = stoke_core::config::StokeConfig::load_from_file_or_default(&config_path)
-        .map_err(|err| format!("invalid Stoke config: {err}"))?;
-    let signing_key = crate::state::generate_ephemeral_signing_key();
+    let config = stoke_core::config::StokeConfig::load_from_file_or_default_with_env(
+        &config_path,
+        |key| std::env::var(key).ok().or_else(|| dotenv.get(key).cloned()),
+    )
+    .map_err(|err| format!("invalid Stoke config: {err}"))?;
+    let signing_key = workspace_db::resolve_workspace_signing_key(&dotenv);
     crate::state::AppState::try_from_config_with_signing_key(dir, config, signing_key)
 }
 
@@ -239,51 +248,55 @@ where
     I: IntoIterator<Item = T>,
     T: AsRef<std::ffi::OsStr>,
 {
-    let mut iter = args.into_iter().skip(1);
-    let Some(first_raw) = iter.next() else {
-        return false;
-    };
-    let Some(first) = first_raw.as_ref().to_str() else {
-        return false;
-    };
+    let mut first_command: Option<String> = None;
+    let mut saw_unknown_leading_flag = false;
 
-    // Help / version flags anywhere before `--` exit before serving HTTP traffic.
-    if matches!(first, "-h" | "--help" | "-V" | "--version") {
-        return true;
-    }
-    for raw in iter {
+    for raw in args.into_iter().skip(1) {
         let Some(arg) = raw.as_ref().to_str() else {
-            continue;
+            return false;
         };
         if arg == "--" {
             break;
         }
+        // Help / version flags anywhere before `--` exit before serving HTTP traffic.
         if matches!(arg, "-h" | "--help" | "-V" | "--version") {
             return true;
         }
+        if first_command.is_none() && !saw_unknown_leading_flag {
+            if arg.starts_with('-') {
+                if is_safe_no_value_global_flag(arg) {
+                    continue;
+                }
+                // Unknown leading flags may consume a following argument (e.g.
+                // `--config route:list serve`), so fail closed on subcommand detection.
+                saw_unknown_leading_flag = true;
+                continue;
+            }
+            first_command = Some(arg.to_owned());
+        }
     }
 
-    // Only check the immediate first argument so a value passed to a leading flag
-    // (e.g. `--config route:list serve`) can never misclassify a server invocation as keyless.
     matches!(
-        first,
-        "help"
-            | "list"
-            | "init"
-            | "stoke:init"
-            | "dev"
-            | "stoke:dev"
-            | "validate"
-            | "stoke:validate"
-            | "build"
-            | "stoke:build"
-            | "mcp"
-            | "stoke:mcp"
-            | "skills:sync"
-            | "stoke:skills:sync"
-            | "key:generate"
-            | "lang:publish"
-            | "route:list"
+        first_command.as_deref(),
+        Some(
+            "help"
+                | "list"
+                | "init"
+                | "stoke:init"
+                | "dev"
+                | "stoke:dev"
+                | "validate"
+                | "stoke:validate"
+                | "build"
+                | "stoke:build"
+                | "mcp"
+                | "stoke:mcp"
+                | "skills:sync"
+                | "stoke:skills:sync"
+                | "key:generate"
+                | "lang:publish"
+                | "route:list"
+        )
     )
 }
 
@@ -297,14 +310,22 @@ where
     I: IntoIterator<Item = T>,
     T: AsRef<std::ffi::OsStr>,
 {
-    let mut iter = args.into_iter().skip(1);
-    let Some(first_raw) = iter.next() else {
-        return false;
-    };
-    let Some(first) = first_raw.as_ref().to_str() else {
-        return false;
-    };
-    matches!(first, "ai:status" | "stoke:ai:status")
+    for raw in args.into_iter().skip(1) {
+        let Some(arg) = raw.as_ref().to_str() else {
+            return false;
+        };
+        if arg == "--" {
+            return false;
+        }
+        if arg.starts_with('-') {
+            if is_safe_no_value_global_flag(arg) {
+                continue;
+            }
+            return false;
+        }
+        return matches!(arg, "ai:status" | "stoke:ai:status");
+    }
+    false
 }
 
 /// Returns `true` when CLI arguments invoke a JSON-emitting Stoke console command with `--json`
@@ -334,11 +355,7 @@ where
         }
         if subcommand.is_none() {
             if arg.starts_with('-') {
-                if matches!(arg, "-q" | "--quiet" | "-n" | "--no-interaction" | "--verbose")
-                    || arg.strip_prefix('-').is_some_and(|flags| {
-                        !flags.is_empty() && flags.chars().all(|c| matches!(c, 'v' | 'q' | 'n'))
-                    })
-                {
+                if is_safe_no_value_global_flag(arg) {
                     continue;
                 }
                 return false;
@@ -460,13 +477,57 @@ mod tests {
         assert!(!is_keyless_cli_invocation(["stoke", "--config", "route:list", "serve"]));
         assert!(!is_keyless_cli_invocation(["stoke", "--env", "init", "serve"]));
 
+        // Leading safe no-value global flags (-q, --quiet, -n, --no-interaction, -v clusters, --verbose)
+        // are skipped cleanly while unknown flags still fail closed.
+        assert!(is_keyless_cli_invocation(["stoke", "-q", "validate", "--strict"]));
+        assert!(is_keyless_cli_invocation(["stoke", "--quiet", "init"]));
+        assert!(is_keyless_cli_invocation(["stoke", "-vv", "-n", "mcp", "--draft-only"]));
+        assert!(is_keyless_cli_invocation(["stoke", "--no-interaction", "--verbose", "build"]));
+        assert!(!is_keyless_cli_invocation(["stoke", "-q", "serve"]));
+        assert!(!is_keyless_cli_invocation(["stoke", "--unknown-flag", "init"]));
+        assert!(!is_keyless_cli_invocation(["stoke", "--", "init"]));
+
         // Read-only diagnostic CLI commands (e.g. `ai:status`) work without APP_KEY while
         // keeping `CACHE_STORE` intact for live database/Redis diagnostics.
         assert!(is_readonly_diagnostic_cli_invocation(["stoke", "ai:status"]));
         assert!(is_readonly_diagnostic_cli_invocation(["stoke", "ai:status", "--json"]));
         assert!(is_readonly_diagnostic_cli_invocation(["stoke", "stoke:ai:status"]));
+        assert!(is_readonly_diagnostic_cli_invocation(["stoke", "-q", "ai:status", "--json"]));
+        assert!(is_readonly_diagnostic_cli_invocation([
+            "stoke",
+            "-vv",
+            "--no-interaction",
+            "stoke:ai:status"
+        ]));
+        assert!(is_readonly_diagnostic_cli_invocation([
+            "stoke",
+            "--quiet",
+            "--verbose",
+            "ai:status"
+        ]));
         assert!(!is_readonly_diagnostic_cli_invocation(["stoke", "serve"]));
+        assert!(!is_readonly_diagnostic_cli_invocation(["stoke", "-q", "serve"]));
         assert!(!is_readonly_diagnostic_cli_invocation(["stoke", "--config", "ai:status", "serve"]));
+        assert!(!is_readonly_diagnostic_cli_invocation(["stoke", "--", "ai:status"]));
+    }
+
+    #[test]
+    fn load_cli_workspace_state_reads_target_dotenv_overrides() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        std::fs::create_dir_all(dir.path().join("config")).expect("create config dir");
+        std::fs::write(
+            dir.path().join("config/stoke.yaml"),
+            "brand:\n  name: YAML Brand\nsites:\n  - handle: en\n    name: English\n    locale: en\n    url_prefix: /\n    url: https://example.test\n    default: true\n",
+        )
+        .expect("write stoke.yaml");
+        std::fs::write(
+            dir.path().join(".env"),
+            "STOKE_BRAND_NAME=\"Dotenv Workspace Brand\"\nSTOKE_MEDIA_SIGNING_KEY=custom-workspace-signing-key\n",
+        )
+        .expect("write .env");
+
+        let state = super::load_cli_workspace_state(dir.path()).expect("load cli workspace state");
+        assert_eq!(state.config.brand.name, "Dotenv Workspace Brand");
     }
 
     #[test]

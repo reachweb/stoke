@@ -39,12 +39,12 @@ use crate::ai::agents::{extract_localizable_source, generate_seo_meta_for_entry}
 use crate::ai::classify::{
     ClassifyEntryOptions, DEFAULT_TAXONOMY_THRESHOLD, classify_entry, verify_asset_alt_text,
 };
-use crate::ai::{AiServiceError, ensure_daily_budget_available};
 use crate::ai::media::{
     GenerateImageOptions, NarrateEntryOptions, TranscribeAudioOptions, generate_asset_alt_text,
     generate_asset_alt_text_in_locale, generate_image_asset, is_alt_text_raster_mime,
-    narrate_entry_audio, transcribe_audio_asset,
+    narrate_entry_audio, narration_asset_stem, transcribe_audio_asset,
 };
+use crate::ai::{AiServiceError, ensure_daily_budget_available};
 use crate::compat::ai::{AiCapability, ensure_ai_alt_text_enabled, ensure_ai_capability};
 use crate::compat::workflow::chrono_to_jiff;
 use crate::events::McpActionLogged;
@@ -55,10 +55,8 @@ use crate::http::handlers::cp::ai_shared::{
 use crate::http::handlers::cp::assets::{
     encode_url_path, guess_mime_from_filename, sanitize_folder_rel_path,
 };
-use crate::http::handlers::cp::entries::{
-    load_user_roles, record_cp_audit, roles_allow_any, roles_allow_permission,
-};
-use crate::models::{AiProposal, User};
+use crate::http::handlers::cp::entries::{load_user_roles, record_cp_audit, roles_allow_any};
+use crate::models::{AiProposal, Role, User};
 use crate::state::AppState;
 use crate::workflows::AiTranslateEntryWorkflow;
 
@@ -84,6 +82,8 @@ struct BulkAltTextRequestPayload {
     scope: Option<String>,
     #[serde(default)]
     language: Option<String>,
+    #[serde(default)]
+    recursive: Option<bool>,
 }
 
 /// Maximum raster images processed synchronously per bulk alt-text request so a single HTTP
@@ -237,12 +237,13 @@ pub async fn entry_seo(
 ) -> laravel::Result<Response> {
     let app_cfg = laravel::config();
     let ai_cfg = app_cfg.section::<Ai>();
-    let entry = match authorize_and_load_entry(
+    let (entry, _roles) = match authorize_and_load_entry(
         &state,
         &user,
         &collection,
         &id,
         "entries.edit",
+        &["entries.edit"],
         "Generating SEO metadata requires the `entries.edit` permission.",
         None,
         ai_cfg,
@@ -327,12 +328,13 @@ pub async fn entry_translate(
 ) -> laravel::Result<Response> {
     let app_cfg = laravel::config();
     let ai_cfg = app_cfg.section::<Ai>();
-    let entry = match authorize_and_load_entry(
+    let (entry, _roles) = match authorize_and_load_entry(
         &state,
         &user,
         &collection,
         &id,
         "entries.edit",
+        &["entries.edit"],
         "Translating entries requires the `entries.edit` permission.",
         None,
         ai_cfg,
@@ -443,12 +445,13 @@ pub async fn entry_classify(
 ) -> laravel::Result<Response> {
     let app_cfg = laravel::config();
     let ai_cfg = app_cfg.section::<Ai>();
-    let entry = match authorize_and_load_entry(
+    let (entry, _roles) = match authorize_and_load_entry(
         &state,
         &user,
         &collection,
         &id,
         "entries.view",
+        &["entries.view", "entries.edit", "entries.publish"],
         "Classifying entries requires the `entries.view` permission.",
         None,
         ai_cfg,
@@ -510,12 +513,13 @@ pub async fn entry_narrate(
 ) -> laravel::Result<Response> {
     let app_cfg = laravel::config();
     let ai_cfg = app_cfg.section::<Ai>();
-    let entry = match authorize_and_load_entry(
+    let (entry, roles) = match authorize_and_load_entry(
         &state,
         &user,
         &collection,
         &id,
         "entries.view",
+        &["entries.view", "entries.edit", "entries.publish"],
         "Narrating entries requires the `entries.view` permission.",
         Some((
             "assets.upload",
@@ -528,9 +532,21 @@ pub async fn entry_narrate(
     )
     .await
     {
-        Ok(entry) => entry,
+        Ok(res) => res,
         Err(resp) => return Ok(resp),
     };
+
+    // Overwriting an existing deterministic narration asset requires `assets.edit` or
+    // `assets.manage`, matching `POST /cp/assets/upload` (`replacePath`).
+    if !roles_allow_any(&user, &roles, &["assets.edit", "assets.manage"], None)
+        && narration_target_exists(&state, &entry).await
+    {
+        return Ok(ai_forbidden(
+            "assets.edit",
+            None,
+            "Overwriting an existing audio narration asset requires the `assets.edit` permission.",
+        ));
+    }
 
     let payload: NarrateRequestPayload = match read_optional_json(&mut request).await {
         Ok(p) => p,
@@ -819,7 +835,8 @@ pub async fn asset_alt_text_bulk(
             }
         }
     } else {
-        let items = match state.media_service.list_folder(&folder, true).await {
+        let recursive = payload.recursive.unwrap_or(true);
+        let items = match state.media_service.list_folder(&folder, recursive).await {
             Ok(items) => items,
             Err(err) => {
                 tracing::error!(error = %err, folder = %folder, "failed listing assets for bulk alt text");
@@ -879,6 +896,7 @@ pub async fn asset_alt_text_bulk(
             let mut total_tokens: u64 = 0;
             let mut last_model = String::new();
             let mut stopped_reason: Option<String> = None;
+            let mut stopped_kind: Option<&'static str> = None;
 
             for (idx, path) in targets_for_lock.iter().enumerate() {
                 match generate_asset_alt_text_in_locale(
@@ -935,11 +953,13 @@ pub async fn asset_alt_text_bulk(
                         failed_count += targets_for_lock.len().saturating_sub(idx);
                         stopped_reason =
                             Some("Daily AI token budget exhausted; stopped remaining items.".to_owned());
+                        stopped_kind = Some("ai_budget_exhausted");
                         break;
                     }
                     Err(AiServiceError::Unavailable(err)) => {
                         failed_count += targets_for_lock.len().saturating_sub(idx);
                         stopped_reason = Some(err.message().to_owned());
+                        stopped_kind = Some("ai_unavailable");
                         break;
                     }
                     Err(err) => {
@@ -949,11 +969,19 @@ pub async fn asset_alt_text_bulk(
                 }
             }
 
-            Ok::<_, laravel::Error>((staged, failed_count, total_tokens, last_model, stopped_reason))
+            Ok::<_, laravel::Error>((
+                staged,
+                failed_count,
+                total_tokens,
+                last_model,
+                stopped_reason,
+                stopped_kind,
+            ))
         })
         .await?;
 
-    let Some((staged, failed_count, total_tokens, last_model, stopped_reason)) = locked_result
+    let Some((staged, failed_count, total_tokens, last_model, stopped_reason, stopped_kind)) =
+        locked_result
     else {
         return Ok(cp_json_error(
             StatusCode::CONFLICT,
@@ -986,17 +1014,61 @@ pub async fn asset_alt_text_bulk(
     )
     .await;
 
-    let _ = laravel::event::dispatch(McpActionLogged {
-        actor_type: "ai_sdk".to_owned(),
-        actor_id: Some(user.name.clone()),
-        transport: Some("laravel_ai".to_owned()),
-        action: "ai.alt_text.staged".to_owned(),
-        target_path: Some(folder_label),
-        outcome: "awaiting_approval".to_owned(),
-        duration_ms: None,
-        created_at: chrono::Utc::now().to_rfc3339(),
-    })
-    .await;
+    if !staged.is_empty() {
+        let _ = laravel::event::dispatch(McpActionLogged {
+            actor_type: "ai_sdk".to_owned(),
+            actor_id: Some(user.name.clone()),
+            transport: Some("laravel_ai".to_owned()),
+            action: "ai.alt_text.staged".to_owned(),
+            target_path: Some(folder_label),
+            outcome: "awaiting_approval".to_owned(),
+            duration_ms: None,
+            created_at: chrono::Utc::now().to_rfc3339(),
+        })
+        .await;
+    }
+
+    if staged.is_empty() && failed_count > 0 {
+        let (status, error_code, err_msg) = match stopped_kind {
+            Some("ai_budget_exhausted") => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "ai_budget_exhausted",
+                stopped_reason.clone().unwrap_or_else(|| {
+                    "The workspace daily AI token budget has been exhausted.".to_owned()
+                }),
+            ),
+            Some("ai_unavailable") => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "ai_not_configured",
+                stopped_reason.clone().unwrap_or_else(|| {
+                    "AI alt-text generation is currently unavailable.".to_owned()
+                }),
+            ),
+            _ => (
+                StatusCode::BAD_GATEWAY,
+                "ai_bulk_alt_text_failed",
+                stopped_reason.clone().unwrap_or_else(|| {
+                    format!(
+                        "Failed to generate alt text for all {failed_count} target {}.",
+                        if failed_count == 1 { "image" } else { "images" }
+                    )
+                }),
+            ),
+        };
+        return Ok(ai_json_response(
+            status,
+            json!({
+                "ok": false,
+                "error": error_code,
+                "stagedCount": 0,
+                "failedCount": failed_count,
+                "stoppedReason": stopped_reason,
+                "proposals": [],
+                "inboxUrl": format!("{cp_prefix}/ai-inbox?tab=alt-text"),
+                "message": err_msg,
+            }),
+        ));
+    }
 
     let message = match (&stopped_reason, staged.len(), failed_count) {
         (Some(reason), 0, _) => reason.clone(),
@@ -1204,6 +1276,26 @@ fn ai_forbidden(permission: &str, scope: Option<&str>, message: &str) -> Respons
     cp_json_error_with(StatusCode::FORBIDDEN, "forbidden", message, extra)
 }
 
+/// Checks whether any deterministic audio narration file for `entry` already exists on disk.
+async fn narration_target_exists(state: &AppState, entry: &Entry) -> bool {
+    let live_config = state.content_store.config();
+    let stem = narration_asset_stem(&live_config, entry);
+
+    for ext in ["mp3", "wav", "ogg", "flac", "m4a", "weba"] {
+        let candidate = format!("{stem}.{ext}");
+        if state
+            .media_service
+            .disk()
+            .exists(&candidate)
+            .await
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Shared fail-closed preamble for `/cp/api/ai/entries/*` handlers enforcing strict ordering:
 /// 1. Collection-scoped entry RBAC (+ optional secondary permission, e.g. `assets.upload`)
 /// 2. AI capability availability (`503 ai_not_configured` / `403 ai_capability_disabled`)
@@ -1215,16 +1307,21 @@ async fn authorize_and_load_entry(
     user: &User,
     collection: &str,
     id: &str,
-    entry_permission: &str,
+    entry_permission_label: &str,
+    allowed_entry_permissions: &[&str],
     entry_denied_msg: &str,
     extra_permission: Option<(&str, &[&str], &str)>,
     ai_cfg: &Ai,
     capability: AiCapability,
     rate_limit_action: &str,
-) -> Result<Arc<Entry>, Response> {
+) -> Result<(Arc<Entry>, Vec<Role>), Response> {
     let roles = load_user_roles(user).await;
-    if !roles_allow_permission(user, &roles, entry_permission, Some(collection)) {
-        return Err(ai_forbidden(entry_permission, Some(collection), entry_denied_msg));
+    if !roles_allow_any(user, &roles, allowed_entry_permissions, Some(collection)) {
+        return Err(ai_forbidden(
+            entry_permission_label,
+            Some(collection),
+            entry_denied_msg,
+        ));
     }
     if let Some((perm_label, allowed_perms, denied_msg)) = extra_permission
         && !roles_allow_any(user, &roles, allowed_perms, None)
@@ -1247,7 +1344,7 @@ async fn authorize_and_load_entry(
             format!("Collection '{collection}' not found."),
         ));
     }
-    graph
+    let entry = graph
         .entries_by_id
         .get(id)
         .filter(|e| e.collection == collection)
@@ -1258,5 +1355,6 @@ async fn authorize_and_load_entry(
                 "not_found",
                 format!("Entry '{id}' not found in collection '{collection}'."),
             )
-        })
+        })?;
+    Ok((entry, roles))
 }

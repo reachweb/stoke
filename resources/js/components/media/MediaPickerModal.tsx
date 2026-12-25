@@ -33,8 +33,8 @@ export interface MediaPickerModalProps {
     mode?: 'single' | 'multiple';
     /** Optional max number of assets selectable in `multiple` mode. */
     maxSelection?: number;
-    /** Optional MIME filter preset (`'all' | 'images' | 'documents'`). */
-    acceptMime?: 'all' | 'images' | 'documents';
+    /** Optional MIME filter preset (`'all' | 'images' | 'documents'`) or comma-separated MIME list. */
+    acceptMime?: 'all' | 'images' | 'documents' | (string & {});
     /** Optional starting folder path (e.g. `images/2026`). */
     initialFolder?: string;
     /** Currently selected asset relative paths (pre-highlighted on open). */
@@ -51,8 +51,11 @@ export interface MediaPickerModalProps {
     metaUrl?: string;
     /** Control to focus on close when the one that opened the picker is gone. */
     getReturnFocus?: () => HTMLElement | null | undefined;
-    /** Called with the chosen asset(s) (with any inline alt/caption edits already persisted). */
-    onSelect: (assets: AssetItemDto[]) => void;
+    /**
+     * Called with the chosen asset(s) (with any inline alt/caption edits already persisted).
+     * Returning `false` keeps the picker open (for example when caller validation rejects the pick).
+     */
+    onSelect: (assets: AssetItemDto[]) => boolean | void;
 }
 
 type LeftRailFilter =
@@ -351,8 +354,10 @@ export function MediaPickerModal({
                     }
                 }
 
-                onSelect(finalAssets);
-                onOpenChange(false);
+                const selectResult = onSelect(finalAssets);
+                if (selectResult !== false) {
+                    onOpenChange(false);
+                }
             } finally {
                 setCommitting(false);
             }
@@ -564,6 +569,17 @@ export function MediaPickerModal({
                                 onChange={(e) => setMimeFilter(e.target.value)}
                                 className="h-8 rounded-sm border border-border bg-surface px-2.5 text-[12px] text-ink focus:border-border-focus focus:outline-none"
                             >
+                                {!['all', 'images', 'documents', 'missing_alt'].includes(
+                                    acceptMime,
+                                ) && (
+                                    <option value={acceptMime}>
+                                        {acceptMime
+                                            .split(',')
+                                            .every((m) => m.trim().startsWith('image/'))
+                                            ? 'Compatible images'
+                                            : 'Compatible files'}
+                                    </option>
+                                )}
                                 <option value="all">All types</option>
                                 <option value="images">Images</option>
                                 <option value="documents">Documents</option>
@@ -610,7 +626,9 @@ export function MediaPickerModal({
                                         accept={
                                             acceptMime === 'images'
                                                 ? 'image/png,image/jpeg,image/webp,image/gif,image/avif,image/svg+xml'
-                                                : undefined
+                                                : acceptMime.includes('/')
+                                                  ? acceptMime
+                                                  : undefined
                                         }
                                         className="sr-only"
                                         onChange={(e) => {
