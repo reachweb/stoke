@@ -45,7 +45,9 @@ use crate::ai::media::{
     narrate_entry_audio, narration_asset_stem, transcribe_audio_asset,
 };
 use crate::ai::{AiServiceError, ensure_daily_budget_available};
-use crate::compat::ai::{AiCapability, ensure_ai_alt_text_enabled, ensure_ai_capability};
+use crate::compat::ai::{
+    AiCapability, ensure_ai_alt_text_enabled, ensure_ai_capability, resolve_live_ai_config,
+};
 use crate::compat::workflow::chrono_to_jiff;
 use crate::events::McpActionLogged;
 use crate::http::errors::{cp_json_error, cp_json_error_with};
@@ -235,9 +237,7 @@ pub async fn entry_seo(
     state: Inject<AppState>,
     mut request: Request,
 ) -> laravel::Result<Response> {
-    let app_cfg = laravel::config();
-    let ai_cfg = app_cfg.section::<Ai>();
-    let (entry, _roles) = match authorize_and_load_entry(
+    let (entry, _roles, effective_ai) = match authorize_and_load_entry(
         &state,
         &user,
         &collection,
@@ -246,7 +246,6 @@ pub async fn entry_seo(
         &["entries.edit"],
         "Generating SEO metadata requires the `entries.edit` permission.",
         None,
-        ai_cfg,
         AiCapability::Text,
         "entries.seo",
     )
@@ -261,7 +260,7 @@ pub async fn entry_seo(
         Err(resp) => return Ok(resp),
     };
 
-    match generate_seo_meta_for_entry(&state, &entry, ai_cfg).await {
+    match generate_seo_meta_for_entry(&state, &entry, &effective_ai).await {
         Ok(result) => {
             let mut proposal_id: Option<i64> = None;
             if payload.stage_proposal {
@@ -326,9 +325,7 @@ pub async fn entry_translate(
     state: Inject<AppState>,
     mut request: Request,
 ) -> laravel::Result<Response> {
-    let app_cfg = laravel::config();
-    let ai_cfg = app_cfg.section::<Ai>();
-    let (entry, _roles) = match authorize_and_load_entry(
+    let (entry, _roles, _effective_ai) = match authorize_and_load_entry(
         &state,
         &user,
         &collection,
@@ -337,7 +334,6 @@ pub async fn entry_translate(
         &["entries.edit"],
         "Translating entries requires the `entries.edit` permission.",
         None,
-        ai_cfg,
         AiCapability::Text,
         "entries.translate",
     )
@@ -443,9 +439,7 @@ pub async fn entry_classify(
     state: Inject<AppState>,
     mut request: Request,
 ) -> laravel::Result<Response> {
-    let app_cfg = laravel::config();
-    let ai_cfg = app_cfg.section::<Ai>();
-    let (entry, _roles) = match authorize_and_load_entry(
+    let (entry, _roles, effective_ai) = match authorize_and_load_entry(
         &state,
         &user,
         &collection,
@@ -454,7 +448,6 @@ pub async fn entry_classify(
         &["entries.view", "entries.edit", "entries.publish"],
         "Classifying entries requires the `entries.view` permission.",
         None,
-        ai_cfg,
         AiCapability::Classification,
         "entries.classify",
     )
@@ -484,7 +477,7 @@ pub async fn entry_classify(
         multi_tag: payload.multi_tag,
     };
 
-    match classify_entry(&state, &entry, opts, ai_cfg).await {
+    match classify_entry(&state, &entry, opts, &effective_ai).await {
         Ok(report) => Ok(ai_json_response(
             StatusCode::OK,
             json!({
@@ -511,9 +504,7 @@ pub async fn entry_narrate(
     state: Inject<AppState>,
     mut request: Request,
 ) -> laravel::Result<Response> {
-    let app_cfg = laravel::config();
-    let ai_cfg = app_cfg.section::<Ai>();
-    let (entry, roles) = match authorize_and_load_entry(
+    let (entry, roles, effective_ai) = match authorize_and_load_entry(
         &state,
         &user,
         &collection,
@@ -526,7 +517,6 @@ pub async fn entry_narrate(
             &["assets.upload", "assets.manage"],
             "Saving audio narrations requires the `assets.upload` permission.",
         )),
-        ai_cfg,
         AiCapability::Audio,
         "entries.narrate",
     )
@@ -558,7 +548,7 @@ pub async fn entry_narrate(
         instructions: payload.instructions,
     };
 
-    match narrate_entry_audio(&state, &entry, opts, ai_cfg).await {
+    match narrate_entry_audio(&state, &entry, opts, &effective_ai).await {
         Ok(result) => {
             record_cp_audit(
                 &user,
@@ -615,12 +605,15 @@ pub async fn asset_alt_text(
     }
 
     let app_cfg = laravel::config();
-    let ai_cfg = app_cfg.section::<Ai>();
     let live_config = state.content_store.config();
+    let effective_ai = match resolve_live_ai_config(app_cfg.section::<Ai>(), &live_config) {
+        Ok(ai) => ai,
+        Err(err) => return Ok(err.into_cp_response()),
+    };
     if !live_config.ai.enabled {
         // Fail closed with 503 ai_not_configured immediately when AI is disabled globally,
         // before parsing request body details.
-        if let Err(err) = ensure_ai_capability(&live_config, ai_cfg, AiCapability::Text) {
+        if let Err(err) = ensure_ai_capability(&live_config, &effective_ai, AiCapability::Text) {
             return Ok(err.into_cp_response());
         }
     }
@@ -631,17 +624,18 @@ pub async fn asset_alt_text(
     };
 
     if payload.verify_only {
-        if let Err(err) = ensure_ai_capability(&live_config, ai_cfg, AiCapability::Classification)
+        if let Err(err) =
+            ensure_ai_capability(&live_config, &effective_ai, AiCapability::Classification)
         {
             return Ok(err.into_cp_response());
         }
     } else {
-        if let Err(err) = ensure_ai_alt_text_enabled(&live_config, ai_cfg) {
+        if let Err(err) = ensure_ai_alt_text_enabled(&live_config, &effective_ai) {
             return Ok(err.into_cp_response());
         }
         if payload.verify
             && let Err(err) =
-                ensure_ai_capability(&live_config, ai_cfg, AiCapability::Classification)
+                ensure_ai_capability(&live_config, &effective_ai, AiCapability::Classification)
         {
             return Ok(err.into_cp_response());
         }
@@ -659,7 +653,7 @@ pub async fn asset_alt_text(
             &payload.path,
             payload.candidate_alt.as_deref(),
             payload.threshold,
-            ai_cfg,
+            &effective_ai,
         )
         .await
         {
@@ -675,11 +669,11 @@ pub async fn asset_alt_text(
         };
     }
 
-    let generated = match generate_asset_alt_text(&state, &payload.path, payload.apply, ai_cfg).await
-    {
-        Ok(res) => res,
-        Err(err) => return Ok(err.into_cp_response()),
-    };
+    let generated =
+        match generate_asset_alt_text(&state, &payload.path, payload.apply, &effective_ai).await {
+            Ok(res) => res,
+            Err(err) => return Ok(err.into_cp_response()),
+        };
 
     if generated.applied {
         record_cp_audit(
@@ -702,7 +696,7 @@ pub async fn asset_alt_text(
             &generated.path,
             Some(&generated.alt),
             payload.threshold,
-            ai_cfg,
+            &effective_ai,
         )
         .await
         {
@@ -748,8 +742,11 @@ pub async fn asset_alt_text_bulk(
 
     let live_cfg = state.content_store.config();
     let app_cfg = laravel::config();
-    let ai_cfg = app_cfg.section::<Ai>();
-    if let Err(err) = ensure_ai_alt_text_enabled(&live_cfg, ai_cfg) {
+    let effective_ai = match resolve_live_ai_config(app_cfg.section::<Ai>(), &live_cfg) {
+        Ok(ai) => ai,
+        Err(err) => return Ok(err.into_cp_response()),
+    };
+    if let Err(err) = ensure_ai_alt_text_enabled(&live_cfg, &effective_ai) {
         return Ok(err.into_cp_response());
     }
 
@@ -887,7 +884,7 @@ pub async fn asset_alt_text_bulk(
     let user_id = user.id;
     let language_clone = clean_language.clone();
     let targets_for_lock = targets.clone();
-    let ai_cfg_owned = ai_cfg.clone();
+    let ai_cfg_owned = effective_ai;
 
     let locked_result = lock
         .get(|| async move {
@@ -1117,9 +1114,14 @@ pub async fn asset_transcribe(
     }
 
     let app_cfg = laravel::config();
-    let ai_cfg = app_cfg.section::<Ai>();
     let live_config = state.content_store.config();
-    if let Err(err) = ensure_ai_capability(&live_config, ai_cfg, AiCapability::Transcription) {
+    let effective_ai = match resolve_live_ai_config(app_cfg.section::<Ai>(), &live_config) {
+        Ok(ai) => ai,
+        Err(err) => return Ok(err.into_cp_response()),
+    };
+    if let Err(err) =
+        ensure_ai_capability(&live_config, &effective_ai, AiCapability::Transcription)
+    {
         return Ok(err.into_cp_response());
     }
 
@@ -1140,7 +1142,7 @@ pub async fn asset_transcribe(
         save_to_meta: payload.save_to_meta,
     };
 
-    match transcribe_audio_asset(&state, &payload.path, opts, ai_cfg).await {
+    match transcribe_audio_asset(&state, &payload.path, opts, &effective_ai).await {
         Ok(result) => {
             if result.saved_to_meta {
                 record_cp_audit(
@@ -1193,9 +1195,12 @@ pub async fn asset_generate(
     }
 
     let app_cfg = laravel::config();
-    let ai_cfg = app_cfg.section::<Ai>();
     let live_config = state.content_store.config();
-    if let Err(err) = ensure_ai_capability(&live_config, ai_cfg, AiCapability::Images) {
+    let effective_ai = match resolve_live_ai_config(app_cfg.section::<Ai>(), &live_config) {
+        Ok(ai) => ai,
+        Err(err) => return Ok(err.into_cp_response()),
+    };
+    if let Err(err) = ensure_ai_capability(&live_config, &effective_ai, AiCapability::Images) {
         return Ok(err.into_cp_response());
     }
 
@@ -1221,7 +1226,7 @@ pub async fn asset_generate(
         caption: payload.caption,
     };
 
-    match generate_image_asset(&state, opts, ai_cfg).await {
+    match generate_image_asset(&state, opts, &effective_ai).await {
         Ok(result) => {
             record_cp_audit(
                 &user,
@@ -1311,10 +1316,9 @@ async fn authorize_and_load_entry(
     allowed_entry_permissions: &[&str],
     entry_denied_msg: &str,
     extra_permission: Option<(&str, &[&str], &str)>,
-    ai_cfg: &Ai,
     capability: AiCapability,
     rate_limit_action: &str,
-) -> Result<(Arc<Entry>, Vec<Role>), Response> {
+) -> Result<(Arc<Entry>, Vec<Role>, Ai), Response> {
     let roles = load_user_roles(user).await;
     if !roles_allow_any(user, &roles, allowed_entry_permissions, Some(collection)) {
         return Err(ai_forbidden(
@@ -1330,7 +1334,10 @@ async fn authorize_and_load_entry(
     }
 
     let live_config = state.content_store.config();
-    if let Err(err) = ensure_ai_capability(&live_config, ai_cfg, capability) {
+    let app_cfg = laravel::config();
+    let effective_ai = resolve_live_ai_config(app_cfg.section::<Ai>(), &live_config)
+        .map_err(|err| err.into_cp_response())?;
+    if let Err(err) = ensure_ai_capability(&live_config, &effective_ai, capability) {
         return Err(err.into_cp_response());
     }
 
@@ -1356,5 +1363,5 @@ async fn authorize_and_load_entry(
                 format!("Entry '{id}' not found in collection '{collection}'."),
             )
         })?;
-    Ok((entry, roles))
+    Ok((entry, roles, effective_ai))
 }

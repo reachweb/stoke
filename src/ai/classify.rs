@@ -117,10 +117,13 @@ pub async fn evaluate_editorial_readiness(
         "locale": site_locale,
     });
 
-    let response = EditorialReadiness::classify(text)
-        .context(&ctx)
-        .await
-        .map_err(AiServiceError::provider)?;
+    let mut pending = EditorialReadiness::classify(text).context(&ctx);
+    if let Some(provider) =
+        crate::ai::resolve_capability_provider(ai_config, AiCapability::Classification)
+    {
+        pending = pending.provider(provider);
+    }
+    let response = pending.await.map_err(AiServiceError::provider)?;
 
     Ok(EditorialReadinessResult {
         readiness: response.output,
@@ -257,6 +260,8 @@ pub async fn suggest_taxonomy_terms_for_entry(
     ensure_daily_budget_available(&live_config.ai).await?;
 
     let clamped_threshold = validate_threshold(threshold)?;
+    let cls_provider =
+        crate::ai::resolve_capability_provider(ai_config, AiCapability::Classification);
     let graph = state.content_store.load();
     let text = extract_classification_text(entry, &graph)?;
     let configured_taxonomies = resolve_entry_taxonomy_handles(&graph, entry);
@@ -302,10 +307,11 @@ pub async fn suggest_taxonomy_terms_for_entry(
                 "Does the '{}' taxonomy term '{}' ({}) accurately apply to this content?",
                 tax_cfg.title, only.title, only.slug
             ));
-            let resp = ai::classify(text.as_str())
-                .decide(question)
-                .await
-                .map_err(AiServiceError::provider)?;
+            let mut req = ai::classify(text.as_str()).decide(question);
+            if let Some(ref provider) = cls_provider {
+                req = req.provider(provider.clone());
+            }
+            let resp = req.await.map_err(AiServiceError::provider)?;
 
             merge_usage(&mut total_usage, &resp.usage);
             last_provider = Some(resp.provider);
@@ -322,6 +328,9 @@ pub async fn suggest_taxonomy_terms_for_entry(
             }
         } else if multi_tag {
             let mut req = ai::classify(text.as_str());
+            if let Some(ref provider) = cls_provider {
+                req = req.provider(provider.clone());
+            }
             for term in &candidates {
                 let desc = term_classifier_description(term);
                 req = req.boolean(
@@ -358,10 +367,14 @@ pub async fn suggest_taxonomy_terms_for_entry(
                 "Which '{}' taxonomy term best fits this content?",
                 tax_cfg.title
             );
-            let resp = candidates
+            let mut req = candidates
                 .decide(question, text.as_str())
                 .by(|term| term.slug.clone())
-                .describe(term_classifier_description)
+                .describe(term_classifier_description);
+            if let Some(ref provider) = cls_provider {
+                req = req.provider(provider.clone());
+            }
+            let resp = req
                 .answer()
                 .await
                 .map_err(AiServiceError::provider)?;
@@ -549,11 +562,15 @@ pub async fn verify_asset_alt_text(
         "Inaccurate, unrelated, placeholder, overly generic, or misleading for the attached image.",
     );
 
-    let response = ai::classify(alt_text.as_str())
+    let mut req = ai::classify(alt_text.as_str())
         .attach(attachment)
-        .decide(question)
-        .await
-        .map_err(AiServiceError::provider)?;
+        .decide(question);
+    if let Some(provider) =
+        crate::ai::resolve_capability_provider(ai_config, AiCapability::Classification)
+    {
+        req = req.provider(provider);
+    }
+    let response = req.await.map_err(AiServiceError::provider)?;
 
     let answer = response.output;
     Ok(AltTextVerificationResult {

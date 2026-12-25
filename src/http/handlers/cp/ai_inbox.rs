@@ -63,7 +63,9 @@ use crate::http::handlers::cp::revisions::{
     delete_all_autosaves_for_entry, field_map_to_json_value, record_entry_revision_best_effort,
 };
 use crate::http::handlers::cp::sites::delete_localization_states_for_entry;
-use crate::http::handlers::cp::workflows::{execute_observed_transaction, run_observed_transaction};
+use crate::http::handlers::cp::workflows::{
+    cleanup_entry_workflows_on_delete, execute_observed_transaction, run_observed_transaction,
+};
 use crate::http::middleware::mcp_auth::generate_pat;
 use crate::http::precognition::{
     error_to_axum_response, precognitive_rejection_for_errors, response_to_axum,
@@ -819,6 +821,26 @@ fn is_asset_related_log(log: &AuditLog, norm_target: Option<&str>, asset_root: &
     false
 }
 
+fn yaml_leaf_handle(rest: &str) -> Option<&str> {
+    let leaf = rest.rsplit('/').next().unwrap_or("");
+    let handle = leaf
+        .strip_suffix(".yaml")
+        .or_else(|| leaf.strip_suffix(".yml"))
+        .unwrap_or(leaf)
+        .trim();
+    (!handle.is_empty()).then_some(handle)
+}
+
+#[derive(Debug, Default, db::FromRow)]
+struct ActivityMetricsRow {
+    total_calls: i64,
+    mcp_count: i64,
+    builtin_ai_count: i64,
+    total_calls_today: i64,
+    failed_count: i64,
+    awaiting_approval_count: i64,
+}
+
 fn user_can_view_activity_log(
     user: &User,
     roles: &[Role],
@@ -830,7 +852,20 @@ fn user_can_view_activity_log(
     let norm_target = log
         .target_path
         .as_deref()
-        .map(|p| p.trim().trim_start_matches('/').replace('\\', "/"))
+        .map(|p| {
+            let replaced = p.trim().replace('\\', "/");
+            let mut slice = replaced.as_str();
+            loop {
+                if let Some(rest) = slice.strip_prefix("./") {
+                    slice = rest;
+                } else if let Some(rest) = slice.strip_prefix('/') {
+                    slice = rest;
+                } else {
+                    break;
+                }
+            }
+            slice.to_owned()
+        })
         .filter(|s| !s.is_empty());
 
     let parsed_json: Option<Value> = log
@@ -903,37 +938,50 @@ fn user_can_view_activity_log(
         return can_view_assets;
     }
 
-    // 5. Other path-scoped CMS resources (globals, taxonomies, navigations, schemas, config).
+    // 5. Other path-scoped CMS resources (globals, taxonomies, navigations, trees, schemas, config).
     if let Some(target) = norm_target.as_deref() {
         if let Some(rest) = target.strip_prefix("content/globals/") {
-            let handle = rest
-                .rsplit('/')
-                .next()
-                .and_then(|f| f.strip_suffix(".yaml").or(Some(f)))
-                .filter(|h| !h.is_empty());
+            let Some(handle) = yaml_leaf_handle(rest) else {
+                return false;
+            };
             return roles_allow_any(
                 user,
                 roles,
                 &["globals.view", "globals.edit", "globals.manage"],
-                handle,
+                Some(handle),
             );
         }
         if let Some(rest) = target.strip_prefix("content/taxonomies/") {
-            let tax = rest.split('/').next().filter(|t| !t.is_empty());
+            let first = rest.split('/').next().unwrap_or("");
+            let Some(tax) = yaml_leaf_handle(first) else {
+                return false;
+            };
             return roles_allow_any(
                 user,
                 roles,
                 &["taxonomies.view", "taxonomies.edit", "taxonomies.manage"],
-                tax,
+                Some(tax),
             );
         }
-        if target.starts_with("content/trees/navigations/") {
+        if let Some(rest) = target
+            .strip_prefix("content/trees/navigations/")
+            .or_else(|| target.strip_prefix("content/navigations/"))
+        {
+            let Some(handle) = yaml_leaf_handle(rest) else {
+                return false;
+            };
             return roles_allow_any(
                 user,
                 roles,
                 &["navigations.view", "navigations.edit", "navigations.manage"],
-                None,
+                Some(handle),
             );
+        }
+        if let Some(rest) = target.strip_prefix("content/trees/collections/") {
+            let Some(col) = yaml_leaf_handle(rest) else {
+                return false;
+            };
+            return user_can_view_collection(user, roles, col);
         }
         if target.starts_with("blueprints/")
             || target.starts_with("fieldsets/")
@@ -992,30 +1040,6 @@ async fn load_ai_inbox_snapshot(
         awaiting_approval_count,
         mcp_logs,
     ) = if has_global_activity {
-        let total_calls = usize::try_from(
-            AuditLog::query()
-                .filter(combined_log_filter.clone())
-                .count()
-                .await
-                .unwrap_or(0),
-        )
-        .unwrap_or(0);
-        let mcp_count = usize::try_from(
-            AuditLog::query()
-                .filter(mcp_only_filter.clone())
-                .count()
-                .await
-                .unwrap_or(0),
-        )
-        .unwrap_or(0);
-        let builtin_ai_count = usize::try_from(
-            AuditLog::query()
-                .filter(builtin_ai_filter)
-                .count()
-                .await
-                .unwrap_or(0),
-        )
-        .unwrap_or(0);
         let today_start_ts = chrono_to_jiff(
             today
                 .and_hms_opt(0, 0, 0)
@@ -1023,34 +1047,26 @@ async fn load_ai_inbox_snapshot(
                 .and_utc(),
         )
         .unwrap_or_else(|_| laravel::now().timestamp());
-        let total_calls_today = usize::try_from(
-            AuditLog::query()
-                .filter(combined_log_filter.clone())
-                .filter(AuditLog::created_at.ge(today_start_ts))
-                .count()
-                .await
-                .unwrap_or(0),
+        let metrics = db::query!(
+            "SELECT \
+                COUNT(*) AS total_calls, \
+                CAST(COALESCE(SUM(CASE WHEN actor_type = 'mcp_agent' OR action LIKE 'mcp.%' THEN 1 ELSE 0 END), 0) AS BIGINT) AS mcp_count, \
+                CAST(COALESCE(SUM(CASE WHEN actor_type = 'ai_sdk' OR action LIKE 'ai.%' OR action LIKE 'cp.ai.%' THEN 1 ELSE 0 END), 0) AS BIGINT) AS builtin_ai_count, \
+                CAST(COALESCE(SUM(CASE WHEN created_at >= {today_start_ts} THEN 1 ELSE 0 END), 0) AS BIGINT) AS total_calls_today, \
+                CAST(COALESCE(SUM(CASE WHEN outcome <> 'ok' AND outcome <> 'awaiting_approval' THEN 1 ELSE 0 END), 0) AS BIGINT) AS failed_count, \
+                CAST(COALESCE(SUM(CASE WHEN outcome = 'awaiting_approval' THEN 1 ELSE 0 END), 0) AS BIGINT) AS awaiting_approval_count \
+             FROM audit_logs \
+             WHERE actor_type = 'mcp_agent' \
+                OR action LIKE 'mcp.%' \
+                OR actor_type = 'ai_sdk' \
+                OR action LIKE 'ai.%' \
+                OR action LIKE 'cp.ai.%'"
         )
-        .unwrap_or(0);
-        let failed_count = usize::try_from(
-            AuditLog::query()
-                .filter(combined_log_filter.clone())
-                .filter(AuditLog::outcome.ne("ok"))
-                .filter(AuditLog::outcome.ne("awaiting_approval"))
-                .count()
-                .await
-                .unwrap_or(0),
-        )
-        .unwrap_or(0);
-        let awaiting_approval_count = usize::try_from(
-            AuditLog::query()
-                .filter(combined_log_filter.clone())
-                .filter(AuditLog::outcome.eq("awaiting_approval"))
-                .count()
-                .await
-                .unwrap_or(0),
-        )
-        .unwrap_or(0);
+        .select_as::<ActivityMetricsRow>()
+        .await
+        .ok()
+        .and_then(|rows| rows.into_iter().next())
+        .unwrap_or_default();
         let logs: Vec<AuditLog> = AuditLog::query()
             .filter(combined_log_filter)
             .order_by(AuditLog::id.desc())
@@ -1059,12 +1075,12 @@ async fn load_ai_inbox_snapshot(
             .await
             .unwrap_or_default();
         (
-            total_calls,
-            mcp_count,
-            builtin_ai_count,
-            total_calls_today,
-            failed_count,
-            awaiting_approval_count,
+            usize::try_from(metrics.total_calls).unwrap_or(0),
+            usize::try_from(metrics.mcp_count).unwrap_or(0),
+            usize::try_from(metrics.builtin_ai_count).unwrap_or(0),
+            usize::try_from(metrics.total_calls_today).unwrap_or(0),
+            usize::try_from(metrics.failed_count).unwrap_or(0),
+            usize::try_from(metrics.awaiting_approval_count).unwrap_or(0),
             logs,
         )
     } else {
@@ -1093,8 +1109,6 @@ async fn load_ai_inbox_snapshot(
             user,
             roles,
             &[
-                "collections.manage",
-                "blueprints.manage",
                 "entries.view",
                 "entries.edit",
                 "entries.publish",
@@ -2820,7 +2834,21 @@ pub async fn reject_review(
 
                 action_taken = "discarded";
                 delete_all_autosaves_for_entry(&current_entry.id).await;
+                cleanup_entry_workflows_on_delete(&current_entry.id, &current_entry.site).await;
                 delete_localization_states_for_entry(&current_entry.id).await;
+                {
+                    let entry_id_key = current_entry.id.clone();
+                    let now_ts =
+                        chrono_to_jiff(Utc::now()).unwrap_or_else(|_| laravel::now().timestamp());
+                    let _ = db::transaction(async move |_tx| {
+                        db::query!(
+                            "UPDATE ai_proposals SET status = 'rejected', decided_at = {now_ts}, updated_at = {now_ts} WHERE kind = 'seo_metadata' AND status = 'pending' AND target_key = {entry_id_key}"
+                        )
+                        .update()
+                        .await
+                    })
+                    .await;
+                }
                 record_cp_audit(
                     &post.user,
                     "cp.ai_inbox.review_rejected",

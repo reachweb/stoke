@@ -1439,40 +1439,20 @@ export default function AiInboxPage() {
                                                         <tr
                                                             key={row.id}
                                                             data-testid={`activity-row-${row.id}`}
-                                                            role={
-                                                                rowClickable ? 'button' : undefined
-                                                            }
-                                                            tabIndex={rowClickable ? 0 : undefined}
-                                                            aria-label={
+                                                            onClick={
                                                                 rowClickable
-                                                                    ? `Review ${row.toolName}: ${row.subtitle || row.targetPath || row.summary}`
+                                                                    ? () => {
+                                                                          setSelectedReviewId(
+                                                                              row.linkedReviewId!,
+                                                                          );
+                                                                          setActiveTab('drafts');
+                                                                      }
                                                                     : undefined
                                                             }
-                                                            onClick={() => {
-                                                                if (row.linkedReviewId !== null) {
-                                                                    setSelectedReviewId(
-                                                                        row.linkedReviewId,
-                                                                    );
-                                                                    setActiveTab('drafts');
-                                                                }
-                                                            }}
-                                                            onKeyDown={(e) => {
-                                                                if (
-                                                                    rowClickable &&
-                                                                    (e.key === 'Enter' ||
-                                                                        e.key === ' ')
-                                                                ) {
-                                                                    e.preventDefault();
-                                                                    setSelectedReviewId(
-                                                                        row.linkedReviewId!,
-                                                                    );
-                                                                    setActiveTab('drafts');
-                                                                }
-                                                            }}
                                                             className={cn(
                                                                 'transition-colors',
                                                                 rowClickable
-                                                                    ? 'cursor-pointer hover:bg-interactive-hover focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-border-focus'
+                                                                    ? 'cursor-pointer hover:bg-interactive-hover'
                                                                     : 'hover:bg-subtle/25',
                                                             )}
                                                         >
@@ -1498,19 +1478,53 @@ export default function AiInboxPage() {
                                                                 )}
                                                             </td>
                                                             <td className="px-4 py-3 align-middle max-w-[360px]">
-                                                                <div
-                                                                    className={cn(
-                                                                        'truncate text-[13px] font-medium text-ink',
-                                                                        !isBuiltin && 'font-mono',
-                                                                    )}
-                                                                >
-                                                                    {row.toolName}
-                                                                </div>
-                                                                <div className="truncate text-[12px] text-ink-muted">
-                                                                    {row.subtitle ||
-                                                                        row.targetPath ||
-                                                                        row.summary}
-                                                                </div>
+                                                                {rowClickable ? (
+                                                                    <button
+                                                                        type="button"
+                                                                        data-testid={`activity-row-action-${row.id}`}
+                                                                        aria-label={`Review ${row.toolName}: ${row.subtitle || row.targetPath || row.summary}`}
+                                                                        onClick={(e) => {
+                                                                            e.stopPropagation();
+                                                                            setSelectedReviewId(
+                                                                                row.linkedReviewId!,
+                                                                            );
+                                                                            setActiveTab('drafts');
+                                                                        }}
+                                                                        className="block w-full rounded-sm text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-border-focus"
+                                                                    >
+                                                                        <span
+                                                                            className={cn(
+                                                                                'block truncate text-[13px] font-medium text-ink',
+                                                                                !isBuiltin &&
+                                                                                    'font-mono',
+                                                                            )}
+                                                                        >
+                                                                            {row.toolName}
+                                                                        </span>
+                                                                        <span className="block truncate text-[12px] text-ink-muted">
+                                                                            {row.subtitle ||
+                                                                                row.targetPath ||
+                                                                                row.summary}
+                                                                        </span>
+                                                                    </button>
+                                                                ) : (
+                                                                    <>
+                                                                        <div
+                                                                            className={cn(
+                                                                                'truncate text-[13px] font-medium text-ink',
+                                                                                !isBuiltin &&
+                                                                                    'font-mono',
+                                                                            )}
+                                                                        >
+                                                                            {row.toolName}
+                                                                        </div>
+                                                                        <div className="truncate text-[12px] text-ink-muted">
+                                                                            {row.subtitle ||
+                                                                                row.targetPath ||
+                                                                                row.summary}
+                                                                        </div>
+                                                                    </>
+                                                                )}
                                                             </td>
                                                             <td className="px-4 py-3 align-middle whitespace-nowrap">
                                                                 <span
@@ -1737,52 +1751,117 @@ export default function AiInboxPage() {
                                                             item.linkedReviewId !== null;
                                                         const isBuiltin =
                                                             resolveRowSource(item) === 'builtin_ai';
+                                                        const itemBody = (
+                                                            <span className="flex items-start gap-2.5">
+                                                                <span
+                                                                    className={cn(
+                                                                        'mt-1.5 h-2 w-2 shrink-0 rounded-full',
+                                                                        item.statusKind === 'held'
+                                                                            ? 'bg-draft'
+                                                                            : item.statusKind ===
+                                                                                'failed'
+                                                                              ? 'border-[1.5px] border-danger bg-transparent'
+                                                                              : 'border-[1.5px] border-published bg-transparent',
+                                                                    )}
+                                                                    aria-hidden="true"
+                                                                />
+                                                                <span className="block min-w-0 flex-1 space-y-1.5">
+                                                                    <span className="flex items-center justify-between gap-2">
+                                                                        <code className="truncate font-mono text-[13px] font-semibold text-ink">
+                                                                            {item.toolName}
+                                                                        </code>
+                                                                        <span
+                                                                            className="shrink-0 font-mono text-[11px] text-ink-muted tabular-nums"
+                                                                            title={item.createdAt}
+                                                                        >
+                                                                            {item.createdTimeLabel}
+                                                                        </span>
+                                                                    </span>
+
+                                                                    <span
+                                                                        className="block truncate text-[12px] text-ink-secondary"
+                                                                        title={
+                                                                            item.subtitle ||
+                                                                            item.targetPath ||
+                                                                            item.summary
+                                                                        }
+                                                                    >
+                                                                        {item.subtitle ||
+                                                                            item.targetPath ||
+                                                                            item.summary}
+                                                                    </span>
+
+                                                                    <span className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                                                                        <span className="flex flex-wrap items-center gap-1.5">
+                                                                            <span
+                                                                                className={cn(
+                                                                                    'inline-flex items-center gap-1 rounded-xs border px-1.5 py-0.5 text-[11px] font-medium',
+                                                                                    item.statusKind ===
+                                                                                        'held'
+                                                                                        ? 'border-warning-border bg-warning-soft text-draft'
+                                                                                        : item.statusKind ===
+                                                                                            'failed'
+                                                                                          ? 'border-danger-border bg-danger-soft text-danger'
+                                                                                          : 'border-published/25 bg-published-soft text-published',
+                                                                                )}
+                                                                            >
+                                                                                {item.statusKind ===
+                                                                                'held' ? (
+                                                                                    <Eye className="h-3 w-3" />
+                                                                                ) : item.statusKind ===
+                                                                                  'failed' ? (
+                                                                                    <XCircle className="h-3 w-3" />
+                                                                                ) : (
+                                                                                    <CheckCircle2 className="h-3 w-3" />
+                                                                                )}
+                                                                                <span>
+                                                                                    {
+                                                                                        item.statusLabel
+                                                                                    }
+                                                                                </span>
+                                                                            </span>
+
+                                                                            <span
+                                                                                className={cn(
+                                                                                    'inline-flex items-center gap-1 rounded-xs border px-1.5 py-0.5 font-mono text-[11px]',
+                                                                                    isBuiltin
+                                                                                        ? 'border-ai-border bg-ai-soft text-ai'
+                                                                                        : 'border-border bg-subtle text-ink-secondary',
+                                                                                )}
+                                                                            >
+                                                                                {isBuiltin
+                                                                                    ? 'Built-in AI'
+                                                                                    : item.transportBadge}
+                                                                            </span>
+                                                                        </span>
+
+                                                                        {item.usageLabel ? (
+                                                                            <span className="font-mono text-[11px] text-ink-muted tabular-nums">
+                                                                                {item.usageLabel}
+                                                                            </span>
+                                                                        ) : (
+                                                                            item.durationMs !==
+                                                                                null && (
+                                                                                <span className="font-mono text-[11px] text-ink-muted tabular-nums">
+                                                                                    {
+                                                                                        item.durationMs
+                                                                                    }{' '}
+                                                                                    ms
+                                                                                </span>
+                                                                            )
+                                                                        )}
+                                                                    </span>
+                                                                </span>
+                                                            </span>
+                                                        );
                                                         return (
                                                             <li
                                                                 key={item.id}
-                                                                role={
-                                                                    clickable
-                                                                        ? 'button'
-                                                                        : undefined
-                                                                }
-                                                                tabIndex={clickable ? 0 : undefined}
-                                                                aria-label={
-                                                                    clickable
-                                                                        ? `Inspect review for ${item.toolName}: ${item.subtitle || item.targetPath || item.summary}`
-                                                                        : undefined
-                                                                }
-                                                                aria-pressed={
-                                                                    clickable
-                                                                        ? isSelectedReview
-                                                                        : undefined
-                                                                }
-                                                                onClick={() => {
-                                                                    if (
-                                                                        item.linkedReviewId !== null
-                                                                    ) {
-                                                                        setSelectedReviewId(
-                                                                            item.linkedReviewId,
-                                                                        );
-                                                                        setActionError(null);
-                                                                    }
-                                                                }}
-                                                                onKeyDown={(e) => {
-                                                                    if (
-                                                                        clickable &&
-                                                                        (e.key === 'Enter' ||
-                                                                            e.key === ' ')
-                                                                    ) {
-                                                                        e.preventDefault();
-                                                                        setSelectedReviewId(
-                                                                            item.linkedReviewId!,
-                                                                        );
-                                                                        setActionError(null);
-                                                                    }
-                                                                }}
+                                                                data-testid={`mcp-activity-item-${item.id}`}
                                                                 className={cn(
-                                                                    'relative px-4 py-3 transition-colors',
-                                                                    clickable &&
-                                                                        'cursor-pointer hover:bg-interactive-hover focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-border-focus',
+                                                                    'relative',
+                                                                    !clickable &&
+                                                                        'px-4 py-3 transition-colors',
                                                                     isSelectedReview &&
                                                                         'bg-row-selected',
                                                                 )}
@@ -1793,114 +1872,27 @@ export default function AiInboxPage() {
                                                                         aria-hidden="true"
                                                                     />
                                                                 )}
-                                                                <div className="flex items-start gap-2.5">
-                                                                    <span
-                                                                        className={cn(
-                                                                            'mt-1.5 h-2 w-2 shrink-0 rounded-full',
-                                                                            item.statusKind ===
-                                                                                'held'
-                                                                                ? 'bg-draft'
-                                                                                : item.statusKind ===
-                                                                                    'failed'
-                                                                                  ? 'border-[1.5px] border-danger bg-transparent'
-                                                                                  : 'border-[1.5px] border-published bg-transparent',
-                                                                        )}
-                                                                        aria-hidden="true"
-                                                                    />
-                                                                    <div className="min-w-0 flex-1 space-y-1.5">
-                                                                        <div className="flex items-center justify-between gap-2">
-                                                                            <code className="truncate font-mono text-[13px] font-semibold text-ink">
-                                                                                {item.toolName}
-                                                                            </code>
-                                                                            <span
-                                                                                className="shrink-0 font-mono text-[11px] text-ink-muted tabular-nums"
-                                                                                title={
-                                                                                    item.createdAt
-                                                                                }
-                                                                            >
-                                                                                {
-                                                                                    item.createdTimeLabel
-                                                                                }
-                                                                            </span>
-                                                                        </div>
-
-                                                                        <p
-                                                                            className="truncate text-[12px] text-ink-secondary"
-                                                                            title={
-                                                                                item.subtitle ||
-                                                                                item.targetPath ||
-                                                                                item.summary
-                                                                            }
-                                                                        >
-                                                                            {item.subtitle ||
-                                                                                item.targetPath ||
-                                                                                item.summary}
-                                                                        </p>
-
-                                                                        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                                                                            <div className="flex flex-wrap items-center gap-1.5">
-                                                                                <span
-                                                                                    className={cn(
-                                                                                        'inline-flex items-center gap-1 rounded-xs border px-1.5 py-0.5 text-[11px] font-medium',
-                                                                                        item.statusKind ===
-                                                                                            'held'
-                                                                                            ? 'border-warning-border bg-warning-soft text-draft'
-                                                                                            : item.statusKind ===
-                                                                                                'failed'
-                                                                                              ? 'border-danger-border bg-danger-soft text-danger'
-                                                                                              : 'border-published/25 bg-published-soft text-published',
-                                                                                    )}
-                                                                                >
-                                                                                    {item.statusKind ===
-                                                                                    'held' ? (
-                                                                                        <Eye className="h-3 w-3" />
-                                                                                    ) : item.statusKind ===
-                                                                                      'failed' ? (
-                                                                                        <XCircle className="h-3 w-3" />
-                                                                                    ) : (
-                                                                                        <CheckCircle2 className="h-3 w-3" />
-                                                                                    )}
-                                                                                    <span>
-                                                                                        {
-                                                                                            item.statusLabel
-                                                                                        }
-                                                                                    </span>
-                                                                                </span>
-
-                                                                                <span
-                                                                                    className={cn(
-                                                                                        'inline-flex items-center gap-1 rounded-xs border px-1.5 py-0.5 font-mono text-[11px]',
-                                                                                        isBuiltin
-                                                                                            ? 'border-ai-border bg-ai-soft text-ai'
-                                                                                            : 'border-border bg-subtle text-ink-secondary',
-                                                                                    )}
-                                                                                >
-                                                                                    {isBuiltin
-                                                                                        ? 'Built-in AI'
-                                                                                        : item.transportBadge}
-                                                                                </span>
-                                                                            </div>
-
-                                                                            {item.usageLabel ? (
-                                                                                <span className="font-mono text-[11px] text-ink-muted tabular-nums">
-                                                                                    {
-                                                                                        item.usageLabel
-                                                                                    }
-                                                                                </span>
-                                                                            ) : (
-                                                                                item.durationMs !==
-                                                                                    null && (
-                                                                                    <span className="font-mono text-[11px] text-ink-muted tabular-nums">
-                                                                                        {
-                                                                                            item.durationMs
-                                                                                        }{' '}
-                                                                                        ms
-                                                                                    </span>
-                                                                                )
-                                                                            )}
-                                                                        </div>
-                                                                    </div>
-                                                                </div>
+                                                                {clickable ? (
+                                                                    <button
+                                                                        type="button"
+                                                                        data-testid={`mcp-activity-action-${item.id}`}
+                                                                        aria-label={`Inspect review for ${item.toolName}: ${item.subtitle || item.targetPath || item.summary}`}
+                                                                        aria-pressed={
+                                                                            isSelectedReview
+                                                                        }
+                                                                        onClick={() => {
+                                                                            setSelectedReviewId(
+                                                                                item.linkedReviewId!,
+                                                                            );
+                                                                            setActionError(null);
+                                                                        }}
+                                                                        className="block w-full px-4 py-3 text-left transition-colors cursor-pointer hover:bg-interactive-hover focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-border-focus"
+                                                                    >
+                                                                        {itemBody}
+                                                                    </button>
+                                                                ) : (
+                                                                    itemBody
+                                                                )}
                                                             </li>
                                                         );
                                                     })}

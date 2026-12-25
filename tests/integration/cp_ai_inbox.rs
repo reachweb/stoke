@@ -2949,3 +2949,473 @@ async fn wave1_workflows_non_crowding_semantic_reindex_budget_and_ai_action_guar
     })
     .await
 }
+
+#[laravel::test]
+async fn wave2_rbac_isolation_scoped_ai_pending_count_and_discard_cleanup() -> laravel::Result<()> {
+    use app::models::{AiProposal, AuditLog};
+
+    let dir = build_workspace(true);
+    let root = dir.path();
+
+    // Add a second restricted collection (`pages`) to verify collection-scoped isolation.
+    write_file(
+        root,
+        "blueprints/collections/pages/page.yaml",
+        r#"
+handle: page
+title: Page
+sections:
+  main:
+    display: Content
+    fields:
+      - handle: title
+        display: Title
+        type: text
+        required: true
+      - handle: seo_title
+        display: SEO Title
+        type: text
+      - handle: seo_description
+        display: SEO Description
+        type: textarea
+"#,
+    );
+    write_file(
+        root,
+        "content/collections/pages/collection.yaml",
+        r#"
+title: Pages
+route: /{slug}
+template: articles/show.html
+default_blueprint: collections/pages/page
+"#,
+    );
+    write_file(
+        root,
+        "content/collections/pages/secret-page.md",
+        r#"---
+id: 01JW2SECRETPAGE00000000001
+blueprint: collections/pages/page
+slug: secret-page
+status: in_review
+title: Secret Roadmap Page
+---
+
+Confidential roadmap content.
+"#,
+    );
+
+    let app = app::app::configure_with_root(root)
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("WORKFLOW_STORE", "database"),
+            ("APP_URL", "http://localhost:8000"),
+            ("BROADCAST_CONNECTION", "reverb"),
+            ("REVERB_APP_ID", "stoke-w2-inbox"),
+            ("REVERB_APP_KEY", "stoke-w2-key"),
+            ("REVERB_APP_SECRET", "stoke-w2-secret"),
+            ("REVERB_HOST", "127.0.0.1"),
+            ("REVERB_PORT", "8080"),
+            ("REVERB_SCHEME", "http"),
+        ])
+        .refresh_database()
+        .create();
+
+    app.scope(async || {
+        let _broadcasts = broadcast::fake();
+        let admin = create_super_admin().await?;
+        let state = laravel::resolve::<app::state::AppState>().await?;
+
+        // Upload a raster asset for an alt_text proposal.
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([20, 40, 60, 255]));
+        let mut png_buf = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png_buf, image::ImageFormat::Png).unwrap();
+        let uploaded = state
+            .media_service
+            .upload("heroes/cover.png", png_buf.into_inner(), Some("image/png"))
+            .await
+            .unwrap();
+
+        // Seed 2 pending reviews (articles + pages), 2 pending SEO proposals (articles + pages),
+        // and 1 pending alt-text proposal (total = 5).
+        let articles_review = create!(EditorialReview {
+            entry_id: "01JW4EXISTDRAFT00000000001",
+            collection: "articles",
+            site: "default",
+            status: "in_review",
+            notes: Some("AI draft for articles".to_owned()),
+        })
+        .await?;
+        let _pages_review = create!(EditorialReview {
+            entry_id: "01JW2SECRETPAGE00000000001",
+            collection: "pages",
+            site: "default",
+            status: "in_review",
+            notes: Some("AI draft for secret page".to_owned()),
+        })
+        .await?;
+        let articles_seo = create!(AiProposal {
+            kind: "seo_metadata",
+            status: "pending",
+            target_key: "01JW4EXISTDRAFT00000000001",
+            collection: Some("articles".to_owned()),
+            site: Some("default".to_owned()),
+            payload_json: json!({
+                "seoTitle": "Articles SEO Title",
+                "seoDescription": "Articles SEO description."
+            })
+            .to_string(),
+            requested_by_user_id: Some(admin.id),
+            decided_by_user_id: None::<i64>,
+            decided_at: None::<laravel::time::Timestamp>,
+        })
+        .await?;
+        let _pages_seo = create!(AiProposal {
+            kind: "seo_metadata",
+            status: "pending",
+            target_key: "01JW2SECRETPAGE00000000001",
+            collection: Some("pages".to_owned()),
+            site: Some("default".to_owned()),
+            payload_json: json!({
+                "seoTitle": "Secret Page SEO",
+                "seoDescription": "Confidential description."
+            })
+            .to_string(),
+            requested_by_user_id: Some(admin.id),
+            decided_by_user_id: None::<i64>,
+            decided_at: None::<laravel::time::Timestamp>,
+        })
+        .await?;
+        let _alt_prop = create!(AiProposal {
+            kind: "alt_text",
+            status: "pending",
+            target_key: uploaded.path.clone(),
+            collection: None::<String>,
+            site: Some("default".to_owned()),
+            payload_json: json!({ "alt": "Mountain horizon at dusk" }).to_string(),
+            requested_by_user_id: Some(admin.id),
+            decided_by_user_id: None::<i64>,
+            decided_at: None::<laravel::time::Timestamp>,
+        })
+        .await?;
+
+        // Seed scoped activity logs to verify path normalization (`.yaml`/`.yml`, navigations,
+        // taxonomies, collection trees).
+        for target in [
+            "content/trees/navigations/default/main.yaml",
+            "content/navigations/footer.yml",
+            "content/taxonomies/tags.yaml",
+            "content/trees/collections/pages.yaml",
+        ] {
+            create!(AuditLog {
+                actor_type: "mcp_agent",
+                actor_id: Some("mcp_token:1".to_owned()),
+                transport: Some("http".to_owned()),
+                action: "mcp.tool.write",
+                target_path: Some(target.to_owned()),
+                diff_summary: Some(format!("Updated {target}")),
+                before_hash: None::<String>,
+                after_hash: None::<String>,
+                outcome: "ok",
+                duration_ms: Some(5),
+            })
+            .await?;
+        }
+
+        // 1. User with `ai.view` + `blueprints.manage` + `collections.manage` (NO `entries.*`,
+        //    NO `assets.*`, NO `reviews.manage`) MUST NOT see entry diffs, reviews, or proposals.
+        let schema_role = create!(Role {
+            handle: "schema_only_w2",
+            title: "Schema Admin",
+            permissions: json!(["ai.view", "blueprints.manage", "collections.manage"]),
+        })
+        .await?;
+        let schema_user = create!(User {
+            name: "Schema Admin",
+            email: "schema-w2@fieldnotes.dev",
+            password: "password-secret-123",
+        })
+        .await?;
+        assign_role(&schema_user, &schema_role).await?;
+
+        let schema_inbox_resp = app
+            .get("/cp/ai-inbox")
+            .acting_as(&schema_user)
+            .header("accept", "application/json")
+            .await;
+        schema_inbox_resp.assert_ok();
+        let schema_inbox: Value = schema_inbox_resp.json();
+        assert_eq!(
+            schema_inbox["reviews"].as_array().unwrap().len(),
+            0,
+            "blueprints.manage/collections.manage must not expose entry reviews/diffs"
+        );
+        assert_eq!(
+            schema_inbox["seoProposals"].as_array().unwrap().len(),
+            0,
+            "blueprints.manage/collections.manage must not expose SEO proposals"
+        );
+        assert_eq!(
+            schema_inbox["altTextProposals"].as_array().unwrap().len(),
+            0
+        );
+        assert_eq!(schema_inbox["summary"]["heldCount"], 0);
+        assert_eq!(schema_inbox["summary"]["seoProposalsCount"], 0);
+        assert_eq!(schema_inbox["summary"]["altTextProposalsCount"], 0);
+
+        // Direct approve attempts return uniform 404 for schema-only user.
+        app.post(format!("/cp/ai/proposals/{}/approve", articles_seo.id))
+            .acting_as(&schema_user)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await
+            .assert_not_found();
+        app.post(format!("/cp/ai/reviews/{}/approve", articles_review.id))
+            .acting_as(&schema_user)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await
+            .assert_not_found();
+
+        // Inertia `props.aiPendingCount` is strictly 0 for schema-only user!
+        let schema_page = app.get("/cp/ai-inbox").acting_as(&schema_user).await;
+        schema_page.assert_ok();
+        let schema_inertia = laravel::inertia::AssertablePage::from_body(&schema_page.text());
+        assert_eq!(schema_inertia.page().props["aiPendingCount"], 0);
+
+        // 2. Scoped `props.aiPendingCount` across roles:
+        //    - Super admin sees all 5 (2 reviews + 2 SEO + 1 alt text).
+        let admin_page = app.get("/cp/ai-inbox").acting_as(&admin).await;
+        admin_page.assert_ok();
+        let admin_inertia = laravel::inertia::AssertablePage::from_body(&admin_page.text());
+        assert_eq!(admin_inertia.page().props["aiPendingCount"], 5);
+
+        //    - Articles-only viewer + `ai.view` sees exactly 2 (1 articles review + 1 articles SEO).
+        let articles_only_role = create!(Role {
+            handle: "articles_ai_viewer_w2",
+            title: "Articles AI Viewer",
+            permissions: json!(["ai.view", "entries.view:articles"]),
+        })
+        .await?;
+        let articles_user = create!(User {
+            name: "Articles Viewer",
+            email: "articles-w2@fieldnotes.dev",
+            password: "password-secret-123",
+        })
+        .await?;
+        assign_role(&articles_user, &articles_only_role).await?;
+        let articles_page = app.get("/cp/ai-inbox").acting_as(&articles_user).await;
+        articles_page.assert_ok();
+        let articles_inertia = laravel::inertia::AssertablePage::from_body(&articles_page.text());
+        assert_eq!(articles_inertia.page().props["aiPendingCount"], 2);
+
+        //    - Assets-only viewer + `ai.view` sees exactly 1 (the 1 alt-text proposal).
+        let assets_only_role = create!(Role {
+            handle: "assets_ai_viewer_w2",
+            title: "Assets AI Viewer",
+            permissions: json!(["ai.view", "assets.view"]),
+        })
+        .await?;
+        let assets_user = create!(User {
+            name: "Assets Viewer",
+            email: "assets-w2@fieldnotes.dev",
+            password: "password-secret-123",
+        })
+        .await?;
+        assign_role(&assets_user, &assets_only_role).await?;
+        let assets_page = app.get("/cp/ai-inbox").acting_as(&assets_user).await;
+        assets_page.assert_ok();
+        let assets_inertia = laravel::inertia::AssertablePage::from_body(&assets_page.text());
+        assert_eq!(assets_inertia.page().props["aiPendingCount"], 1);
+
+        //    - `reviews.manage` + `ai.view` (no entries.* or assets.*) sees 2 (the 2 reviews only).
+        let reviews_only_role = create!(Role {
+            handle: "reviews_only_w2",
+            title: "Reviews Manager",
+            permissions: json!(["ai.view", "reviews.manage"]),
+        })
+        .await?;
+        let reviews_user = create!(User {
+            name: "Reviews Manager",
+            email: "reviews-w2@fieldnotes.dev",
+            password: "password-secret-123",
+        })
+        .await?;
+        assign_role(&reviews_user, &reviews_only_role).await?;
+        let reviews_page = app.get("/cp/ai-inbox").acting_as(&reviews_user).await;
+        reviews_page.assert_ok();
+        let reviews_inertia = laravel::inertia::AssertablePage::from_body(&reviews_page.text());
+        assert_eq!(reviews_inertia.page().props["aiPendingCount"], 2);
+
+        // 3. Activity log path scoping aligns with `filter_diagnostics_for_session`.
+        let scoped_act_role = create!(Role {
+            handle: "scoped_activity_w2",
+            title: "Scoped Activity",
+            permissions: json!([
+                "ai.view",
+                "navigations.view:main",
+                "taxonomies.view:tags",
+                "entries.view:articles"
+            ]),
+        })
+        .await?;
+        let scoped_act_user = create!(User {
+            name: "Scoped Activity User",
+            email: "scoped-act-w2@fieldnotes.dev",
+            password: "password-secret-123",
+        })
+        .await?;
+        assign_role(&scoped_act_user, &scoped_act_role).await?;
+        let scoped_inbox: Value = app
+            .get("/cp/ai-inbox")
+            .acting_as(&scoped_act_user)
+            .header("accept", "application/json")
+            .await
+            .json();
+        let visible_targets: Vec<&str> = scoped_inbox["activity"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["targetPath"].as_str())
+            .collect();
+        assert!(
+            visible_targets.contains(&"content/trees/navigations/default/main.yaml"),
+            "expected main nav log visible: {visible_targets:?}"
+        );
+        assert!(
+            visible_targets.contains(&"content/taxonomies/tags.yaml"),
+            "expected tags.yaml taxonomy log visible: {visible_targets:?}"
+        );
+        assert!(
+            !visible_targets.contains(&"content/navigations/footer.yml"),
+            "restricted footer nav log must be hidden: {visible_targets:?}"
+        );
+        assert!(
+            !visible_targets.contains(&"content/trees/collections/pages.yaml"),
+            "restricted pages tree log must be hidden: {visible_targets:?}"
+        );
+
+        // 4. `reject_review` discard branch cleans up sibling open reviews AND pending SEO proposals.
+        let discard_id = "01JW2DISCARDDRAFT000000001";
+        write_file(
+            root,
+            "content/collections/articles/discard-me.md",
+            &format!(
+                r#"---
+id: {discard_id}
+blueprint: collections/articles/article
+slug: discard-me
+status: in_review
+title: Discard Me Draft
+---
+
+Brand new draft to discard.
+"#
+            ),
+        );
+        state.content_store.reload_full().await.unwrap();
+
+        let primary_rev = create!(EditorialReview {
+            entry_id: discard_id,
+            collection: "articles",
+            site: "default",
+            status: "in_review",
+            notes: Some("Primary AI draft review".to_owned()),
+        })
+        .await?;
+        let sibling_rev = create!(EditorialReview {
+            entry_id: discard_id,
+            collection: "articles",
+            site: "default",
+            status: "in_review",
+            notes: Some("Sibling open review".to_owned()),
+        })
+        .await?;
+        let discard_seo = create!(AiProposal {
+            kind: "seo_metadata",
+            status: "pending",
+            target_key: discard_id,
+            collection: Some("articles".to_owned()),
+            site: Some("default".to_owned()),
+            payload_json: json!({ "seoTitle": "Discard SEO" }).to_string(),
+            requested_by_user_id: Some(admin.id),
+            decided_by_user_id: None::<i64>,
+            decided_at: None::<laravel::time::Timestamp>,
+        })
+        .await?;
+
+        let reject_resp = app
+            .post(format!("/cp/ai/reviews/{}/reject", primary_rev.id))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "reason": "Not needed" }))
+            .await;
+        reject_resp.assert_ok();
+        assert_eq!(reject_resp.json()["action"], "discarded");
+
+        let refreshed_sibling = EditorialReview::find_or_fail(sibling_rev.id).await?;
+        assert_ne!(
+            refreshed_sibling.status, "in_review",
+            "sibling open review must be cancelled when draft is discarded"
+        );
+        let refreshed_discard_seo = AiProposal::find_or_fail(discard_seo.id).await?;
+        assert_eq!(
+            refreshed_discard_seo.status, "rejected",
+            "pending seo_metadata proposal must be rejected when draft is discarded"
+        );
+
+        // 5. `entries::bulk` delete also rejects pending `seo_metadata` proposals.
+        let bulk_id = "01JW2BULKDELENTRY000000001";
+        write_file(
+            root,
+            "content/collections/articles/bulk-delete-me.md",
+            &format!(
+                r#"---
+id: {bulk_id}
+blueprint: collections/articles/article
+slug: bulk-delete-me
+status: draft
+title: Bulk Delete Target
+---
+
+To be bulk deleted.
+"#
+            ),
+        );
+        state.content_store.reload_full().await.unwrap();
+        let bulk_seo = create!(AiProposal {
+            kind: "seo_metadata",
+            status: "pending",
+            target_key: bulk_id,
+            collection: Some("articles".to_owned()),
+            site: Some("default".to_owned()),
+            payload_json: json!({ "seoTitle": "Bulk Delete SEO" }).to_string(),
+            requested_by_user_id: Some(admin.id),
+            decided_by_user_id: None::<i64>,
+            decided_at: None::<laravel::time::Timestamp>,
+        })
+        .await?;
+
+        let bulk_del = app
+            .post("/cp/collections/articles/bulk")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({
+                "action": "delete",
+                "ids": [bulk_id],
+                "force": true
+            }))
+            .await;
+        bulk_del.assert_ok();
+        let refreshed_bulk_seo = AiProposal::find_or_fail(bulk_seo.id).await?;
+        assert_eq!(
+            refreshed_bulk_seo.status, "rejected",
+            "bulk deleting an entry must reject its pending seo_metadata proposals"
+        );
+
+        Ok(())
+    })
+    .await
+}

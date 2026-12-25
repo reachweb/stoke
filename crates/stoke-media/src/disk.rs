@@ -2492,4 +2492,146 @@ sections:
             MediaError::DisallowedMimeType { ref mime } if mime == "video/webm"
         ));
     }
+
+    #[tokio::test]
+    async fn webm_ebml_sniffer_fails_closed_against_void_padding_complex_tracks_and_truncated_weba()
+    {
+        fn encode_ebml_vint_size(val: usize) -> Vec<u8> {
+            if val < 127 {
+                vec![0x80 | (val as u8)]
+            } else if val < 16_383 {
+                vec![0x40 | ((val >> 8) as u8), (val & 0xFF) as u8]
+            } else {
+                vec![
+                    0x20 | ((val >> 16) as u8),
+                    ((val >> 8) & 0xFF) as u8,
+                    (val & 0xFF) as u8,
+                ]
+            }
+        }
+
+        fn make_track_entry(track_type: u8, codec_id: &[u8]) -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(&[0x83, 0x81, track_type]);
+            body.push(0x86);
+            body.extend_from_slice(&encode_ebml_vint_size(codec_id.len()));
+            body.extend_from_slice(codec_id);
+            let mut entry = vec![0xAE];
+            entry.extend_from_slice(&encode_ebml_vint_size(body.len()));
+            entry.extend_from_slice(&body);
+            entry
+        }
+
+        let ebml_and_segment = |segment_body: &[u8]| -> Vec<u8> {
+            let mut out = Vec::new();
+            // EBML Header (`DocType = "webm"`)
+            out.extend_from_slice(b"\x1A\x45\xDF\xA3\x87\x42\x82\x84webm");
+            // Unknown-size Segment (`0x18538067`)
+            out.extend_from_slice(&[
+                0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            ]);
+            out.extend_from_slice(segment_body);
+            out
+        };
+
+        // (a) Audio track + 63 `Void` (`0xEC`) elements + trailing video track exceeds
+        // `MAX_TRACK_ENTRIES` (64), so `Tracks` is incomplete and MUST fail closed to `"video/webm"`.
+        let mut padded_tracks_body = Vec::new();
+        padded_tracks_body.extend_from_slice(&make_track_entry(2, b"A_OPUS"));
+        for _ in 0..63 {
+            // Void (0xEC), size 0 (0x80)
+            padded_tracks_body.extend_from_slice(&[0xEC, 0x80]);
+        }
+        padded_tracks_body.extend_from_slice(&make_track_entry(1, b"V_VP9"));
+        let mut seg_a = vec![0x16, 0x54, 0xAE, 0x6B];
+        seg_a.extend_from_slice(&encode_ebml_vint_size(padded_tracks_body.len()));
+        seg_a.extend_from_slice(&padded_tracks_body);
+        let padded_video_webm = ebml_and_segment(&seg_a);
+
+        assert_eq!(
+            sniff_mime_type(&padded_video_webm, "padded.webm").unwrap(),
+            "video/webm"
+        );
+        assert!(matches!(
+            sniff_mime_type(&padded_video_webm, "padded.weba"),
+            Err(MediaError::MimeMismatch { ref detected, .. }) if detected == "video/webm"
+        ));
+
+        // (b) Matroska `TrackType = 3` (`Complex`, muxed audio+video) MUST sniff as `"video/webm"`.
+        let complex_webm = make_webm_with_tracks(&[(3, b"A_OPUS")]);
+        assert_eq!(
+            sniff_mime_type(&complex_webm, "complex.webm").unwrap(),
+            "video/webm"
+        );
+        assert!(matches!(
+            sniff_mime_type(&complex_webm, "complex.weba"),
+            Err(MediaError::MimeMismatch { ref detected, .. }) if detected == "video/webm"
+        ));
+
+        // (c) `.weba` with 64 KiB `Void` padding before `Tracks` exceeds `MAX_SCAN_BYTES` (64 KiB),
+        // so it MUST sniff as `"video/webm"` and fail `.weba` upload under an `audio/*` allowlist.
+        let mut seg_c = Vec::new();
+        seg_c.push(0xEC); // Void
+        let void_len = 64 * 1024;
+        seg_c.extend_from_slice(&encode_ebml_vint_size(void_len));
+        seg_c.resize(seg_c.len() + void_len, 0u8);
+        let audio_track = make_track_entry(2, b"A_OPUS");
+        seg_c.extend_from_slice(&[0x16, 0x54, 0xAE, 0x6B]);
+        seg_c.extend_from_slice(&encode_ebml_vint_size(audio_track.len()));
+        seg_c.extend_from_slice(&audio_track);
+        let huge_void_weba = ebml_and_segment(&seg_c);
+
+        assert_eq!(
+            sniff_mime_type(&huge_void_weba, "padded.webm").unwrap(),
+            "video/webm"
+        );
+        assert!(matches!(
+            sniff_mime_type(&huge_void_weba, "padded.weba"),
+            Err(MediaError::MimeMismatch { ref detected, .. }) if detected == "video/webm"
+        ));
+
+        let dir = TempDir::new().unwrap();
+        let audio_svc = MediaService::new(
+            "public",
+            Arc::new(LocalMediaDisk::new(dir.path())),
+            MediaConfig {
+                allowed_mime_types: vec!["audio/*".to_owned()],
+                ..Default::default()
+            },
+        );
+        let upload_err = audio_svc
+            .upload("audio/sneaky.weba", huge_void_weba, Some("audio/webm"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(upload_err, MediaError::MimeMismatch { ref detected, .. } if detected == "video/webm"),
+            "expected MimeMismatch rejecting 64 KiB Void-padded .weba, got {upload_err:?}"
+        );
+
+        // (d) Genuine audio-only MediaRecorder `.webm` (both definite-size `Tracks` + `Cluster`
+        // and unknown-size `Tracks` cleanly terminated by `Cluster`) still sniffs as `"audio/webm"`.
+        let mut media_recorder_webm = make_webm_with_tracks(&[(2, b"A_OPUS")]);
+        // Append Cluster (`0x1F43B675`) with unknown size + dummy frame bytes.
+        media_recorder_webm.extend_from_slice(&[
+            0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xE7, 0x81,
+            0x00,
+        ]);
+        assert_eq!(
+            sniff_mime_type(&media_recorder_webm, "recording.webm").unwrap(),
+            "audio/webm"
+        );
+
+        let mut seg_unknown_tracks = vec![
+            0x16, 0x54, 0xAE, 0x6B, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ];
+        seg_unknown_tracks.extend_from_slice(&make_track_entry(2, b"A_OPUS"));
+        seg_unknown_tracks.extend_from_slice(&[
+            0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ]);
+        let unknown_tracks_terminated = ebml_and_segment(&seg_unknown_tracks);
+        assert_eq!(
+            sniff_mime_type(&unknown_tracks_terminated, "streamed.webm").unwrap(),
+            "audio/webm"
+        );
+    }
 }

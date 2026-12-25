@@ -45,7 +45,7 @@ Never commit `.env` or bake secrets into container images. Outside `APP_ENV=loca
 
 > **Upgrade notes (`laravel-rust v0.1.5` -> `v0.5.0`):**
 > - Run `stoke migrate --force` on deploy to apply `2026_12_20_000011_add_jobs_queue_id_index` (`jobs(queue, id)`), `2026_12_20_000012_create_webhook_deliveries` (`webhook_deliveries`), and the three `v0.5.0` AI operational migrations: `2026_12_22_000013_create_agent_conversations_tables` (`agent_conversations` and `agent_conversation_messages`), `2026_12_22_000014_create_entry_embeddings` (`entry_embeddings` — uses the optional `pgvector` extension on PostgreSQL when installed, with automatic binary `embedding_blob` cosine similarity fallback on vanilla PostgreSQL and SQLite), and `2026_12_25_000015_create_ai_proposals` (`ai_proposals`).
-> - Outgoing webhooks run on the `webhooks` queue (`DeliverWebhookJob` / `DeliverDeployWebhookJob`), while durable workflows run on `default`. Update workers to `stoke queue:work --queue=default,workflows,webhooks` so webhooks drain alongside workflows and any in-flight `v0.2.0` `workflows`-queue jobs finish. In `v0.5.0`, `unique_for` deploy-hook absorption returns `Ok(None)` and suppresses phantom `WebhookDispatched` events.
+> - Outgoing webhooks run on the `webhooks` queue (`DeliverWebhookJob` / `DeliverDeployWebhookJob`), background AI jobs (such as `ReindexEntryEmbeddingJob` and `ReconcileSemanticEmbeddingsJob`) run on the `ai` queue, and durable workflows run on `default`. Update workers to `stoke queue:work --queue=default,workflows,webhooks,ai` so webhooks, AI jobs, and workflows all drain alongside any in-flight `v0.2.0` `workflows`-queue jobs. In `v0.5.0`, `unique_for` deploy-hook absorption returns `Ok(None)` and suppresses phantom `WebhookDispatched` events.
 > - `ReverbHardeningMiddleware` ignores Reverb's `*` default on `REVERB_APP_ALLOWED_ORIGINS` and validates browser upgrade `Origin` against `sites[].url`, `APP_URL`, `STOKE_REVERB_ALLOWED_ORIGINS`, and non-wildcard `REVERB_APP_ALLOWED_ORIGINS`. Make sure Reverb containers/units can read `config/stoke.yaml` and the shared cache store (`storage/stoke.sqlite`, Postgres, or Redis).
 > - Behind Caddy or Nginx, set `STOKE_TRUSTED_PROXIES=127.0.0.1` (or your proxy CIDR) so per-IP rate limits (`cp:login`, Reverb upgrades — both bucketed by IPv6 `/64` in `v0.5.0`) and `Redirect::back()` HTTPS checks see the real client IP and scheme.
 > - `laravel-rust v0.5.0` enables `laravel::lang` (`APP_LOCALE` / `APP_FALLBACK_LOCALE`, `stoke lang:publish <locale>`, multi-site `__(...)` / `trans_choice(...)`) and compiles the `ai` feature lazily (zero AI keys required at boot).
@@ -169,10 +169,10 @@ PrivateTmp=true
 WantedBy=multi-user.target
 ```
 
-For scheduled publishing, editorial workflows, or outgoing webhooks, run a worker unit alongside `stoke.service`:
+For scheduled publishing, editorial workflows, outgoing webhooks, or background AI indexing, run a worker unit alongside `stoke.service`:
 
 ```ini
-ExecStart=/srv/stoke/bin/stoke queue:work --queue=default,workflows,webhooks
+ExecStart=/srv/stoke/bin/stoke queue:work --queue=default,workflows,webhooks,ai
 ```
 
 To run the daily `maintenance:prune` schedule (pruning expired `draft_autosaves`, old `webhook_deliveries`, and aged `audit_logs` per `STOKE_PRUNE_*_DAYS`), either run `stoke schedule:work` as a sidecar unit or invoke `stoke schedule:run` every minute via cron or a systemd timer:
@@ -403,5 +403,5 @@ What `stoke build --static` does:
 
 Point `config/webhooks.yaml` (`entry.published`, `entry.updated`, `entry.deleted`) from a private CP instance at your CI deploy hook (Cloudflare Pages Deploy Hook, Netlify Build Hook, or GitHub Actions `repository_dispatch`) so publishes run `stoke validate --strict && stoke build --static --clean --out dist --base-url https://example.com`.
 
-- Run a queue worker polling `default`, `workflows`, and `webhooks` (`stoke queue:work --queue=default,workflows,webhooks` or `docker compose --profile worker up -d`) so `DeliverWebhookJob` and `DeliverDeployWebhookJob` drain and log delivery history to `webhook_deliveries`.
+- Run a queue worker polling `default`, `workflows`, `webhooks`, and `ai` (`stoke queue:work --queue=default,workflows,webhooks,ai` or `docker compose --profile worker up -d`) so `DeliverWebhookJob`, `DeliverDeployWebhookJob`, and background AI jobs drain and log delivery history to `webhook_deliveries`.
 - Set `coalesce_seconds` (e.g. `30`–`300`) on deploy hooks in `config/webhooks.yaml` to batch rapid multi-entry editorial or MCP edits into one deploy trigger, scheduling a follow-up rebuild if another edit arrives mid-delivery.

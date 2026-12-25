@@ -8,6 +8,7 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
+use futures_util::stream::{self, StreamExt as _};
 use laravel::auth::Authenticated;
 use laravel::container::Inject;
 use laravel::db;
@@ -66,27 +67,25 @@ struct ApproveAllProposalsPayload {
     overrides: HashMap<String, String>,
 }
 
-/// Returns `true` if `user` can view entries in `collection` (mirrors Studio Rail / Collections).
+/// Returns `true` if `user` can view entry content in `collection` (mirrors `entries.rs` and
+/// `EditorSession::can_view_collection`; schema/collection admin permissions do not grant
+/// entry-content read access).
 pub(crate) fn user_can_view_collection(user: &User, roles: &[Role], collection: &str) -> bool {
     if user.is_super_admin {
         return true;
     }
-    roles_allow_any(
-        user,
-        roles,
-        &["collections.manage", "blueprints.manage", "settings.manage"],
-        None,
-    ) || roles_allow_any(
-        user,
-        roles,
-        &[
-            "entries.view",
-            "entries.edit",
-            "entries.publish",
-            "entries.create",
-        ],
-        Some(collection),
-    )
+    roles_allow_permission(user, roles, "settings.manage", None)
+        || roles_allow_any(
+            user,
+            roles,
+            &[
+                "entries.view",
+                "entries.edit",
+                "entries.publish",
+                "entries.create",
+            ],
+            Some(collection),
+        )
 }
 
 pub(crate) fn user_can_view_assets(user: &User, roles: &[Role]) -> bool {
@@ -432,10 +431,13 @@ pub(crate) async fn load_pending_ai_proposals(
             .await
             .unwrap_or_default();
 
-        // Filter to valid, existing assets first so backlinks are computed in a single graph pass.
+        // Filter to valid, existing assets and fetch sidecar metadata concurrently (bounded) so
+        // backlinks are computed in a single graph pass without sequential storage round-trips.
         struct PreparedAltRow {
+            idx: usize,
             row: AiProposal,
             norm_path: String,
+            meta: Option<stoke_media::AssetMeta>,
             proposed_alt: String,
             proposed_caption: Option<String>,
             model: Option<String>,
@@ -443,56 +445,64 @@ pub(crate) async fn load_pending_ai_proposals(
             created_relative: String,
         }
 
-        let mut prepared = Vec::with_capacity(alt_rows.len());
-        for row in alt_rows {
-            let Ok(norm_path) = normalize_asset_rel_path(&row.target_key) else {
-                continue;
-            };
-            if !state
-                .media_service
-                .disk()
-                .exists(&norm_path)
-                .await
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            let payload: Value =
-                serde_json::from_str(&row.payload_json).unwrap_or_else(|_| json!({}));
-            let proposed_alt = payload
-                .get("alt")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .trim()
-                .to_owned();
-            if proposed_alt.is_empty() {
-                continue;
-            }
-            let proposed_caption = payload
-                .get("caption")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let model = payload
-                .get("model")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_owned);
-            let total_tokens = payload.get("totalTokens").and_then(Value::as_u64);
-            let created_dt = jiff_to_chrono(row.created_at).unwrap_or(now);
-            let created_relative = format_relative_time(created_dt, now);
+        let media_service = &state.media_service;
+        let mut prepared: Vec<PreparedAltRow> = stream::iter(alt_rows.into_iter().enumerate())
+            .map(|(idx, row)| async move {
+                let Ok(norm_path) = normalize_asset_rel_path(&row.target_key) else {
+                    return None;
+                };
+                let payload: Value =
+                    serde_json::from_str(&row.payload_json).unwrap_or_else(|_| json!({}));
+                let proposed_alt = payload
+                    .get("alt")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
+                if proposed_alt.is_empty() {
+                    return None;
+                }
+                if !media_service
+                    .disk()
+                    .exists(&norm_path)
+                    .await
+                    .unwrap_or(false)
+                {
+                    return None;
+                }
+                let meta = media_service.get_meta(&norm_path).await.ok().flatten();
+                let proposed_caption = payload
+                    .get("caption")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let model = payload
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned);
+                let total_tokens = payload.get("totalTokens").and_then(Value::as_u64);
+                let created_dt = jiff_to_chrono(row.created_at).unwrap_or(now);
+                let created_relative = format_relative_time(created_dt, now);
 
-            prepared.push(PreparedAltRow {
-                row,
-                norm_path,
-                proposed_alt,
-                proposed_caption,
-                model,
-                total_tokens,
-                created_relative,
-            });
-        }
+                Some(PreparedAltRow {
+                    idx,
+                    row,
+                    norm_path,
+                    meta,
+                    proposed_alt,
+                    proposed_caption,
+                    model,
+                    total_tokens,
+                    created_relative,
+                })
+            })
+            .buffer_unordered(8)
+            .filter_map(|item| async move { item })
+            .collect()
+            .await;
+        prepared.sort_by_key(|p| p.idx);
 
         let target_paths: Vec<String> = prepared.iter().map(|p| p.norm_path.clone()).collect();
         let backlink_counts = compute_asset_backlink_counts_for_paths(
@@ -508,12 +518,7 @@ pub(crate) async fn load_pending_ai_proposals(
                 .next()
                 .unwrap_or(&item.norm_path)
                 .to_owned();
-            let meta = state
-                .media_service
-                .get_meta(&item.norm_path)
-                .await
-                .ok()
-                .flatten();
+            let meta = item.meta;
             let mime = meta
                 .as_ref()
                 .map(|m| m.mime.as_str())
@@ -1053,14 +1058,50 @@ pub async fn approve_proposal(
                         }),
                     ));
                 }
-                Err(err) => {
+                Err(StoreError::ValidationFailed { diagnostics }) => {
                     rollback_claimed_proposal(proposal_id).await;
+                    let safe_details: Vec<Value> = diagnostics
+                        .iter()
+                        .map(|d| {
+                            json!({
+                                "field": d.field_path,
+                                "rule": d.rule,
+                                "message": d.message,
+                            })
+                        })
+                        .collect();
+                    let summary = diagnostics
+                        .first()
+                        .map(|d| match d.field_path.as_deref() {
+                            Some(path) if !path.is_empty() => format!("{path}: {}", d.message),
+                            _ => d.message.clone(),
+                        })
+                        .unwrap_or_else(|| "Entry failed blueprint validation.".to_owned());
                     return Ok(json_no_store_strict(
                         StatusCode::UNPROCESSABLE_ENTITY,
                         json!({
                             "ok": false,
+                            "error": "seo_validation_failed",
+                            "message": format!("SEO update failed blueprint validation: {summary}"),
+                            "diagnostics": safe_details,
+                        }),
+                    ));
+                }
+                Err(err) => {
+                    rollback_claimed_proposal(proposal_id).await;
+                    tracing::error!(
+                        target: "stoke::ai_proposals",
+                        proposal_id,
+                        entry_id = %existing.id,
+                        error = %err,
+                        "failed to apply approved AI SEO proposal"
+                    );
+                    return Ok(json_no_store_strict(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({
+                            "ok": false,
                             "error": "seo_update_failed",
-                            "message": format!("Failed to apply SEO update: {err}"),
+                            "message": "Failed to apply SEO update.",
                         }),
                     ));
                 }

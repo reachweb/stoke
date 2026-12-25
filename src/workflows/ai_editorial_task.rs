@@ -345,10 +345,12 @@ impl AiEditorialTaskWorkflow {
         state: Inject<AppState>,
     ) -> laravel::Result<AiEditorialTaskOutcome> {
         if !is_valid_ai_task_id(&self.task_id) {
-            return Err(fatal(laravel::Error::msg(format!(
-                "invalid AI editorial task ID '{}'",
-                self.task_id
-            ))));
+            return Err(fatal(laravel::Error::msg(
+                crate::services::ai_audit::sanitize_error(&format!(
+                    "invalid AI editorial task ID '{}'",
+                    self.task_id
+                )),
+            )));
         }
 
         run.set_attribute("task_id", &self.task_id);
@@ -361,7 +363,9 @@ impl AiEditorialTaskWorkflow {
 
         let first_turn = run_agent_turn(run, "agent_run_0", async {
             let LiveAgentReady::Ready(agent) =
-                build_live_editorial_agent(&state, self.user_id, &self.active_site, true).await?
+                build_live_editorial_agent(&state, self.user_id, &self.active_site, true)
+                    .await
+                    .map_err(map_agent_step_error)?
             else {
                 return Ok(None);
             };
@@ -392,7 +396,7 @@ impl AiEditorialTaskWorkflow {
             }
             Err(err) => {
                 finish_task_attributes(run, "failed");
-                return Err(err);
+                return Err(map_agent_step_error(err));
             }
         };
         total_usage = total_usage.merge(&current.usage);
@@ -421,14 +425,15 @@ impl AiEditorialTaskWorkflow {
                         approval_rounds,
                         &current.pending_approvals,
                     )
-                    .await?;
+                    .await
+                    .map_err(map_agent_step_error)?;
                     Ok(current.pending_approvals.clone())
                 })
                 .tries(2)
                 .await;
             if let Err(err) = pause_res {
                 finish_task_attributes(run, "failed");
-                return Err(err);
+                return Err(map_agent_step_error(err));
             }
 
             let token = ai_editorial_task_round_token(&self.task_id, approval_rounds);
@@ -437,7 +442,7 @@ impl AiEditorialTaskWorkflow {
                     Ok(decisions) => decisions,
                     Err(err) => {
                         finish_task_attributes(run, "failed");
-                        return Err(err);
+                        return Err(map_agent_step_error(err));
                     }
                 };
 
@@ -465,7 +470,8 @@ impl AiEditorialTaskWorkflow {
                         &self.active_site,
                         check_budget,
                     )
-                    .await?
+                    .await
+                    .map_err(map_agent_step_error)?
                     else {
                         return Ok(None);
                     };
@@ -500,7 +506,7 @@ impl AiEditorialTaskWorkflow {
                 }
                 Err(err) => {
                     finish_task_attributes(run, "failed");
-                    return Err(err);
+                    return Err(map_agent_step_error(err));
                 }
             };
 
@@ -736,10 +742,18 @@ async fn build_live_editorial_agent(
 ) -> laravel::Result<LiveAgentReady> {
     let session = load_live_editor_session(state, user_id, active_site).await?;
 
-    let app_cfg = laravel::config();
-    let ai_cfg = app_cfg.section::<Ai>();
     let live_config = state.content_store.config();
-    ensure_ai_capability(&live_config, ai_cfg, AiCapability::Text)
+    let app_cfg = laravel::config();
+    let effective_ai = crate::compat::ai::build_ai_config_for_workspace(
+        app_cfg.section::<Ai>(),
+        &live_config,
+    )
+    .map_err(|err| {
+        fatal(laravel::Error::msg(
+            crate::services::ai_audit::sanitize_error(&err),
+        ))
+    })?;
+    ensure_ai_capability(&live_config, &effective_ai, AiCapability::Text)
         .map_err(|err| fatal(err.into_laravel_error()))?;
     if check_budget {
         match ensure_daily_budget_available(&live_config.ai).await {

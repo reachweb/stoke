@@ -158,7 +158,7 @@ ai:
 | `stoke ai:status [--json]` | Show secret-free AI SDK provider readiness, enabled capabilities, daily token budget usage, and stored `agent_conversations` counts. |
 | `stoke ai:translate <collection> [entry_id] --to <site> [--missing] [--overwrite] [--dry-run] [--path <dir>] [--json]` | Translate `localizable: true` Blueprint fields and body into a target site as Draft / InReview with Blueprint validation and 1 self-healing retry (isolated lock). |
 | `stoke ai:alt-text [--folder <dir>] [--missing] [--apply] [--concurrency <n>] [--path <dir>] [--json]` | Generate accessible alt text and captions for raster assets (dry-run by default; pass `--apply` to write `.meta/*.yaml` sidecars; isolated lock). |
-| `stoke maintenance:prune [--autosaves-days <n>] [--webhooks-days <n>] [--audit-days <n>] [--chunk-size <n>] [--dry-run] [--json]` | Prune aged `draft_autosaves`, `webhook_deliveries`, and `audit_logs` via keyset `chunk_by_id` (scheduled daily via `with_schedule`; isolated lock). |
+| `stoke maintenance:prune [--autosaves-days <n>] [--webhooks-days <n>] [--audit-days <n>] [--ai-conversations-days <n>] [--chunk-size <n>] [--dry-run] [--json]` | Prune aged `draft_autosaves`, `webhook_deliveries`, `audit_logs`, and `agent_conversations` via keyset `chunk_by_id` (scheduled daily via `with_schedule`; isolated lock). |
 | `stoke skills:sync [--check] [--no-overwrite] [--force] [--path <dir>]` | Refresh the 6 Stoke-managed `.agents/skills/stoke-*/SKILL.md` files from the binary after upgrades. |
 
 ## Embedded MCP Server (Tools, Resources & Security)

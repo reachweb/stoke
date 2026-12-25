@@ -1756,4 +1756,289 @@ describe('Entries/Edit.tsx Wave 6 AI surfaces', () => {
         );
         expect(screen.queryByTestId('ai-studio-drawer')).not.toBeInTheDocument();
     });
+
+    it('surfaces stopped_by middleware and mid-loop max_steps/stop_condition halts even when preamble text was emitted', async () => {
+        for (const scenario of [
+            {
+                stoppedBy: 'middleware',
+                finishReason: 'stop',
+                preamble: 'Checking existing entries first.',
+                expectedMessage: 'AI Studio paused because the daily token budget was reached.',
+            },
+            {
+                stoppedBy: 'max_steps',
+                finishReason: 'tool_calls',
+                preamble: 'Inspecting the article blueprint before writing.',
+                expectedMessage: 'AI Studio paused because the maximum step limit was reached.',
+            },
+            {
+                stoppedBy: 'stop_condition',
+                finishReason: 'continue',
+                preamble: 'Continuing editorial review.',
+                expectedMessage:
+                    'AI Studio paused because the run step limit or token budget was reached.',
+            },
+        ]) {
+            vi.clearAllMocks();
+            const fetchMock = vi.fn(async (url: string) => {
+                if (url.includes('/conversations?')) {
+                    return new Response(JSON.stringify({ conversations: [] }), {
+                        status: 200,
+                        headers: { 'Content-Type': 'application/json' },
+                    });
+                }
+                if (url.includes('/api/ai/chat')) {
+                    return makeSseResponse([
+                        `event: tool_approval_request\ndata: ${JSON.stringify({
+                            type: 'tool_approval_request',
+                            pending_approvals: [
+                                {
+                                    id: 'call_halt_preamble',
+                                    tool: 'upsert_entry_draft',
+                                    arguments: { title: 'Draft' },
+                                },
+                            ],
+                        })}\n\n`,
+                        `event: finished\ndata: ${JSON.stringify({
+                            type: 'finished',
+                            conversation_id: 'conv_halt_preamble',
+                            output: '',
+                        })}\n\n`,
+                    ]);
+                }
+                if (url.includes('/conversations/conv_halt_preamble/approvals')) {
+                    return makeSseResponse([
+                        `event: text_delta\ndata: ${JSON.stringify({
+                            type: 'text_delta',
+                            delta: scenario.preamble,
+                        })}\n\n`,
+                        `event: finished\ndata: ${JSON.stringify({
+                            type: 'finished',
+                            conversation_id: 'conv_halt_preamble',
+                            stopped_by: scenario.stoppedBy,
+                            finish_reason: scenario.finishReason,
+                            output: scenario.preamble,
+                        })}\n\n`,
+                    ]);
+                }
+                return new Response(JSON.stringify({ ok: true }), { status: 200 });
+            });
+            vi.stubGlobal('fetch', fetchMock);
+
+            const { unmount } = render(
+                <AiStudioDrawerBody
+                    cpPrefix="/cp"
+                    site="default"
+                    modelTier="balanced"
+                    draftOnlyPolicy
+                    onClose={vi.fn()}
+                />,
+            );
+
+            fireEvent.change(screen.getByTestId('ai-studio-composer-input'), {
+                target: { value: 'Update entry' },
+            });
+            fireEvent.click(screen.getByTestId('ai-studio-send-btn'));
+            fireEvent.click(await screen.findByTestId('ai-approval-approve-call_halt_preamble'));
+
+            expect(await screen.findByRole('alert')).toHaveTextContent(scenario.expectedMessage);
+            expect(screen.getByText(scenario.preamble)).toBeInTheDocument();
+            expect(mocks.toastError).toHaveBeenCalledWith(scenario.expectedMessage);
+            expect(mocks.toastSuccess).not.toHaveBeenCalledWith(
+                'Approved and applied tool action.',
+            );
+            unmount();
+        }
+    });
+
+    it('resets form values and slideout stack when navigating between create pages across collections', async () => {
+        setupSharedProps(makeEnabledAiConfig());
+        const fetchMock = vi.fn(async (url: string) => {
+            if (url.includes('/api/ai/conversations?')) {
+                return new Response(JSON.stringify({ conversations: [] }), {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                });
+            }
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        });
+        vi.stubGlobal('fetch', fetchMock);
+
+        const base = makeEntryPayload();
+        const articlesCreatePayload: EntryEditorPayload = {
+            ...base,
+            mode: 'create',
+            entry: {
+                ...base.entry,
+                id: null,
+                etag: null,
+                collection: 'articles',
+                blueprint: 'article',
+                slug: '',
+                uri: null,
+                sourcePath: '',
+                data: {
+                    title: '',
+                    summary: '',
+                    seo_title: '',
+                    seo_description: '',
+                    tags: [],
+                },
+                bodyMarkdown: '',
+            },
+            submitUrl: '/cp/collections/articles',
+            deleteUrl: null,
+            revisionCount: 0,
+        };
+
+        const pagesCreatePayload: EntryEditorPayload = {
+            ...articlesCreatePayload,
+            collection: {
+                ...articlesCreatePayload.collection,
+                handle: 'pages',
+                title: 'Pages',
+                singularTitle: 'Page',
+                route: '/{slug}',
+                contentDir: 'content/collections/pages/',
+                createUrl: '/cp/collections/pages/create',
+                indexUrl: '/cp/collections/pages',
+                bulkUrl: '/cp/collections/pages/bulk',
+                blueprints: [{ key: 'page', handle: 'page', title: 'Page' }],
+            },
+            blueprint: {
+                ...articlesCreatePayload.blueprint,
+                key: 'collections/pages/page',
+                handle: 'page',
+                namespace: 'collections/pages',
+                title: 'Page',
+            },
+            entry: {
+                ...articlesCreatePayload.entry,
+                id: null,
+                etag: null,
+                collection: 'pages',
+                blueprint: 'page',
+            },
+            submitUrl: '/cp/collections/pages',
+        };
+
+        const { rerender } = renderWithTooltip(<EntriesEditPage {...articlesCreatePayload} />);
+
+        const titleInput = screen.getByLabelText('Title');
+        fireEvent.change(titleInput, { target: { value: 'Unsaved Article Draft' } });
+        expect(titleInput).toHaveValue('Unsaved Article Draft');
+
+        fireEvent.keyDown(window, { key: 'j', metaKey: true });
+        expect(await screen.findByTestId('ai-studio-drawer')).toBeInTheDocument();
+
+        rerender(
+            <TooltipProvider>
+                <EntriesEditPage {...pagesCreatePayload} />
+            </TooltipProvider>,
+        );
+
+        expect(screen.queryByTestId('ai-studio-drawer')).not.toBeInTheDocument();
+        const nextTitleInput = screen.getByLabelText('Title');
+        expect(nextTitleInput).toHaveValue('');
+        expect(nextTitleInput).toHaveAttribute('placeholder', 'Untitled page…');
+    });
+
+    it('populates nested seo.title and seo.description group fields via Fill SEO metadata without altering top-level title', async () => {
+        setupSharedProps(makeEnabledAiConfig());
+        const base = makeEntryPayload();
+        const nestedSeoPayload: EntryEditorPayload = {
+            ...base,
+            blueprint: {
+                ...base.blueprint,
+                sections: [
+                    base.blueprint.sections[0],
+                    {
+                        key: 'seo',
+                        display: 'SEO',
+                        placement: 'main',
+                        fields: [
+                            {
+                                handle: 'seo',
+                                display: 'SEO',
+                                type: 'group',
+                                fields: [
+                                    { handle: 'title', display: 'Meta title', type: 'text' },
+                                    {
+                                        handle: 'description',
+                                        display: 'Meta description',
+                                        type: 'textarea',
+                                    },
+                                ],
+                            },
+                        ],
+                    },
+                ],
+            },
+            jsonSchema: {
+                $schema: 'https://json-schema.org/draft/2020-12/schema',
+                type: 'object',
+                required: ['title'],
+                properties: {
+                    title: { type: 'string', minLength: 1 },
+                    summary: { type: ['string', 'null'] },
+                    tags: { type: 'array', items: { type: 'string' } },
+                    seo: {
+                        type: 'object',
+                        properties: {
+                            title: { type: ['string', 'null'] },
+                            description: { type: ['string', 'null'] },
+                        },
+                    },
+                },
+            },
+            entry: {
+                ...base.entry,
+                data: {
+                    title: 'Quiet tools for editorial work',
+                    summary: 'Notes on calm interfaces.',
+                    tags: ['design'],
+                    seo: {
+                        title: '',
+                        description: '',
+                    },
+                },
+            },
+        };
+
+        const fetchMock = vi.fn(async (url: string) => {
+            if (url.includes('/api/ai/entries/articles/01JARTICLE0000000000000001/seo')) {
+                return new Response(
+                    JSON.stringify({
+                        ok: true,
+                        meta: {
+                            seo_title: 'Nested SEO Title — Fieldnotes',
+                            seo_description: 'Nested SEO description copy.',
+                            excerpt: '',
+                            suggested_keywords: ['editorial'],
+                        },
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        });
+        vi.stubGlobal('fetch', fetchMock);
+
+        renderWithTooltip(<EntriesEditPage {...nestedSeoPayload} />);
+
+        fireEvent.click(screen.getByRole('tab', { name: /^SEO/ }));
+        fireEvent.click(screen.getByTestId('ai-fill-seo-btn'));
+
+        await waitFor(() => {
+            expect(screen.getByDisplayValue('Nested SEO Title — Fieldnotes')).toBeInTheDocument();
+            expect(screen.getByDisplayValue('Nested SEO description copy.')).toBeInTheDocument();
+        });
+        expect(mocks.toastSuccess).toHaveBeenCalledWith(
+            'Filled SEO metadata. Review and save when ready.',
+        );
+
+        // Verify top-level entry title was not overwritten by nested seo.title fill
+        fireEvent.click(screen.getByRole('tab', { name: /^Content/ }));
+        expect(screen.getByLabelText('Title')).toHaveValue('Quiet tools for editorial work');
+    });
 });

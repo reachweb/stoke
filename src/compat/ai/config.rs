@@ -337,6 +337,57 @@ pub fn build_ai_config_for_workspace(
     Ok(ai)
 }
 
+/// Resolves the live [`Ai`] provider configuration for `stoke_config` against `base` (using the
+/// clean [`AiEnvBaseline`] when available inside [`Context::current()`]), mapping any invalid
+/// workspace provider configuration to a fail-closed `503 ai_not_configured` [`AiUnavailable`].
+pub fn resolve_live_ai_config(
+    base: &Ai,
+    stoke_config: &StokeConfig,
+) -> Result<Ai, AiUnavailable> {
+    build_ai_config_for_workspace(base, stoke_config).map_err(|message| {
+        let provider = stoke_config
+            .ai
+            .provider
+            .as_deref()
+            .unwrap_or(base.default.as_str())
+            .to_owned();
+        AiUnavailable::NotConfigured {
+            capability: AiCapability::Text,
+            provider,
+            message,
+        }
+    })
+}
+
+/// Sanitizes any unregistered default provider names on `ai` back to `laravel-rust`'s built-in
+/// defaults so `laravel::ai::provider::registry` never crashes boot when AI is disabled or
+/// during keyless/diagnostic CLI invocations (`stoke --help`, `stoke init`, `stoke ai:status`).
+///
+/// The original unsanitized env defaults remain preserved on [`AiEnvBaseline`] so call-time
+/// resolution via [`resolve_live_ai_config`] still fails closed if AI is later enabled without
+/// selecting a valid provider.
+pub(crate) fn sanitize_unregistered_ai_defaults(ai: &mut Ai) {
+    let defaults = Ai::from_env(&Env::default());
+    if !ai.providers.contains_key(&ai.default) {
+        ai.default = defaults.default;
+    }
+    if !ai.providers.contains_key(&ai.default_embeddings) {
+        ai.default_embeddings = defaults.default_embeddings;
+    }
+    if !ai.providers.contains_key(&ai.default_classification) {
+        ai.default_classification = defaults.default_classification;
+    }
+    if !ai.providers.contains_key(&ai.default_images) {
+        ai.default_images = defaults.default_images;
+    }
+    if !ai.providers.contains_key(&ai.default_audio) {
+        ai.default_audio = defaults.default_audio;
+    }
+    if !ai.providers.contains_key(&ai.default_transcription) {
+        ai.default_transcription = defaults.default_transcription;
+    }
+}
+
 fn apply_stoke_ai_overrides(
     ai: &mut Ai,
     stoke_config: &StokeConfig,
@@ -376,9 +427,43 @@ fn apply_stoke_ai_overrides(
         .to_owned();
 
     if !ai.providers.contains_key(&effective_primary) {
-        return Err(format!(
-            "invalid Stoke AI configuration: unknown default provider '{effective_primary}'"
-        ));
+        if !stoke_config.ai.enabled
+            && stoke_config.ai.provider.is_none()
+            && stoke_config.ai.fallback_providers.is_empty()
+        {
+            tracing::warn!(
+                target: "stoke::ai::config",
+                provider = %effective_primary,
+                "ambient AI_PROVIDER is not a registered provider; ignoring because ai.enabled is false"
+            );
+            sanitize_unregistered_ai_defaults(ai);
+        } else {
+            return Err(format!(
+                "invalid Stoke AI configuration: unknown default provider '{effective_primary}'"
+            ));
+        }
+    } else if !stoke_config.ai.enabled
+        && stoke_config.ai.provider.is_none()
+        && stoke_config.ai.fallback_providers.is_empty()
+    {
+        // Also sanitize any unregistered ambient `AI_*_PROVIDER` capability env vars when AI is
+        // disabled so `laravel::ai::provider::registry` cannot abort boot.
+        let has_unknown_cap_default = [
+            ai.default_embeddings.as_str(),
+            ai.default_classification.as_str(),
+            ai.default_images.as_str(),
+            ai.default_audio.as_str(),
+            ai.default_transcription.as_str(),
+        ]
+        .iter()
+        .any(|name| !ai.providers.contains_key(*name));
+        if has_unknown_cap_default {
+            tracing::warn!(
+                target: "stoke::ai::config",
+                "ambient AI_*_PROVIDER env var references an unregistered provider; ignoring because ai.enabled is false"
+            );
+            sanitize_unregistered_ai_defaults(ai);
+        }
     }
 
     if !stoke_config.ai.fallback_providers.is_empty() {
@@ -905,5 +990,62 @@ mod tests {
             derived_explicit.default_images, "gemini",
             "explicit AI_IMAGES_PROVIDER=gemini must not be overridden by stoke_config.ai.provider"
         );
+    }
+
+    #[test]
+    fn ambient_custom_ai_provider_does_not_fail_when_ai_disabled_and_resolve_live_ai_config_maps_errors()
+    {
+        let env = Env::from_iter([("AI_PROVIDER", "custom_internal_gateway")]);
+        let disabled_cfg = StokeConfig::default();
+        assert!(!disabled_cfg.ai.enabled);
+        assert!(disabled_cfg.ai.provider.is_none());
+        assert!(disabled_cfg.ai.fallback_providers.is_empty());
+
+        // Boot succeeds when AI is disabled and no explicit Stoke provider/fallbacks are set.
+        let mut cfg = Config::default();
+        let baseline = configure_laravel_ai_from_stoke(&mut cfg, &env, &disabled_cfg)
+            .expect("ambient custom AI_PROVIDER must not crash boot when ai.enabled is false");
+        let resolved_ai = cfg.section::<Ai>();
+        assert!(
+            resolved_ai.providers.contains_key(&resolved_ai.default),
+            "boot Ai config default must be a registered provider so laravel::ai registry boots cleanly"
+        );
+        assert_eq!(baseline.ai.default, "custom_internal_gateway");
+
+        // Call-time capability guard still fails closed with 503 ai_not_configured.
+        let err = ensure_ai_capability(&disabled_cfg, resolved_ai, AiCapability::Text).unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(err.error_code(), "ai_not_configured");
+
+        // Enabling AI with an unknown ambient default provider fails cleanly via resolve_live_ai_config.
+        let mut enabled_cfg = StokeConfig::default();
+        enabled_cfg.ai.enabled = true;
+        let live_err = resolve_live_ai_config(&baseline.ai, &enabled_cfg).unwrap_err();
+        assert_eq!(live_err.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(live_err.error_code(), "ai_not_configured");
+        assert!(live_err.message().contains("custom_internal_gateway"));
+
+        // Explicit `stoke_config.ai.provider` or `fallback_providers` still validates strictly
+        // even while `ai.enabled == false`.
+        let mut explicit_bad_primary = StokeConfig::default();
+        explicit_bad_primary.ai.provider = Some("unknown_explicit".to_owned());
+        let primary_err =
+            resolve_live_ai_config(&baseline.ai, &explicit_bad_primary).unwrap_err();
+        assert_eq!(primary_err.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(primary_err.message().contains("unknown primary provider"));
+
+        let mut explicit_fallbacks = StokeConfig::default();
+        explicit_fallbacks.ai.fallback_providers = vec!["openai".to_owned()];
+        let fallback_err = resolve_live_ai_config(&baseline.ai, &explicit_fallbacks).unwrap_err();
+        assert_eq!(fallback_err.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(fallback_err.message().contains("unknown default provider"));
+
+        // Selecting a valid explicit provider overrides the ambient unknown AI_PROVIDER cleanly.
+        let mut valid_override = StokeConfig::default();
+        valid_override.ai.enabled = true;
+        valid_override.ai.provider = Some("openai".to_owned());
+        let valid_ai =
+            resolve_live_ai_config(&baseline.ai, &valid_override).expect("valid explicit provider");
+        assert_eq!(valid_ai.default, "openai");
     }
 }

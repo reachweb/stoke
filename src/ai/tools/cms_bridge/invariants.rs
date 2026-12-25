@@ -398,7 +398,17 @@ pub(super) fn filter_diagnostics_for_session(
         .collect();
 
     diagnostics.retain(|d| {
-        let file_norm = d.file.replace('\\', "/");
+        let file_raw = d.file.replace('\\', "/");
+        let mut file_norm = file_raw.as_str();
+        loop {
+            if let Some(rest) = file_norm.strip_prefix("./") {
+                file_norm = rest;
+            } else if let Some(rest) = file_norm.strip_prefix('/') {
+                file_norm = rest;
+            } else {
+                break;
+            }
+        }
         if file_norm.starts_with("blueprints/")
             || file_norm.starts_with("fieldsets/")
             || file_norm.starts_with("blocks/")
@@ -442,7 +452,10 @@ pub(super) fn filter_diagnostics_for_session(
         if file_norm.starts_with("config/") {
             return session.can("settings.manage", None);
         }
-        true
+        if file_norm.starts_with("templates/") {
+            return can_manage_blueprints || session.has_any_content_view_access(graph);
+        }
+        false
     });
 }
 
@@ -580,4 +593,105 @@ pub(super) fn read_asset_meta_sync(
 
     // Remote disk (e.g. S3): fail closed so the caller requests approval safely.
     Err(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::Role;
+    use crate::state::AppState;
+    use laravel::model::create;
+    use laravel::testing::prelude::*;
+    use stoke_core::validation::{DiagnosticCategory, DiagnosticSeverity, ValidationDiagnostic};
+    use tempfile::TempDir;
+
+    fn diag(file: &str) -> ValidationDiagnostic {
+        ValidationDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            category: DiagnosticCategory::Validation,
+            file: file.to_owned(),
+            field_path: None,
+            rule: "test".to_owned(),
+            expected: String::new(),
+            actual: String::new(),
+            message: format!("err in {file}"),
+            fix_hint: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn filter_diagnostics_normalizes_prefixes_and_default_denies_unknown_paths() {
+        let dir = TempDir::new().expect("temp dir");
+        std::fs::create_dir_all(dir.path().join("content/collections/articles")).unwrap();
+        std::fs::create_dir_all(dir.path().join("content/collections/pages")).unwrap();
+        std::fs::write(
+            dir.path().join("content/collections/articles/collection.yaml"),
+            "title: Articles\nroute: /articles/{slug}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("content/collections/pages/collection.yaml"),
+            "title: Pages\nroute: /{slug}\n",
+        )
+        .unwrap();
+
+        let app = crate::app::configure_with_root(dir.path())
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_envs([
+                ("APP_ENV", "testing"),
+                (
+                    "APP_KEY",
+                    "base64:dGVzdC1zdG9rZS1kaWFnLWZpbHRlci1rZXktMzJieXRl=",
+                ),
+                ("DB_CONNECTION", "sqlite"),
+                ("DATABASE_URL", "sqlite::memory:"),
+            ])
+            .create();
+        app.command("migrate --force").await.assert_successful();
+
+        app.scope(async || {
+            let role = create!(Role {
+                handle: "articles_viewer",
+                title: "Articles Viewer",
+                permissions: json!(["entries.view:articles"]),
+            })
+            .await
+            .expect("create role");
+            let state = laravel::resolve::<AppState>().await.expect("resolve state");
+            let graph = state.content_store.load();
+
+            let articles_only = EditorSession {
+                user_id: 1,
+                is_super_admin: false,
+                roles: vec![role],
+                active_site: "en".to_owned(),
+                draft_only_policy: false,
+            };
+
+            let mut diags = vec![
+                diag("./content/collections/articles/en/ok.md"),
+                diag("/content/collections/pages/en/secret.md"),
+                diag("./content/collections/pages/en/secret2.md"),
+                diag("/config/stoke.yaml"),
+                diag("./config/stoke.yaml"),
+                diag("templates/articles/show.html"),
+                diag("./templates/articles/show.html"),
+                diag("/Volumes/1TB/Sites/stoke/templates/secret.html"),
+                diag("storage/private/internal.log"),
+                diag(""),
+            ];
+
+            filter_diagnostics_for_session(&mut diags, &graph, &articles_only);
+            let kept: Vec<&str> = diags.iter().map(|d| d.file.as_str()).collect();
+            assert_eq!(
+                kept,
+                vec![
+                    "./content/collections/articles/en/ok.md",
+                    "templates/articles/show.html",
+                    "./templates/articles/show.html",
+                ]
+            );
+        })
+        .await;
+    }
 }

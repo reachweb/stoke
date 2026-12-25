@@ -289,16 +289,30 @@ async fn broadcast_events_fire_immediately_on_expected_channels_and_honor_socket
             !b.queued
                 && b.name == "mcp.action.logged"
                 && b.channels == ["private-cp.ai.inbox"]
+                && b.payload["actor_type"] == "mcp_agent"
+                && b.payload["transport"] == "streamable_http"
                 && b.payload["action"] == "mcp.tool.upsert_entry"
+                && b.payload["outcome"] == "ok"
+                && b.payload["duration_ms"] == 14
+                && b.payload["created_at"] == "2026-12-19T01:00:02Z"
+                && b.payload.get("actor_id").is_none()
+                && b.payload.get("target_path").is_none()
         });
 
         broadcasts.assert_broadcasted_where::<EditorialReviewUpdated>(|b| {
             !b.queued
                 && b.name == "editorial.review.updated"
                 && b.channels == ["private-cp.ai.inbox"]
-                && b.payload["reviewId"] == 42
-                && b.payload["entryId"] == ARTICLE_ID
                 && b.payload["status"] == "in_review"
+                && b.payload["updatedAt"] == "2026-12-19T01:00:03Z"
+                && b.payload.get("reviewId").is_none()
+                && b.payload.get("review_id").is_none()
+                && b.payload.get("entryId").is_none()
+                && b.payload.get("entry_id").is_none()
+                && b.payload.get("collection").is_none()
+                && b.payload.get("site").is_none()
+                && b.payload.get("reviewerId").is_none()
+                && b.payload.get("reviewer_id").is_none()
         });
 
         // Saving an entry via the CP HTTP handler broadcasts `EntrySaved` immediately and

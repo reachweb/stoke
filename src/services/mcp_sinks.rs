@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use laravel::model::create;
+use laravel::model::{create, update};
 use stoke_core::search::SearchIndex;
 use stoke_mcp::{
     BoxFuture, CompositeAuditSink, EditorialReviewReceipt, EditorialReviewRequest,
@@ -317,6 +317,28 @@ impl EditorialReviewSink for SqlEditorialReviewSink {
             ctx.scope(async move {
                 let run = async move {
                     let row = laravel::db::transaction(async move |_tx| {
+                        // Reuse any already-open `in_review` review for `(entry_id, site)` so
+                        // repeated policy-downgraded MCP writes update `notes` and `updated_at`
+                        // in place while preserving the original pre-AI `base_etag` and
+                        // `base_revision_id` (matching `cms_bridge/write.rs`).
+                        let existing_open = EditorialReview::query()
+                            .filter(EditorialReview::entry_id.eq(request.entry_id.as_str()))
+                            .filter(EditorialReview::site.eq(request.site.as_str()))
+                            .filter(EditorialReview::status.eq("in_review"))
+                            .order_by(EditorialReview::id.desc())
+                            .first()
+                            .await?;
+
+                        if let Some(mut open_review) = existing_open {
+                            let next_notes = request.notes.or_else(|| open_review.notes.clone());
+                            update!(open_review {
+                                notes: next_notes,
+                                updated_at: laravel::now().timestamp(),
+                            })
+                            .await?;
+                            return Ok::<_, laravel::Error>(open_review);
+                        }
+
                         let mut base_revision_id: Option<i64> = None;
                         let base_etag = request.before_etag.clone();
 

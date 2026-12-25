@@ -542,9 +542,11 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
         reValidateMode: 'onChange',
     });
 
-    const lastEntrySignatureRef = React.useRef(`${entry.id ?? 'new'}:${entry.etag ?? ''}:${entry.site}`);
+    const lastEntrySignatureRef = React.useRef(
+        `${collection.handle}:${blueprint.key}:${entry.id ?? 'new'}:${entry.etag ?? ''}:${entry.site}`,
+    );
     React.useEffect(() => {
-        const nextSig = `${entry.id ?? 'new'}:${entry.etag ?? ''}:${entry.site}`;
+        const nextSig = `${collection.handle}:${blueprint.key}:${entry.id ?? 'new'}:${entry.etag ?? ''}:${entry.site}`;
         if (nextSig !== lastEntrySignatureRef.current) {
             lastEntrySignatureRef.current = nextSig;
             form.reset(buildInitialFormValues(props));
@@ -555,6 +557,8 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
             setPendingAutosaveBanner(props.provisionalAutosave ?? null);
         }
     }, [
+        blueprint.key,
+        collection.handle,
         entry.etag,
         entry.id,
         entry.site,
@@ -4013,7 +4017,9 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
  */
 export default function EntriesEdit(props: EntryEditorPayload) {
     return (
-        <SlideoutStackProvider key={`${props.entry.id ?? 'new'}:${props.entry.site}`}>
+        <SlideoutStackProvider
+            key={`${props.collection.handle}:${props.blueprint.key}:${props.entry.id ?? 'new'}:${props.entry.site}`}
+        >
             <EntryEditorWorkspace {...props} />
             <SlideoutStackHost rootLabel={props.collection.title} />
         </SlideoutStackProvider>

@@ -1034,7 +1034,14 @@ async fn durable_translation_workflow_preserves_invariants_self_heals_and_writes
             .expect("editorial review recorded");
         assert_eq!(review.entry_id, outcome.entry_id);
         assert_eq!(review.status, "in_review");
-        assert_eq!(review.base_revision_id, Some(rev.id));
+        assert_eq!(
+            review.base_revision_id, None,
+            "brand-new translation must have base_revision_id == None so AI Inbox Reject discards it"
+        );
+        assert_eq!(
+            review.base_etag, None,
+            "brand-new translation must have base_etag == None"
+        );
         assert!(
             review
                 .notes
@@ -2954,8 +2961,14 @@ async fn wave1_fixer_b_cli_external_path_isolation_and_dotenv_loading() -> larav
                 .is_none()
         );
 
-        // Host DB has ZERO editorial_reviews; external DB has 1!
+        // Host DB has ZERO editorial_reviews and ZERO audit_logs (ai_audit listeners stay
+        // isolated on the external workspace connection too); external DB has 1 review + audit rows!
         assert_eq!(EditorialReview::query().count().await?, 0);
+        assert_eq!(
+            AuditLog::query().count().await?,
+            0,
+            "ai_audit listeners must not leak rows into host workspace DB during --path translation"
+        );
 
         let ext_conn = db::manager()
             .connect(laravel::config::database::ConnectionConfig::sqlite(
@@ -2967,12 +2980,501 @@ async fn wave1_fixer_b_cli_external_path_isolation_and_dotenv_loading() -> larav
         let ext_reviews: Vec<(i64,)> = db::query!(&ext_conn, "SELECT COUNT(*) FROM editorial_reviews")
             .select_as()
             .await?;
+        let ext_audits: Vec<(i64,)> = db::query!(&ext_conn, "SELECT COUNT(*) FROM audit_logs")
+            .select_as()
+            .await?;
         ext_conn.close().await;
         assert_eq!(ext_reviews[0].0, 1);
+        assert!(
+            ext_audits[0].0 >= 1,
+            "expected ai.translate.write + ai_audit rows in external DB"
+        );
 
         // Host Reverb broadcasts were skipped for external workspace!
         assert!(broadcasts.broadcast_named("EditorialReviewUpdated").is_empty());
         assert!(broadcasts.broadcast_named("EntrySaved").is_empty());
+
+        Ok(())
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Wave 2 Fixer 3: AI Translation Pre-Edit Baseline & Reject Discard/Revert,
+// Chained `origin_id` V2.3 Protection, and Live Workspace Provider Routing
+// ---------------------------------------------------------------------------
+
+#[laravel::test]
+async fn wave2_fixer3_translation_baselines_chained_lineage_and_live_providers()
+-> laravel::Result<()> {
+    let dir = build_wave3_workspace();
+    let root = dir.path();
+
+    // Add a 3rd site (`fr_ca`) so we can test chained `en -> fr (Draft) -> fr_ca (Published)`.
+    fs::create_dir_all(root.join("content/collections/articles/fr_ca")).unwrap();
+    fs::write(
+        root.join("config/stoke.yaml"),
+        r##"
+brand:
+  name: Fieldnotes Journal
+  accent_hex: "#1B1B1F"
+  cp_prefix: /cp
+sites:
+  - handle: en
+    name: English
+    locale: en
+    url_prefix: /
+    url: https://fieldnotes.dev
+    default: true
+  - handle: fr
+    name: French
+    locale: fr
+    url_prefix: /fr
+    url: https://fieldnotes.dev
+    default: false
+    fallback_site: en
+  - handle: fr_ca
+    name: French (Canada)
+    locale: fr-CA
+    url_prefix: /fr-ca
+    url: https://fieldnotes.dev
+    default: false
+    fallback_site: fr
+ai:
+  enabled: true
+  provider: openai
+  draft_only_policy: true
+  media:
+    alt_text_enabled: true
+    image_generation_enabled: true
+    audio_narration_enabled: true
+    transcription_enabled: true
+media:
+  max_width: 2048
+  max_height: 2048
+  max_upload_bytes: 5242880
+"##,
+    )
+    .unwrap();
+    fs::write(
+        root.join("content/collections/articles/collection.yaml"),
+        "title: Articles\nroute: /articles/{slug}\ntemplate: articles/show\ndefault_blueprint: collections/articles/article\nsites:\n  - en\n  - fr\n  - fr_ca\ntaxonomies:\n  - categories\n  - tags\n",
+    )
+    .unwrap();
+
+    let app = wave3_app(
+        root,
+        &[
+            ("OPENAI_API_KEY", "sk-test-openai-w2f3"),
+            ("ANTHROPIC_API_KEY", "sk-ant-test-w2f3"),
+            ("GEMINI_API_KEY", "AIzaSyTestW2F3Key1234567890123456"),
+            ("ELEVENLABS_API_KEY", "xi-test-elevenlabs-w2f3"),
+            ("TYPESAFE_API_KEY", "ts-test-typesafe-w2f3"),
+            ("AI_IMAGES_PROVIDER", "openai"),
+            ("AI_AUDIO_PROVIDER", "openai"),
+            ("AI_TRANSCRIPTION_PROVIDER", "openai"),
+            ("AI_CLASSIFICATION_PROVIDER", "gemini"),
+        ],
+    );
+
+    let make_patch = |title: &str, slug: &str, body: &str, note: &str| TranslatedEntryPatch {
+        title: Some(title.to_owned()),
+        slug: Some(slug.to_owned()),
+        fields: BTreeMap::from([
+            ("title".to_owned(), json!(title)),
+            (
+                "summary".to_owned(),
+                json!("Architecture fichiers plats pour des diff Git propres et reproductibles."),
+            ),
+            (
+                "blocks".to_owned(),
+                json!([{
+                    "id": BLOCK_HERO_ID,
+                    "type": "callout",
+                    "enabled": true,
+                    "heading": "Écritures Atomiques",
+                    "body": "Chaque écriture passe par SafePath."
+                }]),
+            ),
+            (
+                "rich".to_owned(),
+                json!([
+                    {
+                        "kind": "prose",
+                        "node": {
+                            "type": "paragraph",
+                            "content": [{ "type": "text", "text": "Les fichiers plats restent lisibles." }]
+                        }
+                    },
+                    {
+                        "kind": "set",
+                        "id": AESOP_SET_ID,
+                        "type": "callout",
+                        "enabled": true,
+                        "values": {
+                            "heading": "Invariant Clé",
+                            "body": "Ne jamais muter les identifiants."
+                        }
+                    }
+                ]),
+            ),
+        ]),
+        body_markdown: Some(body.to_owned()),
+        translator_notes: Some(note.to_owned()),
+    };
+
+    app.scope(async || {
+        let _broadcasts = broadcast::fake();
+        let admin = create!(User {
+            name: "Wave2 Reviewer",
+            email: "w2-reviewer@fieldnotes.dev",
+            password: "Wave2ReviewerPassword!",
+            is_super_admin: true,
+        })
+        .await?;
+        let state = laravel::resolve::<AppState>().await?;
+
+        // 1. Brand-new translation -> `base_revision_id == None`, `base_etag == None`,
+        //    and AI Inbox Reject cleanly discards the newly created file from disk!
+        let new_patch = make_patch(
+            "Nouvelle Traduction IA",
+            "nouvelle-traduction-ia",
+            "Contenu traduit tout neuf.",
+            "Fresh AI translation",
+        );
+        let new_fake = TranslatorAgent::fake()
+            .script([Reply::output(new_patch)])
+            .prevent_stray_prompts();
+
+        let new_run = app
+            .workflow(AiTranslateEntryWorkflow {
+                entry_id: ARTICLE_ID.to_owned(),
+                collection: "articles".to_owned(),
+                target_site: "fr".to_owned(),
+                requested_by_user_id: Some(admin.id),
+                requested_by_name: Some(admin.name.clone()),
+                overwrite_existing: false,
+            })
+            .await;
+        new_run.assert_completed();
+        let new_outcome: AiTranslateOutcome = new_run.info().unwrap().output()?.unwrap();
+        drop(new_fake);
+
+        let new_review = EditorialReview::find(new_outcome.review_id)
+            .await?
+            .expect("brand-new review");
+        assert_eq!(new_review.base_etag, None);
+        assert_eq!(new_review.base_revision_id, None);
+        assert!(
+            state.content_store.load().entry(&new_outcome.entry_id).is_some(),
+            "new localized draft should exist before reject"
+        );
+
+        let reject_new = app
+            .post(format!("/cp/ai/reviews/{}/reject", new_outcome.review_id))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "reason": "Discard unwanted new translation" }))
+            .await;
+        reject_new.assert_ok();
+        assert!(
+            state.content_store.load().entry(&new_outcome.entry_id).is_none(),
+            "rejecting a brand-new AI translation must cleanly discard the file from disk"
+        );
+
+        // 2. Overwrite of an existing human draft -> captures pre-edit `base_etag` &
+        //    `base_revision_id`, second overwrite reuses the open review preserving the original
+        //    pre-AI baseline, and Reject cleanly reverts to the human draft!
+        let human_fr_id = "01JW2FRDRAFT00000000000001";
+        fs::write(
+            root.join("content/collections/articles/fr/brouillon-humain.md"),
+            format!(
+                "---\nid: {human_fr_id}\nblueprint: collections/articles/article\norigin_id: {ARTICLE_ID}\nslug: brouillon-humain\nstatus: draft\ntitle: Brouillon Humain Initial\nsummary: Un brouillon rédigé manuellement avant toute traduction IA.\n---\nTexte humain initial.\n"
+            ),
+        )
+        .unwrap();
+        state.content_store.reload_full().await.expect("reload human draft");
+        let pre_edit_etag = state
+            .content_store
+            .load()
+            .entry(human_fr_id)
+            .expect("human draft loaded")
+            .content_hash
+            .clone();
+
+        let v1_patch = make_patch(
+            "Traduction IA V1",
+            "brouillon-humain",
+            "Version IA numéro un.",
+            "First AI pass",
+        );
+        let v2_patch = make_patch(
+            "Traduction IA V2",
+            "brouillon-humain",
+            "Version IA numéro deux.",
+            "Second AI pass",
+        );
+        let ov_fake = TranslatorAgent::fake()
+            .script([Reply::output(v1_patch)])
+            .script([Reply::output(v2_patch)])
+            .prevent_stray_prompts();
+
+        let ov1_run = app
+            .workflow(AiTranslateEntryWorkflow {
+                entry_id: ARTICLE_ID.to_owned(),
+                collection: "articles".to_owned(),
+                target_site: "fr".to_owned(),
+                requested_by_user_id: Some(admin.id),
+                requested_by_name: Some(admin.name.clone()),
+                overwrite_existing: true,
+            })
+            .await;
+        ov1_run.assert_completed();
+        let ov1: AiTranslateOutcome = ov1_run.info().unwrap().output()?.unwrap();
+        assert_eq!(ov1.entry_id, human_fr_id);
+
+        let rev_after_ov1 = EditorialReview::find(ov1.review_id)
+            .await?
+            .expect("overwrite review 1");
+        assert_eq!(
+            rev_after_ov1.base_etag.as_deref(),
+            Some(pre_edit_etag.as_str()),
+            "overwrite review base_etag must match pre-edit human draft ETag"
+        );
+        let original_base_rev_id = rev_after_ov1
+            .base_revision_id
+            .expect("overwrite review must record pre-edit base_revision_id");
+        assert_ne!(
+            original_base_rev_id, ov1.revision_id,
+            "base_revision_id must point to pre-edit baseline, not post-translation revision"
+        );
+        let base_rev = Revision::find(original_base_rev_id).await?.expect("base rev");
+        assert!(base_rev.yaml_snapshot.contains("Brouillon Humain Initial"));
+
+        // Second overwrite reuses the open review in place & preserves the original pre-AI baseline!
+        let ov2_run = app
+            .workflow(AiTranslateEntryWorkflow {
+                entry_id: ARTICLE_ID.to_owned(),
+                collection: "articles".to_owned(),
+                target_site: "fr".to_owned(),
+                requested_by_user_id: Some(admin.id),
+                requested_by_name: Some(admin.name.clone()),
+                overwrite_existing: true,
+            })
+            .await;
+        ov2_run.assert_completed();
+        let ov2: AiTranslateOutcome = ov2_run.info().unwrap().output()?.unwrap();
+        drop(ov_fake);
+
+        assert_eq!(
+            ov2.review_id, ov1.review_id,
+            "second overwrite must reuse the existing open EditorialReview"
+        );
+        let open_reviews = EditorialReview::query()
+            .filter(EditorialReview::entry_id.eq(human_fr_id))
+            .filter(EditorialReview::status.eq("in_review"))
+            .get()
+            .await?;
+        assert_eq!(open_reviews.len(), 1);
+        assert_eq!(
+            open_reviews[0].base_etag.as_deref(),
+            Some(pre_edit_etag.as_str()),
+            "reused review must preserve original pre-AI base_etag"
+        );
+        assert_eq!(
+            open_reviews[0].base_revision_id,
+            Some(original_base_rev_id),
+            "reused review must preserve original pre-AI base_revision_id"
+        );
+        assert!(
+            open_reviews[0]
+                .notes
+                .as_deref()
+                .is_some_and(|n| n.contains("Second AI pass"))
+        );
+
+        // Rejecting the review reverts cleanly to the original human draft!
+        let reject_ov = app
+            .post(format!("/cp/ai/reviews/{}/reject", ov2.review_id))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "reason": "Keep human draft" }))
+            .await;
+        reject_ov.assert_ok();
+        let reverted = state
+            .content_store
+            .load()
+            .entry(human_fr_id)
+            .expect("human draft must still exist after revert")
+            .clone();
+        assert_eq!(reverted.status, EntryStatus::Draft);
+        assert_eq!(
+            reverted.data.get("title"),
+            Some(&FieldValue::String("Brouillon Humain Initial".to_owned()))
+        );
+
+        // 3. Chained `origin_id` V2.3 protection: `en -> fr (Draft) -> fr_ca (Published)` MUST
+        //    block overwriting `fr` even though `fr` itself is `Draft`!
+        let fr_ca_pub_id = "01JW2FRCAPUB00000000000001";
+        fs::write(
+            root.join("content/collections/articles/fr_ca/edition-quebec.md"),
+            format!(
+                "---\nid: {fr_ca_pub_id}\nblueprint: collections/articles/article\norigin_id: {human_fr_id}\nslug: edition-quebec\nstatus: published\npublished_at: 2026-12-15T10:00:00Z\ntitle: Édition Québec Publiée\nsummary: Traduction publiée héritant du brouillon français.\n---\nContenu publié.\n"
+            ),
+        )
+        .unwrap();
+        state.content_store.reload_full().await.expect("reload fr_ca");
+        {
+            let graph = state.content_store.load();
+            let en_entry = graph.entry(ARTICLE_ID).expect("en entry");
+            let err_draft_only = app::ai::agents::extract_localizable_source(
+                &graph, en_entry, "fr", true, true,
+            )
+            .expect_err("chained published descendant must block overwrite under draft_only_policy");
+            assert!(
+                matches!(
+                    err_draft_only,
+                    app::ai::AiServiceError::Conflict {
+                        code: "draft_only_protected",
+                        ..
+                    }
+                ),
+                "unexpected error: {err_draft_only:?}"
+            );
+
+            let err_non_draft_only = app::ai::agents::extract_localizable_source(
+                &graph, en_entry, "fr", true, false,
+            )
+            .expect_err("chained published descendant must block overwrite even when draft_only_policy is false");
+            assert!(
+                matches!(
+                    err_non_draft_only,
+                    app::ai::AiServiceError::Conflict {
+                        code: "live_localization_protected",
+                        ..
+                    }
+                ),
+                "unexpected error: {err_non_draft_only:?}"
+            );
+        }
+
+        // Remove the published `fr_ca` file so we can test live provider switching on `AiTranslateEntryWorkflow`.
+        fs::remove_file(root.join("content/collections/articles/fr_ca/edition-quebec.md")).unwrap();
+
+        // 4. Live workspace `ai.provider` / `ai.fallback_providers` routing across workflows,
+        //    classify.rs, and media.rs (without rebooting!).
+        let updated_yaml = fs::read_to_string(root.join("config/stoke.yaml"))
+            .unwrap()
+            .replace(
+                "  provider: openai\n",
+                "  provider: anthropic\n  fallback_providers:\n    - gemini\n",
+            );
+        fs::write(root.join("config/stoke.yaml"), updated_yaml).unwrap();
+        state.content_store.reload_full().await.expect("reload live provider");
+
+        let live_trans_fake = TranslatorAgent::fake()
+            .script([Reply::output(make_patch(
+                "Traduction Live Provider",
+                "brouillon-humain",
+                "Routé vers anthropic en direct.",
+                "Live provider switch",
+            ))])
+            .prevent_stray_prompts();
+
+        let live_run = app
+            .workflow(AiTranslateEntryWorkflow {
+                entry_id: ARTICLE_ID.to_owned(),
+                collection: "articles".to_owned(),
+                target_site: "fr".to_owned(),
+                requested_by_user_id: Some(admin.id),
+                requested_by_name: Some(admin.name.clone()),
+                overwrite_existing: true,
+            })
+            .await;
+        live_run.assert_completed();
+        assert_eq!(
+            live_trans_fake.recorded()[0].provider, "anthropic",
+            "AiTranslateEntryWorkflow must honor live reloaded config/stoke.yaml ai.provider"
+        );
+        drop(live_trans_fake);
+
+        // Capability provider overrides for media.rs (`narrate_entry_audio`, `generate_image_asset`,
+        // `transcribe_audio_asset`) when an explicit workspace `Ai` differs from boot-time defaults.
+        let mut custom_ai = laravel::config().section::<laravel::config::ai::Ai>().clone();
+        custom_ai.default_audio = "gemini".to_owned();
+        custom_ai.default_images = "gemini".to_owned();
+        custom_ai.default_transcription = "gemini".to_owned();
+        custom_ai.default_classification = "typesafe".to_owned();
+
+        let cls_fake = ai::fake_classification()
+            .reply(
+                ClassificationReply::new()
+                    .boolean("has_placeholders", 0.05)
+                    .boolean("matches_tone", 0.93)
+                    .score("clarity", 3.0, [0.02, 0.03, 0.04, 0.91])
+                    .score("seo_readiness", 3.0, [0.02, 0.03, 0.03, 0.92]),
+            )
+            .reply(ClassificationReply::new().boolean("answer", 0.95))
+            .prevent_stray_classifications();
+        let audio_fake = ai::fake_audio()
+            .reply_with_mime(tiny_mp3_bytes(), "audio/mpeg")
+            .prevent_stray_audio();
+        let img_fake = ai::fake_images()
+            .reply(tiny_png_bytes())
+            .prevent_stray_images();
+        let trn_fake = ai::fake_transcriptions()
+            .reply_segments(
+                "Hello live provider",
+                vec![TranscriptionSegment::new("Hello live provider", "S1", 0.0, 1.0)],
+            )
+            .prevent_stray_transcriptions();
+
+        let en_entry = state.content_store.load().entry(ARTICLE_ID).unwrap().clone();
+        let readiness = app::ai::classify::evaluate_editorial_readiness(&state, &en_entry, &custom_ai)
+            .await?;
+        assert_eq!(readiness.provider, "typesafe");
+        let alt_ver = app::ai::classify::verify_asset_alt_text(
+            &state,
+            "heroes/annotated.png",
+            None,
+            None,
+            &custom_ai,
+        )
+        .await?;
+        assert_eq!(alt_ver.provider, "typesafe");
+        assert_eq!(cls_fake.recorded()[0].provider, "typesafe");
+        assert_eq!(cls_fake.recorded()[1].provider, "typesafe");
+        let narr = app::ai::media::narrate_entry_audio(
+            &state,
+            &en_entry,
+            app::ai::media::NarrateEntryOptions::default(),
+            &custom_ai,
+        )
+        .await?;
+        assert_eq!(narr.provider, "gemini");
+        assert_eq!(audio_fake.recorded()[0].provider, "gemini");
+
+        let img = app::ai::media::generate_image_asset(
+            &state,
+            app::ai::media::GenerateImageOptions {
+                prompt: "Minimal ink mountain illustration".to_owned(),
+                ..Default::default()
+            },
+            &custom_ai,
+        )
+        .await?;
+        assert_eq!(img.provider, "gemini");
+        assert_eq!(img_fake.recorded()[0].provider, "gemini");
+
+        let trn = app::ai::media::transcribe_audio_asset(
+            &state,
+            "audio/interview.wav",
+            app::ai::media::TranscribeAudioOptions::default(),
+            &custom_ai,
+        )
+        .await?;
+        assert_eq!(trn.provider, "gemini");
+        assert_eq!(trn_fake.recorded()[0].provider, "gemini");
 
         Ok(())
     })

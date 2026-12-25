@@ -702,6 +702,7 @@ async fn prune_ai_conversations(
                     .select(["id"])
                     .filter(db::col("id").is_in(batch_ids))
                     .filter(db::col("updated_at").lt(cutoff))
+                    .order_by(db::col("id").asc())
                     .lock_for_update()
                     .get()
                     .await?;

@@ -18,15 +18,15 @@ use serde_json::{Value, json};
 use stoke_core::config::AiConfig;
 use stoke_core::models::{CollectionConfig, Entry};
 use stoke_core::schema::{CoercionOptions, EntryStatus, FieldDefinition, FieldValue};
-use stoke_core::store::{ContentGraph, StoreError, UpsertEntryInput};
+use stoke_core::store::{ContentGraph, MAX_LINEAGE_HOPS, StoreError, UpsertEntryInput};
 use stoke_core::validation::{
     DiagnosticCategory, DiagnosticSeverity, ValidationDiagnostic, join_field_path, truncate_actual,
 };
 
 pub use crate::ai::sanitize_slug as sanitize_translated_slug;
 use crate::ai::{
-    AiServiceError, apply_workspace_text_provider, ensure_daily_budget_available, merge_usage,
-    sanitize_slug,
+    AiServiceError, apply_provider_to_agent_options, ensure_daily_budget_available, merge_usage,
+    resolve_agent_provider_and_fallbacks, sanitize_slug,
 };
 use crate::compat::ai::{
     AiCapability, StokeTokenBudgetMiddleware, ensure_ai_capability, model_tier_to_laravel,
@@ -198,6 +198,10 @@ pub struct TranslatorAgent {
     pub daily_token_budget: Option<u64>,
     /// Per-step output token ceiling.
     pub max_tokens_per_request: Option<u32>,
+    /// Resolved primary AI provider name from live workspace config.
+    pub provider: Option<String>,
+    /// Ordered fallback AI provider names from live workspace config.
+    pub fallback_providers: Vec<String>,
 }
 
 impl TranslatorAgent {
@@ -213,6 +217,8 @@ impl TranslatorAgent {
         brand_name: impl Into<String>,
         ai_config: &AiConfig,
     ) -> Self {
+        let (provider, fallback_providers) =
+            resolve_agent_provider_and_fallbacks(ai_config, None);
         Self {
             origin_site_name: origin_site_name.into(),
             origin_locale: origin_locale.into(),
@@ -223,7 +229,21 @@ impl TranslatorAgent {
             model: model_tier_to_laravel(ai_config.model_tier),
             daily_token_budget: ai_config.daily_token_budget,
             max_tokens_per_request: Some(ai_config.max_tokens_per_request),
+            provider,
+            fallback_providers,
         }
+    }
+
+    /// Overrides primary and fallback providers resolved from live workspace & env config.
+    #[must_use]
+    pub fn with_provider_routing(
+        mut self,
+        provider: Option<String>,
+        fallback_providers: Vec<String>,
+    ) -> Self {
+        self.provider = provider;
+        self.fallback_providers = fallback_providers;
+        self
     }
 }
 
@@ -264,7 +284,7 @@ impl Agent for TranslatorAgent {
         if let Some(max_tokens) = self.max_tokens_per_request {
             opts = opts.max_tokens(max_tokens);
         }
-        opts
+        apply_provider_to_agent_options(opts, self.provider.as_deref(), &self.fallback_providers)
     }
 
     fn middleware(&self) -> Vec<BoxedMiddleware> {
@@ -272,6 +292,60 @@ impl Agent for TranslatorAgent {
             .with_max_tokens_per_request(self.max_tokens_per_request);
         laravel::ai::middleware![budget]
     }
+}
+
+/// Checks whether `target` itself is `Published`/`Scheduled` OR has any transitive `origin_id`
+/// descendant (up to [`MAX_LINEAGE_HOPS`]) in `Published`/`Scheduled` status (`V2.3`), preventing
+/// chained localizations like `en -> fr (Draft) -> fr_ca (Published)` from being overwritten into
+/// draft without live publish authority.
+fn find_live_or_scheduled_target_impact<'a>(
+    graph: &'a ContentGraph,
+    target: &'a Entry,
+) -> Option<(&'a Entry, bool)> {
+    if matches!(target.status, EntryStatus::Published | EntryStatus::Scheduled) {
+        return Some((target, false));
+    }
+
+    graph
+        .entries_by_id
+        .values()
+        .filter(|candidate| {
+            candidate.id != target.id
+                && matches!(
+                    candidate.status,
+                    EntryStatus::Published | EntryStatus::Scheduled
+                )
+                && entry_inherits_from_ancestor(graph, candidate, &target.id)
+        })
+        .min_by(|a, b| a.id.cmp(&b.id))
+        .map(|descendant| (descendant.as_ref(), true))
+}
+
+fn entry_inherits_from_ancestor(
+    graph: &ContentGraph,
+    candidate: &Entry,
+    ancestor_id: &str,
+) -> bool {
+    let mut visited: HashSet<&str> = HashSet::new();
+    visited.insert(candidate.id.as_str());
+    let mut cursor = candidate.origin_id.as_deref();
+
+    for _ in 0..MAX_LINEAGE_HOPS {
+        let Some(oid) = cursor else {
+            return false;
+        };
+        if oid == ancestor_id {
+            return true;
+        }
+        if !visited.insert(oid) {
+            return false;
+        }
+        cursor = graph
+            .entries_by_id
+            .get(oid)
+            .and_then(|parent| parent.origin_id.as_deref());
+    }
+    false
 }
 
 /// Inspects `source_entry` and its resolved `Blueprint` to extract strictly `localizable: true`
@@ -333,25 +407,41 @@ pub fn extract_localizable_source(
                 existing_id: Some(existing.id.clone()),
             });
         }
-        // Never overwrite Published or Scheduled localizations with an AI translation draft
-        // (even when `draft_only_policy == false`), because AI translations always write Draft /
-        // InReview status and would silently unpublish live or scheduled content.
-        if matches!(existing.status, EntryStatus::Published | EntryStatus::Scheduled) {
+        // Never overwrite Published or Scheduled localizations — or any Draft localization that
+        // has a transitive `origin_id` descendant in Published/Scheduled status (`V2.3`, e.g.
+        // `en -> fr (Draft) -> fr_ca (Published)`) — because AI translations always write Draft /
+        // InReview status and could unpublish or mutate inherited live/scheduled content.
+        if let Some((affected, is_descendant)) = find_live_or_scheduled_target_impact(graph, existing)
+        {
             let (code, message) = if draft_only_policy {
                 (
                     "draft_only_protected",
-                    format!(
-                        "Cannot overwrite {} localization '{}' in site '{}' while ai.draft_only_policy is enabled.",
-                        existing.status, existing.id, trimmed_target
-                    ),
+                    if is_descendant {
+                        format!(
+                            "Cannot overwrite localization '{}' in site '{}' because a translation inheriting from it ('{}' in site '{}') is {} while ai.draft_only_policy is enabled.",
+                            existing.id, trimmed_target, affected.id, affected.site, affected.status
+                        )
+                    } else {
+                        format!(
+                            "Cannot overwrite {} localization '{}' in site '{}' while ai.draft_only_policy is enabled.",
+                            affected.status, existing.id, trimmed_target
+                        )
+                    },
                 )
             } else {
                 (
                     "live_localization_protected",
-                    format!(
-                        "Cannot overwrite {} localization '{}' in site '{}' with an AI translation draft.",
-                        existing.status, existing.id, trimmed_target
-                    ),
+                    if is_descendant {
+                        format!(
+                            "Cannot overwrite localization '{}' in site '{}' with an AI translation draft because a translation inheriting from it ('{}' in site '{}') is {}.",
+                            existing.id, trimmed_target, affected.id, affected.site, affected.status
+                        )
+                    } else {
+                        format!(
+                            "Cannot overwrite {} localization '{}' in site '{}' with an AI translation draft.",
+                            affected.status, existing.id, trimmed_target
+                        )
+                    },
                 )
             };
             return Err(AiServiceError::Conflict {
@@ -494,6 +584,8 @@ pub async fn translate_entry_with_validation(
         )
     })?;
 
+    let (provider, fallbacks) =
+        resolve_agent_provider_and_fallbacks(&live_config.ai, Some(ai_config));
     let agent = TranslatorAgent::from_config(
         source_site_cfg.map_or(source.source_site.as_str(), |s| s.name.as_str()),
         source_site_cfg.map_or("en", |s| s.locale.as_str()),
@@ -502,7 +594,8 @@ pub async fn translate_entry_with_validation(
         collection_cfg.title.as_str(),
         live_config.brand.name.as_str(),
         &live_config.ai,
-    );
+    )
+    .with_provider_routing(provider, fallbacks);
 
     let initial_prompt = build_translation_prompt(&source, target_site_cfg.locale.as_str())?;
     let mut cumulative_usage = Usage::default();
@@ -510,12 +603,11 @@ pub async fn translate_entry_with_validation(
 
     for attempt_idx in 0..=MAX_TRANSLATION_REPAIR_RETRIES {
         let attempts = attempt_idx + 1;
-        let pending = apply_workspace_text_provider(
-            agent.clone().prompt(current_prompt.clone()),
-            &live_config.ai,
-            ai_config,
-        );
-        let response = pending.await.map_err(AiServiceError::provider)?;
+        let response = agent
+            .clone()
+            .prompt(current_prompt.clone())
+            .await
+            .map_err(AiServiceError::provider)?;
 
         if response.stopped_by == StoppedBy::Middleware {
             return Err(AiServiceError::BudgetExhausted);

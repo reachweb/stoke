@@ -36,6 +36,7 @@ use stoke_templates::{FilesystemAssetChecker, ProjectValidator};
 use crate::ai::ensure_daily_budget_available;
 use crate::compat::ai::{
     AiCapability, build_ai_config_for_workspace, build_ai_status_report, ensure_ai_capability,
+    resolve_live_ai_config,
 };
 use crate::compat::inertia::{FieldError, render_cp, to_invalid_input};
 use crate::compat::workflow::jiff_to_chrono;
@@ -847,7 +848,11 @@ async fn load_semantic_search_metrics(total_entries: usize) -> (String, u64, Opt
     };
 
     if conn.driver() == Driver::Postgres {
-        backend_label = "pgvector HNSW".to_owned();
+        backend_label = if crate::services::semantic_search::postgres_uses_pgvector(&conn).await {
+            "pgvector HNSW".to_owned()
+        } else {
+            "PostgreSQL cosine".to_owned()
+        };
     }
 
     let has_table = conn
@@ -864,14 +869,14 @@ async fn load_semantic_search_metrics(total_entries: usize) -> (String, u64, Opt
         .await
         .unwrap_or(0)
         .min(u64::try_from(total_entries).unwrap_or(u64::MAX));
-    let latest_row = EntryEmbedding::query()
-        .order_by(EntryEmbedding::updated_at.desc())
-        .first()
+    let latest_updated_at = db::table("entry_embeddings")
+        .order_by(db::col("updated_at").desc())
+        .value::<laravel::time::Timestamp>("updated_at")
         .await
         .ok()
         .flatten();
-    let last_synced_label = latest_row.and_then(|row| {
-        jiff_to_chrono(row.updated_at)
+    let last_synced_label = latest_updated_at.and_then(|ts| {
+        jiff_to_chrono(ts)
             .ok()
             .map(|dt| format!("synced {}", format_relative_time(dt, Utc::now())))
     });
@@ -1158,8 +1163,11 @@ pub async fn reindex_search(
     if payload.semantic {
         let live_cfg = state.content_store.config();
         let app_cfg = laravel::config();
-        let ai_cfg = app_cfg.section::<Ai>();
-        if let Err(err) = ensure_ai_capability(&live_cfg, ai_cfg, AiCapability::Embeddings) {
+        let effective_ai = match resolve_live_ai_config(app_cfg.section::<Ai>(), &live_cfg) {
+            Ok(ai) => ai,
+            Err(err) => return Ok(err.into_cp_response()),
+        };
+        if let Err(err) = ensure_ai_capability(&live_cfg, &effective_ai, AiCapability::Embeddings) {
             return Ok(err.into_cp_response());
         }
         if let Err(err) = ensure_daily_budget_available(&live_cfg.ai).await {

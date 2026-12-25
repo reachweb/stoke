@@ -787,11 +787,211 @@ pub(crate) fn compute_asset_backlinks(
     out
 }
 
+struct BatchAssetRefMatcher {
+    /// Maps normalized asset paths and their URL-encoded variants to target index.
+    needle_to_idx: HashMap<String, usize>,
+    /// Distinct internal `/` counts across all needles so embedded `/...` URLs are matched in one
+    /// pass per string without O(N × E) scans.
+    slash_depths: Vec<usize>,
+    target_count: usize,
+}
+
+impl BatchAssetRefMatcher {
+    fn new(unique_targets: &[&str]) -> Self {
+        let mut needle_to_idx = HashMap::with_capacity(unique_targets.len() * 2);
+        let mut depths_set = std::collections::BTreeSet::new();
+
+        for (idx, &target) in unique_targets.iter().enumerate() {
+            if target.is_empty() {
+                continue;
+            }
+            depths_set.insert(target.bytes().filter(|&b| b == b'/').count());
+            needle_to_idx.entry(target.to_owned()).or_insert(idx);
+
+            let encoded = encode_url_path(target);
+            if encoded != target {
+                depths_set.insert(encoded.bytes().filter(|&b| b == b'/').count());
+                needle_to_idx.entry(encoded).or_insert(idx);
+            }
+        }
+
+        Self {
+            needle_to_idx,
+            slash_depths: depths_set.into_iter().collect(),
+            target_count: unique_targets.len(),
+        }
+    }
+
+    fn scan_str(&self, raw: &str, matched: &mut std::collections::HashSet<usize>) {
+        if matched.len() == self.target_count {
+            return;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+
+        // 1. Direct normalized path match (Blueprint `asset` fields, list items, or `./` paths).
+        let clean = trimmed.trim_start_matches('/');
+        if let Some(&idx) = self.needle_to_idx.get(clean) {
+            matched.insert(idx);
+        } else if (trimmed.contains("./") || trimmed.contains("//"))
+            && let Ok(norm) = normalize_asset_rel_path(trimmed)
+            && let Some(&idx) = self.needle_to_idx.get(&norm)
+        {
+            matched.insert(idx);
+        }
+
+        if matched.len() == self.target_count || !trimmed.contains('/') {
+            return;
+        }
+
+        // 2. Single-pass scan for embedded `/<target>` and `/<encoded_target>` URLs (e.g.,
+        //    `/img/<preset>/<path>`, `/assets/<path>`, or Markdown `](.../<path>)`).
+        let bytes = trimmed.as_bytes();
+        let mut slashes: Vec<usize> = Vec::new();
+        for (pos, &b) in bytes.iter().enumerate() {
+            if b == b'/' {
+                slashes.push(pos);
+            } else if matches!(
+                b,
+                b'?' | b'#' | b')' | b'"' | b'\'' | b' ' | b'\t' | b'\r' | b'\n'
+            ) {
+                self.match_at_terminator(trimmed, pos, &slashes, matched);
+                if matched.len() == self.target_count {
+                    return;
+                }
+            }
+        }
+        self.match_at_terminator(trimmed, trimmed.len(), &slashes, matched);
+    }
+
+    fn match_at_terminator(
+        &self,
+        trimmed: &str,
+        end: usize,
+        slashes: &[usize],
+        matched: &mut std::collections::HashSet<usize>,
+    ) {
+        for &depth in &self.slash_depths {
+            let needed = depth + 1;
+            if slashes.len() < needed {
+                continue;
+            }
+            let start_slash = slashes[slashes.len() - needed];
+            if start_slash + 1 < end
+                && let Some(&idx) = self.needle_to_idx.get(&trimmed[start_slash + 1..end])
+            {
+                matched.insert(idx);
+            }
+        }
+    }
+
+    fn scan_json(&self, val: &Value, matched: &mut std::collections::HashSet<usize>) {
+        if matched.len() == self.target_count {
+            return;
+        }
+        match val {
+            Value::String(s) => self.scan_str(s, matched),
+            Value::Array(items) => {
+                for item in items {
+                    self.scan_json(item, matched);
+                    if matched.len() == self.target_count {
+                        return;
+                    }
+                }
+            }
+            Value::Object(map) => {
+                for v in map.values() {
+                    self.scan_json(v, matched);
+                    if matched.len() == self.target_count {
+                        return;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn scan_field_value(&self, val: &FieldValue, matched: &mut std::collections::HashSet<usize>) {
+        if matched.len() == self.target_count {
+            return;
+        }
+        match val {
+            FieldValue::String(raw) => self.scan_str(raw, matched),
+            FieldValue::List(items) => {
+                for item in items {
+                    self.scan_field_value(item, matched);
+                    if matched.len() == self.target_count {
+                        return;
+                    }
+                }
+            }
+            FieldValue::Map(map) => {
+                for v in map.values() {
+                    self.scan_field_value(v, matched);
+                    if matched.len() == self.target_count {
+                        return;
+                    }
+                }
+            }
+            FieldValue::Replicator(blocks) => {
+                for block in blocks {
+                    for v in block.values.values() {
+                        self.scan_field_value(v, matched);
+                        if matched.len() == self.target_count {
+                            return;
+                        }
+                    }
+                }
+            }
+            FieldValue::Aesop(nodes) => {
+                for node in nodes {
+                    match node {
+                        AesopNode::Prose { node } => self.scan_json(node, matched),
+                        AesopNode::Set { values, .. } => {
+                            for v in values.values() {
+                                self.scan_field_value(v, matched);
+                                if matched.len() == self.target_count {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    if matched.len() == self.target_count {
+                        return;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn scan_nav_nodes(&self, nodes: &[NavNode], matched: &mut std::collections::HashSet<usize>) {
+        for node in nodes {
+            if matched.len() == self.target_count {
+                return;
+            }
+            if let Some(u) = node.url.as_deref() {
+                self.scan_str(u, matched);
+            }
+            for v in node.data.values() {
+                self.scan_field_value(v, matched);
+                if matched.len() == self.target_count {
+                    return;
+                }
+            }
+            self.scan_nav_nodes(&node.children, matched);
+        }
+    }
+}
+
 /// Computes backlink counts for a batch of asset paths in a single pass over `graph`
-/// (avoiding O(N × E) repeated graph scans when loading staged alt-text proposals).
+/// (collecting referenced target paths once per entry/term/global/navigation instead of O(N × E)
+/// repeated full-entry scans).
 pub(crate) fn compute_asset_backlink_counts_for_paths(
     graph: &ContentGraph,
-    disk_name: &str,
+    _disk_name: &str,
     target_paths: &[String],
 ) -> HashMap<String, usize> {
     let mut counts: HashMap<String, usize> = HashMap::with_capacity(target_paths.len());
@@ -799,106 +999,76 @@ pub(crate) fn compute_asset_backlink_counts_for_paths(
         return counts;
     }
 
-    let mut per_asset_refs: HashMap<&str, std::collections::HashSet<String>> =
-        HashMap::with_capacity(target_paths.len());
+    let mut unique_targets: Vec<&str> = Vec::with_capacity(target_paths.len());
+    let mut seen_targets: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(target_paths.len());
     for p in target_paths {
-        let trimmed = p.trim_start_matches('/');
-        let mut set = std::collections::HashSet::new();
-        for raw_id in find_asset_backlinks(graph, disk_name, trimmed) {
-            if let Some(handle) = raw_id.strip_prefix("global:") {
-                set.insert(format!("global:{handle}"));
-            } else if graph.entries_by_id.contains_key(&raw_id) {
-                set.insert(format!("entry:{raw_id}"));
-            } else if graph.terms_by_id.contains_key(&raw_id) {
-                set.insert(format!("term:{raw_id}"));
-            }
+        let trimmed = p.trim().trim_start_matches('/');
+        if !trimmed.is_empty() && seen_targets.insert(trimmed) {
+            unique_targets.push(trimmed);
         }
-        per_asset_refs.insert(trimmed, set);
+    }
+    if unique_targets.is_empty() {
+        return counts;
     }
 
-    let normalized_targets: Vec<&str> = target_paths
-        .iter()
-        .map(|p| p.trim_start_matches('/'))
-        .collect();
+    let matcher = BatchAssetRefMatcher::new(&unique_targets);
+    let mut doc_counts: Vec<usize> = vec![0; unique_targets.len()];
+    let mut matched: std::collections::HashSet<usize> =
+        std::collections::HashSet::with_capacity(unique_targets.len().min(16));
 
     for entry in graph.entries_by_id.values() {
-        let key = format!("entry:{}", entry.id);
-        for &target in &normalized_targets {
-            let Some(seen) = per_asset_refs.get_mut(target) else {
-                continue;
-            };
-            if seen.contains(&key) {
-                continue;
+        matched.clear();
+        if let Some(md) = entry.body_markdown.as_deref() {
+            matcher.scan_str(md, &mut matched);
+        }
+        for v in entry.data.values() {
+            matcher.scan_field_value(v, &mut matched);
+            if matched.len() == matcher.target_count {
+                break;
             }
-            let body_matches = entry
-                .body_markdown
-                .as_deref()
-                .is_some_and(|md| string_mentions_asset_path(md, target));
-            let data_matches = entry
-                .data
-                .values()
-                .any(|v| value_mentions_asset_path(v, target));
-            if body_matches || data_matches {
-                seen.insert(key.clone());
-            }
+        }
+        for &idx in &matched {
+            doc_counts[idx] += 1;
         }
     }
 
     for term in graph.terms_by_id.values() {
-        let key = format!("term:{}", term.id);
-        for &target in &normalized_targets {
-            let Some(seen) = per_asset_refs.get_mut(target) else {
-                continue;
-            };
-            if seen.contains(&key) {
-                continue;
+        matched.clear();
+        for v in term.data.values() {
+            matcher.scan_field_value(v, &mut matched);
+            if matched.len() == matcher.target_count {
+                break;
             }
-            if term
-                .data
-                .values()
-                .any(|v| value_mentions_asset_path(v, target))
-            {
-                seen.insert(key.clone());
-            }
+        }
+        for &idx in &matched {
+            doc_counts[idx] += 1;
         }
     }
 
-    for ((site, handle), global) in &graph.globals {
-        let key = format!("global:{site}:{handle}");
-        for &target in &normalized_targets {
-            let Some(seen) = per_asset_refs.get_mut(target) else {
-                continue;
-            };
-            if seen.contains(&key) {
-                continue;
+    for global in graph.globals.values() {
+        matched.clear();
+        for v in global.data.values() {
+            matcher.scan_field_value(v, &mut matched);
+            if matched.len() == matcher.target_count {
+                break;
             }
-            if global
-                .data
-                .values()
-                .any(|v| value_mentions_asset_path(v, target))
-            {
-                seen.insert(key.clone());
-            }
+        }
+        for &idx in &matched {
+            doc_counts[idx] += 1;
         }
     }
 
-    for ((site, handle), nav) in &graph.navigations {
-        let key = format!("nav:{site}:{handle}");
-        for &target in &normalized_targets {
-            let Some(seen) = per_asset_refs.get_mut(target) else {
-                continue;
-            };
-            if seen.contains(&key) {
-                continue;
-            }
-            if nav_nodes_reference_asset(&nav.tree, target) {
-                seen.insert(key.clone());
-            }
+    for nav in graph.navigations.values() {
+        matched.clear();
+        matcher.scan_nav_nodes(&nav.tree, &mut matched);
+        for &idx in &matched {
+            doc_counts[idx] += 1;
         }
     }
 
-    for (path, set) in per_asset_refs {
-        counts.insert(path.to_owned(), set.len());
+    for (idx, path) in unique_targets.into_iter().enumerate() {
+        counts.insert(path.to_owned(), doc_counts[idx]);
     }
     counts
 }

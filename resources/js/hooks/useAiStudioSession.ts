@@ -466,30 +466,39 @@ export function useAiStudioSession({
                             : typeof payload.stoppedBy === 'string'
                               ? payload.stoppedBy
                               : null;
+                    const finishReason =
+                        typeof payload.finish_reason === 'string'
+                            ? payload.finish_reason
+                            : typeof payload.finishReason === 'string'
+                              ? payload.finishReason
+                              : null;
                     const finalOutput =
                         typeof payload.output === 'string'
                             ? payload.output
                             : typeof payload.text === 'string'
                               ? payload.text
                               : null;
-                    if (!finalOutput || !finalOutput.trim()) {
-                        let haltMessage: string | null = null;
-                        if (stoppedBy === 'middleware') {
-                            haltMessage =
-                                'AI Studio paused because the daily token budget was reached.';
-                        } else if (stoppedBy === 'max_steps') {
-                            haltMessage =
-                                'AI Studio paused because the maximum step limit was reached.';
-                        } else if (stoppedBy === 'stop_condition') {
-                            haltMessage =
-                                'AI Studio paused because the run step limit or token budget was reached.';
-                        }
-                        if (haltMessage) {
-                            runHalted = true;
-                            errorDetail = haltMessage;
-                            setErrorMessage(haltMessage);
-                            toast.error(haltMessage);
-                        }
+                    const haltedWithoutCompletion =
+                        !finalOutput?.trim() ||
+                        finishReason === 'tool_calls' ||
+                        finishReason === 'continue';
+
+                    let haltMessage: string | null = null;
+                    if (stoppedBy === 'middleware') {
+                        haltMessage =
+                            'AI Studio paused because the daily token budget was reached.';
+                    } else if (stoppedBy === 'max_steps' && haltedWithoutCompletion) {
+                        haltMessage =
+                            'AI Studio paused because the maximum step limit was reached.';
+                    } else if (stoppedBy === 'stop_condition' && haltedWithoutCompletion) {
+                        haltMessage =
+                            'AI Studio paused because the run step limit or token budget was reached.';
+                    }
+                    if (haltMessage) {
+                        runHalted = true;
+                        errorDetail = haltMessage;
+                        setErrorMessage(haltMessage);
+                        toast.error(haltMessage);
                     }
 
                     setTurns((prev) =>

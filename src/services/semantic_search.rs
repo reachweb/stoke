@@ -66,6 +66,55 @@ pub const SEMANTIC_SNIPPET_MAX_CHARS: usize = 180;
 /// bounded (`O(chunk + limit)`) regardless of corpus size.
 pub const SQLITE_VECTOR_SCAN_CHUNK_SIZE: u64 = 256;
 
+fn sanitized_backend_error(context: &str, err: impl std::fmt::Display) -> SearchError {
+    SearchError::Backend(format!(
+        "{context}: {}",
+        crate::services::ai_audit::sanitize_error(&err.to_string())
+    ))
+}
+
+/// Checks whether a PostgreSQL connection's `entry_embeddings.embedding` column is backed by
+/// the native `pgvector` `vector` type.
+async fn query_postgres_embedding_col_is_pgvector(
+    conn: &db::Connection,
+) -> Result<bool, SearchError> {
+    if conn.driver() != Driver::Postgres {
+        return Ok(false);
+    }
+
+    let col_type: Option<String> = db::query!(
+        conn,
+        "SELECT t.typname::text \
+         FROM pg_attribute a \
+         JOIN pg_type t ON t.oid = a.atttypid \
+         WHERE a.attrelid = to_regclass('entry_embeddings') \
+           AND a.attname = 'embedding' \
+           AND NOT a.attisdropped \
+           AND a.attnum > 0"
+    )
+    .scalar()
+    .await
+    .map_err(|err| {
+        sanitized_backend_error(
+            "failed to inspect PostgreSQL entry_embeddings.embedding column type",
+            err,
+        )
+    })?;
+
+    Ok(col_type
+        .as_deref()
+        .is_some_and(|t| t.eq_ignore_ascii_case("vector")))
+}
+
+/// Returns `true` when `conn` is PostgreSQL and `entry_embeddings.embedding` uses the native
+/// `pgvector` `vector` column type (as opposed to vanilla PostgreSQL `TEXT` + `embedding_blob`
+/// cosine fallback).
+pub(crate) async fn postgres_uses_pgvector(conn: &laravel::db::Connection) -> bool {
+    query_postgres_embedding_col_is_pgvector(conn)
+        .await
+        .unwrap_or(false)
+}
+
 /// Packs a slice of `f32` vector components into little-endian bytes for SQLite `BLOB` storage.
 #[must_use]
 pub fn pack_f32_le(values: &[f32]) -> Vec<u8> {
@@ -467,32 +516,7 @@ impl LaravelSemanticSearch {
     }
 
     async fn detect_storage_mode(conn: &db::Connection) -> Result<EmbeddingStorageMode, SearchError> {
-        if conn.driver() != Driver::Postgres {
-            return Ok(EmbeddingStorageMode::Blob);
-        }
-
-        let col_type: Option<String> = db::query!(
-            conn,
-            "SELECT t.typname::text \
-             FROM pg_attribute a \
-             JOIN pg_type t ON t.oid = a.atttypid \
-             WHERE a.attrelid = to_regclass('entry_embeddings') \
-               AND a.attname = 'embedding' \
-               AND NOT a.attisdropped \
-               AND a.attnum > 0"
-        )
-        .scalar()
-        .await
-        .map_err(|err| {
-            SearchError::Backend(format!(
-                "failed to inspect PostgreSQL entry_embeddings.embedding column type: {err}"
-            ))
-        })?;
-
-        if col_type
-            .as_deref()
-            .is_some_and(|t| t.eq_ignore_ascii_case("vector"))
-        {
+        if query_postgres_embedding_col_is_pgvector(conn).await? {
             Ok(EmbeddingStorageMode::PgVector)
         } else {
             Ok(EmbeddingStorageMode::Blob)
@@ -507,14 +531,14 @@ impl LaravelSemanticSearch {
         } else {
             db::default_connection()
         }
-        .map_err(|err| SearchError::Backend(format!("database connection unavailable: {err}")))?;
+        .map_err(|err| sanitized_backend_error("database connection unavailable", err))?;
 
         let has_table = conn
             .schema()
             .has_table("entry_embeddings")
             .await
             .map_err(|err| {
-                SearchError::Backend(format!("failed to inspect entry_embeddings schema: {err}"))
+                sanitized_backend_error("failed to inspect entry_embeddings schema", err)
             })?;
         if !has_table {
             return Err(SearchError::NotConfigured(
@@ -545,9 +569,10 @@ impl LaravelSemanticSearch {
             Ok(false) => Err(SearchError::Backend(
                 "daily workspace AI token budget exhausted".to_owned(),
             )),
-            Err(err) => Err(SearchError::Backend(format!(
-                "failed to verify daily AI token budget: {err}"
-            ))),
+            Err(err) => Err(sanitized_backend_error(
+                "failed to verify daily AI token budget",
+                err,
+            )),
         }
     }
 
@@ -580,11 +605,77 @@ impl LaravelSemanticSearch {
             }
         }
         .map_err(|err| {
-            SearchError::Backend(format!(
-                "failed to query existing entry_embeddings metadata: {err}"
-            ))
+            sanitized_backend_error("failed to query existing entry_embeddings metadata", err)
         })?;
         Ok(rows)
+    }
+
+    fn filter_live_docs_for_persist(
+        live_graph: &ContentGraph,
+        docs: &[PendingDocument],
+        vectors: Vec<laravel::ai::Embedding>,
+    ) -> (
+        Vec<PendingDocument>,
+        Vec<laravel::ai::Embedding>,
+        Vec<(String, String)>,
+    ) {
+        let mut valid_docs = Vec::with_capacity(docs.len());
+        let mut valid_vectors = Vec::with_capacity(vectors.len());
+        let mut deleted_keys = Vec::new();
+
+        for (doc, vector) in docs.iter().zip(vectors) {
+            let Some(live_entry) = live_graph
+                .entries_by_id
+                .get(&doc.entry_id)
+                .filter(|e| e.site == doc.site)
+            else {
+                deleted_keys.push((doc.entry_id.clone(), doc.site.clone()));
+                continue;
+            };
+
+            let (_title, _body, live_doc_text) =
+                build_entry_embedding_text(live_entry, live_graph);
+            let live_hash = compute_embedding_content_hash(
+                &live_entry.collection,
+                &live_entry.site,
+                &live_doc_text,
+            );
+            if live_hash != doc.content_hash {
+                // Live entry diverged while HTTP embeddings were in flight; skip stale write.
+                continue;
+            }
+
+            let mut refreshed = doc.clone();
+            refreshed.status = entry_status_slug(live_entry.status).to_owned();
+            valid_docs.push(refreshed);
+            valid_vectors.push(vector);
+        }
+
+        (valid_docs, valid_vectors, deleted_keys)
+    }
+
+    async fn prune_deleted_embedding_keys(
+        keys: Vec<(String, String)>,
+    ) -> Result<usize, SearchError> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let deleted = db::transaction(async move |_tx| {
+            let mut total = 0u64;
+            for (entry_id, site) in keys {
+                total += EntryEmbedding::query()
+                    .filter(EntryEmbedding::entry_id.eq(&entry_id))
+                    .filter(EntryEmbedding::site.eq(&site))
+                    .delete()
+                    .await?;
+            }
+            Ok::<_, laravel::Error>(total)
+        })
+        .await
+        .map_err(|err| {
+            sanitized_backend_error("failed to prune deleted entry_embeddings rows", err)
+        })?;
+        Ok(usize::try_from(deleted).unwrap_or(0))
     }
 
     async fn persist_chunk_upserts(
@@ -683,7 +774,7 @@ impl LaravelSemanticSearch {
             Ok::<_, laravel::Error>(())
         })
         .await
-        .map_err(|err| SearchError::Backend(format!("failed to persist entry_embeddings: {err}")))?;
+        .map_err(|err| sanitized_backend_error("failed to persist entry_embeddings", err))?;
 
         Ok(())
     }
@@ -752,9 +843,7 @@ impl SemanticSearchIndex for LaravelSemanticSearch {
                             .first()
                             .await
                             .map_err(|err| {
-                                SearchError::Backend(format!(
-                                    "failed to query entry_embeddings: {err}"
-                                ))
+                                sanitized_backend_error("failed to query entry_embeddings", err)
                             })?;
 
                         if let Some(mut row_existing) = existing {
@@ -783,9 +872,10 @@ impl SemanticSearchIndex for LaravelSemanticSearch {
                                     })
                                     .await
                                     .map_err(|err| {
-                                        SearchError::Backend(format!(
-                                            "failed to update entry_embeddings metadata: {err}"
-                                        ))
+                                        sanitized_backend_error(
+                                            "failed to update entry_embeddings metadata",
+                                            err,
+                                        )
                                     })?;
                                 }
                                 return Ok(false);
@@ -810,9 +900,10 @@ impl SemanticSearchIndex for LaravelSemanticSearch {
                                 .first()
                                 .await
                                 .map_err(|err| {
-                                    SearchError::Backend(format!(
-                                        "failed to query entry_embeddings: {err}"
-                                    ))
+                                    sanitized_backend_error(
+                                        "failed to query entry_embeddings",
+                                        err,
+                                    )
                                 })?;
 
                         if let Some(row_existing) = existing {
@@ -848,9 +939,10 @@ impl SemanticSearchIndex for LaravelSemanticSearch {
                                     })
                                     .await
                                     .map_err(|err| {
-                                        SearchError::Backend(format!(
-                                            "failed to update entry_embeddings metadata: {err}"
-                                        ))
+                                        sanitized_backend_error(
+                                            "failed to update entry_embeddings metadata",
+                                            err,
+                                        )
                                     })?;
                                 }
                                 return Ok(false);
@@ -877,7 +969,7 @@ impl SemanticSearchIndex for LaravelSemanticSearch {
                 };
 
                 let response = pending.await.map_err(|err| {
-                    SearchError::Backend(format!("embedding generation failed: {err}"))
+                    sanitized_backend_error("embedding generation failed", err)
                 })?;
 
                 let doc = PendingDocument {
@@ -888,13 +980,30 @@ impl SemanticSearchIndex for LaravelSemanticSearch {
                     content_hash,
                     text: doc_text,
                 };
+                // Re-check live `ContentGraph` right before persisting so entries deleted or
+                // edited while HTTP embeddings were in flight are pruned/skipped instead of
+                // resurrecting deleted rows or overwriting newer content with stale vectors.
+                let live_graph = self.content_store.load();
+                let (valid_docs, valid_vectors, deleted_keys) =
+                    Self::filter_live_docs_for_persist(
+                        &live_graph,
+                        &[doc],
+                        vec![response.embedding],
+                    );
+                if !deleted_keys.is_empty() {
+                    let _ = Self::prune_deleted_embedding_keys(deleted_keys).await?;
+                    return Ok(false);
+                }
+                if valid_docs.is_empty() {
+                    return Ok(false);
+                }
                 // Persist configured `(target.provider, target.model)` consistently so
                 // canonicalized/versioned upstream response names (e.g. `models/...`) never
                 // break incremental BLAKE3 hash-skip or query-time SQL filters.
                 Self::persist_chunk_upserts(
                     mode,
-                    &[doc],
-                    &[response.embedding],
+                    &valid_docs,
+                    &valid_vectors,
                     &target.provider,
                     &target.model,
                     target.dimensions,
@@ -921,9 +1030,7 @@ impl SemanticSearchIndex for LaravelSemanticSearch {
                 } else {
                     db::default_connection()
                 }
-                .map_err(|err| {
-                    SearchError::Backend(format!("database connection unavailable: {err}"))
-                })?;
+                .map_err(|err| sanitized_backend_error("database connection unavailable", err))?;
 
                 if !conn
                     .schema()
@@ -944,7 +1051,7 @@ impl SemanticSearchIndex for LaravelSemanticSearch {
                 })
                 .await
                 .map_err(|err| {
-                    SearchError::Backend(format!("failed to delete entry_embeddings row: {err}"))
+                    sanitized_backend_error("failed to delete entry_embeddings row", err)
                 })?;
 
                 Ok(usize::try_from(deleted).unwrap_or(0))
@@ -1059,9 +1166,10 @@ impl SemanticSearchIndex for LaravelSemanticSearch {
                     })
                     .await
                     .map_err(|err| {
-                        SearchError::Backend(format!(
-                            "failed to synchronize entry_embeddings metadata/deletions: {err}"
-                        ))
+                        sanitized_backend_error(
+                            "failed to synchronize entry_embeddings metadata/deletions",
+                            err,
+                        )
                     })?;
                     report.removed = usize::try_from(removed).unwrap_or(0);
                 }
@@ -1090,13 +1198,15 @@ impl SemanticSearchIndex for LaravelSemanticSearch {
                     pending.without_cache()
                 };
 
+                let mut processed_docs = 0usize;
                 let mut stream = pending.stream();
                 while let Some(batch_result) = stream.next().await {
                     let batch = batch_result.map_err(|err| {
-                        SearchError::Backend(format!("streaming embeddings batch failed: {err}"))
+                        sanitized_backend_error("streaming embeddings batch failed", err)
                     })?;
+                    let batch_len = batch.embeddings.len();
                     let start = batch.offset;
-                    let end = start.checked_add(batch.embeddings.len()).ok_or_else(|| {
+                    let end = start.checked_add(batch_len).ok_or_else(|| {
                         SearchError::Backend("embedding batch offset overflow".to_owned())
                     })?;
                     if end > to_embed.len() {
@@ -1107,20 +1217,32 @@ impl SemanticSearchIndex for LaravelSemanticSearch {
                     }
 
                     let slice_docs = &to_embed[start..end];
-                    Self::persist_chunk_upserts(
-                        mode,
-                        slice_docs,
-                        &batch.embeddings,
-                        &target.provider,
-                        &target.model,
-                        target.dimensions,
-                    )
-                    .await?;
-                    report.indexed += batch.embeddings.len();
+                    // Re-check live `ContentGraph` per chunk so entries deleted or edited while
+                    // HTTP embeddings were in flight are pruned/skipped rather than persisted stale.
+                    let live_graph = self.content_store.load();
+                    let (valid_docs, valid_vectors, deleted_keys) =
+                        Self::filter_live_docs_for_persist(&live_graph, slice_docs, batch.embeddings);
+                    if !valid_docs.is_empty() {
+                        Self::persist_chunk_upserts(
+                            mode,
+                            &valid_docs,
+                            &valid_vectors,
+                            &target.provider,
+                            &target.model,
+                            target.dimensions,
+                        )
+                        .await?;
+                        report.indexed += valid_docs.len();
+                    }
+                    if !deleted_keys.is_empty() {
+                        report.removed +=
+                            Self::prune_deleted_embedding_keys(deleted_keys).await?;
+                    }
+                    processed_docs = processed_docs.saturating_add(batch_len);
 
                     // Re-check daily token budget between streamed batches so large corpus
                     // rebuilds halt promptly when workspace spend reaches the configured cap.
-                    if report.indexed < to_embed.len() {
+                    if processed_docs < to_embed.len() {
                         self.check_daily_budget(&stoke_config).await?;
                     }
                 }
@@ -1187,32 +1309,40 @@ impl SemanticSearchIndex for LaravelSemanticSearch {
     }
 }
 
-/// Wrapper ordering [`SemanticHit`] worst-first for a bounded top-`k` [`BinaryHeap`]:
-/// `pop()` always evicts the lowest-scoring (or lexicographically largest on ties) hit.
-struct WorstFirstHit(SemanticHit);
+/// Lightweight candidate wrapper ordering scored keys worst-first for a bounded top-`k`
+/// [`BinaryHeap`]: `peek()` is the current threshold element and `pop()` always evicts the
+/// lowest-scoring (or lexicographically largest on ties) candidate without extracting titles or
+/// snippets until the final `<= limit` results are materialized.
+#[derive(Debug, Clone)]
+struct WorstFirstCandidate {
+    score: f64,
+    entry_id: String,
+    collection: String,
+    site: String,
+}
 
-impl PartialEq for WorstFirstHit {
+impl PartialEq for WorstFirstCandidate {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other) == Ordering::Equal
     }
 }
 
-impl Eq for WorstFirstHit {}
+impl Eq for WorstFirstCandidate {}
 
-impl PartialOrd for WorstFirstHit {
+impl PartialOrd for WorstFirstCandidate {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl Ord for WorstFirstHit {
+impl Ord for WorstFirstCandidate {
     fn cmp(&self, other: &Self) -> Ordering {
         other
-            .0
             .score
-            .total_cmp(&self.0.score)
-            .then_with(|| self.0.entry_id.cmp(&other.0.entry_id))
-            .then_with(|| self.0.site.cmp(&other.0.site))
+            .total_cmp(&self.score)
+            .then_with(|| self.entry_id.cmp(&other.entry_id))
+            .then_with(|| self.site.cmp(&other.site))
+            .then_with(|| self.collection.cmp(&other.collection))
     }
 }
 
@@ -1269,7 +1399,7 @@ impl LaravelSemanticSearch {
                 };
 
                 let query_response = pending.await.map_err(|err| {
-                    SearchError::Backend(format!("query embedding generation failed: {err}"))
+                    sanitized_backend_error("query embedding generation failed", err)
                 })?;
 
                 let query_vec = query_response.embedding.as_slice();
@@ -1332,9 +1462,10 @@ impl LaravelSemanticSearch {
                             .get()
                             .await
                             .map_err(|err| {
-                                SearchError::Backend(format!(
-                                    "PostgreSQL vector similarity query failed: {err}"
-                                ))
+                                sanitized_backend_error(
+                                    "PostgreSQL vector similarity query failed",
+                                    err,
+                                )
                             })?;
 
                         let mut hits = Vec::with_capacity(rows.len().min(limit));
@@ -1372,7 +1503,7 @@ impl LaravelSemanticSearch {
                     }
                     EmbeddingStorageMode::Blob => {
                         let query_vec_arc = Arc::new(query_vec.to_vec());
-                        let mut top_heap: BinaryHeap<WorstFirstHit> =
+                        let mut top_heap: BinaryHeap<WorstFirstCandidate> =
                             BinaryHeap::with_capacity(limit.saturating_add(1));
                         let mut last_id: i64 = 0;
 
@@ -1415,9 +1546,10 @@ impl LaravelSemanticSearch {
                                 .get()
                                 .await
                                 .map_err(|err| {
-                                    SearchError::Backend(format!(
-                                        "entry_embeddings blob scan query failed: {err}"
-                                    ))
+                                    sanitized_backend_error(
+                                        "entry_embeddings blob scan query failed",
+                                        err,
+                                    )
                                 })?;
 
                             if chunk.is_empty() {
@@ -1430,7 +1562,7 @@ impl LaravelSemanticSearch {
                             // Offload vector unpacking + cosine math off the Tokio executor.
                             let qv = Arc::clone(&query_vec_arc);
                             let scored = tokio::task::spawn_blocking(move || {
-                                let mut matches: Vec<(String, String, String, f64)> = Vec::new();
+                                let mut matches: Vec<(f64, String, String, String)> = Vec::new();
                                 for row in chunk {
                                     if row.dimensions != dims_i32 {
                                         continue;
@@ -1448,10 +1580,10 @@ impl LaravelSemanticSearch {
                                     };
                                     if score >= clamped_min_sim {
                                         matches.push((
+                                            score,
                                             row.entry_id,
                                             row.collection,
                                             row.site,
-                                            score,
                                         ));
                                     }
                                 }
@@ -1459,25 +1591,43 @@ impl LaravelSemanticSearch {
                             })
                             .await
                             .map_err(|err| {
-                                SearchError::Backend(format!(
-                                    "SQLite vector scoring task panicked: {err}"
-                                ))
+                                sanitized_backend_error("SQLite vector scoring task panicked", err)
                             })?;
 
-                            for (entry_id, col, s, score) in scored {
-                                if let Some(hit) = materialize_hit_from_key(
-                                    &entry_id,
-                                    &col,
-                                    &s,
+                            for (score, entry_id, col, s) in scored {
+                                if top_heap.len() >= limit
+                                    && let Some(worst) = top_heap.peek()
+                                    && score < worst.score
+                                {
+                                    continue;
+                                }
+
+                                let Some(entry) = graph.entries_by_id.get(&entry_id) else {
+                                    continue;
+                                };
+                                if entry.site != s || entry.collection != col {
+                                    continue;
+                                }
+                                if published_only && !is_entry_publicly_visible_now(entry, now) {
+                                    continue;
+                                }
+
+                                let candidate = WorstFirstCandidate {
                                     score,
-                                    &graph,
-                                    published_only,
-                                    now,
-                                ) {
-                                    top_heap.push(WorstFirstHit(hit));
-                                    if top_heap.len() > limit {
-                                        top_heap.pop();
+                                    entry_id,
+                                    collection: col,
+                                    site: s,
+                                };
+                                if top_heap.len() >= limit {
+                                    if let Some(worst) = top_heap.peek()
+                                        && candidate >= *worst
+                                    {
+                                        continue;
                                     }
+                                    top_heap.push(candidate);
+                                    top_heap.pop();
+                                } else {
+                                    top_heap.push(candidate);
                                 }
                             }
 
@@ -1486,8 +1636,21 @@ impl LaravelSemanticSearch {
                             }
                         }
 
-                        let mut hits: Vec<SemanticHit> =
-                            top_heap.into_iter().map(|w| w.0).collect();
+                        // Materialize titles and snippets strictly for the final `<= limit` top-k entries.
+                        let mut hits: Vec<SemanticHit> = Vec::with_capacity(top_heap.len());
+                        for candidate in top_heap {
+                            if let Some(hit) = materialize_hit_from_key(
+                                &candidate.entry_id,
+                                &candidate.collection,
+                                &candidate.site,
+                                candidate.score,
+                                &graph,
+                                published_only,
+                                now,
+                            ) {
+                                hits.push(hit);
+                            }
+                        }
                         hits.sort_by(|a, b| {
                             b.score
                                 .total_cmp(&a.score)
@@ -1585,7 +1748,7 @@ impl ReindexEntryEmbeddingJob {
         };
 
         let graph = state.content_store.load();
-        if let Some(entry) = graph
+        let initial_hash = if let Some(entry) = graph
             .entries_by_id
             .get(&self.entry_id)
             .filter(|e| e.site == self.site)
@@ -1593,8 +1756,10 @@ impl ReindexEntryEmbeddingJob {
             if !live_config.ai.enabled {
                 return Ok(());
             }
+            let (_t, _b, doc_text) = build_entry_embedding_text(entry, &graph);
+            let hash = compute_embedding_content_hash(&entry.collection, &entry.site, &doc_text);
             match semantic.upsert_entry(entry, &graph).await {
-                Ok(_) => Ok(()),
+                Ok(_) => Some(hash),
                 Err(SearchError::NotConfigured(msg)) => {
                     tracing::debug!(
                         target: "stoke::search::semantic",
@@ -1603,17 +1768,74 @@ impl ReindexEntryEmbeddingJob {
                         reason = %msg,
                         "skipping ReindexEntryEmbeddingJob because semantic search is not configured"
                     );
-                    Ok(())
+                    return Ok(());
                 }
-                Err(err) => Err(std::io::Error::other(err.to_string()).into()),
+                Err(err) => {
+                    return Err(std::io::Error::other(
+                        crate::services::ai_audit::sanitize_error(&err.to_string()),
+                    )
+                    .into());
+                }
             }
         } else {
             // Prune deleted entry rows directly from SQL with zero external API calls.
             match semantic.remove_entry(&self.entry_id, Some(&self.site)).await {
-                Ok(_) | Err(SearchError::NotConfigured(_)) => Ok(()),
-                Err(err) => Err(std::io::Error::other(err.to_string()).into()),
+                Ok(_) | Err(SearchError::NotConfigured(_)) => None,
+                Err(err) => {
+                    return Err(std::io::Error::other(
+                        crate::services::ai_audit::sanitize_error(&err.to_string()),
+                    )
+                    .into());
+                }
+            }
+        };
+
+        // Re-check live graph before releasing the `unique_for` lock so a concurrent delete or
+        // edit absorbed during execution is reconciled immediately with at most one bounded pass.
+        let after_graph = state.content_store.load();
+        match after_graph
+            .entries_by_id
+            .get(&self.entry_id)
+            .filter(|e| e.site == self.site)
+        {
+            None => {
+                if initial_hash.is_some() {
+                    match semantic.remove_entry(&self.entry_id, Some(&self.site)).await {
+                        Ok(_) | Err(SearchError::NotConfigured(_)) => {}
+                        Err(err) => {
+                            return Err(std::io::Error::other(
+                                crate::services::ai_audit::sanitize_error(&err.to_string()),
+                            )
+                            .into());
+                        }
+                    }
+                }
+            }
+            Some(after_entry) => {
+                let after_cfg = state.content_store.config();
+                if after_cfg.ai.enabled && after_cfg.ai.embeddings.enabled {
+                    let (_t, _b, after_doc) = build_entry_embedding_text(after_entry, &after_graph);
+                    let after_hash = compute_embedding_content_hash(
+                        &after_entry.collection,
+                        &after_entry.site,
+                        &after_doc,
+                    );
+                    if initial_hash.as_deref() != Some(after_hash.as_str()) {
+                        match semantic.upsert_entry(after_entry, &after_graph).await {
+                            Ok(_) | Err(SearchError::NotConfigured(_)) => {}
+                            Err(err) => {
+                                return Err(std::io::Error::other(
+                                    crate::services::ai_audit::sanitize_error(&err.to_string()),
+                                )
+                                .into());
+                            }
+                        }
+                    }
+                }
             }
         }
+
+        Ok(())
     }
 }
 
@@ -1656,6 +1878,7 @@ impl ReconcileSemanticEmbeddingsJob {
         };
 
         let graph = state.content_store.load();
+        let gen_before = graph.generation;
         match semantic.rebuild_all(&graph).await {
             Ok(report) => {
                 tracing::debug!(
@@ -1666,7 +1889,6 @@ impl ReconcileSemanticEmbeddingsJob {
                     removed = report.removed,
                     "reconciled semantic embeddings after GraphReloaded"
                 );
-                Ok(())
             }
             Err(SearchError::NotConfigured(msg)) => {
                 tracing::debug!(
@@ -1675,10 +1897,49 @@ impl ReconcileSemanticEmbeddingsJob {
                     reason = %msg,
                     "skipping ReconcileSemanticEmbeddingsJob because semantic search is not configured"
                 );
-                Ok(())
+                return Ok(());
             }
-            Err(err) => Err(std::io::Error::other(err.to_string()).into()),
+            Err(err) => {
+                return Err(std::io::Error::other(
+                    crate::services::ai_audit::sanitize_error(&err.to_string()),
+                )
+                .into());
+            }
         }
+
+        // If `ContentGraph::generation` advanced while `rebuild_all` was in flight, run one
+        // bounded catch-up pass before releasing the `"workspace"` `unique_for` lock.
+        let after_graph = state.content_store.load();
+        if after_graph.generation != gen_before {
+            let after_cfg = state.content_store.config();
+            if after_cfg.ai.enabled
+                && after_cfg.ai.embeddings.enabled
+                && after_cfg.ai.embeddings.auto_index_on_save
+            {
+                match semantic.rebuild_all(&after_graph).await {
+                    Ok(catchup) => {
+                        tracing::debug!(
+                            target: "stoke::search::semantic",
+                            generation_before = gen_before,
+                            generation_after = after_graph.generation,
+                            indexed = catchup.indexed,
+                            skipped = catchup.skipped,
+                            removed = catchup.removed,
+                            "completed catch-up semantic reconciliation after concurrent graph reload"
+                        );
+                    }
+                    Err(SearchError::NotConfigured(_)) => {}
+                    Err(err) => {
+                        return Err(std::io::Error::other(
+                            crate::services::ai_audit::sanitize_error(&err.to_string()),
+                        )
+                        .into());
+                    }
+                }
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -2024,15 +2285,12 @@ mod tests {
     }
 
     #[test]
-    fn worst_first_hit_heap_retains_exact_top_k_with_deterministic_ties() {
-        let mk = |id: &str, site: &str, score: f64| SemanticHit {
+    fn worst_first_candidate_heap_retains_exact_top_k_with_deterministic_ties() {
+        let mk = |id: &str, site: &str, score: f64| WorstFirstCandidate {
+            score,
             entry_id: id.to_owned(),
             collection: "articles".to_owned(),
             site: site.to_owned(),
-            title: id.to_owned(),
-            slug: id.to_owned(),
-            snippet: String::new(),
-            score,
         };
 
         let candidates = vec![
@@ -2045,15 +2303,21 @@ mod tests {
         ];
 
         let limit = 3;
-        let mut heap: BinaryHeap<WorstFirstHit> = BinaryHeap::with_capacity(limit + 1);
-        for hit in candidates {
-            heap.push(WorstFirstHit(hit));
+        let mut heap: BinaryHeap<WorstFirstCandidate> = BinaryHeap::with_capacity(limit + 1);
+        for candidate in candidates {
+            if heap.len() >= limit
+                && let Some(worst) = heap.peek()
+                && (candidate.score < worst.score || candidate >= *worst)
+            {
+                continue;
+            }
+            heap.push(candidate);
             if heap.len() > limit {
                 heap.pop();
             }
         }
 
-        let mut top: Vec<SemanticHit> = heap.into_iter().map(|w| w.0).collect();
+        let mut top: Vec<WorstFirstCandidate> = heap.into_iter().collect();
         top.sort_by(|a, b| {
             b.score
                 .total_cmp(&a.score)
@@ -2066,5 +2330,19 @@ mod tests {
             .map(|h| (h.entry_id.as_str(), h.site.as_str()))
             .collect();
         assert_eq!(keys, vec![("d", "default"), ("a", "de"), ("a", "default")]);
+    }
+
+    #[test]
+    fn sanitized_backend_error_redacts_upstream_secrets() {
+        let err = sanitized_backend_error(
+            "embedding generation failed",
+            "401 Unauthorized: Bearer sk-live-secret-1234567890 at https://user:pass123@api.example/v1?api_key=AIzaSySecretKey1234567890",
+        );
+        let msg = err.to_string();
+        assert!(!msg.contains("sk-live-secret-1234567890"), "{msg}");
+        assert!(!msg.contains("pass123"), "{msg}");
+        assert!(!msg.contains("AIzaSySecretKey1234567890"), "{msg}");
+        assert!(msg.contains("Bearer [redacted]"), "{msg}");
+        assert!(msg.contains("https://[redacted]@api.example/v1"), "{msg}");
     }
 }

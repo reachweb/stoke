@@ -47,16 +47,18 @@ export interface UseEntryAiActionsOptions {
 
 /**
  * Resolves a top-level or nested `seo` group field path (`data.<handle>` or `data.seo.<subHandle>`)
- * matching `candidates` while respecting `nonLocalizableHandles`.
+ * matching `candidates` (and optional `groupCandidates` for nested `seo` subfields) while
+ * respecting `nonLocalizableHandles`.
  */
 function resolveSeoFieldPath(
     allFields: readonly ResolvedFieldDef[],
     candidates: readonly string[],
     nonLocalizableHandles: ReadonlySet<string>,
+    groupCandidates: readonly string[] = candidates,
 ): Path<EntryFormValues> | null {
     for (const candidate of candidates) {
         if (nonLocalizableHandles.has(candidate)) continue;
-        if (allFields.some((f) => f.handle === candidate)) {
+        if (allFields.some((f) => f.type !== 'group' && f.handle === candidate)) {
             return `data.${candidate}` as Path<EntryFormValues>;
         }
     }
@@ -64,8 +66,9 @@ function resolveSeoFieldPath(
         (f) => f.handle === 'seo' && f.type === 'group' && !nonLocalizableHandles.has('seo'),
     );
     if (seoGroup && Array.isArray(seoGroup.fields)) {
-        for (const candidate of candidates) {
-            if (seoGroup.fields.some((sub) => sub.handle === candidate)) {
+        for (const candidate of groupCandidates) {
+            if (nonLocalizableHandles.has(`seo.${candidate}`)) continue;
+            if (seoGroup.fields.some((sub) => sub.type !== 'group' && sub.handle === candidate)) {
                 return `data.seo.${candidate}` as Path<EntryFormValues>;
             }
         }
@@ -104,7 +107,7 @@ export function useEntryAiActions({
     const [readinessError, setReadinessError] = React.useState<string | null>(null);
     const [externalAiUpdateBanner, setExternalAiUpdateBanner] = React.useState(false);
 
-    const entryKey = `${entryId ?? 'new'}:${entrySite}`;
+    const entryKey = `${collectionHandle}:${entryId ?? 'new'}:${entrySite}`;
     const activeEntryKeyRef = React.useRef(entryKey);
     const seoAbortRef = React.useRef<AbortController | null>(null);
     const readinessAbortRef = React.useRef<AbortController | null>(null);
@@ -172,11 +175,13 @@ export function useEntryAiActions({
                 allFields,
                 ['seo_meta_title', 'meta_title', 'seo_title'],
                 nonLocalizableHandles,
+                ['seo_meta_title', 'meta_title', 'seo_title', 'title'],
             );
             const descPath = resolveSeoFieldPath(
                 allFields,
                 ['seo_meta_description', 'meta_description', 'seo_description'],
                 nonLocalizableHandles,
+                ['seo_meta_description', 'meta_description', 'seo_description', 'description'],
             );
             const excerptPath = resolveSeoFieldPath(
                 allFields,

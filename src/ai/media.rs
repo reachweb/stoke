@@ -29,7 +29,8 @@ use stoke_core::search::extract_searchable_entry_fields_in_graph;
 use stoke_media::{AssetMeta, AssetMetaUpdate, normalize_asset_rel_path};
 
 use crate::ai::{
-    AiServiceError, apply_workspace_text_provider, ensure_daily_budget_available, sanitize_slug,
+    AiServiceError, apply_provider_to_agent_options, ensure_daily_budget_available,
+    resolve_agent_provider_and_fallbacks, resolve_capability_provider, sanitize_slug,
     truncate_prompt_text,
 };
 use crate::compat::ai::{
@@ -119,6 +120,10 @@ pub struct AssetAltTextAgent {
     pub daily_token_budget: Option<u64>,
     /// Per-step output token ceiling.
     pub max_tokens_per_request: Option<u32>,
+    /// Resolved primary AI provider name from live workspace config.
+    pub provider: Option<String>,
+    /// Ordered fallback AI provider names from live workspace config.
+    pub fallback_providers: Vec<String>,
 }
 
 impl AssetAltTextAgent {
@@ -129,12 +134,28 @@ impl AssetAltTextAgent {
         locale: impl Into<String>,
         ai_config: &AiConfig,
     ) -> Self {
+        let (provider, fallback_providers) =
+            resolve_agent_provider_and_fallbacks(ai_config, None);
         Self {
             brand_name: brand_name.into(),
             locale: locale.into(),
             daily_token_budget: ai_config.daily_token_budget,
             max_tokens_per_request: Some(ai_config.max_tokens_per_request.min(512)),
+            provider,
+            fallback_providers,
         }
+    }
+
+    /// Overrides primary and fallback providers resolved from live workspace & env config.
+    #[must_use]
+    pub fn with_provider_routing(
+        mut self,
+        provider: Option<String>,
+        fallback_providers: Vec<String>,
+    ) -> Self {
+        self.provider = provider;
+        self.fallback_providers = fallback_providers;
+        self
     }
 }
 
@@ -167,7 +188,7 @@ impl Agent for AssetAltTextAgent {
         if let Some(max_tokens) = self.max_tokens_per_request {
             opts = opts.max_tokens(max_tokens);
         }
-        opts
+        apply_provider_to_agent_options(opts, self.provider.as_deref(), &self.fallback_providers)
     }
 
     fn middleware(&self) -> Vec<BoxedMiddleware> {
@@ -232,23 +253,23 @@ pub async fn generate_asset_alt_text_in_locale(
     )
     .await?;
 
+    let (provider, fallbacks) =
+        resolve_agent_provider_and_fallbacks(&live_config.ai, Some(ai_config));
     let agent = AssetAltTextAgent::from_config(
         live_config.brand.name.clone(),
         target_locale,
         &live_config.ai,
-    );
+    )
+    .with_provider_routing(provider, fallbacks);
 
     let file_name = normalized.rsplit('/').next().unwrap_or(&normalized);
-    let pending = apply_workspace_text_provider(
-        agent
-            .prompt(format!(
-                "Generate concise, accessible alt text and an optional caption for the attached raster image `{file_name}`."
-            ))
-            .attach(attachment),
-        &live_config.ai,
-        ai_config,
-    );
-    let response = pending.await.map_err(AiServiceError::provider)?;
+    let response = agent
+        .prompt(format!(
+            "Generate concise, accessible alt text and an optional caption for the attached raster image `{file_name}`."
+        ))
+        .attach(attachment)
+        .await
+        .map_err(AiServiceError::provider)?;
 
     if response.stopped_by == StoppedBy::Middleware {
         return Err(AiServiceError::BudgetExhausted);
@@ -357,6 +378,9 @@ pub async fn transcribe_audio_asset(
     .await?;
 
     let mut pending = ai::transcribe(attachment);
+    if let Some(provider) = resolve_capability_provider(ai_config, AiCapability::Transcription) {
+        pending = pending.provider(provider);
+    }
     if let Some(lang) = options
         .language
         .as_deref()
@@ -513,6 +537,9 @@ pub async fn narrate_entry_audio(
 
     let bounded_script = truncate_prompt_text(&narration_source, MAX_NARRATION_CHARS);
     let mut pending = ai::audio(bounded_script);
+    if let Some(provider) = resolve_capability_provider(ai_config, AiCapability::Audio) {
+        pending = pending.provider(provider);
+    }
 
     if let Some(raw_voice) = options
         .voice
@@ -738,6 +765,9 @@ pub async fn generate_image_asset(
     let folder = sanitize_destination_folder(options.folder.as_deref().unwrap_or("generated"))?;
 
     let mut pending = ai::image(clean_prompt.to_owned());
+    if let Some(provider) = resolve_capability_provider(ai_config, AiCapability::Images) {
+        pending = pending.provider(provider);
+    }
 
     if let Some(raw_size) = options
         .size

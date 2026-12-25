@@ -30,8 +30,9 @@ pub use config::{
     build_ai_config_from_baseline, capability_policy_enabled, current_ai_env_baseline,
     ensure_ai_alt_text_enabled, ensure_ai_capability, is_provider_configured,
     model_tier_to_laravel, provider_name_for_capability, provider_supports_capability,
+    resolve_live_ai_config,
 };
-pub(crate) use config::configure_laravel_ai_from_stoke;
+pub(crate) use config::{configure_laravel_ai_from_stoke, sanitize_unregistered_ai_defaults};
 pub use status::{
     AiCapabilityStatus, AiProviderStatus, AiStatusReport, AiTokenBudgetStatus,
     build_ai_status_report, configured_capabilities_map, read_daily_token_usage_readonly,

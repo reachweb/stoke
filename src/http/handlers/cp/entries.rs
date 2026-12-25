@@ -3553,6 +3553,19 @@ pub async fn bulk(
                 delete_all_autosaves_for_entry(&entry.id).await;
                 cleanup_entry_workflows_on_delete(&entry.id, &entry.site).await;
                 delete_localization_states_for_entry(&entry.id).await;
+                {
+                    let entry_id_key = entry.id.clone();
+                    let now_ts =
+                        chrono_to_jiff(Utc::now()).unwrap_or_else(|_| laravel::now().timestamp());
+                    let _ = db::transaction(async move |_tx| {
+                        db::query!(
+                            "UPDATE ai_proposals SET status = 'rejected', decided_at = {now_ts}, updated_at = {now_ts} WHERE kind = 'seo_metadata' AND status = 'pending' AND target_key = {entry_id_key}"
+                        )
+                        .update()
+                        .await
+                    })
+                    .await;
+                }
                 let deleted_title = entry_display_title(entry);
                 broadcast_entry_deleted(entry, &deleted_title, Some(user.name.clone())).await;
                 affected_ids.push(entry.id.clone());

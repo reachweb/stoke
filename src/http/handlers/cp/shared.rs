@@ -649,30 +649,13 @@ pub async fn build_shared_props(request: &Request) -> laravel::Result<Props> {
         })
         .unwrap_or_default();
 
-    // Count pending AI/MCP reviews and staged AI proposals only when the signed-in user holds
-    // permission to view the AI / MCP Inbox (avoiding needless SQL queries and cross-role leaks).
-    let can_view_ai_inbox = auth.user.as_ref().is_some_and(|u| {
-        u.is_super_admin
-            || u.permissions.iter().any(|granted| {
-                AI_INBOX_VIEW_PERMISSIONS
-                    .iter()
-                    .any(|perm| User::permission_matches(granted, perm, None))
-            })
-    });
-    let ai_pending_count: u64 = if can_view_ai_inbox {
-        let pending_reviews = EditorialReview::query()
-            .filter(EditorialReview::status.eq("in_review"))
-            .count()
-            .await
-            .unwrap_or(0);
-        let pending_proposals = AiProposal::query()
-            .filter(AiProposal::status.eq("pending"))
-            .count()
-            .await
-            .unwrap_or(0);
-        pending_reviews.saturating_add(pending_proposals)
-    } else {
-        0
+    // Count pending AI/MCP reviews and staged AI proposals strictly scoped to the signed-in
+    // user's collection and asset RBAC (mirroring `ai_inbox.rs` and `ai_proposals.rs`).
+    let ai_pending_count: u64 = match auth.user.as_ref() {
+        Some(user) if shared_user_allows_any(user, AI_INBOX_VIEW_PERMISSIONS, None) => {
+            count_visible_ai_pending(user).await
+        }
+        _ => 0,
     };
 
     let app_config = laravel::config();
@@ -711,6 +694,132 @@ pub async fn build_shared_props(request: &Request) -> laravel::Result<Props> {
         reverb,
         ai,
     })
+}
+
+fn shared_user_allows_any(user: &SharedUser, permissions: &[&str], scope: Option<&str>) -> bool {
+    user.is_super_admin
+        || user.permissions.iter().any(|granted| {
+            permissions
+                .iter()
+                .any(|perm| User::permission_matches(granted, perm, scope))
+        })
+}
+
+/// Returns `true` when `user` is permitted to view entry content in collection `handle`
+/// (mirroring `ai_proposals::user_can_view_collection`: excludes `collections.manage` and
+/// `blueprints.manage`).
+fn shared_user_can_view_collection_entries(user: &SharedUser, handle: &str) -> bool {
+    if user.is_super_admin {
+        return true;
+    }
+    user.permissions.iter().any(|granted| {
+        User::permission_matches(granted, "settings.manage", None)
+            || User::permission_matches(granted, "entries.view", Some(handle))
+            || User::permission_matches(granted, "entries.edit", Some(handle))
+            || User::permission_matches(granted, "entries.publish", Some(handle))
+            || User::permission_matches(granted, "entries.create", Some(handle))
+    })
+}
+
+async fn count_visible_ai_pending(user: &SharedUser) -> u64 {
+    let has_global_reviews =
+        shared_user_allows_any(user, &["reviews.manage", "settings.manage"], None);
+    let has_all_entry_collections = shared_user_allows_any(
+        user,
+        &[
+            "settings.manage",
+            "entries.view",
+            "entries.edit",
+            "entries.publish",
+            "entries.create",
+        ],
+        None,
+    );
+    let can_view_assets = shared_user_allows_any(
+        user,
+        &[
+            "settings.manage",
+            "assets.view",
+            "assets.upload",
+            "assets.edit",
+            "assets.manage",
+        ],
+        None,
+    );
+
+    let visible_collections: Vec<String> = if has_all_entry_collections {
+        Vec::new()
+    } else {
+        let mut set: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if let Ok(state) = laravel::resolve::<AppState>().await {
+            let graph = state.content_store.load();
+            for col in graph.collections.keys() {
+                if shared_user_can_view_collection_entries(user, col) {
+                    set.insert(col.clone());
+                }
+            }
+        }
+        for granted in &user.permissions {
+            if let Some((_, scope)) = granted.trim().split_once(':') {
+                let s = scope.trim();
+                if !s.is_empty() && s != "*" && shared_user_can_view_collection_entries(user, s) {
+                    set.insert(s.to_owned());
+                }
+            }
+        }
+        set.into_iter().collect()
+    };
+
+    let pending_reviews = if has_global_reviews || has_all_entry_collections {
+        EditorialReview::query()
+            .filter(EditorialReview::status.eq("in_review"))
+            .count()
+            .await
+            .unwrap_or(0)
+    } else if visible_collections.is_empty() {
+        0
+    } else {
+        EditorialReview::query()
+            .filter(EditorialReview::status.eq("in_review"))
+            .filter(EditorialReview::collection.is_in(visible_collections.clone()))
+            .count()
+            .await
+            .unwrap_or(0)
+    };
+
+    let pending_alt_proposals = if can_view_assets {
+        AiProposal::query()
+            .filter(AiProposal::kind.eq("alt_text"))
+            .filter(AiProposal::status.eq("pending"))
+            .count()
+            .await
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let pending_seo_proposals = if has_all_entry_collections {
+        AiProposal::query()
+            .filter(AiProposal::kind.eq("seo_metadata"))
+            .filter(AiProposal::status.eq("pending"))
+            .count()
+            .await
+            .unwrap_or(0)
+    } else if visible_collections.is_empty() {
+        0
+    } else {
+        AiProposal::query()
+            .filter(AiProposal::kind.eq("seo_metadata"))
+            .filter(AiProposal::status.eq("pending"))
+            .filter(AiProposal::collection.is_in(visible_collections))
+            .count()
+            .await
+            .unwrap_or(0)
+    };
+
+    pending_reviews
+        .saturating_add(pending_alt_proposals)
+        .saturating_add(pending_seo_proposals)
 }
 
 /// Returns `true` when `user` is permitted to see collection `handle` in the Control Panel

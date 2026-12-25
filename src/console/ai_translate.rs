@@ -130,16 +130,44 @@ impl AiTranslateCommand {
                 .unwrap_or_else(|| "batch".to_owned()),
         );
 
-        let lock = laravel::cache::lock(&lock_key, 15.minutes())?;
-        if let Some(code) = lock
+        let lock = match laravel::cache::lock(&lock_key, 15.minutes()) {
+            Ok(lock) => lock,
+            Err(err) => {
+                return emit_translate_error(
+                    console,
+                    as_json,
+                    &collection,
+                    &target_site,
+                    dry_run,
+                    &format!("Failed to initialize command lock: {err}"),
+                    1,
+                );
+            }
+        };
+        match lock
             .get(|| Box::pin(execute_ai_translate(self, console)))
-            .await?
+            .await
         {
-            return Ok(code);
+            Ok(Some(code)) => Ok(code),
+            Ok(None) => emit_translate_error(
+                console,
+                as_json,
+                &collection,
+                &target_site,
+                dry_run,
+                "The [ai:translate] command is already running for this target.",
+                1,
+            ),
+            Err(err) => emit_translate_error(
+                console,
+                as_json,
+                &collection,
+                &target_site,
+                dry_run,
+                &format!("Failed to execute [ai:translate]: {err}"),
+                1,
+            ),
         }
-
-        let msg = "The [ai:translate] command is already running for this target.";
-        emit_translate_error(console, as_json, &collection, &target_site, dry_run, msg, 1)
     }
 }
 
@@ -378,15 +406,30 @@ async fn execute_ai_translate(
     let mut failed_count = 0usize;
 
     for source_entry in targets {
-        match translate_entry_with_validation(
-            &state,
-            &source_entry,
-            &target_site,
-            cmd.overwrite,
-            ai_cfg,
-        )
-        .await
-        {
+        let translate_res = if let Some(ref guard) = external_conn_guard {
+            laravel::db::manager()
+                .using_connection(
+                    guard.name(),
+                    translate_entry_with_validation(
+                        &state,
+                        &source_entry,
+                        &target_site,
+                        cmd.overwrite,
+                        ai_cfg,
+                    ),
+                )
+                .await
+        } else {
+            translate_entry_with_validation(
+                &state,
+                &source_entry,
+                &target_site,
+                cmd.overwrite,
+                ai_cfg,
+            )
+            .await
+        };
+        match translate_res {
             Ok(validated) => {
                 if cmd.dry_run {
                     translated_count += 1;

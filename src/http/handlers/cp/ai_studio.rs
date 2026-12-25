@@ -25,6 +25,7 @@
 //!   (`403 owner_approval_required`), because the task runs with its owner's permissions.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::num::IntErrorKind;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -51,7 +52,7 @@ use serde_json::{Value, json};
 use crate::ai::agents::{EDITORIAL_MAX_CONVERSATION_MESSAGES, StokeEditorialAgent};
 use crate::ai::ensure_daily_budget_available;
 use crate::ai::tools::EditorSession;
-use crate::compat::ai::{AiCapability, ensure_ai_capability};
+use crate::compat::ai::{AiCapability, ensure_ai_capability, resolve_live_ai_config};
 use crate::compat::workflow::{WorkflowController, WorkflowRunSummary, jiff_to_chrono};
 use crate::http::errors::cp_json_error;
 use crate::http::handlers::cp::ai_shared::{
@@ -68,6 +69,8 @@ use crate::workflows::{
 
 /// Maximum message/prompt length accepted by `/cp/api/ai/chat` and `/cp/api/ai/tasks`.
 const MAX_PROMPT_CHARS: usize = 32_000;
+/// Maximum page index accepted by `GET /cp/api/ai/conversations` to prevent SQL `OFFSET` overflow.
+const MAX_CONVERSATIONS_PAGE: u64 = 100_000;
 /// Default page size for `GET /cp/api/ai/conversations`.
 const DEFAULT_CONVERSATIONS_PER_PAGE: u64 = 20;
 /// Maximum page size for `GET /cp/api/ai/conversations`.
@@ -130,6 +133,11 @@ struct StartTaskRequestPayload {
     prompt: String,
     #[serde(default)]
     site: Option<String>,
+}
+
+#[derive(Debug, db::FromRow)]
+struct ConversationIdRow {
+    id: String,
 }
 
 #[derive(Debug, db::FromRow)]
@@ -223,24 +231,28 @@ pub async fn list_conversations(
         .await?;
 
     let offset = page.saturating_sub(1).saturating_mul(per_page);
-    let rows: Vec<ConversationRecordRow> = db::table("agent_conversations")
-        .select([
-            "id",
-            "participant_type",
-            "participant_id",
-            "title",
-            "meta",
-            "created_at",
-            "updated_at",
-        ])
-        .filter(db::col("participant_type").eq(participant_type.as_str()))
-        .filter(db::col("participant_id").eq(participant_id.as_str()))
-        .order_by(db::col("updated_at").desc())
-        .order_by(db::col("id").desc())
-        .limit(per_page)
-        .offset(offset)
-        .get()
-        .await?;
+    let rows: Vec<ConversationRecordRow> = if offset >= total {
+        Vec::new()
+    } else {
+        db::table("agent_conversations")
+            .select([
+                "id",
+                "participant_type",
+                "participant_id",
+                "title",
+                "meta",
+                "created_at",
+                "updated_at",
+            ])
+            .filter(db::col("participant_type").eq(participant_type.as_str()))
+            .filter(db::col("participant_id").eq(participant_id.as_str()))
+            .order_by(db::col("updated_at").desc())
+            .order_by(db::col("id").desc())
+            .limit(per_page)
+            .offset(offset)
+            .get()
+            .await?
+    };
 
     let conv_ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
     let (message_counts, pending_counts) = batch_load_conversation_stats(&conv_ids).await?;
@@ -445,13 +457,27 @@ pub async fn delete_conversation(
     let (participant_type, participant_id) = (&user).participant_identity();
 
     let deleted_result = db::transaction(async move |_tx| {
+        // Lock the parent `agent_conversations` row FIRST (consistent parent-before-child lock
+        // order on PostgreSQL, preventing AB/BA deadlocks with message inserts or pruning).
+        let Some(locked) = db::table("agent_conversations")
+            .select(["id"])
+            .filter(db::col("id").eq(conv_id.as_str()))
+            .filter(db::col("participant_type").eq(participant_type.as_str()))
+            .filter(db::col("participant_id").eq(participant_id.as_str()))
+            .lock_for_update()
+            .first::<ConversationIdRow>()
+            .await?
+        else {
+            return Ok::<_, laravel::Error>(0u64);
+        };
+
         db::table("agent_conversation_messages")
-            .filter(db::col("conversation_id").eq(conv_id.as_str()))
+            .filter(db::col("conversation_id").eq(locked.id.as_str()))
             .delete()
             .await?;
 
         let count = db::table("agent_conversations")
-            .filter(db::col("id").eq(conv_id.as_str()))
+            .filter(db::col("id").eq(locked.id.as_str()))
             .filter(db::col("participant_type").eq(participant_type.as_str()))
             .filter(db::col("participant_id").eq(participant_id.as_str()))
             .delete()
@@ -494,10 +520,17 @@ pub async fn chat(
     session: Session,
     mut request: Request,
 ) -> laravel::Result<Response> {
+    if let Err(resp) = ensure_ai_studio_access(&user, &state).await {
+        return Ok(resp);
+    }
+
     let app_cfg = laravel::config();
-    let ai_cfg = app_cfg.section::<Ai>();
     let live_config = state.content_store.config();
-    if let Err(err) = ensure_ai_capability(&live_config, ai_cfg, AiCapability::Text) {
+    let effective_ai = match resolve_live_ai_config(app_cfg.section::<Ai>(), &live_config) {
+        Ok(ai) => ai,
+        Err(err) => return Ok(err.into_cp_response()),
+    };
+    if let Err(err) = ensure_ai_capability(&live_config, &effective_ai, AiCapability::Text) {
         return Ok(err.into_cp_response());
     }
 
@@ -636,7 +669,10 @@ pub async fn chat(
 
     let site_meta = json!({ CONVERSATION_SITE_META_KEY: active_site });
     let editor_session = build_editor_session(&user, active_site, &state).await;
-    let agent = StokeEditorialAgent::for_editor(Arc::new((*state).clone()), editor_session);
+    let lock_guard = Arc::new(conv_lock);
+    let stream_guard = Arc::clone(&lock_guard) as Arc<dyn std::any::Any + Send + Sync>;
+    let agent = StokeEditorialAgent::for_editor(Arc::new((*state).clone()), editor_session)
+        .with_stream_guard(stream_guard);
 
     let pending = agent
         .for_user(&user)
@@ -644,7 +680,7 @@ pub async fn chat(
         .meta(site_meta)
         .prompt(message.to_owned());
 
-    let stream = attach_optional_lock(pending.stream(), Some(conv_lock));
+    let stream = attach_optional_lock(pending.stream(), Some(lock_guard));
     Ok(into_sse_response(stream, protocol))
 }
 
@@ -661,14 +697,17 @@ pub async fn resume_approvals(
     session: Session,
     mut request: Request,
 ) -> laravel::Result<Response> {
-    let app_cfg = laravel::config();
-    let ai_cfg = app_cfg.section::<Ai>();
-    let live_config = state.content_store.config();
-    if let Err(err) = ensure_ai_capability(&live_config, ai_cfg, AiCapability::Text) {
-        return Ok(err.into_cp_response());
+    if let Err(resp) = ensure_ai_studio_access(&user, &state).await {
+        return Ok(resp);
     }
 
-    if let Err(err) = ensure_daily_budget_available(&live_config.ai).await {
+    let app_cfg = laravel::config();
+    let live_config = state.content_store.config();
+    let effective_ai = match resolve_live_ai_config(app_cfg.section::<Ai>(), &live_config) {
+        Ok(ai) => ai,
+        Err(err) => return Ok(err.into_cp_response()),
+    };
+    if let Err(err) = ensure_ai_capability(&live_config, &effective_ai, AiCapability::Text) {
         return Ok(err.into_cp_response());
     }
 
@@ -728,6 +767,15 @@ pub async fn resume_approvals(
         ));
     }
 
+    // Bare reject-all (`Decision::Reject { reason: None }` for every pending call) terminates
+    // without calling an LLM, so it must remain usable even when the daily token budget is spent.
+    if !is_bare_reject_all(&pending_ids, &decisions)
+        && let Err(err) = ensure_daily_budget_available(&live_config.ai).await
+    {
+        conv_lock.release_now().await;
+        return Ok(err.into_cp_response());
+    }
+
     // Reload under the lock: verify the conversation wasn't deleted concurrently and pick up any
     // site changes from an earlier turn.
     let Some(locked_conv) = load_owned_conversation(&conv.id, &user).await? else {
@@ -782,7 +830,10 @@ pub async fn resume_approvals(
 
     let site_meta = json!({ CONVERSATION_SITE_META_KEY: active_site });
     let editor_session = build_editor_session(&user, active_site, &state).await;
-    let agent = StokeEditorialAgent::for_editor(Arc::new((*state).clone()), editor_session);
+    let lock_guard = Arc::new(conv_lock);
+    let stream_guard = Arc::clone(&lock_guard) as Arc<dyn std::any::Any + Send + Sync>;
+    let agent = StokeEditorialAgent::for_editor(Arc::new((*state).clone()), editor_session)
+        .with_stream_guard(stream_guard);
 
     let pending = agent
         .for_user(&user)
@@ -790,7 +841,7 @@ pub async fn resume_approvals(
         .meta(site_meta)
         .approvals(decisions);
 
-    let stream = attach_optional_lock(pending.stream(), Some(conv_lock));
+    let stream = attach_optional_lock(pending.stream(), Some(lock_guard));
     Ok(into_sse_response(stream, protocol))
 }
 
@@ -806,10 +857,17 @@ pub async fn start_task(
     session: Session,
     mut request: Request,
 ) -> laravel::Result<Response> {
+    if let Err(resp) = ensure_ai_studio_access(&user, &state).await {
+        return Ok(resp);
+    }
+
     let app_cfg = laravel::config();
-    let ai_cfg = app_cfg.section::<Ai>();
     let live_config = state.content_store.config();
-    if let Err(err) = ensure_ai_capability(&live_config, ai_cfg, AiCapability::Text) {
+    let effective_ai = match resolve_live_ai_config(app_cfg.section::<Ai>(), &live_config) {
+        Ok(ai) => ai,
+        Err(err) => return Ok(err.into_cp_response()),
+    };
+    if let Err(err) = ensure_ai_capability(&live_config, &effective_ai, AiCapability::Text) {
         return Ok(err.into_cp_response());
     }
 
@@ -935,6 +993,7 @@ pub async fn show_task(
         _ => Vec::new(),
     };
     let outcome: Option<AiEditorialTaskOutcome> = info.output().ok().flatten();
+    let safe_error = sanitize_task_error(info.error());
 
     Ok(ai_json_response(
         StatusCode::OK,
@@ -950,14 +1009,15 @@ pub async fn show_task(
             "pendingApprovals": pending_approvals,
             "canApprove": is_task_owner(&run_summary, &user),
             "outcome": outcome,
-            "error": info.error(),
+            "error": safe_error,
         }),
     ))
 }
 
 /// `POST /cp/api/ai/tasks/{task_id}/decide` — Submits human [`Decisions`] to resume a suspended
-/// [`AiEditorialTaskWorkflow`], enforcing daily token budget, owner/admin authorization (`404`
-/// across users), and `409 Conflict` (`approval_mismatch`) on non-waiting or mismatched call IDs.
+/// [`AiEditorialTaskWorkflow`], enforcing daily token budget (except bare reject-all),
+/// owner/admin authorization (`404` across users), atomic concurrent-decision deduplication, and
+/// `409 Conflict` (`approval_mismatch`) on non-waiting or mismatched call IDs.
 ///
 /// Tool calls execute with the task owner's permissions, so anyone else may only reject them. Their
 /// reasons go to the audit log and never to the model, where the text could steer the owner's agent;
@@ -969,13 +1029,12 @@ pub async fn decide_task(
     mut request: Request,
 ) -> laravel::Result<Response> {
     let app_cfg = laravel::config();
-    let ai_cfg = app_cfg.section::<Ai>();
     let live_config = state.content_store.config();
-    if let Err(err) = ensure_ai_capability(&live_config, ai_cfg, AiCapability::Text) {
-        return Ok(err.into_cp_response());
-    }
-
-    if let Err(err) = ensure_daily_budget_available(&live_config.ai).await {
+    let effective_ai = match resolve_live_ai_config(app_cfg.section::<Ai>(), &live_config) {
+        Ok(ai) => ai,
+        Err(err) => return Ok(err.into_cp_response()),
+    };
+    if let Err(err) = ensure_ai_capability(&live_config, &effective_ai, AiCapability::Text) {
         return Ok(err.into_cp_response());
     }
 
@@ -1043,8 +1102,42 @@ pub async fn decide_task(
         ));
     }
 
-    let delivered =
-        WorkflowController::resume_typed(Token::<Decisions>::new(active_token), decisions).await?;
+    // Bare reject-all (`Decision::Reject { reason: None }` for every pending call, including
+    // admin rejections whose audit reasons were stripped above) terminates without invoking an
+    // LLM, so allow it even when the daily workspace token budget is exhausted.
+    if !is_bare_reject_all(&refs, &decisions)
+        && let Err(err) = ensure_daily_budget_available(&live_config.ai).await
+    {
+        return Ok(err.into_cp_response());
+    }
+
+    // Atomically claim `(task_id, active_token)` before resuming the workflow so racing duplicate
+    // decisions cannot double-resume or double-audit the same approval round.
+    let claim_key = format!("ai:task:decide:{task_id}:{active_token}");
+    if !cache::add(&claim_key, "1", 7.days()).await? {
+        return Ok(cp_json_error(
+            StatusCode::CONFLICT,
+            "approval_mismatch",
+            "The pending approval wait for this AI editorial task was already resolved or cancelled.",
+        ));
+    }
+
+    let delivered = match WorkflowController::resume_typed(
+        Token::<Decisions>::new(active_token),
+        decisions,
+    )
+    .await
+    {
+        Ok(true) => true,
+        Ok(false) => {
+            let _ = cache::forget(&claim_key).await;
+            false
+        }
+        Err(err) => {
+            let _ = cache::forget(&claim_key).await;
+            return Err(err);
+        }
+    };
     if !delivered {
         return Ok(cp_json_error(
             StatusCode::CONFLICT,
@@ -1138,19 +1231,26 @@ impl LockReleaseHandle {
         if cleanup.disarmed.load(Ordering::Acquire) {
             return;
         }
-        let msg_count = db::table("agent_conversation_messages")
-            .filter(db::col("conversation_id").eq(cleanup.conversation_id.as_str()))
-            .count()
+        let conv_id = cleanup.conversation_id.clone();
+        let participant_type = cleanup.participant_type.clone();
+        let participant_id = cleanup.participant_id.clone();
+        let _ = db::transaction(async move |_tx| {
+            let conv_id_ref = conv_id.as_str();
+            let participant_type_ref = participant_type.as_str();
+            let participant_id_ref = participant_id.as_str();
+            db::query!(
+                "DELETE FROM agent_conversations \
+                 WHERE id = {conv_id_ref} \
+                   AND participant_type = {participant_type_ref} \
+                   AND participant_id = {participant_id_ref} \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM agent_conversation_messages WHERE conversation_id = {conv_id_ref} \
+                   )"
+            )
+            .delete()
             .await
-            .unwrap_or(1);
-        if msg_count == 0 {
-            let _ = db::table("agent_conversations")
-                .filter(db::col("id").eq(cleanup.conversation_id.as_str()))
-                .filter(db::col("participant_type").eq(cleanup.participant_type.as_str()))
-                .filter(db::col("participant_id").eq(cleanup.participant_id.as_str()))
-                .delete()
-                .await;
-        }
+        })
+        .await;
     }
 
     async fn release_now(&self) {
@@ -1213,10 +1313,6 @@ impl ConversationStreamLock {
     async fn release_now(self) {
         self.handle.release_now().await;
     }
-
-    fn release_handle(&self) -> LockReleaseHandle {
-        self.handle.clone()
-    }
 }
 
 impl Drop for ConversationStreamLock {
@@ -1262,22 +1358,21 @@ async fn acquire_conversation_lock(
 
 fn attach_optional_lock(
     stream: laravel::ai::Stream<String>,
-    guard: Option<ConversationStreamLock>,
+    guard: Option<Arc<ConversationStreamLock>>,
 ) -> laravel::ai::Stream<String> {
     let Some(guard) = guard else {
         return stream;
     };
-    let abort_handle = guard.release_handle();
 
-    stream
-        .on_finish(move |_resp| async move {
-            guard.disarm_empty_cleanup();
-            guard.release_now().await;
-            Ok(())
-        })
-        .on_abort(move || {
-            abort_handle.spawn_release();
-        })
+    // On normal completion `on_finish` disarms empty-conversation cleanup and releases the cache
+    // lock immediately. On client disconnect / abort or error, the lock stays held by the
+    // `StokeEditorialAgent`'s `stream_guard` until `laravel::ai`'s spawned `execute_loop` has
+    // returned or unwound and dropped the final `Arc<ConversationStreamLock>`.
+    stream.on_finish(move |_resp| async move {
+        guard.disarm_empty_cleanup();
+        guard.handle.release_now().await;
+        Ok(())
+    })
 }
 
 fn resolve_stream_protocol(
@@ -1311,9 +1406,13 @@ fn extract_query_param(request: &Request, key: &str) -> Option<String> {
 
 fn parse_pagination(request: &Request) -> (u64, u64) {
     let page = extract_query_param(request, "page")
-        .and_then(|v| v.trim().parse::<u64>().ok())
+        .and_then(|v| match v.trim().parse::<u64>() {
+            Ok(n) => Some(n),
+            Err(err) if *err.kind() == IntErrorKind::PosOverflow => Some(MAX_CONVERSATIONS_PAGE),
+            Err(_) => None,
+        })
         .unwrap_or(1)
-        .max(1);
+        .clamp(1, MAX_CONVERSATIONS_PAGE);
     let per_page = extract_query_param(request, "per_page")
         .or_else(|| extract_query_param(request, "perPage"))
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -1528,13 +1627,17 @@ async fn load_unanswered_tool_calls(
 }
 
 /// Marks a paused assistant turn as no longer awaiting approval, returning `false` when another
-/// request already did.
+/// request already did. Wrapped in `db::transaction(...)` so `laravel-rust v0.5.0`'s automatic
+/// lost-connection retry cannot re-run the `UPDATE` after commit and falsely return `0` rows.
 async fn claim_pending_approval(assistant_message_id: i64) -> laravel::Result<bool> {
-    let claimed = db::table("agent_conversation_messages")
-        .filter(db::col("id").eq(assistant_message_id))
-        .filter(db::col("status").eq(MessageStatus::AwaitingApproval.as_str()))
-        .update(db::values! { status: MessageStatus::Completed.as_str() })
-        .await?;
+    let claimed = db::transaction(async move |_tx| {
+        db::table("agent_conversation_messages")
+            .filter(db::col("id").eq(assistant_message_id))
+            .filter(db::col("status").eq(MessageStatus::AwaitingApproval.as_str()))
+            .update(db::values! { status: MessageStatus::Completed.as_str() })
+            .await
+    })
+    .await?;
     Ok(claimed > 0)
 }
 
@@ -1704,6 +1807,98 @@ fn resolve_active_site(
     }
 
     Ok(default_site_handle(state))
+}
+
+/// Returns `true` when every pending tool call resolves to a bare rejection (`Decision::Reject {
+/// reason: None }`), meaning resuming terminates without invoking an LLM or spending token budget.
+fn is_bare_reject_all(pending_ids: &[&str], decisions: &Decisions) -> bool {
+    !pending_ids.is_empty()
+        && pending_ids.iter().all(|id| {
+            matches!(
+                decisions.decision_for(id),
+                Some(Decision::Reject { reason: None })
+            )
+        })
+}
+
+fn is_safe_user_facing_task_error(sanitized: &str) -> bool {
+    let lower = sanitized.to_ascii_lowercase();
+    let looks_internal = lower.contains("sql")
+        || lower.contains("sqlite")
+        || lower.contains("postgres")
+        || lower.contains("database")
+        || lower.contains("relation \"")
+        || lower.contains("no such table")
+        || lower.contains("constraint failed")
+        || lower.contains("redis")
+        || lower.contains("cache")
+        || lower.contains("deadlock")
+        || lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("panicked at")
+        || lower.contains("backtrace")
+        || lower.contains("os error")
+        || lower.contains("permission denied")
+        || lower.contains("/var/")
+        || lower.contains("/tmp/")
+        || lower.contains("/etc/")
+        || lower.contains("stack trace");
+    if looks_internal {
+        return false;
+    }
+
+    lower.contains("ai is disabled")
+        || lower.contains("ai capability")
+        || lower.contains("ai is not configured")
+        || lower.contains("not configured")
+        || lower.contains("invalid stoke ai configuration")
+        || lower.contains("token budget")
+        || lower.contains("rate limit")
+        || lower.contains("approval")
+        || lower.contains("invalid ai editorial task id")
+        || lower.contains("no longer exists")
+        || lower.contains("timed out")
+        || lower.contains("cancelled")
+        || lower.contains("canceled")
+        || lower.contains("interrupted")
+}
+
+fn sanitize_task_error(raw: Option<&str>) -> Option<String> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let sanitized = crate::services::ai_audit::sanitize_error(raw);
+    let app_debug = laravel::config().section::<laravel::config::app::App>().debug;
+    if app_debug || is_safe_user_facing_task_error(&sanitized) {
+        Some(sanitized)
+    } else {
+        Some("The editorial task failed due to an internal error.".to_owned())
+    }
+}
+
+async fn ensure_ai_studio_access(user: &User, state: &AppState) -> Result<(), Response> {
+    let roles = load_user_roles(user).await;
+    let live_config = state.content_store.config();
+    let probe_session = EditorSession {
+        user_id: user.id,
+        is_super_admin: user.is_super_admin,
+        roles,
+        active_site: default_site_handle(state),
+        draft_only_policy: live_config.ai.draft_only_policy,
+    };
+    let graph = state.content_store.load();
+    let allowed = probe_session.has_any_content_view_access(&graph)
+        || probe_session.can_view_assets()
+        || probe_session.can_any(&["ai.view", "ai.manage", "blueprints.manage"], None);
+    if !allowed {
+        return Err(cp_json_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "You do not have permission to use AI Studio.",
+        ));
+    }
+    Ok(())
 }
 
 async fn build_editor_session(user: &User, active_site: String, state: &AppState) -> EditorSession {

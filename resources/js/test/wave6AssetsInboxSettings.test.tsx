@@ -9,7 +9,7 @@
  */
 
 import * as React from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AudioTranscriptInspector } from '@/components/media/AudioTranscriptInspector';
 import { GenerateAltTextDialog } from '@/components/media/GenerateAltTextDialog';
@@ -1080,11 +1080,35 @@ describe('AiInbox/Index.tsx Wave 6 tabs, workflows, and source filter', () => {
             },
         });
 
-        // Clickable activity row exposes semantic button role and descriptive aria-label
+        // Clickable desktop activity row keeps native <tr> semantics and uses a nested native <button>
         fireEvent.click(screen.getByTestId('inbox-tab-activity'));
         const activityRow = screen.getByTestId('activity-row-2');
-        expect(activityRow).toHaveAttribute('role', 'button');
-        expect(activityRow).toHaveAttribute('aria-label', expect.stringContaining('upsert_entry'));
+        expect(activityRow.tagName).toBe('TR');
+        expect(activityRow).not.toHaveAttribute('role', 'button');
+        expect(activityRow).not.toHaveAttribute('tabindex');
+        const rowActionButton = within(activityRow).getByRole('button', {
+            name: /Review upsert_entry/i,
+        });
+        expect(rowActionButton.tagName).toBe('BUTTON');
+        expect(rowActionButton).toHaveAttribute('type', 'button');
+        expect(rowActionButton).toHaveAttribute(
+            'aria-label',
+            expect.stringContaining('upsert_entry'),
+        );
+
+        // Activating the row button switches to Drafts where <li> keeps native semantics with a nested <button>
+        fireEvent.click(rowActionButton);
+        const listItem = screen.getByTestId('mcp-activity-item-2');
+        expect(listItem.tagName).toBe('LI');
+        expect(listItem).not.toHaveAttribute('role', 'button');
+        expect(listItem).not.toHaveAttribute('tabindex');
+        expect(listItem).not.toHaveAttribute('aria-pressed');
+        const itemActionButton = within(listItem).getByRole('button', {
+            name: /Inspect review for upsert_entry/i,
+        });
+        expect(itemActionButton.tagName).toBe('BUTTON');
+        expect(itemActionButton).toHaveAttribute('type', 'button');
+        expect(itemActionButton).toHaveAttribute('aria-pressed', 'false');
     });
 });
 

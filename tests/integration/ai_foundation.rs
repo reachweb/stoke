@@ -10,11 +10,13 @@ use app::compat::ai::{
     AiAttachmentError, AiCapability, AiEnvBaseline, AiStatusReport, AiUnavailable,
     StokeTokenBudgetMiddleware, build_ai_config_for_workspace, check_ai_user_rate_limit,
     current_ai_env_baseline, daily_token_budget_key, daily_token_usage,
-    ensure_ai_alt_text_enabled, ensure_ai_capability, safe_asset_attachment,
+    ensure_ai_alt_text_enabled, ensure_ai_capability, resolve_live_ai_config,
+    safe_asset_attachment,
 };
 use app::console::MaintenancePruneReport;
 use app::events::McpActionLogged;
-use app::models::{AuditLog, User};
+use app::models::{AuditLog, EditorialReview, User};
+use app::services::mcp_sinks::SqlEditorialReviewSink;
 use laravel::Application;
 use laravel::ai::{self, Agent, AttachmentSource, Reply, StoppedBy, Usage};
 use laravel::broadcast;
@@ -1217,6 +1219,110 @@ async fn workspace_ai_config_uses_clean_env_baseline_without_leaking_host_failov
         assert_eq!(derived_openai.default_audio, "openai");
         assert_eq!(derived_openai.default_transcription, "openai");
         assert_eq!(derived_openai.default_images, "openai");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn ambient_custom_ai_provider_allows_boot_when_disabled_and_review_sink_deduplicates_open_reviews()
+{
+    use stoke_mcp::{EditorialReviewRequest, EditorialReviewSink as _};
+
+    let dir = TempDir::new().expect("temp dir");
+    let app = foundation_app(dir.path(), &[("AI_PROVIDER", "custom_shell_gateway")]);
+
+    // 1. `stoke ai:status --json` succeeds cleanly despite an ambient custom `AI_PROVIDER`
+    //    when `ai.enabled == false`.
+    let status_res = app.command("ai:status --json").await;
+    status_res.assert_successful();
+    let report: AiStatusReport =
+        serde_json::from_str(status_res.output()).expect("parse ai:status json");
+    assert!(!report.enabled);
+    assert!(report.configured_capabilities.values().all(|ready| !*ready));
+
+    app.scope(async || {
+        let stoke_cfg = laravel::resolve::<StokeConfig>()
+            .await
+            .expect("resolve StokeConfig");
+        let app_cfg = laravel::config();
+        let ai_cfg = app_cfg.section::<Ai>();
+
+        // 2. Call-time capability guard fails closed with 503 ai_not_configured.
+        let err = ensure_ai_capability(&stoke_cfg, ai_cfg, AiCapability::Text).unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(err.error_code(), "ai_not_configured");
+
+        // 3. `resolve_live_ai_config` maps invalid enabled provider to `AiUnavailable::NotConfigured`.
+        let mut enabled_unknown = (*stoke_cfg).clone();
+        enabled_unknown.ai.enabled = true;
+        let live_err = resolve_live_ai_config(ai_cfg, &enabled_unknown).unwrap_err();
+        assert_eq!(live_err.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(live_err.error_code(), "ai_not_configured");
+
+        // 4. `SqlEditorialReviewSink::submit_for_review` deduplicates open `in_review` rows for
+        //    `(entry_id, site)`, updating `notes` in place while preserving original `base_etag`
+        //    and `base_revision_id`.
+        let ctx = laravel::context::Context::current().expect("active context");
+        let sink = SqlEditorialReviewSink::new(ctx);
+
+        let first = sink
+            .submit_for_review(EditorialReviewRequest {
+                entry_id: "01JDEDUP000000000000000001".to_owned(),
+                collection: "articles".to_owned(),
+                site: "default".to_owned(),
+                author_id: None,
+                notes: Some("First MCP draft submission".to_owned()),
+                before_etag: Some("etag-before-ai-v1".to_owned()),
+                before_snapshot: Some("---\ntitle: Original Pre-AI\n---\nBody v1\n".to_owned()),
+            })
+            .await
+            .expect("first review submit");
+        let first_id = first.review_id.expect("first review_id");
+        let first_row = EditorialReview::find(first_id)
+            .await
+            .expect("find first")
+            .expect("first row");
+        assert_eq!(first_row.base_etag.as_deref(), Some("etag-before-ai-v1"));
+        let orig_base_rev_id = first_row.base_revision_id;
+        assert!(orig_base_rev_id.is_some());
+
+        let second = sink
+            .submit_for_review(EditorialReviewRequest {
+                entry_id: "01JDEDUP000000000000000001".to_owned(),
+                collection: "articles".to_owned(),
+                site: "default".to_owned(),
+                author_id: None,
+                notes: Some("Second MCP draft revision".to_owned()),
+                before_etag: Some("etag-intermediate-draft-v2".to_owned()),
+                before_snapshot: Some("---\ntitle: Intermediate Draft\n---\nBody v2\n".to_owned()),
+            })
+            .await
+            .expect("second review submit");
+        assert_eq!(
+            second.review_id,
+            Some(first_id),
+            "second submit for same (entry_id, site) must reuse open in_review row"
+        );
+
+        let all_open = EditorialReview::query()
+            .filter(EditorialReview::entry_id.eq("01JDEDUP000000000000000001"))
+            .filter(EditorialReview::site.eq("default"))
+            .filter(EditorialReview::status.eq("in_review"))
+            .get()
+            .await
+            .expect("query open reviews");
+        assert_eq!(all_open.len(), 1, "must not insert duplicate open in_review rows");
+        assert_eq!(all_open[0].id, first_id);
+        assert_eq!(all_open[0].notes.as_deref(), Some("Second MCP draft revision"));
+        assert_eq!(
+            all_open[0].base_etag.as_deref(),
+            Some("etag-before-ai-v1"),
+            "original pre-AI base_etag must be preserved"
+        );
+        assert_eq!(
+            all_open[0].base_revision_id, orig_base_rev_id,
+            "original pre-AI base_revision_id must be preserved"
+        );
     })
     .await;
 }

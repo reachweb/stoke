@@ -489,16 +489,18 @@ pub async fn upsert_entry_draft(
             )));
         }
 
-        // Sync FTS5 search index best-effort.
-        if let Ok(index) = agent.state.search_index().await
-            && let Err(err) = index.index_entry(&saved).await
-        {
-            tracing::warn!(
-                target: "stoke::ai::tools",
-                entry_id = %saved.id,
-                error = %err,
-                "failed to update FTS5 search index after AI upsert_entry_draft"
-            );
+        // Sync FTS5 search index best-effort with full graph inheritance so multi-site
+        // `origin_id` inherited fields stay searchable.
+        if let Ok(index) = agent.state.search_index().await {
+            let latest_graph = agent.state.content_store.load();
+            if let Err(err) = index.index_entry_in_graph(&saved, &latest_graph).await {
+                tracing::warn!(
+                    target: "stoke::ai::tools",
+                    entry_id = %saved.id,
+                    error = %err,
+                    "failed to update FTS5 search index after AI upsert_entry_draft"
+                );
+            }
         }
 
         let yaml_snapshot = agent
@@ -557,6 +559,7 @@ pub async fn upsert_entry_draft(
         //
         // The file is already saved, so a database failure is reported as a warning. Returning an error
         // would tell the model the edit failed and skip the cache, Git, and broadcast work below.
+        let state_for_tx = std::sync::Arc::clone(&agent.state);
         let recorded = db::transaction(async move |_tx| {
             let is_noop_save = before_hash_tx.as_deref() == Some(etag_tx.as_str());
 
@@ -575,9 +578,19 @@ pub async fn upsert_entry_draft(
                 None
             };
 
-            let mut base_revision_id: Option<i64> = None;
-            if policy_downgraded_to_draft
+            // Guard against a concurrent `approve_review` / `reject_review` / delete racing
+            // between disk save and SQL commit: if the entry was already deleted or mutated on
+            // disk, skip opening a phantom `EditorialReview` (and skip broadcasting `in_review`).
+            let should_create_new_review = policy_downgraded_to_draft
                 && existing_open_review.is_none()
+                && state_for_tx
+                    .content_store
+                    .load()
+                    .entry(&entry_id_tx)
+                    .is_some_and(|current| current.content_hash == etag_tx);
+
+            let mut base_revision_id: Option<i64> = None;
+            if should_create_new_review
                 && let Some(ref pre_snapshot) = before_snapshot
             {
                 let pre_hash = blake3::hash(pre_snapshot.as_bytes()).to_hex().to_string();
@@ -635,7 +648,7 @@ pub async fn upsert_entry_draft(
                     })
                     .await?;
                     Some(open_review.id)
-                } else {
+                } else if should_create_new_review {
                     let review = create!(EditorialReview {
                         entry_id: entry_id_tx.clone(),
                         collection: col_tx.clone(),
@@ -648,6 +661,8 @@ pub async fn upsert_entry_draft(
                     })
                     .await?;
                     Some(review.id)
+                } else {
+                    None
                 }
             } else {
                 None
@@ -813,25 +828,31 @@ fn delete_entry_approval_reason(
     let graph = agent.state.content_store.load();
 
     if let Some(entry) = graph.entry(entry_id) {
-        if !agent.session.can_delete_collection(&entry.collection) {
+        if agent.session.can_delete_collection(&entry.collection) {
+            let backlinks = collect_entry_backlinks(&graph, entry_id);
+            let count = backlinks.len();
+            let title = entry_display_title(entry);
+            let status = status_slug(entry.status);
+            let reason = if count == 0 {
+                format!(
+                    "Deleting entry '{entry_id}' ('{title}', status: {status}) in collection '{}' requires explicit approval. Live backlinks: 0.",
+                    entry.collection
+                )
+            } else {
+                format!(
+                    "Deleting entry '{entry_id}' ('{title}', status: {status}) in collection '{}' requires explicit approval. Live backlinks: {count} item(s) reference this entry.",
+                    entry.collection
+                )
+            };
+            return Some(Approval::required(Some(reason)));
+        }
+        // If the caller can already view this collection, fail fast in `execute()` with 403
+        // without prompting. When the caller CANNOT view the collection, fall through so an
+        // unreadable existing entry is handled identically to a non-existent ID (no existence
+        // oracle or restricted collection leak).
+        if agent.session.can_view_collection(&entry.collection) {
             return None;
         }
-        let backlinks = collect_entry_backlinks(&graph, entry_id);
-        let count = backlinks.len();
-        let title = entry_display_title(entry);
-        let status = status_slug(entry.status);
-        let reason = if count == 0 {
-            format!(
-                "Deleting entry '{entry_id}' ('{title}', status: {status}) in collection '{}' requires explicit approval. Live backlinks: 0.",
-                entry.collection
-            )
-        } else {
-            format!(
-                "Deleting entry '{entry_id}' ('{title}', status: {status}) in collection '{}' requires explicit approval. Live backlinks: {count} item(s) reference this entry.",
-                entry.collection
-            )
-        };
-        return Some(Approval::required(Some(reason)));
     }
 
     if !agent.session.has_any_delete_access(&graph) {
@@ -864,13 +885,18 @@ pub async fn delete_entry(
     let Some(entry) = graph.entry(entry_id).cloned() else {
         if !agent.session.has_any_delete_access(&graph) {
             return Err(tool_forbidden(
-                "Permission denied: deleting entries requires `entries.delete`.",
+                "Permission denied: you do not have permission to delete this entry.",
             ));
         }
         return Err(tool_not_found(format!("Entry '{entry_id}' was not found.")));
     };
 
     if !agent.session.can_delete_collection(&entry.collection) {
+        if !agent.session.can_view_collection(&entry.collection) {
+            return Err(tool_forbidden(
+                "Permission denied: you do not have permission to delete this entry.",
+            ));
+        }
         return Err(tool_forbidden(format!(
             "Permission denied: deleting entries in collection '{}' requires `entries.delete:{}`.",
             entry.collection, entry.collection
@@ -952,6 +978,9 @@ pub async fn delete_entry(
         }
 
         let removed_path = posix_path(&deleted.source_path);
+        let deleted_id_tx = deleted.id.clone();
+        let now_ts = crate::compat::workflow::chrono_to_jiff(Utc::now())
+            .unwrap_or_else(|_| laravel::now().timestamp());
         let actor_id_tx = agent.session.actor_id();
         let removed_path_tx = removed_path.clone();
         let diff_summary_tx = json!({
@@ -964,6 +993,13 @@ pub async fn delete_entry(
         .to_string();
 
         if let Err(err) = db::transaction(async move |_tx| {
+            // Reject pending `seo_metadata` AI proposals for the deleted entry so stale
+            // proposals never starve live ones in AI Inbox (matching `entries::destroy`).
+            db::query!(
+                "UPDATE ai_proposals SET status = 'rejected', decided_at = {now_ts}, updated_at = {now_ts} WHERE kind = 'seo_metadata' AND status = 'pending' AND target_key = {deleted_id_tx}"
+            )
+            .update()
+            .await?;
             let _ = create!(AuditLog {
                 actor_type: "ai_sdk",
                 actor_id: Some(actor_id_tx),
@@ -984,7 +1020,7 @@ pub async fn delete_entry(
                 target: "stoke::ai::tools",
                 entry_id = %deleted.id,
                 error = %err,
-                "failed to persist AuditLog after AI delete_entry"
+                "failed to persist cleanup/AuditLog after AI delete_entry"
             );
         }
 

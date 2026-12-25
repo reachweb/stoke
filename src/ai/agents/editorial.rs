@@ -46,13 +46,29 @@ pub struct StokeEditorialAgent {
     pub state: Arc<AppState>,
     /// Invoking Control Panel editor's RBAC session & policy posture.
     pub session: EditorSession,
+    /// Optional opaque stream-lifetime drop guard kept alive across clones until `execute_loop`
+    /// and any detached tool-execution tasks exit.
+    #[allow(dead_code)]
+    stream_guard: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl StokeEditorialAgent {
     /// Constructs a [`StokeEditorialAgent`] scoped to `session`.
     #[must_use]
     pub fn for_editor(state: Arc<AppState>, session: EditorSession) -> Self {
-        Self { state, session }
+        Self {
+            state,
+            session,
+            stream_guard: None,
+        }
+    }
+
+    /// Attaches an opaque stream-lifetime drop guard kept alive across every agent clone until
+    /// the spawned streaming loop (and any detached write tools) finishes.
+    #[must_use]
+    pub fn with_stream_guard(mut self, guard: Arc<dyn std::any::Any + Send + Sync>) -> Self {
+        self.stream_guard = Some(guard);
+        self
     }
 
     /// Computes the per-run token budget ceiling passed to [`Stop::on_token_budget`].
@@ -148,7 +164,8 @@ impl Agent for StokeEditorialAgent {
     fn options(&self) -> AgentOptions {
         let cfg = self.state.content_store.config();
         let ai_cfg = &cfg.ai;
-        AgentOptions::default()
+        let (provider, fallbacks) = crate::ai::resolve_live_agent_provider_and_fallbacks(&cfg);
+        let opts = AgentOptions::default()
             .model(model_tier_to_laravel(ai_cfg.model_tier))
             .max_steps(ai_cfg.effective_max_steps())
             .max_tokens(ai_cfg.max_tokens_per_request)
@@ -156,13 +173,16 @@ impl Agent for StokeEditorialAgent {
             .max_conversation_messages(EDITORIAL_MAX_CONVERSATION_MESSAGES)
             .cache_instructions(true)
             .cache_tool_definitions(true)
-            .repair_unknown_tools(true)
+            .repair_unknown_tools(true);
+        crate::ai::apply_provider_to_agent_options(opts, provider.as_deref(), &fallbacks)
     }
 
     fn tools(&self) -> Tools<Self> {
         let cfg = self.state.content_store.config();
         let ai_cfg = cfg.ai.clone();
         let brand_name = cfg.brand.name.clone();
+        let (delegated_provider, delegated_fallbacks) =
+            crate::ai::resolve_live_agent_provider_and_fallbacks(&cfg);
 
         let origin_site = cfg
             .site(&self.session.active_site)
@@ -185,6 +205,8 @@ impl Agent for StokeEditorialAgent {
         let seo_locale = origin_locale.clone();
         let seo_brand = brand_name.clone();
         let seo_ai_cfg = ai_cfg.clone();
+        let seo_provider = delegated_provider.clone();
+        let seo_fallbacks = delegated_fallbacks.clone();
 
         let seo_tool = tools::agent(
             "seo_assistant",
@@ -196,6 +218,7 @@ impl Agent for StokeEditorialAgent {
                     None,
                     &seo_ai_cfg,
                 )
+                .with_provider_routing(seo_provider.clone(), seo_fallbacks.clone())
             },
         );
 
@@ -219,6 +242,8 @@ impl Agent for StokeEditorialAgent {
             let t_origin_locale = origin_locale.clone();
             let t_brand = brand_name.clone();
             let t_ai_cfg = ai_cfg.clone();
+            let t_provider = delegated_provider.clone();
+            let t_fallbacks = delegated_fallbacks.clone();
             registered = registered.with(tools::agent(
                 "translator",
                 format!(
@@ -234,6 +259,7 @@ impl Agent for StokeEditorialAgent {
                         t_brand.clone(),
                         &t_ai_cfg,
                     )
+                    .with_provider_routing(t_provider.clone(), t_fallbacks.clone())
                 },
             ));
         } else {
@@ -253,6 +279,8 @@ impl Agent for StokeEditorialAgent {
                 let t_target_locale = target.locale.clone();
                 let t_brand = brand_name.clone();
                 let t_ai_cfg = ai_cfg.clone();
+                let t_provider = delegated_provider.clone();
+                let t_fallbacks = delegated_fallbacks.clone();
                 registered = registered.with(tools::agent(tool_name, description, move || {
                     TranslatorAgent::from_config(
                         t_origin_name.clone(),
@@ -263,6 +291,7 @@ impl Agent for StokeEditorialAgent {
                         t_brand.clone(),
                         &t_ai_cfg,
                     )
+                    .with_provider_routing(t_provider.clone(), t_fallbacks.clone())
                 }));
             }
         }

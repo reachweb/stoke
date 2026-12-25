@@ -312,7 +312,18 @@ impl LinkChecker {
             ) {
                 Ok(rendered) => rendered,
                 Err(err) => {
-                    diagnostics.push(err.to_validation_diagnostic());
+                    let mut diag = err.to_validation_diagnostic();
+                    if !source_file.is_empty() && diag.file != source_file {
+                        let template_file = diag.file.clone();
+                        if !template_file.is_empty() && !diag.message.contains(&template_file) {
+                            diag.message = format!(
+                                "Error rendering route '{}' with '{}': {}",
+                                route.uri, template_file, diag.message
+                            );
+                        }
+                        diag.file = source_file.clone();
+                    }
+                    diagnostics.push(diag);
                     continue;
                 }
             };
@@ -1671,14 +1682,24 @@ sites:
         );
         templates.reload().expect("reload templates");
         let err_report = LinkChecker::check_all(&store, &templates);
+        let template_diags: Vec<_> = err_report
+            .diagnostics
+            .iter()
+            .filter(|d| {
+                d.category == DiagnosticCategory::Template && d.severity == DiagnosticSeverity::Error
+            })
+            .collect();
         assert!(
-            err_report
-                .diagnostics
-                .iter()
-                .any(|d| d.category == DiagnosticCategory::Template
-                    && d.severity == DiagnosticSeverity::Error),
+            !template_diags.is_empty(),
             "expected template render error diagnostic: {:#?}",
             err_report.diagnostics
+        );
+        assert!(
+            template_diags.iter().all(|d| {
+                d.file.starts_with("content/collections/articles/")
+                    && d.message.contains("templates/articles/show.html")
+            }),
+            "expected route render diagnostics to attribute source_file while keeping template path in message: {template_diags:#?}"
         );
     }
 

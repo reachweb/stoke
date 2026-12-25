@@ -1772,3 +1772,144 @@ async fn auto_index_traverses_transitive_lineage_and_reconciles_on_graph_reloade
     })
     .await
 }
+
+#[laravel::test]
+async fn embedding_upsert_and_rebuild_skip_stale_hashes_and_prune_entries_deleted_mid_flight()
+-> laravel::Result<()> {
+    let ws = build_workspace(true, true, false);
+    let app = app_for_workspace(ws.path(), true);
+
+    app.scope(async || {
+        let _fake = ai::fake_embeddings()
+            .reply_with(deterministic_topic_embeddings)
+            .prevent_stray_embeddings();
+
+        let state = laravel::resolve::<AppState>().await?;
+        let semantic = state.semantic_search();
+
+        // 1. Capture a stale snapshot of `ID_HYBRID` and `ID_PAGE_ABOUT`, then mutate `ID_HYBRID`
+        //    and delete `ID_PAGE_ABOUT` before calling `upsert_entry` / `rebuild_all` with the
+        //    stale snapshot (simulating mutations arriving while HTTP embeddings were in flight).
+        let stale_graph = state.content_store.load();
+        let stale_hybrid = stale_graph.entry(ID_HYBRID).expect("stale hybrid").clone();
+        let stale_page = stale_graph
+            .entry(ID_PAGE_ABOUT)
+            .expect("stale page")
+            .clone();
+
+        // Seed an initial row for `ID_PAGE_ABOUT` first so we also prove delete-pruning removes it.
+        assert!(semantic.upsert_entry(&stale_page, &stale_graph).await.unwrap());
+        assert_eq!(
+            EntryEmbedding::query()
+                .filter(EntryEmbedding::entry_id.eq(ID_PAGE_ABOUT))
+                .count()
+                .await?,
+            1
+        );
+
+        // Now delete `ID_PAGE_ABOUT` and update `ID_HYBRID` in live `ContentStore`.
+        state
+            .content_store
+            .delete_entry(ID_PAGE_ABOUT, None)
+            .await
+            .expect("delete page");
+
+        let mut updated_data = indexmap::IndexMap::new();
+        updated_data.insert(
+            "title".to_owned(),
+            FieldValue::String("Newer live hybrid title".to_owned()),
+        );
+        state
+            .content_store
+            .upsert_entry(UpsertEntryInput {
+                id: Some(ID_HYBRID.to_owned()),
+                collection: "articles".to_owned(),
+                blueprint: Some("collections/articles/article".to_owned()),
+                site: Some("default".to_owned()),
+                origin_id: None,
+                slug: "focal-framing-guide".to_owned(),
+                status: EntryStatus::Published,
+                published_at: None,
+                updated_at: None,
+                updated_by: None,
+                data: updated_data,
+                body_markdown: Some("Fresh live body written before slow embed finished.".to_owned()),
+                expected_etag: None,
+                coercion_options: Default::default(),
+            })
+            .await
+            .expect("update hybrid entry");
+
+        // Index the NEW live `ID_HYBRID` first.
+        let fresh_graph = state.content_store.load();
+        let fresh_hybrid = fresh_graph.entry(ID_HYBRID).expect("fresh hybrid");
+        assert!(semantic.upsert_entry(fresh_hybrid, &fresh_graph).await.unwrap());
+        let fresh_hash = EntryEmbedding::query()
+            .filter(EntryEmbedding::entry_id.eq(ID_HYBRID))
+            .first()
+            .await?
+            .expect("fresh hybrid row")
+            .content_hash;
+
+        // 2. Stale `upsert_entry` for the edited `ID_HYBRID` MUST NOT overwrite the fresh hash.
+        let stale_upsert_res = semantic.upsert_entry(&stale_hybrid, &stale_graph).await.unwrap();
+        assert!(
+            !stale_upsert_res,
+            "stale upsert_entry whose live content_hash diverged must return Ok(false)"
+        );
+        let after_stale_hash = EntryEmbedding::query()
+            .filter(EntryEmbedding::entry_id.eq(ID_HYBRID))
+            .first()
+            .await?
+            .expect("hybrid row still exists")
+            .content_hash;
+        assert_eq!(
+            after_stale_hash, fresh_hash,
+            "stale embedding must never overwrite newer live content_hash"
+        );
+
+        // 3. Stale `upsert_entry` for deleted `ID_PAGE_ABOUT` (after forcing a hash mismatch so
+        //    embedding actually runs) MUST prune the row instead of resurrecting it.
+        db::query!(
+            "UPDATE entry_embeddings SET content_hash = 'old_hash' WHERE entry_id = {ID_PAGE_ABOUT}"
+        )
+        .update()
+        .await?;
+        let deleted_upsert_res = semantic.upsert_entry(&stale_page, &stale_graph).await.unwrap();
+        assert!(!deleted_upsert_res);
+        assert_eq!(
+            EntryEmbedding::query()
+                .filter(EntryEmbedding::entry_id.eq(ID_PAGE_ABOUT))
+                .count()
+                .await?,
+            0,
+            "deleted entry must be pruned and never resurrected by an in-flight upsert_entry"
+        );
+
+        // 4. Stale `rebuild_all` using `stale_graph` MUST NOT insert `ID_PAGE_ABOUT` or overwrite
+        //    `ID_HYBRID`'s fresh hash!
+        let report = semantic.rebuild_all(&stale_graph).await.unwrap();
+        assert!(report.indexed >= 1);
+        assert_eq!(
+            EntryEmbedding::query()
+                .filter(EntryEmbedding::entry_id.eq(ID_PAGE_ABOUT))
+                .count()
+                .await?,
+            0,
+            "rebuild_all must not resurrect entry deleted while embeddings were in flight"
+        );
+        let final_hybrid_hash = EntryEmbedding::query()
+            .filter(EntryEmbedding::entry_id.eq(ID_HYBRID))
+            .first()
+            .await?
+            .expect("hybrid row")
+            .content_hash;
+        assert_eq!(
+            final_hybrid_hash, fresh_hash,
+            "rebuild_all must not overwrite live content_hash with stale chunk data"
+        );
+
+        Ok(())
+    })
+    .await
+}

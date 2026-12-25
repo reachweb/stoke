@@ -16,14 +16,13 @@ use std::sync::Arc;
 use laravel::config::ai::Ai;
 use laravel::container::Inject;
 use laravel::db;
-use laravel::model::create;
+use laravel::model::{create, update};
 use laravel::queue::Queueable;
 use laravel::workflow::{Run, fatal, workflow};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use stoke_core::models::{CollectionConfig, Entry};
 use stoke_core::schema::{CoercionOptions, EntryStatus, FieldValue, coerce_data_for_blueprint};
-use stoke_core::search::SearchIndex;
 use stoke_core::store::{ContentGraph, StoreError};
 
 use crate::ai::{AiServiceError, sanitize_slug};
@@ -119,15 +118,24 @@ impl AiTranslateEntryWorkflow {
                         ))
                     })?;
 
+                let live_config = state.content_store.config();
                 let app_cfg = laravel::config();
-                let ai_cfg = app_cfg.section::<Ai>();
+                let effective_ai = crate::compat::ai::build_ai_config_for_workspace(
+                    app_cfg.section::<Ai>(),
+                    &live_config,
+                )
+                .map_err(|err| {
+                    fatal(AiServiceError::Internal(
+                        crate::services::ai_audit::sanitize_error(&err),
+                    ))
+                })?;
 
                 translate_entry_with_validation(
                     &state,
                     &source_entry,
                     &self.target_site,
                     self.overwrite_existing,
-                    ai_cfg,
+                    &effective_ai,
                 )
                 .await
                 .map_err(map_translate_step_error)
@@ -176,11 +184,19 @@ fn map_translate_step_error(err: AiServiceError) -> laravel::Error {
 fn map_write_step_error(err: AiServiceError) -> laravel::Error {
     match err {
         AiServiceError::Unavailable(_)
+        | AiServiceError::Attachment(_)
+        | AiServiceError::Media(_)
+        | AiServiceError::BudgetExhausted
         | AiServiceError::InvalidInput { .. }
         | AiServiceError::NotFound { .. }
         | AiServiceError::Conflict { .. }
         | AiServiceError::ValidationFailed { .. } => fatal(err),
-        other => other.into(),
+        AiServiceError::Provider(msg) => {
+            AiServiceError::Provider(crate::services::ai_audit::sanitize_error(&msg)).into()
+        }
+        AiServiceError::Internal(msg) => {
+            AiServiceError::Internal(crate::services::ai_audit::sanitize_error(&msg)).into()
+        }
     }
 }
 
@@ -285,151 +301,213 @@ pub(crate) async fn persist_translated_draft_with_broadcast(
         None
     };
 
-    let saved: Arc<Entry> = if let Some(existing_entry) = reused_saved {
-        // If the review for this exact ETag already committed in a prior attempt, return cleanly
-        // without creating duplicate operational rows or duplicate broadcasts.
-        if let Ok(Some(existing_review)) = EditorialReview::query()
-            .filter(EditorialReview::entry_id.eq(existing_entry.id.as_str()))
-            .filter(EditorialReview::collection.eq(existing_entry.collection.as_str()))
-            .filter(EditorialReview::site.eq(existing_entry.site.as_str()))
-            .filter(EditorialReview::base_etag.eq(existing_entry.content_hash.as_str()))
-            .first()
-            .await
-        {
-            let revision_id = if let Some(rev_id) = existing_review.base_revision_id {
-                rev_id
-            } else {
-                Revision::query()
-                    .filter(Revision::entry_id.eq(existing_entry.id.as_str()))
-                    .filter(Revision::collection.eq(existing_entry.collection.as_str()))
-                    .filter(Revision::site.eq(existing_entry.site.as_str()))
-                    .order_by(Revision::id.desc())
-                    .first()
-                    .await
-                    .ok()
-                    .flatten()
-                    .map_or(0, |r| r.id)
-            };
-            return Ok(AiTranslateOutcome {
-                entry_id: existing_entry.id.clone(),
-                origin_entry_id: translated.origin_entry_id.clone(),
-                collection: existing_entry.collection.clone(),
-                origin_site: translated.origin_site.clone(),
-                source_site: source_site.to_owned(),
-                target_site: existing_entry.site.clone(),
-                slug: existing_entry.slug.clone(),
-                status: status_slug(existing_entry.status).to_owned(),
-                policy_downgraded_to_draft: draft_only_policy,
-                review_id: existing_review.id,
-                revision_id,
-                etag: existing_entry.content_hash.clone(),
-                attempts: translated.attempts,
-                provider: translated.provider.clone(),
-                model: translated.model.clone(),
-                translator_notes: translated.patch.translator_notes.clone(),
-            });
-        }
-        existing_entry
-    } else {
-        let source = extract_localizable_source(
-            &graph,
-            &source_entry,
-            &translated.target_site,
-            overwrite_existing,
-            draft_only_policy,
-        )?;
+    let (saved, before_hash, before_snapshot): (Arc<Entry>, Option<String>, Option<String>) =
+        if let Some(existing_entry) = reused_saved {
+            // Fast-path Step-2 crash-retry idempotency: detect prior SQL completion via
+            // `AuditLog(action='ai.translate.write', after_hash=saved_etag)` OR an existing
+            // post-translation `Revision(content_hash=saved_etag)` paired with an open
+            // `EditorialReview` — never by overloading `EditorialReview.base_etag`.
+            let existing_target_path = existing_entry.source_path.to_string_lossy().replace('\\', "/");
+            let prior_audit = AuditLog::query()
+                .filter(AuditLog::action.eq("ai.translate.write"))
+                .filter(AuditLog::after_hash.eq(existing_entry.content_hash.as_str()))
+                .filter(AuditLog::target_path.eq(existing_target_path.as_str()))
+                .order_by(AuditLog::id.desc())
+                .first()
+                .await
+                .ok()
+                .flatten();
+            let matching_rev = Revision::query()
+                .filter(Revision::entry_id.eq(existing_entry.id.as_str()))
+                .filter(Revision::collection.eq(existing_entry.collection.as_str()))
+                .filter(Revision::site.eq(existing_entry.site.as_str()))
+                .filter(Revision::content_hash.eq(existing_entry.content_hash.as_str()))
+                .order_by(Revision::id.desc())
+                .first()
+                .await
+                .ok()
+                .flatten();
+            let open_review = EditorialReview::query()
+                .filter(EditorialReview::entry_id.eq(existing_entry.id.as_str()))
+                .filter(EditorialReview::collection.eq(existing_entry.collection.as_str()))
+                .filter(EditorialReview::site.eq(existing_entry.site.as_str()))
+                .filter(EditorialReview::status.eq("in_review"))
+                .order_by(EditorialReview::id.desc())
+                .first()
+                .await
+                .ok()
+                .flatten();
 
-        let actor_display = requested_by_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|name| format!("{name} (AI Translator)"))
-            .unwrap_or_else(|| "Stoke AI Translator".to_owned());
-
-        let (mut upsert_input, _resolved_slug, structural_diags) =
-            apply_translated_patch_to_entry_input(
+            if prior_audit.is_some() || (matching_rev.is_some() && open_review.is_some()) {
+                let existing_review = match open_review {
+                    Some(rev) => Some(rev),
+                    None => EditorialReview::query()
+                        .filter(EditorialReview::entry_id.eq(existing_entry.id.as_str()))
+                        .filter(EditorialReview::collection.eq(existing_entry.collection.as_str()))
+                        .filter(EditorialReview::site.eq(existing_entry.site.as_str()))
+                        .order_by(EditorialReview::id.desc())
+                        .first()
+                        .await
+                        .ok()
+                        .flatten(),
+                };
+                if let Some(existing_review) = existing_review {
+                    let revision_id = match matching_rev {
+                        Some(r) => r.id,
+                        None => Revision::query()
+                            .filter(Revision::entry_id.eq(existing_entry.id.as_str()))
+                            .filter(Revision::collection.eq(existing_entry.collection.as_str()))
+                            .filter(Revision::site.eq(existing_entry.site.as_str()))
+                            .order_by(Revision::id.desc())
+                            .first()
+                            .await
+                            .ok()
+                            .flatten()
+                            .map_or(0, |r| r.id),
+                    };
+                    return Ok(AiTranslateOutcome {
+                        entry_id: existing_entry.id.clone(),
+                        origin_entry_id: translated.origin_entry_id.clone(),
+                        collection: existing_entry.collection.clone(),
+                        origin_site: translated.origin_site.clone(),
+                        source_site: source_site.to_owned(),
+                        target_site: existing_entry.site.clone(),
+                        slug: existing_entry.slug.clone(),
+                        status: status_slug(existing_entry.status).to_owned(),
+                        policy_downgraded_to_draft: draft_only_policy,
+                        review_id: existing_review.id,
+                        revision_id,
+                        etag: existing_entry.content_hash.clone(),
+                        attempts: translated.attempts,
+                        provider: translated.provider.clone(),
+                        model: translated.model.clone(),
+                        translator_notes: translated.patch.translator_notes.clone(),
+                    });
+                }
+            }
+            // Disk write already succeeded on an earlier attempt before SQL committed: recover
+            // pre-edit baseline ETag from Step 1 (`None` for brand-new translations).
+            (existing_entry, translated.existing_target_etag.clone(), None)
+        } else {
+            let source = extract_localizable_source(
                 &graph,
-                collection_cfg,
-                &source,
-                &translated.patch,
+                &source_entry,
                 &translated.target_site,
+                overwrite_existing,
                 draft_only_policy,
-                Some(actor_display),
             )?;
 
-        if !structural_diags.is_empty() {
-            return Err(AiServiceError::ValidationFailed {
-                message: "Translated entry failed structural block invariant verification."
-                    .to_owned(),
-                diagnostics: structural_diags,
-            });
-        }
+            // Capture the pre-overwrite target entry's ETag and YAML snapshot strictly BEFORE
+            // writing to disk (`None` for brand-new translations; pre-overwrite draft baseline
+            // for overwrites) so AI Inbox diffs and Reject rollbacks behave accurately.
+            let (before_hash, before_snapshot) = match existing_for_target.as_deref() {
+                Some(prior) => {
+                    let snap = state
+                        .content_store
+                        .serialize_entry_snapshot(prior)
+                        .map_err(|err| {
+                            AiServiceError::Internal(format!("serialize baseline snapshot: {err}"))
+                        })?;
+                    (Some(prior.content_hash.clone()), Some(snap))
+                }
+                None => (None, None),
+            };
 
-        // Optimistic concurrency guard for overwrites: pin Step-2 writes to the exact target
-        // entry ID and ETag observed in Step 1 (`translate_fields`), so a concurrent human edit
-        // between Step 1 and Step 2 fails closed with `409 etag_mismatch` instead of silently
-        // clobbering human work.
-        if overwrite_existing {
-            if source.existing_target_id != translated.existing_target_id {
-                return Err(AiServiceError::Conflict {
-                    code: "etag_mismatch",
-                    message: format!(
-                        "Target localization in site '{}' changed concurrently since translation began.",
-                        translated.target_site
-                    ),
-                    existing_id: source.existing_target_id.clone(),
-                });
-            }
-            upsert_input.expected_etag = translated.existing_target_etag.clone();
-        }
+            let actor_display = requested_by_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|name| format!("{name} (AI Translator)"))
+                .unwrap_or_else(|| "Stoke AI Translator".to_owned());
 
-        // Defense in depth: guarantee AI translation writes NEVER publish or schedule live.
-        debug_assert!(matches!(
-            upsert_input.status,
-            EntryStatus::Draft | EntryStatus::InReview
-        ));
+            let (mut upsert_input, _resolved_slug, structural_diags) =
+                apply_translated_patch_to_entry_input(
+                    &graph,
+                    collection_cfg,
+                    &source,
+                    &translated.patch,
+                    &translated.target_site,
+                    draft_only_policy,
+                    Some(actor_display),
+                )?;
 
-        // Persist flat-file entry atomically (enforcing Blueprint validation + V2.4 readback guards).
-        match state.content_store.upsert_entry(upsert_input).await {
-            Ok(entry) => entry,
-            Err(StoreError::ValidationFailed { diagnostics }) => {
+            if !structural_diags.is_empty() {
                 return Err(AiServiceError::ValidationFailed {
-                    message: "Translated entry failed Blueprint or V2.4 readback validation."
+                    message: "Translated entry failed structural block invariant verification."
                         .to_owned(),
-                    diagnostics,
+                    diagnostics: structural_diags,
                 });
             }
-            Err(StoreError::EtagMismatch { expected, actual }) => {
-                return Err(AiServiceError::Conflict {
-                    code: "etag_mismatch",
-                    message: format!(
-                        "Target localization changed concurrently (expected ETag '{expected}', found {}).",
-                        actual.as_deref().unwrap_or("<none>")
-                    ),
-                    existing_id: source.existing_target_id.clone(),
-                });
-            }
-            Err(StoreError::AlreadyExists { id, .. }) => {
-                return Err(AiServiceError::Conflict {
-                    code: "already_localized",
-                    message: format!("Target entry path already exists: {id}"),
-                    existing_id: None,
-                });
-            }
-            Err(err) => return Err(AiServiceError::Internal(err.to_string())),
-        }
-    };
 
-    // Keep FTS5 search index synchronized (best-effort).
-    if let Ok(index) = state.search_index().await
-        && let Err(err) = index.index_entry(&saved).await
-    {
-        tracing::warn!(
-            target: "stoke::ai::translate",
-            entry_id = %saved.id,
-            error = %err,
-            "failed to update FTS5 search index after AI translation"
-        );
+            // Optimistic concurrency guard for overwrites: pin Step-2 writes to the exact target
+            // entry ID and ETag observed in Step 1 (`translate_fields`), so a concurrent human edit
+            // between Step 1 and Step 2 fails closed with `409 etag_mismatch` instead of silently
+            // clobbering human work.
+            if overwrite_existing {
+                if source.existing_target_id != translated.existing_target_id {
+                    return Err(AiServiceError::Conflict {
+                        code: "etag_mismatch",
+                        message: format!(
+                            "Target localization in site '{}' changed concurrently since translation began.",
+                            translated.target_site
+                        ),
+                        existing_id: source.existing_target_id.clone(),
+                    });
+                }
+                upsert_input.expected_etag = translated.existing_target_etag.clone();
+            }
+
+            // Defense in depth: guarantee AI translation writes NEVER publish or schedule live.
+            debug_assert!(matches!(
+                upsert_input.status,
+                EntryStatus::Draft | EntryStatus::InReview
+            ));
+
+            // Persist flat-file entry atomically (enforcing Blueprint validation + V2.4 readback guards).
+            let entry = match state.content_store.upsert_entry(upsert_input).await {
+                Ok(entry) => entry,
+                Err(StoreError::ValidationFailed { diagnostics }) => {
+                    return Err(AiServiceError::ValidationFailed {
+                        message: "Translated entry failed Blueprint or V2.4 readback validation."
+                            .to_owned(),
+                        diagnostics,
+                    });
+                }
+                Err(StoreError::EtagMismatch { expected, actual }) => {
+                    return Err(AiServiceError::Conflict {
+                        code: "etag_mismatch",
+                        message: format!(
+                            "Target localization changed concurrently (expected ETag '{expected}', found {}).",
+                            actual.as_deref().unwrap_or("<none>")
+                        ),
+                        existing_id: source.existing_target_id.clone(),
+                    });
+                }
+                Err(StoreError::AlreadyExists { id, .. }) => {
+                    return Err(AiServiceError::Conflict {
+                        code: "already_localized",
+                        message: format!("Target entry path already exists: {id}"),
+                        existing_id: None,
+                    });
+                }
+                Err(err) => return Err(AiServiceError::Internal(err.to_string())),
+            };
+
+            (entry, before_hash, before_snapshot)
+        };
+
+    // Keep FTS5 search index synchronized with full graph inheritance so multi-site `origin_id`
+    // inherited fields remain searchable (best-effort).
+    if let Ok(index) = state.search_index().await {
+        let latest_graph = state.content_store.load();
+        if let Err(err) = index.index_entry_in_graph(&saved, &latest_graph).await {
+            tracing::warn!(
+                target: "stoke::ai::translate",
+                entry_id = %saved.id,
+                error = %err,
+                "failed to update FTS5 search index after AI translation"
+            );
+        }
     }
 
     let yaml_snapshot = state
@@ -454,6 +532,7 @@ pub(crate) async fn persist_translated_draft_with_broadcast(
     let collection_tx = saved.collection.clone();
     let site_tx = saved.site.clone();
     let saved_etag_tx = saved.content_hash.clone();
+    let before_hash_tx = before_hash;
     let target_path_tx = saved.source_path.to_string_lossy().replace('\\', "/");
     let review_notes_tx = review_notes.clone();
     let rev_msg_tx = base_note.clone();
@@ -475,45 +554,110 @@ pub(crate) async fn persist_translated_draft_with_broadcast(
 
     // Wrap non-unique SQL inserts (`Revision`, `EditorialReview`, `AuditLog`) in a single
     // `db::transaction(...)` so `laravel-rust v0.5.0` lost-connection auto-retry can never
-    // duplicate operational rows.
+    // duplicate operational rows. Record the *pre-edit* baseline (`None` for brand-new
+    // translations, pre-overwrite draft revision/ETag for overwrites) on `EditorialReview` so
+    // AI Inbox diffs and Reject discard/revert actions behave accurately.
     let (revision_row, review_row, already_existed) = db::transaction(async move |_tx| {
-        if let Some(existing_review) = EditorialReview::query()
-            .filter(EditorialReview::entry_id.eq(entry_id_tx.as_str()))
-            .filter(EditorialReview::collection.eq(collection_tx.as_str()))
-            .filter(EditorialReview::site.eq(site_tx.as_str()))
-            .filter(EditorialReview::base_etag.eq(saved_etag_tx.as_str()))
-            .first()
-            .await?
-        {
-            let existing_rev = if let Some(rev_id) = existing_review.base_revision_id {
-                Revision::find(rev_id).await?
-            } else {
-                None
-            };
-            let rev = match existing_rev {
-                Some(r) => r,
-                None => create!(Revision {
-                    entry_id: entry_id_tx.clone(),
-                    collection: collection_tx.clone(),
-                    site: site_tx.clone(),
-                    content_hash: snapshot_hash.clone(),
-                    yaml_snapshot: yaml_snapshot.clone(),
-                    author_id: requested_by_user_id,
-                    message: Some(rev_msg_tx.clone()),
-                })
-                .await?,
-            };
-            return Ok::<_, laravel::Error>((rev, existing_review, true));
-        }
-
-        let rev = match Revision::query()
+        let existing_rev_for_saved = Revision::query()
             .filter(Revision::entry_id.eq(entry_id_tx.as_str()))
             .filter(Revision::collection.eq(collection_tx.as_str()))
             .filter(Revision::site.eq(site_tx.as_str()))
             .filter(Revision::content_hash.eq(snapshot_hash.as_str()))
+            .order_by(Revision::id.desc())
             .first()
-            .await?
+            .await?;
+
+        let mut existing_open_review = EditorialReview::query()
+            .filter(EditorialReview::entry_id.eq(entry_id_tx.as_str()))
+            .filter(EditorialReview::site.eq(site_tx.as_str()))
+            .filter(EditorialReview::status.eq("in_review"))
+            .order_by(EditorialReview::id.desc())
+            .first()
+            .await?;
+
+        let existing_audit = AuditLog::query()
+            .filter(AuditLog::action.eq("ai.translate.write"))
+            .filter(AuditLog::after_hash.eq(saved_etag_tx.as_str()))
+            .filter(AuditLog::target_path.eq(target_path_tx.as_str()))
+            .order_by(AuditLog::id.desc())
+            .first()
+            .await?;
+
+        if existing_audit.is_some()
+            || (existing_rev_for_saved.is_some() && existing_open_review.is_some())
         {
+            let matched_review = if existing_open_review.is_some() {
+                existing_open_review.take()
+            } else {
+                EditorialReview::query()
+                    .filter(EditorialReview::entry_id.eq(entry_id_tx.as_str()))
+                    .filter(EditorialReview::collection.eq(collection_tx.as_str()))
+                    .filter(EditorialReview::site.eq(site_tx.as_str()))
+                    .order_by(EditorialReview::id.desc())
+                    .first()
+                    .await?
+            };
+            if let Some(existing_review) = matched_review {
+                let rev = match existing_rev_for_saved {
+                    Some(r) => r,
+                    None => create!(Revision {
+                        entry_id: entry_id_tx.clone(),
+                        collection: collection_tx.clone(),
+                        site: site_tx.clone(),
+                        content_hash: snapshot_hash,
+                        yaml_snapshot: yaml_snapshot,
+                        author_id: requested_by_user_id,
+                        message: Some(rev_msg_tx),
+                    })
+                    .await?,
+                };
+                return Ok::<_, laravel::Error>((rev, existing_review, true));
+            }
+        }
+
+        // Only create/resolve a pre-edit baseline revision when opening a new `EditorialReview`
+        // for an overwrite; reusing an existing open review preserves its original pre-AI baseline,
+        // and brand-new translations keep `base_etag = None` / `base_revision_id = None`.
+        let mut base_revision_id: Option<i64> = None;
+        if existing_open_review.is_none() {
+            if let Some(ref pre_snapshot) = before_snapshot {
+                let pre_hash = blake3::hash(pre_snapshot.as_bytes()).to_hex().to_string();
+                if let Some(found) = Revision::query()
+                    .filter(Revision::entry_id.eq(entry_id_tx.as_str()))
+                    .filter(Revision::collection.eq(collection_tx.as_str()))
+                    .filter(Revision::site.eq(site_tx.as_str()))
+                    .filter(Revision::content_hash.eq(pre_hash.as_str()))
+                    .first()
+                    .await?
+                {
+                    base_revision_id = Some(found.id);
+                } else {
+                    let base_rev = create!(Revision {
+                        entry_id: entry_id_tx.clone(),
+                        collection: collection_tx.clone(),
+                        site: site_tx.clone(),
+                        content_hash: pre_hash,
+                        yaml_snapshot: pre_snapshot.clone(),
+                        author_id: None,
+                        message: Some("Baseline snapshot before AI translation".to_owned()),
+                    })
+                    .await?;
+                    base_revision_id = Some(base_rev.id);
+                }
+            } else if let Some(ref pre_etag) = before_hash_tx {
+                base_revision_id = Revision::query()
+                    .filter(Revision::entry_id.eq(entry_id_tx.as_str()))
+                    .filter(Revision::collection.eq(collection_tx.as_str()))
+                    .filter(Revision::site.eq(site_tx.as_str()))
+                    .filter(Revision::content_hash.eq(pre_etag.as_str()))
+                    .order_by(Revision::id.desc())
+                    .first()
+                    .await?
+                    .map(|r| r.id);
+            }
+        }
+
+        let rev = match existing_rev_for_saved {
             Some(existing_rev) => existing_rev,
             None => {
                 create!(Revision {
@@ -529,17 +673,25 @@ pub(crate) async fn persist_translated_draft_with_broadcast(
             }
         };
 
-        let review = create!(EditorialReview {
-            entry_id: entry_id_tx.clone(),
-            collection: collection_tx.clone(),
-            site: site_tx.clone(),
-            status: "in_review",
-            author_id: requested_by_user_id,
-            notes: Some(review_notes_tx),
-            base_etag: Some(saved_etag_tx.clone()),
-            base_revision_id: Some(rev.id),
-        })
-        .await?;
+        let review = if let Some(mut open_review) = existing_open_review {
+            update!(open_review {
+                notes: Some(review_notes_tx),
+            })
+            .await?;
+            open_review
+        } else {
+            create!(EditorialReview {
+                entry_id: entry_id_tx.clone(),
+                collection: collection_tx.clone(),
+                site: site_tx.clone(),
+                status: "in_review",
+                author_id: requested_by_user_id,
+                notes: Some(review_notes_tx),
+                base_etag: before_hash_tx.clone(),
+                base_revision_id: base_revision_id,
+            })
+            .await?
+        };
 
         let _ = create!(AuditLog {
             actor_type: "ai_sdk",
@@ -549,7 +701,7 @@ pub(crate) async fn persist_translated_draft_with_broadcast(
             target_path: Some(target_path_tx),
             outcome: "ok",
             diff_summary: Some(audit_summary),
-            before_hash: None,
+            before_hash: before_hash_tx,
             after_hash: Some(saved_etag_tx),
         })
         .await?;

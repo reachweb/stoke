@@ -2022,3 +2022,282 @@ async fn mcp_caller_without_publish_cannot_revive_a_leftover_schedule() -> larav
     })
     .await
 }
+
+#[laravel::test]
+async fn wave2_workflow_retry_ai_hardening_and_decide_review_non_enumeration()
+-> laravel::Result<()> {
+    use app::ai::agents::StokeEditorialAgent;
+    use app::compat::ai::record_daily_token_usage;
+    use app::workflows::{AiEditorialTaskWorkflow, AiTranslateEntryWorkflow};
+    use laravel::ai::{Agent as _, Reply};
+
+    let dir = build_workflows_workspace();
+    let root = dir.path();
+
+    // Add a second collection (`pages`) and second site (`fr`) plus config-driven AI settings
+    // (no `STOKE_AI_ENABLED` env var so we can toggle `ai.enabled` live in `config/stoke.yaml`).
+    fs::create_dir_all(root.join("blueprints/collections/pages")).unwrap();
+    fs::create_dir_all(root.join("content/collections/pages")).unwrap();
+    fs::write(
+        root.join("config/stoke.yaml"),
+        r##"
+brand:
+  name: Stoke
+  accent_hex: "#1B1B1F"
+  cp_prefix: /cp
+ai:
+  enabled: false
+  provider: openai
+  daily_token_budget: 5000
+  rate_limit_rpm: 120
+sites:
+  - handle: default
+    name: English
+    locale: en
+    url_prefix: /
+    url: https://fieldnotes.dev
+    default: true
+  - handle: fr
+    name: French
+    locale: fr
+    url_prefix: /fr
+    url: https://fieldnotes.dev
+    default: false
+    fallback_site: default
+"##,
+    )
+    .unwrap();
+    fs::write(
+        root.join("content/collections/pages/collection.yaml"),
+        "title: Pages\nroute: /{slug}\ntemplate: articles/show\ndefault_blueprint: collections/articles/article\n",
+    )
+    .unwrap();
+
+    let app = app::app::configure_with_root(root)
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("WORKFLOW_STORE", "database"),
+            ("BROADCAST_CONNECTION", "reverb"),
+            ("REVERB_APP_ID", "stoke-wf-w2"),
+            ("REVERB_APP_KEY", "stoke-wf-w2-key"),
+            ("REVERB_APP_SECRET", "stoke-wf-w2-secret"),
+            ("REVERB_HOST", "127.0.0.1"),
+            ("REVERB_PORT", "8080"),
+            ("REVERB_SCHEME", "http"),
+            ("OPENAI_API_KEY", "sk-test-fake-wf-w2-key"),
+        ])
+        .refresh_database()
+        .create();
+
+    app.scope(async || {
+        let _broadcasts = broadcast::fake();
+        let state = laravel::resolve::<AppState>().await?;
+
+        let owner_role = create!(Role {
+            handle: "ai_task_owner_w2",
+            title: "Task Owner",
+            permissions: json!(["entries.view:articles", "entries.edit:articles"]),
+        })
+        .await?;
+        let reviews_mgr_role = create!(Role {
+            handle: "reviews_mgr_w2",
+            title: "Reviews Manager",
+            permissions: json!(["reviews.manage", "workflows.manage"]),
+        })
+        .await?;
+        let pages_viewer_role = create!(Role {
+            handle: "pages_viewer_w2",
+            title: "Pages Viewer",
+            permissions: json!(["entries.view:pages"]),
+        })
+        .await?;
+        let articles_viewer_role = create!(Role {
+            handle: "articles_viewer_w2",
+            title: "Articles Viewer",
+            permissions: json!(["entries.view:articles"]),
+        })
+        .await?;
+
+        let owner = create!(User {
+            name: "Task Owner",
+            email: "owner-wf-w2@fieldnotes.dev",
+            password: "password-secret-123",
+        })
+        .await?;
+        let reviews_mgr = create!(User {
+            name: "Reviews Manager",
+            email: "rev-mgr-wf-w2@fieldnotes.dev",
+            password: "password-secret-123",
+        })
+        .await?;
+        let pages_viewer = create!(User {
+            name: "Pages Viewer",
+            email: "pages-viewer-wf-w2@fieldnotes.dev",
+            password: "password-secret-123",
+        })
+        .await?;
+        let articles_viewer = create!(User {
+            name: "Articles Viewer",
+            email: "art-viewer-wf-w2@fieldnotes.dev",
+            password: "password-secret-123",
+        })
+        .await?;
+        assign_role(&owner, &owner_role).await?;
+        assign_role(&reviews_mgr, &reviews_mgr_role).await?;
+        assign_role(&pages_viewer, &pages_viewer_role).await?;
+        assign_role(&articles_viewer, &articles_viewer_role).await?;
+
+        // 1. Trigger a failed `stoke.ai_editorial_task` owned by `owner` (fails because `ai.enabled: false`).
+        let ai_task_run_id = AiEditorialTaskWorkflow {
+            task_id: "01JW2RETRYTASK000000000001".to_owned(),
+            user_id: owner.id,
+            active_site: "default".to_owned(),
+            prompt: "Summarize winter notes".to_owned(),
+        }
+        .start()
+        .attribute("task_id", "01JW2RETRYTASK000000000001")
+        .attribute("owner_user_id", owner.id.to_string())
+        .await?;
+        assert_eq!(
+            WorkflowController::status(ai_task_run_id).await?,
+            Some(WorkflowRunStatus::Failed)
+        );
+
+        // Trigger a failed `stoke.ai_translate` on `articles` (also fails while `ai.enabled: false`).
+        let ai_translate_run_id = AiTranslateEntryWorkflow {
+            entry_id: ARTICLE_ID.to_owned(),
+            collection: "articles".to_owned(),
+            target_site: "fr".to_owned(),
+            requested_by_user_id: Some(owner.id),
+            requested_by_name: Some(owner.name.clone()),
+            overwrite_existing: false,
+        }
+        .start()
+        .attribute("entry_id", ARTICLE_ID)
+        .attribute("collection", "articles")
+        .attribute("target_site", "fr")
+        .attribute("owner_user_id", owner.id.to_string())
+        .await?;
+        assert_eq!(
+            WorkflowController::status(ai_translate_run_id).await?,
+            Some(WorkflowRunStatus::Failed)
+        );
+
+        // Re-enable AI live in `config/stoke.yaml` so `resolve_live_ai_config` sees `enabled: true`.
+        state
+            .content_store
+            .update_config(|cfg| {
+                cfg.ai.enabled = true;
+                Ok(())
+            })
+            .await
+            .expect("enable AI live");
+
+        // 2. Non-owner with `reviews.manage` + `workflows.manage` MUST receive uniform `404` on
+        //    another user's `stoke.ai_editorial_task` (never requeuing it!).
+        app.post(format!("/cp/workflows/{ai_task_run_id}/retry"))
+            .acting_as(&reviews_mgr)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await
+            .assert_not_found();
+        assert_eq!(
+            WorkflowController::status(ai_task_run_id).await?,
+            Some(WorkflowRunStatus::Failed),
+            "reviews.manage must never requeue another user's AI editorial task"
+        );
+
+        // 3. `stoke.ai_translate` retry RBAC:
+        //    - Caller unable to view `articles` (`pages_viewer`, `reviews_mgr`) -> uniform `404`.
+        app.post(format!("/cp/workflows/{ai_translate_run_id}/retry"))
+            .acting_as(&pages_viewer)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await
+            .assert_not_found();
+        app.post(format!("/cp/workflows/{ai_translate_run_id}/retry"))
+            .acting_as(&reviews_mgr)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await
+            .assert_not_found();
+        //    - Caller able to view `articles` but lacking `entries.edit:articles` -> `403`.
+        app.post(format!("/cp/workflows/{ai_translate_run_id}/retry"))
+            .acting_as(&articles_viewer)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await
+            .assert_forbidden();
+
+        // 4. Budget guardrail on AI workflow retries: exhausted daily budget -> `429`.
+        record_daily_token_usage(5_000).await?;
+        let budget_task_retry = app
+            .post(format!("/cp/workflows/{ai_task_run_id}/retry"))
+            .acting_as(&owner)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        budget_task_retry.assert_status(429);
+        assert_eq!(budget_task_retry.json()["error"], "ai_budget_exhausted");
+
+        let budget_tr_retry = app
+            .post(format!("/cp/workflows/{ai_translate_run_id}/retry"))
+            .acting_as(&owner)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        budget_tr_retry.assert_status(429);
+        assert_eq!(budget_tr_retry.json()["error"], "ai_budget_exhausted");
+
+        // Travel +1 day to reset daily budget, and verify owner can retry their own failed AI task!
+        app.travel(25.hours());
+        let retry_fake = StokeEditorialAgent::fake()
+            .script([Reply::text("Retried and completed.")])
+            .prevent_stray_prompts();
+        let owner_retry = app
+            .post(format!("/cp/workflows/{ai_task_run_id}/retry"))
+            .acting_as(&owner)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        owner_retry.assert_ok();
+        assert_eq!(owner_retry.json()["ok"], true);
+        drop(retry_fake);
+
+        // 5. `decide_review` non-enumeration: user who cannot view `articles` gets `404` (NOT `403`
+        //    leaking `"articles"`), whereas a viewer lacking `entries.publish` gets `403`.
+        let review = create!(EditorialReview {
+            entry_id: ARTICLE_ID,
+            collection: "articles",
+            site: "default",
+            status: "in_review",
+            notes: Some("Ready for editorial review".to_owned()),
+        })
+        .await?;
+
+        let hidden_decide = app
+            .post(format!("/cp/reviews/{}/decide", review.id))
+            .acting_as(&pages_viewer)
+            .header("accept", "application/json")
+            .json(json!({ "decision": "approve" }))
+            .await;
+        hidden_decide.assert_not_found();
+        assert!(
+            !hidden_decide.text().contains("articles"),
+            "404 on invisible collection review must not disclose collection handle"
+        );
+
+        let viewer_decide = app
+            .post(format!("/cp/reviews/{}/decide", review.id))
+            .acting_as(&articles_viewer)
+            .header("accept", "application/json")
+            .json(json!({ "decision": "approve" }))
+            .await;
+        viewer_decide.assert_forbidden();
+
+        Ok(())
+    })
+    .await
+}

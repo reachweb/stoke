@@ -304,56 +304,158 @@ pub fn sanitize_slug(raw: &str) -> Option<String> {
     }
 }
 
-/// Applies workspace `ai.provider` and `ai.fallback_providers` (from live `config/stoke.yaml`
-/// or `--path` workspace overrides) onto a [`laravel::ai::PendingPrompt`] so runtime settings
-/// updates and external `--path` workspace overrides take effect at inference time.
+/// Resolves the effective primary text provider and ordered fallback provider list from live
+/// workspace [`stoke_core::config::AiConfig`] and an optional [`laravel::config::ai::Ai`], never
+/// returning the synthetic `"stoke-default"` failover name so runtime provider switches resolve
+/// cleanly against the boot-time [`laravel::ai::Registry`].
 ///
 /// Works seamlessly with `laravel::ai::fake()` / `Agent::fake()` because active test fakes
 /// intercept prompts before provider registry resolution.
-pub(crate) fn apply_workspace_text_provider<A: laravel::ai::Agent>(
-    mut pending: laravel::ai::PendingPrompt<A>,
+#[must_use]
+pub(crate) fn resolve_agent_provider_and_fallbacks(
     stoke_ai: &stoke_core::config::AiConfig,
-    ai_config: &laravel::config::ai::Ai,
-) -> laravel::ai::PendingPrompt<A> {
-    let mut primary: Option<&str> = stoke_ai
+    ai_config: Option<&laravel::config::ai::Ai>,
+) -> (Option<String>, Vec<String>) {
+    let mut primary: Option<String> = stoke_ai
         .provider
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty() && *s != stoke_core::config::INTERNAL_AI_FAILOVER_PROVIDER_NAME)
+        .map(str::to_owned);
 
-    if primary.is_none() {
-        let default_name = ai_config.default.trim();
+    if primary.is_none()
+        && let Some(ai_cfg) = ai_config
+    {
+        let default_name = ai_cfg.default.trim();
         if !default_name.is_empty()
             && default_name != stoke_core::config::INTERNAL_AI_FAILOVER_PROVIDER_NAME
         {
-            primary = Some(default_name);
+            primary = Some(default_name.to_owned());
         } else if let Some(laravel::config::ai::ProviderConfig::Failover(failover)) =
-            ai_config.provider(default_name)
+            ai_cfg.provider(default_name)
         {
             primary = failover
                 .providers
-                .first()
+                .iter()
                 .map(String::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty());
+                .find(|s| {
+                    !s.is_empty() && *s != stoke_core::config::INTERNAL_AI_FAILOVER_PROVIDER_NAME
+                })
+                .map(str::to_owned);
         }
     }
 
-    let mut seen: Vec<&str> = Vec::new();
-    if let Some(p) = primary {
-        pending = pending.provider(p.to_owned());
-        seen.push(p);
-    }
-
+    let mut fallbacks: Vec<String> = Vec::new();
     for fb in &stoke_ai.fallback_providers {
         let trimmed = fb.trim();
-        if !trimmed.is_empty() && !seen.contains(&trimmed) {
-            pending = pending.fallback(trimmed.to_owned());
-            seen.push(trimmed);
+        if !trimmed.is_empty()
+            && trimmed != stoke_core::config::INTERNAL_AI_FAILOVER_PROVIDER_NAME
+            && primary.as_deref() != Some(trimmed)
+            && !fallbacks.iter().any(|seen| seen == trimmed)
+        {
+            fallbacks.push(trimmed.to_owned());
         }
     }
 
-    pending
+    (primary, fallbacks)
+}
+
+/// Resolves the live workspace's effective primary text provider and ordered fallback providers by
+/// deriving an updated [`laravel::config::ai::Ai`] from the booted env baseline (when inside a
+/// `laravel::context::Context`) and `stoke_config`.
+#[must_use]
+pub(crate) fn resolve_live_agent_provider_and_fallbacks(
+    stoke_config: &stoke_core::config::StokeConfig,
+) -> (Option<String>, Vec<String>) {
+    let effective_ai = if laravel::context::Context::current().is_some() {
+        let app_cfg = laravel::config();
+        let boot_ai = app_cfg.section::<laravel::config::ai::Ai>();
+        Some(
+            crate::compat::ai::build_ai_config_for_workspace(boot_ai, stoke_config)
+                .unwrap_or_else(|_| boot_ai.clone()),
+        )
+    } else {
+        None
+    };
+    resolve_agent_provider_and_fallbacks(&stoke_config.ai, effective_ai.as_ref())
+}
+
+/// Applies resolved primary provider and ordered fallback providers onto
+/// [`laravel::ai::AgentOptions`].
+#[must_use]
+pub(crate) fn apply_provider_to_agent_options(
+    mut opts: laravel::ai::AgentOptions,
+    provider: Option<&str>,
+    fallbacks: &[String],
+) -> laravel::ai::AgentOptions {
+    if let Some(p) = provider
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != stoke_core::config::INTERNAL_AI_FAILOVER_PROVIDER_NAME)
+    {
+        opts = opts.provider(p.to_owned());
+    }
+    for fb in fallbacks {
+        let trimmed = fb.trim();
+        if !trimmed.is_empty()
+            && trimmed != stoke_core::config::INTERNAL_AI_FAILOVER_PROVIDER_NAME
+        {
+            opts = opts.fallback(trimmed.to_owned());
+        }
+    }
+    opts
+}
+
+/// Resolves an explicit provider override for a capability (`Classification`, `Images`, `Audio`,
+/// `Transcription`) from `ai_config` whenever it differs from the booted
+/// `laravel::config().section::<Ai>()` default, never returning the synthetic `"stoke-default"`
+/// failover name.
+#[must_use]
+pub(crate) fn resolve_capability_provider(
+    ai_config: &laravel::config::ai::Ai,
+    capability: crate::compat::ai::AiCapability,
+) -> Option<String> {
+    let raw = crate::compat::ai::provider_name_for_capability(ai_config, capability).trim();
+    if raw.is_empty() {
+        return None;
+    }
+
+    let resolved = if raw == stoke_core::config::INTERNAL_AI_FAILOVER_PROVIDER_NAME {
+        match ai_config.provider(raw) {
+            Some(laravel::config::ai::ProviderConfig::Failover(failover)) => failover
+                .providers
+                .iter()
+                .map(String::as_str)
+                .map(str::trim)
+                .find(|name| {
+                    !name.is_empty()
+                        && *name != stoke_core::config::INTERNAL_AI_FAILOVER_PROVIDER_NAME
+                        && ai_config.provider(name).is_some_and(|cfg| {
+                            crate::compat::ai::provider_supports_capability(
+                                cfg,
+                                capability,
+                                &ai_config.providers,
+                            )
+                        })
+                })
+                .map(str::to_owned),
+            _ => None,
+        }
+    } else {
+        Some(raw.to_owned())
+    }?;
+
+    if laravel::context::Context::current().is_some() {
+        let app_cfg = laravel::config();
+        let boot_ai = app_cfg.section::<laravel::config::ai::Ai>();
+        let boot_provider =
+            crate::compat::ai::provider_name_for_capability(boot_ai, capability).trim();
+        if resolved == boot_provider {
+            return None;
+        }
+    }
+
+    Some(resolved)
 }
 
 /// Accumulates token usage from `delta` into `acc` using saturating arithmetic.

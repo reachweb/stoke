@@ -64,6 +64,10 @@ pub struct SeoAssistantAgent {
     pub daily_token_budget: Option<u64>,
     /// Per-step output token ceiling.
     pub max_tokens_per_request: Option<u32>,
+    /// Resolved primary AI provider name from live workspace config.
+    pub provider: Option<String>,
+    /// Ordered fallback AI provider names from live workspace config.
+    pub fallback_providers: Vec<String>,
 }
 
 impl SeoAssistantAgent {
@@ -75,13 +79,29 @@ impl SeoAssistantAgent {
         collection_title: Option<String>,
         ai_config: &AiConfig,
     ) -> Self {
+        let (provider, fallback_providers) =
+            crate::ai::resolve_agent_provider_and_fallbacks(ai_config, None);
         Self {
             site_locale: site_locale.into(),
             brand_name: brand_name.into(),
             collection_title,
             daily_token_budget: ai_config.daily_token_budget,
             max_tokens_per_request: Some(ai_config.max_tokens_per_request.min(1_024)),
+            provider,
+            fallback_providers,
         }
+    }
+
+    /// Overrides primary and fallback providers resolved from live workspace & env config.
+    #[must_use]
+    pub fn with_provider_routing(
+        mut self,
+        provider: Option<String>,
+        fallback_providers: Vec<String>,
+    ) -> Self {
+        self.provider = provider;
+        self.fallback_providers = fallback_providers;
+        self
     }
 }
 
@@ -122,7 +142,11 @@ impl Agent for SeoAssistantAgent {
         if let Some(max_tokens) = self.max_tokens_per_request {
             opts = opts.max_tokens(max_tokens);
         }
-        opts
+        crate::ai::apply_provider_to_agent_options(
+            opts,
+            self.provider.as_deref(),
+            &self.fallback_providers,
+        )
     }
 
     fn middleware(&self) -> Vec<BoxedMiddleware> {
@@ -179,20 +203,20 @@ pub async fn generate_seo_meta_for_entry(
         body = bounded_body,
     );
 
+    let (provider, fallbacks) =
+        crate::ai::resolve_agent_provider_and_fallbacks(&live_config.ai, Some(ai_config));
     let agent = SeoAssistantAgent::from_config(
         site_locale,
         brand_name,
         collection_title,
         &live_config.ai,
-    );
-
-    let response = crate::ai::apply_workspace_text_provider(
-        agent.prompt(prompt),
-        &live_config.ai,
-        ai_config,
     )
-    .await
-    .map_err(AiServiceError::provider)?;
+    .with_provider_routing(provider, fallbacks);
+
+    let response = agent
+        .prompt(prompt)
+        .await
+        .map_err(AiServiceError::provider)?;
 
     if response.stopped_by == StoppedBy::Middleware {
         return Err(AiServiceError::BudgetExhausted);

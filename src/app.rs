@@ -23,7 +23,9 @@ use stoke_core::search::sqlite_file_has_table;
 use stoke_core::store::ContentWatcher;
 use stoke_templates::TemplateWatcher;
 
-use crate::compat::ai::{AiEnvBaseline, configure_laravel_ai_from_stoke};
+use crate::compat::ai::{
+    AiEnvBaseline, configure_laravel_ai_from_stoke, sanitize_unregistered_ai_defaults,
+};
 use crate::console::PruneRetentionConfig;
 use crate::http::errors::{
     ApiErrorFormat, JsonErrorEnvelope, cp_json_error, format_handled_error,
@@ -73,6 +75,7 @@ struct StokeCoreProvider {
     content_watcher: OnceLock<ContentWatcher>,
     template_watcher: OnceLock<TemplateWatcher>,
     init_error: Arc<OnceLock<String>>,
+    ai_init_error: Arc<OnceLock<String>>,
 }
 
 impl StokeCoreProvider {
@@ -102,6 +105,7 @@ impl StokeCoreProvider {
             content_watcher: OnceLock::new(),
             template_watcher: OnceLock::new(),
             init_error,
+            ai_init_error: Arc::new(OnceLock::new()),
         }
     }
 }
@@ -337,7 +341,17 @@ impl ServiceProvider for StokeCoreProvider {
                         let _ = self.resolved_ai_env_baseline.set(baseline);
                     }
                     Err(err) => {
-                        let _ = self.init_error.set(err);
+                        // Keep a sanitized `Ai` on `config` (while preserving the raw env
+                        // `AiEnvBaseline`) so `laravel::ai::provider::registry` and keyless /
+                        // diagnostic CLI invocations (`stoke --help`, `stoke init`, `stoke ai:status`)
+                        // are never bricked by AI provider configuration errors.
+                        let baseline = AiEnvBaseline::from_env(env);
+                        let mut safe_ai = baseline.ai.clone();
+                        sanitize_unregistered_ai_defaults(&mut safe_ai);
+                        config.set(baseline.clone());
+                        config.set(safe_ai);
+                        let _ = self.resolved_ai_env_baseline.set(baseline);
+                        let _ = self.ai_init_error.set(err);
                     }
                 }
                 let _ = self.resolved_stoke_config.set(resolved_cfg);
@@ -484,6 +498,12 @@ impl ServiceProvider for StokeCoreProvider {
             return Err(std::io::Error::other(msg.clone()).into());
         }
         if let Some(msg) = self.init_error.get() {
+            return Err(std::io::Error::other(msg.clone()).into());
+        }
+        if !keyless_cli
+            && !readonly_diag_cli
+            && let Some(msg) = self.ai_init_error.get()
+        {
             return Err(std::io::Error::other(msg.clone()).into());
         }
         if keyless_cli || readonly_diag_cli {

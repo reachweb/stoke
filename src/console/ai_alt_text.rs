@@ -134,23 +134,44 @@ impl AiAltTextCommand {
             }
         );
 
-        let lock = laravel::cache::lock(&lock_key, 15.minutes())?;
-        if let Some(code) = lock
+        let lock = match laravel::cache::lock(&lock_key, 15.minutes()) {
+            Ok(lock) => lock,
+            Err(err) => {
+                return emit_alt_text_error(
+                    console,
+                    as_json,
+                    dry_run,
+                    &folder,
+                    missing_only,
+                    &format!("Failed to initialize command lock: {err}"),
+                    1,
+                );
+            }
+        };
+        match lock
             .get(|| execute_ai_alt_text(self, folder.clone(), console))
-            .await?
+            .await
         {
-            return Ok(code);
+            Ok(Some(code)) => Ok(code),
+            Ok(None) => emit_alt_text_error(
+                console,
+                as_json,
+                dry_run,
+                &folder,
+                missing_only,
+                "The [ai:alt-text] command is already running for this asset folder.",
+                1,
+            ),
+            Err(err) => emit_alt_text_error(
+                console,
+                as_json,
+                dry_run,
+                &folder,
+                missing_only,
+                &format!("Failed to execute [ai:alt-text]: {err}"),
+                1,
+            ),
         }
-
-        emit_alt_text_error(
-            console,
-            as_json,
-            dry_run,
-            &folder,
-            missing_only,
-            "The [ai:alt-text] command is already running for this asset folder.",
-            1,
-        )
     }
 }
 

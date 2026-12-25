@@ -3901,3 +3901,516 @@ async fn wave1_fixer_b_editorial_task_budget_exhausted_and_bare_all_reject() -> 
     })
     .await
 }
+
+#[laravel::test]
+async fn wave2_fixer3_stream_guard_live_provider_delete_oracle_and_proposal_cleanup()
+-> laravel::Result<()> {
+    let dir = build_studio_workspace();
+    let root = dir.path();
+    let base_cfg = fs::read_to_string(root.join("config/stoke.yaml")).unwrap();
+    fs::write(
+        root.join("config/stoke.yaml"),
+        format!("{base_cfg}\nai:\n  enabled: true\n  provider: openai\n  draft_only_policy: false\n"),
+    )
+    .unwrap();
+    // Omit `STOKE_AI_PROVIDER` from env so live `config/stoke.yaml` provider updates take effect.
+    let app = app::app::configure_with_root(root)
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("WORKFLOW_STORE", "database"),
+            ("BROADCAST_CONNECTION", "reverb"),
+            ("REVERB_APP_ID", "stoke-studio-app"),
+            ("REVERB_APP_KEY", TEST_REVERB_APP_KEY),
+            ("REVERB_APP_SECRET", TEST_REVERB_APP_SECRET),
+            ("REVERB_HOST", "127.0.0.1"),
+            ("REVERB_PORT", "8080"),
+            ("REVERB_SCHEME", "http"),
+            ("OPENAI_API_KEY", "sk-test-fake-studio-key"),
+            ("ANTHROPIC_API_KEY", "sk-ant-studio-w2f3"),
+            ("GEMINI_API_KEY", "AIzaSyStudioW2F3Key12345678901234"),
+            ("STOKE_AI_RATE_LIMIT_RPM", "120"),
+        ])
+        .refresh_database()
+        .create();
+
+    app.scope(async || {
+        let _broadcasts = broadcast::fake();
+        let state = laravel::resolve::<AppState>().await?;
+        let admin = create_admin_user("Wave2 Studio Admin", "w2-admin@fieldnotes.dev").await?;
+
+        // 1. `StokeEditorialAgent::with_stream_guard` keeps an opaque guard alive across clones
+        //    and releases it once every clone (including spawned stream execution) exits.
+        struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let guard: Arc<dyn std::any::Any + Send + Sync> = Arc::new(DropFlag(Arc::clone(&dropped)));
+        let admin_session = EditorSession {
+            user_id: admin.id,
+            is_super_admin: true,
+            roles: Vec::new(),
+            active_site: "en".to_owned(),
+            draft_only_policy: false,
+        };
+        let guarded_agent = StokeEditorialAgent::for_editor(
+            Arc::new((*state).clone()),
+            admin_session.clone(),
+        )
+        .with_stream_guard(guard);
+        let cloned_guard_holder = guarded_agent.clone();
+        drop(guarded_agent);
+        assert!(
+            !dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "stream_guard must stay alive while clones exist"
+        );
+        drop(cloned_guard_holder);
+        assert!(
+            dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "stream_guard must drop once the last agent clone exits"
+        );
+
+        // 2. Live workspace `ai.provider` & `ai.fallback_providers` are honored on
+        //    `StokeEditorialAgent::options()` AND on delegated `seo_assistant` / `translator`
+        //    sub-agents without rebooting!
+        fs::write(
+            root.join("config/stoke.yaml"),
+            format!(
+                "{base_cfg}\nai:\n  enabled: true\n  provider: anthropic\n  fallback_providers:\n    - gemini\n  draft_only_policy: false\n"
+            ),
+        )
+        .unwrap();
+        state
+            .content_store
+            .reload_full()
+            .await
+            .expect("reload live studio provider");
+
+        let live_agent = StokeEditorialAgent::for_editor(
+            Arc::new((*state).clone()),
+            admin_session.clone(),
+        );
+        let live_opts = live_agent.options();
+        assert!(
+            live_opts.provider.is_some(),
+            "AgentOptions.provider must be populated from live workspace config"
+        );
+        assert_eq!(
+            live_opts.fallbacks.len(),
+            1,
+            "AgentOptions.fallbacks must include live workspace fallback_providers"
+        );
+
+        let ed_fake = StokeEditorialAgent::fake()
+            .script([
+                Reply::calls(vec![
+                    (
+                        "seo_assistant".to_owned(),
+                        json!({ "prompt": "SEO for Published Flat-File Guide" }),
+                    ),
+                    (
+                        "translator".to_owned(),
+                        json!({ "prompt": "Translate guide title to French" }),
+                    ),
+                ]),
+                Reply::text("Done with live provider."),
+            ])
+            .prevent_stray_prompts();
+        let seo_fake = SeoAssistantAgent::fake()
+            .reply(GeneratedSeoMeta {
+                seo_title: "Flat-File CMS Guide | Fieldnotes".to_owned(),
+                seo_description:
+                    "Complete flat-file architecture guide for editors using deterministic Markdown stores."
+                        .to_owned(),
+                excerpt: "Deterministic flat-file architecture guide.".to_owned(),
+                suggested_keywords: vec!["flat-file".to_owned()],
+            })
+            .prevent_stray_prompts();
+        let tr_fake = TranslatorAgent::fake()
+            .reply(TranslatedEntryPatch {
+                title: Some("Guide Fichiers Plats".to_owned()),
+                slug: Some("guide-fichiers-plats".to_owned()),
+                fields: BTreeMap::from([("title".to_owned(), json!("Guide Fichiers Plats"))]),
+                body_markdown: Some("Contenu traduit.".to_owned()),
+                translator_notes: None,
+            })
+            .prevent_stray_prompts();
+
+        let _res = live_agent.prompt("Delegate SEO and translation.").await?;
+        assert_eq!(ed_fake.recorded()[0].provider, "anthropic");
+        assert_eq!(
+            seo_fake.recorded()[0].provider, "anthropic",
+            "delegated seo_assistant must inherit live workspace ai.provider"
+        );
+        assert_eq!(
+            tr_fake.recorded()[0].provider, "anthropic",
+            "delegated translator must inherit live workspace ai.provider"
+        );
+        drop(ed_fake);
+        drop(seo_fake);
+        drop(tr_fake);
+
+        // 3. `delete_entry` non-enumeration & restricted collection non-leak:
+        //    Caller has `entries.view:articles` + `entries.delete:articles` (NO `pages` access).
+        let articles_deleter = create_user_with_permissions(
+            "Articles Deleter",
+            "articles-del@fieldnotes.dev",
+            "articles_deleter",
+            json!(["entries.view:articles", "entries.delete:articles"]),
+        )
+        .await?;
+        let deleter_roles = articles_deleter.roles().get().await?;
+        let deleter_session = EditorSession {
+            user_id: articles_deleter.id,
+            is_super_admin: false,
+            roles: deleter_roles,
+            active_site: "en".to_owned(),
+            draft_only_policy: false,
+        };
+        let deleter_agent = StokeEditorialAgent::for_editor(
+            Arc::new((*state).clone()),
+            deleter_session,
+        );
+
+        let hidden_call = ToolCall {
+            id: "call_hidden".to_owned(),
+            name: "delete_entry".to_owned(),
+            arguments: json!({ "id": PAGE_PUB_ID }),
+            result_id: None,
+        };
+        let missing_call = ToolCall {
+            id: "call_missing".to_owned(),
+            name: "delete_entry".to_owned(),
+            arguments: json!({ "id": "01NONEXISTENT0000000000000" }),
+            result_id: None,
+        };
+        let hidden_reason = deleter_agent
+            .approval_reason_for_call(&hidden_call)
+            .expect("unreadable existing entry must pause identically to non-existent entry");
+        let missing_reason = deleter_agent
+            .approval_reason_for_call(&missing_call)
+            .expect("missing entry pauses for caller with delete access");
+        assert_eq!(
+            hidden_reason,
+            format!("Deleting entry '{PAGE_PUB_ID}' requires explicit approval."),
+            "approval reason must not leak collection handle, title, or backlink count"
+        );
+        assert_eq!(
+            missing_reason,
+            "Deleting entry '01NONEXISTENT0000000000000' requires explicit approval."
+        );
+        assert!(!hidden_reason.contains("pages"));
+        assert!(!hidden_reason.contains("Confidential"));
+
+        // Executing `delete_entry` on the restricted `pages` entry returns generic 403 without
+        // revealing the restricted collection handle `'pages'`.
+        let del_fake = StokeEditorialAgent::fake()
+            .script([Reply::call("delete_entry", json!({ "id": PAGE_PUB_ID }))])
+            .script([Reply::text("Handled denied delete.")])
+            .prevent_stray_prompts();
+        let paused_hidden = deleter_agent
+            .clone()
+            .prompt("Delete hidden page")
+            .await?;
+        assert!(paused_hidden.is_awaiting_approval());
+        let resumed_hidden = deleter_agent
+            .resume_approvals(paused_hidden.messages, Decisions::approve_all())
+            .await?;
+        drop(del_fake);
+        let denied_tool_result = resumed_hidden
+            .messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .find_map(|part| match part {
+                ContentPart::ToolResult(r) if r.name == "delete_entry" => Some(r),
+                _ => None,
+            })
+            .expect("delete_entry tool result in resumed messages");
+        assert!(denied_tool_result.failed);
+        let err_text = serde_json::to_string(&denied_tool_result.output)?;
+        assert!(
+            err_text.contains("you do not have permission to delete this entry"),
+            "expected generic forbidden error, got: {err_text}"
+        );
+        assert!(
+            !err_text.contains("pages"),
+            "error must NOT leak restricted collection name 'pages': {err_text}"
+        );
+
+        // 4. `delete_entry` rejects pending `seo_metadata` `ai_proposals` for the deleted entry!
+        let proposal = create!(app::models::AiProposal {
+            kind: "seo_metadata",
+            target_key: ARTICLE_DRAFT_ID,
+            collection: Some("articles".to_owned()),
+            site: Some("en".to_owned()),
+            status: "pending",
+            payload_json: json!({ "seo_title": "Draft SEO" }).to_string(),
+            requested_by_user_id: Some(admin.id),
+        })
+        .await?;
+
+        let del_admin_fake = StokeEditorialAgent::fake()
+            .script([Reply::call(
+                "delete_entry",
+                json!({ "id": ARTICLE_DRAFT_ID, "force": true }),
+            )])
+            .script([Reply::text("Deleted draft.")])
+            .prevent_stray_prompts();
+        let admin_agent = StokeEditorialAgent::for_editor(
+            Arc::new((*state).clone()),
+            admin_session,
+        );
+        let paused_del = admin_agent.clone().prompt("Delete winter draft").await?;
+        assert!(paused_del.is_awaiting_approval());
+        let _done_del = admin_agent
+            .resume_approvals(paused_del.messages, Decisions::approve_all())
+            .await?;
+        drop(del_admin_fake);
+
+        let updated_proposal = app::models::AiProposal::find(proposal.id)
+            .await?
+            .expect("proposal row");
+        assert_eq!(
+            updated_proposal.status, "rejected",
+            "deleting an entry via AI tool must reject its pending seo_metadata proposals"
+        );
+        assert!(updated_proposal.decided_at.is_some());
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn wave2_studio_rbac_budget_bare_reject_concurrent_decide_and_pagination()
+-> laravel::Result<()> {
+    let dir = build_studio_workspace();
+    let app = studio_app(
+        dir.path(),
+        &[("STOKE_AI_DAILY_TOKEN_BUDGET", "5000")],
+    );
+
+    app.scope(async || {
+        let _broadcasts = broadcast::fake();
+        let admin = create_admin_user("Wave2 Studio Admin", "w2-studio-admin@fieldnotes.dev").await?;
+
+        // 1. Zero-permission CP user gets 403 `forbidden` on chat, approvals, and start_task.
+        let stripped_user = create!(User {
+            name: "Stripped Account",
+            email: "stripped-w2@fieldnotes.dev",
+            password: "password-secret-123",
+        })
+        .await?;
+
+        let zero_chat = app
+            .post("/cp/api/ai/chat")
+            .acting_as(&stripped_user)
+            .json(json!({ "message": "Hello world" }))
+            .await;
+        zero_chat.assert_forbidden();
+        assert_eq!(zero_chat.json()["error"], "forbidden");
+
+        let zero_task = app
+            .post("/cp/api/ai/tasks")
+            .acting_as(&stripped_user)
+            .json(json!({ "prompt": "Start task" }))
+            .await;
+        zero_task.assert_forbidden();
+        assert_eq!(zero_task.json()["error"], "forbidden");
+
+        let zero_approvals = app
+            .post("/cp/api/ai/conversations/01JW2FAKECONV0000000000001/approvals")
+            .acting_as(&stripped_user)
+            .json(Decisions::approve_all())
+            .await;
+        zero_approvals.assert_forbidden();
+        assert_eq!(zero_approvals.json()["error"], "forbidden");
+
+        // 2. Huge `list_conversations?page=...` returns 200 OK empty list instead of SQL OFFSET 500.
+        let huge_page = app
+            .get("/cp/api/ai/conversations?page=999999999999999999")
+            .acting_as(&admin)
+            .await;
+        huge_page.assert_ok();
+        let huge_json: Value = huge_page.json();
+        assert_eq!(huge_json["ok"], true);
+        assert_eq!(huge_json["conversations"].as_array().unwrap().len(), 0);
+        assert_eq!(huge_json["pagination"]["page"], 100_000);
+
+        let overflow_page = app
+            .get("/cp/api/ai/conversations?page=99999999999999999999999999")
+            .acting_as(&admin)
+            .await;
+        overflow_page.assert_ok();
+        assert_eq!(
+            overflow_page.json()["conversations"].as_array().unwrap().len(),
+            0
+        );
+
+        // 3. Bare reject-all succeeds over HTTP on BOTH `resume_approvals` AND `decide_task`
+        //    even after the workspace daily token budget is completely exhausted!
+        //    (a) Pause a chat conversation on a destructive tool call while budget is available.
+        let chat_fake = StokeEditorialAgent::fake()
+            .script([Reply::call(
+                "delete_entry",
+                json!({ "id": ARTICLE_DRAFT_ID, "force": true }),
+            )])
+            .prevent_stray_prompts();
+        let chat_res = app
+            .post("/cp/api/ai/chat")
+            .acting_as(&admin)
+            .json(json!({ "message": "Delete winter draft" }))
+            .await;
+        chat_res.assert_ok();
+        let chat_events = parse_sse_events(&chat_res.text());
+        let pause_evt = chat_events
+            .iter()
+            .find(|(n, _)| n == "tool_approval_request")
+            .expect("chat must pause for delete_entry approval");
+        let chat_call_id = pause_evt.1["pending_approvals"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let conv_id = app
+            .get("/cp/api/ai/conversations")
+            .acting_as(&admin)
+            .await
+            .json()["conversations"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        drop(chat_fake);
+
+        //    (b) Pause a durable `AiEditorialTaskWorkflow` on a destructive tool call while budget
+        //        is still available.
+        let budget_task_id = "01JW2BUDGETREJECT000000001".to_owned();
+        let task_fake = StokeEditorialAgent::fake()
+            .script([Reply::call(
+                "delete_entry",
+                json!({ "id": ARTICLE_DRAFT_ID, "force": true }),
+            )])
+            .prevent_stray_prompts();
+        let task_run = app
+            .workflow(AiEditorialTaskWorkflow {
+                task_id: budget_task_id.clone(),
+                user_id: admin.id,
+                active_site: "en".to_owned(),
+                prompt: "Delete winter draft via task".to_owned(),
+            })
+            .await;
+        task_run.assert_waiting_for(ai_editorial_task_token(&budget_task_id));
+        drop(task_fake);
+
+        let task_info: Value = app
+            .get(format!("/cp/api/ai/tasks/{budget_task_id}"))
+            .acting_as(&admin)
+            .await
+            .json();
+        let task_call_id = task_info["pendingCallIds"][0].as_str().unwrap().to_owned();
+
+        //    (c) Exhaust the daily workspace token budget completely.
+        record_daily_token_usage(5_000).await?;
+
+        //    Approve still fails with 429 `ai_budget_exhausted` (and does NOT consume the approval).
+        let approve_blocked = app
+            .post(format!("/cp/api/ai/conversations/{conv_id}/approvals"))
+            .acting_as(&admin)
+            .json(Decisions::approve(&chat_call_id))
+            .await;
+        approve_blocked.assert_status(429);
+        assert_eq!(approve_blocked.json()["error"], "ai_budget_exhausted");
+
+        let task_approve_blocked = app
+            .post(format!("/cp/api/ai/tasks/{budget_task_id}/decide"))
+            .acting_as(&admin)
+            .json(Decisions::approve(&task_call_id))
+            .await;
+        task_approve_blocked.assert_status(429);
+        assert_eq!(task_approve_blocked.json()["error"], "ai_budget_exhausted");
+
+        //    Bare reject-all (`reason: None`) succeeds over HTTP on conversation approvals!
+        let bare_reject_chat_fake = StokeEditorialAgent::fake().prevent_stray_prompts();
+        let bare_chat_reject = app
+            .post(format!("/cp/api/ai/conversations/{conv_id}/approvals"))
+            .acting_as(&admin)
+            .json(Decisions {
+                by_id: BTreeMap::from([(chat_call_id.clone(), Decision::Reject { reason: None })]),
+                fallback: None,
+            })
+            .await;
+        bare_chat_reject.assert_ok();
+        drop(bare_reject_chat_fake);
+
+        //    Bare reject-all (`reason: None`) succeeds over HTTP on durable task decide!
+        let bare_task_reject = app
+            .post(format!("/cp/api/ai/tasks/{budget_task_id}/decide"))
+            .acting_as(&admin)
+            .json(Decisions {
+                by_id: BTreeMap::from([(task_call_id.clone(), Decision::Reject { reason: None })]),
+                fallback: None,
+            })
+            .await;
+        bare_task_reject.assert_ok();
+        assert_eq!(bare_task_reject.json()["resumed"], true);
+
+        // 4. Concurrent `decide_task` returns `409 approval_mismatch` on the second racing call!
+        app.travel(25.hours());
+        let race_task_id = "01JW2CONCURRENTDECIDE00001".to_owned();
+        let race_fake = StokeEditorialAgent::fake()
+            .script([Reply::call(
+                "delete_entry",
+                json!({ "id": ARTICLE_DRAFT_ID, "force": true }),
+            )])
+            .prevent_stray_prompts();
+        let race_run = app
+            .workflow(AiEditorialTaskWorkflow {
+                task_id: race_task_id.clone(),
+                user_id: admin.id,
+                active_site: "en".to_owned(),
+                prompt: "Pause for concurrent decide race".to_owned(),
+            })
+            .await;
+        race_run.assert_waiting_for(ai_editorial_task_token(&race_task_id));
+        drop(race_fake);
+
+        let race_info: Value = app
+            .get(format!("/cp/api/ai/tasks/{race_task_id}"))
+            .acting_as(&admin)
+            .await
+            .json();
+        let race_call_id = race_info["pendingCallIds"][0].as_str().unwrap().to_owned();
+        let reject_body = Decisions {
+            by_id: BTreeMap::from([(race_call_id, Decision::Reject { reason: None })]),
+            fallback: None,
+        };
+
+        let (resp_a, resp_b) = tokio::join!(
+            app.post(format!("/cp/api/ai/tasks/{race_task_id}/decide"))
+                .acting_as(&admin)
+                .json(reject_body.clone()),
+            app.post(format!("/cp/api/ai/tasks/{race_task_id}/decide"))
+                .acting_as(&admin)
+                .json(reject_body),
+        );
+        let mut statuses = [resp_a.status(), resp_b.status()];
+        statuses.sort();
+        assert_eq!(
+            statuses,
+            [200, 409],
+            "concurrent decide_task must allow exactly one 200 and reject the racer with 409"
+        );
+        let conflict_resp = if resp_a.status() == 409 {
+            resp_a
+        } else {
+            resp_b
+        };
+        assert_eq!(conflict_resp.json()["error"], "approval_mismatch");
+
+        Ok(())
+    })
+    .await
+}

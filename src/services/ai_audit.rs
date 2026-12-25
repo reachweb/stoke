@@ -217,6 +217,8 @@ fn redact_json_secret_fields(input: &str) -> String {
         "client_secret",
         "secret",
         "token",
+        "password",
+        "passwd",
         "authorization",
         "x-api-key",
         "x-goog-api-key",
@@ -406,6 +408,8 @@ fn redact_query_secret_params(input: &str) -> String {
         "refresh_token=",
         "client_secret=",
         "secret=",
+        "password=",
+        "passwd=",
         "key=",
         "token=",
     ];
@@ -441,10 +445,16 @@ fn redact_query_secret_params(input: &str) -> String {
     current
 }
 
-/// Redacts standalone provider API keys (`sk-...`, `sk_...`, `AIza...`, `xai-...`) even when
-/// embedded inside quotes, parentheses, or punctuation.
+/// Redacts standalone provider API keys (`sk-...`, `sk_...`, `AIza...`, `xai-...`) and Stoke
+/// MCP Personal Access Tokens (`stoke_pat_...`) even when embedded inside quotes or punctuation.
 fn redact_api_key_prefixes(input: &str) -> String {
-    const PREFIXES: &[(&str, usize)] = &[("sk-", 12), ("sk_", 12), ("AIza", 20), ("xai-", 12)];
+    const PREFIXES: &[(&str, usize)] = &[
+        ("sk-", 12),
+        ("sk_", 12),
+        ("AIza", 20),
+        ("xai-", 12),
+        ("stoke_pat_", 16),
+    ];
 
     let mut current = input.to_owned();
     for &(prefix, min_len) in PREFIXES {
@@ -965,5 +975,30 @@ mod tests {
             safe_msg,
             "See https://fieldnotes.dev/@author/post or contact ops@fieldnotes.dev"
         );
+    }
+
+    #[test]
+    fn redacts_stoke_pat_tokens_and_password_fields_and_params() {
+        let pat_msg = sanitize_error(
+            r#"MCP call rejected for token "stoke_pat_0123456789abcdefABCDEF" on /mcp"#,
+        );
+        assert!(!pat_msg.contains("stoke_pat_0123456789abcdefABCDEF"), "{pat_msg}");
+        assert!(pat_msg.contains(r#""[redacted]""#), "{pat_msg}");
+
+        let json_pw = sanitize_error(
+            r#"{"password":"superSecretPw!","passwd":"altSecretPw9","user":"ada"}"#,
+        );
+        assert!(!json_pw.contains("superSecretPw!"), "{json_pw}");
+        assert!(!json_pw.contains("altSecretPw9"), "{json_pw}");
+        assert!(json_pw.contains(r#""password":"[redacted]""#), "{json_pw}");
+        assert!(json_pw.contains(r#""passwd":"[redacted]""#), "{json_pw}");
+        assert!(json_pw.contains(r#""user":"ada""#), "{json_pw}");
+
+        let query_pw = sanitize_error(
+            "dsn error: host=db.internal password=pg_secret_pw&passwd=alt_pw_42&user=stoke",
+        );
+        assert!(!query_pw.contains("pg_secret_pw"), "{query_pw}");
+        assert!(!query_pw.contains("alt_pw_42"), "{query_pw}");
+        assert!(query_pw.contains("password=[redacted]&passwd=[redacted]&user=stoke"), "{query_pw}");
     }
 }

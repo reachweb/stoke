@@ -2005,7 +2005,14 @@ impl ContentStore {
         F: FnOnce(&mut StokeConfig) -> Result<(), StoreError>,
     {
         let _guard = self.write_lock.lock().await;
-        let mut updated = (*self.config.load_full()).clone();
+        let safe_path = SafePath::resolve(&self.root, "config/stoke.yaml")?;
+        // Load base configuration from disk WITHOUT transient `STOKE_*` env overrides so saving
+        // one setting never bakes temporary environment overrides permanently into `config/stoke.yaml`.
+        let mut updated = if safe_path.as_path().is_file() {
+            StokeConfig::load_from_file_with_env(safe_path.as_path(), |_| None)?
+        } else {
+            StokeConfig::default()
+        };
         mutate(&mut updated)?;
         if let Some(first_err) = updated.validate_all().into_iter().next() {
             return Err(StoreError::Config(first_err));
@@ -2017,7 +2024,6 @@ impl ContentStore {
             yaml.push('\n');
         }
 
-        let safe_path = SafePath::resolve(&self.root, "config/stoke.yaml")?;
         let abs_path = safe_path.as_path().to_path_buf();
         let digest = blake3::hash(yaml.as_bytes()).to_hex().to_string();
         let yaml_to_write = yaml;
@@ -4586,6 +4592,60 @@ sites:
         assert!(
             store.is_self_echo(Path::new("config/stoke.yaml"), Some(&digest)),
             "update_config must retain matching config/stoke.yaml self-write echo to avoid ContentWatcher double-reload"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_config_does_not_bake_active_env_overrides_into_stoke_yaml() {
+        let dir = TempDir::new().unwrap();
+        let config_path = dir.path().join("config/stoke.yaml");
+        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        fs::write(
+            &config_path,
+            "brand:\n  name: Disk Brand\n  accent_hex: \"#1B1B1F\"\n  cp_prefix: /cp\nai:\n  enabled: false\n",
+        )
+        .unwrap();
+
+        let env_lookup = |key: &str| match key {
+            "STOKE_AI_ENABLED" => Some("true".to_owned()),
+            "STOKE_CACHE_ENABLED" => Some("true".to_owned()),
+            _ => None,
+        };
+        let initial_effective =
+            StokeConfig::load_from_file_with_env(&config_path, env_lookup).unwrap();
+        assert!(initial_effective.ai.enabled);
+        assert!(initial_effective.cache.enabled);
+
+        let store = ContentStore::open(dir.path().to_path_buf(), initial_effective)
+            .await
+            .unwrap();
+        store.set_config_env_lookup(Arc::new(env_lookup));
+
+        let (effective, _digest, _gen) = store
+            .update_config(|cfg| {
+                cfg.brand.name = "Updated Brand".to_owned();
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        // Reloaded effective config still reflects active transient env overrides.
+        assert_eq!(effective.brand.name, "Updated Brand");
+        assert!(effective.ai.enabled);
+        assert!(effective.cache.enabled);
+
+        // On-disk `config/stoke.yaml` preserves the disk baseline (`ai.enabled: false`,
+        // `cache.enabled: false`) and NEVER bakes transient env overrides into YAML!
+        let persisted_without_env =
+            StokeConfig::load_from_file_with_env(&config_path, |_| None).unwrap();
+        assert_eq!(persisted_without_env.brand.name, "Updated Brand");
+        assert!(
+            !persisted_without_env.ai.enabled,
+            "transient STOKE_AI_ENABLED env override must not be persisted to config/stoke.yaml"
+        );
+        assert!(
+            !persisted_without_env.cache.enabled,
+            "transient STOKE_CACHE_ENABLED env override must not be persisted to config/stoke.yaml"
         );
     }
 }
