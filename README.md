@@ -25,7 +25,7 @@ Developers, editors, and coding agents share one content system backed by plain 
 GitHub Releases ships prebuilt `stoke` binaries (with the Control Panel embedded) for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin`, along with multi-arch GHCR container images (`ghcr.io/reachweb/stoke`).
 
 ```bash
-VERSION="v0.2.1"
+VERSION="v0.3.0"
 TARGET="aarch64-apple-darwin" # or x86_64-unknown-linux-gnu / aarch64-unknown-linux-gnu
 
 # 1. Download, verify SHA-256 checksum, and install the binary

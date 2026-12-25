@@ -8,8 +8,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+---
+
+## [0.3.0] — 2026-12-25
+
+Major feature and framework release upgrading Stoke CMS to `laravel-rust v0.5.0`, introducing opt-in built-in AI Studio, editorial intelligence, multimodal asset AI, semantic & hybrid RRF search, localization helpers (`laravel::lang`), Control Panel Collections & Taxonomy management, fieldtype icons, and extensive security and concurrency hardening.
+
 ### Added
 
+- **AI SDK Foundation, Guardrails & Audit Telemetry (`laravel::ai`):**
+  - Added fail-closed `ai:` configuration in `config/stoke.yaml` (`enabled: false` by default, `provider`, `fallback_providers`, `model_tier`, `draft_only_policy`, `max_steps`, `max_tokens_per_request`, `daily_token_budget`, `rate_limit_rpm`, `embeddings`, and `media` toggles) with zero-key boot safety and live `ArcSwap` reload across CP handlers, agents, workflows, and `/mcp`.
+  - Added `src/compat/ai/` adapters (`AiEnvBaseline`, `resolve_live_ai_config`, `ensure_ai_capability`, `StokeTokenBudgetMiddleware`, shared-store per-user RPM rate limits, bounded `safe_asset_attachment` with SVG/traversal blocking, and secret-free `AiStatusReport`).
+  - Added `2026_12_22_000013_create_agent_conversations_tables` (`laravel::ai::tables!()`), `2026_12_25_000015_create_ai_proposals`, chunked transactional conversation pruning (`--ai-conversations-days` in `stoke maintenance:prune`), `laravel::ai::events::*` audit listeners with secret/URL-credential redaction in `src/services/ai_audit.rs`, and `stoke ai:status [--json]`.
+- **Editorial Intelligence, Durable Translation & Multimodal Media AI:**
+  - Added schema-aware `SeoAssistantAgent`, Blueprint-aware `TranslatorAgent` + durable `AiTranslateEntryWorkflow` (`stoke ai:translate`) translating strictly `localizable: true` fields with self-healing validation retries, pre-overwrite baseline revisions, and unconditional protection of `Published`/`Scheduled` localizations and chained `origin_id` live descendants.
+  - Added multimodal asset alt-text & caption generation (`stoke ai:alt-text [--missing] [--apply]`), diarized audio transcription (`ai::transcribe` + `.webm` audio-only EBML sniffing), article audio narration (`ai::audio`), AI image generation (`ai::image` piped through magic-byte sniffing and pixel caps), and calibrated `EditorialReadiness` / auto-taxonomy classification (`ai::classify`).
+  - Added RBAC- and CSRF-protected `/cp/api/ai/entries/*` and `/cp/api/ai/assets/*` endpoints plus staged `ai_proposals` review workflows (`POST /cp/ai/proposals/*`).
+- **Semantic & Hybrid (FTS5 + Vector RRF) Search:**
+  - Added context-free `SemanticSearchIndex` and `hybrid_rrf_merge` in `stoke-core` with dual-driver migration `2026_12_22_000014_create_entry_embeddings` (using `pgvector` HNSW on PostgreSQL when available, with automatic savepoint fallback to binary `embedding_blob` cosine similarity on vanilla PostgreSQL and SQLite).
+  - Added incremental BLAKE3-hashed embedding indexing (`LaravelSemanticSearch`, `ReindexEntryEmbeddingJob`, `ReconcileSemanticEmbeddingsJob` on the `ai` queue), `stoke search:reindex --semantic`, MCP `semantic_search` + `mode: keyword|semantic|hybrid` on `search_content` (24 MCP tools total), and `mode=hybrid|semantic` on `/cp/api/search` and `/api/v1/content/search` with strict draft isolation and multi-collection FTS5 RBAC pushdown.
+- **Embedded `StokeEditorialAgent`, AI Studio Streaming & Control Panel AI UI:**
+  - Added `StokeEditorialAgent` with RBAC-scoped CMS read/write tools (`src/ai/tools/cms_bridge/`), `#[ai::tool(approve)]` human-in-the-loop approval gates, delegated `seo_assistant` / `translator` sub-agents, persisted per-user conversations, SSE / Vercel / AG-UI streaming (`/cp/api/ai/chat`, `/cp/api/ai/conversations/*`), and durable `AiEditorialTaskWorkflow` with Reverb streaming on `private-cp.ai.task.{task_id}`.
+  - Added Control Panel AI Studio slideout (`⌘J`), approval diff cards with inline argument editing, Entry Editor inline SEO fill / AI localize / Editorial Readiness & auto-tag pills, Assets bulk alt-text dialog / AI image generator slideout / diarized Audio Transcript inspector, unified AI / MCP Inbox source filtering & proposal/workflow review tabs, and **Settings → AI** (`/cp/settings/ai`) with provider readiness, token budget usage, and semantic reindexing.
+- **Localization (`laravel::lang`):**
+  - Wired `APP_LOCALE` / `APP_FALLBACK_LOCALE`, `stoke lang:publish <locale>`, `laravel::lang::choice!` in CP auth throttling, and context-free `TemplateTranslator` (`__(...)` and `trans_choice(...)`) aligned to each site's `site.locale` in public MiniJinja templates and out-of-context MCP previews.
 - **Control Panel Collections Index, Create Collection Dialog, and Rail Submenu:**
   - Added `GET /cp/collections` (`Collections/Index`) listing all RBAC-visible collections with search, `All | Dated | Structured | Unrouted` mode filtering, entry counts, route patterns, blueprint handles, quick `+ New` / `Tree` / `Configure` actions, and a dedicated empty state when a site has zero collections.
   - Added `POST /cp/collections` (`ValidatedCreateCollection`, Precognition-enabled) and the **Create collection** dialog with auto-slugified handle/route defaults, `Dated entries` and `Structured page tree` switches, starter blueprint/tree scaffolding, and audit logging (`cp.collections.create`).
@@ -21,10 +43,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Added `GET /cp/taxonomies` (`Taxonomies/List`) with routes, linked collections, term and entry counts, a filter and an empty state, plus the same expandable rail submenu, collapsed flyout and mobile drawer rows that Collections has.
   - Added the **Create taxonomy** dialog (`POST /cp/taxonomies`, Precognition-enabled) and a settings slideout behind **Configure** (`PUT` / `DELETE /cp/taxonomies/{handle}`). Linking a collection updates its `collection.yaml` and adds a `terms` field to its default Blueprint when none targets the taxonomy. A taxonomy can't be deleted while entries use its terms or a Blueprint field targets it.
   - Added a term slideout with the term's Blueprint fields and the entries that use it, and single and bulk delete with a backlink warning and an option to take the terms out of those entries. A term's slug is locked while entries or globals use it, including translations that inherit it. Deleting a term in use needs edit rights on every entry that uses it.
-- **MCP Taxonomy Tools:** added `query_terms`, `get_term`, `create_taxonomy`, `delete_taxonomy`, `upsert_term` and `delete_term` (22 tools in total), built on the same `stoke-core` rules as the Control Panel.
+- **MCP Taxonomy Tools:** added `query_terms`, `get_term`, `create_taxonomy`, `delete_taxonomy`, `upsert_term` and `delete_term`, built on the same `stoke-core` rules as the Control Panel.
+
+### Changed
+
+- **Framework Upgrade (`laravel-rust v0.4.0` → `v0.5.0`):**
+  - Migrated `src/services/webhooks.rs` to `Option<JobId>` unique-dispatch results, suppressing cross-process phantom `WebhookDispatched` events when `unique_for` locks absorb a deploy trigger.
+  - Aligned CP login throttling (`src/http/handlers/cp/auth.rs`) and `ReverbHardeningMiddleware` to IPv6 `/64` rate-limit bucketing (`request.ip_network()`) while preserving exact client IPs in audit logs.
+  - Wrapped non-unique state-bearing SQL inserts (`editorial_reviews`, `revisions`, `audit_logs`, and approval claims) in `db::transaction(...)` for `v0.5.0` lost-connection auto-retry safety.
+  - Updated `docker-compose.yml` and `docs/DEPLOYMENT.md` workers to `--queue=default,workflows,webhooks,ai` and documented `/cp/api/ai/` SSE proxy buffering (`X-Accel-Buffering: no`) and `STOKE_AI_*` environment variables.
 
 ### Fixed
 
+- **Config Persistence & Placeholders:** `ContentStore::update_config` reads raw `config/stoke.yaml` and validates with active-env placeholder expansion without `STOKE_*` overrides, preserving `${APP_URL:-...}` and required `${VAR}` placeholders without baking transient env overrides to disk.
+- **AI Inbox, Workflow & Reverb Hardening:** Scoped AI Inbox reviews, activity logs, proposals, and `props.aiPendingCount` strictly by collection/asset/owner RBAC; stripped cross-collection/user fields from shared `private-cp.ai.inbox` broadcasts; hardened `POST /cp/workflows/{run_id}/retry` for AI workflows; prevented `reject_review` from deleting pre-existing entries when `base_etag` is set; and eliminated PostgreSQL AB/BA lock-order deadlocks between conversation pruning and deletion.
 - **Taxonomies link on sites without taxonomies:** the rail linked to `/cp/taxonomies`, which had no route and returned `404`.
 - **Unsaved edits in stacked slideouts:** opening a second slideout no longer discards unsaved changes in the one underneath.
 - **Git auto-commit:** MCP tools that write several files (such as `create_collection`) now commit all of them. Deleting a file Git never tracked no longer skips the whole commit, saves of more than 500 files are committed in batches, and an entry save that moves its file commits the old path too.
