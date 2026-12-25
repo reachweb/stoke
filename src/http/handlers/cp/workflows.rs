@@ -2531,6 +2531,19 @@ pub async fn retry_run(
                     .get("owner_user_id")
                     .and_then(|s| s.parse::<i64>().ok());
                 if owner_id != Some(user.id) && !is_ai_admin {
+                    if !has_global_access {
+                        return Ok(forbidden_response(
+                            &user,
+                            &request,
+                            &cp_prefix,
+                            "workflows.manage",
+                            None,
+                            "Workflows",
+                            "retry failed workflow runs",
+                            Some("ai-inbox"),
+                        )
+                        .await);
+                    }
                     return Ok(not_found_response(
                         &request,
                         &format!("Workflow run '{run_id}' not found."),
@@ -2544,12 +2557,38 @@ pub async fn retry_run(
                     .cloned()
                     .or(resolve_workflow_run_collection(&state, run_info, &run_id_str).await);
                 let Some(collection) = collection.as_deref().filter(|c| !c.is_empty()) else {
+                    if !has_global_access {
+                        return Ok(forbidden_response(
+                            &user,
+                            &request,
+                            &cp_prefix,
+                            "workflows.manage",
+                            None,
+                            "Workflows",
+                            "retry failed workflow runs",
+                            Some("ai-inbox"),
+                        )
+                        .await);
+                    }
                     return Ok(not_found_response(
                         &request,
                         &format!("Workflow run '{run_id}' not found."),
                     ));
                 };
                 if !user_can_view_collection(&user, &roles, collection) {
+                    if !has_global_access {
+                        return Ok(forbidden_response(
+                            &user,
+                            &request,
+                            &cp_prefix,
+                            "workflows.manage",
+                            None,
+                            "Workflows",
+                            "retry failed workflow runs",
+                            Some("ai-inbox"),
+                        )
+                        .await);
+                    }
                     return Ok(not_found_response(
                         &request,
                         &format!("Workflow run '{run_id}' not found."),
@@ -2610,7 +2649,7 @@ pub async fn retry_run(
                     "workflows.manage",
                     None,
                     "Workflows",
-                    "retry this workflow run",
+                    "retry failed workflow runs",
                     Some("ai-inbox"),
                 )
                 .await);

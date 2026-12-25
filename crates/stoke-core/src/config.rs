@@ -675,6 +675,28 @@ impl StokeConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
+        let mut config = Self::parse_from_str_expanding_env(yaml, &env)?;
+        config.apply_env_overrides(env)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Parses configuration from a YAML 1.2 string under [`config_yaml_options()`],
+    /// expands `${ENV_VAR}` / `${ENV_VAR:-default}` placeholders using `env`, skips
+    /// `STOKE_*` environment variable overrides, and runs semantic validation.
+    pub fn load_from_str_expanding_env_only<F>(yaml: &str, env: F) -> Result<Self, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let config = Self::parse_from_str_expanding_env(yaml, &env)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn parse_from_str_expanding_env<F>(yaml: &str, env: &F) -> Result<Self, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         if yaml.len() > MAX_CONFIG_BYTES {
             return Err(ConfigError::FileTooLarge {
                 size: yaml.len(),
@@ -682,25 +704,44 @@ impl StokeConfig {
             });
         }
 
-        let mut config = if is_effectively_empty_yaml(yaml) {
-            Self::default()
-        } else {
-            let options = config_yaml_options();
-            let mut value: serde_json::Value = serde_saphyr::from_str_with_options(yaml, options)?;
+        if is_effectively_empty_yaml(yaml) {
+            return Ok(Self::default());
+        }
 
-            match &mut value {
-                serde_json::Value::Null => Self::default(),
-                serde_json::Value::Object(_) => {
-                    expand_env_in_value(&mut value, &env)?;
-                    serde_json::from_value(value)?
-                }
-                _ => return Err(ConfigError::InvalidRootType),
+        let options = config_yaml_options();
+        let mut value: serde_json::Value = serde_saphyr::from_str_with_options(yaml, options)?;
+
+        match &mut value {
+            serde_json::Value::Null => Ok(Self::default()),
+            serde_json::Value::Object(_) => {
+                expand_env_in_value(&mut value, env)?;
+                Ok(serde_json::from_value(value)?)
             }
-        };
+            _ => Err(ConfigError::InvalidRootType),
+        }
+    }
 
-        config.apply_env_overrides(env)?;
-        config.validate()?;
-        Ok(config)
+    /// Loads configuration from `path` under [`config_yaml_options()`] directly into
+    /// [`StokeConfig`] without expanding `${ENV_VAR}` placeholders, without applying
+    /// `STOKE_*` environment overrides, and without running semantic validation on
+    /// unexpanded placeholders.
+    ///
+    /// Preserves `${APP_URL:-http://127.0.0.1:8000}`, `${S3_BUCKET}`, and `$${LITERAL}`
+    /// verbatim for safe read-modify-write config updates.
+    pub fn load_from_file_raw(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        let path = path.as_ref();
+        let raw = read_capped_file(path, MAX_CONFIG_BYTES)?;
+        if is_effectively_empty_yaml(&raw) {
+            return Ok(Self::default());
+        }
+
+        let options = config_yaml_options();
+        let value: serde_json::Value = serde_saphyr::from_str_with_options(&raw, options)?;
+        match value {
+            serde_json::Value::Null => Ok(Self::default()),
+            serde_json::Value::Object(_) => Ok(serde_json::from_value(value)?),
+            _ => Err(ConfigError::InvalidRootType),
+        }
     }
 
     /// Loads configuration from `path` using the process environment.
@@ -2975,6 +3016,85 @@ ai:
             bad_tier,
             ConfigError::InvalidEnvOverride {
                 var: "STOKE_AI_MODEL_TIER",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn load_from_file_raw_preserves_placeholders_and_expanding_env_only_skips_stoke_overrides() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("stoke.yaml");
+        let yaml = r##"brand:
+  name: Raw Brand
+  accent_hex: "${BRAND_ACCENT:-#1B1B1F}"
+  cp_prefix: /cp
+sites:
+  - handle: default
+    name: Default
+    locale: en
+    url_prefix: /
+    url: "${APP_URL:-http://127.0.0.1:8000}"
+    default: true
+storage:
+  default_disk: s3
+  disks:
+    s3:
+      driver: s3
+      bucket: "${S3_BUCKET}"
+git:
+  commit_template: "content({collection}): {action} {slug} [$${LITERAL}]"
+"##;
+        std::fs::write(&path, yaml).expect("write stoke.yaml");
+
+        // `load_from_file_raw` preserves placeholders and escaped literals verbatim without
+        // expanding env vars or failing format validation on unexpanded `${...}`.
+        let raw = StokeConfig::load_from_file_raw(&path).expect("raw load succeeds");
+        assert_eq!(raw.brand.accent_hex, "${BRAND_ACCENT:-#1B1B1F}");
+        assert_eq!(
+            raw.default_site().unwrap().url,
+            "${APP_URL:-http://127.0.0.1:8000}"
+        );
+        assert_eq!(
+            raw.storage.disks["s3"].bucket.as_deref(),
+            Some("${S3_BUCKET}")
+        );
+        assert_eq!(
+            raw.git.commit_template,
+            "content({collection}): {action} {slug} [$${LITERAL}]"
+        );
+
+        // `load_from_str_expanding_env_only` expands `${...}` and validates, while ignoring
+        // `STOKE_*` overrides so invalid YAML values cannot be masked by env overrides.
+        let env = env_from(&[
+            ("APP_URL", "https://example.com"),
+            ("S3_BUCKET", "my-media-bucket"),
+            ("STOKE_BRAND_NAME", "Masked Env Name"),
+            ("STOKE_CACHE_ENABLED", "true"),
+        ]);
+        let expanded = StokeConfig::load_from_str_expanding_env_only(yaml, &env)
+            .expect("expand env only succeeds");
+        assert_eq!(expanded.brand.name, "Raw Brand");
+        assert!(!expanded.cache.enabled);
+        assert_eq!(expanded.brand.accent_hex, "#1B1B1F");
+        assert_eq!(expanded.default_site().unwrap().url, "https://example.com");
+        assert_eq!(
+            expanded.storage.disks["s3"].bucket.as_deref(),
+            Some("my-media-bucket")
+        );
+        assert_eq!(
+            expanded.git.commit_template,
+            "content({collection}): {action} {slug} [${LITERAL}]"
+        );
+
+        // Invalid `brand.name` in YAML must fail even when `STOKE_BRAND_NAME` is present.
+        let invalid_yaml = yaml.replace("name: Raw Brand", "name: \"\"");
+        let err = StokeConfig::load_from_str_expanding_env_only(&invalid_yaml, &env)
+            .expect_err("STOKE_BRAND_NAME must not mask empty brand.name");
+        assert!(matches!(
+            err,
+            ConfigError::InvalidField {
+                field: "brand.name",
                 ..
             }
         ));

@@ -910,8 +910,19 @@ impl LaravelTemplateTranslator {
                 .and_then(|map| map.get(&normalized_key).cloned());
         }
 
-        let lang_dir = root_dir.join("lang");
-        let dir_mtime = std::fs::metadata(&lang_dir)
+        let Ok(safe_lang_dir) = stoke_core::fs::SafePath::resolve(root_dir, "lang") else {
+            if let Ok(mut guard) = self.lang_dir_cache.write() {
+                *guard = Some(CachedLangDirIndex {
+                    checked_at: now,
+                    dir_mtime: None,
+                    normalized_files: None,
+                    exact_files: None,
+                });
+            }
+            return None;
+        };
+        let lang_dir = safe_lang_dir.as_path();
+        let dir_mtime = std::fs::metadata(lang_dir)
             .ok()
             .filter(|m| m.is_dir())
             .and_then(|m| m.modified().ok());
@@ -949,7 +960,7 @@ impl LaravelTemplateTranslator {
         }
 
         let mut filenames: Vec<String> = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(&lang_dir) {
+        if let Ok(entries) = std::fs::read_dir(lang_dir) {
             for entry in entries.flatten() {
                 let Ok(file_name) = entry.file_name().into_string() else {
                     continue;
@@ -1017,14 +1028,14 @@ impl LaravelTemplateTranslator {
             return None;
         };
 
-        let lang_dir = root_dir.join("lang");
-        let safe_path = match stoke_core::fs::SafePath::resolve(&lang_dir, &file_name) {
-            Ok(p) => p,
-            Err(_) => {
-                self.store_lang_cache_entry(cache_key, now, None, None);
-                return None;
-            }
-        };
+        let safe_path =
+            match stoke_core::fs::SafePath::resolve(root_dir, &format!("lang/{file_name}")) {
+                Ok(p) => p,
+                Err(_) => {
+                    self.store_lang_cache_entry(cache_key, now, None, None);
+                    return None;
+                }
+            };
         let current_mtime = std::fs::metadata(safe_path.as_path())
             .ok()
             .filter(|m| m.is_file())
@@ -2443,6 +2454,46 @@ mod tests {
                 .as_ref()
                 .is_some_and(|c| c.normalized_files.is_none()),
             "missing lang/ directory must be negative-cached"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn laravel_template_translator_rejects_symlinked_lang_dir_escaping_root() {
+        use std::os::unix::fs::symlink;
+
+        let workspace = TempDir::new().unwrap();
+        let external = TempDir::new().unwrap();
+        fs::write(
+            external.path().join("fr.json"),
+            r#"{"Secret": "Leaked Outside Workspace"}"#,
+        )
+        .unwrap();
+
+        symlink(external.path(), workspace.path().join("lang")).unwrap();
+
+        let translator = LaravelTemplateTranslator::new(workspace.path());
+        assert_eq!(
+            translator.translate(Some("fr"), "Secret", &[]),
+            "Secret",
+            "symlinked lang/ escaping root_dir must be rejected and fall back to key"
+        );
+
+        // Also verify a real `lang/` directory containing a symlinked locale file pointing
+        // outside `root_dir` is rejected cleanly.
+        let workspace2 = TempDir::new().unwrap();
+        fs::create_dir_all(workspace2.path().join("lang")).unwrap();
+        symlink(
+            external.path().join("fr.json"),
+            workspace2.path().join("lang/fr.json"),
+        )
+        .unwrap();
+
+        let translator2 = LaravelTemplateTranslator::new(workspace2.path());
+        assert_eq!(
+            translator2.translate(Some("fr"), "Secret", &[]),
+            "Secret",
+            "symlinked lang/fr.json escaping root_dir must be rejected"
         );
     }
 }

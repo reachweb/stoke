@@ -2195,8 +2195,15 @@ sites:
             .await
             .expect("enable AI live");
 
-        // 2. Non-owner with `reviews.manage` + `workflows.manage` MUST receive uniform `404` on
-        //    another user's `stoke.ai_editorial_task` (never requeuing it!).
+        // 2. Non-owner with `reviews.manage` + `workflows.manage` (`has_global_access && !is_ai_admin`)
+        //    MUST receive uniform `404` on missing run IDs, another user's `stoke.ai_editorial_task`,
+        //    and unviewable `stoke.ai_translate` runs (never requeuing them!).
+        app.post("/cp/workflows/00000000-0000-0000-0000-000000000000/retry")
+            .acting_as(&reviews_mgr)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await
+            .assert_not_found();
         app.post(format!("/cp/workflows/{ai_task_run_id}/retry"))
             .acting_as(&reviews_mgr)
             .header("accept", "application/json")
@@ -2208,21 +2215,64 @@ sites:
             Some(WorkflowRunStatus::Failed),
             "reviews.manage must never requeue another user's AI editorial task"
         );
-
-        // 3. `stoke.ai_translate` retry RBAC:
-        //    - Caller unable to view `articles` (`pages_viewer`, `reviews_mgr`) -> uniform `404`.
-        app.post(format!("/cp/workflows/{ai_translate_run_id}/retry"))
-            .acting_as(&pages_viewer)
-            .header("accept", "application/json")
-            .json(json!({}))
-            .await
-            .assert_not_found();
         app.post(format!("/cp/workflows/{ai_translate_run_id}/retry"))
             .acting_as(&reviews_mgr)
             .header("accept", "application/json")
             .json(json!({}))
             .await
             .assert_not_found();
+
+        // 3. Non-global caller (`!has_global_access && !is_ai_admin`, e.g. `pages_viewer`) MUST
+        //    receive identical generic `403 Forbidden` (no `404` vs `403` existence oracle and zero
+        //    target-collection disclosure) across missing/malformed IDs, unauthorized
+        //    `stoke.ai_editorial_task`, and unviewable `stoke.ai_translate` runs!
+        let missing_resp = app
+            .post("/cp/workflows/00000000-0000-0000-0000-000000000000/retry")
+            .acting_as(&pages_viewer)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        missing_resp.assert_forbidden();
+
+        let malformed_resp = app
+            .post("/cp/workflows/not-a-valid-run-id/retry")
+            .acting_as(&pages_viewer)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        malformed_resp.assert_forbidden();
+
+        let unauth_ai_task_resp = app
+            .post(format!("/cp/workflows/{ai_task_run_id}/retry"))
+            .acting_as(&pages_viewer)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        unauth_ai_task_resp.assert_forbidden();
+
+        let unviewable_translate_resp = app
+            .post(format!("/cp/workflows/{ai_translate_run_id}/retry"))
+            .acting_as(&pages_viewer)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        unviewable_translate_resp.assert_forbidden();
+        let unviewable_body = unviewable_translate_resp.text();
+        assert!(
+            !unviewable_body.contains("articles"),
+            "403 on unviewable ai_translate run must not disclose collection handle: {unviewable_body}"
+        );
+        assert_eq!(
+            unviewable_body,
+            missing_resp.text(),
+            "non-global 403 on unviewable ai_translate run must match missing-ID 403 body identically"
+        );
+        assert_eq!(
+            unauth_ai_task_resp.text(),
+            missing_resp.text(),
+            "non-global 403 on unauthorized ai_editorial_task run must match missing-ID 403 body identically"
+        );
+
         //    - Caller able to view `articles` but lacking `entries.edit:articles` -> `403`.
         app.post(format!("/cp/workflows/{ai_translate_run_id}/retry"))
             .acting_as(&articles_viewer)

@@ -2006,23 +2006,37 @@ impl ContentStore {
     {
         let _guard = self.write_lock.lock().await;
         let safe_path = SafePath::resolve(&self.root, "config/stoke.yaml")?;
-        // Load base configuration from disk WITHOUT transient `STOKE_*` env overrides so saving
-        // one setting never bakes temporary environment overrides permanently into `config/stoke.yaml`.
+        // Load base configuration from disk WITHOUT expanding `${ENV_VAR}` placeholders or
+        // applying transient `STOKE_*` env overrides so saving one setting preserves literal
+        // placeholders and never bakes temporary environment overrides permanently into
+        // `config/stoke.yaml`.
         let mut updated = if safe_path.as_path().is_file() {
-            StokeConfig::load_from_file_with_env(safe_path.as_path(), |_| None)?
+            StokeConfig::load_from_file_raw(safe_path.as_path())?
         } else {
             StokeConfig::default()
         };
         mutate(&mut updated)?;
-        if let Some(first_err) = updated.validate_all().into_iter().next() {
-            return Err(StoreError::Config(first_err));
-        }
 
         let mut yaml =
             serde_saphyr::to_string_with_options(&updated, frontmatter_serializer_options())?;
         if !yaml.ends_with('\n') {
             yaml.push('\n');
         }
+
+        // Validate the serialized YAML by expanding `${...}` placeholders against the active
+        // environment WITHOUT applying `STOKE_*` overrides, so invalid edits are rejected even
+        // if masked by an env override while `${APP_URL:-...}` / `${VAR}` remain unexpanded on disk.
+        let env_lookup = self
+            .config_env_lookup
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        match env_lookup.as_ref() {
+            Some(lookup) => StokeConfig::load_from_str_expanding_env_only(&yaml, |k| lookup(k))?,
+            None => {
+                StokeConfig::load_from_str_expanding_env_only(&yaml, |k| std::env::var(k).ok())?
+            }
+        };
 
         let abs_path = safe_path.as_path().to_path_buf();
         let digest = blake3::hash(yaml.as_bytes()).to_hex().to_string();
@@ -4646,6 +4660,148 @@ sites:
         assert!(
             !persisted_without_env.cache.enabled,
             "transient STOKE_CACHE_ENABLED env override must not be persisted to config/stoke.yaml"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_config_preserves_env_placeholders_and_rejects_masked_invalid_edits() {
+        let dir = TempDir::new().unwrap();
+        let config_path = dir.path().join("config/stoke.yaml");
+        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        fs::write(
+            &config_path,
+            r##"brand:
+  name: Editorial Brand
+  accent_hex: "${CUSTOM_ACCENT:-#1B1B1F}"
+  cp_prefix: /cp
+sites:
+  - handle: default
+    name: Default
+    locale: en
+    url_prefix: /
+    url: "${APP_URL:-http://127.0.0.1:8000}"
+    default: true
+  - handle: fr
+    name: French
+    locale: fr
+    url_prefix: /fr
+    url: "${CUSTOM_SITE_URL}"
+    default: false
+git:
+  commit_template: "content({collection}): {action} {slug} [$${LITERAL}]"
+ai:
+  enabled: false
+"##,
+        )
+        .unwrap();
+
+        let env_lookup = |key: &str| match key {
+            "APP_URL" => Some("https://mysite.com".to_owned()),
+            "CUSTOM_SITE_URL" => Some("https://fr.mysite.com".to_owned()),
+            "STOKE_CACHE_ENABLED" => Some("true".to_owned()),
+            "STOKE_BRAND_NAME" => Some("Env Override Brand".to_owned()),
+            _ => None,
+        };
+        let initial_effective =
+            StokeConfig::load_from_file_with_env(&config_path, env_lookup).unwrap();
+        assert_eq!(
+            initial_effective.site("default").unwrap().url,
+            "https://mysite.com"
+        );
+        assert_eq!(
+            initial_effective.site("fr").unwrap().url,
+            "https://fr.mysite.com"
+        );
+        assert!(initial_effective.cache.enabled);
+        assert_eq!(initial_effective.brand.name, "Env Override Brand");
+
+        let store = ContentStore::open(dir.path().to_path_buf(), initial_effective)
+            .await
+            .unwrap();
+        store.set_config_env_lookup(Arc::new(env_lookup));
+
+        // 1. Saving an unrelated AI setting succeeds, preserves all `${...}` and `$${LITERAL}`
+        //    placeholders verbatim on disk, keeps `STOKE_*` env overrides out of YAML, and
+        //    reflects live env values in the reloaded `StokeConfig`.
+        let (effective, _digest, _gen) = store
+            .update_config(|cfg| {
+                cfg.ai.enabled = true;
+                cfg.ai.provider = Some("openai".to_owned());
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        assert!(effective.ai.enabled);
+        assert_eq!(effective.ai.provider.as_deref(), Some("openai"));
+        assert_eq!(effective.site("default").unwrap().url, "https://mysite.com");
+        assert_eq!(effective.site("fr").unwrap().url, "https://fr.mysite.com");
+        assert_eq!(effective.brand.accent_hex, "#1B1B1F");
+        assert_eq!(effective.brand.name, "Env Override Brand");
+        assert!(effective.cache.enabled);
+        assert_eq!(
+            effective.git.commit_template,
+            "content({collection}): {action} {slug} [${LITERAL}]"
+        );
+        assert_eq!(*store.config(), effective);
+
+        let disk_yaml = fs::read_to_string(&config_path).unwrap();
+        assert!(
+            disk_yaml.contains("${APP_URL:-http://127.0.0.1:8000}"),
+            "expected literal ${{APP_URL:-http://127.0.0.1:8000}} on disk:\n{disk_yaml}"
+        );
+        assert!(
+            disk_yaml.contains("${CUSTOM_SITE_URL}"),
+            "expected literal ${{CUSTOM_SITE_URL}} on disk:\n{disk_yaml}"
+        );
+        assert!(
+            disk_yaml.contains("${CUSTOM_ACCENT:-#1B1B1F}"),
+            "expected literal ${{CUSTOM_ACCENT:-#1B1B1F}} on disk:\n{disk_yaml}"
+        );
+        assert!(
+            disk_yaml.contains("$${LITERAL}"),
+            "expected literal $${{LITERAL}} on disk:\n{disk_yaml}"
+        );
+        assert!(
+            !disk_yaml.contains("https://mysite.com"),
+            "expanded APP_URL must not be baked into config/stoke.yaml:\n{disk_yaml}"
+        );
+        assert!(
+            !disk_yaml.contains("https://fr.mysite.com"),
+            "expanded CUSTOM_SITE_URL must not be baked into config/stoke.yaml:\n{disk_yaml}"
+        );
+        assert!(
+            !disk_yaml.contains("Env Override Brand"),
+            "STOKE_BRAND_NAME env override must not be baked into config/stoke.yaml:\n{disk_yaml}"
+        );
+
+        let raw_on_disk = StokeConfig::load_from_file_raw(&config_path).unwrap();
+        assert_eq!(
+            raw_on_disk.site("default").unwrap().url,
+            "${APP_URL:-http://127.0.0.1:8000}"
+        );
+        assert_eq!(
+            raw_on_disk.site("fr").unwrap().url,
+            "${CUSTOM_SITE_URL}"
+        );
+        assert_eq!(raw_on_disk.brand.name, "Editorial Brand");
+        assert!(!raw_on_disk.cache.enabled);
+        assert!(raw_on_disk.ai.enabled);
+
+        // 2. An invalid edit masked by an active `STOKE_BRAND_NAME` override must be rejected
+        //    before writing to disk.
+        let err = store
+            .update_config(|cfg| {
+                cfg.brand.name = "   ".to_owned();
+                Ok(())
+            })
+            .await
+            .expect_err("invalid brand.name must fail even when STOKE_BRAND_NAME is set");
+        assert!(matches!(err, StoreError::Config(_)));
+        assert_eq!(
+            fs::read_to_string(&config_path).unwrap(),
+            disk_yaml,
+            "rejected config edit must not modify config/stoke.yaml on disk"
         );
     }
 }

@@ -3419,3 +3419,350 @@ To be bulk deleted.
     })
     .await
 }
+
+#[laravel::test]
+async fn wave3_reject_keeps_base_etag_entry_settings_pending_count_media_errors_and_cp_prefix()
+-> laravel::Result<()> {
+    use app::models::{AiProposal, AuditLog};
+
+    let dir = build_workspace(true);
+    let root = dir.path();
+
+    // Seed a pre-existing Git-tracked entry in `in_review` status with NO SQL `revisions` rows.
+    let git_entry_id = "01JW3GITBASEETAG0000000001";
+    let git_entry_rel = "content/collections/articles/git-tracked-draft.md";
+    write_file(
+        root,
+        git_entry_rel,
+        &format!(
+            r#"---
+id: {git_entry_id}
+blueprint: collections/articles/article
+slug: git-tracked-draft
+status: in_review
+title: Git-Tracked Editorial Entry
+summary: Pre-existing entry with no SQL revision history yet.
+---
+
+Pre-existing body that must never be deleted on reject.
+"#
+        ),
+    );
+
+    let app = app::app::configure_with_root(root)
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("WORKFLOW_STORE", "database"),
+            ("APP_URL", "http://localhost:8000"),
+            ("BROADCAST_CONNECTION", "reverb"),
+            ("REVERB_APP_ID", "stoke-w3-inbox"),
+            ("REVERB_APP_KEY", "stoke-w3-key"),
+            ("REVERB_APP_SECRET", "stoke-w3-secret"),
+            ("REVERB_HOST", "127.0.0.1"),
+            ("REVERB_PORT", "8080"),
+            ("REVERB_SCHEME", "http"),
+        ])
+        .refresh_database()
+        .create();
+
+    app.scope(async || {
+        let _broadcasts = broadcast::fake();
+        let admin = create_super_admin().await?;
+        let state = laravel::resolve::<app::state::AppState>().await?;
+
+        let existing = state
+            .content_store
+            .load()
+            .entry(git_entry_id)
+            .expect("git-tracked entry loaded")
+            .clone();
+        let entry_disk_path = root.join(git_entry_rel);
+        let original_bytes = fs::read_to_string(&entry_disk_path)?;
+
+        // 1. Review with `base_etag: Some(...)` and `base_revision_id: None` MUST report
+        //    `isNewEntry == false` and NEVER delete the file from disk when rejected!
+        let base_etag_review = create!(EditorialReview {
+            entry_id: git_entry_id,
+            collection: "articles",
+            site: "default",
+            status: "in_review",
+            notes: Some("Submitted without SQL revision snapshot".to_owned()),
+            base_etag: Some(existing.content_hash.clone()),
+            base_revision_id: None::<i64>,
+        })
+        .await?;
+
+        // Seed a second open review, one SEO proposal, and one alt_text proposal to test
+        // `settings.manage` pending-count scoping before rejecting anything.
+        let _other_review = create!(EditorialReview {
+            entry_id: "01JW4EXISTDRAFT00000000001",
+            collection: "articles",
+            site: "default",
+            status: "in_review",
+            notes: Some("Second open review".to_owned()),
+        })
+        .await?;
+        let _seo_prop = create!(AiProposal {
+            kind: "seo_metadata",
+            status: "pending",
+            target_key: "01JW4EXISTDRAFT00000000001",
+            collection: Some("articles".to_owned()),
+            site: Some("default".to_owned()),
+            payload_json: json!({
+                "seoTitle": "SEO Title",
+                "seoDescription": "SEO Description"
+            })
+            .to_string(),
+            requested_by_user_id: Some(admin.id),
+            decided_by_user_id: None::<i64>,
+            decided_at: None::<laravel::time::Timestamp>,
+        })
+        .await?;
+
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([40, 60, 80, 255]));
+        let mut png_buf = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png_buf, image::ImageFormat::Png).unwrap();
+        let png_bytes = png_buf.into_inner();
+        let uploaded_good = state
+            .media_service
+            .upload("heroes/w3-cover.png", png_bytes.clone(), Some("image/png"))
+            .await
+            .unwrap();
+        let uploaded_io_err = state
+            .media_service
+            .upload("heroes/w3-io-err.png", png_bytes.clone(), Some("image/png"))
+            .await
+            .unwrap();
+        let uploaded_bad_yaml = state
+            .media_service
+            .upload("heroes/w3-bad-yaml.png", png_bytes, Some("image/png"))
+            .await
+            .unwrap();
+
+        let _alt_prop = create!(AiProposal {
+            kind: "alt_text",
+            status: "pending",
+            target_key: uploaded_good.path.clone(),
+            collection: None::<String>,
+            site: Some("default".to_owned()),
+            payload_json: json!({ "alt": "Alpine valley at sunrise" }).to_string(),
+            requested_by_user_id: Some(admin.id),
+            decided_by_user_id: None::<i64>,
+            decided_at: None::<laravel::time::Timestamp>,
+        })
+        .await?;
+
+        // 2. `settings.manage` + `ai.view` (NO `assets.*`, NOT super_admin) MUST NOT count
+        //    `alt_text` proposals in `props.aiPendingCount` (2 reviews + 1 SEO = 3, NOT 4).
+        let settings_role = create!(Role {
+            handle: "settings_only_w3",
+            title: "Settings Manager",
+            permissions: json!(["ai.view", "settings.manage"]),
+        })
+        .await?;
+        let settings_user = create!(User {
+            name: "Settings Manager",
+            email: "settings-w3@fieldnotes.dev",
+            password: "password-secret-123",
+        })
+        .await?;
+        assign_role(&settings_user, &settings_role).await?;
+
+        let settings_page = app.get("/cp/ai-inbox").acting_as(&settings_user).await;
+        settings_page.assert_ok();
+        let settings_inertia = laravel::inertia::AssertablePage::from_body(&settings_page.text());
+        assert_eq!(
+            settings_inertia.page().props["aiPendingCount"], 3,
+            "settings.manage without assets.* must exclude alt_text proposals from aiPendingCount"
+        );
+
+        let settings_json: Value = app
+            .get("/cp/ai-inbox")
+            .acting_as(&settings_user)
+            .header("accept", "application/json")
+            .await
+            .json();
+        assert_eq!(settings_json["altTextProposals"].as_array().unwrap().len(), 0);
+
+        // Verify `isNewEntry == false` on the `base_etag: Some, base_revision_id: None` review.
+        let review_dto = settings_json["reviews"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == base_etag_review.id)
+            .expect("base_etag review in inbox");
+        assert_eq!(
+            review_dto["isNewEntry"], false,
+            "review with base_etag set and base_revision_id None must not be flagged isNewEntry"
+        );
+
+        // Rejecting the review marks it rejected, keeps the entry intact on disk, and logs an
+        // audit note explaining no revertable baseline revision snapshot existed.
+        let reject_resp = app
+            .post(format!("/cp/ai/reviews/{}/reject", base_etag_review.id))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "reason": "Needs manual edits" }))
+            .await;
+        reject_resp.assert_ok();
+        let reject_json: Value = reject_resp.json();
+        assert_eq!(reject_json["status"], "rejected");
+        assert_eq!(reject_json["action"], "rejected");
+
+        assert!(
+            entry_disk_path.exists(),
+            "rejecting a review with base_etag: Some and base_revision_id: None MUST NEVER delete the entry file from disk"
+        );
+        assert_eq!(
+            fs::read_to_string(&entry_disk_path)?,
+            original_bytes,
+            "entry file contents must remain completely intact on disk"
+        );
+        assert!(
+            state.content_store.load().entry(git_entry_id).is_some(),
+            "entry must remain loaded in ContentStore"
+        );
+
+        let audit_row = AuditLog::query()
+            .filter(AuditLog::action.eq("cp.ai_inbox.review_rejected"))
+            .filter(AuditLog::target_path.eq(git_entry_rel))
+            .order_by(AuditLog::id.desc())
+            .first()
+            .await?
+            .expect("rejection audit row recorded");
+        assert!(
+            audit_row
+                .diff_summary
+                .as_deref()
+                .is_some_and(|s| s.contains("no revertable baseline revision snapshot")),
+            "audit note must record that no revertable baseline revision snapshot existed: {:?}",
+            audit_row.diff_summary
+        );
+
+        // 3. `apply_validated_alt_text` sanitizes `MediaError`:
+        //    - Sidecar parse error -> 422
+        let bad_yaml_sidecar = root.join("storage/app/public/assets/heroes/.meta/w3-bad-yaml.png.yaml");
+        fs::write(&bad_yaml_sidecar, "alt: [unclosed\n\t::::")?;
+        let bad_yaml_prop = create!(AiProposal {
+            kind: "alt_text",
+            status: "pending",
+            target_key: uploaded_bad_yaml.path.clone(),
+            collection: None::<String>,
+            site: Some("default".to_owned()),
+            payload_json: json!({ "alt": "Valid alt text" }).to_string(),
+            requested_by_user_id: Some(admin.id),
+            decided_by_user_id: None::<i64>,
+            decided_at: None::<laravel::time::Timestamp>,
+        })
+        .await?;
+        let bad_yaml_resp = app
+            .post(format!("/cp/ai/proposals/{}/approve", bad_yaml_prop.id))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        bad_yaml_resp.assert_unprocessable();
+        assert_eq!(bad_yaml_resp.json()["error"], "meta_update_failed");
+
+        //    - Filesystem I/O error (sidecar path replaced with directory -> EISDIR) -> generic
+        //      500 `meta_update_failed` with ZERO raw workspace path leaked and proposal rolled back.
+        let io_err_sidecar = root.join("storage/app/public/assets/heroes/.meta/w3-io-err.png.yaml");
+        let _ = fs::remove_file(&io_err_sidecar);
+        fs::create_dir_all(&io_err_sidecar)?;
+        let io_err_prop = create!(AiProposal {
+            kind: "alt_text",
+            status: "pending",
+            target_key: uploaded_io_err.path.clone(),
+            collection: None::<String>,
+            site: Some("default".to_owned()),
+            payload_json: json!({ "alt": "Valid alt text" }).to_string(),
+            requested_by_user_id: Some(admin.id),
+            decided_by_user_id: None::<i64>,
+            decided_at: None::<laravel::time::Timestamp>,
+        })
+        .await?;
+        let io_err_resp = app
+            .post(format!("/cp/ai/proposals/{}/approve", io_err_prop.id))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        io_err_resp.assert_status(500);
+        let io_err_text = io_err_resp.text();
+        let io_err_json: Value = serde_json::from_str(&io_err_text).unwrap();
+        assert_eq!(io_err_json["error"], "meta_update_failed");
+        assert_eq!(io_err_json["message"], "Failed to update asset metadata.");
+        assert!(
+            !io_err_text.contains(&root.display().to_string()),
+            "500 error must never leak raw filesystem paths: {io_err_text}"
+        );
+        assert_eq!(
+            AiProposal::find_or_fail(io_err_prop.id).await?.status,
+            "pending",
+            "failed media update must roll back claimed proposal to pending"
+        );
+
+        Ok::<(), laravel::Error>(())
+    })
+    .await?;
+
+    // 4. Companion settings test: transient `STOKE_CP_PREFIX` env override must NOT be baked
+    //    into `config/stoke.yaml` when saving via `PUT /custom-admin/settings` or `/settings/ai`!
+    let dir_prefix = build_workspace(true);
+    let prefix_root = dir_prefix.path();
+    let app_prefix = app::app::configure_with_root(prefix_root)
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("WORKFLOW_STORE", "database"),
+            ("APP_URL", "http://localhost:8000"),
+            ("STOKE_CP_PREFIX", "/custom-admin"),
+        ])
+        .refresh_database()
+        .create();
+
+    app_prefix
+        .scope(async || {
+            let admin = create_super_admin().await?;
+
+            app_prefix
+                .put("/custom-admin/settings")
+                .acting_as(&admin)
+                .header("accept", "application/json")
+                .json(json!({
+                    "brandName": "Fieldnotes Updated",
+                    "accentHex": "#1B1B1F"
+                }))
+                .await
+                .assert_ok();
+
+            let disk_after_settings = fs::read_to_string(prefix_root.join("config/stoke.yaml"))?;
+            assert!(
+                !disk_after_settings.contains("/custom-admin"),
+                "PUT /settings must not bake transient STOKE_CP_PREFIX into config/stoke.yaml:\n{disk_after_settings}"
+            );
+
+            app_prefix
+                .put("/custom-admin/settings/ai")
+                .acting_as(&admin)
+                .header("accept", "application/json")
+                .json(json!({
+                    "enabled": true,
+                    "draftOnlyPolicy": true
+                }))
+                .await
+                .assert_ok();
+
+            let disk_after_ai = fs::read_to_string(prefix_root.join("config/stoke.yaml"))?;
+            assert!(
+                !disk_after_ai.contains("/custom-admin"),
+                "PUT /settings/ai must not bake transient STOKE_CP_PREFIX into config/stoke.yaml:\n{disk_after_ai}"
+            );
+
+            Ok(())
+        })
+        .await
+}

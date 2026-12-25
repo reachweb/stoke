@@ -523,7 +523,6 @@ pub async fn update(
             if let Some(next_sites) = sites {
                 cfg.sites = next_sites;
             }
-            cfg.brand.cp_prefix = original_cp_prefix.clone();
             Ok(())
         })
         .await
@@ -1041,7 +1040,6 @@ pub async fn ai_update(
             if let Some(v) = embeddings_enabled {
                 cfg.ai.embeddings.enabled = v;
             }
-            cfg.brand.cp_prefix = original_cp_prefix.clone();
             Ok(())
         })
         .await

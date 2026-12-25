@@ -3480,3 +3480,304 @@ media:
     })
     .await
 }
+
+#[laravel::test]
+async fn wave3_ai_translate_overwrite_crash_retry_preserves_baseline_and_reopens_after_reject()
+-> laravel::Result<()> {
+    let dir = build_wave3_workspace();
+    let root = dir.path();
+
+    let app = wave3_app(root, &enabled_ai_envs());
+
+    let make_patch = |title: &str, slug: &str, body: &str, note: &str| TranslatedEntryPatch {
+        title: Some(title.to_owned()),
+        slug: Some(slug.to_owned()),
+        fields: BTreeMap::from([
+            ("title".to_owned(), json!(title)),
+            (
+                "summary".to_owned(),
+                json!("Architecture fichiers plats pour des diff Git propres et reproductibles."),
+            ),
+            (
+                "blocks".to_owned(),
+                json!([{
+                    "id": BLOCK_HERO_ID,
+                    "type": "callout",
+                    "enabled": true,
+                    "heading": "Écritures Atomiques",
+                    "body": "Chaque écriture passe par SafePath."
+                }]),
+            ),
+            (
+                "rich".to_owned(),
+                json!([
+                    {
+                        "kind": "prose",
+                        "node": {
+                            "type": "paragraph",
+                            "content": [{ "type": "text", "text": "Les fichiers plats restent lisibles." }]
+                        }
+                    },
+                    {
+                        "kind": "set",
+                        "id": AESOP_SET_ID,
+                        "type": "callout",
+                        "enabled": true,
+                        "values": {
+                            "heading": "Invariant Clé",
+                            "body": "Ne jamais muter les identifiants."
+                        }
+                    }
+                ]),
+            ),
+        ]),
+        body_markdown: Some(body.to_owned()),
+        translator_notes: Some(note.to_owned()),
+    };
+
+    app.scope(async || {
+        let _broadcasts = broadcast::fake();
+        let admin = create!(User {
+            name: "Wave3 Translator Admin",
+            email: "w3-translator@fieldnotes.dev",
+            password: "Wave3Password123!",
+            is_super_admin: true,
+        })
+        .await?;
+        let state = laravel::resolve::<AppState>().await?;
+
+        // 1. Seed a hand-written Git-tracked human draft in `fr` with ZERO prior SQL `revisions`.
+        let human_fr_id = "01JW3FRDRAFT00000000000001";
+        fs::write(
+            root.join("content/collections/articles/fr/brouillon-w3.md"),
+            format!(
+                "---\nid: {human_fr_id}\nblueprint: collections/articles/article\norigin_id: {ARTICLE_ID}\nslug: brouillon-w3\nstatus: draft\ntitle: Brouillon Humain W3\nsummary: Brouillon initial sans revision SQL.\n---\nTexte humain initial W3.\n"
+            ),
+        )
+        .unwrap();
+        state
+            .content_store
+            .reload_full()
+            .await
+            .expect("reload human draft");
+        let pre_edit_etag = state
+            .content_store
+            .load()
+            .entry(human_fr_id)
+            .expect("human draft loaded")
+            .content_hash
+            .clone();
+
+        // Step 1: validate & translate fields (captures `existing_target_etag == Some(pre_edit_etag)`).
+        let translated_patch = make_patch(
+            "Traduction IA W3",
+            "brouillon-w3",
+            "Contenu traduit par IA W3.",
+            "Wave 3 retry test",
+        );
+        let step1_fake = TranslatorAgent::fake()
+            .script([Reply::output(translated_patch.clone())])
+            .prevent_stray_prompts();
+
+        let en_entry = state.content_store.load().entry(ARTICLE_ID).unwrap().clone();
+        let live_cfg = state.content_store.config();
+        let effective_ai = app::compat::ai::build_ai_config_for_workspace(
+            laravel::config().section::<laravel::config::ai::Ai>(),
+            &live_cfg,
+        )
+        .expect("effective ai config");
+        let translated = app::ai::agents::translate_entry_with_validation(
+            &state,
+            &en_entry,
+            "fr",
+            true,
+            &effective_ai,
+        )
+        .await
+        .expect("step 1 translation");
+        drop(step1_fake);
+        assert_eq!(
+            translated.existing_target_etag.as_deref(),
+            Some(pre_edit_etag.as_str())
+        );
+
+        // Run Step 2 (`persist_translated_draft`), which persists the pre-overwrite baseline
+        // `Revision` BEFORE mutating disk, writes disk, and records post-write SQL rows.
+        let first_outcome = app::workflows::persist_translated_draft(
+            &state,
+            &translated,
+            Some(admin.id),
+            Some(admin.name.clone()),
+            true,
+        )
+        .await
+        .expect("first persist");
+
+        // Verify the pre-overwrite baseline Revision was persisted under `pre_edit_etag`.
+        let baseline_rev = Revision::query()
+            .filter(Revision::entry_id.eq(human_fr_id))
+            .filter(Revision::content_hash.eq(pre_edit_etag.as_str()))
+            .first()
+            .await?
+            .expect("pre-overwrite baseline Revision must be stored under pre_edit_etag");
+        assert!(baseline_rev.yaml_snapshot.contains("Brouillon Humain W3"));
+
+        // Simulate a crash between `content_store.upsert_entry` and the post-write SQL commit:
+        // remove ONLY the post-write Revision, EditorialReview, and AuditLog while leaving the
+        // mutated file on disk AND the pre-write baseline Revision intact!
+        let post_rev_id = first_outcome.revision_id;
+        let first_review_id = first_outcome.review_id;
+        db::transaction(async move |_tx| {
+            db::query!("DELETE FROM editorial_reviews WHERE id = {first_review_id}")
+                .delete()
+                .await?;
+            db::query!("DELETE FROM revisions WHERE id = {post_rev_id}")
+                .delete()
+                .await?;
+            db::query!("DELETE FROM audit_logs WHERE action = 'ai.translate.write'")
+                .delete()
+                .await?;
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+
+        // Re-run Step 2 (`persist_translated_draft`) with the memoized Step-1 `translated` payload.
+        // This takes the `reused_saved` crash-recovery path and MUST resolve `base_revision_id`!
+        let retry_outcome = app::workflows::persist_translated_draft(
+            &state,
+            &translated,
+            Some(admin.id),
+            Some(admin.name.clone()),
+            true,
+        )
+        .await
+        .expect("crash-recovery retry persist");
+
+        let retry_review = EditorialReview::find(retry_outcome.review_id)
+            .await?
+            .expect("retry review created");
+        assert_eq!(retry_review.status, "in_review");
+        assert_eq!(retry_review.base_etag.as_deref(), Some(pre_edit_etag.as_str()));
+        assert_eq!(
+            retry_review.base_revision_id,
+            Some(baseline_rev.id),
+            "Step-2 crash retry via reused_saved must preserve pre-overwrite base_revision_id"
+        );
+
+        // Rejecting the crash-recovered review MUST cleanly revert disk to `Brouillon Humain W3`!
+        let reject_retry = app
+            .post(format!("/cp/ai/reviews/{}/reject", retry_outcome.review_id))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "reason": "Revert after crash retry" }))
+            .await;
+        reject_retry.assert_ok();
+        assert_eq!(reject_retry.json()["action"], "reverted");
+        let reverted = state
+            .content_store
+            .load()
+            .entry(human_fr_id)
+            .expect("entry reverted")
+            .clone();
+        assert_eq!(reverted.status, EntryStatus::Draft);
+        assert_eq!(
+            reverted.data.get("title"),
+            Some(&FieldValue::String("Brouillon Humain W3".to_owned()))
+        );
+
+        // 2. Step-2 idempotency after prior rejection:
+        //    Case A: prior translation `H0 -> H1` was rejected & reverted back to `H0`, and a new
+        //    workflow run produces the exact same patch `H1` again -> MUST open a fresh `in_review`
+        //    `EditorialReview` (NOT return the previously rejected review!).
+        let re_run_fake = TranslatorAgent::fake()
+            .script([Reply::output(translated_patch.clone())])
+            .script([Reply::output(translated_patch.clone())])
+            .prevent_stray_prompts();
+
+        let run_after_revert = app
+            .workflow(AiTranslateEntryWorkflow {
+                entry_id: ARTICLE_ID.to_owned(),
+                collection: "articles".to_owned(),
+                target_site: "fr".to_owned(),
+                requested_by_user_id: Some(admin.id),
+                requested_by_name: Some(admin.name.clone()),
+                overwrite_existing: true,
+            })
+            .await;
+        run_after_revert.assert_completed();
+        let after_revert_out: AiTranslateOutcome = run_after_revert.info().unwrap().output()?.unwrap();
+        assert_ne!(
+            after_revert_out.review_id, retry_outcome.review_id,
+            "fresh translation after reject+revert must open a new review"
+        );
+        let after_revert_rev = EditorialReview::find(after_revert_out.review_id)
+            .await?
+            .expect("fresh review after revert");
+        assert_eq!(after_revert_rev.status, "in_review");
+
+        //    Case B: mark `after_revert_out.review_id` as `rejected` WITHOUT reverting disk (so
+        //    disk still holds hash `H1` in `in_review` status AND `AuditLog(after_hash=H1)` exists).
+        //    A new workflow run where Step 1 observes `existing_target_etag == Some(H1)` and produces
+        //    the same patch `H1` MUST open a fresh `in_review` `EditorialReview` instead of
+        //    short-circuiting to the rejected review!
+        let rejected_id = after_revert_out.review_id;
+        db::transaction(async move |_tx| {
+            db::query!("UPDATE editorial_reviews SET status = 'rejected' WHERE id = {rejected_id}")
+                .update()
+                .await
+        })
+        .await?;
+
+        let run_same_hash = app
+            .workflow(AiTranslateEntryWorkflow {
+                entry_id: ARTICLE_ID.to_owned(),
+                collection: "articles".to_owned(),
+                target_site: "fr".to_owned(),
+                requested_by_user_id: Some(admin.id),
+                requested_by_name: Some(admin.name.clone()),
+                overwrite_existing: true,
+            })
+            .await;
+        run_same_hash.assert_completed();
+        let same_hash_out: AiTranslateOutcome = run_same_hash.info().unwrap().output()?.unwrap();
+        drop(re_run_fake);
+
+        assert_ne!(
+            same_hash_out.review_id, rejected_id,
+            "new translation observing H1 after prior review was rejected must NOT return the rejected review"
+        );
+        let fresh_review = EditorialReview::find(same_hash_out.review_id)
+            .await?
+            .expect("fresh open review");
+        assert_eq!(
+            fresh_review.status, "in_review",
+            "new translation must open a fresh in_review EditorialReview"
+        );
+
+        //    Case C: verify true crash-retry idempotency STILL works when Step 1 observed `H0 != H1`
+        //    and the review was already closed after SQL committed!
+        let fresh_id = same_hash_out.review_id;
+        db::transaction(async move |_tx| {
+            db::query!("UPDATE editorial_reviews SET status = 'rejected' WHERE id = {fresh_id}")
+                .update()
+                .await
+        })
+        .await?;
+        let true_crash_retry = app::workflows::persist_translated_draft(
+            &state,
+            &translated, // existing_target_etag == Some(pre_edit_etag) != Some(H1)
+            Some(admin.id),
+            Some(admin.name.clone()),
+            true,
+        )
+        .await
+        .expect("true crash retry idempotency");
+        assert_eq!(
+            true_crash_retry.review_id, fresh_id,
+            "true Step-2 crash retry (Step 1 saw pre-edit ETag != current ETag) must short-circuit idempotently"
+        );
+
+        Ok(())
+    })
+    .await
+}

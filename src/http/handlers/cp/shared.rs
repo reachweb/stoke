@@ -738,7 +738,6 @@ async fn count_visible_ai_pending(user: &SharedUser) -> u64 {
     let can_view_assets = shared_user_allows_any(
         user,
         &[
-            "settings.manage",
             "assets.view",
             "assets.upload",
             "assets.edit",

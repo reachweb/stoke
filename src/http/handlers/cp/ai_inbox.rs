@@ -1433,7 +1433,7 @@ async fn load_ai_inbox_snapshot(
             entry_slug,
             entry_uri,
             entry_exists,
-            is_new_entry: rev.base_revision_id.is_none(),
+            is_new_entry: rev.base_revision_id.is_none() && rev.base_etag.is_none(),
             is_ai_authored,
             actor_label,
             notes: rev.notes.clone(),
@@ -2457,10 +2457,13 @@ pub async fn approve_review(
 ///
 /// - If the review modified an existing entry (`base_revision_id` present), atomically restores
 ///   the prior baseline snapshot and broadcasts `EntrySaved` + `EditorialReviewUpdated`.
-/// - If the review created a brand-new AI draft (`base_revision_id` absent), checks backlinks
-///   (returning `409 Conflict` unless `force: true`), deletes the entry cleanly from disk and
-///   operational tables, and broadcasts `EditorialReviewUpdated`. An entry that has since been
-///   published or scheduled is no longer a draft to discard, so only the review is closed.
+/// - If the review referenced a pre-existing entry (`base_etag` present) without a revertable
+///   baseline revision snapshot (`base_revision_id` absent), marks the review rejected while
+///   keeping the entry file intact on disk and recording an audit note.
+/// - If the review created a brand-new AI draft (both `base_revision_id` and `base_etag` absent),
+///   checks backlinks (returning `409 Conflict` unless `force: true`), deletes the entry cleanly
+///   from disk and operational tables, and broadcasts `EditorialReviewUpdated`. An entry that has
+///   since been published or scheduled is no longer a draft to discard, so only the review is closed.
 pub async fn reject_review(
     Params(review_id): Params<i64>,
     Authenticated(user): Authenticated<User>,
@@ -2540,13 +2543,16 @@ pub async fn reject_review(
         ));
     }
 
-    // Pre-check backlinks BEFORE mutating review status when discarding a brand-new AI draft.
+    // Pre-check backlinks BEFORE mutating review status ONLY when discarding a brand-new AI draft
+    // (both `base_revision_id` and `base_etag` are `None`). Reviews with `base_etag.is_some()` and
+    // `base_revision_id.is_none()` represent pre-existing entries without a saved SQL snapshot and
+    // must NEVER be deleted from disk on reject.
     let graph = state.content_store.load();
     let existing_entry = graph.entries_by_id.get(&review.entry_id).cloned();
+    let is_brand_new_draft = review.base_revision_id.is_none() && review.base_etag.is_none();
     let went_live = review.base_revision_id.is_none()
         && existing_entry.as_deref().is_some_and(|entry| is_live(entry.status));
-    let will_discard_new_entry =
-        review.base_revision_id.is_none() && existing_entry.is_some() && !went_live;
+    let will_discard_new_entry = is_brand_new_draft && existing_entry.is_some() && !went_live;
 
     if will_discard_new_entry {
         let backlinks = collect_backlinks_for_targets(
@@ -2589,6 +2595,7 @@ pub async fn reject_review(
         review_collection: String,
         review_site: String,
         review_base_revision_id: Option<i64>,
+        review_base_etag: Option<String>,
         review_workflow_run_id: Option<String>,
         reason: Option<String>,
         title: String,
@@ -2641,6 +2648,7 @@ pub async fn reject_review(
                 review_collection: tx_review.collection,
                 review_site: tx_review.site,
                 review_base_revision_id: tx_review.base_revision_id,
+                review_base_etag: tx_review.base_etag,
                 review_workflow_run_id: tx_review.workflow_run_id,
                 reason: tx_reason,
                 title: tx_title,
@@ -2790,6 +2798,43 @@ pub async fn reject_review(
                     )
                     .await;
                 }
+            } else if post.review_base_etag.is_some() {
+                // Pre-existing entry (`base_etag` recorded) without a saved baseline revision
+                // snapshot (e.g., human `submit_for_review` on a Git-tracked entry or crash-
+                // recovered review without a SQL snapshot): NEVER delete from disk — mark the
+                // review rejected, keep the file intact, and record an audit note.
+                let target_path = current_entry
+                    .as_ref()
+                    .map(|entry| entry.source_path.to_string_lossy().replace('\\', "/"));
+                let summary = if current_entry.is_some() {
+                    format!(
+                        "Rejected review #{} and kept '{}' intact (no revertable baseline revision snapshot existed){}",
+                        post.review_id,
+                        post.title,
+                        post.reason
+                            .as_deref()
+                            .map(|r| format!(": {r}"))
+                            .unwrap_or_default()
+                    )
+                } else {
+                    format!(
+                        "Rejected review #{} (no revertable baseline revision snapshot existed; entry absent){}",
+                        post.review_id,
+                        post.reason
+                            .as_deref()
+                            .map(|r| format!(": {r}"))
+                            .unwrap_or_default()
+                    )
+                };
+                record_cp_audit(
+                    &post.user,
+                    "cp.ai_inbox.review_rejected",
+                    target_path,
+                    Some(summary),
+                    None,
+                    None,
+                )
+                .await;
             } else if let Some(current_entry) =
                 current_entry.as_ref().filter(|entry| is_live(entry.status))
             {

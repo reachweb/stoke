@@ -2633,5 +2633,72 @@ sections:
             sniff_mime_type(&unknown_tracks_terminated, "streamed.webm").unwrap(),
             "audio/webm"
         );
+
+        // (e) Definite-size `Tracks #1 (A_OPUS)` + duplicate `Tracks #2 (V_VP9)` + `Cluster`
+        //     MUST sniff as `"video/webm"` (and reject `.weba`).
+        let opus_entry = make_track_entry(2, b"A_OPUS");
+        let vp9_entry = make_track_entry(1, b"V_VP9");
+        let mut seg_dup_definite = Vec::new();
+        seg_dup_definite.extend_from_slice(&[0x16, 0x54, 0xAE, 0x6B]);
+        seg_dup_definite.extend_from_slice(&encode_ebml_vint_size(opus_entry.len()));
+        seg_dup_definite.extend_from_slice(&opus_entry);
+        seg_dup_definite.extend_from_slice(&[0x16, 0x54, 0xAE, 0x6B]);
+        seg_dup_definite.extend_from_slice(&encode_ebml_vint_size(vp9_entry.len()));
+        seg_dup_definite.extend_from_slice(&vp9_entry);
+        seg_dup_definite.extend_from_slice(&[
+            0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ]);
+        let dup_definite_webm = ebml_and_segment(&seg_dup_definite);
+        assert_eq!(
+            sniff_mime_type(&dup_definite_webm, "dup-tracks.webm").unwrap(),
+            "video/webm"
+        );
+        assert!(matches!(
+            sniff_mime_type(&dup_definite_webm, "dup-tracks.weba"),
+            Err(MediaError::MimeMismatch { ref detected, .. }) if detected == "video/webm"
+        ));
+
+        // (f) Unknown-size `Tracks #1 (A_OPUS)` + sibling `Tracks #2 (V_VP9)` + `Cluster`
+        //     MUST fail closed and sniff as `"video/webm"` (and reject `.weba`).
+        let mut seg_dup_unknown = vec![
+            0x16, 0x54, 0xAE, 0x6B, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ];
+        seg_dup_unknown.extend_from_slice(&opus_entry);
+        seg_dup_unknown.extend_from_slice(&[0x16, 0x54, 0xAE, 0x6B]);
+        seg_dup_unknown.extend_from_slice(&encode_ebml_vint_size(vp9_entry.len()));
+        seg_dup_unknown.extend_from_slice(&vp9_entry);
+        seg_dup_unknown.extend_from_slice(&[
+            0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ]);
+        let dup_unknown_webm = ebml_and_segment(&seg_dup_unknown);
+        assert_eq!(
+            sniff_mime_type(&dup_unknown_webm, "dup-unknown.webm").unwrap(),
+            "video/webm"
+        );
+        assert!(matches!(
+            sniff_mime_type(&dup_unknown_webm, "dup-unknown.weba"),
+            Err(MediaError::MimeMismatch { ref detected, .. }) if detected == "video/webm"
+        ));
+
+        // (g) Definite-size `Tracks #1 (A_OPUS)` + 64 `Void` siblings + `Tracks #2 (V_VP9)`
+        //     exceeds `MAX_SEGMENT_CHILDREN` and MUST fail closed to `"video/webm"`.
+        let mut seg_padded_after_tracks = Vec::new();
+        seg_padded_after_tracks.extend_from_slice(&[0x16, 0x54, 0xAE, 0x6B]);
+        seg_padded_after_tracks.extend_from_slice(&encode_ebml_vint_size(opus_entry.len()));
+        seg_padded_after_tracks.extend_from_slice(&opus_entry);
+        for _ in 0..64 {
+            seg_padded_after_tracks.extend_from_slice(&[0xEC, 0x80]);
+        }
+        seg_padded_after_tracks.extend_from_slice(&[0x16, 0x54, 0xAE, 0x6B]);
+        seg_padded_after_tracks.extend_from_slice(&encode_ebml_vint_size(vp9_entry.len()));
+        seg_padded_after_tracks.extend_from_slice(&vp9_entry);
+        seg_padded_after_tracks.extend_from_slice(&[
+            0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ]);
+        let padded_after_tracks_webm = ebml_and_segment(&seg_padded_after_tracks);
+        assert_eq!(
+            sniff_mime_type(&padded_after_tracks_webm, "padded-after.webm").unwrap(),
+            "video/webm"
+        );
     }
 }

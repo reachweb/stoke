@@ -301,12 +301,26 @@ pub(crate) async fn persist_translated_draft_with_broadcast(
         None
     };
 
-    let (saved, before_hash, before_snapshot): (Arc<Entry>, Option<String>, Option<String>) =
+    let (saved, before_hash, before_snapshot, pre_persisted_base_rev_id, was_reused_saved): (
+        Arc<Entry>,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        bool,
+    ) =
         if let Some(existing_entry) = reused_saved {
             // Fast-path Step-2 crash-retry idempotency: detect prior SQL completion via
             // `AuditLog(action='ai.translate.write', after_hash=saved_etag)` OR an existing
             // post-translation `Revision(content_hash=saved_etag)` paired with an open
             // `EditorialReview` — never by overloading `EditorialReview.base_etag`.
+            //
+            // Only allow falling back to a non-open (e.g., already-decided) review when Step 1 did
+            // NOT already observe `existing_entry` at this exact hash (i.e., `existing_entry` came
+            // from an earlier Step-2 attempt that crashed after writing disk + SQL). When Step 1
+            // already saw this exact hash, short-circuit ONLY if an open `in_review` review exists;
+            // otherwise fall through to open a fresh `in_review` `EditorialReview`.
+            let allow_closed_review_fallback = translated.existing_target_etag.as_deref()
+                != Some(existing_entry.content_hash.as_str());
             let existing_target_path = existing_entry.source_path.to_string_lossy().replace('\\', "/");
             let prior_audit = AuditLog::query()
                 .filter(AuditLog::action.eq("ai.translate.write"))
@@ -341,7 +355,7 @@ pub(crate) async fn persist_translated_draft_with_broadcast(
             if prior_audit.is_some() || (matching_rev.is_some() && open_review.is_some()) {
                 let existing_review = match open_review {
                     Some(rev) => Some(rev),
-                    None => EditorialReview::query()
+                    None if allow_closed_review_fallback => EditorialReview::query()
                         .filter(EditorialReview::entry_id.eq(existing_entry.id.as_str()))
                         .filter(EditorialReview::collection.eq(existing_entry.collection.as_str()))
                         .filter(EditorialReview::site.eq(existing_entry.site.as_str()))
@@ -350,6 +364,7 @@ pub(crate) async fn persist_translated_draft_with_broadcast(
                         .await
                         .ok()
                         .flatten(),
+                    None => None,
                 };
                 if let Some(existing_review) = existing_review {
                     let revision_id = match matching_rev {
@@ -385,9 +400,16 @@ pub(crate) async fn persist_translated_draft_with_broadcast(
                     });
                 }
             }
-            // Disk write already succeeded on an earlier attempt before SQL committed: recover
-            // pre-edit baseline ETag from Step 1 (`None` for brand-new translations).
-            (existing_entry, translated.existing_target_etag.clone(), None)
+            // Disk write already succeeded on an earlier attempt before SQL committed (or Step 1
+            // observed this exact hash with no open review): recover pre-edit baseline ETag from
+            // Step 1 (`None` for brand-new translations).
+            (
+                existing_entry,
+                translated.existing_target_etag.clone(),
+                None,
+                None,
+                true,
+            )
         } else {
             let source = extract_localizable_source(
                 &graph,
@@ -454,6 +476,23 @@ pub(crate) async fn persist_translated_draft_with_broadcast(
                         existing_id: source.existing_target_id.clone(),
                     });
                 }
+                if let Some(ref expected) = translated.existing_target_etag
+                    && existing_for_target
+                        .as_deref()
+                        .map(|e| e.content_hash.as_str())
+                        != Some(expected.as_str())
+                {
+                    return Err(AiServiceError::Conflict {
+                        code: "etag_mismatch",
+                        message: format!(
+                            "Target localization changed concurrently (expected ETag '{expected}', found {}).",
+                            existing_for_target
+                                .as_deref()
+                                .map_or("<none>", |e| e.content_hash.as_str())
+                        ),
+                        existing_id: source.existing_target_id.clone(),
+                    });
+                }
                 upsert_input.expected_etag = translated.existing_target_etag.clone();
             }
 
@@ -462,6 +501,68 @@ pub(crate) async fn persist_translated_draft_with_broadcast(
                 upsert_input.status,
                 EntryStatus::Draft | EntryStatus::InReview
             ));
+
+            // Persist the pre-overwrite baseline `Revision` row strictly BEFORE mutating disk so
+            // that if the post-write SQL transaction fails and Step 2 retries via `reused_saved`,
+            // `Revision::query().filter(content_hash == pre_etag)` resolves `base_revision_id`
+            // cleanly, preserving both AI Inbox diffing and Revert-on-Reject.
+            let pre_persisted_base_rev_id: Option<i64> =
+                if let (Some(prior), Some(pre_hash), Some(pre_snapshot)) = (
+                    existing_for_target.as_deref(),
+                    before_hash.as_deref(),
+                    before_snapshot.as_deref(),
+                ) {
+                    let prior_entry_id = prior.id.clone();
+                    let prior_collection = prior.collection.clone();
+                    let prior_site = prior.site.clone();
+                    let pre_hash_owned = pre_hash.to_owned();
+                    let pre_snapshot_owned = pre_snapshot.to_owned();
+
+                    db::transaction(async move |_tx| {
+                        let open_review_exists = EditorialReview::query()
+                            .filter(EditorialReview::entry_id.eq(prior_entry_id.as_str()))
+                            .filter(EditorialReview::site.eq(prior_site.as_str()))
+                            .filter(EditorialReview::status.eq("in_review"))
+                            .first()
+                            .await?
+                            .is_some();
+                        if open_review_exists {
+                            return Ok::<Option<i64>, laravel::Error>(None);
+                        }
+
+                        if let Some(found) = Revision::query()
+                            .filter(Revision::entry_id.eq(prior_entry_id.as_str()))
+                            .filter(Revision::collection.eq(prior_collection.as_str()))
+                            .filter(Revision::site.eq(prior_site.as_str()))
+                            .filter(Revision::content_hash.eq(pre_hash_owned.as_str()))
+                            .order_by(Revision::id.desc())
+                            .first()
+                            .await?
+                        {
+                            return Ok(Some(found.id));
+                        }
+
+                        let base_rev = create!(Revision {
+                            entry_id: prior_entry_id,
+                            collection: prior_collection,
+                            site: prior_site,
+                            content_hash: pre_hash_owned,
+                            yaml_snapshot: pre_snapshot_owned,
+                            author_id: None,
+                            message: Some("Baseline snapshot before AI translation".to_owned()),
+                        })
+                        .await?;
+                        Ok(Some(base_rev.id))
+                    })
+                    .await
+                    .map_err(|err| {
+                        AiServiceError::Internal(format!(
+                            "failed to persist pre-overwrite baseline revision: {err}"
+                        ))
+                    })?
+                } else {
+                    None
+                };
 
             // Persist flat-file entry atomically (enforcing Blueprint validation + V2.4 readback guards).
             let entry = match state.content_store.upsert_entry(upsert_input).await {
@@ -493,7 +594,7 @@ pub(crate) async fn persist_translated_draft_with_broadcast(
                 Err(err) => return Err(AiServiceError::Internal(err.to_string())),
             };
 
-            (entry, before_hash, before_snapshot)
+            (entry, before_hash, before_snapshot, pre_persisted_base_rev_id, false)
         };
 
     // Keep FTS5 search index synchronized with full graph inheritance so multi-site `origin_id`
@@ -552,6 +653,9 @@ pub(crate) async fn persist_translated_draft_with_broadcast(
     .to_string();
     let actor_id_tx = requested_by_user_id.map(|uid| format!("user:{uid}"));
 
+    let allow_closed_review_fallback_tx = was_reused_saved
+        && translated.existing_target_etag.as_deref() != Some(saved.content_hash.as_str());
+
     // Wrap non-unique SQL inserts (`Revision`, `EditorialReview`, `AuditLog`) in a single
     // `db::transaction(...)` so `laravel-rust v0.5.0` lost-connection auto-retry can never
     // duplicate operational rows. Record the *pre-edit* baseline (`None` for brand-new
@@ -588,7 +692,7 @@ pub(crate) async fn persist_translated_draft_with_broadcast(
         {
             let matched_review = if existing_open_review.is_some() {
                 existing_open_review.take()
-            } else {
+            } else if allow_closed_review_fallback_tx {
                 EditorialReview::query()
                     .filter(EditorialReview::entry_id.eq(entry_id_tx.as_str()))
                     .filter(EditorialReview::collection.eq(collection_tx.as_str()))
@@ -596,6 +700,8 @@ pub(crate) async fn persist_translated_draft_with_broadcast(
                     .order_by(EditorialReview::id.desc())
                     .first()
                     .await?
+            } else {
+                None
             };
             if let Some(existing_review) = matched_review {
                 let rev = match existing_rev_for_saved {
@@ -620,13 +726,18 @@ pub(crate) async fn persist_translated_draft_with_broadcast(
         // and brand-new translations keep `base_etag = None` / `base_revision_id = None`.
         let mut base_revision_id: Option<i64> = None;
         if existing_open_review.is_none() {
-            if let Some(ref pre_snapshot) = before_snapshot {
-                let pre_hash = blake3::hash(pre_snapshot.as_bytes()).to_hex().to_string();
+            if let Some(id) = pre_persisted_base_rev_id {
+                base_revision_id = Some(id);
+            } else if let Some(ref pre_snapshot) = before_snapshot {
+                let pre_hash = before_hash_tx
+                    .clone()
+                    .unwrap_or_else(|| blake3::hash(pre_snapshot.as_bytes()).to_hex().to_string());
                 if let Some(found) = Revision::query()
                     .filter(Revision::entry_id.eq(entry_id_tx.as_str()))
                     .filter(Revision::collection.eq(collection_tx.as_str()))
                     .filter(Revision::site.eq(site_tx.as_str()))
                     .filter(Revision::content_hash.eq(pre_hash.as_str()))
+                    .order_by(Revision::id.desc())
                     .first()
                     .await?
                 {

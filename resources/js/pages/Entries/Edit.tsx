@@ -282,24 +282,37 @@ function sectionHasSeoFields(section: BlueprintSectionDef): boolean {
     );
 }
 
-function extractFirstString(
-    data: Record<string, unknown>,
+function extractDirectString(
+    record: Record<string, unknown> | null | undefined,
     keys: readonly string[],
 ): string | null {
+    if (!record) return null;
     for (const key of keys) {
-        const direct = data[key];
-        if (typeof direct === 'string' && direct.trim()) {
-            return direct.trim();
-        }
-        const seoGroup = data.seo;
-        if (seoGroup && typeof seoGroup === 'object' && !Array.isArray(seoGroup)) {
-            const nested = (seoGroup as Record<string, unknown>)[key];
-            if (typeof nested === 'string' && nested.trim()) {
-                return nested.trim();
-            }
+        const value = record[key];
+        if (typeof value === 'string' && value.trim()) {
+            return value.trim();
         }
     }
     return null;
+}
+
+function extractSeoString(
+    data: Record<string, unknown>,
+    topLevelSeoKeys: readonly string[],
+    nestedSeoKeys: readonly string[],
+    fallbackKeys: readonly string[] = [],
+): string | null {
+    const directSeo = extractDirectString(data, topLevelSeoKeys);
+    if (directSeo) return directSeo;
+
+    const seoGroup =
+        data.seo && typeof data.seo === 'object' && !Array.isArray(data.seo)
+            ? (data.seo as Record<string, unknown>)
+            : null;
+    const nestedSeo = extractDirectString(seoGroup, nestedSeoKeys);
+    if (nestedSeo) return nestedSeo;
+
+    return extractDirectString(data, fallbackKeys);
 }
 
 function formatPreviewDate(iso: string | null | undefined): string | null {
@@ -1975,12 +1988,13 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
         mode === 'create' ? collection.permissions.canCreate : collection.permissions.canEdit;
 
     const nonLocalizableHandlesSet = React.useMemo(() => {
-        const set = new Set<string>(props.localization?.nonLocalizableFields ?? []);
-        if (props.localization?.isLocalized) {
-            for (const field of allFields) {
-                if (field.localizable === false && field.handle !== 'slug') {
-                    set.add(field.handle);
-                }
+        if (!props.localization?.isLocalized) {
+            return new Set<string>();
+        }
+        const set = new Set<string>(props.localization.nonLocalizableFields ?? []);
+        for (const field of allFields) {
+            if (field.localizable === false && field.handle !== 'slug') {
+                set.add(field.handle);
             }
         }
         return set;
@@ -2908,23 +2922,31 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
     // Search Result Preview card for the SEO section tab (`frame:f5i469orqq`).
     const renderSeoPreview = () => {
         const metaTitle =
-            extractFirstString(watchedData, [
-                'seo_meta_title',
-                'meta_title',
-                'seo_title',
-                'title',
-                'name',
-            ]) ?? pageHeadingTitle;
+            extractSeoString(
+                watchedData,
+                ['seo_meta_title', 'meta_title', 'seo_title'],
+                ['seo_meta_title', 'meta_title', 'seo_title', 'title', 'name'],
+                ['title', 'name'],
+            ) ?? pageHeadingTitle;
         const metaDesc =
-            extractFirstString(watchedData, [
-                'seo_meta_description',
-                'meta_description',
-                'seo_description',
-                'excerpt',
-                'summary',
-                'description',
-            ]) ?? 'Add a meta description to control how this entry appears in search results.';
-        const canonical = extractFirstString(watchedData, ['canonical_url', 'seo_canonical']);
+            extractSeoString(
+                watchedData,
+                ['seo_meta_description', 'meta_description', 'seo_description'],
+                [
+                    'seo_meta_description',
+                    'meta_description',
+                    'seo_description',
+                    'description',
+                    'excerpt',
+                    'summary',
+                ],
+                ['excerpt', 'summary', 'description'],
+            ) ?? 'Add a meta description to control how this entry appears in search results.';
+        const canonical = extractSeoString(
+            watchedData,
+            ['canonical_url', 'seo_canonical', 'seo_canonical_url'],
+            ['canonical_url', 'seo_canonical', 'seo_canonical_url', 'canonical'],
+        );
         const domain = activeSite?.domain || 'example.com';
         const resolvedPath = entry.uri || `/${watchedSlug || 'entry-slug'}`;
         const previewUrl = canonical || `https://${domain}${resolvedPath}`;
@@ -2938,7 +2960,10 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                     </span>
                     <span className="font-mono text-[11px] text-ink-muted">Desktop</span>
                 </div>
-                <div className="rounded-md border border-border bg-surface p-4 shadow-sm">
+                <div
+                    data-testid="seo-search-preview"
+                    className="rounded-md border border-border bg-surface p-4 shadow-sm"
+                >
                     <div className="flex items-center gap-2.5">
                         <span
                             className="grid h-7 w-7 shrink-0 place-items-center rounded-full border border-border bg-subtle text-[10px] font-semibold text-ink-secondary"

@@ -388,6 +388,30 @@ pub(crate) fn sanitize_unregistered_ai_defaults(ai: &mut Ai) {
     }
 }
 
+fn reconcile_enabled_capability_default(
+    providers: &BTreeMap<String, ProviderConfig>,
+    stoke_ai: &AiConfig,
+    cap: AiCapability,
+    field: &mut String,
+    fallback: String,
+) -> Result<(), String> {
+    if !providers.contains_key(field.as_str()) {
+        if capability_policy_enabled(stoke_ai, cap) {
+            return Err(format!(
+                "invalid Stoke AI configuration: unknown {cap} provider '{field}'"
+            ));
+        }
+        tracing::warn!(
+            target: "stoke::ai::config",
+            capability = %cap,
+            provider = %field,
+            "ambient AI capability provider is not registered; ignoring because capability is disabled by policy"
+        );
+        *field = fallback;
+    }
+    Ok(())
+}
+
 fn apply_stoke_ai_overrides(
     ai: &mut Ai,
     stoke_config: &StokeConfig,
@@ -441,28 +465,6 @@ fn apply_stoke_ai_overrides(
             return Err(format!(
                 "invalid Stoke AI configuration: unknown default provider '{effective_primary}'"
             ));
-        }
-    } else if !stoke_config.ai.enabled
-        && stoke_config.ai.provider.is_none()
-        && stoke_config.ai.fallback_providers.is_empty()
-    {
-        // Also sanitize any unregistered ambient `AI_*_PROVIDER` capability env vars when AI is
-        // disabled so `laravel::ai::provider::registry` cannot abort boot.
-        let has_unknown_cap_default = [
-            ai.default_embeddings.as_str(),
-            ai.default_classification.as_str(),
-            ai.default_images.as_str(),
-            ai.default_audio.as_str(),
-            ai.default_transcription.as_str(),
-        ]
-        .iter()
-        .any(|name| !ai.providers.contains_key(*name));
-        if has_unknown_cap_default {
-            tracing::warn!(
-                target: "stoke::ai::config",
-                "ambient AI_*_PROVIDER env var references an unregistered provider; ignoring because ai.enabled is false"
-            );
-            sanitize_unregistered_ai_defaults(ai);
         }
     }
 
@@ -532,6 +534,76 @@ fn apply_stoke_ai_overrides(
             )
         {
             ai.default_transcription = primary.clone();
+        }
+    }
+
+    // Reconcile any remaining unregistered ambient `AI_*_PROVIDER` defaults after explicit
+    // `stoke_config.ai.provider` / `fallback_providers` overrides have been applied.
+    if !stoke_config.ai.enabled {
+        let has_unknown_default = [
+            ai.default.as_str(),
+            ai.default_embeddings.as_str(),
+            ai.default_classification.as_str(),
+            ai.default_images.as_str(),
+            ai.default_audio.as_str(),
+            ai.default_transcription.as_str(),
+        ]
+        .iter()
+        .any(|name| !ai.providers.contains_key(*name));
+        if has_unknown_default {
+            tracing::warn!(
+                target: "stoke::ai::config",
+                "ambient AI_*_PROVIDER env var references an unregistered provider; ignoring because ai.enabled is false"
+            );
+            sanitize_unregistered_ai_defaults(ai);
+        }
+    } else {
+        let has_unknown_cap_default = [
+            ai.default_embeddings.as_str(),
+            ai.default_classification.as_str(),
+            ai.default_images.as_str(),
+            ai.default_audio.as_str(),
+            ai.default_transcription.as_str(),
+        ]
+        .iter()
+        .any(|name| !ai.providers.contains_key(*name));
+        if has_unknown_cap_default {
+            let defaults = Ai::from_env(&Env::default());
+            reconcile_enabled_capability_default(
+                &ai.providers,
+                &stoke_config.ai,
+                AiCapability::Embeddings,
+                &mut ai.default_embeddings,
+                defaults.default_embeddings,
+            )?;
+            reconcile_enabled_capability_default(
+                &ai.providers,
+                &stoke_config.ai,
+                AiCapability::Classification,
+                &mut ai.default_classification,
+                defaults.default_classification,
+            )?;
+            reconcile_enabled_capability_default(
+                &ai.providers,
+                &stoke_config.ai,
+                AiCapability::Images,
+                &mut ai.default_images,
+                defaults.default_images,
+            )?;
+            reconcile_enabled_capability_default(
+                &ai.providers,
+                &stoke_config.ai,
+                AiCapability::Audio,
+                &mut ai.default_audio,
+                defaults.default_audio,
+            )?;
+            reconcile_enabled_capability_default(
+                &ai.providers,
+                &stoke_config.ai,
+                AiCapability::Transcription,
+                &mut ai.default_transcription,
+                defaults.default_transcription,
+            )?;
         }
     }
 
@@ -1047,5 +1119,87 @@ mod tests {
         let valid_ai =
             resolve_live_ai_config(&baseline.ai, &valid_override).expect("valid explicit provider");
         assert_eq!(valid_ai.default, "openai");
+    }
+
+    #[test]
+    fn ambient_unregistered_capability_provider_is_sanitized_when_disabled_and_fails_closed_when_enabled()
+    {
+        let env = Env::from_iter([
+            ("OPENAI_API_KEY", "sk-openai-test"),
+            ("AI_IMAGES_PROVIDER", "custom"),
+        ]);
+
+        // 1. `ai.enabled = false`, `ai.provider = Some("openai")`, `image_generation_enabled = false`:
+        //    boot sanitizes `default_images` while keeping raw `AiEnvBaseline` intact.
+        let mut disabled_cfg = StokeConfig::default();
+        disabled_cfg.ai.enabled = false;
+        disabled_cfg.ai.provider = Some("openai".to_owned());
+        disabled_cfg.ai.media.image_generation_enabled = false;
+
+        let mut cfg_disabled = Config::default();
+        let baseline_disabled =
+            configure_laravel_ai_from_stoke(&mut cfg_disabled, &env, &disabled_cfg)
+                .expect("ambient unregistered AI_IMAGES_PROVIDER must be sanitized when ai.enabled is false");
+        let resolved_disabled = cfg_disabled.section::<Ai>();
+        assert_eq!(resolved_disabled.default, "openai");
+        assert!(
+            resolved_disabled
+                .providers
+                .contains_key(&resolved_disabled.default_images),
+            "default_images must be sanitized to a registered provider"
+        );
+        assert_eq!(
+            baseline_disabled.ai.default_images, "custom",
+            "raw AiEnvBaseline must remain untouched"
+        );
+
+        // 2. `ai.enabled = true`, `ai.provider = Some("openai")`, `image_generation_enabled = false`:
+        //    images capability is policy-disabled, so `default_images` is warned & sanitized while
+        //    raw `AiEnvBaseline` stays intact and text still works.
+        let mut enabled_img_off = disabled_cfg.clone();
+        enabled_img_off.ai.enabled = true;
+        enabled_img_off.ai.media.image_generation_enabled = false;
+
+        let mut cfg_enabled = Config::default();
+        let baseline_enabled =
+            configure_laravel_ai_from_stoke(&mut cfg_enabled, &env, &enabled_img_off)
+                .expect("policy-disabled unregistered AI_IMAGES_PROVIDER must be sanitized when ai.enabled is true");
+        let resolved_enabled = cfg_enabled.section::<Ai>();
+        assert_eq!(resolved_enabled.default, "openai");
+        assert!(
+            resolved_enabled
+                .providers
+                .contains_key(&resolved_enabled.default_images),
+            "default_images must be sanitized while image_generation_enabled is false"
+        );
+        assert_eq!(
+            baseline_enabled.ai.default_images, "custom",
+            "raw AiEnvBaseline must preserve ambient AI_IMAGES_PROVIDER=custom"
+        );
+        ensure_ai_capability(&enabled_img_off, resolved_enabled, AiCapability::Text)
+            .expect("text capability should still be ready");
+        let img_disabled_err =
+            ensure_ai_capability(&enabled_img_off, resolved_enabled, AiCapability::Images)
+                .unwrap_err();
+        assert_eq!(img_disabled_err.status_code(), StatusCode::FORBIDDEN);
+        assert_eq!(img_disabled_err.error_code(), "ai_capability_disabled");
+
+        // 3. Turning `image_generation_enabled = true` later fails closed against raw `AiEnvBaseline`
+        //    (both via `build_ai_config_from_baseline` and `resolve_live_ai_config`).
+        let mut enabled_img_on = enabled_img_off.clone();
+        enabled_img_on.ai.media.image_generation_enabled = true;
+
+        let baseline_err = build_ai_config_from_baseline(&baseline_enabled, &enabled_img_on)
+            .expect_err("enabling image generation with unregistered AI_IMAGES_PROVIDER must fail closed");
+        assert!(
+            baseline_err.contains("unknown images provider 'custom'"),
+            "unexpected error: {baseline_err}"
+        );
+
+        let live_err = resolve_live_ai_config(&baseline_enabled.ai, &enabled_img_on)
+            .expect_err("resolve_live_ai_config must map unregistered enabled capability provider to 503");
+        assert_eq!(live_err.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(live_err.error_code(), "ai_not_configured");
+        assert!(live_err.message().contains("unknown images provider 'custom'"));
     }
 }

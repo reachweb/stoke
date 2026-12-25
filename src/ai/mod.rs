@@ -323,30 +323,33 @@ pub(crate) fn resolve_agent_provider_and_fallbacks(
         .filter(|s| !s.is_empty() && *s != stoke_core::config::INTERNAL_AI_FAILOVER_PROVIDER_NAME)
         .map(str::to_owned);
 
+    let mut fallbacks: Vec<String> = Vec::new();
+
     if primary.is_none()
         && let Some(ai_cfg) = ai_config
     {
         let default_name = ai_cfg.default.trim();
-        if !default_name.is_empty()
+        if let Some(laravel::config::ai::ProviderConfig::Failover(failover)) =
+            ai_cfg.provider(default_name)
+        {
+            for target in failover.providers.iter().map(|s| s.trim()).filter(|s| {
+                !s.is_empty() && *s != stoke_core::config::INTERNAL_AI_FAILOVER_PROVIDER_NAME
+            }) {
+                if primary.is_none() {
+                    primary = Some(target.to_owned());
+                } else if primary.as_deref() != Some(target)
+                    && !fallbacks.iter().any(|seen| seen == target)
+                {
+                    fallbacks.push(target.to_owned());
+                }
+            }
+        } else if !default_name.is_empty()
             && default_name != stoke_core::config::INTERNAL_AI_FAILOVER_PROVIDER_NAME
         {
             primary = Some(default_name.to_owned());
-        } else if let Some(laravel::config::ai::ProviderConfig::Failover(failover)) =
-            ai_cfg.provider(default_name)
-        {
-            primary = failover
-                .providers
-                .iter()
-                .map(String::as_str)
-                .map(str::trim)
-                .find(|s| {
-                    !s.is_empty() && *s != stoke_core::config::INTERNAL_AI_FAILOVER_PROVIDER_NAME
-                })
-                .map(str::to_owned);
         }
     }
 
-    let mut fallbacks: Vec<String> = Vec::new();
     for fb in &stoke_ai.fallback_providers {
         let trimmed = fb.trim();
         if !trimmed.is_empty()
@@ -472,5 +475,61 @@ pub(crate) fn merge_usage(acc: &mut Usage, delta: &Usage) {
     }
     if let Some(rt) = delta.reasoning_tokens {
         acc.reasoning_tokens = Some(acc.reasoning_tokens.unwrap_or(0).saturating_add(rt));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use laravel::config::ai::{Ai, ProviderConfig};
+    use stoke_core::config::{AiConfig, INTERNAL_AI_FAILOVER_PROVIDER_NAME};
+
+    #[test]
+    fn resolve_agent_provider_preserves_failover_secondary_targets_before_stoke_fallbacks() {
+        let mut ai_cfg = Ai {
+            default: INTERNAL_AI_FAILOVER_PROVIDER_NAME.to_owned(),
+            ..Ai::default()
+        };
+        ai_cfg.add_provider(
+            INTERNAL_AI_FAILOVER_PROVIDER_NAME,
+            ProviderConfig::failover(vec![
+                "anthropic".to_owned(),
+                "openai".to_owned(),
+                "anthropic".to_owned(),
+                INTERNAL_AI_FAILOVER_PROVIDER_NAME.to_owned(),
+            ]),
+        );
+
+        let stoke_ai = AiConfig {
+            provider: None,
+            fallback_providers: vec!["openai".to_owned(), "gemini".to_owned()],
+            ..AiConfig::default()
+        };
+
+        let (primary, fallbacks) = resolve_agent_provider_and_fallbacks(&stoke_ai, Some(&ai_cfg));
+        assert_eq!(primary.as_deref(), Some("anthropic"));
+        assert_eq!(fallbacks, vec!["openai".to_owned(), "gemini".to_owned()]);
+    }
+
+    #[test]
+    fn resolve_agent_provider_unpacks_named_failover_default_provider() {
+        let mut ai_cfg = Ai {
+            default: "primary_failover".to_owned(),
+            ..Ai::default()
+        };
+        ai_cfg.add_provider(
+            "primary_failover",
+            ProviderConfig::failover(vec!["anthropic".to_owned(), "openai".to_owned()]),
+        );
+
+        let stoke_ai = AiConfig {
+            provider: None,
+            fallback_providers: vec!["gemini".to_owned()],
+            ..AiConfig::default()
+        };
+
+        let (primary, fallbacks) = resolve_agent_provider_and_fallbacks(&stoke_ai, Some(&ai_cfg));
+        assert_eq!(primary.as_deref(), Some("anthropic"));
+        assert_eq!(fallbacks, vec!["openai".to_owned(), "gemini".to_owned()]);
     }
 }

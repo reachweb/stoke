@@ -145,7 +145,7 @@ pub trait SearchIndex: Send + Sync {
             Some([single]) => self.search(query, Some(*single), site, limit),
             Some(cols) => {
                 let allowed: HashSet<String> = cols.iter().map(|c| (*c).to_owned()).collect();
-                let fetch_limit = limit.saturating_mul(4).clamp(limit, 250);
+                let fetch_limit = limit.saturating_mul(4).min(250.max(limit));
                 Box::pin(async move {
                     let hits = self.search(query, None, site, fetch_limit).await?;
                     Ok(hits
@@ -249,7 +249,7 @@ pub trait SemanticSearchIndex: Send + Sync {
             collections.map(|c| c.iter().map(|s| (*s).to_owned()).collect());
         let site_set: Option<HashSet<String>> =
             sites.map(|s| s.iter().map(|v| (*v).to_owned()).collect());
-        let fetch_limit = limit.saturating_mul(4).clamp(limit, 250);
+        let fetch_limit = limit.saturating_mul(4).min(250.max(limit));
 
         Box::pin(async move {
             let hits = self
@@ -819,6 +819,57 @@ mod tests {
         assert_eq!(noop.remove_entry("e1", None).await.unwrap(), 0);
         let err = noop
             .search_similar("focal points", None, None, true, 0.2, 10)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SearchError::NotConfigured(_)));
+    }
+
+    #[tokio::test]
+    async fn scoped_search_traits_do_not_panic_when_limit_exceeds_250() {
+        struct RecordingFts;
+        impl SearchIndex for RecordingFts {
+            fn index_entry<'a>(&'a self, _entry: &'a Entry) -> BoxFuture<'a, Result<(), SearchError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn remove_entry<'a>(
+                &'a self,
+                _entry_id: &'a str,
+                _site: Option<&'a str>,
+            ) -> BoxFuture<'a, Result<(), SearchError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn rebuild_all<'a>(
+                &'a self,
+                _graph: &'a ContentGraph,
+            ) -> BoxFuture<'a, Result<(), SearchError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn search<'a>(
+                &'a self,
+                _query: &'a str,
+                _collection: Option<&'a str>,
+                _site: Option<&'a str>,
+                limit: usize,
+            ) -> BoxFuture<'a, Result<Vec<SearchHit>, SearchError>> {
+                Box::pin(async move {
+                    assert_eq!(limit, 500);
+                    Ok(Vec::new())
+                })
+            }
+        }
+
+        let fts = RecordingFts;
+        let cols = ["articles", "pages"];
+        let hits = fts
+            .search_scoped("rust", Some(&cols), None, 500)
+            .await
+            .expect("limit > 250 must not panic");
+        assert!(hits.is_empty());
+
+        let noop = NoopSemanticSearch;
+        let sites = ["en", "fr"];
+        let err = noop
+            .search_similar_scoped("rust", Some(&cols), Some(&sites), true, 0.2, 500)
             .await
             .unwrap_err();
         assert!(matches!(err, SearchError::NotConfigured(_)));

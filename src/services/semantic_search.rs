@@ -1424,9 +1424,9 @@ impl LaravelSemanticSearch {
                 match mode {
                     EmbeddingStorageMode::PgVector => {
                         let fetch_limit = if published_only {
-                            limit.saturating_mul(4).clamp(limit, 250)
+                            limit.saturating_mul(4).min(250.max(limit))
                         } else {
-                            limit.saturating_mul(2).clamp(limit, 250)
+                            limit.saturating_mul(2).min(250.max(limit))
                         };
 
                         let mut q = EntryEmbedding::query()

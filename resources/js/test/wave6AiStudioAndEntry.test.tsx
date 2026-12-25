@@ -2041,4 +2041,356 @@ describe('Entries/Edit.tsx Wave 6 AI surfaces', () => {
         fireEvent.click(screen.getByRole('tab', { name: /^Content/ }));
         expect(screen.getByLabelText('Title')).toHaveValue('Quiet tools for editorial work');
     });
+
+    it('allows suggested tag pills and Fill SEO metadata on non-localized entries even when nonLocalizableFields lists them', async () => {
+        setupSharedProps(makeEnabledAiConfig());
+        const base = makeEntryPayload();
+        const originPayload: EntryEditorPayload = {
+            ...base,
+            blueprint: {
+                ...base.blueprint,
+                sections: [
+                    {
+                        ...base.blueprint.sections[0],
+                        fields: base.blueprint.sections[0].fields.map((field) =>
+                            field.handle === 'tags' ? { ...field, localizable: false } : field,
+                        ),
+                    },
+                    base.blueprint.sections[1],
+                ],
+            },
+            localization: {
+                isLocalized: false,
+                nonLocalizableFields: ['tags', 'seo', 'seo_title', 'seo_description'],
+                outdatedFields: [],
+            },
+        };
+
+        const fetchMock = vi.fn(async (url: string) => {
+            if (url.includes('/api/ai/entries/articles/01JARTICLE0000000000000001/classify')) {
+                return new Response(
+                    JSON.stringify({
+                        ok: true,
+                        entryId: '01JARTICLE0000000000000001',
+                        collection: 'articles',
+                        site: 'default',
+                        readiness: {
+                            has_placeholders: false,
+                            matches_tone: true,
+                            clarity: {
+                                score: 3,
+                                confidence: 0.9,
+                                probabilities: [0.05, 0.05, 0.1, 0.8],
+                                legend: ['Poor', 'Fair', 'Good', 'Strong'],
+                            },
+                            seo_readiness: {
+                                score: 2,
+                                confidence: 0.85,
+                                probabilities: [0.05, 0.1, 0.7, 0.15],
+                                legend: ['Poor', 'Fair', 'Good', 'Strong'],
+                            },
+                        },
+                        taxonomies: [
+                            {
+                                taxonomy: 'tags',
+                                taxonomyTitle: 'Tags',
+                                threshold: 0.65,
+                                totalTerms: 2,
+                                truncated: false,
+                                suggestions: [
+                                    {
+                                        slug: 'guide',
+                                        title: 'Guide',
+                                        termId: 'guide',
+                                        probability: 0.91,
+                                        confidence: 0.9,
+                                    },
+                                ],
+                            },
+                        ],
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            if (url.includes('/api/ai/entries/articles/01JARTICLE0000000000000001/seo')) {
+                return new Response(
+                    JSON.stringify({
+                        ok: true,
+                        meta: {
+                            seo_title: 'Origin SEO Title — Fieldnotes',
+                            seo_description: 'Origin SEO description copy.',
+                            excerpt: '',
+                            suggested_keywords: ['editorial'],
+                        },
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        });
+        vi.stubGlobal('fetch', fetchMock);
+
+        renderWithTooltip(<EntriesEditPage {...originPayload} />);
+
+        // Clicking a suggested tag pill succeeds on single-site / origin entries
+        fireEvent.click(screen.getByTestId('editorial-readiness-check-btn'));
+        fireEvent.click(await screen.findByTestId('suggested-tag-guide'));
+        expect(screen.queryByTestId('suggested-tag-guide')).not.toBeInTheDocument();
+        expect(mocks.toastSuccess).toHaveBeenCalledWith('Added "Guide" to Tags.');
+        expect(mocks.toastError).not.toHaveBeenCalled();
+
+        // Clicking Fill SEO metadata succeeds on single-site / origin entries
+        fireEvent.click(screen.getByRole('tab', { name: /^SEO/ }));
+        fireEvent.click(screen.getByTestId('ai-fill-seo-btn'));
+        await waitFor(() => {
+            expect(screen.getByDisplayValue('Origin SEO Title — Fieldnotes')).toBeInTheDocument();
+            expect(screen.getByDisplayValue('Origin SEO description copy.')).toBeInTheDocument();
+        });
+        expect(mocks.toastSuccess).toHaveBeenCalledWith(
+            'Filled SEO metadata. Review and save when ready.',
+        );
+        expect(mocks.toastWarning).not.toHaveBeenCalled();
+    });
+
+    it('keeps non-localizable tag and SEO fields protected on localized child entries', async () => {
+        setupSharedProps(makeEnabledAiConfig());
+        const base = makeEntryPayload();
+        const localizedPayload: EntryEditorPayload = {
+            ...base,
+            entry: {
+                ...base.entry,
+                site: 'fr',
+                originId: '01ORIGIN',
+            },
+            locales: [
+                {
+                    site: 'default',
+                    name: 'Fieldnotes Journal',
+                    locale: 'en',
+                    code: 'EN',
+                    isOrigin: true,
+                    isCurrent: false,
+                    entryId: '01ORIGIN',
+                    status: 'draft',
+                    editUrl: '/cp/collections/articles/entries/01ORIGIN',
+                },
+                {
+                    site: 'fr',
+                    name: 'Fieldnotes FR',
+                    locale: 'fr',
+                    code: 'FR',
+                    isOrigin: false,
+                    isCurrent: true,
+                    entryId: '01JARTICLE0000000000000001',
+                    status: 'draft',
+                    editUrl: '/cp/collections/articles/entries/01JARTICLE0000000000000001',
+                },
+            ],
+            localization: {
+                isLocalized: true,
+                originEntryId: '01ORIGIN',
+                originSite: 'default',
+                originCode: 'EN',
+                nonLocalizableFields: ['tags', 'seo', 'seo_title', 'seo_description'],
+                outdatedFields: [],
+            },
+        };
+
+        const fetchMock = vi.fn(async (url: string) => {
+            if (url.includes('/api/ai/entries/articles/01JARTICLE0000000000000001/classify')) {
+                return new Response(
+                    JSON.stringify({
+                        ok: true,
+                        entryId: '01JARTICLE0000000000000001',
+                        collection: 'articles',
+                        site: 'fr',
+                        readiness: {
+                            has_placeholders: false,
+                            matches_tone: true,
+                            clarity: {
+                                score: 3,
+                                confidence: 0.9,
+                                probabilities: [0.05, 0.05, 0.1, 0.8],
+                                legend: ['Poor', 'Fair', 'Good', 'Strong'],
+                            },
+                            seo_readiness: {
+                                score: 2,
+                                confidence: 0.85,
+                                probabilities: [0.05, 0.1, 0.7, 0.15],
+                                legend: ['Poor', 'Fair', 'Good', 'Strong'],
+                            },
+                        },
+                        taxonomies: [
+                            {
+                                taxonomy: 'tags',
+                                taxonomyTitle: 'Tags',
+                                threshold: 0.65,
+                                totalTerms: 2,
+                                truncated: false,
+                                suggestions: [
+                                    {
+                                        slug: 'guide',
+                                        title: 'Guide',
+                                        termId: 'guide',
+                                        probability: 0.91,
+                                        confidence: 0.9,
+                                    },
+                                ],
+                            },
+                        ],
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            if (url.includes('/api/ai/entries/articles/01JARTICLE0000000000000001/seo')) {
+                return new Response(
+                    JSON.stringify({
+                        ok: true,
+                        meta: {
+                            seo_title: 'Localized SEO Title — Fieldnotes',
+                            seo_description: 'Localized SEO description copy.',
+                            excerpt: '',
+                            suggested_keywords: ['editorial'],
+                        },
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        });
+        vi.stubGlobal('fetch', fetchMock);
+
+        renderWithTooltip(<EntriesEditPage {...localizedPayload} />);
+
+        // Non-localizable `tags` remains protected on localized child entries
+        fireEvent.click(screen.getByTestId('editorial-readiness-check-btn'));
+        fireEvent.click(await screen.findByTestId('suggested-tag-guide'));
+        expect(mocks.toastError).toHaveBeenCalledWith(
+            '"Tags" is inherited from the origin locale and cannot be edited here.',
+        );
+        expect(screen.getByTestId('suggested-tag-guide')).toBeInTheDocument();
+        expect(mocks.toastSuccess).not.toHaveBeenCalled();
+
+        // Non-localizable SEO fields remain protected on localized child entries
+        fireEvent.click(screen.getByRole('tab', { name: /^SEO/ }));
+        fireEvent.click(screen.getByTestId('ai-fill-seo-btn'));
+        await waitFor(() => {
+            expect(mocks.toastWarning).toHaveBeenCalledWith(
+                'Generated SEO metadata, but no editable SEO fields matched this Blueprint.',
+            );
+        });
+        expect(screen.queryByDisplayValue('Localized SEO Title — Fieldnotes')).not.toBeInTheDocument();
+        expect(
+            screen.queryByDisplayValue('Localized SEO description copy.'),
+        ).not.toBeInTheDocument();
+        expect(mocks.toastSuccess).not.toHaveBeenCalled();
+    });
+
+    it('updates the live Search result preview card with nested seo.title and seo.description instead of top-level title/summary', async () => {
+        setupSharedProps(makeEnabledAiConfig());
+        const base = makeEntryPayload();
+        const nestedSeoPayload: EntryEditorPayload = {
+            ...base,
+            blueprint: {
+                ...base.blueprint,
+                sections: [
+                    base.blueprint.sections[0],
+                    {
+                        key: 'seo',
+                        display: 'SEO',
+                        placement: 'main',
+                        fields: [
+                            {
+                                handle: 'seo',
+                                display: 'SEO',
+                                type: 'group',
+                                fields: [
+                                    { handle: 'title', display: 'Meta title', type: 'text' },
+                                    {
+                                        handle: 'description',
+                                        display: 'Meta description',
+                                        type: 'textarea',
+                                    },
+                                ],
+                            },
+                        ],
+                    },
+                ],
+            },
+            jsonSchema: {
+                $schema: 'https://json-schema.org/draft/2020-12/schema',
+                type: 'object',
+                required: ['title'],
+                properties: {
+                    title: { type: 'string', minLength: 1 },
+                    summary: { type: ['string', 'null'] },
+                    tags: { type: 'array', items: { type: 'string' } },
+                    seo: {
+                        type: 'object',
+                        properties: {
+                            title: { type: ['string', 'null'] },
+                            description: { type: ['string', 'null'] },
+                        },
+                    },
+                },
+            },
+            entry: {
+                ...base.entry,
+                data: {
+                    title: 'Quiet tools for editorial work',
+                    summary: 'Notes on calm interfaces.',
+                    tags: ['design'],
+                    seo: {
+                        title: '',
+                        description: '',
+                    },
+                },
+            },
+        };
+
+        const fetchMock = vi.fn(async (url: string) => {
+            if (url.includes('/api/ai/entries/articles/01JARTICLE0000000000000001/seo')) {
+                return new Response(
+                    JSON.stringify({
+                        ok: true,
+                        meta: {
+                            seo_title: 'Nested Preview Title — Fieldnotes',
+                            seo_description: 'Nested preview description for search snippets.',
+                            excerpt: '',
+                            suggested_keywords: ['editorial'],
+                        },
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        });
+        vi.stubGlobal('fetch', fetchMock);
+
+        renderWithTooltip(<EntriesEditPage {...nestedSeoPayload} />);
+
+        fireEvent.click(screen.getByRole('tab', { name: /^SEO/ }));
+        const previewCard = screen.getByTestId('seo-search-preview');
+
+        // Before filling SEO metadata, empty nested seo.* fields fall back to top-level title/summary
+        expect(previewCard).toHaveTextContent('Quiet tools for editorial work');
+        expect(previewCard).toHaveTextContent('Notes on calm interfaces.');
+
+        // Clicking Fill SEO metadata populates nested seo.title / seo.description and updates the live preview card
+        fireEvent.click(screen.getByTestId('ai-fill-seo-btn'));
+        await waitFor(() => {
+            expect(previewCard).toHaveTextContent('Nested Preview Title — Fieldnotes');
+            expect(previewCard).toHaveTextContent(
+                'Nested preview description for search snippets.',
+            );
+        });
+        expect(previewCard).not.toHaveTextContent('Quiet tools for editorial work');
+        expect(previewCard).not.toHaveTextContent('Notes on calm interfaces.');
+
+        // Hand-editing nested seo.title updates the live Search result preview card immediately
+        const metaTitleInput = screen.getByDisplayValue('Nested Preview Title — Fieldnotes');
+        fireEvent.change(metaTitleInput, { target: { value: 'Edited Nested SEO Title' } });
+        expect(previewCard).toHaveTextContent('Edited Nested SEO Title');
+        expect(previewCard).not.toHaveTextContent('Quiet tools for editorial work');
+    });
 });

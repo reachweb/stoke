@@ -290,10 +290,12 @@ fn detect_ebml_webm(bytes: &[u8], file_name: &str) -> Option<&'static str> {
 /// elements within a bounded prefix (`64 KiB`) and strict step caps, supporting unknown-size
 /// VINT segments produced by browser `MediaRecorder` audio captures.
 ///
-/// Marks `complete = true` strictly when a definite-size `Tracks` element (or an unknown-size
-/// `Tracks` element cleanly terminated by a `Cluster` within `scan_end`) was fully parsed
-/// without hitting `MAX_SCAN_BYTES`, `MAX_TRACK_ENTRIES`, `MAX_TRACK_FIELDS`, unknown-size
-/// `TrackEntry` elements, or truncated/malformed elements.
+/// Marks `complete = true` strictly when at least one `Tracks` element was parsed cleanly
+/// (allowing only `TrackEntry` `0xAE`, `Void` `0xEC`, and `CRC-32` `0xBF` inside `Tracks`, or
+/// terminating an unknown-size `Tracks` on sibling `Cluster` `0x1F43B675`) AND all Segment
+/// children through `Cluster` or end-of-segment (including any duplicate `Tracks` elements) were
+/// scanned without hitting `MAX_SCAN_BYTES`, `MAX_SEGMENT_CHILDREN`, `MAX_TRACK_ENTRIES`,
+/// `MAX_TRACK_FIELDS`, unknown-size child elements, or truncated/malformed bytes.
 fn inspect_webm_tracks(bytes: &[u8], after_ebml_header: usize) -> WebmTrackKinds {
     const MAX_SCAN_BYTES: usize = 64 * 1024;
     const MAX_TOP_ELEMENTS: usize = 16;
@@ -321,13 +323,19 @@ fn inspect_webm_tracks(bytes: &[u8], after_ebml_header: usize) -> WebmTrackKinds
         cursor += size_len;
 
         if elem_id == 0x1853_8067 {
-            let end = match elem_size {
-                Some(sz) => cursor
-                    .saturating_add(usize::try_from(sz).unwrap_or(usize::MAX))
-                    .min(scan_end),
-                None => scan_end,
+            let (end, truncated) = match elem_size {
+                Some(sz) => {
+                    let declared =
+                        cursor.saturating_add(usize::try_from(sz).unwrap_or(usize::MAX));
+                    if declared > scan_end {
+                        (scan_end, true)
+                    } else {
+                        (declared, false)
+                    }
+                }
+                None => (scan_end, scan_end < bytes.len()),
             };
-            seg_limit = Some(end);
+            seg_limit = Some((end, truncated));
             break;
         }
 
@@ -343,41 +351,58 @@ fn inspect_webm_tracks(bytes: &[u8], after_ebml_header: usize) -> WebmTrackKinds
         cursor = next;
     }
 
-    let Some(segment_end) = seg_limit else {
+    let Some((segment_end, segment_truncated)) = seg_limit else {
         return kinds;
     };
 
+    let mut saw_tracks = false;
+    let mut tracks_all_clean = true;
+    let mut terminated_by_cluster = false;
+    let mut segment_scan_clean = true;
     let mut seg_steps = 0usize;
-    while cursor < segment_end && seg_steps < MAX_SEGMENT_CHILDREN {
+
+    while cursor < segment_end {
+        if seg_steps >= MAX_SEGMENT_CHILDREN {
+            segment_scan_clean = false;
+            break;
+        }
         seg_steps += 1;
+
         let Some((elem_id, id_len)) = decode_ebml_element_id(&bytes[cursor..segment_end]) else {
+            segment_scan_clean = false;
             break;
         };
         cursor += id_len;
         let Some((elem_size, size_len)) =
             decode_ebml_vint_size_allow_unknown(&bytes[cursor..segment_end])
         else {
+            segment_scan_clean = false;
             break;
         };
         cursor += size_len;
 
         // `Cluster` (`0x1F43B675`) begins media frames; stop scanning once reached.
         if elem_id == 0x1F43_B675 {
+            terminated_by_cluster = true;
             break;
         }
 
         if elem_id == 0x1654_AE6B {
+            saw_tracks = true;
             let (tracks_end, tracks_definite) = match elem_size {
                 Some(sz) => {
                     let Some(len) = usize::try_from(sz).ok() else {
-                        return kinds;
+                        tracks_all_clean = false;
+                        break;
                     };
                     let Some(declared_end) = cursor.checked_add(len) else {
-                        return kinds;
+                        tracks_all_clean = false;
+                        break;
                     };
                     // Fail closed if `Tracks` extends past `segment_end` / `MAX_SCAN_BYTES` / EOF.
                     if declared_end > segment_end {
-                        return kinds;
+                        tracks_all_clean = false;
+                        break;
                     }
                     (declared_end, true)
                 }
@@ -387,7 +412,7 @@ fn inspect_webm_tracks(bytes: &[u8], after_ebml_header: usize) -> WebmTrackKinds
             let mut t_cursor = cursor;
             let mut track_count = 0usize;
             let mut tracks_clean = true;
-            let mut terminated_by_cluster = false;
+            let mut tracks_terminated_by_cluster = false;
 
             while t_cursor < tracks_end {
                 if track_count >= MAX_TRACK_ENTRIES {
@@ -403,7 +428,14 @@ fn inspect_webm_tracks(bytes: &[u8], after_ebml_header: usize) -> WebmTrackKinds
                 };
                 // An unknown-size `Tracks` element ends cleanly upon encountering a sibling `Cluster`.
                 if !tracks_definite && t_id == 0x1F43_B675 {
-                    terminated_by_cluster = true;
+                    tracks_terminated_by_cluster = true;
+                    break;
+                }
+                // Only `TrackEntry` (`0xAE`), `Void` (`0xEC`), and `CRC-32` (`0xBF`) are permitted
+                // inside `Tracks`; fail closed on any other element ID (e.g. a sibling `Tracks`
+                // element immediately following an unknown-size `Tracks`).
+                if !matches!(t_id, 0xAE | 0xEC | 0xBF) {
+                    tracks_clean = false;
                     break;
                 }
                 t_cursor += t_id_len;
@@ -534,26 +566,43 @@ fn inspect_webm_tracks(bytes: &[u8], after_ebml_header: usize) -> WebmTrackKinds
                 t_cursor = entry_end;
             }
 
-            kinds.complete = if tracks_definite {
-                tracks_clean && t_cursor == tracks_end
-            } else {
-                tracks_clean && terminated_by_cluster
-            };
+            if tracks_definite {
+                if !tracks_clean || t_cursor != tracks_end {
+                    tracks_all_clean = false;
+                    break;
+                }
+                // Continue scanning remaining Segment children until `Cluster` or `segment_end`
+                // so a subsequent duplicate `Tracks` cannot smuggle video/non-audio tracks.
+                cursor = tracks_end;
+                continue;
+            }
+
+            if !tracks_clean || !tracks_terminated_by_cluster {
+                tracks_all_clean = false;
+                break;
+            }
+            terminated_by_cluster = true;
             break;
         }
 
         let Some(len) = elem_size.and_then(|sz| usize::try_from(sz).ok()) else {
+            segment_scan_clean = false;
             break;
         };
         let Some(next) = cursor.checked_add(len) else {
+            segment_scan_clean = false;
             break;
         };
         if next > segment_end {
+            segment_scan_clean = false;
             break;
         }
         cursor = next;
     }
 
+    let finished_segment =
+        terminated_by_cluster || (segment_scan_clean && cursor == segment_end && !segment_truncated);
+    kinds.complete = saw_tracks && tracks_all_clean && segment_scan_clean && finished_segment;
     kinds
 }
 

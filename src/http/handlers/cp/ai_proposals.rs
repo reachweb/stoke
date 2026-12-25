@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use stoke_core::models::Entry;
 use stoke_core::schema::{CoercionOptions, EntryStatus, FieldValue};
 use stoke_core::store::{ContentGraph, StoreError, UpsertEntryInput};
-use stoke_media::{AssetMetaUpdate, normalize_asset_rel_path, preset_url};
+use stoke_media::{AssetMetaUpdate, MediaError, normalize_asset_rel_path, preset_url};
 
 use crate::compat::workflow::{WorkflowController, chrono_to_jiff, jiff_to_chrono};
 use crate::events::McpActionLogged;
@@ -354,15 +354,64 @@ async fn apply_validated_alt_text(
         .media_service
         .update_meta(norm_path, patch)
         .await
-        .map_err(|err| {
-            json_no_store_strict(
+        .map_err(|err| match err {
+            MediaError::AssetNotFound(_) => json_no_store_strict(
+                StatusCode::NOT_FOUND,
+                json!({
+                    "ok": false,
+                    "error": "asset_not_found",
+                    "message": "Asset not found.",
+                }),
+            ),
+            MediaError::InvalidPath(_) => json_no_store_strict(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({
+                    "ok": false,
+                    "error": "invalid_path",
+                    "message": "Invalid asset path.",
+                }),
+            ),
+            MediaError::SidecarParse(_) => json_no_store_strict(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 json!({
                     "ok": false,
                     "error": "meta_update_failed",
-                    "message": format!("Failed to update sidecar metadata: {err}"),
+                    "message": "Asset sidecar metadata could not be parsed.",
                 }),
-            )
+            ),
+            MediaError::SidecarSerialize(_) => json_no_store_strict(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({
+                    "ok": false,
+                    "error": "meta_update_failed",
+                    "message": "Asset sidecar metadata could not be serialized.",
+                }),
+            ),
+            MediaError::InvalidFocalPoint { .. } => json_no_store_strict(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({
+                    "ok": false,
+                    "error": "invalid_focal_point",
+                    "message": "Invalid asset focal point coordinates.",
+                }),
+            ),
+            other => {
+                tracing::error!(
+                    target: "stoke::ai_proposals",
+                    proposal_id,
+                    asset_path = %norm_path,
+                    error = %other,
+                    "failed to update asset metadata for approved AI alt-text proposal"
+                );
+                json_no_store_strict(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({
+                        "ok": false,
+                        "error": "meta_update_failed",
+                        "message": "Failed to update asset metadata.",
+                    }),
+                )
+            }
         })?;
     state.invalidate_media_metadata_cache(Some(norm_path));
 
