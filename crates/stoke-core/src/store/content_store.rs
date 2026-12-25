@@ -534,6 +534,10 @@ impl EchoSuppressionRing {
 /// Hooks must be non-blocking and must not acquire `ContentStore`'s internal write lock.
 pub type StoreEventHook = Arc<dyn Fn(&StoreEvent, &ContentGraph) + Send + Sync>;
 
+/// Optional environment variable lookup used when [`ContentStore::reload_full`] re-reads
+/// `config/stoke.yaml` so `.env` and test `with_envs` overrides are preserved across hot reloads.
+pub type ConfigEnvLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 /// Thread-safe handle to the in-memory [`ContentGraph`] and serialized atomic flat-file writer.
 ///
 /// - **Reads (`load`, `config`):** Completely lock-free via `ArcSwap`.
@@ -550,6 +554,7 @@ pub struct ContentStore {
     event_hooks: std::sync::RwLock<Vec<StoreEventHook>>,
     echo_ring: std::sync::Mutex<EchoSuppressionRing>,
     has_disk_config: AtomicBool,
+    config_env_lookup: std::sync::RwLock<Option<ConfigEnvLookup>>,
 }
 
 impl std::fmt::Debug for ContentStore {
@@ -584,6 +589,7 @@ impl ContentStore {
             event_hooks: std::sync::RwLock::new(Vec::new()),
             echo_ring: std::sync::Mutex::new(EchoSuppressionRing::default()),
             has_disk_config: AtomicBool::new(has_disk_cfg),
+            config_env_lookup: std::sync::RwLock::new(None),
         })
     }
 
@@ -606,7 +612,17 @@ impl ContentStore {
             event_hooks: std::sync::RwLock::new(Vec::new()),
             echo_ring: std::sync::Mutex::new(EchoSuppressionRing::default()),
             has_disk_config: AtomicBool::new(has_disk_cfg),
+            config_env_lookup: std::sync::RwLock::new(None),
         })
+    }
+
+    /// Registers an optional environment lookup used when [`Self::reload_full`] re-reads
+    /// `config/stoke.yaml` so `.env` / test overrides are preserved across hot reloads.
+    pub fn set_config_env_lookup(&self, lookup: ConfigEnvLookup) {
+        *self
+            .config_env_lookup
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(lookup);
     }
 
     /// Lock-free snapshot load of the current immutable [`ContentGraph`].
@@ -1975,17 +1991,76 @@ impl ContentStore {
     /// and broadcasting [`StoreEvent::GraphReloaded`].
     pub async fn reload_full(&self) -> Result<u64, StoreError> {
         let _guard = self.write_lock.lock().await;
+        self.reload_full_locked().await
+    }
+
+    /// Serializes a read-modify-write update to `config/stoke.yaml` under `self.write_lock`,
+    /// validates the resulting [`StokeConfig`], writes atomically via [`SafePath`], and runs a
+    /// full reload before releasing the lock.
+    ///
+    /// Returns `(effective_reloaded_config, yaml_blake3_digest, new_generation)` so callers see
+    /// the actual post-reload configuration (including any active `STOKE_*` environment overrides).
+    pub async fn update_config<F>(&self, mutate: F) -> Result<(StokeConfig, String, u64), StoreError>
+    where
+        F: FnOnce(&mut StokeConfig) -> Result<(), StoreError>,
+    {
+        let _guard = self.write_lock.lock().await;
+        let mut updated = (*self.config.load_full()).clone();
+        mutate(&mut updated)?;
+        if let Some(first_err) = updated.validate_all().into_iter().next() {
+            return Err(StoreError::Config(first_err));
+        }
+
+        let mut yaml =
+            serde_saphyr::to_string_with_options(&updated, frontmatter_serializer_options())?;
+        if !yaml.ends_with('\n') {
+            yaml.push('\n');
+        }
+
+        let safe_path = SafePath::resolve(&self.root, "config/stoke.yaml")?;
+        let abs_path = safe_path.as_path().to_path_buf();
+        let digest = blake3::hash(yaml.as_bytes()).to_hex().to_string();
+        let yaml_to_write = yaml;
+
+        tokio::task::spawn_blocking(move || atomic_write_string(&abs_path, &yaml_to_write))
+            .await
+            .map_err(|err| StoreError::Io {
+                path: PathBuf::from("config/stoke.yaml"),
+                source: std::io::Error::other(format!("config writer task failed: {err}")),
+            })??;
+
+        let generation = self.reload_full_locked().await?;
+        let effective = (*self.config.load_full()).clone();
+        Ok((effective, digest, generation))
+    }
+
+    async fn reload_full_locked(&self) -> Result<u64, StoreError> {
         let current = self.graph.load_full();
 
         let cfg_safe = SafePath::resolve(&self.root, "config/stoke.yaml")?;
         let prev_has_disk_config = self.has_disk_config.load(Ordering::Acquire);
+        let env_lookup = self
+            .config_env_lookup
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let (next_config, next_has_disk_config) = if cfg_safe.as_path().is_file() {
-            (StokeConfig::load_from_file(cfg_safe.as_path())?, true)
+            let loaded = match env_lookup.as_ref() {
+                Some(lookup) => {
+                    StokeConfig::load_from_file_with_env(cfg_safe.as_path(), |k| lookup(k))?
+                }
+                None => StokeConfig::load_from_file(cfg_safe.as_path())?,
+            };
+            (loaded, true)
         } else if prev_has_disk_config {
-            (
-                StokeConfig::load_from_file_or_default(cfg_safe.as_path())?,
-                false,
-            )
+            let loaded = match env_lookup.as_ref() {
+                Some(lookup) => StokeConfig::load_from_file_or_default_with_env(
+                    cfg_safe.as_path(),
+                    |k| lookup(k),
+                )?,
+                None => StokeConfig::load_from_file_or_default(cfg_safe.as_path())?,
+            };
+            (loaded, false)
         } else {
             ((*self.config.load_full()).clone(), false)
         };

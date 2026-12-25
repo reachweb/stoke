@@ -3,6 +3,8 @@
  * and Focal Point wire contracts (`src/http/handlers/cp/assets.rs`, `T4.10`).
  */
 
+import type { AudioTranscriptSegmentDto } from '@/types/ai';
+
 export interface AssetBacklink {
     id: string;
     kind: 'entry' | 'term' | 'global' | 'navigation' | string;
@@ -48,6 +50,8 @@ export interface AssetItemDto {
     missingAlt: boolean;
     focalPoint: FocalPointPercent;
     focalPointNormalized: [number, number];
+    transcript?: string | null;
+    transcriptSegments?: AudioTranscriptSegmentDto[] | null;
     updatedAt?: string | null;
     updatedLabel: string;
     backlinkCount: number;

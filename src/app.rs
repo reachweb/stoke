@@ -54,10 +54,13 @@ use crate::state::{AppState, resolve_media_signing_key_from_config};
 /// (ensuring `STOKE_MEDIA_SIGNING_KEY` and `APP_KEY` from `.env` are honored and failing closed
 /// outside `local`/`testing` environments) and propagates [`AppState`] initialization errors
 /// cleanly through [`ServiceProvider::boot`] instead of panicking.
+type ConfigEnvSnapshot = Arc<std::collections::HashMap<String, Option<String>>>;
+
 struct StokeCoreProvider {
     root_dir: PathBuf,
     stoke_config: StokeConfig,
     resolved_stoke_config: Arc<OnceLock<StokeConfig>>,
+    resolved_config_env: Arc<OnceLock<ConfigEnvSnapshot>>,
     resolved_key: Arc<OnceLock<Result<Arc<[u8]>, String>>>,
     resolved_mcp_env: Arc<OnceLock<(bool, Option<String>)>>,
     resolved_is_local_env: Arc<OnceLock<bool>>,
@@ -85,6 +88,7 @@ impl StokeCoreProvider {
             root_dir,
             stoke_config,
             resolved_stoke_config,
+            resolved_config_env: Arc::new(OnceLock::new()),
             resolved_key: Arc::new(OnceLock::new()),
             resolved_mcp_env: Arc::new(OnceLock::new()),
             resolved_is_local_env: Arc::new(OnceLock::new()),
@@ -312,10 +316,19 @@ impl ServiceProvider for StokeCoreProvider {
         // `.with_env(...)` overrides so `${APP_URL:-...}` and `STOKE_*` overrides resolve
         // against the active environment instead of only pre-dotenv process env.
         let config_path = self.root_dir.join("config/stoke.yaml");
+        let captured_env =
+            std::sync::Mutex::new(std::collections::HashMap::<String, Option<String>>::new());
         match StokeConfig::load_from_file_or_default_with_env(&config_path, |key| {
-            env.get::<String>(key)
+            let val = env.get::<String>(key);
+            if let Ok(mut map) = captured_env.lock() {
+                map.insert(key.to_owned(), val.clone());
+            }
+            val
         }) {
             Ok(resolved_cfg) => {
+                if let Ok(map) = captured_env.into_inner() {
+                    let _ = self.resolved_config_env.set(Arc::new(map));
+                }
                 sync_stoke_disks_to_laravel_filesystems(config, env, &resolved_cfg);
                 if let Err(err) = configure_laravel_ai_from_stoke(config, env, &resolved_cfg) {
                     let _ = self.init_error.set(err);
@@ -433,6 +446,14 @@ impl ServiceProvider for StokeCoreProvider {
             allow_vite_hmr,
         ) {
             Ok(state) => {
+                if let Some(env_snapshot) = self.resolved_config_env.get().cloned() {
+                    state.content_store.set_config_env_lookup(Arc::new(move |k| {
+                        match env_snapshot.get(k) {
+                            Some(recorded) => recorded.clone(),
+                            None => std::env::var(k).ok(),
+                        }
+                    }));
+                }
                 app.instance(state.media_transform_state.clone());
                 app.instance(state);
             }
@@ -520,19 +541,17 @@ impl ServiceProvider for StokeCoreProvider {
                 );
             }
 
-            if state.config.ai.enabled
-                && state.config.ai.embeddings.enabled
-                && state.config.ai.embeddings.auto_index_on_save
-            {
-                let out_of_context_tx = if is_serve {
-                    let (tx, rx) = tokio::sync::mpsc::channel(256);
-                    let _auto_index_worker = spawn_auto_index_out_of_context_worker(rx);
-                    Some(tx)
-                } else {
-                    None
-                };
-                attach_auto_index_store_hook(&state.content_store, out_of_context_tx);
-            }
+            // Attach the semantic auto-index hook unconditionally so toggling AI / embeddings on
+            // live via `PUT /cp/settings/ai` starts indexing saves without a server restart.
+            // The hook itself checks `graph.config.ai.{enabled, embeddings.enabled, auto_index_on_save}`.
+            let out_of_context_tx = if is_serve {
+                let (tx, rx) = tokio::sync::mpsc::channel(256);
+                let _auto_index_worker = spawn_auto_index_out_of_context_worker(rx);
+                Some(tx)
+            } else {
+                None
+            };
+            attach_auto_index_store_hook(&state.content_store, out_of_context_tx);
         }
         Ok(())
     }

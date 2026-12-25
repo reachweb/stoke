@@ -1,5 +1,6 @@
-//! Operational database models (users, roles, MCP tokens, editorial reviews, schedules, revisions, audit logs, localization states, webhook deliveries, entry embeddings).
+//! Operational database models (users, roles, MCP tokens, editorial reviews, schedules, revisions, audit logs, localization states, webhook deliveries, entry embeddings, AI proposals).
 
+pub mod ai_proposal;
 pub mod audit_log;
 pub mod draft_autosave;
 pub mod editorial_review;
@@ -12,6 +13,7 @@ pub mod role;
 pub mod user;
 pub mod webhook_delivery;
 
+pub use ai_proposal::AiProposal;
 pub use audit_log::AuditLog;
 pub use draft_autosave::DraftAutosave;
 pub use editorial_review::EditorialReview;

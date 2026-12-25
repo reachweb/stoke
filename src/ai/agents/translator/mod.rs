@@ -446,11 +446,12 @@ pub async fn translate_entry_with_validation(
     overwrite_existing: bool,
     ai_config: &Ai,
 ) -> Result<TranslationValidationResult, AiServiceError> {
-    ensure_ai_capability(&state.config, ai_config, AiCapability::Text)?;
-    ensure_daily_budget_available(&state.config.ai).await?;
+    let live_config = state.content_store.config();
+    ensure_ai_capability(&live_config, ai_config, AiCapability::Text)?;
+    ensure_daily_budget_available(&live_config.ai).await?;
 
     let graph = state.content_store.load();
-    let draft_only_policy = state.config.ai.draft_only_policy;
+    let draft_only_policy = live_config.ai.draft_only_policy;
     let source = extract_localizable_source(
         &graph,
         source_entry,
@@ -467,8 +468,8 @@ pub async fn translate_entry_with_validation(
         })?;
     // Always configure the translator's source locale from the actual `source_entry.site`
     // (critical in 3+ site clusters where a user translates from e.g. `fr` -> `de`).
-    let source_site_cfg = state.config.site(&source.source_site);
-    let target_site_cfg = state.config.site(target_site.trim()).ok_or_else(|| {
+    let source_site_cfg = live_config.site(&source.source_site);
+    let target_site_cfg = live_config.site(target_site.trim()).ok_or_else(|| {
         AiServiceError::invalid_input(
             Some("target_site"),
             format!("Unknown target site '{target_site}'."),
@@ -481,8 +482,8 @@ pub async fn translate_entry_with_validation(
         target_site_cfg.name.as_str(),
         target_site_cfg.locale.as_str(),
         collection_cfg.title.as_str(),
-        state.config.brand.name.as_str(),
-        &state.config.ai,
+        live_config.brand.name.as_str(),
+        &live_config.ai,
     );
 
     let initial_prompt = build_translation_prompt(&source, target_site_cfg.locale.as_str())?;

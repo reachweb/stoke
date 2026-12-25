@@ -200,15 +200,10 @@ impl AiStatusReport {
     }
 }
 
-/// Builds a live [`AiStatusReport`] using the active Laravel cache (daily token spend) and
-/// operational database (`agent_conversations` count), gracefully tolerating unmigrated tables
-/// without creating empty SQLite database files on disk.
-pub async fn build_ai_status_report(
-    stoke_config: &StokeConfig,
-    ai_config: &Ai,
-) -> AiStatusReport {
-    let date_utc = daily_token_budget_date_utc();
-    let used_tokens = if cache_store_ready_for_readonly_probe() {
+/// Reads today's daily AI token spend from the configured Laravel cache without triggering
+/// SQLite database creation when the database cache table does not yet exist.
+pub async fn read_daily_token_usage_readonly() -> u64 {
+    if cache_store_ready_for_readonly_probe() {
         match daily_token_usage().await {
             Ok(tokens) => tokens,
             Err(err) => {
@@ -222,7 +217,39 @@ pub async fn build_ai_status_report(
         }
     } else {
         0
-    };
+    }
+}
+
+/// Computes the secret-free per-capability readiness map (`text`, `embeddings`, `classification`,
+/// `images`, `audio`, `transcription`) without inspecting SQL tables or allocating provider lists.
+#[must_use]
+pub fn configured_capabilities_map(
+    stoke_config: &StokeConfig,
+    ai_config: &Ai,
+) -> BTreeMap<String, bool> {
+    let mut configured_capabilities = BTreeMap::new();
+    for cap in AiCapability::ALL {
+        let policy_enabled = capability_policy_enabled(&stoke_config.ai, cap);
+        let provider = provider_name_for_capability(ai_config, cap);
+        let provider_configured =
+            is_capability_provider_ready(provider, cap, ai_config, &stoke_config.ai);
+        configured_capabilities.insert(
+            cap.as_str().to_owned(),
+            stoke_config.ai.enabled && policy_enabled && provider_configured,
+        );
+    }
+    configured_capabilities
+}
+
+/// Builds a live [`AiStatusReport`] using the active Laravel cache (daily token spend) and
+/// operational database (`agent_conversations` count), gracefully tolerating unmigrated tables
+/// without creating empty SQLite database files on disk.
+pub async fn build_ai_status_report(
+    stoke_config: &StokeConfig,
+    ai_config: &Ai,
+) -> AiStatusReport {
+    let date_utc = daily_token_budget_date_utc();
+    let used_tokens = read_daily_token_usage_readonly().await;
 
     let (conversations_table_present, conversations_count) = read_conversations_count().await;
 

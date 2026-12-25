@@ -303,7 +303,7 @@ impl LaravelSemanticSearch {
     pub fn from_state(state: &AppState, ctx: Context) -> Self {
         Self::new(
             ctx,
-            Arc::clone(&state.config),
+            state.content_store.config(),
             Arc::clone(&state.content_store),
         )
     }
@@ -1369,7 +1369,8 @@ impl ReindexEntryEmbeddingJob {
     }
 
     async fn handle(self, state: Inject<AppState>) -> laravel::Result<()> {
-        if !state.config.ai.enabled || !state.config.ai.embeddings.enabled {
+        let live_config = state.content_store.config();
+        if !live_config.ai.enabled || !live_config.ai.embeddings.enabled {
             return Ok(());
         }
         let Some(semantic) = LaravelSemanticSearch::from_state_in_current_context(&state) else {
@@ -1453,6 +1454,12 @@ pub fn attach_auto_index_store_hook(
     out_of_context_tx: Option<tokio::sync::mpsc::Sender<(String, String)>>,
 ) {
     store.register_event_hook(Arc::new(move |store_event, graph| {
+        if !graph.config.ai.enabled
+            || !graph.config.ai.embeddings.enabled
+            || !graph.config.ai.embeddings.auto_index_on_save
+        {
+            return;
+        }
         let primary = match store_event {
             StoreEvent::EntryUpserted {
                 entry_id, site, ..

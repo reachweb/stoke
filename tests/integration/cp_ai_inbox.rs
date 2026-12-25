@@ -93,6 +93,12 @@ sections:
       - handle: summary
         display: Summary
         type: textarea
+      - handle: seo_title
+        display: SEO Title
+        type: text
+      - handle: seo_description
+        display: SEO Description
+        type: textarea
 "#,
     );
 
@@ -1498,6 +1504,527 @@ summary: Ready to ship.
         ok_decide.assert_ok();
         assert_eq!(ok_decide.json()["entryStatus"], "published");
         assert_eq!(EditorialReview::find_or_fail(review_id).await?.status, "approved");
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn wave6_settings_ai_roundtrip_is_secret_free_and_enforces_rbac() -> laravel::Result<()> {
+    let dir = build_workspace(true);
+    let app = build_app(dir.path());
+
+    app.scope(async || {
+        let admin = create_super_admin().await?;
+        let editor_role = create!(Role {
+            handle: "editor",
+            title: "Editor",
+            permissions: json!(["entries.view", "entries.edit"]),
+        })
+        .await?;
+        let editor = create!(User {
+            name: "No Settings",
+            email: "nosettings@fieldnotes.dev",
+            password: "password-123456",
+        })
+        .await?;
+        assign_role(&editor, &editor_role).await?;
+
+        // Unauthorized editor receives 403 on GET & PUT /cp/settings/ai.
+        app.get("/cp/settings/ai")
+            .acting_as(&editor)
+            .header("accept", "application/json")
+            .await
+            .assert_forbidden();
+
+        app.put("/cp/settings/ai")
+            .acting_as(&editor)
+            .header("accept", "application/json")
+            .json(json!({ "enabled": true }))
+            .await
+            .assert_forbidden();
+
+        // Admin receives sanitized secret-free Settings/Ai payload.
+        let get_resp = app
+            .get("/cp/settings/ai")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .await;
+        get_resp.assert_ok();
+        let body: Value = get_resp.json();
+        let raw_json = serde_json::to_string(&body).unwrap();
+        assert!(!raw_json.contains("api_key"));
+        assert!(!raw_json.contains("apiKey"));
+        assert!(!raw_json.contains("OPENAI_API_KEY"));
+        assert!(!raw_json.contains("ANTHROPIC_API_KEY"));
+        assert_eq!(body["aiSettings"]["enabled"], false);
+        assert!(body["aiSettings"]["providers"].as_array().is_some_and(|a| !a.is_empty()));
+
+        // Invalid modelTier fails closed with 422.
+        app.put("/cp/settings/ai")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "modelTier": "invalid_tier" }))
+            .await
+            .assert_unprocessable();
+
+        // Valid update writes config/stoke.yaml and reloads live without restart.
+        let put_resp = app
+            .put("/cp/settings/ai")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({
+                "enabled": true,
+                "draftOnlyPolicy": false,
+                "modelTier": "smartest",
+                "embeddingsEnabled": true,
+            }))
+            .await;
+        put_resp.assert_ok();
+        let put_body: Value = put_resp.json();
+        assert_eq!(put_body["ok"], true);
+        assert_eq!(put_body["ai"]["enabled"], true);
+        assert_eq!(put_body["ai"]["draftOnlyPolicy"], false);
+        assert_eq!(put_body["ai"]["modelTier"], "smartest");
+        assert_eq!(put_body["ai"]["embeddingsEnabled"], true);
+
+        let after_resp = app
+            .get("/cp/settings/ai")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .await;
+        after_resp.assert_ok();
+        let after_body: Value = after_resp.json();
+        assert_eq!(after_body["aiSettings"]["enabled"], true);
+        assert_eq!(after_body["aiSettings"]["draftOnlyPolicy"], false);
+        assert_eq!(after_body["aiSettings"]["modelTier"], "smartest");
+        assert_eq!(after_body["semanticSearch"]["enabled"], true);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn wave6_ai_proposals_alt_text_and_seo_respect_rbac_and_defer_disk_writes()
+-> laravel::Result<()> {
+    let dir = build_workspace(true);
+    let app = build_app(dir.path());
+
+    app.scope(async || {
+        let admin = create_super_admin().await?;
+        let viewer_role = create!(Role {
+            handle: "viewer",
+            title: "Viewer",
+            permissions: json!(["ai.view", "entries.view"]),
+        })
+        .await?;
+        let viewer = create!(User {
+            name: "Viewer Only",
+            email: "viewer@fieldnotes.dev",
+            password: "password-123456",
+        })
+        .await?;
+        assign_role(&viewer, &viewer_role).await?;
+
+        // Upload a tiny PNG image directly into MediaService with no alt text.
+        let state = laravel::resolve::<app::state::AppState>().await?;
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([27, 27, 31, 255]));
+        let mut png_bytes = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png_bytes, image::ImageFormat::Png)
+            .expect("encode png");
+        let uploaded = state
+            .media_service
+            .upload("stories/photo.png", png_bytes.into_inner(), Some("image/png"))
+            .await
+            .expect("upload png");
+        assert!(
+            state
+                .media_service
+                .get_meta(&uploaded.path)
+                .await
+                .unwrap()
+                .and_then(|m| m.alt)
+                .is_none()
+        );
+
+        // Bulk alt-text endpoint enforces RBAC (viewer gets 403) and returns 503 when AI disabled.
+        app.post("/cp/api/ai/assets/alt-text/bulk")
+            .acting_as(&viewer)
+            .header("accept", "application/json")
+            .json(json!({ "folder": "stories", "scope": "missing" }))
+            .await
+            .assert_forbidden();
+
+        let disabled_resp = app
+            .post("/cp/api/ai/assets/alt-text/bulk")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "folder": "stories", "scope": "missing" }))
+            .await;
+        disabled_resp.assert_status(503);
+
+        // Seed pending alt-text and SEO proposals in operational SQL table `ai_proposals`.
+        let alt_proposal = create!(app::models::AiProposal {
+            kind: "alt_text",
+            status: "pending",
+            target_key: uploaded.path.clone(),
+            collection: None::<String>,
+            site: Some("default".to_owned()),
+            payload_json: json!({
+                "alt": "Initial AI alt text",
+                "model": "gpt-4o-mini",
+                "totalTokens": 320
+            })
+            .to_string(),
+            requested_by_user_id: Some(admin.id),
+            decided_by_user_id: None::<i64>,
+            decided_at: None::<laravel::time::Timestamp>,
+        })
+        .await?;
+
+        let seo_proposal = create!(app::models::AiProposal {
+            kind: "seo_metadata",
+            status: "pending",
+            target_key: "01JW4EXISTDRAFT00000000001".to_owned(),
+            collection: Some("articles".to_owned()),
+            site: Some("default".to_owned()),
+            payload_json: json!({
+                "seoTitle": "AI Proposed SEO Title",
+                "seoDescription": "AI proposed SEO description for search.",
+                "model": "gpt-4o-mini",
+                "totalTokens": 450
+            })
+            .to_string(),
+            requested_by_user_id: Some(admin.id),
+            decided_by_user_id: None::<i64>,
+            decided_at: None::<laravel::time::Timestamp>,
+        })
+        .await?;
+
+        // Inbox JSON exposes both staged proposals while disk files remain untouched.
+        let inbox_resp = app
+            .get("/cp/ai-inbox")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .await;
+        inbox_resp.assert_ok();
+        let inbox_json: Value = inbox_resp.json();
+        assert_eq!(inbox_json["summary"]["altTextProposalsCount"], 1);
+        assert_eq!(inbox_json["summary"]["seoProposalsCount"], 1);
+        assert_eq!(inbox_json["altTextProposals"][0]["id"], alt_proposal.id);
+        assert_eq!(inbox_json["seoProposals"][0]["id"], seo_proposal.id);
+
+        // Unauthorized viewer (no assets.view) gets 404 (non-enumeration) on alt-text approve
+        // and does NOT receive altTextProposals in GET /cp/ai-inbox.
+        let viewer_inbox = app
+            .get("/cp/ai-inbox")
+            .acting_as(&viewer)
+            .header("accept", "application/json")
+            .await;
+        viewer_inbox.assert_ok();
+        let viewer_inbox_json: Value = viewer_inbox.json();
+        assert_eq!(viewer_inbox_json["altTextProposals"].as_array().unwrap().len(), 0);
+
+        app.post(format!("/cp/ai/proposals/{}/approve", alt_proposal.id))
+            .acting_as(&viewer)
+            .header("accept", "application/json")
+            .json(json!({ "alt": "nope" }))
+            .await
+            .assert_status(404);
+
+        app.post("/cp/ai/proposals/approve-all")
+            .acting_as(&viewer)
+            .header("accept", "application/json")
+            .json(json!({ "kind": "alt_text" }))
+            .await
+            .assert_forbidden();
+
+        // User with `assets.view` (no `assets.edit`) gets 403 Forbidden (not 404).
+        let asset_viewer_role = create!(Role {
+            handle: "asset_viewer",
+            title: "Asset Viewer",
+            permissions: json!(["ai.view", "assets.view"]),
+        })
+        .await?;
+        let asset_viewer = create!(User {
+            name: "Asset Viewer",
+            email: "assetviewer@fieldnotes.dev",
+            password: "password-123456",
+        })
+        .await?;
+        assign_role(&asset_viewer, &asset_viewer_role).await?;
+        app.post(format!("/cp/ai/proposals/{}/approve", alt_proposal.id))
+            .acting_as(&asset_viewer)
+            .header("accept", "application/json")
+            .json(json!({ "alt": "nope" }))
+            .await
+            .assert_forbidden();
+
+        // P0 #1 RBAC regression: `entries.edit:articles` without `entries.publish` CANNOT
+        // approve an SEO proposal targeting a Published entry, and an outsider without
+        // `entries.view:articles` gets 404 and sees zero seoProposals.
+        let editor_no_pub_role = create!(Role {
+            handle: "editor_no_pub",
+            title: "Editor No Publish",
+            permissions: json!(["ai.view", "entries.view:articles", "entries.edit:articles"]),
+        })
+        .await?;
+        let editor_no_pub = create!(User {
+            name: "Draft Editor",
+            email: "drafteditor@fieldnotes.dev",
+            password: "password-123456",
+        })
+        .await?;
+        assign_role(&editor_no_pub, &editor_no_pub_role).await?;
+
+        let pub_entry = state
+            .content_store
+            .upsert_entry(stoke_core::store::UpsertEntryInput {
+                id: Some("01JW4LIVEENTRY000000000002".to_owned()),
+                collection: "articles".to_owned(),
+                blueprint: Some("article".to_owned()),
+                site: Some("default".to_owned()),
+                origin_id: None,
+                slug: "live-published-article".to_owned(),
+                status: stoke_core::schema::EntryStatus::Published,
+                published_at: Some(chrono::Utc::now()),
+                updated_at: None,
+                updated_by: Some("Admin".to_owned()),
+                data: indexmap::indexmap! {
+                    "title".to_owned() => stoke_core::schema::FieldValue::String("Live Article".to_owned()),
+                },
+                body_markdown: Some("Live body.".to_owned()),
+                expected_etag: None,
+                coercion_options: stoke_core::schema::CoercionOptions::default(),
+            })
+            .await
+            .expect("create published entry");
+
+        let live_seo_proposal = create!(app::models::AiProposal {
+            kind: "seo_metadata",
+            status: "pending",
+            target_key: pub_entry.id.clone(),
+            collection: Some("articles".to_owned()),
+            site: Some("default".to_owned()),
+            payload_json: json!({
+                "seoTitle": "Mutated Live Title",
+                "seoDescription": "Mutated live description."
+            })
+            .to_string(),
+            requested_by_user_id: Some(editor_no_pub.id),
+            decided_by_user_id: None::<i64>,
+            decided_at: None::<laravel::time::Timestamp>,
+        })
+        .await?;
+
+        // Outsider (asset_viewer has zero entries.view) gets 404 (non-enumeration) and 0 seoProposals.
+        let outsider_inbox: Value = app
+            .get("/cp/ai-inbox")
+            .acting_as(&asset_viewer)
+            .header("accept", "application/json")
+            .await
+            .json();
+        assert_eq!(outsider_inbox["seoProposals"].as_array().unwrap().len(), 0);
+        app.post(format!("/cp/ai/proposals/{}/approve", live_seo_proposal.id))
+            .acting_as(&asset_viewer)
+            .header("accept", "application/json")
+            .json(json!({ "seoTitle": "Nope" }))
+            .await
+            .assert_status(404);
+
+        // Draft-only editor gets 403 Forbidden on published entry SEO approval (P0 #1)!
+        app.post(format!("/cp/ai/proposals/{}/approve", live_seo_proposal.id))
+            .acting_as(&editor_no_pub)
+            .header("accept", "application/json")
+            .json(json!({ "seoTitle": "Bypass Attempt" }))
+            .await
+            .assert_forbidden();
+
+        // Empty-both SEO override is rejected with 422 before claiming the row.
+        app.post(format!("/cp/ai/proposals/{}/approve", seo_proposal.id))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "seoTitle": "   ", "seoDescription": "" }))
+            .await
+            .assert_unprocessable();
+
+        // Concurrent double-approve on `alt_proposal` yields strictly 1×200 + 1×409.
+        let (r1, r2) = tokio::join!(
+            app.post(format!("/cp/ai/proposals/{}/approve", alt_proposal.id))
+                .acting_as(&admin)
+                .header("accept", "application/json")
+                .json(json!({ "alt": "Edited accessible alt text" })),
+            app.post(format!("/cp/ai/proposals/{}/approve", alt_proposal.id))
+                .acting_as(&admin)
+                .header("accept", "application/json")
+                .json(json!({ "alt": "Edited accessible alt text" }))
+        );
+        let mut codes = [r1.status(), r2.status()];
+        codes.sort();
+        assert_eq!(codes, [200, 409]);
+
+        let meta = state
+            .media_service
+            .get_meta(&uploaded.path)
+            .await
+            .expect("read meta")
+            .expect("sidecar created");
+        assert_eq!(meta.alt.as_deref(), Some("Edited accessible alt text"));
+
+        // Batch `approve-all` honors `overrides` and rejects unsupported kinds with 422.
+        app.post("/cp/ai/proposals/approve-all")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({ "kind": "seo_metadata" }))
+            .await
+            .assert_unprocessable();
+
+        let bulk_alt_prop = create!(app::models::AiProposal {
+            kind: "alt_text",
+            status: "pending",
+            target_key: uploaded.path.clone(),
+            collection: None::<String>,
+            site: Some("default".to_owned()),
+            payload_json: json!({ "alt": "Unedited AI alt" }).to_string(),
+            requested_by_user_id: Some(admin.id),
+            decided_by_user_id: None::<i64>,
+            decided_at: None::<laravel::time::Timestamp>,
+        })
+        .await?;
+        let approve_all_resp = app
+            .post("/cp/ai/proposals/approve-all")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({
+                "kind": "alt_text",
+                "overrides": {
+                    bulk_alt_prop.id.to_string(): "Human override from Approve all"
+                }
+            }))
+            .await;
+        approve_all_resp.assert_ok();
+        let approve_all_body: Value = approve_all_resp.json();
+        assert_eq!(approve_all_body["approvedCount"], 1);
+        assert_eq!(approve_all_body["failedCount"], 0);
+        let meta_after_bulk = state
+            .media_service
+            .get_meta(&uploaded.path)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            meta_after_bulk.alt.as_deref(),
+            Some("Human override from Approve all")
+        );
+
+        // `GET /cp/assets/file/{*path}` supports byte-range `206 Partial Content` (Safari audio seek).
+        let range_resp = app
+            .get(format!("/cp/assets/file/{}", uploaded.path))
+            .acting_as(&admin)
+            .header("range", "bytes=0-3")
+            .await;
+        range_resp.assert_status(206);
+        assert_eq!(range_resp.header("accept-ranges"), Some("bytes"));
+        assert!(
+            range_resp
+                .header("content-range")
+                .is_some_and(|v| v.starts_with("bytes 0-3/"))
+        );
+
+        // `PUT /cp/assets/meta` rejects combined transcript + segments exceeding 40 KiB so
+        // `.meta/*.yaml` can never be written past the 64 KiB read cap.
+        let oversized_transcript = "x".repeat(30 * 1024);
+        let oversized_segments: Vec<Value> = (0..120)
+            .map(|i| {
+                json!({
+                    "speaker": "Speaker 1",
+                    "startSeconds": i as f64,
+                    "endSeconds": (i + 1) as f64,
+                    "text": "A long transcript segment that pushes combined JSON over 40 KiB.".repeat(3),
+                })
+            })
+            .collect();
+        app.put("/cp/assets/meta")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({
+                "path": uploaded.path,
+                "transcript": oversized_transcript,
+                "transcriptSegments": oversized_segments,
+            }))
+            .await
+            .assert_unprocessable();
+
+        // `POST /cp/settings/reindex` rejects malformed JSON (400 Bad Request) instead of
+        // silently falling back to an FTS5 reindex.
+        app.post("/cp/settings/reindex")
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .header("content-type", "application/json")
+            .body("{invalid-json")
+            .await
+            .assert_status(400);
+
+        // Admin approves SEO proposal with edited meta fields -> frontmatter updated, body preserved.
+        let approve_seo = app
+            .post(format!("/cp/ai/proposals/{}/approve", seo_proposal.id))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({
+                "seoTitle": "Final Human-Reviewed SEO Title",
+                "seoDescription": "Final meta description."
+            }))
+            .await;
+        approve_seo.assert_ok();
+        let graph = state.content_store.load();
+        let updated_entry = graph
+            .entries_by_id
+            .get("01JW4EXISTDRAFT00000000001")
+            .expect("entry loaded");
+        assert_eq!(
+            updated_entry.data.get("seo_title"),
+            Some(&stoke_core::schema::FieldValue::String(
+                "Final Human-Reviewed SEO Title".to_owned()
+            ))
+        );
+        assert_eq!(
+            updated_entry.data.get("seo_description"),
+            Some(&stoke_core::schema::FieldValue::String(
+                "Final meta description.".to_owned()
+            ))
+        );
+        assert!(
+            updated_entry
+                .body_markdown
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Original draft body paragraph.")
+        );
+
+        // Rejecting a pending proposal marks it rejected cleanly without mutating disk.
+        let reject_proposal = create!(app::models::AiProposal {
+            kind: "alt_text",
+            status: "pending",
+            target_key: uploaded.path.clone(),
+            collection: None::<String>,
+            site: Some("default".to_owned()),
+            payload_json: json!({ "alt": "Should never be written" }).to_string(),
+            requested_by_user_id: Some(admin.id),
+            decided_by_user_id: None::<i64>,
+            decided_at: None::<laravel::time::Timestamp>,
+        })
+        .await?;
+        let reject_resp = app
+            .post(format!("/cp/ai/proposals/{}/reject", reject_proposal.id))
+            .acting_as(&admin)
+            .header("accept", "application/json")
+            .json(json!({}))
+            .await;
+        reject_resp.assert_ok();
+        let after_reject = app::models::AiProposal::find_or_fail(reject_proposal.id).await?;
+        assert_eq!(after_reject.status, "rejected");
 
         Ok(())
     })

@@ -13,12 +13,14 @@ import {
     History,
     Languages,
     Link2,
+    Loader2,
     Maximize2,
     MessageSquare,
     Minimize2,
     PanelRight,
     Search,
     SlidersHorizontal,
+    Sparkles,
     Trash2,
     X,
 } from 'lucide-react';
@@ -48,6 +50,8 @@ import {
     type ConflictLatestEntry,
     type EntryConflictState,
 } from '@/components/studio/ConflictResolutionModal';
+import { AiStudioDrawerBody } from '@/components/studio/AiStudioDrawer';
+import { EditorialReadinessCard } from '@/components/studio/EditorialReadinessCard';
 import {
     LivePreviewPane,
     loadClickToEditPreference,
@@ -106,6 +110,7 @@ import {
 } from '@/components/ui/select';
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { useEntryAiActions } from '@/hooks/useEntryAiActions';
 import { useEntryPresence } from '@/hooks/useEntryPresence';
 import { useHotkeys, useSaveScope } from '@/hooks/useHotkeys';
 import { SplitPreviewLayout } from '@/layouts/SplitPreviewLayout';
@@ -197,6 +202,21 @@ function isSeoSection(section: BlueprintSectionDef): boolean {
     return key === 'seo' || display === 'seo' || key.includes('search');
 }
 
+function sectionHasSeoFields(section: BlueprintSectionDef): boolean {
+    return section.fields.some(
+        (f) =>
+            [
+                'seo_meta_title',
+                'seo_title',
+                'meta_title',
+                'seo_meta_description',
+                'seo_description',
+                'meta_description',
+            ].includes(f.handle) ||
+            (f.handle === 'seo' && f.type === 'group'),
+    );
+}
+
 function extractFirstString(
     data: Record<string, unknown>,
     keys: readonly string[],
@@ -285,7 +305,17 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
     const page = usePage<SharedPageProps>();
     const activeSite = page.props.activeSite;
     const cpPrefix = (page.props.brand?.cpPrefix ?? '/cp').replace(/\/+$/, '');
-    const { openEntrySlideout, hasDirtySlideouts } = useSlideoutStack();
+    const aiConfig = page.props.ai;
+    const aiEnabled = Boolean(aiConfig?.enabled);
+    const aiTextReady = Boolean(aiEnabled && aiConfig?.capabilities?.text);
+    const aiClassifyReady = Boolean(aiEnabled && aiConfig?.capabilities?.classification);
+    const {
+        layers: slideoutLayers,
+        openEntrySlideout,
+        openCustomSlideout,
+        requestClose: requestCloseSlideout,
+        hasDirtySlideouts,
+    } = useSlideoutStack();
 
     const mainSections = React.useMemo(
         () => blueprint.sections.filter((s) => s.placement === 'main'),
@@ -1410,6 +1440,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                 'latestFeedbackReview',
                 'reviewers',
                 'localization',
+                'aiPendingCount',
             ],
             onFinish: () => {
                 isOwnSaveVisitRef.current = false;
@@ -1871,11 +1902,123 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
         },
     });
 
-    // Global editor hotkeys (`Cmd+\` Inspector, `Cmd+.` Focus Mode, `Cmd+Shift+P` Split Live Preview).
+    const canWrite =
+        mode === 'create' ? collection.permissions.canCreate : collection.permissions.canEdit;
+
+    const nonLocalizableHandlesSet = React.useMemo(() => {
+        const set = new Set<string>(props.localization?.nonLocalizableFields ?? []);
+        if (props.localization?.isLocalized) {
+            for (const field of allFields) {
+                if (field.localizable === false && field.handle !== 'slug') {
+                    set.add(field.handle);
+                }
+            }
+        }
+        return set;
+    }, [allFields, props.localization]);
+
+    const {
+        fillingSeo,
+        draftingMissingLocales,
+        checkingReadiness,
+        readinessData,
+        taxonomySuggestions,
+        readinessError,
+        externalAiUpdateBanner,
+        dismissExternalAiUpdateBanner,
+        assignedTermValues,
+        handleFillSeoMetadata,
+        handleCheckEditorialReadiness,
+        handleDraftMissingLocales,
+        handleAddSuggestedTerm,
+        handleAiEntryMutated,
+    } = useEntryAiActions({
+        cpPrefix,
+        collectionHandle: collection.handle,
+        collectionIndexUrl: collection.indexUrl,
+        entryId: entry.id,
+        entrySite: entry.site,
+        entrySlug: entry.slug,
+        canWrite,
+        isDirty,
+        aiTextReady,
+        aiClassifyReady,
+        allFields,
+        locales,
+        nonLocalizableHandles: nonLocalizableHandlesSet,
+        watchedData,
+        form,
+        isOwnSaveVisitRef,
+        bypassLeaveGuardRef,
+        reloadEntryWorkflowProps,
+        setTermsByRef,
+    });
+
+    const aiStudioOpen = React.useMemo(
+        () => slideoutLayers.some((layer) => layer.id === 'ai-studio-drawer'),
+        [slideoutLayers],
+    );
+
+    const toggleAiStudio = React.useCallback(() => {
+        if (!aiTextReady) return;
+        if (slideoutLayers.some((layer) => layer.id === 'ai-studio-drawer')) {
+            requestCloseSlideout('ai-studio-drawer');
+            return;
+        }
+        const currentData = (form.getValues('data') as Record<string, unknown>) ?? {};
+        const currentBodyMarkdown = form.getValues('bodyMarkdown') ?? '';
+        openCustomSlideout({
+            id: 'ai-studio-drawer',
+            title: 'AI Studio',
+            subtitle: pageHeadingTitle,
+            widthClass: 'max-w-[480px]',
+            hideDefaultHeader: true,
+            hideTrail: true,
+            renderContent: ({ close }) => (
+                <AiStudioDrawerBody
+                    cpPrefix={cpPrefix}
+                    site={entry.site}
+                    modelTier={aiConfig?.modelTier ?? 'balanced'}
+                    draftOnlyPolicy={aiConfig?.draftOnlyPolicy ?? true}
+                    entryContext={{
+                        entryId: entry.id,
+                        collection: collection.handle,
+                        collectionTitle: collection.title,
+                        site: entry.site,
+                        title: pageHeadingTitle,
+                        slug: form.getValues('slug') || entry.slug,
+                        currentData,
+                        bodyMarkdown: currentBodyMarkdown,
+                    }}
+                    onEntryMutated={handleAiEntryMutated}
+                    onClose={close}
+                />
+            ),
+        });
+    }, [
+        aiConfig?.draftOnlyPolicy,
+        aiConfig?.modelTier,
+        aiTextReady,
+        collection.handle,
+        collection.title,
+        cpPrefix,
+        entry.id,
+        entry.site,
+        entry.slug,
+        form,
+        handleAiEntryMutated,
+        openCustomSlideout,
+        pageHeadingTitle,
+        requestCloseSlideout,
+        slideoutLayers,
+    ]);
+
+    // Global editor hotkeys (`Cmd+\` Inspector, `Cmd+.` Focus Mode, `Cmd+Shift+P` Split Live Preview, `Cmd+J` AI Studio).
     useHotkeys({
         onToggleInspector: toggleInspector,
         onToggleFocusMode: toggleFocusMode,
         onTogglePreview: toggleSplitPreview,
+        onToggleAiStudio: aiTextReady ? toggleAiStudio : undefined,
     });
 
     // Debounced 30s Provisional Draft Auto-Save (`T5.5` — writes strictly to SQL, never disk).
@@ -2217,9 +2360,6 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
         ],
     );
 
-    const canWrite =
-        mode === 'create' ? collection.permissions.canCreate : collection.permissions.canEdit;
-
     // Preview pill block quick actions (`↑`, `↓`, `EyeOff`) wired to both Replicator & TipTap/Aesop.
     const handlePreviewBlockAction = React.useCallback(
         (resolved: ResolvedPreviewBlock, action: BlockQuickAction) => {
@@ -2415,6 +2555,10 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                             if (mobile) setMobileDetailsOpen(false);
                             setTranslationDrawerOpen(true);
                         }}
+                        aiTranslateEnabled={aiTextReady}
+                        draftOnlyPolicy={aiConfig?.draftOnlyPolicy ?? true}
+                        draftingMissingLocales={draftingMissingLocales}
+                        onDraftMissingLocales={handleDraftMissingLocales}
                     />
                 </div>
             )}
@@ -2574,7 +2718,41 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                 </div>
             </div>
 
-            {/* Sidebar Blueprint Fields (e.g., Author ElementCard, Tags TermsRelationField) */}
+            {/* Collapsible Editorial Readiness & Auto-Taxonomy Card (`R8.1` Wave 6, `frame:y09kmyp1b6`) */}
+            {aiClassifyReady && mode === 'edit' && entry.id && (
+                <EditorialReadinessCard
+                    readiness={readinessData}
+                    taxonomies={taxonomySuggestions}
+                    assignedTermValues={assignedTermValues}
+                    loading={checkingReadiness}
+                    canCheck={!saving}
+                    canEditTerms={canWrite && !saving}
+                    errorMessage={readinessError}
+                    onCheck={handleCheckEditorialReadiness}
+                    onAddSuggestedTerm={handleAddSuggestedTerm}
+                />
+            )}
+
+            {/* Multi-Site Localizations Panel on origin / non-localized entries (`T5.8`, `frame:gwlp7turlq`) */}
+            {!isLocalizedEntry && locales.length > 0 && (
+                <LocalizationPanel
+                    locales={locales}
+                    localization={props.localization}
+                    canLocalize={mode === 'edit' && Boolean(entry.id) && canWrite}
+                    localizingSite={localizingSite}
+                    onLocalizeSite={handleLocalizeSite}
+                    onOpenReviewChanges={() => {
+                        if (mobile) setMobileDetailsOpen(false);
+                        setTranslationDrawerOpen(true);
+                    }}
+                    aiTranslateEnabled={aiTextReady}
+                    draftOnlyPolicy={aiConfig?.draftOnlyPolicy ?? true}
+                    draftingMissingLocales={draftingMissingLocales}
+                    onDraftMissingLocales={handleDraftMissingLocales}
+                />
+            )}
+
+            {/* Sidebar Blueprint Fields (e.g., Author ElementCard, Tags TermsRelationField, Sidebar SEO) */}
             {sidebarSections.length > 0 && (
                 <BlueprintForm
                     blueprint={blueprint}
@@ -2583,24 +2761,44 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                     placement="sidebar"
                     idPrefix={mobile ? 'mobile-sidebar' : 'sidebar'}
                     disabled={!canWrite || saving}
+                    renderSectionHeader={(section) =>
+                        !mainSections.some(isSeoSection) &&
+                        sectionHasSeoFields(section) &&
+                        aiTextReady &&
+                        mode === 'edit' &&
+                        entry.id &&
+                        canWrite ? (
+                            <div className="flex items-center justify-between gap-2 pb-1">
+                                <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-ink-muted">
+                                    SEO metadata
+                                </span>
+                                <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    disabled={fillingSeo || saving}
+                                    data-testid="ai-fill-seo-sidebar-btn"
+                                    onClick={() => void handleFillSeoMetadata()}
+                                    className="h-7 gap-1.5 px-2 text-[11.5px] font-medium"
+                                >
+                                    {fillingSeo ? (
+                                        <Loader2
+                                            className="h-3 w-3 animate-spin text-ai"
+                                            aria-hidden="true"
+                                        />
+                                    ) : (
+                                        <Sparkles
+                                            className="h-3 w-3 text-ai"
+                                            strokeWidth={1.75}
+                                            aria-hidden="true"
+                                        />
+                                    )}
+                                    <span>{fillingSeo ? 'Filling…' : 'Fill SEO metadata'}</span>
+                                </Button>
+                            </div>
+                        ) : null
+                    }
                 />
-            )}
-
-            {/* Multi-Site Localizations Panel on origin / non-localized entries (`T5.8`) */}
-            {!isLocalizedEntry && locales.length > 0 && (
-                <div className="border-t border-border pt-4">
-                    <LocalizationPanel
-                        locales={locales}
-                        localization={props.localization}
-                        canLocalize={mode === 'edit' && Boolean(entry.id) && canWrite}
-                        localizingSite={localizingSite}
-                        onLocalizeSite={handleLocalizeSite}
-                        onOpenReviewChanges={() => {
-                            if (mobile) setMobileDetailsOpen(false);
-                            setTranslationDrawerOpen(true);
-                        }}
-                    />
-                </div>
             )}
 
             {/* Delete Entry Action (Edit Mode) */}
@@ -2671,7 +2869,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                             </div>
                         </div>
                     </div>
-                    <div className="mt-2.5 truncate text-[17px] font-medium leading-snug text-scheduled">
+                    <div className="mt-2.5 truncate text-[17px] font-medium leading-snug text-ink">
                         {metaTitle}
                     </div>
                     <p className="mt-1 line-clamp-2 text-[13px] leading-relaxed text-ink-secondary">
@@ -2902,14 +3100,43 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                         disabled={!canWrite || saving}
                         renderSectionHeader={(section) =>
                             isSeoSection(section) ? (
-                                <div className="space-y-1 pb-1">
-                                    <h2 className="text-lg font-semibold tracking-[-0.01em] text-ink">
-                                        Search &amp; sharing
-                                    </h2>
-                                    <p className="text-sm text-ink-muted">
-                                        How this entry appears in search results and when
-                                        it&apos;s shared.
-                                    </p>
+                                <div className="flex flex-wrap items-start justify-between gap-3 pb-1">
+                                    <div className="space-y-1">
+                                        <h2 className="text-lg font-semibold tracking-[-0.01em] text-ink">
+                                            Search &amp; sharing
+                                        </h2>
+                                        <p className="text-sm text-ink-muted">
+                                            How this entry appears in search results and when
+                                            it&apos;s shared.
+                                        </p>
+                                    </div>
+                                    {aiTextReady && mode === 'edit' && entry.id && canWrite && (
+                                        <Button
+                                            type="button"
+                                            variant="outline"
+                                            size="sm"
+                                            disabled={fillingSeo || saving}
+                                            data-testid="ai-fill-seo-btn"
+                                            onClick={() => void handleFillSeoMetadata()}
+                                            className="h-8 gap-1.5 text-[12.5px] font-medium"
+                                        >
+                                            {fillingSeo ? (
+                                                <Loader2
+                                                    className="h-3.5 w-3.5 animate-spin text-ai"
+                                                    aria-hidden="true"
+                                                />
+                                            ) : (
+                                                <Sparkles
+                                                    className="h-3.5 w-3.5 text-ai"
+                                                    strokeWidth={1.75}
+                                                    aria-hidden="true"
+                                                />
+                                            )}
+                                            <span>
+                                                {fillingSeo ? 'Filling SEO…' : 'Fill SEO metadata'}
+                                            </span>
+                                        </Button>
+                                    )}
                                 </div>
                             ) : null
                         }
@@ -2997,6 +3224,20 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                                 )}
                             </div>
                         </div>
+                        {aiTextReady && (
+                            <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                aria-label="Open AI Studio"
+                                aria-pressed={aiStudioOpen}
+                                data-testid="entry-ai-studio-mobile-trigger"
+                                onClick={toggleAiStudio}
+                                className="h-8 w-8 px-0"
+                            >
+                                <Sparkles className="h-3.5 w-3.5 text-ai" strokeWidth={1.75} aria-hidden="true" />
+                            </Button>
+                        )}
                         <Button
                             type="button"
                             variant="secondary"
@@ -3121,6 +3362,34 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                                     <span>Preview</span>
                                     <Kbd>⌘⇧P</Kbd>
                                 </Button>
+
+                                {aiTextReady && (
+                                    <Tooltip>
+                                        <TooltipTrigger asChild>
+                                            <button
+                                                type="button"
+                                                onClick={toggleAiStudio}
+                                                aria-label="Open AI Studio"
+                                                aria-pressed={aiStudioOpen}
+                                                data-testid="entry-ai-studio-trigger"
+                                                className={cn(
+                                                    'inline-flex h-8 items-center gap-1.5 rounded-md border px-2 text-xs font-medium transition-colors cursor-pointer',
+                                                    aiStudioOpen
+                                                        ? 'border-ai-border bg-ai-soft text-ink'
+                                                        : 'border-border bg-surface text-ink-secondary hover:border-border-strong hover:bg-subtle hover:text-ink',
+                                                )}
+                                            >
+                                                <Sparkles
+                                                    className="h-3.5 w-3.5 text-ai"
+                                                    strokeWidth={1.75}
+                                                    aria-hidden="true"
+                                                />
+                                                <Kbd>⌘J</Kbd>
+                                            </button>
+                                        </TooltipTrigger>
+                                        <TooltipContent>AI Studio (⌘J)</TooltipContent>
+                                    </Tooltip>
+                                )}
 
                                 <Tooltip>
                                     <TooltipTrigger asChild>
@@ -3316,6 +3585,45 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
             {/* Multi-User Live Presence Banner (`T5.3`, `frame:5gdd8s0umz`) */}
             {mode === 'edit' && (
                 <PresenceBanner coEditors={coEditors} isConnected={presenceConnected} />
+            )}
+
+            {/* Non-destructive notice when AI Studio writes to disk while local form has unsaved edits */}
+            {externalAiUpdateBanner && (
+                <div
+                    role="status"
+                    data-testid="ai-external-update-banner"
+                    className="flex flex-wrap items-center justify-between gap-2 border-b border-ai-border bg-ai-soft/60 px-4 py-2 text-xs text-ink"
+                >
+                    <div className="flex items-center gap-2">
+                        <Sparkles className="h-3.5 w-3.5 shrink-0 text-ai" aria-hidden="true" />
+                        <span>
+                            AI Studio updated this entry on disk while you have unsaved edits.
+                        </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                        <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            onClick={() => {
+                                dismissExternalAiUpdateBanner();
+                                reloadEntryWorkflowProps();
+                            }}
+                            className="h-7 px-2.5 text-xs"
+                        >
+                            Reload from disk
+                        </Button>
+                        <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            onClick={dismissExternalAiUpdateBanner}
+                            className="h-7 px-2 text-xs text-ink-secondary"
+                        >
+                            Keep my edits
+                        </Button>
+                    </div>
+                </div>
             )}
 
             <PreviewLinkProvider value={previewLinkContextValue}>

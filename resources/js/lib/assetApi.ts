@@ -9,6 +9,7 @@ import {
     refreshCsrfToken,
     resolveCpPrefixFromDom,
 } from '@/lib/csrf';
+import type { AudioTranscriptSegmentDto } from '@/types/ai';
 import type {
     AssetBacklink,
     AssetItemDto,
@@ -253,6 +254,8 @@ export interface UpdateAssetMetaInput {
     caption?: string;
     credit?: string;
     focalPoint?: FocalPointPercent;
+    transcript?: string;
+    transcriptSegments?: AudioTranscriptSegmentDto[];
     metaUrl?: string;
 }
 
@@ -262,6 +265,8 @@ export async function updateAssetMeta({
     caption,
     credit,
     focalPoint,
+    transcript,
+    transcriptSegments,
     metaUrl = `${resolveCpPrefixFromDom()}/assets/meta`,
 }: UpdateAssetMetaInput): Promise<{ asset: AssetItemDto; message: string }> {
     const resp = await cpFetch(metaUrl, {
@@ -274,6 +279,8 @@ export async function updateAssetMeta({
             caption,
             credit,
             focalPoint,
+            transcript,
+            transcriptSegments,
         }),
     });
     const body = (await resp.json().catch(() => ({}))) as {

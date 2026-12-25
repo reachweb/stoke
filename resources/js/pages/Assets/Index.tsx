@@ -4,12 +4,15 @@ import {
     AlertCircle,
     AlertTriangle,
     ArrowUpRight,
+    Check,
     CheckCircle2,
     ChevronRight,
     Copy,
     Crosshair,
     Download,
+    FileAudio,
     FileText,
+    Film,
     Folder,
     FolderOpen,
     FolderPlus,
@@ -20,12 +23,16 @@ import {
     Loader2,
     RefreshCw,
     Search,
+    Sparkles,
     Trash2,
     Upload,
     X,
 } from 'lucide-react';
 import { toast } from 'sonner';
+import { AudioTranscriptInspector } from '@/components/media/AudioTranscriptInspector';
 import { FocalPointEditor } from '@/components/media/FocalPointEditor';
+import { GenerateAltTextDialog } from '@/components/media/GenerateAltTextDialog';
+import { GenerateImageSlideout } from '@/components/media/GenerateImageSlideout';
 import { StudioLayout } from '@/layouts/StudioLayout';
 import { SlideoutStackHost } from '@/components/studio/SlideoutDrawer';
 import {
@@ -54,19 +61,22 @@ import {
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { NativeSelect } from '@/components/ui/NativeSelect';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import {
     createAssetFolder,
     deleteAssetByPath,
     updateAssetMeta,
     uploadAssetFile,
 } from '@/lib/assetApi';
+import { buildJsonHeaders, cpFetch } from '@/lib/csrf';
 import {
     focalToObjectPosition,
     formatAssetBytes,
     formatFocalLabel,
 } from '@/lib/focalPoint';
 import { cn } from '@/lib/utils';
-import type { SharedPageProps } from '@/types/inertia';
+import type { SharedPageProps, SharedSite } from '@/types/inertia';
 import type {
     AssetBacklink,
     AssetFolderNode,
@@ -96,6 +106,20 @@ function extensionForAsset(asset: AssetItemDto): string {
     }
     return asset.category.toUpperCase();
 }
+
+function truncateMiddleFilename(filename: string, maxLen = 22): string {
+    if (filename.length <= maxLen) return filename;
+    const dot = filename.lastIndexOf('.');
+    const ext = dot > 0 && filename.length - dot <= 8 ? filename.slice(dot) : '';
+    const keepEnd = Math.max(ext.length + 3, 7);
+    const keepStart = Math.max(5, maxLen - keepEnd - 1);
+    return `${filename.slice(0, keepStart)}…${filename.slice(filename.length - keepEnd)}`;
+}
+
+const EMPTY_SITES: SharedSite[] = [];
+const AUDIO_TILE_WAVEFORM_HEIGHTS = [
+    18, 36, 26, 54, 72, 42, 66, 86, 52, 34, 62, 78, 48, 30, 56, 40, 24, 38, 22,
+];
 
 function AssetsIndexContent() {
     const props = usePage<AssetsPageProps>().props;
@@ -142,6 +166,27 @@ function AssetsIndexContent() {
     const [inspectorCaption, setInspectorCaption] = React.useState('');
     const [inspectorCredit, setInspectorCredit] = React.useState('');
     const [savingMeta, setSavingMeta] = React.useState(false);
+    const [generatingInlineAlt, setGeneratingInlineAlt] = React.useState(false);
+    const activeAssetPathRef = React.useRef<string | null>(null);
+    const inlineAltAbortRef = React.useRef<AbortController | null>(null);
+    const mountedRef = React.useRef(true);
+
+    React.useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+            mountedRef.current = false;
+            inlineAltAbortRef.current?.abort();
+        };
+    }, []);
+
+    // Bulk alt-text dialog (`frame:dcogwqss4l`)
+    const [altTextDialogOpen, setAltTextDialogOpen] = React.useState(false);
+
+    // AI feature flags from sanitized `props.ai`
+    const aiEnabled = Boolean(props.ai?.enabled);
+    const aiAltTextReady = aiEnabled && Boolean(props.ai?.capabilities?.altText);
+    const aiImagesReady = aiEnabled && Boolean(props.ai?.capabilities?.images);
+    const aiTranscriptionReady = aiEnabled && Boolean(props.ai?.capabilities?.transcription);
 
     // New folder dialog (`480px`, no blur)
     const [folderDialogOpen, setFolderDialogOpen] = React.useState(false);
@@ -184,6 +229,13 @@ function AssetsIndexContent() {
     );
 
     React.useEffect(() => {
+        const nextPath = selectedAsset?.path ?? null;
+        if (activeAssetPathRef.current !== nextPath) {
+            activeAssetPathRef.current = nextPath;
+            inlineAltAbortRef.current?.abort();
+            inlineAltAbortRef.current = null;
+            setGeneratingInlineAlt(false);
+        }
         setInspectorAlt(selectedAsset?.alt ?? '');
         setInspectorCaption(selectedAsset?.caption ?? '');
         setInspectorCredit(selectedAsset?.credit ?? '');
@@ -379,6 +431,105 @@ function AssetsIndexContent() {
         }
     };
 
+    const handleGenerateInlineAlt = async () => {
+        if (!selectedAsset || !selectedAsset.isRaster || !aiAltTextReady || generatingInlineAlt) {
+            return;
+        }
+        const requestPath = selectedAsset.path;
+        inlineAltAbortRef.current?.abort();
+        const controller = new AbortController();
+        inlineAltAbortRef.current = controller;
+        setGeneratingInlineAlt(true);
+        try {
+            const resp = await cpFetch(
+                `${cpPrefix}/api/ai/assets/alt-text`,
+                {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: buildJsonHeaders(),
+                    signal: controller.signal,
+                    body: JSON.stringify({
+                        path: requestPath,
+                        apply: false,
+                    }),
+                },
+                { cpPrefix },
+            );
+            if (!mountedRef.current || activeAssetPathRef.current !== requestPath) return;
+
+            const body = (await resp.json().catch(() => ({}))) as {
+                ok?: boolean;
+                alt?: string;
+                caption?: string | null;
+                message?: string;
+            };
+            if (!resp.ok || !body.ok || !body.alt) {
+                toast.error(body.message || `Could not generate alt text (${resp.status}).`);
+                return;
+            }
+            setInspectorAlt(body.alt);
+            if (body.caption) {
+                const nextCaption = body.caption;
+                setInspectorCaption((prev) => (prev.trim() ? prev : nextCaption));
+            }
+            toast.success('Drafted alt text. Save metadata to apply.');
+        } catch (err) {
+            if (err instanceof DOMException && err.name === 'AbortError') return;
+            if (mountedRef.current && activeAssetPathRef.current === requestPath) {
+                toast.error('Network error while generating alt text.');
+            }
+        } finally {
+            if (inlineAltAbortRef.current === controller) {
+                inlineAltAbortRef.current = null;
+                if (mountedRef.current && activeAssetPathRef.current === requestPath) {
+                    setGeneratingInlineAlt(false);
+                }
+            }
+        }
+    };
+
+    const openGenerateImageSlideout = React.useCallback(() => {
+        if (!aiImagesReady || !props.permissions.canUpload) return;
+        openCustomSlideout({
+            id: 'generate-image-slideout',
+            title: 'Generate image',
+            widthClass: 'max-w-[480px]',
+            hideDefaultHeader: true,
+            renderContent: ({ close }) => (
+                <GenerateImageSlideout
+                    cpPrefix={cpPrefix}
+                    defaultFolder={props.filters.folder || 'generated'}
+                    folders={folders}
+                    canEditMeta={props.permissions.canEdit}
+                    canDelete={props.permissions.canDelete}
+                    onGeneratedSaved={(generatedPath) => {
+                        setSelectedPath(generatedPath);
+                        const slashIdx = generatedPath.lastIndexOf('/');
+                        const targetFolder = slashIdx > 0 ? generatedPath.slice(0, slashIdx) : '';
+                        const params: Record<string, string> = { select: generatedPath };
+                        if (targetFolder) params.folder = targetFolder;
+                        router.get(assetsUrl, params, {
+                            preserveState: true,
+                            replace: true,
+                            only: ['assets', 'folders', 'summary', 'filters'],
+                        });
+                    }}
+                    onClose={close}
+                />
+            ),
+        });
+    }, [
+        aiImagesReady,
+        assetsUrl,
+        cpPrefix,
+        folders,
+        openCustomSlideout,
+        props.filters.folder,
+        props.permissions.canDelete,
+        props.permissions.canEdit,
+        props.permissions.canUpload,
+    ]);
+
     const openFocalSlideout = React.useCallback(
         (asset: AssetItemDto) => {
             openCustomSlideout({
@@ -473,10 +624,10 @@ function AssetsIndexContent() {
     };
 
     const handleCopyPath = async (path: string) => {
-        try {
-            await navigator.clipboard.writeText(path);
+        const copied = await copyTextToClipboard(path);
+        if (copied) {
             toast.success('Copied asset path.');
-        } catch {
+        } else {
             toast.error('Unable to copy path to clipboard.');
         }
     };
@@ -545,37 +696,6 @@ function AssetsIndexContent() {
                                 : assetsUrl
                             : undefined,
                 }))}
-                topBarActions={
-                    <div className="flex items-center gap-2">
-                        {props.permissions.canCreateFolder && (
-                            <Button
-                                type="button"
-                                variant="outline"
-                                size="sm"
-                                onClick={() => {
-                                    setFolderError(null);
-                                    setNewFolderName('');
-                                    setFolderDialogOpen(true);
-                                }}
-                                className="h-8 gap-1.5 text-[12.5px]"
-                            >
-                                <FolderPlus className="h-3.5 w-3.5" strokeWidth={1.75} />
-                                <span>New folder</span>
-                            </Button>
-                        )}
-                        {props.permissions.canUpload && (
-                            <Button
-                                type="button"
-                                size="sm"
-                                onClick={() => fileInputRef.current?.click()}
-                                className="h-8 gap-1.5 text-[12.5px]"
-                            >
-                                <Upload className="h-3.5 w-3.5" strokeWidth={1.75} />
-                                <span>Upload</span>
-                            </Button>
-                        )}
-                    </div>
-                }
             >
                 {/* Hidden multi-file & replace inputs */}
                 <input
@@ -700,44 +820,129 @@ function AssetsIndexContent() {
                         }}
                         className="relative flex min-w-0 flex-1 flex-col bg-canvas"
                     >
-                        {/* Stage Header + Breadcrumbs */}
+                        {/* Stage Header + Breadcrumbs (`frame:dcogwqss4l`, `frame:nrjqlojx8t`) */}
                         <div className="border-b border-border bg-surface px-6 py-4">
-                            <div className="flex flex-wrap items-baseline justify-between gap-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
                                 <div className="space-y-0.5">
-                                    <div className="flex items-center gap-1.5 text-[12px] text-ink-muted">
-                                        {breadcrumbs.map((crumb, idx) => (
-                                            <React.Fragment key={crumb.path || 'root'}>
-                                                {idx > 0 && (
-                                                    <ChevronRight className="h-3 w-3 shrink-0" />
-                                                )}
-                                                <button
-                                                    type="button"
-                                                    onClick={() =>
-                                                        navigateFilters({ folder: crumb.path })
-                                                    }
-                                                    className={cn(
-                                                        'transition-colors hover:text-ink cursor-pointer',
-                                                        idx === breadcrumbs.length - 1 &&
-                                                            'font-medium text-ink',
+                                    {props.filters.folder && (
+                                        <div className="flex items-center gap-1.5 text-[12px] text-ink-muted">
+                                            {breadcrumbs.map((crumb, idx) => (
+                                                <React.Fragment key={crumb.path || 'root'}>
+                                                    {idx > 0 && (
+                                                        <ChevronRight className="h-3 w-3 shrink-0" />
                                                     )}
-                                                >
-                                                    {crumb.label}
-                                                </button>
-                                            </React.Fragment>
-                                        ))}
+                                                    <button
+                                                        type="button"
+                                                        onClick={() =>
+                                                            navigateFilters({ folder: crumb.path })
+                                                        }
+                                                        className={cn(
+                                                            'transition-colors hover:text-ink cursor-pointer',
+                                                            idx === breadcrumbs.length - 1 &&
+                                                                'font-medium text-ink',
+                                                        )}
+                                                    >
+                                                        {crumb.label}
+                                                    </button>
+                                                </React.Fragment>
+                                            ))}
+                                        </div>
+                                    )}
+                                    <div className="flex flex-wrap items-baseline gap-2.5">
+                                        <h1 className="text-[22px] font-semibold tracking-[-0.02em] text-ink">
+                                            {props.filters.folder
+                                                ? breadcrumbs[breadcrumbs.length - 1]?.label
+                                                : 'Assets'}
+                                        </h1>
+                                        <span className="text-[12.5px] tabular-nums text-ink-muted">
+                                            {summary.folderFiles}{' '}
+                                            {summary.folderFiles === 1 ? 'file' : 'files'} ·{' '}
+                                            {summary.folderSizeLabel}
+                                        </span>
                                     </div>
-                                    <h1 className="text-[22px] font-semibold tracking-[-0.02em] text-ink">
-                                        {props.filters.folder
-                                            ? breadcrumbs[breadcrumbs.length - 1]?.label
-                                            : 'Assets'}
-                                    </h1>
                                 </div>
-                                <div className="text-[12.5px] tabular-nums text-ink-muted">
-                                    {summary.folderFiles}{' '}
-                                    {summary.folderFiles === 1 ? 'file' : 'files'} ·{' '}
-                                    {summary.folderSizeLabel}
-                                </div>
+
+                                <span className="inline-flex items-center rounded-sm border border-border bg-subtle px-2 py-0.5 font-mono text-[11.5px] text-ink-secondary">
+                                    {summary.diskRootLabel}
+                                </span>
                             </div>
+
+                            {/* Action Row (`frame:dcogwqss4l`, `frame:37uxvq40fm`, `frame:nrjqlojx8t`) */}
+                            {(aiAltTextReady ||
+                                aiImagesReady ||
+                                props.permissions.canCreateFolder ||
+                                props.permissions.canUpload) && (
+                                <div className="mt-3 flex flex-wrap items-center gap-2">
+                                    {aiAltTextReady &&
+                                        props.permissions.canEdit &&
+                                        props.filters.mime !== 'audio' && (
+                                            <Button
+                                                type="button"
+                                                variant="outline"
+                                                size="sm"
+                                                data-testid="assets-generate-alt-btn"
+                                                onClick={() => setAltTextDialogOpen(true)}
+                                                className="h-8 gap-1.5 text-[12.5px]"
+                                            >
+                                                <Sparkles
+                                                    className="h-3.5 w-3.5 text-ai"
+                                                    strokeWidth={1.75}
+                                                    aria-hidden="true"
+                                                />
+                                                <span>
+                                                    Generate alt text
+                                                    {summary.missingAltCount > 0
+                                                        ? ` (${summary.missingAltCount})`
+                                                        : ''}
+                                                </span>
+                                            </Button>
+                                        )}
+                                    {props.permissions.canCreateFolder && (
+                                        <Button
+                                            type="button"
+                                            variant="outline"
+                                            size="sm"
+                                            onClick={() => {
+                                                setFolderError(null);
+                                                setNewFolderName('');
+                                                setFolderDialogOpen(true);
+                                            }}
+                                            className="h-8 gap-1.5 text-[12.5px]"
+                                        >
+                                            <FolderPlus className="h-3.5 w-3.5" strokeWidth={1.75} />
+                                            <span>New folder</span>
+                                        </Button>
+                                    )}
+                                    {aiImagesReady && props.permissions.canUpload && (
+                                        <Button
+                                            type="button"
+                                            variant="outline"
+                                            size="sm"
+                                            data-testid="assets-generate-image-btn"
+                                            onClick={openGenerateImageSlideout}
+                                            className="h-8 gap-1.5 text-[12.5px]"
+                                        >
+                                            <Sparkles
+                                                className="h-3.5 w-3.5 text-ai"
+                                                strokeWidth={1.75}
+                                                aria-hidden="true"
+                                            />
+                                            <span>Generate image</span>
+                                        </Button>
+                                    )}
+                                    {props.permissions.canUpload && (
+                                        <Button
+                                            type="button"
+                                            size="sm"
+                                            onClick={() => fileInputRef.current?.click()}
+                                            className="h-8 gap-1.5 text-[12.5px]"
+                                        >
+                                            <Upload className="h-3.5 w-3.5" strokeWidth={1.75} />
+                                            <span>Upload</span>
+                                        </Button>
+                                    )}
+                                </div>
+                            )}
 
                             {/* Filter & View Toolbar */}
                             <div className="mt-3.5 flex flex-wrap items-center gap-2">
@@ -760,6 +965,8 @@ function AssetsIndexContent() {
                                         { key: 'all', label: 'All' },
                                         { key: 'images', label: 'Images' },
                                         { key: 'documents', label: 'Documents' },
+                                        { key: 'video', label: 'Video' },
+                                        { key: 'audio', label: 'Audio' },
                                         ...(svgAllowed ? [{ key: 'svg', label: 'SVG' }] : []),
                                     ].map((pill) => {
                                         const active = props.filters.mime === pill.key;
@@ -772,7 +979,7 @@ function AssetsIndexContent() {
                                                 className={cn(
                                                     'h-8 rounded-sm border px-2.5 text-[12px] font-medium transition-colors cursor-pointer',
                                                     active
-                                                        ? 'border-border-accent-soft bg-accent-soft text-ink font-medium'
+                                                        ? 'border-signal-strong bg-row-selected text-ink font-medium'
                                                         : 'border-border bg-surface text-ink-secondary hover:bg-subtle hover:text-ink',
                                                 )}
                                             >
@@ -781,47 +988,52 @@ function AssetsIndexContent() {
                                         );
                                     })}
 
-                                    <button
-                                        type="button"
-                                        onClick={() =>
-                                            navigateFilters({
-                                                mime:
-                                                    props.filters.mime === 'missing_alt'
-                                                        ? 'all'
-                                                        : 'missing_alt',
-                                            })
-                                        }
-                                        aria-pressed={props.filters.mime === 'missing_alt'}
-                                        className={cn(
-                                            'inline-flex h-8 items-center gap-1.5 rounded-sm border px-2.5 text-[12px] font-medium transition-colors cursor-pointer',
-                                            props.filters.mime === 'missing_alt'
-                                                ? 'border-warning-border bg-warning-soft text-draft'
-                                                : 'border-border bg-surface text-ink-secondary hover:bg-subtle hover:text-ink',
-                                        )}
-                                    >
-                                        <span
-                                            className="h-1.5 w-1.5 rounded-full bg-draft"
-                                            aria-hidden="true"
-                                        />
-                                        <span>Missing alt text</span>
-                                        <span className="tabular-nums text-[11px] opacity-80">
-                                            {summary.missingAltCount}
-                                        </span>
-                                    </button>
+                                    {props.filters.mime !== 'audio' && (
+                                        <button
+                                            type="button"
+                                            onClick={() =>
+                                                navigateFilters({
+                                                    mime:
+                                                        props.filters.mime === 'missing_alt'
+                                                            ? 'all'
+                                                            : 'missing_alt',
+                                                })
+                                            }
+                                            aria-pressed={props.filters.mime === 'missing_alt'}
+                                            className={cn(
+                                                'inline-flex h-8 items-center gap-1.5 rounded-sm border px-2.5 text-[12px] font-medium transition-colors cursor-pointer',
+                                                props.filters.mime === 'missing_alt'
+                                                    ? 'border-warning-border bg-warning-soft text-draft'
+                                                    : 'border-border bg-surface text-ink-secondary hover:bg-subtle hover:text-ink',
+                                            )}
+                                        >
+                                            <span
+                                                className="h-1.5 w-1.5 rounded-full bg-draft"
+                                                aria-hidden="true"
+                                            />
+                                            <span>Missing alt text</span>
+                                            <span className="tabular-nums text-[11px] opacity-80">
+                                                {summary.missingAltCount}
+                                            </span>
+                                        </button>
+                                    )}
                                 </div>
 
                                 <div className="ml-auto flex items-center gap-2">
-                                    <select
+                                    <NativeSelect
                                         aria-label="Sort assets"
                                         value={props.filters.sort}
-                                        onChange={(e) => navigateFilters({ sort: e.target.value })}
-                                        className="h-8 rounded-sm border border-border bg-surface px-2.5 text-[12px] text-ink focus:border-border-focus focus:outline-none"
+                                        onChange={(e) =>
+                                            navigateFilters({ sort: e.target.value })
+                                        }
+                                        className="h-8 rounded-sm pl-2.5 pr-7 text-[12px] font-normal cursor-pointer"
+                                        iconClassName="right-2 h-3.5 w-3.5"
                                     >
                                         <option value="newest">Newest first</option>
                                         <option value="oldest">Oldest first</option>
                                         <option value="name">Name A–Z</option>
                                         <option value="size">Largest first</option>
-                                    </select>
+                                    </NativeSelect>
 
                                     <div className="inline-flex rounded-sm border border-border bg-subtle/60 p-0.5">
                                         <button
@@ -944,6 +1156,43 @@ function AssetsIndexContent() {
                                                                     : 'h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.02]'
                                                             }
                                                         />
+                                                    ) : asset.category === 'audio' ? (
+                                                        <div className="flex h-full w-full flex-col items-center justify-center gap-2 px-6 text-ink-muted">
+                                                            <div
+                                                                aria-hidden="true"
+                                                                className="flex h-10 w-full max-w-[140px] items-center justify-center gap-[3px]"
+                                                            >
+                                                                {AUDIO_TILE_WAVEFORM_HEIGHTS.map(
+                                                                    (h, idx) => (
+                                                                        <span
+                                                                            key={idx}
+                                                                            style={{
+                                                                                height: `${h}%`,
+                                                                            }}
+                                                                            className={cn(
+                                                                                'w-[3px] rounded-full',
+                                                                                isSelected
+                                                                                    ? 'bg-ink-secondary'
+                                                                                    : 'bg-border-strong',
+                                                                            )}
+                                                                        />
+                                                                    ),
+                                                                )}
+                                                            </div>
+                                                            <span className="font-mono text-[10.5px] uppercase tracking-wider text-ink-muted">
+                                                                {extensionForAsset(asset)}
+                                                            </span>
+                                                        </div>
+                                                    ) : asset.category === 'video' ? (
+                                                        <div className="flex h-full w-full flex-col items-center justify-center gap-1.5 text-ink-muted">
+                                                            <Film
+                                                                className="h-7 w-7"
+                                                                strokeWidth={1.5}
+                                                            />
+                                                            <span className="font-mono text-[10.5px] uppercase">
+                                                                {extensionForAsset(asset)}
+                                                            </span>
+                                                        </div>
                                                     ) : (
                                                         <div className="flex h-full w-full flex-col items-center justify-center gap-1.5 text-ink-muted">
                                                             <FileText
@@ -956,8 +1205,25 @@ function AssetsIndexContent() {
                                                         </div>
                                                     )}
 
+                                                    {isSelected && (
+                                                        <span
+                                                            aria-hidden="true"
+                                                            className="absolute left-2 top-2 grid h-4 w-4 place-items-center rounded-[3px] bg-signal text-on-signal shadow-xs"
+                                                        >
+                                                            <Check
+                                                                className="h-3 w-3"
+                                                                strokeWidth={2.5}
+                                                            />
+                                                        </span>
+                                                    )}
+
                                                     {asset.missingAlt && (
-                                                        <span className="absolute left-2 top-2 inline-flex items-center gap-1 rounded-xs border border-warning-border bg-surface/95 px-1.5 py-0.5 text-[10.5px] font-medium text-draft shadow-xs">
+                                                        <span
+                                                            className={cn(
+                                                                'absolute top-2 inline-flex items-center gap-1 rounded-xs border border-warning-border bg-surface/95 px-1.5 py-0.5 text-[10.5px] font-medium text-draft shadow-xs',
+                                                                isSelected ? 'left-7' : 'left-2',
+                                                            )}
+                                                        >
                                                             No alt text
                                                         </span>
                                                     )}
@@ -970,8 +1236,11 @@ function AssetsIndexContent() {
                                                 </div>
 
                                                 <div className="space-y-1 px-3 py-2.5">
-                                                    <div className="truncate text-[13px] font-medium text-ink">
-                                                        {asset.filename}
+                                                    <div
+                                                        className="truncate text-[13px] font-medium text-ink"
+                                                        title={asset.filename}
+                                                    >
+                                                        {truncateMiddleFilename(asset.filename)}
                                                     </div>
                                                     <div className="flex items-center justify-between gap-2 text-[11.5px] tabular-nums text-ink-muted">
                                                         <span className="truncate">
@@ -1012,14 +1281,22 @@ function AssetsIndexContent() {
                                                     <tr
                                                         key={asset.path}
                                                         data-asset-row={asset.path}
+                                                        tabIndex={0}
+                                                        aria-selected={isSelected}
                                                         onClick={() => setSelectedPath(asset.path)}
+                                                        onKeyDown={(e) => {
+                                                            if (e.key === 'Enter' || e.key === ' ') {
+                                                                e.preventDefault();
+                                                                setSelectedPath(asset.path);
+                                                            }
+                                                        }}
                                                         onDoubleClick={() => {
                                                             if (asset.isImage) {
                                                                 openFocalSlideout(asset);
                                                             }
                                                         }}
                                                         className={cn(
-                                                            'cursor-pointer transition-colors',
+                                                            'cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-border-focus',
                                                             isSelected
                                                                 ? 'bg-row-selected [&>td:first-child]:shadow-[inset_3px_0_0_0_var(--signal)]'
                                                                 : 'hover:bg-subtle/60',
@@ -1041,6 +1318,14 @@ function AssetsIndexContent() {
                                                                                     : 'h-full w-full object-cover'
                                                                             }
                                                                         />
+                                                                    ) : asset.category === 'audio' ? (
+                                                                        <div className="grid h-full w-full place-items-center text-ink-muted">
+                                                                            <FileAudio className="h-4 w-4" />
+                                                                        </div>
+                                                                    ) : asset.category === 'video' ? (
+                                                                        <div className="grid h-full w-full place-items-center text-ink-muted">
+                                                                            <Film className="h-4 w-4" />
+                                                                        </div>
                                                                     ) : (
                                                                         <div className="grid h-full w-full place-items-center text-ink-muted">
                                                                             <FileText className="h-4 w-4" />
@@ -1139,172 +1424,252 @@ function AssetsIndexContent() {
 
                         {selectedAsset ? (
                             <div className="flex flex-1 flex-col gap-4 overflow-y-auto p-4">
-                                {/* Preview box with focal-point marker */}
-                                <div className="group relative aspect-[16/10] w-full overflow-hidden rounded-md border border-border bg-subtle">
-                                    {selectedAsset.isImage ? (
-                                        <>
-                                            <img
-                                                src={
-                                                    selectedAsset.previewUrl ??
-                                                    selectedAsset.thumbUrl ??
-                                                    selectedAsset.url
-                                                }
-                                                alt={selectedAsset.alt || selectedAsset.filename}
-                                                style={{
-                                                    objectPosition: focalToObjectPosition(
-                                                        selectedAsset.focalPoint,
-                                                    ),
-                                                }}
-                                                className={
-                                                    selectedAsset.isSvg
-                                                        ? 'h-full w-full object-contain p-5'
-                                                        : 'h-full w-full object-cover'
-                                                }
-                                            />
-                                            <button
-                                                type="button"
-                                                onClick={() => openFocalSlideout(selectedAsset)}
-                                                aria-label={`Open focal point editor for ${selectedAsset.filename}`}
-                                                className="absolute inset-0 flex items-end justify-end bg-ink/0 p-2 opacity-0 transition-all group-hover:bg-ink/15 group-hover:opacity-100 cursor-pointer"
-                                            >
-                                                <span className="inline-flex items-center gap-1 rounded-sm bg-surface/95 px-2 py-1 text-[11px] font-medium text-ink shadow-xs">
-                                                    <Crosshair className="h-3 w-3 text-signal-strong" />
-                                                    <span>
-                                                        Focal {formatFocalLabel(selectedAsset.focalPoint)}
+                                {selectedAsset.category === 'audio' ? (
+                                    <AudioTranscriptInspector
+                                        asset={selectedAsset}
+                                        cpPrefix={cpPrefix}
+                                        canEdit={props.permissions.canEdit}
+                                        aiTranscriptionEnabled={aiTranscriptionReady}
+                                        onAssetUpdated={(updated) => {
+                                            updateAssetInList(updated);
+                                            router.reload({ only: ['assets', 'summary'] });
+                                        }}
+                                    />
+                                ) : (
+                                    <>
+                                        {/* Preview box with focal-point marker */}
+                                        <div className="group relative aspect-[16/10] w-full overflow-hidden rounded-md border border-border bg-subtle">
+                                            {selectedAsset.isImage ? (
+                                                <>
+                                                    <img
+                                                        src={
+                                                            selectedAsset.previewUrl ??
+                                                            selectedAsset.thumbUrl ??
+                                                            selectedAsset.url
+                                                        }
+                                                        alt={
+                                                            selectedAsset.alt ||
+                                                            selectedAsset.filename
+                                                        }
+                                                        style={{
+                                                            objectPosition: focalToObjectPosition(
+                                                                selectedAsset.focalPoint,
+                                                            ),
+                                                        }}
+                                                        className={
+                                                            selectedAsset.isSvg
+                                                                ? 'h-full w-full object-contain p-5'
+                                                                : 'h-full w-full object-cover'
+                                                        }
+                                                    />
+                                                    <button
+                                                        type="button"
+                                                        onClick={() =>
+                                                            openFocalSlideout(selectedAsset)
+                                                        }
+                                                        aria-label={`Open focal point editor for ${selectedAsset.filename}`}
+                                                        className="absolute inset-0 flex items-end justify-end bg-ink/0 p-2 opacity-0 transition-all group-hover:bg-ink/15 group-hover:opacity-100 cursor-pointer"
+                                                    >
+                                                        <span className="inline-flex items-center gap-1 rounded-sm bg-surface/95 px-2 py-1 text-[11px] font-medium text-ink shadow-xs">
+                                                            <Crosshair className="h-3 w-3 text-signal-strong" />
+                                                            <span>
+                                                                Focal{' '}
+                                                                {formatFocalLabel(
+                                                                    selectedAsset.focalPoint,
+                                                                )}
+                                                            </span>
+                                                        </span>
+                                                    </button>
+                                                </>
+                                            ) : (
+                                                <div className="flex h-full w-full flex-col items-center justify-center gap-1.5 text-ink-muted">
+                                                    <FileText
+                                                        className="h-8 w-8"
+                                                        strokeWidth={1.5}
+                                                    />
+                                                    <span className="font-mono text-[11px] uppercase">
+                                                        {extensionForAsset(selectedAsset)}
                                                     </span>
-                                                </span>
-                                            </button>
-                                        </>
-                                    ) : (
-                                        <div className="flex h-full w-full flex-col items-center justify-center gap-1.5 text-ink-muted">
-                                            <FileText className="h-8 w-8" strokeWidth={1.5} />
-                                            <span className="font-mono text-[11px] uppercase">
-                                                {extensionForAsset(selectedAsset)}
-                                            </span>
+                                                </div>
+                                            )}
                                         </div>
-                                    )}
-                                </div>
 
-                                {/* Filename + Path */}
-                                <div className="space-y-1">
-                                    <div className="break-all text-[14px] font-semibold text-ink">
-                                        {selectedAsset.filename}
-                                    </div>
-                                    <div className="flex items-center gap-1.5">
-                                        <code className="flex-1 truncate rounded-xs bg-subtle px-1.5 py-0.5 font-mono text-[11px] text-ink-secondary">
-                                            {selectedAsset.path}
-                                        </code>
-                                        <button
-                                            type="button"
-                                            onClick={() => void handleCopyPath(selectedAsset.path)}
-                                            aria-label="Copy asset path"
-                                            className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-xs text-ink-muted hover:bg-subtle hover:text-ink cursor-pointer"
-                                        >
-                                            <Copy className="h-3 w-3" strokeWidth={1.75} />
-                                        </button>
-                                    </div>
-                                </div>
+                                        {/* Filename + Path */}
+                                        <div className="space-y-1">
+                                            <div className="break-all text-[14px] font-semibold text-ink">
+                                                {selectedAsset.filename}
+                                            </div>
+                                            <div className="flex items-center gap-1.5">
+                                                <code className="flex-1 truncate rounded-xs bg-subtle px-1.5 py-0.5 font-mono text-[11px] text-ink-secondary">
+                                                    {selectedAsset.path}
+                                                </code>
+                                                <button
+                                                    type="button"
+                                                    onClick={() =>
+                                                        void handleCopyPath(selectedAsset.path)
+                                                    }
+                                                    aria-label="Copy asset path"
+                                                    className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-xs text-ink-muted hover:bg-subtle hover:text-ink cursor-pointer"
+                                                >
+                                                    <Copy
+                                                        className="h-3 w-3"
+                                                        strokeWidth={1.75}
+                                                    />
+                                                </button>
+                                            </div>
+                                        </div>
 
-                                {/* Technical specs */}
-                                <dl className="grid grid-cols-2 gap-x-3 gap-y-2 rounded-md border border-border bg-subtle/40 p-3 text-[12px]">
-                                    <div>
-                                        <dt className="text-[11px] text-ink-muted">Dimensions</dt>
-                                        <dd className="font-mono text-[12px] text-ink tabular-nums">
-                                            {selectedAsset.dimensions ?? '—'}
-                                        </dd>
-                                    </div>
-                                    <div>
-                                        <dt className="text-[11px] text-ink-muted">File size</dt>
-                                        <dd className="font-mono text-[12px] text-ink tabular-nums">
-                                            {selectedAsset.sizeLabel}
-                                        </dd>
-                                    </div>
-                                    <div>
-                                        <dt className="text-[11px] text-ink-muted">MIME type</dt>
-                                        <dd className="truncate font-mono text-[11.5px] text-ink">
-                                            {selectedAsset.mimeType}
-                                        </dd>
-                                    </div>
-                                    <div>
-                                        <dt className="text-[11px] text-ink-muted">Focal point</dt>
-                                        <dd className="font-mono text-[12px] text-ink tabular-nums">
-                                            {selectedAsset.isImage
-                                                ? formatFocalLabel(selectedAsset.focalPoint)
-                                                : '—'}
-                                        </dd>
-                                    </div>
-                                </dl>
+                                        {/* Technical specs */}
+                                        <dl className="grid grid-cols-2 gap-x-3 gap-y-2 rounded-md border border-border bg-subtle/40 p-3 text-[12px]">
+                                            <div>
+                                                <dt className="text-[11px] text-ink-muted">
+                                                    Dimensions
+                                                </dt>
+                                                <dd className="font-mono text-[12px] text-ink tabular-nums">
+                                                    {selectedAsset.dimensions ?? '—'}
+                                                </dd>
+                                            </div>
+                                            <div>
+                                                <dt className="text-[11px] text-ink-muted">
+                                                    File size
+                                                </dt>
+                                                <dd className="font-mono text-[12px] text-ink tabular-nums">
+                                                    {selectedAsset.sizeLabel}
+                                                </dd>
+                                            </div>
+                                            <div>
+                                                <dt className="text-[11px] text-ink-muted">
+                                                    MIME type
+                                                </dt>
+                                                <dd className="truncate font-mono text-[11.5px] text-ink">
+                                                    {selectedAsset.mimeType}
+                                                </dd>
+                                            </div>
+                                            <div>
+                                                <dt className="text-[11px] text-ink-muted">
+                                                    Focal point
+                                                </dt>
+                                                <dd className="font-mono text-[12px] text-ink tabular-nums">
+                                                    {selectedAsset.isImage
+                                                        ? formatFocalLabel(selectedAsset.focalPoint)
+                                                        : '—'}
+                                                </dd>
+                                            </div>
+                                        </dl>
 
-                                {/* Inline Metadata Form */}
-                                <form onSubmit={handleSaveInspectorMeta} className="space-y-3">
-                                    <div className="space-y-1.5">
-                                        <Label
-                                            htmlFor="inspector-alt"
-                                            className="text-[12px] font-medium text-ink"
-                                        >
-                                            Alt text
-                                        </Label>
-                                        <Input
-                                            id="inspector-alt"
-                                            value={inspectorAlt}
-                                            onChange={(e) => setInspectorAlt(e.target.value)}
-                                            disabled={!props.permissions.canEdit}
-                                            placeholder="Describe this asset for screen readers…"
-                                            className="h-8 text-[12.5px]"
-                                        />
-                                        {selectedAsset.isImage && !inspectorAlt.trim() && (
-                                            <p className="flex items-center gap-1 text-[11px] text-draft">
-                                                <AlertTriangle className="h-3 w-3 shrink-0" />
-                                                <span>Recommended for accessibility &amp; SEO</span>
-                                            </p>
-                                        )}
-                                    </div>
+                                        {/* Inline Metadata Form */}
+                                        <form onSubmit={handleSaveInspectorMeta} className="space-y-3">
+                                            <div className="space-y-1.5">
+                                                <div className="flex items-center justify-between gap-2">
+                                                    <Label
+                                                        htmlFor="inspector-alt"
+                                                        className="text-[12px] font-medium text-ink"
+                                                    >
+                                                        Alt text
+                                                    </Label>
+                                                    {selectedAsset.isRaster &&
+                                                        aiAltTextReady &&
+                                                        props.permissions.canEdit && (
+                                                            <button
+                                                                type="button"
+                                                                disabled={generatingInlineAlt}
+                                                                data-testid="inspector-generate-alt-btn"
+                                                                onClick={() =>
+                                                                    void handleGenerateInlineAlt()
+                                                                }
+                                                                className="inline-flex items-center gap-1 rounded-xs px-1.5 py-0.5 text-[11px] font-medium text-ink-secondary transition-colors hover:bg-subtle hover:text-ink disabled:opacity-50 cursor-pointer"
+                                                            >
+                                                                {generatingInlineAlt ? (
+                                                                    <Loader2
+                                                                        className="h-3 w-3 animate-spin text-ai"
+                                                                        aria-hidden="true"
+                                                                    />
+                                                                ) : (
+                                                                    <Sparkles
+                                                                        className="h-3 w-3 text-ai"
+                                                                        strokeWidth={1.75}
+                                                                        aria-hidden="true"
+                                                                    />
+                                                                )}
+                                                                <span>
+                                                                    {generatingInlineAlt
+                                                                        ? 'Drafting…'
+                                                                        : 'Generate'}
+                                                                </span>
+                                                            </button>
+                                                        )}
+                                                </div>
+                                                <Input
+                                                    id="inspector-alt"
+                                                    value={inspectorAlt}
+                                                    onChange={(e) =>
+                                                        setInspectorAlt(e.target.value)
+                                                    }
+                                                    disabled={!props.permissions.canEdit}
+                                                    placeholder="Describe this asset for screen readers…"
+                                                    className="h-8 text-[12.5px]"
+                                                />
+                                                {selectedAsset.isImage && !inspectorAlt.trim() && (
+                                                    <p className="flex items-center gap-1 text-[11px] text-draft">
+                                                        <AlertTriangle className="h-3 w-3 shrink-0" />
+                                                        <span>
+                                                            Recommended for accessibility &amp; SEO
+                                                        </span>
+                                                    </p>
+                                                )}
+                                            </div>
 
-                                    <div className="space-y-1.5">
-                                        <Label
-                                            htmlFor="inspector-caption"
-                                            className="text-[12px] font-medium text-ink"
-                                        >
-                                            Caption
-                                        </Label>
-                                        <Input
-                                            id="inspector-caption"
-                                            value={inspectorCaption}
-                                            onChange={(e) => setInspectorCaption(e.target.value)}
-                                            disabled={!props.permissions.canEdit}
-                                            placeholder="Optional figure caption…"
-                                            className="h-8 text-[12.5px]"
-                                        />
-                                    </div>
+                                            <div className="space-y-1.5">
+                                                <Label
+                                                    htmlFor="inspector-caption"
+                                                    className="text-[12px] font-medium text-ink"
+                                                >
+                                                    Caption
+                                                </Label>
+                                                <Input
+                                                    id="inspector-caption"
+                                                    value={inspectorCaption}
+                                                    onChange={(e) =>
+                                                        setInspectorCaption(e.target.value)
+                                                    }
+                                                    disabled={!props.permissions.canEdit}
+                                                    placeholder="Optional figure caption…"
+                                                    className="h-8 text-[12.5px]"
+                                                />
+                                            </div>
 
-                                    <div className="space-y-1.5">
-                                        <Label
-                                            htmlFor="inspector-credit"
-                                            className="text-[12px] font-medium text-ink"
-                                        >
-                                            Credit
-                                        </Label>
-                                        <Input
-                                            id="inspector-credit"
-                                            value={inspectorCredit}
-                                            onChange={(e) => setInspectorCredit(e.target.value)}
-                                            disabled={!props.permissions.canEdit}
-                                            placeholder="Photographer or source…"
-                                            className="h-8 text-[12.5px]"
-                                        />
-                                    </div>
+                                            <div className="space-y-1.5">
+                                                <Label
+                                                    htmlFor="inspector-credit"
+                                                    className="text-[12px] font-medium text-ink"
+                                                >
+                                                    Credit
+                                                </Label>
+                                                <Input
+                                                    id="inspector-credit"
+                                                    value={inspectorCredit}
+                                                    onChange={(e) =>
+                                                        setInspectorCredit(e.target.value)
+                                                    }
+                                                    disabled={!props.permissions.canEdit}
+                                                    placeholder="Photographer or source…"
+                                                    className="h-8 text-[12.5px]"
+                                                />
+                                            </div>
 
-                                    {props.permissions.canEdit && inspectorDirty && (
-                                        <Button
-                                            type="submit"
-                                            size="sm"
-                                            disabled={savingMeta}
-                                            className="w-full"
-                                        >
-                                            {savingMeta ? 'Saving…' : 'Save metadata'}
-                                        </Button>
-                                    )}
-                                </form>
+                                            {props.permissions.canEdit && inspectorDirty && (
+                                                <Button
+                                                    type="submit"
+                                                    size="sm"
+                                                    disabled={savingMeta}
+                                                    className="w-full"
+                                                >
+                                                    {savingMeta ? 'Saving…' : 'Save metadata'}
+                                                </Button>
+                                            )}
+                                        </form>
+                                    </>
+                                )}
 
                                 {/* Used in Backlinks */}
                                 <div className="space-y-2 border-t border-border pt-3">
@@ -1603,6 +1968,20 @@ function AssetsIndexContent() {
                     </AlertDialogContent>
                 </AlertDialog>
             </StudioLayout>
+
+            <GenerateAltTextDialog
+                open={altTextDialogOpen}
+                onOpenChange={setAltTextDialogOpen}
+                cpPrefix={cpPrefix}
+                folder={props.filters.folder ?? ''}
+                missingAltCount={summary.missingAltCount}
+                selectedAsset={selectedAsset}
+                sites={props.sites ?? EMPTY_SITES}
+                modelTier={props.ai?.modelTier ?? 'cheapest'}
+                onStaged={() => {
+                    router.reload({ only: ['assets', 'summary', 'aiPendingCount'] });
+                }}
+            />
 
             <SlideoutStackHost />
         </>

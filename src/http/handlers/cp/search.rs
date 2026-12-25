@@ -274,9 +274,8 @@ async fn execute_cp_entry_search(
         if !semantic.is_enabled() {
             return None;
         }
-        if let Err(err) =
-            check_ai_user_rate_limit(user.id, "search", state.config.ai.rate_limit_rpm).await
-        {
+        let live_rpm = state.content_store.config().ai.rate_limit_rpm;
+        if let Err(err) = check_ai_user_rate_limit(user.id, "search", live_rpm).await {
             tracing::debug!(
                 target: "stoke::search::cp",
                 user_id = user.id,

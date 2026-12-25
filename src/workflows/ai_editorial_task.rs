@@ -629,12 +629,13 @@ async fn load_live_editor_session(
     })?;
     let roles = try_load_user_roles(&user).await?;
 
+    let live_config = state.content_store.config();
     Ok(EditorSession {
         user_id: user.id,
         is_super_admin: user.is_super_admin,
         roles,
         active_site: active_site.to_owned(),
-        draft_only_policy: state.config.ai.draft_only_policy,
+        draft_only_policy: live_config.ai.draft_only_policy,
     })
 }
 
@@ -652,9 +653,10 @@ async fn build_live_editorial_agent(
 
     let app_cfg = laravel::config();
     let ai_cfg = app_cfg.section::<Ai>();
-    ensure_ai_capability(&state.config, ai_cfg, AiCapability::Text)
+    let live_config = state.content_store.config();
+    ensure_ai_capability(&live_config, ai_cfg, AiCapability::Text)
         .map_err(|err| fatal(err.into_laravel_error()))?;
-    ensure_daily_budget_available(&state.config.ai)
+    ensure_daily_budget_available(&live_config.ai)
         .await
         .map_err(fatal)?;
 

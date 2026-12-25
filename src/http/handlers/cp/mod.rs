@@ -2,6 +2,7 @@
 
 pub mod ai_actions;
 pub mod ai_inbox;
+pub mod ai_proposals;
 pub mod ai_shared;
 pub mod ai_studio;
 pub mod assets;

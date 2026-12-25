@@ -138,8 +138,9 @@ pub async fn generate_seo_meta_for_entry(
     entry: &Entry,
     ai_config: &Ai,
 ) -> Result<SeoGenerationResult, AiServiceError> {
-    ensure_ai_capability(&state.config, ai_config, AiCapability::Text)?;
-    ensure_daily_budget_available(&state.config.ai).await?;
+    let live_config = state.content_store.config();
+    ensure_ai_capability(&live_config, ai_config, AiCapability::Text)?;
+    ensure_daily_budget_available(&live_config.ai).await?;
 
     let graph = state.content_store.load();
     let (title, body_text) = extract_searchable_entry_fields_in_graph(entry, &graph);
@@ -151,11 +152,11 @@ pub async fn generate_seo_meta_for_entry(
         ));
     }
 
-    let site_cfg = state.config.site(&entry.site);
+    let site_cfg = live_config.site(&entry.site);
     let site_locale = site_cfg
         .map(|s| s.locale.clone())
         .unwrap_or_else(|| "en".to_owned());
-    let brand_name = state.config.brand.name.clone();
+    let brand_name = live_config.brand.name.clone();
     let collection_title = graph
         .collections
         .get(&entry.collection)
@@ -182,7 +183,7 @@ pub async fn generate_seo_meta_for_entry(
         site_locale,
         brand_name,
         collection_title,
-        &state.config.ai,
+        &live_config.ai,
     );
 
     let response = agent

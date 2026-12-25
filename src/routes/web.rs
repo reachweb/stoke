@@ -129,6 +129,10 @@ pub fn cp_routes_with_upload_limit(
                     cp_ai_actions::entry_narrate,
                 );
                 route.post("/api/ai/assets/alt-text", cp_ai_actions::asset_alt_text);
+                route.post(
+                    "/api/ai/assets/alt-text/bulk",
+                    cp_ai_actions::asset_alt_text_bulk,
+                );
                 route.post("/api/ai/assets/transcribe", cp_ai_actions::asset_transcribe);
                 route.post("/api/ai/assets/generate", cp_ai_actions::asset_generate);
 
@@ -355,6 +359,22 @@ pub fn cp_routes_with_upload_limit(
                     );
                 route.post("/ai/reviews/{id}/approve", cp_ai_inbox::approve_review);
                 route.post("/ai/reviews/{id}/reject", cp_ai_inbox::reject_review);
+                route.post(
+                    "/ai/proposals/approve-all",
+                    cp_ai_inbox::approve_all_proposals,
+                );
+                route.post(
+                    "/ai/proposals/{id}/approve",
+                    cp_ai_inbox::approve_proposal,
+                );
+                route.post(
+                    "/ai/proposals/{id}/reject",
+                    cp_ai_inbox::reject_proposal,
+                );
+                route.post(
+                    "/ai/workflows/{run_id}/cancel",
+                    cp_ai_inbox::cancel_workflow,
+                );
 
                 route
                     .middleware(
@@ -382,6 +402,8 @@ pub fn cp_routes_with_upload_limit(
                     .group(|route| {
                         route.get("/settings", cp_settings::index);
                         route.put("/settings", cp_settings::update).precognitive();
+                        route.get("/settings/ai", cp_settings::ai_index);
+                        route.put("/settings/ai", cp_settings::ai_update).precognitive();
                         route.post("/settings/validate", cp_settings::validate_project);
                         route.post("/settings/reindex", cp_settings::reindex_search);
                     });

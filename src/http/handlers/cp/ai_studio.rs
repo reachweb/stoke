@@ -496,16 +496,17 @@ pub async fn chat(
 ) -> laravel::Result<Response> {
     let app_cfg = laravel::config();
     let ai_cfg = app_cfg.section::<Ai>();
-    if let Err(err) = ensure_ai_capability(&state.config, ai_cfg, AiCapability::Text) {
+    let live_config = state.content_store.config();
+    if let Err(err) = ensure_ai_capability(&live_config, ai_cfg, AiCapability::Text) {
         return Ok(err.into_cp_response());
     }
 
-    if let Err(err) = ensure_daily_budget_available(&state.config.ai).await {
+    if let Err(err) = ensure_daily_budget_available(&live_config.ai).await {
         return Ok(err.into_cp_response());
     }
 
     if let Err(resp) =
-        enforce_ai_rate_limit(user.id, "studio.chat", state.config.ai.rate_limit_rpm).await
+        enforce_ai_rate_limit(user.id, "studio.chat", live_config.ai.rate_limit_rpm).await
     {
         return Ok(resp);
     }
@@ -618,16 +619,17 @@ pub async fn resume_approvals(
 ) -> laravel::Result<Response> {
     let app_cfg = laravel::config();
     let ai_cfg = app_cfg.section::<Ai>();
-    if let Err(err) = ensure_ai_capability(&state.config, ai_cfg, AiCapability::Text) {
+    let live_config = state.content_store.config();
+    if let Err(err) = ensure_ai_capability(&live_config, ai_cfg, AiCapability::Text) {
         return Ok(err.into_cp_response());
     }
 
-    if let Err(err) = ensure_daily_budget_available(&state.config.ai).await {
+    if let Err(err) = ensure_daily_budget_available(&live_config.ai).await {
         return Ok(err.into_cp_response());
     }
 
     if let Err(resp) =
-        enforce_ai_rate_limit(user.id, "studio.approvals", state.config.ai.rate_limit_rpm).await
+        enforce_ai_rate_limit(user.id, "studio.approvals", live_config.ai.rate_limit_rpm).await
     {
         return Ok(resp);
     }
@@ -756,16 +758,17 @@ pub async fn start_task(
 ) -> laravel::Result<Response> {
     let app_cfg = laravel::config();
     let ai_cfg = app_cfg.section::<Ai>();
-    if let Err(err) = ensure_ai_capability(&state.config, ai_cfg, AiCapability::Text) {
+    let live_config = state.content_store.config();
+    if let Err(err) = ensure_ai_capability(&live_config, ai_cfg, AiCapability::Text) {
         return Ok(err.into_cp_response());
     }
 
-    if let Err(err) = ensure_daily_budget_available(&state.config.ai).await {
+    if let Err(err) = ensure_daily_budget_available(&live_config.ai).await {
         return Ok(err.into_cp_response());
     }
 
     if let Err(resp) =
-        enforce_ai_rate_limit(user.id, "studio.tasks", state.config.ai.rate_limit_rpm).await
+        enforce_ai_rate_limit(user.id, "studio.tasks", live_config.ai.rate_limit_rpm).await
     {
         return Ok(resp);
     }
@@ -917,16 +920,17 @@ pub async fn decide_task(
 ) -> laravel::Result<Response> {
     let app_cfg = laravel::config();
     let ai_cfg = app_cfg.section::<Ai>();
-    if let Err(err) = ensure_ai_capability(&state.config, ai_cfg, AiCapability::Text) {
+    let live_config = state.content_store.config();
+    if let Err(err) = ensure_ai_capability(&live_config, ai_cfg, AiCapability::Text) {
         return Ok(err.into_cp_response());
     }
 
-    if let Err(err) = ensure_daily_budget_available(&state.config.ai).await {
+    if let Err(err) = ensure_daily_budget_available(&live_config.ai).await {
         return Ok(err.into_cp_response());
     }
 
     if let Err(resp) =
-        enforce_ai_rate_limit(user.id, "studio.task_decide", state.config.ai.rate_limit_rpm).await
+        enforce_ai_rate_limit(user.id, "studio.task_decide", live_config.ai.rate_limit_rpm).await
     {
         return Ok(resp);
     }
@@ -1572,11 +1576,12 @@ fn resolve_active_site(
 
 async fn build_editor_session(user: &User, active_site: String, state: &AppState) -> EditorSession {
     let roles = load_user_roles(user).await;
+    let live_config = state.content_store.config();
     EditorSession {
         user_id: user.id,
         is_super_admin: user.is_super_admin,
         roles,
         active_site,
-        draft_only_policy: state.config.ai.draft_only_policy,
+        draft_only_policy: live_config.ai.draft_only_policy,
     }
 }

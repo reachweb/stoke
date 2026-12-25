@@ -19,26 +19,37 @@ use laravel::auth::Authenticated;
 use laravel::axum::body::Body;
 use laravel::axum::extract::FromRequest;
 use laravel::axum::response::Response as AxumResponse;
+use laravel::cache;
+use laravel::config::ai::{Ai, ProviderConfig};
 use laravel::container::Inject;
+use laravel::db::{self, Driver};
 use laravel::http::{IntoResponse, Redirect, Request, Response, StatusCode};
 use laravel::inertia::{Inertia, props};
+use laravel::time::ToSpan;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use stoke_core::codec::frontmatter_serializer_options;
-use stoke_core::config::{ConfigError, SiteConfig, StokeConfig};
-use stoke_core::fs::{SafePath, atomic_write_string};
-use stoke_core::search::SearchIndex;
+use stoke_core::config::{AiModelTier, ConfigError, SiteConfig};
+use stoke_core::search::{SearchError, SearchIndex, SemanticSearchIndex};
+use stoke_core::store::StoreError;
 use stoke_templates::{FilesystemAssetChecker, ProjectValidator};
 
+use crate::compat::ai::{
+    AiCapability, build_ai_config_for_workspace, build_ai_status_report,
+};
 use crate::compat::inertia::{FieldError, render_cp, to_invalid_input};
+use crate::compat::workflow::jiff_to_chrono;
+use crate::http::errors::cp_json_error;
+use crate::http::handlers::cp::ai_shared::enforce_ai_rate_limit;
 use crate::http::handlers::cp::entries::{
-    color_presets_from_config, json_no_store, read_json_payload, record_cp_audit, wants_json_api,
+    color_presets_from_config, format_relative_time, json_no_store, read_json_payload,
+    record_cp_audit, wants_json_api,
 };
 use crate::http::handlers::cp::shared::{extract_site_domain, initials_for_name};
 use crate::http::precognition::{
     error_to_axum_response, precognitive_rejection_for_errors, response_to_axum,
 };
-use crate::models::{McpToken, Role, User};
+use crate::models::{AuditLog, EntryEmbedding, McpToken, Role, User};
+use crate::services::semantic_search::LaravelSemanticSearch;
 use crate::state::AppState;
 
 // ============================================================================
@@ -138,7 +149,9 @@ struct UpdateSettingsPayload {
 
 /// Precognition-aware validated payload for `PUT /cp/settings`.
 pub struct ValidatedSettingsUpdate {
-    updated: StokeConfig,
+    brand_name: Option<String>,
+    accent_hex: Option<String>,
+    sites: Option<Vec<SiteConfig>>,
     original_cp_prefix: String,
     request: Request,
 }
@@ -164,6 +177,10 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedSettingsUpdate {
         let original_cp_prefix = updated.brand.cp_prefix.clone();
         let mut errors = Vec::new();
 
+        let mut brand_name_patch: Option<String> = None;
+        let mut accent_hex_patch: Option<String> = None;
+        let mut sites_patch: Option<Vec<SiteConfig>> = None;
+
         if let Some(name) = payload.brand_name {
             let trimmed = name.trim();
             if trimmed.is_empty()
@@ -176,11 +193,14 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedSettingsUpdate {
                 ));
             } else {
                 updated.brand.name = trimmed.to_owned();
+                brand_name_patch = Some(trimmed.to_owned());
             }
         }
 
         if let Some(hex) = payload.accent_hex {
-            updated.brand.accent_hex = hex.trim().to_owned();
+            let trimmed = hex.trim().to_owned();
+            updated.brand.accent_hex = trimmed.clone();
+            accent_hex_patch = Some(trimmed);
         }
 
         if let Some(incoming_sites) = payload.sites {
@@ -216,7 +236,8 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedSettingsUpdate {
                             .map(str::to_owned),
                     });
                 }
-                updated.sites = next_sites;
+                updated.sites = next_sites.clone();
+                sites_patch = Some(next_sites);
             }
         }
 
@@ -235,7 +256,9 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedSettingsUpdate {
                 return Err(rejection);
             }
             return Ok(Self {
-                updated,
+                brand_name: brand_name_patch,
+                accent_hex: accent_hex_patch,
+                sites: sites_patch,
                 original_cp_prefix,
                 request,
             });
@@ -248,7 +271,9 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedSettingsUpdate {
         }
 
         Ok(Self {
-            updated,
+            brand_name: brand_name_patch,
+            accent_hex: accent_hex_patch,
+            sites: sites_patch,
             original_cp_prefix,
             request,
         })
@@ -477,33 +502,31 @@ pub async fn update(
     validated: ValidatedSettingsUpdate,
 ) -> laravel::Result<Response> {
     let ValidatedSettingsUpdate {
-        updated,
+        brand_name,
+        accent_hex,
+        sites,
         original_cp_prefix,
         request,
     } = validated;
 
-    let mut yaml =
-        serde_saphyr::to_string_with_options(&updated, frontmatter_serializer_options())
-            .map_err(|err| io::Error::other(format!("Failed to serialize config/stoke.yaml: {err}")))?;
-    if !yaml.ends_with('\n') {
-        yaml.push('\n');
-    }
-
-    let safe_path = SafePath::resolve(state.root(), "config/stoke.yaml")
-        .map_err(|err| io::Error::other(format!("Unsafe config path: {err}")))?;
-    let abs_path = safe_path.as_path().to_path_buf();
-    let yaml_to_write = yaml.clone();
-
-    tokio::task::spawn_blocking(move || atomic_write_string(&abs_path, &yaml_to_write))
+    let (updated, digest, _generation) = state
+        .content_store
+        .update_config(|cfg| {
+            if let Some(name) = brand_name {
+                cfg.brand.name = name;
+            }
+            if let Some(hex) = accent_hex {
+                cfg.brand.accent_hex = hex;
+            }
+            if let Some(next_sites) = sites {
+                cfg.sites = next_sites;
+            }
+            cfg.brand.cp_prefix = original_cp_prefix.clone();
+            Ok(())
+        })
         .await
-        .map_err(|err| io::Error::other(format!("Config writer task failed: {err}")))?
-        .map_err(|err| io::Error::other(format!("Failed to write config/stoke.yaml: {err}")))?;
+        .map_err(|err| io::Error::other(format!("Failed to update config/stoke.yaml: {err}")))?;
 
-    if let Err(err) = state.content_store.reload_full().await {
-        return Err(io::Error::other(format!("Config saved but reload failed: {err}")).into());
-    }
-
-    let digest = blake3::hash(yaml.as_bytes()).to_hex().to_string();
     record_cp_audit(
         &user,
         "cp.settings.update",
@@ -645,11 +668,552 @@ pub async fn validate_project(
     ))
 }
 
-/// `POST /cp/settings/reindex` — Rebuilds the SQLite FTS5 search index on demand.
+/// Secret-free read-only capability provider row rendered in `Settings/Ai` (`frame:11lvduaw8u`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsAiProviderRowDto {
+    pub capability: String,
+    pub label: String,
+    pub provider_chain: String,
+    pub configured: bool,
+    pub policy_enabled: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct UpdateAiSettingsPayload {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default, alias = "draft_only_policy")]
+    draft_only_policy: Option<bool>,
+    #[serde(default, alias = "model_tier")]
+    model_tier: Option<String>,
+    #[serde(default, alias = "embeddings_enabled")]
+    embeddings_enabled: Option<bool>,
+}
+
+/// Precognition-aware validated payload for `PUT /cp/settings/ai` (strictly non-secret policy
+/// fields only — never accepts API keys or raw credentials).
+pub struct ValidatedAiSettingsUpdate {
+    enabled: Option<bool>,
+    draft_only_policy: Option<bool>,
+    model_tier: Option<AiModelTier>,
+    embeddings_enabled: Option<bool>,
+    original_cp_prefix: String,
+    request: Request,
+}
+
+impl<S: Send + Sync> FromRequest<S> for ValidatedAiSettingsUpdate {
+    type Rejection = AxumResponse;
+
+    async fn from_request(
+        http_req: laravel::axum::http::Request<Body>,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let mut request = Request::from_request(http_req, state)
+            .await
+            .map_err(error_to_axum_response)?;
+        let app_state = laravel::resolve::<AppState>()
+            .await
+            .map_err(error_to_axum_response)?;
+
+        let payload: UpdateAiSettingsPayload = read_json_payload(&mut request)
+            .await
+            .map_err(error_to_axum_response)?;
+
+        let mut updated = (*app_state.content_store.config()).clone();
+        let original_cp_prefix = updated.brand.cp_prefix.clone();
+        let mut errors = Vec::new();
+        let mut parsed_tier: Option<AiModelTier> = None;
+
+        if let Some(enabled) = payload.enabled {
+            updated.ai.enabled = enabled;
+        }
+        if let Some(draft_only) = payload.draft_only_policy {
+            updated.ai.draft_only_policy = draft_only;
+        }
+        if let Some(ref raw_tier) = payload.model_tier {
+            match raw_tier.trim().to_ascii_lowercase().as_str() {
+                "cheapest" => {
+                    updated.ai.model_tier = AiModelTier::Cheapest;
+                    parsed_tier = Some(AiModelTier::Cheapest);
+                }
+                "balanced" => {
+                    updated.ai.model_tier = AiModelTier::Balanced;
+                    parsed_tier = Some(AiModelTier::Balanced);
+                }
+                "smartest" => {
+                    updated.ai.model_tier = AiModelTier::Smartest;
+                    parsed_tier = Some(AiModelTier::Smartest);
+                }
+                other => {
+                    errors.push(FieldError::new(
+                        "modelTier",
+                        format!(
+                            "Invalid model tier '{other}'. Expected 'cheapest', 'balanced', or 'smartest'."
+                        ),
+                    ));
+                }
+            }
+        }
+        if let Some(embeddings_enabled) = payload.embeddings_enabled {
+            updated.ai.embeddings.enabled = embeddings_enabled;
+        }
+
+        updated.brand.cp_prefix = original_cp_prefix.clone();
+
+        for err in updated.validate_all() {
+            let mapped = map_config_error(&err);
+            if !errors.iter().any(|e| e.field_path == mapped.field_path) {
+                errors.push(mapped);
+            }
+        }
+
+        if request.is_precognitive() {
+            if let Some(rejection) = precognitive_rejection_for_errors(&request, errors) {
+                return Err(rejection);
+            }
+            return Ok(Self {
+                enabled: payload.enabled,
+                draft_only_policy: payload.draft_only_policy,
+                model_tier: parsed_tier,
+                embeddings_enabled: payload.embeddings_enabled,
+                original_cp_prefix,
+                request,
+            });
+        }
+
+        if !errors.is_empty() {
+            let resp = handle_settings_validation_error(&request, errors)
+                .map_err(error_to_axum_response)?;
+            return Err(response_to_axum(resp));
+        }
+
+        Ok(Self {
+            enabled: payload.enabled,
+            draft_only_policy: payload.draft_only_policy,
+            model_tier: parsed_tier,
+            embeddings_enabled: payload.embeddings_enabled,
+            original_cp_prefix,
+            request,
+        })
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ReindexRequestPayload {
+    #[serde(default)]
+    semantic: bool,
+}
+
+fn capability_display_label(cap: AiCapability) -> &'static str {
+    match cap {
+        AiCapability::Text => "Text",
+        AiCapability::Embeddings => "Embeddings",
+        AiCapability::Classification => "Classification",
+        AiCapability::Images => "Images",
+        AiCapability::Audio => "Audio",
+        AiCapability::Transcription => "Transcription",
+    }
+}
+
+fn format_provider_chain(provider_name: &str, ai_cfg: &Ai) -> String {
+    if let Some(ProviderConfig::Failover(failover)) = ai_cfg.provider(provider_name)
+        && !failover.providers.is_empty()
+    {
+        return failover.providers.join(" → ");
+    }
+    provider_name.to_owned()
+}
+
+async fn load_semantic_search_metrics(total_entries: usize) -> (String, u64, Option<String>) {
+    let mut backend_label = "SQLite cosine".to_owned();
+    let manager = db::manager();
+    let default_name = manager.default_connection_name();
+    let Ok(conn) = manager.connection(&default_name) else {
+        return (backend_label, 0, None);
+    };
+
+    if conn.driver() == Driver::Postgres {
+        backend_label = "pgvector HNSW".to_owned();
+    }
+
+    let has_table = conn
+        .schema()
+        .has_table("entry_embeddings")
+        .await
+        .unwrap_or(false);
+    if !has_table {
+        return (backend_label, 0, None);
+    }
+
+    let indexed_entries = EntryEmbedding::query()
+        .count()
+        .await
+        .unwrap_or(0)
+        .min(u64::try_from(total_entries).unwrap_or(u64::MAX));
+    let latest_row = EntryEmbedding::query()
+        .order_by(EntryEmbedding::updated_at.desc())
+        .first()
+        .await
+        .ok()
+        .flatten();
+    let last_synced_label = latest_row.and_then(|row| {
+        jiff_to_chrono(row.updated_at)
+            .ok()
+            .map(|dt| format!("synced {}", format_relative_time(dt, Utc::now())))
+    });
+    (backend_label, indexed_entries, last_synced_label)
+}
+
+/// `GET /cp/settings/ai` — AI providers, policy, budget, and semantic search settings
+/// (`frame:11lvduaw8u`, `frame:ykplltfkyr`). Strictly secret-free (never exposes API keys).
+pub async fn ai_index(
+    Authenticated(_user): Authenticated<User>,
+    state: Inject<AppState>,
+    request: Request,
+) -> laravel::Result<Response> {
+    let config = state.content_store.config();
+    let cp_prefix = config.brand.cp_prefix.trim_end_matches('/');
+    let graph = state.content_store.load();
+
+    let app_cfg = laravel::config();
+    let base_ai = app_cfg.section::<Ai>();
+    let effective_ai =
+        build_ai_config_for_workspace(base_ai, &config).unwrap_or_else(|_| base_ai.clone());
+    let report = build_ai_status_report(&config, &effective_ai).await;
+
+    let providers: Vec<SettingsAiProviderRowDto> = report
+        .capabilities
+        .iter()
+        .map(|cap_status| SettingsAiProviderRowDto {
+            capability: cap_status.capability.as_str().to_owned(),
+            label: capability_display_label(cap_status.capability).to_owned(),
+            provider_chain: format_provider_chain(&cap_status.provider, &effective_ai),
+            configured: cap_status.provider_configured,
+            policy_enabled: cap_status.policy_enabled,
+        })
+        .collect();
+
+    let total_entries = graph.entries_by_id.len();
+    let (backend_label, indexed_entries, last_synced_label) =
+        load_semantic_search_metrics(total_entries).await;
+
+    let last_saved = AuditLog::query()
+        .filter(
+            AuditLog::action.eq("cp.settings.ai.update") | AuditLog::action.eq("cp.settings.update"),
+        )
+        .order_by(AuditLog::id.desc())
+        .first()
+        .await
+        .ok()
+        .flatten()
+        .map(|row| {
+            let dt = jiff_to_chrono(row.created_at).unwrap_or_else(|_| Utc::now());
+            json!({
+                "dateLabel": dt.format("%b %-d").to_string(),
+                "relativeLabel": format_relative_time(dt, Utc::now()),
+                "actor": row.actor_id.unwrap_or_else(|| "Admin".to_owned()),
+                "commitHash": row.after_hash.as_deref().map(|h| h.chars().take(7).collect::<String>()),
+            })
+        });
+
+    let ai_settings = json!({
+        "enabled": config.ai.enabled,
+        "draftOnlyPolicy": config.ai.draft_only_policy,
+        "modelTier": config.ai.model_tier.as_str(),
+        "dailyTokenUsage": report.token_budget.used_tokens,
+        "dailyTokenBudget": report.token_budget.daily_limit,
+        "providers": providers,
+    });
+
+    let semantic_search = json!({
+        "enabled": config.ai.embeddings.enabled,
+        "backendLabel": backend_label,
+        "indexedEntries": indexed_entries,
+        "totalEntries": total_entries,
+        "lastSyncedLabel": last_synced_label,
+    });
+
+    let config_path = "config/stoke.yaml".to_owned();
+    let save_url = format!("{cp_prefix}/settings/ai");
+    let reindex_embeddings_url = format!("{cp_prefix}/settings/reindex");
+    let settings_url = format!("{cp_prefix}/settings");
+    let tokens_url = format!("{cp_prefix}/settings/tokens");
+
+    if wants_json_api(&request) {
+        return Ok(json_no_store(
+            StatusCode::OK,
+            json!({
+                "aiSettings": ai_settings,
+                "semanticSearch": semantic_search,
+                "lastSaved": last_saved,
+                "configPath": config_path,
+                "saveUrl": save_url,
+                "reindexEmbeddingsUrl": reindex_embeddings_url,
+                "settingsUrl": settings_url,
+                "tokensUrl": tokens_url,
+            }),
+        ));
+    }
+
+    Ok(render_cp(
+        "Settings/Ai",
+        props! {
+            aiSettings => ai_settings,
+            semanticSearch => semantic_search,
+            lastSaved => last_saved,
+            configPath => config_path,
+            saveUrl => save_url,
+            reindexEmbeddingsUrl => reindex_embeddings_url,
+            settingsUrl => settings_url,
+            tokensUrl => tokens_url,
+        },
+    )
+    .into_response())
+}
+
+/// `PUT /cp/settings/ai` — Atomically persists non-secret AI policy & semantic search switches
+/// into `config/stoke.yaml` and reloads `ContentStore` live.
+pub async fn ai_update(
+    Authenticated(user): Authenticated<User>,
+    state: Inject<AppState>,
+    inertia: Inertia,
+    validated: ValidatedAiSettingsUpdate,
+) -> laravel::Result<Response> {
+    let ValidatedAiSettingsUpdate {
+        enabled,
+        draft_only_policy,
+        model_tier,
+        embeddings_enabled,
+        original_cp_prefix,
+        request,
+    } = validated;
+
+    let (effective, digest, _generation) = match state
+        .content_store
+        .update_config(|cfg| {
+            if let Some(v) = enabled {
+                cfg.ai.enabled = v;
+            }
+            if let Some(v) = draft_only_policy {
+                cfg.ai.draft_only_policy = v;
+            }
+            if let Some(tier) = model_tier {
+                cfg.ai.model_tier = tier;
+            }
+            if let Some(v) = embeddings_enabled {
+                cfg.ai.embeddings.enabled = v;
+            }
+            cfg.brand.cp_prefix = original_cp_prefix.clone();
+            Ok(())
+        })
+        .await
+    {
+        Ok(res) => res,
+        Err(StoreError::Config(err)) => {
+            return handle_settings_validation_error(&request, vec![map_config_error(&err)]);
+        }
+        Err(err) => {
+            return Err(
+                io::Error::other(format!("Failed to update config/stoke.yaml: {err}")).into(),
+            );
+        }
+    };
+
+    // Detect if active `STOKE_AI_*` environment overrides reverted any requested switch.
+    let mut env_overrides: Vec<&'static str> = Vec::new();
+    if let Some(req_val) = enabled
+        && effective.ai.enabled != req_val
+    {
+        env_overrides.push("STOKE_AI_ENABLED");
+    }
+    if let Some(req_val) = draft_only_policy
+        && effective.ai.draft_only_policy != req_val
+    {
+        env_overrides.push("STOKE_AI_DRAFT_ONLY");
+    }
+    if let Some(req_tier) = model_tier
+        && effective.ai.model_tier != req_tier
+    {
+        env_overrides.push("STOKE_AI_MODEL_TIER");
+    }
+    if let Some(req_val) = embeddings_enabled
+        && effective.ai.embeddings.enabled != req_val
+    {
+        env_overrides.push("STOKE_AI_EMBEDDINGS_ENABLED");
+    }
+
+    record_cp_audit(
+        &user,
+        "cp.settings.ai.update",
+        Some("config/stoke.yaml".to_owned()),
+        Some(format!(
+            "Updated AI settings (enabled={}, draft_only={}, tier={}, embeddings={})",
+            effective.ai.enabled,
+            effective.ai.draft_only_policy,
+            effective.ai.model_tier.as_str(),
+            effective.ai.embeddings.enabled,
+        )),
+        None,
+        Some(digest),
+    )
+    .await;
+
+    let cp_prefix = original_cp_prefix.trim_end_matches('/');
+    let message = if env_overrides.is_empty() {
+        "AI settings saved and reloaded.".to_owned()
+    } else {
+        format!(
+            "Saved to config/stoke.yaml, but environment override(s) remain active: {}.",
+            env_overrides.join(", ")
+        )
+    };
+    if wants_json_api(&request) {
+        return Ok(json_no_store(
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "ai": {
+                    "enabled": effective.ai.enabled,
+                    "draftOnlyPolicy": effective.ai.draft_only_policy,
+                    "modelTier": effective.ai.model_tier.as_str(),
+                    "embeddingsEnabled": effective.ai.embeddings.enabled,
+                },
+                "envOverrides": env_overrides,
+                "message": message,
+            }),
+        ));
+    }
+
+    inertia.flash("success", &message);
+    Ok(Redirect::to(format!("{cp_prefix}/settings/ai")).into_response())
+}
+
+/// `POST /cp/settings/reindex` — Rebuilds the SQLite FTS5 search index (default) or semantic
+/// vector embeddings index when `{ "semantic": true }` is supplied.
 pub async fn reindex_search(
     Authenticated(user): Authenticated<User>,
     state: Inject<AppState>,
+    mut request: Request,
 ) -> laravel::Result<Response> {
+    request.load_input().await?;
+    let bytes = request.content().map(|b| b.as_ref()).unwrap_or(&[]);
+    let payload: ReindexRequestPayload = if bytes.is_empty() {
+        ReindexRequestPayload::default()
+    } else {
+        match serde_json::from_slice(bytes) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                return Ok(cp_json_error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_json",
+                    "Invalid JSON payload for reindex request.",
+                ));
+            }
+        }
+    };
+
+    if payload.semantic {
+        let live_cfg = state.content_store.config();
+        let rpm = live_cfg.ai.rate_limit_rpm.clamp(1, 6);
+        if let Err(resp) = enforce_ai_rate_limit(user.id, "settings.reindex_embeddings", rpm).await
+        {
+            return Ok(resp);
+        }
+
+        let lock = cache::lock("stoke:ai:semantic:reindex", 10.minutes())?;
+        let state_arc = state.clone();
+        let outcome = lock
+            .get(|| async move {
+                let started = Instant::now();
+                let Some(semantic_idx) =
+                    LaravelSemanticSearch::from_state_in_current_context(&state_arc)
+                else {
+                    return Ok::<_, laravel::Error>(Err((
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "ai_not_configured",
+                        "Semantic search context is unavailable.".to_owned(),
+                    )));
+                };
+                let graph = state_arc.content_store.load();
+                let report = match semantic_idx.rebuild_all(&graph).await {
+                    Ok(report) => report,
+                    Err(SearchError::NotConfigured(msg)) => {
+                        return Ok(Err((
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "ai_not_configured",
+                            msg,
+                        )));
+                    }
+                    Err(err) => {
+                        return Ok(Err((
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "semantic_reindex_failed",
+                            format!("Failed to rebuild semantic embeddings: {err}"),
+                        )));
+                    }
+                };
+                let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+                let total_entries = graph.entries_by_id.len();
+                Ok(Ok((report, duration_ms, total_entries)))
+            })
+            .await?;
+
+        let Some(inner) = outcome else {
+            return Ok(cp_json_error(
+                StatusCode::CONFLICT,
+                "reindex_in_progress",
+                "A semantic embeddings reindex is already running.",
+            ));
+        };
+
+        let (report, duration_ms, total_entries) = match inner {
+            Ok(data) => data,
+            Err((status, code, msg)) => return Ok(cp_json_error(status, code, msg)),
+        };
+
+        let (backend_label, indexed_entries, last_synced_label) =
+            load_semantic_search_metrics(total_entries).await;
+
+        record_cp_audit(
+            &user,
+            "cp.settings.reindex_embeddings",
+            None,
+            Some(format!(
+                "Reindexed semantic embeddings (indexed={}, skipped={}, removed={}, {}ms)",
+                report.indexed, report.skipped, report.removed, duration_ms
+            )),
+            None,
+            None,
+        )
+        .await;
+
+        let message = format!(
+            "Reindexed embeddings ({} updated, {} unchanged in {duration_ms} ms).",
+            report.indexed, report.skipped
+        );
+
+        return Ok(json_no_store(
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "semantic": true,
+                "indexed": report.indexed,
+                "skipped": report.skipped,
+                "removed": report.removed,
+                "indexedEntries": indexed_entries,
+                "totalEntries": total_entries,
+                "backendLabel": backend_label,
+                "lastSyncedLabel": last_synced_label.unwrap_or_else(|| "synced just now".to_owned()),
+                "durationMs": duration_ms,
+                "rebuiltAt": Utc::now().to_rfc3339(),
+                "message": message,
+            }),
+        ));
+    }
+
     let started = Instant::now();
     let index = state
         .search_index()

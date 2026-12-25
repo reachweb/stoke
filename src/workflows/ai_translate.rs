@@ -190,7 +190,7 @@ pub async fn persist_translated_draft(
     overwrite_existing: bool,
 ) -> Result<AiTranslateOutcome, AiServiceError> {
     let graph = state.content_store.load();
-    let draft_only_policy = state.config.ai.draft_only_policy;
+    let draft_only_policy = state.content_store.config().ai.draft_only_policy;
 
     let source_entry_id = translated.effective_source_entry_id();
     let source_site = translated.effective_source_site();

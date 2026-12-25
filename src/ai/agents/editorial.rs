@@ -58,7 +58,8 @@ impl StokeEditorialAgent {
     /// Computes the per-run token budget ceiling passed to [`Stop::on_token_budget`].
     #[must_use]
     pub fn effective_run_token_budget(&self) -> u64 {
-        let ai_cfg = &self.state.config.ai;
+        let cfg = self.state.content_store.config();
+        let ai_cfg = &cfg.ai;
         if let Some(daily_budget) = ai_cfg.daily_token_budget {
             return daily_budget.max(1);
         }
@@ -145,7 +146,8 @@ impl Agent for StokeEditorialAgent {
     }
 
     fn options(&self) -> AgentOptions {
-        let ai_cfg = &self.state.config.ai;
+        let cfg = self.state.content_store.config();
+        let ai_cfg = &cfg.ai;
         AgentOptions::default()
             .model(model_tier_to_laravel(ai_cfg.model_tier))
             .max_steps(ai_cfg.effective_max_steps())
@@ -159,7 +161,7 @@ impl Agent for StokeEditorialAgent {
 
     fn tools(&self) -> Tools<Self> {
         let cfg = self.state.content_store.config();
-        let ai_cfg = self.state.config.ai.clone();
+        let ai_cfg = cfg.ai.clone();
         let brand_name = cfg.brand.name.clone();
 
         let origin_site = cfg
@@ -269,13 +271,15 @@ impl Agent for StokeEditorialAgent {
     }
 
     fn middleware(&self) -> Vec<BoxedMiddleware> {
-        let budget = StokeTokenBudgetMiddleware::from_config(&self.state.config.ai);
+        let cfg = self.state.content_store.config();
+        let budget = StokeTokenBudgetMiddleware::from_config(&cfg.ai);
         laravel::ai::middleware![budget]
     }
 
     fn stop_when(&self) -> Vec<Stop> {
+        let cfg = self.state.content_store.config();
         vec![
-            Stop::after_steps(self.state.config.ai.effective_max_steps()),
+            Stop::after_steps(cfg.ai.effective_max_steps()),
             Stop::on_token_budget(self.effective_run_token_budget()),
         ]
     }

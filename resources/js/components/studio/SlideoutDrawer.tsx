@@ -445,12 +445,23 @@ export function SlideoutDrawer({
                         }
                     }}
                     className={cn(
-                        'fixed inset-y-0 right-0 flex h-full w-full max-w-[672px] flex-col rounded-l-lg border-l border-border bg-surface text-ink shadow-slideout transition-[transform,filter] duration-200 focus-visible:outline-none',
+                        'fixed inset-y-0 right-0 flex h-full w-full flex-col rounded-l-lg border-l border-border bg-surface text-ink shadow-slideout transition-[transform,filter] duration-200 focus-visible:outline-none',
+                        layer.widthClass ?? 'max-w-[672px]',
                         !isTopmost && 'brightness-95 dark:brightness-75 pointer-events-none select-none',
                     )}
                 >
                     {/* Header (`frame:0p7l0g5tgw` & `frame:e4tn6n57td`) */}
-                    <div className="shrink-0 border-b border-border px-6 pb-4 pt-4">
+                    {layer.hideDefaultHeader ? (
+                        <>
+                            <DialogPrimitive.Title className="sr-only">
+                                {layer.title}
+                            </DialogPrimitive.Title>
+                            <DialogPrimitive.Description className="sr-only">
+                                {layer.subtitle ?? layer.title}
+                            </DialogPrimitive.Description>
+                        </>
+                    ) : (
+                        <div className="shrink-0 border-b border-border px-6 pb-4 pt-4">
                         <div className="flex items-start justify-between gap-3">
                             <div className="min-w-0 flex-1">
                                 {layer.hideTrail ? null : depth === 0 && layer.parentTitle ? (
@@ -532,6 +543,7 @@ export function SlideoutDrawer({
                             </div>
                         </div>
                     </div>
+                    )}
 
                     {/* Body inside local `StudioPortalProvider` (`R4.1 §2.2 Rule 1`) */}
                     <StudioPortalProvider container={portalContainer} floatingZIndex={floatingZ}>

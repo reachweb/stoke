@@ -1043,6 +1043,7 @@ tree:
                     credit: None,
                     focal_point: Some([0.25, 0.75]),
                     custom: None,
+                    ..Default::default()
                 },
             )
             .await

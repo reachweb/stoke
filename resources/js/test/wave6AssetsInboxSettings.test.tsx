@@ -1,0 +1,949 @@
+/**
+ * Vitest unit & component coverage for Wave 6 Assets AI, AI / MCP Inbox, and Settings AI:
+ * - `resources/js/components/media/GenerateAltTextDialog.tsx`
+ * - `resources/js/components/media/GenerateImageSlideout.tsx`
+ * - `resources/js/components/media/AudioTranscriptInspector.tsx`
+ * - `resources/js/pages/Assets/Index.tsx` (Wave 6 enabled & disabled AI states + audio inspector)
+ * - `resources/js/pages/AiInbox/Index.tsx` (Active workflows, Source filter, Alt text, SEO proposals)
+ * - `resources/js/pages/Settings/Ai.tsx` (Policy switches, tier, budget, read-only providers, embeddings)
+ */
+
+import * as React from 'react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AudioTranscriptInspector } from '@/components/media/AudioTranscriptInspector';
+import { GenerateAltTextDialog } from '@/components/media/GenerateAltTextDialog';
+import { GenerateImageSlideout } from '@/components/media/GenerateImageSlideout';
+import { TooltipProvider } from '@/components/ui/tooltip';
+import { resetSaveScopeRegistryForTest } from '@/hooks/useHotkeys';
+import type { SettingsAiPayload } from '@/types/ai';
+import type { SharedAiConfig, SharedPageProps, SharedSite } from '@/types/inertia';
+import type { AssetItemDto, AssetsIndexPayload } from '@/types/media';
+
+const mocks = vi.hoisted(() => ({
+    visit: vi.fn(),
+    reload: vi.fn(),
+    get: vi.fn(),
+    toast: vi.fn(),
+    toastSuccess: vi.fn(),
+    toastError: vi.fn(),
+    toastWarning: vi.fn(),
+}));
+
+let mockPageProps: Record<string, unknown> = {};
+
+vi.mock('sonner', () => ({
+    toast: Object.assign((...args: unknown[]) => mocks.toast(...args), {
+        success: (...args: unknown[]) => mocks.toastSuccess(...args),
+        error: (...args: unknown[]) => mocks.toastError(...args),
+        warning: (...args: unknown[]) => mocks.toastWarning(...args),
+    }),
+}));
+
+vi.mock('@inertiajs/react', () => ({
+    Head: ({ title }: { title?: string }) => <title>{title}</title>,
+    Link: ({
+        href,
+        children,
+        ...rest
+    }: React.AnchorHTMLAttributes<HTMLAnchorElement> & { href: string }) => (
+        <a href={href} {...rest}>
+            {children}
+        </a>
+    ),
+    router: {
+        visit: (...args: unknown[]) => mocks.visit(...args),
+        reload: (...args: unknown[]) => mocks.reload(...args),
+        get: (...args: unknown[]) => mocks.get(...args),
+        post: vi.fn(),
+        on: vi.fn(() => () => {}),
+    },
+    usePage: () => ({ props: mockPageProps }),
+}));
+
+import AiInboxPage, { type AiInboxPayload } from '@/pages/AiInbox/Index';
+import AssetsIndexPage from '@/pages/Assets/Index';
+import SettingsAiPage from '@/pages/Settings/Ai';
+
+const SITE_EN: SharedSite = {
+    handle: 'default',
+    name: 'Fieldnotes Journal',
+    locale: 'en',
+    urlPrefix: '/',
+    domain: 'fieldnotes.dev',
+    monogram: 'FJ',
+    isDefault: true,
+};
+
+function makeAiConfig(enabled: boolean): SharedAiConfig {
+    return {
+        enabled,
+        draftOnlyPolicy: true,
+        modelTier: 'balanced',
+        capabilities: {
+            text: enabled,
+            embeddings: enabled,
+            classification: enabled,
+            images: enabled,
+            audio: enabled,
+            transcription: enabled,
+            altText: enabled,
+        },
+        semanticSearchEnabled: enabled,
+        dailyTokenUsage: 18400,
+        dailyTokenBudget: 100000,
+    };
+}
+
+function baseSharedProps(aiEnabled = true): SharedPageProps {
+    return {
+        brand: { name: 'Fieldnotes', accentHex: '#1B1B1F', cpPrefix: '/cp' },
+        auth: {
+            user: {
+                id: 1,
+                name: 'Theo Brennan',
+                email: 'theo@fieldnotes.dev',
+                initials: 'TB',
+                isSuperAdmin: true,
+                roles: ['admin'],
+                primaryRole: 'Admin',
+                permissions: ['*'],
+            },
+        },
+        nav: {
+            collections: [{ handle: 'articles', title: 'Articles', entryCount: 4 }],
+            taxonomies: [],
+            globals: [],
+            navigationsCount: 0,
+            assetsCount: 2,
+            git: { enabled: false, branch: 'main', ahead: 0, syncedLabel: 'local' },
+        },
+        sites: [SITE_EN],
+        activeSite: SITE_EN,
+        flash: {},
+        errors: {},
+        aiPendingCount: 2,
+        ai: makeAiConfig(aiEnabled),
+    };
+}
+
+function makeRasterAsset(overrides: Partial<AssetItemDto> = {}): AssetItemDto {
+    return {
+        path: 'stories/morning-light.jpg',
+        filename: 'morning-light.jpg',
+        folder: 'stories',
+        disk: 'public',
+        url: '/img/custom/stories/morning-light.jpg',
+        thumbUrl: '/img/thumb/stories/morning-light.jpg',
+        previewUrl: '/cp/assets/file/stories/morning-light.jpg',
+        downloadUrl: '/cp/assets/file/stories/morning-light.jpg?download=1',
+        mimeType: 'image/jpeg',
+        category: 'image',
+        isImage: true,
+        isRaster: true,
+        isSvg: false,
+        size: 180000,
+        sizeLabel: '176 KB',
+        width: 1600,
+        height: 1066,
+        dimensions: '1600 × 1066',
+        alt: null,
+        caption: null,
+        credit: null,
+        missingAlt: true,
+        focalPoint: { x: 50, y: 50 },
+        focalPointNormalized: [0.5, 0.5],
+        updatedAt: '2026-12-20T10:00:00Z',
+        updatedLabel: '1h ago',
+        backlinkCount: 1,
+        backlinks: [],
+        ...overrides,
+    };
+}
+
+function makeAudioAsset(overrides: Partial<AssetItemDto> = {}): AssetItemDto {
+    return {
+        path: 'audio/fieldnotes-episode-14-quiet-editorial-tools.mp3',
+        filename: 'fieldnotes-episode-14-quiet-editorial-tools.mp3',
+        folder: 'audio',
+        disk: 'public',
+        url: '/cp/assets/file/audio/fieldnotes-episode-14-quiet-editorial-tools.mp3',
+        thumbUrl: null,
+        previewUrl: null,
+        downloadUrl:
+            '/cp/assets/file/audio/fieldnotes-episode-14-quiet-editorial-tools.mp3?download=1',
+        mimeType: 'audio/mpeg',
+        category: 'audio',
+        isImage: false,
+        isRaster: false,
+        isSvg: false,
+        size: 4_200_000,
+        sizeLabel: '4.0 MB',
+        width: null,
+        height: null,
+        dimensions: null,
+        alt: null,
+        caption: null,
+        credit: null,
+        missingAlt: false,
+        focalPoint: { x: 50, y: 50 },
+        focalPointNormalized: [0.5, 0.5],
+        updatedAt: '2026-12-20T11:00:00Z',
+        updatedLabel: '30m ago',
+        backlinkCount: 0,
+        backlinks: [],
+        transcript: null,
+        transcriptSegments: [],
+        ...overrides,
+    };
+}
+
+function renderWithTooltip(node: React.ReactElement) {
+    return render(<TooltipProvider>{node}</TooltipProvider>);
+}
+
+beforeEach(() => {
+    vi.clearAllMocks();
+    resetSaveScopeRegistryForTest();
+});
+
+afterEach(() => {
+    vi.unstubAllGlobals();
+});
+
+// ===========================================================================
+// 1. Assets AI components & Assets/Index.tsx
+// ===========================================================================
+
+describe('Assets Wave 6 AI components', () => {
+    it('stages bulk alt-text proposals and copies MCP prompt in GenerateAltTextDialog', async () => {
+        const writeText = vi.fn().mockResolvedValue(undefined);
+        Object.defineProperty(navigator, 'clipboard', {
+            value: { writeText },
+            configurable: true,
+        });
+        const fetchMock = vi.fn().mockResolvedValue({
+            ok: true,
+            status: 200,
+            json: async () => ({
+                ok: true,
+                stagedCount: 3,
+                inboxUrl: '/cp/ai-inbox?tab=alt-text',
+                message: 'Staged 3 alt-text proposals.',
+            }),
+        });
+        vi.stubGlobal('fetch', fetchMock);
+
+        const onStaged = vi.fn();
+        const onOpenChange = vi.fn();
+        render(
+            <GenerateAltTextDialog
+                open
+                onOpenChange={onOpenChange}
+                cpPrefix="/cp"
+                folder="stories"
+                missingAltCount={3}
+                selectedAsset={makeRasterAsset()}
+                sites={[SITE_EN]}
+                modelTier="cheapest"
+                onStaged={onStaged}
+            />,
+        );
+
+        fireEvent.click(screen.getByTestId('copy-mcp-alt-prompt-btn'));
+        await waitFor(() => expect(writeText).toHaveBeenCalled());
+
+        fireEvent.click(screen.getByTestId('start-alt-text-workflow-btn'));
+        await waitFor(() => {
+            expect(fetchMock).toHaveBeenCalledWith(
+                '/cp/api/ai/assets/alt-text/bulk',
+                expect.objectContaining({ method: 'POST' }),
+            );
+        });
+        expect(onStaged).toHaveBeenCalledWith(3, '/cp/ai-inbox?tab=alt-text');
+        expect(onOpenChange).toHaveBeenCalledWith(false);
+    });
+
+    it('generates an image preview and saves modified alt/credit in GenerateImageSlideout', async () => {
+        const fetchMock = vi.fn(async (url: string) => {
+            if (url.endsWith('/api/ai/assets/generate')) {
+                return new Response(
+                    JSON.stringify({
+                        ok: true,
+                        path: 'generated/desk-study.png',
+                        url: '/cp/assets/file/generated/desk-study.png',
+                        mimeType: 'image/png',
+                        width: 1536,
+                        height: 1024,
+                        bytes: 98000,
+                        alt: 'Minimal wood desk in soft daylight',
+                        credit: 'AI generated',
+                    }),
+                    { status: 201, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            if (url.endsWith('/assets/meta')) {
+                return new Response(
+                    JSON.stringify({ ok: true, asset: makeRasterAsset(), message: 'Saved.' }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        });
+        vi.stubGlobal('fetch', fetchMock);
+
+        const onSaved = vi.fn();
+        const onClose = vi.fn();
+        render(
+            <GenerateImageSlideout
+                cpPrefix="/cp"
+                defaultFolder="generated"
+                folders={[]}
+                canEditMeta
+                onGeneratedSaved={onSaved}
+                onClose={onClose}
+            />,
+        );
+
+        fireEvent.click(screen.getByTestId('aspect-ratio-square'));
+        fireEvent.change(screen.getByTestId('gen-image-prompt'), {
+            target: { value: 'Minimal architectural study in warm morning light' },
+        });
+        fireEvent.click(screen.getByTestId('gen-image-submit-btn'));
+
+        expect(await screen.findByTestId('gen-image-preview')).toBeInTheDocument();
+        expect(screen.getByText('1536 × 1024')).toBeInTheDocument();
+
+        fireEvent.change(screen.getByTestId('gen-image-alt-input'), {
+            target: { value: 'Edited editorial alt text' },
+        });
+        fireEvent.click(screen.getByTestId('gen-image-save-btn'));
+
+        await waitFor(() => {
+            expect(fetchMock).toHaveBeenCalledWith(
+                '/cp/assets/meta',
+                expect.objectContaining({ method: 'PUT' }),
+            );
+        });
+        expect(onSaved).toHaveBeenCalledWith('generated/desk-study.png');
+        expect(onClose).toHaveBeenCalled();
+    });
+
+    it('transcribes audio with diarized mono timestamps, copies, and saves to metadata', async () => {
+        const writeText = vi.fn().mockResolvedValue(undefined);
+        Object.defineProperty(navigator, 'clipboard', {
+            value: { writeText },
+            configurable: true,
+        });
+
+        const audioAsset = makeAudioAsset();
+        const fetchMock = vi.fn(async (url: string) => {
+            if (url.endsWith('/api/ai/assets/transcribe')) {
+                return new Response(
+                    JSON.stringify({
+                        ok: true,
+                        path: audioAsset.path,
+                        text: 'Welcome back to Fieldnotes.',
+                        segments: [
+                            {
+                                speaker: 'Speaker 1',
+                                startSeconds: 0,
+                                endSeconds: 12,
+                                text: 'Welcome back to Fieldnotes.',
+                            },
+                            {
+                                speaker: 'Speaker 2',
+                                startSeconds: 12,
+                                endSeconds: 26,
+                                text: 'Today we talk about calm publishing tools.',
+                            },
+                        ],
+                        savedToMeta: false,
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            if (url.endsWith('/assets/meta')) {
+                return new Response(
+                    JSON.stringify({
+                        ok: true,
+                        asset: { ...audioAsset, transcript: 'Welcome back to Fieldnotes.' },
+                        message: 'Updated.',
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        });
+        vi.stubGlobal('fetch', fetchMock);
+
+        const onAssetUpdated = vi.fn();
+        render(
+            <AudioTranscriptInspector
+                asset={audioAsset}
+                cpPrefix="/cp"
+                canEdit
+                aiTranscriptionEnabled
+                onAssetUpdated={onAssetUpdated}
+            />,
+        );
+
+        fireEvent.click(screen.getByTestId('transcribe-audio-btn'));
+        expect(await screen.findByTestId('transcript-segments-list')).toBeInTheDocument();
+        expect(screen.getByText('[00:00]')).toBeInTheDocument();
+        expect(screen.getByText('[00:12]')).toBeInTheDocument();
+        expect(screen.getByText('Speaker 1')).toBeInTheDocument();
+        expect(screen.getByText('Speaker 2')).toBeInTheDocument();
+
+        fireEvent.click(screen.getByTestId('copy-transcript-btn'));
+        await waitFor(() =>
+            expect(writeText).toHaveBeenCalledWith(expect.stringContaining('[00:12] Speaker 2')),
+        );
+
+        fireEvent.click(screen.getByTestId('save-transcript-meta-btn'));
+        await waitFor(() => expect(onAssetUpdated).toHaveBeenCalled());
+    });
+
+    it('hides Assets AI triggers when props.ai.enabled is false and shows audio inspector & inline alt trigger when enabled', async () => {
+        const raster = makeRasterAsset();
+        const audio = makeAudioAsset();
+        const basePayload: AssetsIndexPayload = {
+            assets: [raster, audio],
+            folders: [],
+            filters: { folder: '', q: '', mime: 'all', sort: 'newest', select: null },
+            summary: {
+                totalFiles: 2,
+                totalBytes: 4380000,
+                totalSizeLabel: '4.2 MB',
+                folderFiles: 2,
+                folderBytes: 4380000,
+                folderSizeLabel: '4.2 MB',
+                missingAltCount: 1,
+                diskRootLabel: 'public/assets',
+            },
+            permissions: { canUpload: true, canEdit: true, canDelete: true, canCreateFolder: true },
+            limits: {
+                maxUploadBytes: 25_000_000,
+                maxUploadLabel: '25 MB',
+                maxWidth: 4096,
+                maxHeight: 4096,
+                maxMegapixels: 16.8,
+                allowedMimeTypes: ['image/jpeg', 'image/png', 'audio/mpeg'],
+            },
+        };
+
+        mockPageProps = { ...baseSharedProps(false), ...basePayload };
+        const { unmount } = renderWithTooltip(<AssetsIndexPage />);
+        expect(screen.queryByTestId('assets-generate-alt-btn')).not.toBeInTheDocument();
+        expect(screen.queryByTestId('assets-generate-image-btn')).not.toBeInTheDocument();
+        expect(screen.queryByTestId('inspector-generate-alt-btn')).not.toBeInTheDocument();
+        unmount();
+
+        mockPageProps = { ...baseSharedProps(true), ...basePayload };
+        const fetchMock = vi.fn().mockResolvedValue({
+            ok: true,
+            status: 200,
+            json: async () => ({
+                ok: true,
+                alt: 'Sunlit corridor in Lisbon',
+                caption: 'Morning light',
+            }),
+        });
+        vi.stubGlobal('fetch', fetchMock);
+
+        renderWithTooltip(<AssetsIndexPage />);
+        expect(screen.getByTestId('assets-generate-alt-btn')).toHaveTextContent(
+            'Generate alt text (1)',
+        );
+        expect(screen.getByTestId('assets-generate-image-btn')).toBeInTheDocument();
+
+        // Inline alt text generate in right inspector
+        fireEvent.click(screen.getByTestId('inspector-generate-alt-btn'));
+        await waitFor(() => {
+            expect(screen.getByDisplayValue('Sunlit corridor in Lisbon')).toBeInTheDocument();
+        });
+
+        // Select audio tile -> switches Details inspector to AudioTranscriptInspector
+        fireEvent.click(
+            screen.getByRole('button', {
+                name: /fieldnotes-ep/i,
+            }),
+        );
+        expect(screen.getByTestId('audio-transcript-inspector')).toBeInTheDocument();
+        expect(screen.getByTestId('audio-inspector-filename')).toHaveTextContent(
+            'fieldnotes-episode-14-quiet-editorial-tools.mp3',
+        );
+    });
+});
+
+// ===========================================================================
+// 2. AiInbox/Index.tsx Wave 6 (Workflows, Source filter, Alt text, SEO)
+// ===========================================================================
+
+describe('AiInbox/Index.tsx Wave 6 tabs, workflows, and source filter', () => {
+    function makeWave6InboxPayload(): AiInboxPayload {
+        return {
+            activity: [
+                {
+                    id: 1,
+                    source: 'builtin_ai',
+                    toolName: 'Bulk alt text',
+                    rawAction: 'cp.ai.assets.alt_text_bulk',
+                    actorId: 'user:1',
+                    actorLabel: 'Theo Brennan',
+                    transport: 'laravel_ai',
+                    transportBadge: 'Theo Brennan',
+                    targetPath: 'stories',
+                    summary: 'Staged 2 images',
+                    subtitle: 'stories · 2 images',
+                    outcome: 'ok',
+                    statusKind: 'passed',
+                    statusLabel: 'Completed',
+                    durationMs: null,
+                    model: 'gpt-4o-mini',
+                    totalTokens: 4200,
+                    usageLabel: 'gpt-4o-mini · 4.2k tokens',
+                    createdAt: '2026-12-20T14:00:00Z',
+                    createdTimeLabel: '14:00:00',
+                    createdDayGroup: 'TODAY · DEC 20',
+                    createdRelative: '2m ago',
+                    linkedReviewId: null,
+                },
+                {
+                    id: 2,
+                    source: 'mcp',
+                    toolName: 'upsert_entry',
+                    rawAction: 'mcp.tool.upsert_entry',
+                    actorId: 'mcp_token:5',
+                    actorLabel: 'editorial-bot',
+                    transport: 'streamable_http',
+                    transportBadge: 'HTTP PAT: editorial-bot',
+                    targetPath: 'content/collections/articles/notes.md',
+                    summary: 'Held in review',
+                    subtitle: 'content/collections/articles/notes.md',
+                    outcome: 'ok',
+                    statusKind: 'held',
+                    statusLabel: 'Held in review',
+                    durationMs: 14,
+                    model: null,
+                    totalTokens: null,
+                    usageLabel: null,
+                    createdAt: '2026-12-20T13:55:00Z',
+                    createdTimeLabel: '13:55:00',
+                    createdDayGroup: 'TODAY · DEC 20',
+                    createdRelative: '7m ago',
+                    linkedReviewId: null,
+                },
+            ],
+            reviews: [],
+            workflows: [
+                {
+                    runId: 'wf_task_1',
+                    workflow: 'stoke.ai_editorial_task',
+                    kind: 'editorial_task',
+                    taskId: '01JTASK1',
+                    title: 'Editorial task · Refresh archive SEO',
+                    subtitle: 'site: default · awaiting approval',
+                    status: 'waiting',
+                    awaitingApproval: true,
+                    pendingApprovals: [
+                        {
+                            id: 'wf_call_1',
+                            tool: 'upsert_entry_draft',
+                            arguments: { title: 'Refreshed archive' },
+                            reason: 'Draft-only policy',
+                        },
+                    ],
+                    canApprove: true,
+                    canReject: true,
+                    canCancel: true,
+                    decideUrl: '/cp/api/ai/tasks/01JTASK1/decide',
+                    cancelUrl: '/cp/ai/workflows/wf_task_1/cancel',
+                    createdRelative: '1m ago',
+                },
+                {
+                    runId: 'wf_done_2',
+                    workflow: 'stoke.ai_translate',
+                    kind: 'translate',
+                    taskId: null,
+                    title: 'Translate entry -> fr',
+                    subtitle: 'articles · completed',
+                    status: 'completed',
+                    awaitingApproval: false,
+                    pendingApprovals: [],
+                    canApprove: false,
+                    canReject: false,
+                    canCancel: false,
+                    decideUrl: null,
+                    cancelUrl: '/cp/ai/workflows/wf_done_2/cancel',
+                    createdRelative: '10m ago',
+                },
+            ],
+            altTextProposals: [
+                {
+                    id: 11,
+                    path: 'stories/morning-light.jpg',
+                    filename: 'morning-light.jpg',
+                    thumbUrl: '/img/thumb/stories/morning-light.jpg',
+                    dimensions: '1600 × 1066',
+                    backlinkCount: 2,
+                    proposedAlt: 'Sunlight across a linen table',
+                    proposedCaption: null,
+                    model: 'gpt-4o-mini',
+                    totalTokens: 510,
+                    createdRelative: '3m ago',
+                    canDecide: true,
+                    approveUrl: '/cp/ai/proposals/11/approve',
+                    rejectUrl: '/cp/ai/proposals/11/reject',
+                },
+            ],
+            seoProposals: [
+                {
+                    id: 21,
+                    entryId: '01JSEO1',
+                    collection: 'articles',
+                    collectionTitle: 'Articles',
+                    site: 'default',
+                    siteDomain: 'fieldnotes.dev',
+                    entryTitle: 'Quiet tools for editorial work',
+                    entryUri: '/articles/quiet-tools',
+                    entryStatus: 'published',
+                    missingSummary: 'Missing meta title & description',
+                    beforeTitle: null,
+                    beforeDescription: null,
+                    proposedTitle: 'Quiet Editorial Tools — Fieldnotes',
+                    proposedDescription: 'How calm workflows keep writers focused.',
+                    proposedExcerpt: null,
+                    model: 'gpt-4o-mini',
+                    totalTokens: 640,
+                    createdRelative: '4m ago',
+                    canDecide: true,
+                    editUrl: '/cp/collections/articles/entries/01JSEO1',
+                    approveUrl: '/cp/ai/proposals/21/approve',
+                    rejectUrl: '/cp/ai/proposals/21/reject',
+                },
+            ],
+            summary: {
+                totalCallsToday: 2,
+                totalCalls: 2,
+                mcpCount: 1,
+                builtinAiCount: 1,
+                heldCount: 0,
+                failedCount: 0,
+                passedCount: 1,
+                altTextProposalsCount: 1,
+                seoProposalsCount: 1,
+                activeWorkflowsCount: 1,
+                draftOnlyPolicy: true,
+                canManageTokens: true,
+            },
+            tokensUrl: '/cp/settings/tokens',
+            approveAllAltUrl: '/cp/ai/proposals/approve-all',
+        };
+    }
+
+    it('approves durable workflow step, filters Activity by source with mono usage, and reviews Alt text & SEO proposals', async () => {
+        mockPageProps = { ...baseSharedProps(true), ...makeWave6InboxPayload() };
+        const fetchMock = vi.fn().mockResolvedValue({
+            ok: true,
+            status: 200,
+            json: async () => ({ ok: true, message: 'Done.' }),
+        });
+        vi.stubGlobal('fetch', fetchMock);
+
+        renderWithTooltip(<AiInboxPage />);
+
+        // Active workflows strip + durable approval card
+        expect(screen.getByTestId('ai-active-workflows-strip')).toBeInTheDocument();
+        fireEvent.click(screen.getByTestId('ai-approval-approve-wf_call_1'));
+        await waitFor(() => {
+            expect(fetchMock).toHaveBeenCalledWith(
+                '/cp/api/ai/tasks/01JTASK1/decide',
+                expect.objectContaining({ method: 'POST' }),
+            );
+        });
+
+        // Cancel workflow button
+        fireEvent.click(screen.getByTestId('cancel-workflow-wf_task_1'));
+        await waitFor(() => {
+            expect(fetchMock).toHaveBeenCalledWith(
+                '/cp/ai/workflows/wf_task_1/cancel',
+                expect.objectContaining({ method: 'POST' }),
+            );
+        });
+
+        // Default tab is alt-text (0 pending reviews, 1 alt proposal) -> edit & approve
+        expect(screen.getByTestId('inbox-alt-text-panel')).toBeInTheDocument();
+        fireEvent.change(screen.getByTestId('alt-proposal-input-11'), {
+            target: { value: 'Edited linen table alt text' },
+        });
+        fireEvent.click(screen.getByTestId('approve-alt-11'));
+        await waitFor(() => {
+            expect(fetchMock).toHaveBeenCalledWith(
+                '/cp/ai/proposals/11/approve',
+                expect.objectContaining({ method: 'POST' }),
+            );
+        });
+
+        // Approve all alt text forwards inline edits in `overrides`
+        fireEvent.click(screen.getByTestId('btn-approve-all-alt'));
+        await waitFor(() => {
+            expect(fetchMock).toHaveBeenCalledWith(
+                '/cp/ai/proposals/approve-all',
+                expect.objectContaining({ method: 'POST' }),
+            );
+        });
+        const approveAllCall = fetchMock.mock.calls.find(([u]) =>
+            String(u).endsWith('/ai/proposals/approve-all'),
+        );
+        const approveAllBody = JSON.parse(String(approveAllCall?.[1]?.body ?? '{}'));
+        expect(approveAllBody).toEqual({
+            kind: 'alt_text',
+            overrides: { '11': 'Edited linen table alt text' },
+        });
+
+        // Switch to SEO metadata tab -> verify Search result preview & Apply SEO update
+        fireEvent.click(screen.getByTestId('inbox-tab-seo'));
+        expect(screen.getByTestId('seo-proposal-detail')).toBeInTheDocument();
+        expect(screen.getByText('Published · stays live while in review')).toBeInTheDocument();
+        fireEvent.click(screen.getByTestId('btn-apply-seo-proposal'));
+        await waitFor(() => {
+            expect(fetchMock).toHaveBeenCalledWith(
+                '/cp/ai/proposals/21/approve',
+                expect.objectContaining({ method: 'POST' }),
+            );
+        });
+
+        // Switch to Activity tab -> filter All | MCP Agents | Built-in AI and verify mono usage
+        fireEvent.click(screen.getByTestId('inbox-tab-activity'));
+        expect(screen.getByText('gpt-4o-mini · 4.2k tokens')).toBeInTheDocument();
+        expect(screen.getByText('14 ms')).toBeInTheDocument();
+
+        fireEvent.click(screen.getByTestId('source-filter-builtin_ai'));
+        expect(screen.getByText('Bulk alt text')).toBeInTheDocument();
+        expect(screen.queryByText('upsert_entry')).not.toBeInTheDocument();
+
+        fireEvent.click(screen.getByTestId('source-filter-mcp'));
+        expect(screen.getByText('upsert_entry')).toBeInTheDocument();
+        expect(screen.queryByText('Bulk alt text')).not.toBeInTheDocument();
+    });
+});
+
+// ===========================================================================
+// 3. Settings/Ai.tsx (Policy switches, budget, secret-free providers, reindex)
+// ===========================================================================
+
+describe('Settings/Ai.tsx', () => {
+    const sampleSettingsAi: SettingsAiPayload = {
+        aiSettings: {
+            enabled: true,
+            draftOnlyPolicy: true,
+            modelTier: 'balanced',
+            dailyTokenUsage: 24500,
+            dailyTokenBudget: 100000,
+            providers: [
+                {
+                    capability: 'text',
+                    label: 'Text',
+                    providerChain: 'laravel-cloud → anthropic',
+                    configured: true,
+                    policyEnabled: true,
+                },
+                {
+                    capability: 'images',
+                    label: 'Images',
+                    providerChain: 'openai',
+                    configured: false,
+                    policyEnabled: false,
+                },
+            ],
+        },
+        semanticSearch: {
+            enabled: true,
+            backendLabel: 'SQLite cosine',
+            indexedEntries: 12,
+            totalEntries: 14,
+            lastSyncedLabel: 'synced 5m ago',
+        },
+        lastSaved: {
+            dateLabel: 'Dec 20',
+            relativeLabel: '10m ago',
+            actor: 'Theo Brennan',
+            commitHash: 'a3f9c21',
+        },
+        configPath: 'config/stoke.yaml',
+        saveUrl: '/cp/settings/ai',
+        reindexEmbeddingsUrl: '/cp/settings/reindex',
+        settingsUrl: '/cp/settings',
+        tokensUrl: '/cp/settings/tokens',
+    };
+
+    it('renders secret-free provider table, budget bar, policy switches, saves updates, and triggers semantic reindex', async () => {
+        mockPageProps = { ...baseSharedProps(true), ...sampleSettingsAi };
+        const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
+            if (url.endsWith('/settings/ai')) {
+                return new Response(
+                    JSON.stringify({ ok: true, message: 'AI settings saved and reloaded.' }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            if (url.endsWith('/settings/reindex')) {
+                return new Response(
+                    JSON.stringify({
+                        ok: true,
+                        indexedEntries: 14,
+                        totalEntries: 14,
+                        backendLabel: 'SQLite cosine',
+                        lastSyncedLabel: 'synced just now',
+                        message: 'Reindexed embeddings (2 updated).',
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                );
+            }
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        });
+        vi.stubGlobal('fetch', fetchMock);
+
+        const { container } = renderWithTooltip(<SettingsAiPage />);
+
+        // Strict zero-secrets invariant: zero password inputs or API key text inputs
+        expect(container.querySelectorAll('input[type="password"]')).toHaveLength(0);
+        expect(screen.getByText('laravel-cloud → anthropic')).toBeInTheDocument();
+        expect(screen.getByText('Configured')).toBeInTheDocument();
+        expect(screen.getByText('Not set')).toBeInTheDocument();
+        expect(screen.getByText('24,500 / 100,000 tokens today')).toBeInTheDocument();
+        expect(screen.getByTestId('semantic-backend-badge')).toHaveTextContent('SQLite cosine');
+
+        // Reindex embeddings
+        fireEvent.click(screen.getByTestId('btn-reindex-embeddings'));
+        await waitFor(() => {
+            expect(fetchMock).toHaveBeenCalledWith(
+                '/cp/settings/reindex',
+                expect.objectContaining({
+                    method: 'POST',
+                    body: JSON.stringify({ semantic: true }),
+                }),
+            );
+        });
+        expect(await screen.findByText('14 / 14')).toBeInTheDocument();
+
+        // Change model tier & toggle draft-only policy -> Save enabled -> PUT /cp/settings/ai
+        expect(screen.getByTestId('settings-ai-save-btn')).toBeDisabled();
+        fireEvent.change(screen.getByTestId('select-ai-model-tier'), {
+            target: { value: 'smartest' },
+        });
+        fireEvent.click(screen.getByTestId('switch-ai-draft-only'));
+        expect(screen.getByTestId('settings-ai-dirty-indicator')).toBeInTheDocument();
+
+        fireEvent.click(screen.getByTestId('settings-ai-save-btn'));
+        await waitFor(() => {
+            expect(fetchMock).toHaveBeenCalledWith(
+                '/cp/settings/ai',
+                expect.objectContaining({ method: 'PUT' }),
+            );
+        });
+        const putCall = fetchMock.mock.calls.find(([u]) => String(u).endsWith('/settings/ai'));
+        const putBody = JSON.parse(String(putCall?.[1]?.body ?? '{}'));
+        expect(putBody).toEqual({
+            enabled: true,
+            draftOnlyPolicy: false,
+            modelTier: 'smartest',
+            embeddingsEnabled: true,
+        });
+    });
+
+    it('disables Reindex embeddings while form has unsaved edits and renders non-modelTier field errors', async () => {
+        mockPageProps = { ...baseSharedProps(true), ...sampleSettingsAi };
+        const fetchMock = vi.fn(async () =>
+            new Response(
+                JSON.stringify({
+                    ok: false,
+                    message: 'Validation failed.',
+                    errors: { enabled: ['Blocked by env override.'] },
+                }),
+                { status: 422, headers: { 'Content-Type': 'application/json' } },
+            ),
+        );
+        vi.stubGlobal('fetch', fetchMock);
+
+        renderWithTooltip(<SettingsAiPage />);
+        expect(screen.getByTestId('btn-reindex-embeddings')).toBeEnabled();
+
+        // Flipping a toggle marks the form dirty and disables Reindex until saved
+        fireEvent.click(screen.getByTestId('switch-ai-draft-only'));
+        expect(screen.getByTestId('btn-reindex-embeddings')).toBeDisabled();
+
+        fireEvent.click(screen.getByTestId('settings-ai-save-btn'));
+        expect(await screen.findByTestId('settings-ai-errors-banner')).toHaveTextContent(
+            'Blocked by env override.',
+        );
+    });
+
+    it('disables alt/credit inputs when canEditMeta is false and keeps AudioTranscriptInspector intact on unrelated prop reload', async () => {
+        const fetchMock = vi.fn(async () =>
+            new Response(
+                JSON.stringify({
+                    ok: true,
+                    path: 'generated/no-meta.png',
+                    url: '/assets/generated/no-meta.png',
+                    mimeType: 'image/png',
+                    width: 1024,
+                    height: 1024,
+                    bytes: 42000,
+                    alt: 'Default alt',
+                    credit: 'AI generated',
+                }),
+                { status: 201, headers: { 'Content-Type': 'application/json' } },
+            ),
+        );
+        vi.stubGlobal('fetch', fetchMock);
+
+        render(
+            <GenerateImageSlideout
+                cpPrefix="/cp"
+                defaultFolder="generated"
+                folders={[]}
+                canEditMeta={false}
+                onGeneratedSaved={vi.fn()}
+                onClose={vi.fn()}
+            />,
+        );
+        fireEvent.change(screen.getByTestId('gen-image-prompt'), {
+            target: { value: 'Study still life' },
+        });
+        fireEvent.click(screen.getByTestId('gen-image-submit-btn'));
+        const img = await screen.findByTestId('gen-image-preview');
+        // Unservable `/assets/...` URL automatically resolves to `/cp/assets/file/...`
+        expect(img).toHaveAttribute('src', '/cp/assets/file/generated/no-meta.png');
+        expect(screen.getByTestId('gen-image-alt-input')).toBeDisabled();
+        expect(screen.getByTestId('gen-image-credit-input')).toBeDisabled();
+
+        // AudioTranscriptInspector preserves duration on unrelated Inertia prop reload
+        const audioAsset = makeAudioAsset();
+        const { container, rerender } = render(
+            <AudioTranscriptInspector
+                asset={audioAsset}
+                cpPrefix="/cp"
+                canEdit
+                aiTranscriptionEnabled
+                onAssetUpdated={vi.fn()}
+            />,
+        );
+        const audioEl = container.querySelector('audio') as HTMLAudioElement;
+        Object.defineProperty(audioEl, 'duration', { value: 95, configurable: true });
+        fireEvent.loadedMetadata(audioEl);
+        expect(screen.getByText('01:35')).toBeInTheDocument();
+
+        // Re-render with same asset.path and a brand-new empty transcriptSegments array reference
+        rerender(
+            <AudioTranscriptInspector
+                asset={{ ...audioAsset, transcriptSegments: [] }}
+                cpPrefix="/cp"
+                canEdit
+                aiTranscriptionEnabled
+                onAssetUpdated={vi.fn()}
+            />,
+        );
+        expect(screen.getByText('01:35')).toBeInTheDocument();
+    });
+});

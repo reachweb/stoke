@@ -9,7 +9,9 @@
 //! - `flash` (`success`, `error`, `info`, `warning`, `toast`)
 //! - `aiPendingCount`
 //! - `reverb` (public browser WebSocket config; NEVER includes `REVERB_APP_SECRET` or `REVERB_APP_ID`)
+//! - `ai` (sanitized read-only AI feature/capability/budget flags; NEVER includes API keys or secrets)
 
+use laravel::config::ai::Ai;
 use laravel::config::broadcasting::{Broadcasting, ConnectionConfig};
 use laravel::http::header::{
     CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderValue, X_CONTENT_TYPE_OPTIONS,
@@ -21,8 +23,12 @@ use serde_json::Value;
 use stoke_core::config::{BrandConfig, SiteConfig, StokeConfig};
 use url::Url;
 
+use crate::compat::ai::{
+    AiStatusReport, build_ai_config_for_workspace, configured_capabilities_map,
+    read_daily_token_usage_readonly,
+};
 use crate::http::handlers::cp::taxonomies::can_view_taxonomy;
-use crate::models::{EditorialReview, User};
+use crate::models::{AiProposal, EditorialReview, User};
 use crate::state::AppState;
 
 /// Session key tracking the currently selected multi-site handle inside the Control Panel.
@@ -341,6 +347,124 @@ fn parse_clean_reverb_origin(raw: &str, allow_ws_schemes: bool) -> Option<Url> {
     Some(parsed)
 }
 
+/// Sanitized per-capability readiness booleans exposed inside `props.ai.capabilities` (`R8.1` Wave 6).
+///
+/// Strictly boolean readiness flags — zero API keys, endpoints, or secrets.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedAiCapabilities {
+    pub text: bool,
+    pub embeddings: bool,
+    pub classification: bool,
+    pub images: bool,
+    pub audio: bool,
+    pub transcription: bool,
+    pub alt_text: bool,
+}
+
+/// Sanitized read-only AI feature posture shared as `props.ai` across Control Panel pages (`R8.1` Wave 6).
+///
+/// Always emitted with `enabled: false` and zero usage metrics for unauthenticated guests
+/// (`/cp/login`, `/cp/setup`). Never serializes API keys, secrets, or provider credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedAiConfig {
+    pub enabled: bool,
+    pub draft_only_policy: bool,
+    pub model_tier: String,
+    pub capabilities: SharedAiCapabilities,
+    pub semantic_search_enabled: bool,
+    pub daily_token_usage: u64,
+    pub daily_token_budget: Option<u64>,
+}
+
+impl SharedAiConfig {
+    /// Fail-closed disabled AI posture returned for unauthenticated guests or disabled workspaces.
+    #[must_use]
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            draft_only_policy: true,
+            model_tier: "balanced".to_owned(),
+            capabilities: SharedAiCapabilities::default(),
+            semantic_search_enabled: false,
+            daily_token_usage: 0,
+            daily_token_budget: None,
+        }
+    }
+
+    /// Computes browser-safe [`SharedAiConfig`] directly from `stoke_config` and `ai_config`
+    /// without running `agent_conversations` schema introspection or provider vector allocations.
+    #[must_use]
+    pub fn from_live_configs(
+        stoke_config: &StokeConfig,
+        ai_config: &Ai,
+        daily_token_usage: u64,
+        authenticated: bool,
+    ) -> Self {
+        if !authenticated {
+            return Self::disabled();
+        }
+        let configured = configured_capabilities_map(stoke_config, ai_config);
+        let cap = |name: &str| configured.get(name).copied().unwrap_or(false);
+        let text = cap("text");
+        let embeddings = cap("embeddings");
+        let capabilities = SharedAiCapabilities {
+            text,
+            embeddings,
+            classification: cap("classification"),
+            images: cap("images"),
+            audio: cap("audio"),
+            transcription: cap("transcription"),
+            alt_text: stoke_config.ai.enabled && stoke_config.ai.media.alt_text_enabled && text,
+        };
+        Self {
+            enabled: stoke_config.ai.enabled,
+            draft_only_policy: stoke_config.ai.draft_only_policy,
+            model_tier: stoke_config.ai.model_tier.as_str().to_owned(),
+            semantic_search_enabled: stoke_config.ai.enabled && embeddings,
+            capabilities,
+            daily_token_usage,
+            daily_token_budget: stoke_config.ai.daily_token_budget,
+        }
+    }
+
+    /// Projects a secret-free [`AiStatusReport`] into browser-safe [`SharedAiConfig`].
+    #[must_use]
+    pub fn from_status_report(report: &AiStatusReport, authenticated: bool) -> Self {
+        if !authenticated {
+            return Self::disabled();
+        }
+        let cap = |name: &str| {
+            report
+                .configured_capabilities
+                .get(name)
+                .copied()
+                .unwrap_or(false)
+        };
+        let text = cap("text");
+        let embeddings = cap("embeddings");
+        let capabilities = SharedAiCapabilities {
+            text,
+            embeddings,
+            classification: cap("classification"),
+            images: cap("images"),
+            audio: cap("audio"),
+            transcription: cap("transcription"),
+            alt_text: report.enabled && report.alt_text_enabled && text,
+        };
+        Self {
+            enabled: report.enabled,
+            draft_only_policy: report.draft_only_policy,
+            model_tier: report.model_tier.as_str().to_owned(),
+            semantic_search_enabled: report.enabled && embeddings,
+            capabilities,
+            daily_token_usage: report.token_budget.used_tokens,
+            daily_token_budget: report.token_budget.daily_limit,
+        }
+    }
+}
+
 /// Computes deterministic 1–2 character initials from a display name.
 #[must_use]
 pub fn initials_for_name(name: &str) -> String {
@@ -524,13 +648,19 @@ pub async fn build_shared_props(request: &Request) -> laravel::Result<Props> {
         })
         .unwrap_or_default();
 
-    // Count pending AI/MCP & editorial reviews when operational DB is available and user is signed in.
+    // Count pending AI/MCP reviews and staged AI proposals when operational DB is available and user is signed in.
     let ai_pending_count: u64 = if auth.user.is_some() {
-        EditorialReview::query()
+        let pending_reviews = EditorialReview::query()
             .filter(EditorialReview::status.eq("in_review"))
             .count()
             .await
-            .unwrap_or(0)
+            .unwrap_or(0);
+        let pending_proposals = AiProposal::query()
+            .filter(AiProposal::status.eq("pending"))
+            .count()
+            .await
+            .unwrap_or(0);
+        pending_reviews.saturating_add(pending_proposals)
     } else {
         0
     };
@@ -550,6 +680,16 @@ pub async fn build_shared_props(request: &Request) -> laravel::Result<Props> {
         auth.user.is_some(),
     );
 
+    let ai = if auth.user.is_some() {
+        let base_ai = app_config.section::<Ai>();
+        let effective_ai = build_ai_config_for_workspace(base_ai, &config)
+            .unwrap_or_else(|_| base_ai.clone());
+        let used_tokens = read_daily_token_usage_readonly().await;
+        SharedAiConfig::from_live_configs(&config, &effective_ai, used_tokens, true)
+    } else {
+        SharedAiConfig::disabled()
+    };
+
     Ok(props! {
         brand,
         auth,
@@ -559,6 +699,7 @@ pub async fn build_shared_props(request: &Request) -> laravel::Result<Props> {
         flash,
         aiPendingCount => ai_pending_count,
         reverb,
+        ai,
     })
 }
 
@@ -912,5 +1053,58 @@ mod tests {
             )
             .enabled
         );
+    }
+
+    #[test]
+    fn shared_ai_config_fails_closed_for_guests_and_never_exposes_secrets() {
+        use laravel::config::{Config, Env};
+        use stoke_core::config::AiModelTier;
+
+        let env = Env::from_iter([("OPENAI_API_KEY", "sk-live-secret-never-leak-to-cp")]);
+        let mut stoke_cfg = StokeConfig::default();
+        stoke_cfg.ai.enabled = true;
+        stoke_cfg.ai.draft_only_policy = true;
+        stoke_cfg.ai.model_tier = AiModelTier::Smartest;
+        stoke_cfg.ai.provider = Some("openai".to_owned());
+        stoke_cfg.ai.daily_token_budget = Some(500_000);
+        stoke_cfg.ai.embeddings.enabled = true;
+        stoke_cfg.ai.media.image_generation_enabled = true;
+
+        let mut cfg = Config::default();
+        crate::compat::ai::configure_laravel_ai_from_stoke(&mut cfg, &env, &stoke_cfg)
+            .expect("configure ai");
+        let report = AiStatusReport::from_configs(
+            &stoke_cfg,
+            cfg.section::<Ai>(),
+            "2026-12-25".to_owned(),
+            142_800,
+            Some(3),
+            true,
+        );
+
+        let guest = SharedAiConfig::from_status_report(&report, false);
+        assert!(!guest.enabled);
+        assert!(!guest.capabilities.text);
+        assert!(!guest.semantic_search_enabled);
+        assert_eq!(guest.daily_token_usage, 0);
+        assert_eq!(guest.daily_token_budget, None);
+
+        let authed = SharedAiConfig::from_status_report(&report, true);
+        assert!(authed.enabled);
+        assert!(authed.draft_only_policy);
+        assert_eq!(authed.model_tier, "smartest");
+        assert!(authed.capabilities.text);
+        assert!(authed.capabilities.embeddings);
+        assert!(authed.capabilities.images);
+        assert!(authed.capabilities.alt_text);
+        assert!(!authed.capabilities.audio);
+        assert!(authed.semantic_search_enabled);
+        assert_eq!(authed.daily_token_usage, 142_800);
+        assert_eq!(authed.daily_token_budget, Some(500_000));
+
+        let serialized = serde_json::to_string(&authed).expect("serialize");
+        assert!(!serialized.contains("sk-live-secret-never-leak-to-cp"));
+        assert!(!serialized.contains("apiKey"));
+        assert!(!serialized.contains("api_key"));
     }
 }

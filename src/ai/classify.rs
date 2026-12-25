@@ -94,13 +94,13 @@ pub async fn evaluate_editorial_readiness(
     entry: &Entry,
     ai_config: &Ai,
 ) -> Result<EditorialReadinessResult, AiServiceError> {
-    ensure_ai_capability(&state.config, ai_config, AiCapability::Classification)?;
-    ensure_daily_budget_available(&state.config.ai).await?;
+    let live_config = state.content_store.config();
+    ensure_ai_capability(&live_config, ai_config, AiCapability::Classification)?;
+    ensure_daily_budget_available(&live_config.ai).await?;
 
     let graph = state.content_store.load();
     let text = extract_classification_text(entry, &graph)?;
-    let site_locale = state
-        .config
+    let site_locale = live_config
         .site(&entry.site)
         .map(|s| s.locale.as_str())
         .unwrap_or("en");
@@ -111,7 +111,7 @@ pub async fn evaluate_editorial_readiness(
         .unwrap_or(entry.collection.as_str());
 
     let ctx = json!({
-        "brand": state.config.brand.name,
+        "brand": live_config.brand.name,
         "collection": collection_title,
         "site": entry.site,
         "locale": site_locale,
@@ -252,8 +252,9 @@ pub async fn suggest_taxonomy_terms_for_entry(
     multi_tag: bool,
     ai_config: &Ai,
 ) -> Result<(Vec<TaxonomyTermSuggestions>, Option<String>, Option<String>, Usage), AiServiceError> {
-    ensure_ai_capability(&state.config, ai_config, AiCapability::Classification)?;
-    ensure_daily_budget_available(&state.config.ai).await?;
+    let live_config = state.content_store.config();
+    ensure_ai_capability(&live_config, ai_config, AiCapability::Classification)?;
+    ensure_daily_budget_available(&live_config.ai).await?;
 
     let clamped_threshold = validate_threshold(threshold)?;
     let graph = state.content_store.load();
@@ -286,7 +287,7 @@ pub async fn suggest_taxonomy_terms_for_entry(
 
         // Re-check daily token budget before each taxonomy call so an earlier taxonomy that
         // exhausts the workspace budget immediately halts subsequent provider calls.
-        ensure_daily_budget_available(&state.config.ai).await?;
+        ensure_daily_budget_available(&live_config.ai).await?;
 
         let terms_by_slug: BTreeMap<&str, &Term> = candidates
             .iter()
@@ -409,7 +410,8 @@ pub async fn classify_entry(
     options: ClassifyEntryOptions,
     ai_config: &Ai,
 ) -> Result<EntryClassificationReport, AiServiceError> {
-    ensure_ai_capability(&state.config, ai_config, AiCapability::Classification)?;
+    let live_config = state.content_store.config();
+    ensure_ai_capability(&live_config, ai_config, AiCapability::Classification)?;
     let threshold = validate_threshold(options.threshold)?;
 
     let mut total_usage = Usage::default();
@@ -496,8 +498,9 @@ pub async fn verify_asset_alt_text(
     threshold: Option<f64>,
     ai_config: &Ai,
 ) -> Result<AltTextVerificationResult, AiServiceError> {
-    ensure_ai_capability(&state.config, ai_config, AiCapability::Classification)?;
-    ensure_daily_budget_available(&state.config.ai).await?;
+    let live_config = state.content_store.config();
+    ensure_ai_capability(&live_config, ai_config, AiCapability::Classification)?;
+    ensure_daily_budget_available(&live_config.ai).await?;
 
     let effective_threshold =
         validate_threshold(threshold.unwrap_or(DEFAULT_ALT_VERIFY_THRESHOLD))?;
@@ -535,7 +538,7 @@ pub async fn verify_asset_alt_text(
     let attachment = safe_asset_attachment(
         &state.media_service,
         &normalized,
-        state.config.ai.media.max_attachment_bytes,
+        live_config.ai.media.max_attachment_bytes,
         RASTER_ATTACHMENT_MIMES,
     )
     .await?;

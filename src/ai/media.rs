@@ -186,28 +186,56 @@ pub async fn generate_asset_alt_text(
     apply: bool,
     ai_config: &Ai,
 ) -> Result<AssetAltTextResult, AiServiceError> {
-    ensure_ai_alt_text_enabled(&state.config, ai_config)?;
-    ensure_daily_budget_available(&state.config.ai).await?;
+    generate_asset_alt_text_in_locale(state, rel_path, apply, None, ai_config).await
+}
+
+/// Generates accessible alt text & optional caption for a stored raster asset in an explicit
+/// optional BCP-47 `language` (falling back to the default site's locale when `None`),
+/// optionally writing `.meta/<file>.yaml` atomically through `MediaService::update_meta`.
+pub async fn generate_asset_alt_text_in_locale(
+    state: &AppState,
+    rel_path: &str,
+    apply: bool,
+    language: Option<&str>,
+    ai_config: &Ai,
+) -> Result<AssetAltTextResult, AiServiceError> {
+    let live_config = state.content_store.config();
+    ensure_ai_alt_text_enabled(&live_config, ai_config)?;
+    ensure_daily_budget_available(&live_config.ai).await?;
+
+    let target_locale = match language.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(lang) => {
+            if lang.len() > 16
+                || !lang
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            {
+                return Err(AiServiceError::invalid_input(
+                    Some("language"),
+                    "Language must be a valid BCP-47 / ISO-639 code (e.g. 'en', 'fr-FR').",
+                ));
+            }
+            lang.to_owned()
+        }
+        None => live_config
+            .default_site()
+            .map(|s| s.locale.clone())
+            .unwrap_or_else(|| "en".to_owned()),
+    };
 
     let normalized = normalize_asset_rel_path(rel_path)?;
     let attachment = safe_asset_attachment(
         &state.media_service,
         &normalized,
-        state.config.ai.media.max_attachment_bytes,
+        live_config.ai.media.max_attachment_bytes,
         RASTER_ATTACHMENT_MIMES,
     )
     .await?;
 
-    let default_locale = state
-        .config
-        .default_site()
-        .map(|s| s.locale.clone())
-        .unwrap_or_else(|| "en".to_owned());
-
     let agent = AssetAltTextAgent::from_config(
-        state.config.brand.name.clone(),
-        default_locale,
-        &state.config.ai,
+        live_config.brand.name.clone(),
+        target_locale,
+        &live_config.ai,
     );
 
     let file_name = normalized.rsplit('/').next().unwrap_or(&normalized);
@@ -307,14 +335,15 @@ pub async fn transcribe_audio_asset(
     options: TranscribeAudioOptions,
     ai_config: &Ai,
 ) -> Result<AudioTranscriptionResult, AiServiceError> {
-    ensure_ai_capability(&state.config, ai_config, AiCapability::Transcription)?;
-    ensure_daily_budget_available(&state.config.ai).await?;
+    let live_config = state.content_store.config();
+    ensure_ai_capability(&live_config, ai_config, AiCapability::Transcription)?;
+    ensure_daily_budget_available(&live_config.ai).await?;
 
     let normalized = normalize_asset_rel_path(rel_path)?;
     let attachment = safe_asset_attachment(
         &state.media_service,
         &normalized,
-        state.config.ai.media.max_attachment_bytes,
+        live_config.ai.media.max_attachment_bytes,
         AUDIO_ATTACHMENT_MIMES,
     )
     .await?;
@@ -353,17 +382,45 @@ pub async fn transcribe_audio_asset(
                 ),
             ));
         }
-        let mut custom = state
-            .media_service
-            .get_meta(&normalized)
-            .await?
-            .map(|m| m.custom)
-            .unwrap_or_default();
-        custom.insert(
-            "transcript".to_owned(),
+        let mut patch = AssetMetaUpdate::new().with_custom_entry(
+            "transcript",
             FieldValue::String(response.text.clone()),
         );
-        let patch = AssetMetaUpdate::new().with_custom(custom);
+        if !response.segments.is_empty()
+            && response.segments.len() <= 500
+            && let Ok(seg_val) = serde_json::to_value(&response.segments)
+            && serde_json::to_vec(&seg_val)
+                .map(|b| b.len().saturating_add(response.text.len()))
+                .unwrap_or(usize::MAX)
+                <= 40 * 1024
+            && let Ok(fv) = serde_json::from_value::<FieldValue>(seg_val)
+        {
+            let patch_with_segments = patch.clone().with_custom_entry("transcript_segments", fv);
+            match state
+                .media_service
+                .update_meta(&normalized, patch_with_segments)
+                .await
+            {
+                Ok(_) => {
+                    state.invalidate_media_metadata_cache(Some(&normalized));
+                    return Ok(AudioTranscriptionResult {
+                        path: normalized,
+                        text: response.text,
+                        segments: response.segments,
+                        saved_to_meta: true,
+                        provider: response.provider,
+                        model: response.model,
+                        usage: response.usage,
+                    });
+                }
+                Err(stoke_media::MediaError::SidecarSerialize(_)) => {
+                    // Segments expanded past the 64 KiB / 5,000-node YAML budget; fall back to
+                    // saving the transcript text alone without bricking `.meta/*.yaml`.
+                    patch = patch.without_custom_key("transcript_segments");
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
         state.media_service.update_meta(&normalized, patch).await?;
         state.invalidate_media_metadata_cache(Some(&normalized));
         true
@@ -430,8 +487,9 @@ pub async fn narrate_entry_audio(
     options: NarrateEntryOptions,
     ai_config: &Ai,
 ) -> Result<ArticleNarrationResult, AiServiceError> {
-    ensure_ai_capability(&state.config, ai_config, AiCapability::Audio)?;
-    ensure_daily_budget_available(&state.config.ai).await?;
+    let live_config = state.content_store.config();
+    ensure_ai_capability(&live_config, ai_config, AiCapability::Audio)?;
+    ensure_daily_budget_available(&live_config.ai).await?;
 
     let graph = state.content_store.load();
     let (title, body_text) = extract_searchable_entry_fields_in_graph(entry, &graph);
@@ -496,8 +554,7 @@ pub async fn narrate_entry_audio(
     let safe_collection = sanitize_slug(&entry.collection).unwrap_or_else(|| "entries".to_owned());
     let safe_slug =
         sanitize_slug(&entry.slug).unwrap_or_else(|| entry.id.to_ascii_lowercase());
-    let is_default_site = state
-        .config
+    let is_default_site = live_config
         .default_site()
         .is_some_and(|s| s.handle == entry.site);
     let target_path = if is_default_site {
@@ -646,8 +703,9 @@ pub async fn generate_image_asset(
     options: GenerateImageOptions,
     ai_config: &Ai,
 ) -> Result<GeneratedImageAssetResult, AiServiceError> {
-    ensure_ai_capability(&state.config, ai_config, AiCapability::Images)?;
-    ensure_daily_budget_available(&state.config.ai).await?;
+    let live_config = state.content_store.config();
+    ensure_ai_capability(&live_config, ai_config, AiCapability::Images)?;
+    ensure_daily_budget_available(&live_config.ai).await?;
 
     let clean_prompt = options.prompt.trim();
     if clean_prompt.is_empty() {
@@ -696,7 +754,7 @@ pub async fn generate_image_asset(
         let ref_attachment = safe_asset_attachment(
             &state.media_service,
             ref_path,
-            state.config.ai.media.max_attachment_bytes,
+            live_config.ai.media.max_attachment_bytes,
             RASTER_ATTACHMENT_MIMES,
         )
         .await?;

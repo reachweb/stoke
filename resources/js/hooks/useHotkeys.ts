@@ -204,6 +204,7 @@ export interface StudioHotkeysHandlers {
     onTogglePreview?: () => void;
     onToggleInspector?: () => void;
     onToggleFocusMode?: () => void;
+    onToggleAiStudio?: () => void;
     onGoToCollections?: () => void;
     onGoToHome?: () => void;
     onGoToInbox?: () => void;
@@ -282,6 +283,16 @@ export function useHotkeys(handlers: StudioHotkeysHandlers): void {
                     event.preventDefault();
                     clearChord();
                     current.onToggleFocusMode();
+                }
+                return;
+            }
+
+            // Cmd+J / Ctrl+J — Toggle AI Studio Slideout (`frame:xe05r5do3d`)
+            if (mod && !event.altKey && !event.shiftKey && key === 'j') {
+                if (current.onToggleAiStudio) {
+                    event.preventDefault();
+                    clearChord();
+                    current.onToggleAiStudio();
                 }
                 return;
             }

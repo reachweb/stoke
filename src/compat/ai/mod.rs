@@ -33,5 +33,5 @@ pub use config::{
 pub(crate) use config::configure_laravel_ai_from_stoke;
 pub use status::{
     AiCapabilityStatus, AiProviderStatus, AiStatusReport, AiTokenBudgetStatus,
-    build_ai_status_report,
+    build_ai_status_report, configured_capabilities_map, read_daily_token_usage_readonly,
 };

@@ -16,42 +16,117 @@
 //! - `POST /cp/api/ai/assets/transcribe` (`assets.edit`)
 //! - `POST /cp/api/ai/assets/generate` (`assets.upload`)
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
+use chrono::Utc;
 use laravel::auth::Authenticated;
+use laravel::cache;
 use laravel::config::ai::Ai;
 use laravel::container::Inject;
+use laravel::db;
 use laravel::http::{Request, Response, StatusCode};
+use laravel::model::create;
 use laravel::routing::Params;
+use laravel::time::ToSpan;
 use laravel::workflow::Started;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use stoke_core::models::Entry;
+use stoke_media::normalize_asset_rel_path;
 
 use crate::ai::agents::{extract_localizable_source, generate_seo_meta_for_entry};
 use crate::ai::classify::{
     ClassifyEntryOptions, DEFAULT_TAXONOMY_THRESHOLD, classify_entry, verify_asset_alt_text,
 };
-use crate::ai::ensure_daily_budget_available;
+use crate::ai::{AiServiceError, ensure_daily_budget_available};
 use crate::ai::media::{
     GenerateImageOptions, NarrateEntryOptions, TranscribeAudioOptions, generate_asset_alt_text,
-    generate_image_asset, narrate_entry_audio, transcribe_audio_asset,
+    generate_asset_alt_text_in_locale, generate_image_asset, is_alt_text_raster_mime,
+    narrate_entry_audio, transcribe_audio_asset,
 };
 use crate::compat::ai::{AiCapability, ensure_ai_alt_text_enabled, ensure_ai_capability};
+use crate::compat::workflow::chrono_to_jiff;
+use crate::events::McpActionLogged;
 use crate::http::errors::{cp_json_error, cp_json_error_with};
 use crate::http::handlers::cp::ai_shared::{
     ai_json_response, enforce_ai_rate_limit, read_optional_json, read_required_json,
 };
+use crate::http::handlers::cp::assets::{
+    encode_url_path, guess_mime_from_filename, sanitize_folder_rel_path,
+};
 use crate::http::handlers::cp::entries::{
     load_user_roles, record_cp_audit, roles_allow_any, roles_allow_permission,
 };
-use crate::models::User;
+use crate::models::{AiProposal, User};
 use crate::state::AppState;
 use crate::workflows::AiTranslateEntryWorkflow;
 
 // ============================================================================
 // Request Payloads
 // ============================================================================
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct SeoRequestPayload {
+    #[serde(default, alias = "stage_proposal")]
+    stage_proposal: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct BulkAltTextRequestPayload {
+    #[serde(default)]
+    folder: Option<String>,
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    language: Option<String>,
+}
+
+/// Maximum raster images processed synchronously per bulk alt-text request so a single HTTP
+/// call cannot amplify `ai.rate_limit_rpm` or tie up web workers across reverse-proxy timeouts.
+const MAX_BULK_ALT_TEXT_BATCH: usize = 10;
+
+/// Atomically supersedes prior pending proposals for `(kind, target_key)` and inserts a new
+/// pending [`AiProposal`] inside a single database transaction (`v0.5.0` retry-safe).
+async fn stage_ai_proposal(
+    kind: &'static str,
+    target_key: String,
+    collection: Option<String>,
+    site: Option<String>,
+    payload_str: String,
+    requested_by_user_id: i64,
+) -> laravel::Result<AiProposal> {
+    let now_ts = chrono_to_jiff(Utc::now()).unwrap_or_else(|_| laravel::now().timestamp());
+    db::transaction(async move |_tx| {
+        db::table("ai_proposals")
+            .filter(db::col("kind").eq(kind))
+            .filter(db::col("status").eq("pending"))
+            .filter(db::col("target_key").eq(target_key.as_str()))
+            .update(db::values! {
+                status: "rejected",
+                decided_at: now_ts,
+                updated_at: now_ts,
+            })
+            .await?;
+        create!(AiProposal {
+            kind,
+            status: "pending",
+            target_key,
+            collection,
+            site,
+            payload_json: payload_str,
+            requested_by_user_id: Some(requested_by_user_id),
+            decided_by_user_id: None,
+            decided_at: None,
+        })
+        .await
+    })
+    .await
+}
 
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -158,6 +233,7 @@ pub async fn entry_seo(
     Params((collection, id)): Params<(String, String)>,
     Authenticated(user): Authenticated<User>,
     state: Inject<AppState>,
+    mut request: Request,
 ) -> laravel::Result<Response> {
     let app_cfg = laravel::config();
     let ai_cfg = app_cfg.section::<Ai>();
@@ -179,20 +255,64 @@ pub async fn entry_seo(
         Err(resp) => return Ok(resp),
     };
 
+    let payload: SeoRequestPayload = match read_optional_json(&mut request).await {
+        Ok(p) => p,
+        Err(resp) => return Ok(resp),
+    };
+
     match generate_seo_meta_for_entry(&state, &entry, ai_cfg).await {
-        Ok(result) => Ok(ai_json_response(
-            StatusCode::OK,
-            json!({
-                "ok": true,
-                "entryId": entry.id,
-                "collection": entry.collection,
-                "site": entry.site,
-                "meta": result.meta,
-                "provider": result.provider,
-                "model": result.model,
-                "usage": result.usage,
-            }),
-        )),
+        Ok(result) => {
+            let mut proposal_id: Option<i64> = None;
+            if payload.stage_proposal {
+                let proposal_payload = json!({
+                    "seoTitle": result.meta.seo_title,
+                    "seoDescription": result.meta.seo_description,
+                    "excerpt": result.meta.excerpt,
+                    "suggestedKeywords": result.meta.suggested_keywords,
+                    "provider": result.provider,
+                    "model": result.model,
+                    "totalTokens": result.usage.total_tokens(),
+                });
+                let payload_str =
+                    serde_json::to_string(&proposal_payload).unwrap_or_else(|_| "{}".to_owned());
+                let created = stage_ai_proposal(
+                    "seo_metadata",
+                    entry.id.clone(),
+                    Some(entry.collection.clone()),
+                    Some(entry.site.clone()),
+                    payload_str,
+                    user.id,
+                )
+                .await?;
+                proposal_id = Some(created.id);
+                let _ = laravel::event::dispatch(McpActionLogged {
+                    actor_type: "ai_sdk".to_owned(),
+                    actor_id: Some(user.name.clone()),
+                    transport: Some("laravel_ai".to_owned()),
+                    action: "ai.seo.proposed".to_owned(),
+                    target_path: Some(entry.source_path.to_string_lossy().replace('\\', "/")),
+                    outcome: "awaiting_approval".to_owned(),
+                    duration_ms: None,
+                    created_at: chrono::Utc::now().to_rfc3339(),
+                })
+                .await;
+            }
+
+            Ok(ai_json_response(
+                StatusCode::OK,
+                json!({
+                    "ok": true,
+                    "entryId": entry.id,
+                    "collection": entry.collection,
+                    "site": entry.site,
+                    "meta": result.meta,
+                    "proposalId": proposal_id,
+                    "provider": result.provider,
+                    "model": result.model,
+                    "usage": result.usage,
+                }),
+            ))
+        }
         Err(err) => Ok(err.into_cp_response()),
     }
 }
@@ -225,7 +345,8 @@ pub async fn entry_translate(
         Err(resp) => return Ok(resp),
     };
 
-    if let Err(err) = ensure_daily_budget_available(&state.config.ai).await {
+    let live_config = state.content_store.config();
+    if let Err(err) = ensure_daily_budget_available(&live_config.ai).await {
         return Ok(err.into_cp_response());
     }
 
@@ -240,7 +361,7 @@ pub async fn entry_translate(
         &entry,
         &target_site,
         payload.overwrite,
-        state.config.ai.draft_only_policy,
+        live_config.ai.draft_only_policy,
     ) {
         Ok(src) => src,
         Err(err) => return Ok(err.into_cp_response()),
@@ -266,6 +387,7 @@ pub async fn entry_translate(
     .attribute("entry_id", &source.origin_entry_id)
     .attribute("collection", &collection)
     .attribute("target_site", &trimmed_target)
+    .attribute("owner_user_id", user.id.to_string())
     .await?;
 
     let (run_id, already_running) = match started {
@@ -305,7 +427,7 @@ pub async fn entry_translate(
             "originSite": source.origin_site,
             "sourceSite": source.source_site,
             "targetSite": trimmed_target,
-            "draftOnlyPolicy": state.config.ai.draft_only_policy,
+            "draftOnlyPolicy": live_config.ai.draft_only_policy,
             "status": "queued",
         }),
     ))
@@ -478,10 +600,11 @@ pub async fn asset_alt_text(
 
     let app_cfg = laravel::config();
     let ai_cfg = app_cfg.section::<Ai>();
-    if !state.config.ai.enabled {
+    let live_config = state.content_store.config();
+    if !live_config.ai.enabled {
         // Fail closed with 503 ai_not_configured immediately when AI is disabled globally,
         // before parsing request body details.
-        if let Err(err) = ensure_ai_capability(&state.config, ai_cfg, AiCapability::Text) {
+        if let Err(err) = ensure_ai_capability(&live_config, ai_cfg, AiCapability::Text) {
             return Ok(err.into_cp_response());
         }
     }
@@ -492,24 +615,24 @@ pub async fn asset_alt_text(
     };
 
     if payload.verify_only {
-        if let Err(err) = ensure_ai_capability(&state.config, ai_cfg, AiCapability::Classification)
+        if let Err(err) = ensure_ai_capability(&live_config, ai_cfg, AiCapability::Classification)
         {
             return Ok(err.into_cp_response());
         }
     } else {
-        if let Err(err) = ensure_ai_alt_text_enabled(&state.config, ai_cfg) {
+        if let Err(err) = ensure_ai_alt_text_enabled(&live_config, ai_cfg) {
             return Ok(err.into_cp_response());
         }
         if payload.verify
             && let Err(err) =
-                ensure_ai_capability(&state.config, ai_cfg, AiCapability::Classification)
+                ensure_ai_capability(&live_config, ai_cfg, AiCapability::Classification)
         {
             return Ok(err.into_cp_response());
         }
     }
 
     if let Err(resp) =
-        enforce_ai_rate_limit(user.id, "assets.alt_text", state.config.ai.rate_limit_rpm).await
+        enforce_ai_rate_limit(user.id, "assets.alt_text", live_config.ai.rate_limit_rpm).await
     {
         return Ok(resp);
     }
@@ -590,6 +713,321 @@ pub async fn asset_alt_text(
     ))
 }
 
+/// `POST /cp/api/ai/assets/alt-text/bulk` — Generates alt-text proposals for missing-alt or
+/// selected raster assets and stages them in `ai_proposals` for human approval in AI / MCP Inbox
+/// without mutating `.meta/*.yaml` sidecar files (`assets.edit`, `frame:dcogwqss4l`).
+pub async fn asset_alt_text_bulk(
+    Authenticated(user): Authenticated<User>,
+    state: Inject<AppState>,
+    mut request: Request,
+) -> laravel::Result<Response> {
+    let roles = load_user_roles(&user).await;
+    if !roles_allow_any(&user, &roles, &["assets.edit", "assets.manage"], None) {
+        return Ok(ai_forbidden(
+            "assets.edit",
+            None,
+            "Generating asset alt text requires the `assets.edit` permission.",
+        ));
+    }
+
+    let live_cfg = state.content_store.config();
+    let app_cfg = laravel::config();
+    let ai_cfg = app_cfg.section::<Ai>();
+    if let Err(err) = ensure_ai_alt_text_enabled(&live_cfg, ai_cfg) {
+        return Ok(err.into_cp_response());
+    }
+
+    if let Err(err) = ensure_daily_budget_available(&live_cfg.ai).await {
+        return Ok(err.into_cp_response());
+    }
+
+    // Scale bulk RPM down by batch size so one user cannot amplify `ai.rate_limit_rpm` 10×.
+    let bulk_rpm = (live_cfg.ai.rate_limit_rpm / u32::try_from(MAX_BULK_ALT_TEXT_BATCH).unwrap_or(10))
+        .max(1);
+    if let Err(resp) = enforce_ai_rate_limit(user.id, "assets.alt_text_bulk", bulk_rpm).await {
+        return Ok(resp);
+    }
+
+    let payload: BulkAltTextRequestPayload = match read_optional_json(&mut request).await {
+        Ok(p) => p,
+        Err(resp) => return Ok(resp),
+    };
+
+    if payload.paths.len() > MAX_BULK_ALT_TEXT_BATCH {
+        return Ok(cp_json_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "batch_too_large",
+            format!(
+                "Select at most {MAX_BULK_ALT_TEXT_BATCH} images per bulk alt-text run (received {}).",
+                payload.paths.len()
+            ),
+        ));
+    }
+
+    let clean_language = match payload
+        .language
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(lang) => {
+            if lang.len() > 16
+                || !lang
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            {
+                return Ok(cp_json_error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_language",
+                    "Language must be a valid BCP-47 / ISO-639 code (e.g. 'en', 'fr-FR').",
+                ));
+            }
+            Some(lang.to_owned())
+        }
+        None => None,
+    };
+
+    let folder = match sanitize_folder_rel_path(payload.folder.as_deref().unwrap_or("")) {
+        Ok(f) => f,
+        Err(msg) => {
+            return Ok(cp_json_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_folder",
+                msg,
+            ));
+        }
+    };
+
+    let mut targets: Vec<String> = Vec::new();
+    let mut seen_targets: HashSet<String> = HashSet::new();
+    let use_selected = payload
+        .scope
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("selected"))
+        || !payload.paths.is_empty();
+
+    if use_selected {
+        for raw in &payload.paths {
+            let Ok(norm) = normalize_asset_rel_path(raw) else {
+                continue;
+            };
+            if seen_targets.insert(norm.clone()) {
+                targets.push(norm);
+            }
+            if targets.len() >= MAX_BULK_ALT_TEXT_BATCH {
+                break;
+            }
+        }
+    } else {
+        let items = match state.media_service.list_folder(&folder, true).await {
+            Ok(items) => items,
+            Err(err) => {
+                tracing::error!(error = %err, folder = %folder, "failed listing assets for bulk alt text");
+                return Ok(cp_json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "storage_list_failed",
+                    "Could not scan asset folder for missing alt text.",
+                ));
+            }
+        };
+        for item in items {
+            let filename = item.path.rsplit('/').next().unwrap_or(&item.path);
+            let mime = item
+                .meta
+                .as_ref()
+                .map(|m| m.mime.as_str())
+                .unwrap_or_else(|| guess_mime_from_filename(filename));
+            let has_alt = item
+                .meta
+                .as_ref()
+                .and_then(|m| m.alt.as_deref())
+                .is_some_and(|s| !s.trim().is_empty());
+            if is_alt_text_raster_mime(mime) && !has_alt && seen_targets.insert(item.path.clone()) {
+                targets.push(item.path);
+                if targets.len() >= MAX_BULK_ALT_TEXT_BATCH {
+                    break;
+                }
+            }
+        }
+    }
+
+    if targets.is_empty() {
+        return Ok(ai_json_response(
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "stagedCount": 0,
+                "failedCount": 0,
+                "proposals": [],
+                "message": "No raster images without alt text found in this scope.",
+            }),
+        ));
+    }
+
+    // Prevent concurrent bulk runs per workspace from stacking vision API calls.
+    let lock = cache::lock("stoke:ai:assets:alt_text_bulk", 5.minutes())?;
+    let state_arc = state.clone();
+    let user_id = user.id;
+    let language_clone = clean_language.clone();
+    let targets_for_lock = targets.clone();
+    let ai_cfg_owned = ai_cfg.clone();
+
+    let locked_result = lock
+        .get(|| async move {
+            let mut staged: Vec<Value> = Vec::new();
+            let mut failed_count: usize = 0;
+            let mut total_tokens: u64 = 0;
+            let mut last_model = String::new();
+            let mut stopped_reason: Option<String> = None;
+
+            for (idx, path) in targets_for_lock.iter().enumerate() {
+                match generate_asset_alt_text_in_locale(
+                    &state_arc,
+                    path,
+                    false,
+                    language_clone.as_deref(),
+                    &ai_cfg_owned,
+                )
+                .await
+                {
+                    Ok(generated) => {
+                        total_tokens = total_tokens.saturating_add(generated.usage.total_tokens());
+                        last_model = generated.model.clone();
+                        let payload_val = json!({
+                            "alt": generated.alt,
+                            "caption": generated.caption,
+                            "provider": generated.provider,
+                            "model": generated.model,
+                            "totalTokens": generated.usage.total_tokens(),
+                            "language": language_clone,
+                        });
+                        let payload_str =
+                            serde_json::to_string(&payload_val).unwrap_or_else(|_| "{}".to_owned());
+                        match stage_ai_proposal(
+                            "alt_text",
+                            generated.path.clone(),
+                            None,
+                            None,
+                            payload_str,
+                            user_id,
+                        )
+                        .await
+                        {
+                            Ok(created) => {
+                                staged.push(json!({
+                                    "id": created.id,
+                                    "path": generated.path,
+                                    "alt": generated.alt,
+                                    "caption": generated.caption,
+                                }));
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    path = %generated.path,
+                                    "failed staging bulk alt-text proposal"
+                                );
+                                failed_count += 1;
+                            }
+                        }
+                    }
+                    Err(AiServiceError::BudgetExhausted) => {
+                        failed_count += targets_for_lock.len().saturating_sub(idx);
+                        stopped_reason =
+                            Some("Daily AI token budget exhausted; stopped remaining items.".to_owned());
+                        break;
+                    }
+                    Err(AiServiceError::Unavailable(err)) => {
+                        failed_count += targets_for_lock.len().saturating_sub(idx);
+                        stopped_reason = Some(err.message().to_owned());
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, path = %path, "bulk alt-text item failed");
+                        failed_count += 1;
+                    }
+                }
+            }
+
+            Ok::<_, laravel::Error>((staged, failed_count, total_tokens, last_model, stopped_reason))
+        })
+        .await?;
+
+    let Some((staged, failed_count, total_tokens, last_model, stopped_reason)) = locked_result
+    else {
+        return Ok(cp_json_error(
+            StatusCode::CONFLICT,
+            "bulk_alt_text_in_progress",
+            "A bulk alt-text generation run is already in progress.",
+        ));
+    };
+
+    let cp_prefix = live_cfg.brand.cp_prefix.trim_end_matches('/');
+    let folder_label = if folder.is_empty() {
+        "assets".to_owned()
+    } else {
+        folder.clone()
+    };
+    let summary_json = json!({
+        "folder": folder_label,
+        "staged": staged.len(),
+        "failed": failed_count,
+        "model": last_model,
+        "total_tokens": total_tokens,
+        "requested_by": user.name,
+    });
+    record_cp_audit(
+        &user,
+        "cp.ai.assets.alt_text_bulk",
+        Some(folder_label.clone()),
+        Some(summary_json.to_string()),
+        None,
+        None,
+    )
+    .await;
+
+    let _ = laravel::event::dispatch(McpActionLogged {
+        actor_type: "ai_sdk".to_owned(),
+        actor_id: Some(user.name.clone()),
+        transport: Some("laravel_ai".to_owned()),
+        action: "ai.alt_text.staged".to_owned(),
+        target_path: Some(folder_label),
+        outcome: "awaiting_approval".to_owned(),
+        duration_ms: None,
+        created_at: chrono::Utc::now().to_rfc3339(),
+    })
+    .await;
+
+    let message = match (&stopped_reason, staged.len(), failed_count) {
+        (Some(reason), 0, _) => reason.clone(),
+        (Some(reason), n, _) => format!(
+            "Staged {n} alt-text {} before stopping: {reason}",
+            if n == 1 { "proposal" } else { "proposals" }
+        ),
+        (None, n, 0) => format!(
+            "Staged {n} alt-text {} in AI / MCP Inbox for review.",
+            if n == 1 { "proposal" } else { "proposals" }
+        ),
+        (None, n, f) => format!(
+            "Staged {n} alt-text {} ({f} failed) in AI / MCP Inbox for review.",
+            if n == 1 { "proposal" } else { "proposals" }
+        ),
+    };
+
+    Ok(ai_json_response(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "stagedCount": staged.len(),
+            "failedCount": failed_count,
+            "stoppedReason": stopped_reason,
+            "proposals": staged,
+            "inboxUrl": format!("{cp_prefix}/ai-inbox?tab=alt-text"),
+            "message": message,
+        }),
+    ))
+}
+
 /// `POST /cp/api/ai/assets/transcribe` — Transcribe stored audio asset with optional speaker
 /// diarization and `.meta/*.yaml` persistence (`assets.edit`).
 pub async fn asset_transcribe(
@@ -608,12 +1046,13 @@ pub async fn asset_transcribe(
 
     let app_cfg = laravel::config();
     let ai_cfg = app_cfg.section::<Ai>();
-    if let Err(err) = ensure_ai_capability(&state.config, ai_cfg, AiCapability::Transcription) {
+    let live_config = state.content_store.config();
+    if let Err(err) = ensure_ai_capability(&live_config, ai_cfg, AiCapability::Transcription) {
         return Ok(err.into_cp_response());
     }
 
     if let Err(resp) =
-        enforce_ai_rate_limit(user.id, "assets.transcribe", state.config.ai.rate_limit_rpm).await
+        enforce_ai_rate_limit(user.id, "assets.transcribe", live_config.ai.rate_limit_rpm).await
     {
         return Ok(resp);
     }
@@ -683,12 +1122,13 @@ pub async fn asset_generate(
 
     let app_cfg = laravel::config();
     let ai_cfg = app_cfg.section::<Ai>();
-    if let Err(err) = ensure_ai_capability(&state.config, ai_cfg, AiCapability::Images) {
+    let live_config = state.content_store.config();
+    if let Err(err) = ensure_ai_capability(&live_config, ai_cfg, AiCapability::Images) {
         return Ok(err.into_cp_response());
     }
 
     if let Err(resp) =
-        enforce_ai_rate_limit(user.id, "assets.generate", state.config.ai.rate_limit_rpm).await
+        enforce_ai_rate_limit(user.id, "assets.generate", live_config.ai.rate_limit_rpm).await
     {
         return Ok(resp);
     }
@@ -724,12 +1164,16 @@ pub async fn asset_generate(
             )
             .await;
 
+            let cp_prefix = live_config.brand.cp_prefix.trim_end_matches('/');
+            let cp_preview_url = format!("{cp_prefix}/assets/file/{}", encode_url_path(&result.path));
+
             Ok(ai_json_response(
                 StatusCode::CREATED,
                 json!({
                     "ok": true,
                     "path": result.path,
-                    "url": result.url,
+                    "url": cp_preview_url,
+                    "publicUrl": result.url,
                     "mimeType": result.mime_type,
                     "width": result.width,
                     "height": result.height,
@@ -788,11 +1232,12 @@ async fn authorize_and_load_entry(
         return Err(ai_forbidden(perm_label, None, denied_msg));
     }
 
-    if let Err(err) = ensure_ai_capability(&state.config, ai_cfg, capability) {
+    let live_config = state.content_store.config();
+    if let Err(err) = ensure_ai_capability(&live_config, ai_cfg, capability) {
         return Err(err.into_cp_response());
     }
 
-    enforce_ai_rate_limit(user.id, rate_limit_action, state.config.ai.rate_limit_rpm).await?;
+    enforce_ai_rate_limit(user.id, rate_limit_action, live_config.ai.rate_limit_rpm).await?;
 
     let graph = state.content_store.load();
     if !graph.collections.contains_key(collection) {

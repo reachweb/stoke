@@ -309,18 +309,14 @@ fn apply_stoke_ai_overrides(
     let ttl_days = stoke_config.ai.embeddings.cache_ttl_days;
     if ttl_days > 0 {
         let clamped_days = i64::from(ttl_days.min(MAX_AI_EMBEDDING_CACHE_TTL_DAYS));
-        ai.embeddings_cache = ai.embeddings_cache.clone().ttl(clamped_days.days());
-    }
-    if stoke_config.ai.embeddings.enabled {
-        if ttl_days > 0 {
-            ai.embeddings_cache = ai
-                .embeddings_cache
-                .clone()
-                .enabled(true)
-                .individually(true);
-        } else {
-            ai.embeddings_cache = ai.embeddings_cache.clone().enabled(false);
-        }
+        ai.embeddings_cache = ai
+            .embeddings_cache
+            .clone()
+            .ttl(clamped_days.days())
+            .enabled(true)
+            .individually(true);
+    } else {
+        ai.embeddings_cache = ai.embeddings_cache.clone().enabled(false);
     }
 
     Ok(())

@@ -119,6 +119,13 @@ pub struct AssetMetaUpdate {
     /// Replace the `custom` metadata map.
     #[serde(default)]
     pub custom: Option<IndexMap<String, FieldValue>>,
+    /// Incrementally upsert individual keys into `custom` under `MediaService::write_lock`
+    /// without clobbering unrelated sibling keys.
+    #[serde(default)]
+    pub custom_updates: IndexMap<String, FieldValue>,
+    /// Incrementally remove individual keys from `custom` under `MediaService::write_lock`.
+    #[serde(default)]
+    pub custom_removals: Vec<String>,
 }
 
 impl AssetMetaUpdate {
@@ -163,6 +170,26 @@ impl AssetMetaUpdate {
         self
     }
 
+    /// Incrementally sets or updates a single key in `custom` without replacing sibling keys.
+    #[must_use]
+    pub fn with_custom_entry(mut self, key: impl Into<String>, value: FieldValue) -> Self {
+        let k = key.into();
+        self.custom_removals.retain(|existing| existing != &k);
+        self.custom_updates.insert(k, value);
+        self
+    }
+
+    /// Incrementally removes a single key from `custom` without replacing sibling keys.
+    #[must_use]
+    pub fn without_custom_key(mut self, key: impl Into<String>) -> Self {
+        let k = key.into();
+        self.custom_updates.shift_remove(&k);
+        if !self.custom_removals.iter().any(|existing| existing == &k) {
+            self.custom_removals.push(k);
+        }
+        self
+    }
+
     /// Validates and applies this patch to `meta`, updating `updated_at`.
     ///
     /// Validation runs before any field is mutated so invalid patches leave `meta` untouched.
@@ -172,6 +199,9 @@ impl AssetMetaUpdate {
         }
         if let Some(ref custom) = self.custom {
             validate_custom_values(custom)?;
+        }
+        if !self.custom_updates.is_empty() {
+            validate_custom_values(&self.custom_updates)?;
         }
 
         if let Some(alt) = self.alt {
@@ -188,6 +218,12 @@ impl AssetMetaUpdate {
         }
         if let Some(custom) = self.custom {
             meta.custom = custom;
+        }
+        for key in self.custom_removals {
+            meta.custom.shift_remove(&key);
+        }
+        for (key, value) in self.custom_updates {
+            meta.custom.insert(key, value);
         }
         meta.updated_at = Some(Utc::now());
         Ok(())
@@ -432,6 +468,10 @@ pub fn parse_sidecar_yaml(raw: &str) -> Result<AssetMeta, MediaError> {
 }
 
 /// Serializes an [`AssetMeta`] into deterministic LF-terminated YAML 1.2 sidecar text.
+///
+/// Enforces [`MAX_SIDECAR_BYTES`] and the strict `serde-saphyr` reader budget (`max_nodes`,
+/// `max_events`, `max_depth`) prior to returning so Stoke never writes a `.meta/*.yaml` sidecar
+/// that cannot be parsed back on subsequent reads.
 pub fn serialize_sidecar_yaml(meta: &AssetMeta) -> Result<String, MediaError> {
     meta.validate()?;
 
@@ -444,6 +484,20 @@ pub fn serialize_sidecar_yaml(meta: &AssetMeta) -> Result<String, MediaError> {
     if !rendered.ends_with('\n') {
         rendered.push('\n');
     }
+
+    if rendered.len() > MAX_SIDECAR_BYTES {
+        return Err(MediaError::SidecarSerialize(format!(
+            "sidecar YAML size ({} bytes) exceeds maximum allowed ({MAX_SIDECAR_BYTES} bytes)",
+            rendered.len()
+        )));
+    }
+    // Verify round-trip parseability against the locked reader budget (max_nodes/max_events/depth).
+    parse_sidecar_yaml(&rendered).map_err(|err| {
+        MediaError::SidecarSerialize(format!(
+            "sidecar YAML exceeds safe parser budget and cannot be persisted: {err}"
+        ))
+    })?;
+
     Ok(rendered)
 }
 
