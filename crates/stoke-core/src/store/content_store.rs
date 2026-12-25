@@ -534,6 +534,10 @@ impl EchoSuppressionRing {
 /// Hooks must be non-blocking and must not acquire `ContentStore`'s internal write lock.
 pub type StoreEventHook = Arc<dyn Fn(&StoreEvent, &ContentGraph) + Send + Sync>;
 
+/// Optional environment variable lookup used when [`ContentStore::reload_full`] re-reads
+/// `config/stoke.yaml` so `.env` and test `with_envs` overrides are preserved across hot reloads.
+pub type ConfigEnvLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 /// Thread-safe handle to the in-memory [`ContentGraph`] and serialized atomic flat-file writer.
 ///
 /// - **Reads (`load`, `config`):** Completely lock-free via `ArcSwap`.
@@ -550,6 +554,7 @@ pub struct ContentStore {
     event_hooks: std::sync::RwLock<Vec<StoreEventHook>>,
     echo_ring: std::sync::Mutex<EchoSuppressionRing>,
     has_disk_config: AtomicBool,
+    config_env_lookup: std::sync::RwLock<Option<ConfigEnvLookup>>,
 }
 
 impl std::fmt::Debug for ContentStore {
@@ -584,6 +589,7 @@ impl ContentStore {
             event_hooks: std::sync::RwLock::new(Vec::new()),
             echo_ring: std::sync::Mutex::new(EchoSuppressionRing::default()),
             has_disk_config: AtomicBool::new(has_disk_cfg),
+            config_env_lookup: std::sync::RwLock::new(None),
         })
     }
 
@@ -606,7 +612,17 @@ impl ContentStore {
             event_hooks: std::sync::RwLock::new(Vec::new()),
             echo_ring: std::sync::Mutex::new(EchoSuppressionRing::default()),
             has_disk_config: AtomicBool::new(has_disk_cfg),
+            config_env_lookup: std::sync::RwLock::new(None),
         })
+    }
+
+    /// Registers an optional environment lookup used when [`Self::reload_full`] re-reads
+    /// `config/stoke.yaml` so `.env` / test overrides are preserved across hot reloads.
+    pub fn set_config_env_lookup(&self, lookup: ConfigEnvLookup) {
+        *self
+            .config_env_lookup
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(lookup);
     }
 
     /// Lock-free snapshot load of the current immutable [`ContentGraph`].
@@ -1975,17 +1991,102 @@ impl ContentStore {
     /// and broadcasting [`StoreEvent::GraphReloaded`].
     pub async fn reload_full(&self) -> Result<u64, StoreError> {
         let _guard = self.write_lock.lock().await;
+        self.reload_full_locked().await
+    }
+
+    /// Serializes a read-modify-write update to `config/stoke.yaml` under `self.write_lock`,
+    /// validates the resulting [`StokeConfig`], writes atomically via [`SafePath`], and runs a
+    /// full reload before releasing the lock.
+    ///
+    /// Returns `(effective_reloaded_config, yaml_blake3_digest, new_generation)` so callers see
+    /// the actual post-reload configuration (including any active `STOKE_*` environment overrides).
+    pub async fn update_config<F>(&self, mutate: F) -> Result<(StokeConfig, String, u64), StoreError>
+    where
+        F: FnOnce(&mut StokeConfig) -> Result<(), StoreError>,
+    {
+        let _guard = self.write_lock.lock().await;
+        let safe_path = SafePath::resolve(&self.root, "config/stoke.yaml")?;
+        // Load base configuration from disk WITHOUT expanding `${ENV_VAR}` placeholders or
+        // applying transient `STOKE_*` env overrides so saving one setting preserves literal
+        // placeholders and never bakes temporary environment overrides permanently into
+        // `config/stoke.yaml`.
+        let mut updated = if safe_path.as_path().is_file() {
+            StokeConfig::load_from_file_raw(safe_path.as_path())?
+        } else {
+            StokeConfig::default()
+        };
+        mutate(&mut updated)?;
+
+        let mut yaml =
+            serde_saphyr::to_string_with_options(&updated, frontmatter_serializer_options())?;
+        if !yaml.ends_with('\n') {
+            yaml.push('\n');
+        }
+
+        // Validate the serialized YAML by expanding `${...}` placeholders against the active
+        // environment WITHOUT applying `STOKE_*` overrides, so invalid edits are rejected even
+        // if masked by an env override while `${APP_URL:-...}` / `${VAR}` remain unexpanded on disk.
+        let env_lookup = self
+            .config_env_lookup
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        match env_lookup.as_ref() {
+            Some(lookup) => StokeConfig::load_from_str_expanding_env_only(&yaml, |k| lookup(k))?,
+            None => {
+                StokeConfig::load_from_str_expanding_env_only(&yaml, |k| std::env::var(k).ok())?
+            }
+        };
+
+        let abs_path = safe_path.as_path().to_path_buf();
+        let digest = blake3::hash(yaml.as_bytes()).to_hex().to_string();
+        let yaml_to_write = yaml;
+
+        self.record_self_write(Path::new("config/stoke.yaml"), &digest);
+        if let Err(err) =
+            tokio::task::spawn_blocking(move || atomic_write_string(&abs_path, &yaml_to_write))
+                .await
+                .map_err(|err| StoreError::Io {
+                    path: PathBuf::from("config/stoke.yaml"),
+                    source: std::io::Error::other(format!("config writer task failed: {err}")),
+                })?
+        {
+            self.clear_self_echo(Path::new("config/stoke.yaml"));
+            return Err(err.into());
+        }
+
+        let generation = self.reload_full_locked().await?;
+        let effective = (*self.config.load_full()).clone();
+        Ok((effective, digest, generation))
+    }
+
+    async fn reload_full_locked(&self) -> Result<u64, StoreError> {
         let current = self.graph.load_full();
 
         let cfg_safe = SafePath::resolve(&self.root, "config/stoke.yaml")?;
         let prev_has_disk_config = self.has_disk_config.load(Ordering::Acquire);
+        let env_lookup = self
+            .config_env_lookup
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let (next_config, next_has_disk_config) = if cfg_safe.as_path().is_file() {
-            (StokeConfig::load_from_file(cfg_safe.as_path())?, true)
+            let loaded = match env_lookup.as_ref() {
+                Some(lookup) => {
+                    StokeConfig::load_from_file_with_env(cfg_safe.as_path(), |k| lookup(k))?
+                }
+                None => StokeConfig::load_from_file(cfg_safe.as_path())?,
+            };
+            (loaded, true)
         } else if prev_has_disk_config {
-            (
-                StokeConfig::load_from_file_or_default(cfg_safe.as_path())?,
-                false,
-            )
+            let loaded = match env_lookup.as_ref() {
+                Some(lookup) => StokeConfig::load_from_file_or_default_with_env(
+                    cfg_safe.as_path(),
+                    |k| lookup(k),
+                )?,
+                None => StokeConfig::load_from_file_or_default(cfg_safe.as_path())?,
+            };
+            (loaded, false)
         } else {
             ((*self.config.load_full()).clone(), false)
         };
@@ -4484,5 +4585,223 @@ sites:
             .await
             .unwrap();
         assert_eq!(resaved.content_hash, saved.content_hash);
+    }
+
+    #[tokio::test]
+    async fn update_config_records_self_write_echo_before_writing_disk() {
+        let dir = TempDir::new().unwrap();
+        let store = ContentStore::open(dir.path().to_path_buf(), StokeConfig::default())
+            .await
+            .unwrap();
+
+        let (updated, digest, _gen) = store
+            .update_config(|cfg| {
+                cfg.brand.name = "Echo Guard Brand".to_owned();
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(updated.brand.name, "Echo Guard Brand");
+        assert!(
+            store.is_self_echo(Path::new("config/stoke.yaml"), Some(&digest)),
+            "update_config must retain matching config/stoke.yaml self-write echo to avoid ContentWatcher double-reload"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_config_does_not_bake_active_env_overrides_into_stoke_yaml() {
+        let dir = TempDir::new().unwrap();
+        let config_path = dir.path().join("config/stoke.yaml");
+        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        fs::write(
+            &config_path,
+            "brand:\n  name: Disk Brand\n  accent_hex: \"#1B1B1F\"\n  cp_prefix: /cp\nai:\n  enabled: false\n",
+        )
+        .unwrap();
+
+        let env_lookup = |key: &str| match key {
+            "STOKE_AI_ENABLED" => Some("true".to_owned()),
+            "STOKE_CACHE_ENABLED" => Some("true".to_owned()),
+            _ => None,
+        };
+        let initial_effective =
+            StokeConfig::load_from_file_with_env(&config_path, env_lookup).unwrap();
+        assert!(initial_effective.ai.enabled);
+        assert!(initial_effective.cache.enabled);
+
+        let store = ContentStore::open(dir.path().to_path_buf(), initial_effective)
+            .await
+            .unwrap();
+        store.set_config_env_lookup(Arc::new(env_lookup));
+
+        let (effective, _digest, _gen) = store
+            .update_config(|cfg| {
+                cfg.brand.name = "Updated Brand".to_owned();
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        // Reloaded effective config still reflects active transient env overrides.
+        assert_eq!(effective.brand.name, "Updated Brand");
+        assert!(effective.ai.enabled);
+        assert!(effective.cache.enabled);
+
+        // On-disk `config/stoke.yaml` preserves the disk baseline (`ai.enabled: false`,
+        // `cache.enabled: false`) and NEVER bakes transient env overrides into YAML!
+        let persisted_without_env =
+            StokeConfig::load_from_file_with_env(&config_path, |_| None).unwrap();
+        assert_eq!(persisted_without_env.brand.name, "Updated Brand");
+        assert!(
+            !persisted_without_env.ai.enabled,
+            "transient STOKE_AI_ENABLED env override must not be persisted to config/stoke.yaml"
+        );
+        assert!(
+            !persisted_without_env.cache.enabled,
+            "transient STOKE_CACHE_ENABLED env override must not be persisted to config/stoke.yaml"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_config_preserves_env_placeholders_and_rejects_masked_invalid_edits() {
+        let dir = TempDir::new().unwrap();
+        let config_path = dir.path().join("config/stoke.yaml");
+        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        fs::write(
+            &config_path,
+            r##"brand:
+  name: Editorial Brand
+  accent_hex: "${CUSTOM_ACCENT:-#1B1B1F}"
+  cp_prefix: /cp
+sites:
+  - handle: default
+    name: Default
+    locale: en
+    url_prefix: /
+    url: "${APP_URL:-http://127.0.0.1:8000}"
+    default: true
+  - handle: fr
+    name: French
+    locale: fr
+    url_prefix: /fr
+    url: "${CUSTOM_SITE_URL}"
+    default: false
+git:
+  commit_template: "content({collection}): {action} {slug} [$${LITERAL}]"
+ai:
+  enabled: false
+"##,
+        )
+        .unwrap();
+
+        let env_lookup = |key: &str| match key {
+            "APP_URL" => Some("https://mysite.com".to_owned()),
+            "CUSTOM_SITE_URL" => Some("https://fr.mysite.com".to_owned()),
+            "STOKE_CACHE_ENABLED" => Some("true".to_owned()),
+            "STOKE_BRAND_NAME" => Some("Env Override Brand".to_owned()),
+            _ => None,
+        };
+        let initial_effective =
+            StokeConfig::load_from_file_with_env(&config_path, env_lookup).unwrap();
+        assert_eq!(
+            initial_effective.site("default").unwrap().url,
+            "https://mysite.com"
+        );
+        assert_eq!(
+            initial_effective.site("fr").unwrap().url,
+            "https://fr.mysite.com"
+        );
+        assert!(initial_effective.cache.enabled);
+        assert_eq!(initial_effective.brand.name, "Env Override Brand");
+
+        let store = ContentStore::open(dir.path().to_path_buf(), initial_effective)
+            .await
+            .unwrap();
+        store.set_config_env_lookup(Arc::new(env_lookup));
+
+        // 1. Saving an unrelated AI setting succeeds, preserves all `${...}` and `$${LITERAL}`
+        //    placeholders verbatim on disk, keeps `STOKE_*` env overrides out of YAML, and
+        //    reflects live env values in the reloaded `StokeConfig`.
+        let (effective, _digest, _gen) = store
+            .update_config(|cfg| {
+                cfg.ai.enabled = true;
+                cfg.ai.provider = Some("openai".to_owned());
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        assert!(effective.ai.enabled);
+        assert_eq!(effective.ai.provider.as_deref(), Some("openai"));
+        assert_eq!(effective.site("default").unwrap().url, "https://mysite.com");
+        assert_eq!(effective.site("fr").unwrap().url, "https://fr.mysite.com");
+        assert_eq!(effective.brand.accent_hex, "#1B1B1F");
+        assert_eq!(effective.brand.name, "Env Override Brand");
+        assert!(effective.cache.enabled);
+        assert_eq!(
+            effective.git.commit_template,
+            "content({collection}): {action} {slug} [${LITERAL}]"
+        );
+        assert_eq!(*store.config(), effective);
+
+        let disk_yaml = fs::read_to_string(&config_path).unwrap();
+        assert!(
+            disk_yaml.contains("${APP_URL:-http://127.0.0.1:8000}"),
+            "expected literal ${{APP_URL:-http://127.0.0.1:8000}} on disk:\n{disk_yaml}"
+        );
+        assert!(
+            disk_yaml.contains("${CUSTOM_SITE_URL}"),
+            "expected literal ${{CUSTOM_SITE_URL}} on disk:\n{disk_yaml}"
+        );
+        assert!(
+            disk_yaml.contains("${CUSTOM_ACCENT:-#1B1B1F}"),
+            "expected literal ${{CUSTOM_ACCENT:-#1B1B1F}} on disk:\n{disk_yaml}"
+        );
+        assert!(
+            disk_yaml.contains("$${LITERAL}"),
+            "expected literal $${{LITERAL}} on disk:\n{disk_yaml}"
+        );
+        assert!(
+            !disk_yaml.contains("https://mysite.com"),
+            "expanded APP_URL must not be baked into config/stoke.yaml:\n{disk_yaml}"
+        );
+        assert!(
+            !disk_yaml.contains("https://fr.mysite.com"),
+            "expanded CUSTOM_SITE_URL must not be baked into config/stoke.yaml:\n{disk_yaml}"
+        );
+        assert!(
+            !disk_yaml.contains("Env Override Brand"),
+            "STOKE_BRAND_NAME env override must not be baked into config/stoke.yaml:\n{disk_yaml}"
+        );
+
+        let raw_on_disk = StokeConfig::load_from_file_raw(&config_path).unwrap();
+        assert_eq!(
+            raw_on_disk.site("default").unwrap().url,
+            "${APP_URL:-http://127.0.0.1:8000}"
+        );
+        assert_eq!(
+            raw_on_disk.site("fr").unwrap().url,
+            "${CUSTOM_SITE_URL}"
+        );
+        assert_eq!(raw_on_disk.brand.name, "Editorial Brand");
+        assert!(!raw_on_disk.cache.enabled);
+        assert!(raw_on_disk.ai.enabled);
+
+        // 2. An invalid edit masked by an active `STOKE_BRAND_NAME` override must be rejected
+        //    before writing to disk.
+        let err = store
+            .update_config(|cfg| {
+                cfg.brand.name = "   ".to_owned();
+                Ok(())
+            })
+            .await
+            .expect_err("invalid brand.name must fail even when STOKE_BRAND_NAME is set");
+        assert!(matches!(err, StoreError::Config(_)));
+        assert_eq!(
+            fs::read_to_string(&config_path).unwrap(),
+            disk_yaml,
+            "rejected config edit must not modify config/stoke.yaml on disk"
+        );
     }
 }

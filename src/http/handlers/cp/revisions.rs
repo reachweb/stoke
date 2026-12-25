@@ -256,19 +256,25 @@ pub(crate) async fn record_entry_revision(
         .serialize_entry_snapshot(entry)
         .map_err(|err| std::io::Error::other(format!("failed to serialize revision snapshot: {err}")))?;
     let content_hash = blake3::hash(yaml_snapshot.as_bytes()).to_hex().to_string();
+    let entry_id = entry.id.clone();
+    let collection = entry.collection.clone();
+    let site = entry.site.clone();
 
-    let rev = create!(Revision {
-        entry_id: entry.id.clone(),
-        collection: entry.collection.clone(),
-        site: entry.site.clone(),
-        content_hash: content_hash,
-        yaml_snapshot: yaml_snapshot,
-        author_id: author_id,
-        message: message,
+    // Execute inside an explicit transaction so `laravel-rust v0.5+` lost-connection auto-retry
+    // can never duplicate an immutable revision row if a connection drops mid-commit.
+    db::transaction(async move |_tx| {
+        create!(Revision {
+            entry_id: entry_id,
+            collection: collection,
+            site: site,
+            content_hash: content_hash,
+            yaml_snapshot: yaml_snapshot,
+            author_id: author_id,
+            message: message,
+        })
+        .await
     })
-    .await?;
-
-    Ok(rev)
+    .await
 }
 
 /// Best-effort wrapper around [`record_entry_revision`] for explicit save/publish paths.

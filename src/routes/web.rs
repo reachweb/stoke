@@ -8,7 +8,8 @@ use stoke_core::config::DEFAULT_MAX_UPLOAD_BYTES;
 
 use crate::http::errors::JsonErrorEnvelope;
 use crate::http::handlers::cp::{
-    ai_inbox as cp_ai_inbox, assets as cp_assets, auth as cp_auth, blueprints as cp_blueprints,
+    ai_actions as cp_ai_actions, ai_inbox as cp_ai_inbox, ai_studio as cp_ai_studio,
+    assets as cp_assets, auth as cp_auth, blueprints as cp_blueprints,
     collections as cp_collections, dashboard as cp_dashboard, entries as cp_entries,
     git as cp_git, globals as cp_globals, navigations as cp_navigations, preview as cp_preview,
     revisions as cp_revisions, search as cp_search, settings as cp_settings, shared as cp_shared,
@@ -109,6 +110,47 @@ pub fn cp_routes_with_upload_limit(
                 route
                     .post("/api/taxonomies/{handle}/terms", cp_taxonomies::store_term)
                     .precognitive();
+
+                // Built-in AI Editorial & Multimodal Media Actions (`R8.1` Wave 3).
+                route.post(
+                    "/api/ai/entries/{collection}/{id}/seo",
+                    cp_ai_actions::entry_seo,
+                );
+                route.post(
+                    "/api/ai/entries/{collection}/{id}/translate/{target_site}",
+                    cp_ai_actions::entry_translate,
+                );
+                route.post(
+                    "/api/ai/entries/{collection}/{id}/classify",
+                    cp_ai_actions::entry_classify,
+                );
+                route.post(
+                    "/api/ai/entries/{collection}/{id}/narrate",
+                    cp_ai_actions::entry_narrate,
+                );
+                route.post("/api/ai/assets/alt-text", cp_ai_actions::asset_alt_text);
+                route.post(
+                    "/api/ai/assets/alt-text/bulk",
+                    cp_ai_actions::asset_alt_text_bulk,
+                );
+                route.post("/api/ai/assets/transcribe", cp_ai_actions::asset_transcribe);
+                route.post("/api/ai/assets/generate", cp_ai_actions::asset_generate);
+
+                // Built-in AI Studio Conversations, Streaming, Approvals & Durable Tasks (`R8.1` Wave 5).
+                route.get("/api/ai/conversations", cp_ai_studio::list_conversations);
+                route.get("/api/ai/conversations/{id}", cp_ai_studio::show_conversation);
+                route.delete(
+                    "/api/ai/conversations/{id}",
+                    cp_ai_studio::delete_conversation,
+                );
+                route.post("/api/ai/chat", cp_ai_studio::chat);
+                route.post(
+                    "/api/ai/conversations/{id}/approvals",
+                    cp_ai_studio::resume_approvals,
+                );
+                route.post("/api/ai/tasks", cp_ai_studio::start_task);
+                route.get("/api/ai/tasks/{task_id}", cp_ai_studio::show_task);
+                route.post("/api/ai/tasks/{task_id}/decide", cp_ai_studio::decide_task);
 
                 // Split-Screen Live Preview (`T5.2`).
                 route.post("/preview/session", cp_preview::create_session);
@@ -317,6 +359,22 @@ pub fn cp_routes_with_upload_limit(
                     );
                 route.post("/ai/reviews/{id}/approve", cp_ai_inbox::approve_review);
                 route.post("/ai/reviews/{id}/reject", cp_ai_inbox::reject_review);
+                route.post(
+                    "/ai/proposals/approve-all",
+                    cp_ai_inbox::approve_all_proposals,
+                );
+                route.post(
+                    "/ai/proposals/{id}/approve",
+                    cp_ai_inbox::approve_proposal,
+                );
+                route.post(
+                    "/ai/proposals/{id}/reject",
+                    cp_ai_inbox::reject_proposal,
+                );
+                route.post(
+                    "/ai/workflows/{run_id}/cancel",
+                    cp_ai_inbox::cancel_workflow,
+                );
 
                 route
                     .middleware(
@@ -344,6 +402,8 @@ pub fn cp_routes_with_upload_limit(
                     .group(|route| {
                         route.get("/settings", cp_settings::index);
                         route.put("/settings", cp_settings::update).precognitive();
+                        route.get("/settings/ai", cp_settings::ai_index);
+                        route.put("/settings/ai", cp_settings::ai_update).precognitive();
                         route.post("/settings/validate", cp_settings::validate_project);
                         route.post("/settings/reindex", cp_settings::reindex_search);
                     });

@@ -3,7 +3,7 @@
 
 pub mod sqlite_fts5;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 
@@ -22,6 +22,9 @@ pub const MAX_SEARCH_QUERY_CHARS: usize = 256;
 
 /// Maximum number of tokens retained from a sanitized search query (R1.1 §5.3).
 pub const MAX_SEARCH_TOKENS: usize = 16;
+
+/// Standard Reciprocal Rank Fusion smoothing constant (`k = 60`).
+pub const DEFAULT_RRF_K: f64 = 60.0;
 
 /// A single full-text search hit returned by [`SearchIndex::search`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -42,7 +45,37 @@ pub struct SearchHit {
     pub score: f64,
 }
 
-/// Errors emitted by [`SearchIndex`] backends.
+/// A single vector-similarity search hit returned by [`SemanticSearchIndex::search_similar`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SemanticHit {
+    /// Matching entry unique ID.
+    pub entry_id: String,
+    /// Owning collection handle.
+    pub collection: String,
+    /// Site / locale handle.
+    pub site: String,
+    /// Entry title resolved from the active content graph.
+    pub title: String,
+    /// Entry URL slug.
+    pub slug: String,
+    /// XSS-safe HTML-escaped plain-text excerpt.
+    pub snippet: String,
+    /// Cosine similarity score in `[-1.0, 1.0]` where higher values indicate closer meaning.
+    pub score: f64,
+}
+
+/// Summary counts returned by [`SemanticSearchIndex::rebuild_all`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SemanticRebuildReport {
+    /// Number of entries freshly embedded and persisted.
+    pub indexed: usize,
+    /// Number of unchanged entries skipped via BLAKE3 `content_hash` + provider/model/dimensions match.
+    pub skipped: usize,
+    /// Number of stale embedding rows removed because their entries no longer exist.
+    pub removed: usize,
+}
+
+/// Errors emitted by [`SearchIndex`] and [`SemanticSearchIndex`] backends.
 #[derive(Debug, thiserror::Error)]
 pub enum SearchError {
     /// Underlying SQLite database error.
@@ -56,6 +89,10 @@ pub enum SearchError {
     /// Caller-supplied search query could not be processed.
     #[error("invalid search query: {0}")]
     InvalidQuery(String),
+
+    /// Semantic search / AI embeddings are disabled or lack configured provider credentials.
+    #[error("semantic search not configured: {0}")]
+    NotConfigured(String),
 }
 
 /// Async, object-safe full-text search backend trait (`Send + Sync`).
@@ -84,6 +121,313 @@ pub trait SearchIndex: Send + Sync {
         site: Option<&'a str>,
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<SearchHit>, SearchError>>;
+
+    /// Executes a ranked full-text search with an optional multi-collection allowlist
+    /// (`collections`), pushing membership filters down to the search backend before `limit`
+    /// truncation so multi-collection RBAC callers are never starved by higher-ranked hits in
+    /// unauthorized collections.
+    ///
+    /// - `None` means no collection filter.
+    /// - `Some(&[])` is an empty allowlist and matches zero entries.
+    fn search_scoped<'a>(
+        &'a self,
+        query: &'a str,
+        collections: Option<&'a [&'a str]>,
+        site: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<SearchHit>, SearchError>> {
+        if limit == 0 || collections.is_some_and(<[&str]>::is_empty) {
+            return Box::pin(async { Ok(Vec::new()) });
+        }
+
+        match collections {
+            None => self.search(query, None, site, limit),
+            Some([single]) => self.search(query, Some(*single), site, limit),
+            Some(cols) => {
+                let allowed: HashSet<String> = cols.iter().map(|c| (*c).to_owned()).collect();
+                let fetch_limit = limit.saturating_mul(4).min(250.max(limit));
+                Box::pin(async move {
+                    let hits = self.search(query, None, site, fetch_limit).await?;
+                    Ok(hits
+                        .into_iter()
+                        .filter(|hit| allowed.contains(&hit.collection))
+                        .take(limit)
+                        .collect())
+                })
+            }
+        }
+    }
+}
+
+/// Async, object-safe, context-free semantic vector search backend trait (`Send + Sync`).
+///
+/// Implementations live in the host application (`src/services/semantic_search.rs`) so
+/// `stoke-core` and `stoke-mcp` remain completely decoupled from `laravel-rust` and AI SDKs.
+pub trait SemanticSearchIndex: Send + Sync {
+    /// Returns `true` when semantic embeddings search is enabled and ready to execute.
+    fn is_enabled(&self) -> bool {
+        false
+    }
+
+    /// Embeds (when changed) and persists a single entry's vector representation.
+    ///
+    /// Returns `Ok(true)` when a new embedding was generated and stored, or `Ok(false)` when the
+    /// entry was skipped (unchanged hash or no-op backend).
+    fn upsert_entry<'a>(
+        &'a self,
+        entry: &'a Entry,
+        graph: &'a ContentGraph,
+    ) -> BoxFuture<'a, Result<bool, SearchError>>;
+
+    /// Removes stored embeddings for `entry_id` (optionally scoped to `site`), returning the
+    /// number of deleted rows.
+    fn remove_entry<'a>(
+        &'a self,
+        entry_id: &'a str,
+        site: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<usize, SearchError>>;
+
+    /// Rebuilds vector embeddings across `graph`, skipping unchanged entries by BLAKE3
+    /// `content_hash` and removing rows for deleted entries.
+    fn rebuild_all<'a>(
+        &'a self,
+        graph: &'a ContentGraph,
+    ) -> BoxFuture<'a, Result<SemanticRebuildReport, SearchError>>;
+
+    /// Searches stored embeddings by semantic similarity, optionally filtering by `collection`,
+    /// `site`, and `published_only`, keeping hits with similarity `>= min_similarity` ordered
+    /// highest-similarity first.
+    fn search_similar<'a>(
+        &'a self,
+        query: &'a str,
+        collection: Option<&'a str>,
+        site: Option<&'a str>,
+        published_only: bool,
+        min_similarity: f64,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<SemanticHit>, SearchError>>;
+
+    /// Searches stored embeddings by semantic similarity with optional multi-collection and
+    /// multi-site allowlists (`collections`, `sites`), pushing membership filters down to the
+    /// storage backend before `limit` truncation to prevent RBAC or cross-site starvation.
+    ///
+    /// - `None` means no filter on that dimension.
+    /// - `Some(&[])` is an empty allowlist and matches zero entries.
+    fn search_similar_scoped<'a>(
+        &'a self,
+        query: &'a str,
+        collections: Option<&'a [&'a str]>,
+        sites: Option<&'a [&'a str]>,
+        published_only: bool,
+        min_similarity: f64,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<SemanticHit>, SearchError>> {
+        if collections.is_some_and(<[&str]>::is_empty) || sites.is_some_and(<[&str]>::is_empty) {
+            if !self.is_enabled() {
+                return self.search_similar(query, None, None, published_only, min_similarity, 0);
+            }
+            return Box::pin(async { Ok(Vec::new()) });
+        }
+
+        let single_col = collections.and_then(|c| (c.len() == 1).then_some(c[0]));
+        let single_site = sites.and_then(|s| (s.len() == 1).then_some(s[0]));
+        let needs_post_filter =
+            collections.is_some_and(|c| c.len() > 1) || sites.is_some_and(|s| s.len() > 1);
+
+        if !needs_post_filter {
+            return self.search_similar(
+                query,
+                single_col,
+                single_site,
+                published_only,
+                min_similarity,
+                limit,
+            );
+        }
+
+        let col_set: Option<HashSet<String>> =
+            collections.map(|c| c.iter().map(|s| (*s).to_owned()).collect());
+        let site_set: Option<HashSet<String>> =
+            sites.map(|s| s.iter().map(|v| (*v).to_owned()).collect());
+        let fetch_limit = limit.saturating_mul(4).min(250.max(limit));
+
+        Box::pin(async move {
+            let hits = self
+                .search_similar(
+                    query,
+                    single_col,
+                    single_site,
+                    published_only,
+                    min_similarity,
+                    fetch_limit,
+                )
+                .await?;
+            Ok(hits
+                .into_iter()
+                .filter(|hit| {
+                    col_set
+                        .as_ref()
+                        .is_none_or(|allowed| allowed.contains(&hit.collection))
+                        && site_set
+                            .as_ref()
+                            .is_none_or(|allowed| allowed.contains(&hit.site))
+                })
+                .take(limit)
+                .collect())
+        })
+    }
+}
+
+/// Default context-free no-op [`SemanticSearchIndex`] used when AI embeddings are disabled or
+/// in standalone `stoke-core` / `stoke-mcp` tests.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopSemanticSearch;
+
+impl SemanticSearchIndex for NoopSemanticSearch {
+    fn is_enabled(&self) -> bool {
+        false
+    }
+
+    fn upsert_entry<'a>(
+        &'a self,
+        _entry: &'a Entry,
+        _graph: &'a ContentGraph,
+    ) -> BoxFuture<'a, Result<bool, SearchError>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    fn remove_entry<'a>(
+        &'a self,
+        _entry_id: &'a str,
+        _site: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<usize, SearchError>> {
+        Box::pin(async { Ok(0) })
+    }
+
+    fn rebuild_all<'a>(
+        &'a self,
+        _graph: &'a ContentGraph,
+    ) -> BoxFuture<'a, Result<SemanticRebuildReport, SearchError>> {
+        Box::pin(async {
+            Err(SearchError::NotConfigured(
+                "Semantic search is not configured (enable ai.enabled and ai.embeddings.enabled with an embeddings provider)."
+                    .to_owned(),
+            ))
+        })
+    }
+
+    fn search_similar<'a>(
+        &'a self,
+        _query: &'a str,
+        _collection: Option<&'a str>,
+        _site: Option<&'a str>,
+        _published_only: bool,
+        _min_similarity: f64,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<SemanticHit>, SearchError>> {
+        Box::pin(async {
+            Err(SearchError::NotConfigured(
+                "Semantic search is not configured (enable ai.enabled and ai.embeddings.enabled with an embeddings provider)."
+                    .to_owned(),
+            ))
+        })
+    }
+}
+
+/// Merges full-text keyword hits (`fts_hits`) and vector similarity hits (`semantic_hits`) using
+/// Reciprocal Rank Fusion (`RRF`, `k = 60.0`), returning up to `limit` merged [`SearchHit`]s
+/// ordered highest RRF score first with deterministic tie-breaking by `(entry_id, site)`.
+///
+/// - Each input list is assumed to be ordered best-first; duplicate `(entry_id, site)` pairs
+///   within the same list are deduplicated by keeping their earliest (best) rank so a single list
+///   cannot double-count its RRF weight.
+/// - When an entry matches in both lists, its scores sum (`1 / (60 + r_fts) + 1 / (60 + r_sem)`)
+///   and the FTS5 `<mark>`-highlighted snippet is preserved when non-empty.
+#[must_use]
+pub fn hybrid_rrf_merge(
+    fts_hits: &[SearchHit],
+    semantic_hits: &[SemanticHit],
+    limit: usize,
+) -> Vec<SearchHit> {
+    if limit == 0 || (fts_hits.is_empty() && semantic_hits.is_empty()) {
+        return Vec::new();
+    }
+
+    let mut merged: HashMap<(String, String), SearchHit> =
+        HashMap::with_capacity(fts_hits.len().saturating_add(semantic_hits.len()));
+
+    let mut seen_fts: HashSet<(String, String)> = HashSet::with_capacity(fts_hits.len());
+    let mut fts_rank = 0usize;
+    for hit in fts_hits {
+        let key = (hit.entry_id.clone(), hit.site.clone());
+        if !seen_fts.insert(key.clone()) {
+            continue;
+        }
+        fts_rank += 1;
+        #[allow(clippy::cast_precision_loss)]
+        let rrf_score = 1.0 / (DEFAULT_RRF_K + fts_rank as f64);
+        merged.insert(
+            key,
+            SearchHit {
+                entry_id: hit.entry_id.clone(),
+                collection: hit.collection.clone(),
+                site: hit.site.clone(),
+                title: hit.title.clone(),
+                slug: hit.slug.clone(),
+                snippet: hit.snippet.clone(),
+                score: rrf_score,
+            },
+        );
+    }
+
+    let mut seen_sem: HashSet<(String, String)> = HashSet::with_capacity(semantic_hits.len());
+    let mut sem_rank = 0usize;
+    for hit in semantic_hits {
+        let key = (hit.entry_id.clone(), hit.site.clone());
+        if !seen_sem.insert(key.clone()) {
+            continue;
+        }
+        sem_rank += 1;
+        #[allow(clippy::cast_precision_loss)]
+        let rrf_score = 1.0 / (DEFAULT_RRF_K + sem_rank as f64);
+
+        merged
+            .entry(key)
+            .and_modify(|existing| {
+                existing.score += rrf_score;
+                if existing.snippet.is_empty() && !hit.snippet.is_empty() {
+                    existing.snippet = hit.snippet.clone();
+                }
+                if existing.title.is_empty() && !hit.title.is_empty() {
+                    existing.title = hit.title.clone();
+                }
+                if existing.slug.is_empty() && !hit.slug.is_empty() {
+                    existing.slug = hit.slug.clone();
+                }
+                if existing.collection.is_empty() && !hit.collection.is_empty() {
+                    existing.collection = hit.collection.clone();
+                }
+            })
+            .or_insert_with(|| SearchHit {
+                entry_id: hit.entry_id.clone(),
+                collection: hit.collection.clone(),
+                site: hit.site.clone(),
+                title: hit.title.clone(),
+                slug: hit.slug.clone(),
+                snippet: hit.snippet.clone(),
+                score: rrf_score,
+            });
+    }
+
+    let mut ranked: Vec<SearchHit> = merged.into_values().collect();
+    ranked.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.entry_id.cmp(&b.entry_id))
+            .then_with(|| a.site.cmp(&b.site))
+    });
+    ranked.truncate(limit);
+    ranked
 }
 
 /// A sanitized search query token guaranteed to contain only Unicode alphanumeric characters.
@@ -400,5 +744,134 @@ mod tests {
             safe,
             "Hello &lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; <mark>Rust</mark> &#x27;cms&#x27;"
         );
+    }
+
+    fn make_fts(id: &str, site: &str, snippet: &str, score: f64) -> SearchHit {
+        SearchHit {
+            entry_id: id.to_owned(),
+            collection: "articles".to_owned(),
+            site: site.to_owned(),
+            title: format!("Title {id}"),
+            slug: id.to_owned(),
+            snippet: snippet.to_owned(),
+            score,
+        }
+    }
+
+    fn make_sem(id: &str, site: &str, snippet: &str, score: f64) -> SemanticHit {
+        SemanticHit {
+            entry_id: id.to_owned(),
+            collection: "articles".to_owned(),
+            site: site.to_owned(),
+            title: format!("Title {id}"),
+            slug: id.to_owned(),
+            snippet: snippet.to_owned(),
+            score,
+        }
+    }
+
+    #[test]
+    fn hybrid_rrf_merge_boosts_overlapping_hits_preserves_fts_snippets_and_deduplicates() {
+        let fts = vec![
+            make_fts("only_fts", "default", "Keyword <mark>hit</mark>", 12.0),
+            make_fts("both", "default", "Shared <mark>match</mark>", 8.0),
+            // Duplicate within the same list must not double-count RRF weight.
+            make_fts("only_fts", "default", "Duplicate ignored", 1.0),
+        ];
+        let sem = vec![
+            make_sem("only_sem", "default", "Semantic excerpt", 0.95),
+            make_sem("both", "default", "Semantic fallback excerpt", 0.88),
+        ];
+
+        let merged = hybrid_rrf_merge(&fts, &sem, 10);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].entry_id, "both");
+        assert_eq!(merged[0].snippet, "Shared <mark>match</mark>");
+
+        let expected_both = (1.0 / 62.0) + (1.0 / 62.0);
+        assert!((merged[0].score - expected_both).abs() < 1e-12);
+
+        // `only_fts` (rank 1 in FTS) and `only_sem` (rank 1 in semantic) tie at 1/61 -> deterministic ID sort.
+        assert_eq!(merged[1].entry_id, "only_fts");
+        assert_eq!(merged[2].entry_id, "only_sem");
+        assert!((merged[1].score - (1.0 / 61.0)).abs() < 1e-12);
+        assert!((merged[2].score - (1.0 / 61.0)).abs() < 1e-12);
+
+        // Respects limit and zero-limit.
+        assert_eq!(hybrid_rrf_merge(&fts, &sem, 2).len(), 2);
+        assert!(hybrid_rrf_merge(&fts, &sem, 0).is_empty());
+
+        // Multi-site entries with distinct sites remain distinct keys.
+        let multi = hybrid_rrf_merge(
+            &[make_fts("shared_id", "en", "", 5.0)],
+            &[make_sem("shared_id", "fr", "Bonjour", 0.9)],
+            10,
+        );
+        assert_eq!(multi.len(), 2);
+        assert_eq!(multi[0].site, "en");
+        assert_eq!(multi[1].site, "fr");
+    }
+
+    #[tokio::test]
+    async fn noop_semantic_search_reports_disabled_and_fails_queries_cleanly() {
+        let noop = NoopSemanticSearch;
+        assert!(!noop.is_enabled());
+        assert_eq!(noop.remove_entry("e1", None).await.unwrap(), 0);
+        let err = noop
+            .search_similar("focal points", None, None, true, 0.2, 10)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SearchError::NotConfigured(_)));
+    }
+
+    #[tokio::test]
+    async fn scoped_search_traits_do_not_panic_when_limit_exceeds_250() {
+        struct RecordingFts;
+        impl SearchIndex for RecordingFts {
+            fn index_entry<'a>(&'a self, _entry: &'a Entry) -> BoxFuture<'a, Result<(), SearchError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn remove_entry<'a>(
+                &'a self,
+                _entry_id: &'a str,
+                _site: Option<&'a str>,
+            ) -> BoxFuture<'a, Result<(), SearchError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn rebuild_all<'a>(
+                &'a self,
+                _graph: &'a ContentGraph,
+            ) -> BoxFuture<'a, Result<(), SearchError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn search<'a>(
+                &'a self,
+                _query: &'a str,
+                _collection: Option<&'a str>,
+                _site: Option<&'a str>,
+                limit: usize,
+            ) -> BoxFuture<'a, Result<Vec<SearchHit>, SearchError>> {
+                Box::pin(async move {
+                    assert_eq!(limit, 500);
+                    Ok(Vec::new())
+                })
+            }
+        }
+
+        let fts = RecordingFts;
+        let cols = ["articles", "pages"];
+        let hits = fts
+            .search_scoped("rust", Some(&cols), None, 500)
+            .await
+            .expect("limit > 250 must not panic");
+        assert!(hits.is_empty());
+
+        let noop = NoopSemanticSearch;
+        let sites = ["en", "fr"];
+        let err = noop
+            .search_similar_scoped("rust", Some(&cols), Some(&sites), true, 0.2, 500)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SearchError::NotConfigured(_)));
     }
 }

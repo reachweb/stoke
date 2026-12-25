@@ -23,10 +23,10 @@ export default defineConfig({
             // Floors sit a little under the measured totals so the suite can only
             // ratchet upward. Raise them when coverage improves.
             thresholds: {
-                lines: 77,
-                statements: 74,
-                functions: 72,
-                branches: 68,
+                lines: 78,
+                statements: 75,
+                functions: 73,
+                branches: 69,
             },
         },
     },

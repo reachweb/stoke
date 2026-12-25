@@ -6,10 +6,12 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    if app::console::is_mcp_stdio_invocation(std::env::args_os()) {
+    if app::console::is_mcp_stdio_invocation(std::env::args_os())
+        || app::console::is_json_output_cli_invocation(std::env::args_os())
+    {
         // Install a stderr-only tracing subscriber BEFORE `Application::run()` calls
         // `init_logging()`, preventing `.env` `LOG_CHANNEL=stdout` from corrupting
-        // newline-delimited JSON-RPC frames on stdout.
+        // stdio JSON-RPC frames or `--json` command output on stdout.
         app::console::init_stderr_tracing();
     }
 

@@ -1667,3 +1667,123 @@ async fn cp_setup_encrypt_history_matches_browser_secure_context_and_trusted_pro
 
     Ok(())
 }
+
+#[tokio::test]
+async fn cp_login_throttles_ipv6_by_slash_64_and_preserves_exact_ip_in_audit_log()
+-> laravel::Result<()> {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let app = app::app::configure_with_root(dir.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("APP_ENV", "testing"),
+            ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            ("STOKE_TRUSTED_PROXIES", "127.0.0.1"),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("SESSION_DRIVER", "database"),
+            ("CACHE_STORE", "memory"),
+        ])
+        .create();
+    app.command("migrate --force").await.assert_successful();
+
+    app.scope(async || {
+        create!(User {
+            name: "Theo Brennan",
+            email: "theo@fieldnotes.dev",
+            password: "CorrectHorseBattery2026!",
+            is_super_admin: true,
+        })
+        .await
+    })
+    .await?;
+
+    // Spend all 5 failed attempts rotating across 5 distinct interface IDs inside 2001:db8:abcd:1::/64.
+    for idx in 1..=5 {
+        let resp = app
+            .post("/cp/login")
+            .from("/cp/login")
+            .header("X-Forwarded-For", format!("2001:db8:abcd:1::{idx}"))
+            .form([
+                ("email", "theo@fieldnotes.dev"),
+                ("password", &format!("wrong-pass-{idx}")),
+            ])
+            .await;
+        resp.assert_redirect().assert_guest();
+    }
+
+    // 6th attempt from yet another host in the SAME /64 (even with the correct password!) is throttled.
+    let exact_throttled_ip = "2001:db8:abcd:1:dead:beef:0:99";
+    let throttled = app
+        .post("/cp/login")
+        .from("/cp/login")
+        .header("X-Forwarded-For", exact_throttled_ip)
+        .form([
+            ("email", "theo@fieldnotes.dev"),
+            ("password", "CorrectHorseBattery2026!"),
+        ])
+        .await;
+    throttled.assert_redirect().assert_guest();
+    let throttled_page = app.get("/cp/login").with_cookies_from(&throttled).await;
+    let locked_msg = throttled_page
+        .assert_inertia()
+        .page()
+        .props
+        .get("errors")
+        .and_then(|e| e.get("password"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    assert!(
+        locked_msg.contains("Too many failed sign-in attempts"),
+        "same /64 IPv6 rotation must trigger lockout, got: {locked_msg}"
+    );
+
+    // A second throttled attempt from another host in the SAME /64 must coalesce into the same
+    // per-minute audit bucket so IPv6 interface-ID rotation cannot amplify `audit_logs` writes.
+    let second_throttled = app
+        .post("/cp/login")
+        .from("/cp/login")
+        .header("X-Forwarded-For", "2001:db8:abcd:1:cafe:babe:0:42")
+        .form([
+            ("email", "theo@fieldnotes.dev"),
+            ("password", "CorrectHorseBattery2026!"),
+        ])
+        .await;
+    second_throttled.assert_redirect().assert_guest();
+
+    // Exact client IP (not the /64 prefix) must be recorded in `LoginThrottled` audit metadata,
+    // coalesced to a single row for the locked /64 subnet.
+    let audit_rows = app
+        .scope(async || {
+            AuditLog::query()
+                .filter(AuditLog::action.eq("auth.login_throttled"))
+                .get()
+                .await
+        })
+        .await?;
+    assert_eq!(
+        audit_rows.len(),
+        1,
+        "repeated throttled attempts across the same IPv6 /64 must coalesce to 1 audit row: {audit_rows:#?}"
+    );
+    assert!(
+        audit_rows[0]
+            .diff_summary
+            .as_deref()
+            .is_some_and(|s| s.contains(exact_throttled_ip)),
+        "expected exact IPv6 `{exact_throttled_ip}` in auth.login_throttled audit log, got: {audit_rows:#?}"
+    );
+
+    // Distinct /64 prefix stays unthrottled and signs in cleanly.
+    let other_subnet = app
+        .post("/cp/login")
+        .header("X-Forwarded-For", "2001:db8:abcd:2::1")
+        .form([
+            ("email", "theo@fieldnotes.dev"),
+            ("password", "CorrectHorseBattery2026!"),
+        ])
+        .await;
+    other_subnet.assert_redirect().assert_authenticated();
+
+    Ok(())
+}

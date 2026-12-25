@@ -18,9 +18,10 @@ use std::path::{Component, Path};
 use chrono::{DateTime, Utc};
 use laravel::auth::Authenticated;
 use laravel::container::Inject;
+use laravel::db;
 use laravel::http::header::{
-    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderValue,
-    X_CONTENT_TYPE_OPTIONS,
+    ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
+    CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderValue, RANGE, X_CONTENT_TYPE_OPTIONS,
 };
 use laravel::http::{IntoResponse, Redirect, Request, Response, StatusCode, UploadedFile};
 use laravel::inertia::props;
@@ -39,7 +40,9 @@ use stoke_media::{
     normalize_asset_rel_path, preset_url, signed_custom_url,
 };
 
+use crate::ai::media::is_alt_text_raster_mime;
 use crate::compat::inertia::{FieldError, render_cp, to_invalid_input};
+use crate::compat::workflow::chrono_to_jiff;
 use crate::http::errors::cp_json_error;
 use crate::http::handlers::cp::entries::{
     json_no_store, load_user_roles, not_found_response, parse_query_map, read_json_payload,
@@ -51,6 +54,10 @@ use crate::state::AppState;
 const MAX_FOLDER_SCAN_DEPTH: usize = 16;
 const MAX_FILENAME_CHARS: usize = 120;
 const MAX_META_TEXT_CHARS: usize = 2_000;
+/// Combined JSON byte cap for `transcript` + `transcriptSegments` so the rendered YAML
+/// sidecar stays strictly under `stoke_media::MAX_SIDECAR_BYTES` (64 KiB) and 5,000 YAML nodes.
+const MAX_META_TRANSCRIPT_BYTES: usize = 40 * 1024;
+const MAX_META_TRANSCRIPT_SEGMENTS: usize = 500;
 
 // ============================================================================
 // DTOs (matching `resources/js/types/media.ts`)
@@ -74,6 +81,19 @@ pub struct AssetBacklinkDto {
 pub struct FocalPointPercentDto {
     pub x: f64,
     pub y: f64,
+}
+
+/// One diarized transcript segment stored on an audio asset's `.meta/*.yaml` sidecar.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetTranscriptSegmentDto {
+    pub text: String,
+    #[serde(default)]
+    pub speaker: String,
+    #[serde(alias = "start_seconds")]
+    pub start_seconds: f64,
+    #[serde(alias = "end_seconds")]
+    pub end_seconds: f64,
 }
 
 /// Enriched media asset DTO for `Assets/Index.tsx`, `MediaPickerModal.tsx`, `FocalPointEditor.tsx`,
@@ -110,6 +130,10 @@ pub struct AssetItemDto {
     pub missing_alt: bool,
     pub focal_point: FocalPointPercentDto,
     pub focal_point_normalized: [f32; 2],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transcript_segments: Option<Vec<AssetTranscriptSegmentDto>>,
     pub updated_at: Option<String>,
     pub updated_label: String,
     pub backlink_count: usize,
@@ -137,6 +161,7 @@ pub struct AssetFiltersDto {
     pub mime: String,
     pub sort: String,
     pub select: Option<String>,
+    pub recursive: bool,
 }
 
 /// User RBAC permissions for the Asset Manager UI.
@@ -172,6 +197,8 @@ pub struct AssetSummaryDto {
     pub folder_bytes: u64,
     pub folder_size_label: String,
     pub missing_alt_count: usize,
+    #[serde(rename = "missingRasterAltCount")]
+    pub missing_raster_alt_count: usize,
     pub disk_root_label: String,
 }
 
@@ -216,6 +243,10 @@ struct UpdateAssetMetaPayload {
     credit: Option<String>,
     #[serde(default, alias = "focal_point")]
     focal_point: Option<IncomingFocalPoint>,
+    #[serde(default)]
+    transcript: Option<String>,
+    #[serde(default, alias = "transcript_segments")]
+    transcript_segments: Option<Vec<AssetTranscriptSegmentDto>>,
 }
 
 /// Validated folder creation payload (`POST /cp/assets/folders`, Precognition-enabled).
@@ -287,7 +318,7 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn encode_url_path(relative_path: &str) -> String {
+pub(crate) fn encode_url_path(relative_path: &str) -> String {
     let mut encoded = String::with_capacity(relative_path.len());
     for (idx, segment) in relative_path.split('/').enumerate() {
         if idx > 0 {
@@ -334,7 +365,7 @@ fn asset_category_for_mime(mime: &str) -> &'static str {
     }
 }
 
-fn guess_mime_from_filename(filename: &str) -> &'static str {
+pub(crate) fn guess_mime_from_filename(filename: &str) -> &'static str {
     let ext = Path::new(filename)
         .extension()
         .and_then(|e| e.to_str())
@@ -352,6 +383,9 @@ fn guess_mime_from_filename(filename: &str) -> &'static str {
         Some("mov") => "video/quicktime",
         Some("mp3") => "audio/mpeg",
         Some("wav") => "audio/wav",
+        Some("m4a") => "audio/mp4",
+        Some("ogg") => "audio/ogg",
+        Some("flac") => "audio/flac",
         _ => "application/octet-stream",
     }
 }
@@ -753,6 +787,292 @@ pub(crate) fn compute_asset_backlinks(
     out
 }
 
+struct BatchAssetRefMatcher {
+    /// Maps normalized asset paths and their URL-encoded variants to target index.
+    needle_to_idx: HashMap<String, usize>,
+    /// Distinct internal `/` counts across all needles so embedded `/...` URLs are matched in one
+    /// pass per string without O(N × E) scans.
+    slash_depths: Vec<usize>,
+    target_count: usize,
+}
+
+impl BatchAssetRefMatcher {
+    fn new(unique_targets: &[&str]) -> Self {
+        let mut needle_to_idx = HashMap::with_capacity(unique_targets.len() * 2);
+        let mut depths_set = std::collections::BTreeSet::new();
+
+        for (idx, &target) in unique_targets.iter().enumerate() {
+            if target.is_empty() {
+                continue;
+            }
+            depths_set.insert(target.bytes().filter(|&b| b == b'/').count());
+            needle_to_idx.entry(target.to_owned()).or_insert(idx);
+
+            let encoded = encode_url_path(target);
+            if encoded != target {
+                depths_set.insert(encoded.bytes().filter(|&b| b == b'/').count());
+                needle_to_idx.entry(encoded).or_insert(idx);
+            }
+        }
+
+        Self {
+            needle_to_idx,
+            slash_depths: depths_set.into_iter().collect(),
+            target_count: unique_targets.len(),
+        }
+    }
+
+    fn scan_str(&self, raw: &str, matched: &mut std::collections::HashSet<usize>) {
+        if matched.len() == self.target_count {
+            return;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+
+        // 1. Direct normalized path match (Blueprint `asset` fields, list items, or `./` paths).
+        let clean = trimmed.trim_start_matches('/');
+        if let Some(&idx) = self.needle_to_idx.get(clean) {
+            matched.insert(idx);
+        } else if (trimmed.contains("./") || trimmed.contains("//"))
+            && let Ok(norm) = normalize_asset_rel_path(trimmed)
+            && let Some(&idx) = self.needle_to_idx.get(&norm)
+        {
+            matched.insert(idx);
+        }
+
+        if matched.len() == self.target_count || !trimmed.contains('/') {
+            return;
+        }
+
+        // 2. Single-pass scan for embedded `/<target>` and `/<encoded_target>` URLs (e.g.,
+        //    `/img/<preset>/<path>`, `/assets/<path>`, or Markdown `](.../<path>)`).
+        let bytes = trimmed.as_bytes();
+        let mut slashes: Vec<usize> = Vec::new();
+        for (pos, &b) in bytes.iter().enumerate() {
+            if b == b'/' {
+                slashes.push(pos);
+            } else if matches!(
+                b,
+                b'?' | b'#' | b')' | b'"' | b'\'' | b' ' | b'\t' | b'\r' | b'\n'
+            ) {
+                self.match_at_terminator(trimmed, pos, &slashes, matched);
+                if matched.len() == self.target_count {
+                    return;
+                }
+            }
+        }
+        self.match_at_terminator(trimmed, trimmed.len(), &slashes, matched);
+    }
+
+    fn match_at_terminator(
+        &self,
+        trimmed: &str,
+        end: usize,
+        slashes: &[usize],
+        matched: &mut std::collections::HashSet<usize>,
+    ) {
+        for &depth in &self.slash_depths {
+            let needed = depth + 1;
+            if slashes.len() < needed {
+                continue;
+            }
+            let start_slash = slashes[slashes.len() - needed];
+            if start_slash + 1 < end
+                && let Some(&idx) = self.needle_to_idx.get(&trimmed[start_slash + 1..end])
+            {
+                matched.insert(idx);
+            }
+        }
+    }
+
+    fn scan_json(&self, val: &Value, matched: &mut std::collections::HashSet<usize>) {
+        if matched.len() == self.target_count {
+            return;
+        }
+        match val {
+            Value::String(s) => self.scan_str(s, matched),
+            Value::Array(items) => {
+                for item in items {
+                    self.scan_json(item, matched);
+                    if matched.len() == self.target_count {
+                        return;
+                    }
+                }
+            }
+            Value::Object(map) => {
+                for v in map.values() {
+                    self.scan_json(v, matched);
+                    if matched.len() == self.target_count {
+                        return;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn scan_field_value(&self, val: &FieldValue, matched: &mut std::collections::HashSet<usize>) {
+        if matched.len() == self.target_count {
+            return;
+        }
+        match val {
+            FieldValue::String(raw) => self.scan_str(raw, matched),
+            FieldValue::List(items) => {
+                for item in items {
+                    self.scan_field_value(item, matched);
+                    if matched.len() == self.target_count {
+                        return;
+                    }
+                }
+            }
+            FieldValue::Map(map) => {
+                for v in map.values() {
+                    self.scan_field_value(v, matched);
+                    if matched.len() == self.target_count {
+                        return;
+                    }
+                }
+            }
+            FieldValue::Replicator(blocks) => {
+                for block in blocks {
+                    for v in block.values.values() {
+                        self.scan_field_value(v, matched);
+                        if matched.len() == self.target_count {
+                            return;
+                        }
+                    }
+                }
+            }
+            FieldValue::Aesop(nodes) => {
+                for node in nodes {
+                    match node {
+                        AesopNode::Prose { node } => self.scan_json(node, matched),
+                        AesopNode::Set { values, .. } => {
+                            for v in values.values() {
+                                self.scan_field_value(v, matched);
+                                if matched.len() == self.target_count {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    if matched.len() == self.target_count {
+                        return;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn scan_nav_nodes(&self, nodes: &[NavNode], matched: &mut std::collections::HashSet<usize>) {
+        for node in nodes {
+            if matched.len() == self.target_count {
+                return;
+            }
+            if let Some(u) = node.url.as_deref() {
+                self.scan_str(u, matched);
+            }
+            for v in node.data.values() {
+                self.scan_field_value(v, matched);
+                if matched.len() == self.target_count {
+                    return;
+                }
+            }
+            self.scan_nav_nodes(&node.children, matched);
+        }
+    }
+}
+
+/// Computes backlink counts for a batch of asset paths in a single pass over `graph`
+/// (collecting referenced target paths once per entry/term/global/navigation instead of O(N × E)
+/// repeated full-entry scans).
+pub(crate) fn compute_asset_backlink_counts_for_paths(
+    graph: &ContentGraph,
+    _disk_name: &str,
+    target_paths: &[String],
+) -> HashMap<String, usize> {
+    let mut counts: HashMap<String, usize> = HashMap::with_capacity(target_paths.len());
+    if target_paths.is_empty() {
+        return counts;
+    }
+
+    let mut unique_targets: Vec<&str> = Vec::with_capacity(target_paths.len());
+    let mut seen_targets: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(target_paths.len());
+    for p in target_paths {
+        let trimmed = p.trim().trim_start_matches('/');
+        if !trimmed.is_empty() && seen_targets.insert(trimmed) {
+            unique_targets.push(trimmed);
+        }
+    }
+    if unique_targets.is_empty() {
+        return counts;
+    }
+
+    let matcher = BatchAssetRefMatcher::new(&unique_targets);
+    let mut doc_counts: Vec<usize> = vec![0; unique_targets.len()];
+    let mut matched: std::collections::HashSet<usize> =
+        std::collections::HashSet::with_capacity(unique_targets.len().min(16));
+
+    for entry in graph.entries_by_id.values() {
+        matched.clear();
+        if let Some(md) = entry.body_markdown.as_deref() {
+            matcher.scan_str(md, &mut matched);
+        }
+        for v in entry.data.values() {
+            matcher.scan_field_value(v, &mut matched);
+            if matched.len() == matcher.target_count {
+                break;
+            }
+        }
+        for &idx in &matched {
+            doc_counts[idx] += 1;
+        }
+    }
+
+    for term in graph.terms_by_id.values() {
+        matched.clear();
+        for v in term.data.values() {
+            matcher.scan_field_value(v, &mut matched);
+            if matched.len() == matcher.target_count {
+                break;
+            }
+        }
+        for &idx in &matched {
+            doc_counts[idx] += 1;
+        }
+    }
+
+    for global in graph.globals.values() {
+        matched.clear();
+        for v in global.data.values() {
+            matcher.scan_field_value(v, &mut matched);
+            if matched.len() == matcher.target_count {
+                break;
+            }
+        }
+        for &idx in &matched {
+            doc_counts[idx] += 1;
+        }
+    }
+
+    for nav in graph.navigations.values() {
+        matched.clear();
+        matcher.scan_nav_nodes(&nav.tree, &mut matched);
+        for &idx in &matched {
+            doc_counts[idx] += 1;
+        }
+    }
+
+    for (idx, path) in unique_targets.into_iter().enumerate() {
+        counts.insert(path.to_owned(), doc_counts[idx]);
+    }
+    counts
+}
+
 /// Converts a `stoke_media::AssetItem` into a Control Panel [`AssetItemDto`].
 pub(crate) fn build_asset_dto(
     state: &AppState,
@@ -858,6 +1178,20 @@ pub(crate) fn build_asset_dto(
         .meta
         .as_ref()
         .map_or(DEFAULT_FOCAL_POINT, |m| m.focal_point);
+    let transcript = item.meta.as_ref().and_then(|m| {
+        match m.custom.get("transcript") {
+            Some(FieldValue::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+            _ => None,
+        }
+    });
+    let transcript_segments = item.meta.as_ref().and_then(|m| {
+        m.custom.get("transcript_segments").and_then(|fv| {
+            serde_json::to_value(fv)
+                .ok()
+                .and_then(|val| serde_json::from_value::<Vec<AssetTranscriptSegmentDto>>(val).ok())
+                .filter(|segs| !segs.is_empty())
+        })
+    });
     let updated_at = item.meta.as_ref().and_then(|m| m.updated_at);
     let backlinks = compute_asset_backlinks(graph, &item.disk, &item.path, cp_prefix);
 
@@ -886,6 +1220,8 @@ pub(crate) fn build_asset_dto(
         credit,
         focal_point: normalized_to_percent_dto(focal_norm),
         focal_point_normalized: focal_norm,
+        transcript,
+        transcript_segments,
         updated_at: updated_at.map(|dt| dt.to_rfc3339()),
         updated_label: format_asset_timestamp(updated_at),
         backlink_count: backlinks.len(),
@@ -974,6 +1310,7 @@ fn asset_matches_mime_filter(asset: &AssetItemDto, filter: &str) -> bool {
     }
     match f.as_str() {
         "images" | "image" => asset.category == "image",
+        "svg" => asset.is_svg,
         "documents" | "document" => asset.category == "document",
         "video" | "videos" => asset.category == "video",
         "audio" => asset.category == "audio",
@@ -1106,6 +1443,11 @@ fn map_media_error_to_http(
                 referencing_entries.len()
             ),
             "asset_referenced",
+        )),
+        MediaError::SidecarSerialize(reason) => Ok((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("Asset sidecar metadata exceeds safe storage limits: {reason}"),
+            "sidecar_limit_exceeded",
         )),
         // Internal storage, filesystem I/O, or sidecar codec failures propagate as 5xx errors so
         // Laravel's error handler reports stack frames and sanitizes messages via `public_message`.
@@ -1317,6 +1659,10 @@ pub async fn index(
     let folder_files = folder_assets.len();
     let folder_bytes: u64 = folder_assets.iter().map(|a| a.size).sum();
     let missing_alt_count = folder_assets.iter().filter(|a| a.missing_alt).count();
+    let missing_raster_alt_count = folder_assets
+        .iter()
+        .filter(|a| a.missing_alt && is_alt_text_raster_mime(&a.mime_type))
+        .count();
 
     let mut filtered: Vec<AssetItemDto> = folder_assets
         .into_iter()
@@ -1383,6 +1729,7 @@ pub async fn index(
         folder_bytes,
         folder_size_label: format_bytes(folder_bytes),
         missing_alt_count,
+        missing_raster_alt_count,
         disk_root_label,
     };
     let filters = AssetFiltersDto {
@@ -1391,6 +1738,7 @@ pub async fn index(
         mime: mime_filter,
         sort,
         select,
+        recursive,
     };
 
     if wants_json_api(&request) || params.get("format").map(String::as_str) == Some("json") {
@@ -1476,13 +1824,58 @@ pub async fn serve_file(
 
     let params = parse_query_map(&request);
     let force_download = params.get("download").map(String::as_str) == Some("1");
+    let total_len = bytes.len();
 
-    let mut resp = (StatusCode::OK, bytes).into_response();
+    let range_header = request
+        .header("range")
+        .or_else(|| {
+            request
+                .headers()
+                .get(RANGE)
+                .and_then(|v| v.to_str().ok())
+        })
+        .map(str::to_owned);
+
+    let (status, body_bytes, content_range_val) = if let Some(raw_range) = range_header {
+        match parse_single_byte_range(&raw_range, total_len) {
+            ByteRangeOutcome::Range(start, end_inclusive) => (
+                StatusCode::PARTIAL_CONTENT,
+                bytes[start..=end_inclusive].to_vec(),
+                Some(format!("bytes {start}-{end_inclusive}/{total_len}")),
+            ),
+            ByteRangeOutcome::Unsatisfiable => {
+                let mut resp = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+                if let Ok(val) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
+                    resp.headers_mut().insert(CONTENT_RANGE, val);
+                }
+                resp.headers_mut()
+                    .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                return Ok(resp);
+            }
+            ByteRangeOutcome::Ignore => (StatusCode::OK, bytes, None),
+        }
+    } else {
+        (StatusCode::OK, bytes, None)
+    };
+
+    let body_len = body_bytes.len();
+    let mut resp = (status, body_bytes).into_response();
     let headers = resp.headers_mut();
-    if let Ok(ct) = HeaderValue::from_str(&mime) {
-        headers.insert(CONTENT_TYPE, ct);
-    }
+    let valid_ct = HeaderValue::from_str(&mime).ok();
+    let effective_ct = valid_ct
+        .clone()
+        .unwrap_or_else(|| HeaderValue::from_static("application/octet-stream"));
+    headers.insert(CONTENT_TYPE, effective_ct);
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Ok(cl) = HeaderValue::from_str(&body_len.to_string()) {
+        headers.insert(CONTENT_LENGTH, cl);
+    }
+    if let Some(cr) = content_range_val
+        && let Ok(cr_val) = HeaderValue::from_str(&cr)
+    {
+        headers.insert(CONTENT_RANGE, cr_val);
+    }
     headers.insert(
         CACHE_CONTROL,
         HeaderValue::from_static("private, max-age=60"),
@@ -1505,16 +1898,97 @@ pub async fn serve_file(
     } else {
         safe_disposition_name
     };
-    let disposition = if force_download || !is_image_mime(&mime) {
-        format!("attachment; filename=\"{disp_name}\"")
-    } else {
+    let allow_inline = !force_download
+        && valid_ct.is_some()
+        && (is_image_mime(&mime) || is_inline_playable_media_mime(&mime));
+    let disposition = if allow_inline {
         format!("inline; filename=\"{disp_name}\"")
+    } else {
+        format!("attachment; filename=\"{disp_name}\"")
     };
     if let Ok(val) = HeaderValue::from_str(&disposition) {
         headers.insert(CONTENT_DISPOSITION, val);
     }
 
     Ok(resp)
+}
+
+enum ByteRangeOutcome {
+    Range(usize, usize),
+    Unsatisfiable,
+    Ignore,
+}
+
+fn parse_single_byte_range(header: &str, total_len: usize) -> ByteRangeOutcome {
+    let trimmed = header.trim();
+    let Some(spec) = trimmed
+        .strip_prefix("bytes=")
+        .or_else(|| trimmed.strip_prefix("BYTES="))
+    else {
+        return ByteRangeOutcome::Ignore;
+    };
+    // Multi-range requests fall back to full `200 OK` (standard RFC 9110 behavior).
+    if spec.contains(',') {
+        return ByteRangeOutcome::Ignore;
+    }
+    if total_len == 0 {
+        return ByteRangeOutcome::Unsatisfiable;
+    }
+    let Some((raw_start, raw_end)) = spec.split_once('-') else {
+        return ByteRangeOutcome::Ignore;
+    };
+    let start_s = raw_start.trim();
+    let end_s = raw_end.trim();
+    if start_s.is_empty() {
+        // Suffix byte range: `bytes=-N`
+        let Ok(suffix) = end_s.parse::<usize>() else {
+            return ByteRangeOutcome::Ignore;
+        };
+        if suffix == 0 {
+            return ByteRangeOutcome::Unsatisfiable;
+        }
+        let start = total_len.saturating_sub(suffix);
+        return ByteRangeOutcome::Range(start, total_len - 1);
+    }
+    let Ok(start) = start_s.parse::<usize>() else {
+        return ByteRangeOutcome::Ignore;
+    };
+    if start >= total_len {
+        return ByteRangeOutcome::Unsatisfiable;
+    }
+    let end = if end_s.is_empty() {
+        total_len - 1
+    } else {
+        let Ok(parsed_end) = end_s.parse::<usize>() else {
+            return ByteRangeOutcome::Ignore;
+        };
+        if parsed_end < start {
+            return ByteRangeOutcome::Unsatisfiable;
+        }
+        parsed_end.min(total_len - 1)
+    };
+    ByteRangeOutcome::Range(start, end)
+}
+
+fn is_inline_playable_media_mime(mime: &str) -> bool {
+    matches!(
+        mime.trim().to_ascii_lowercase().as_str(),
+        "audio/mpeg"
+            | "audio/mp3"
+            | "audio/wav"
+            | "audio/x-wav"
+            | "audio/mp4"
+            | "audio/x-m4a"
+            | "audio/m4a"
+            | "audio/ogg"
+            | "audio/webm"
+            | "audio/flac"
+            | "audio/aac"
+            | "video/mp4"
+            | "video/webm"
+            | "video/ogg"
+            | "video/quicktime"
+    )
 }
 
 /// `POST /cp/assets/upload` — Multipart asset upload with full security validation (`T4.10`).
@@ -1875,6 +2349,85 @@ pub async fn update_meta(
         patch = patch.with_focal_point(normalized);
     }
 
+    if payload.transcript.is_some() || payload.transcript_segments.is_some() {
+        let mut combined_bytes: usize = 0;
+
+        if let Some(raw_transcript) = payload.transcript {
+            let trimmed = raw_transcript.trim();
+            combined_bytes = combined_bytes.saturating_add(trimmed.len());
+            if combined_bytes > MAX_META_TRANSCRIPT_BYTES {
+                return Err(to_invalid_input(
+                    &[FieldError::new(
+                        "transcript",
+                        format!(
+                            "Transcript exceeds {MAX_META_TRANSCRIPT_BYTES} byte sidecar limit."
+                        ),
+                    )],
+                    None,
+                )
+                .into());
+            }
+            if trimmed.is_empty() {
+                patch = patch.without_custom_key("transcript");
+            } else {
+                patch =
+                    patch.with_custom_entry("transcript", FieldValue::String(trimmed.to_owned()));
+            }
+        }
+
+        if let Some(segments) = payload.transcript_segments {
+            if segments.len() > MAX_META_TRANSCRIPT_SEGMENTS {
+                return Err(to_invalid_input(
+                    &[FieldError::new(
+                        "transcriptSegments",
+                        format!(
+                            "Transcript cannot store more than {MAX_META_TRANSCRIPT_SEGMENTS} diarized segments in sidecar metadata."
+                        ),
+                    )],
+                    None,
+                )
+                .into());
+            }
+            let serialized_bytes = serde_json::to_vec(&segments)
+                .map(|v| v.len())
+                .unwrap_or(usize::MAX);
+            combined_bytes = combined_bytes.saturating_add(serialized_bytes);
+            if combined_bytes > MAX_META_TRANSCRIPT_BYTES {
+                return Err(to_invalid_input(
+                    &[FieldError::new(
+                        "transcriptSegments",
+                        "Combined transcript and diarized segments exceed the sidecar metadata size limit.",
+                    )],
+                    None,
+                )
+                .into());
+            }
+            if segments.is_empty() {
+                patch = patch.without_custom_key("transcript_segments");
+            } else {
+                let val = serde_json::to_value(&segments).map_err(|_| {
+                    to_invalid_input(
+                        &[FieldError::new(
+                            "transcriptSegments",
+                            "Could not serialize transcript segments.",
+                        )],
+                        None,
+                    )
+                })?;
+                let fv = serde_json::from_value::<FieldValue>(val).map_err(|_| {
+                    to_invalid_input(
+                        &[FieldError::new(
+                            "transcriptSegments",
+                            "Transcript segments contain unsupported metadata values.",
+                        )],
+                        None,
+                    )
+                })?;
+                patch = patch.with_custom_entry("transcript_segments", fv);
+            }
+        }
+    }
+
     let updated_meta = match state.media_service.update_meta(clean_path, patch).await {
         Ok(meta) => {
             state.invalidate_media_metadata_cache(Some(clean_path));
@@ -1963,20 +2516,28 @@ pub async fn destroy(
     };
     let force = payload.force || matches!(query.get("force").map(String::as_str), Some("true" | "1"));
 
-    let clean_path = raw_path.trim().trim_start_matches('/');
-    if clean_path.is_empty() || stoke_media::sidecar_path_for(clean_path).is_err() {
-        return Ok(json_no_store(
-            StatusCode::BAD_REQUEST,
-            json!({
-                "error": "invalid_path",
-                "message": "A valid asset path is required.",
-            }),
-        ));
-    }
+    let trimmed_path = raw_path.trim().trim_start_matches('/');
+    let clean_path = match normalize_asset_rel_path(trimmed_path) {
+        Ok(norm)
+            if !stoke_media::is_sidecar_path(&norm)
+                && stoke_media::sidecar_path_for(&norm).is_ok() =>
+        {
+            norm
+        }
+        _ => {
+            return Ok(json_no_store(
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "error": "invalid_path",
+                    "message": "A valid asset path is required.",
+                }),
+            ));
+        }
+    };
 
     let graph = state.content_store.load();
     let backlinks =
-        compute_asset_backlinks(&graph, state.media_service.disk_name(), clean_path, cp_prefix);
+        compute_asset_backlinks(&graph, state.media_service.disk_name(), &clean_path, cp_prefix);
 
     if !force && !backlinks.is_empty() {
         let count = backlinks.len();
@@ -1996,18 +2557,30 @@ pub async fn destroy(
 
     if let Err(err) = state
         .media_service
-        .delete(clean_path, Some(&graph), force)
+        .delete(&clean_path, Some(&graph), force)
         .await
     {
         let (status, message, code) = map_media_error_to_http(err)?;
         return Ok(cp_json_error(status, code, message));
     }
     state.invalidate_assets_count_cache();
+    {
+        let asset_key = clean_path.clone();
+        let now_ts = chrono_to_jiff(Utc::now()).unwrap_or_else(|_| laravel::now().timestamp());
+        let _ = db::transaction(async move |_tx| {
+            db::query!(
+                "UPDATE ai_proposals SET status = 'rejected', decided_at = {now_ts}, updated_at = {now_ts} WHERE kind = 'alt_text' AND status = 'pending' AND target_key = {asset_key}"
+            )
+            .update()
+            .await
+        })
+        .await;
+    }
 
     record_cp_audit(
         &user,
         "assets.delete",
-        Some(clean_path.to_owned()),
+        Some(clean_path.clone()),
         Some(format!(
             "Deleted asset '{clean_path}'{}",
             if !backlinks.is_empty() {

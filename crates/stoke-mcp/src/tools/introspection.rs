@@ -1,9 +1,11 @@
-//! Read-only MCP introspection tools (`T3.2`, scope `mcp:read`).
+//! Read-only MCP introspection tools (`T3.2`, `R8.1` Wave 4, scope `mcp:read`).
 //!
 //! - `get_site_map`
 //! - `list_blueprints`
 //! - `get_blueprint_json_schema`
 //! - `query_entries`
+//! - `search_content`
+//! - `semantic_search`
 //! - `get_entry`
 //! - `list_assets`
 
@@ -24,6 +26,9 @@ use stoke_core::query::EntryQuery;
 use stoke_core::schema::{
     EntryStatus, FieldValue, ValidationRule, compile_blueprint_to_json_schema,
     generate_example_frontmatter_yaml,
+};
+use stoke_core::search::{
+    MAX_SEARCH_QUERY_CHARS, SearchError, SearchHit, SemanticHit, hybrid_rrf_merge,
 };
 use stoke_core::store::{ContentGraph, ContentStore};
 use stoke_media::MediaError;
@@ -182,6 +187,73 @@ pub struct QueryEntriesParams {
     /// Zero-based pagination offset (default: `0`).
     #[serde(default)]
     pub offset: Option<usize>,
+}
+
+/// Search mode for `search_content`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchModeParam {
+    #[default]
+    Keyword,
+    Semantic,
+    Hybrid,
+}
+
+impl SearchModeParam {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Keyword => "keyword",
+            Self::Semantic => "semantic",
+            Self::Hybrid => "hybrid",
+        }
+    }
+}
+
+/// Input parameters for `search_content`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct SearchContentParams {
+    /// Search query.
+    pub query: String,
+    /// Search mode.
+    #[serde(default)]
+    pub mode: SearchModeParam,
+    /// Optional collection filter.
+    #[serde(default)]
+    pub collection: Option<String>,
+    /// Optional site filter.
+    #[serde(default)]
+    pub site: Option<String>,
+    /// Include unpublished entries.
+    #[serde(default)]
+    pub include_drafts: bool,
+    /// Minimum cosine similarity (`-1.0..=1.0`, default `0.2`).
+    #[serde(default)]
+    pub min_similarity: Option<f64>,
+    /// Max results (`1..=50`, default `10`).
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// Input parameters for `semantic_search`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct SemanticSearchParams {
+    /// Natural-language query.
+    pub query: String,
+    /// Optional collection filter.
+    #[serde(default)]
+    pub collection: Option<String>,
+    /// Optional site filter.
+    #[serde(default)]
+    pub site: Option<String>,
+    /// Include unpublished entries.
+    #[serde(default)]
+    pub include_drafts: bool,
+    /// Minimum cosine similarity (`-1.0..=1.0`, default `0.2`).
+    #[serde(default)]
+    pub min_similarity: Option<f64>,
+    /// Max results (`1..=50`, default `10`).
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 /// Input parameters for `get_entry`.
@@ -800,6 +872,273 @@ impl StokeMcpServer {
     }
 
     #[tool(
+        name = "search_content",
+        description = "Search entries across collections in keyword (FTS5), semantic, or hybrid (RRF k=60) mode.",
+        annotations(
+            title = "Search Content",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub async fn search_content(
+        &self,
+        Parameters(params): Parameters<SearchContentParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpToolError> {
+        self.execute_tool(
+            &context,
+            "search_content",
+            McpScope::Read,
+            move |_| async move {
+                let graph = self.content_store().load();
+                let now = Utc::now();
+                let prepared = prepare_mcp_search(
+                    &graph,
+                    &params.query,
+                    params.collection.as_deref(),
+                    params.site.as_deref(),
+                    params.include_drafts,
+                    params.min_similarity,
+                    params.limit,
+                )?;
+
+                if params.mode != SearchModeParam::Semantic && prepared.query.is_empty() {
+                    return ToolOutcome::json(&json!({
+                        "query": prepared.query,
+                        "requested_mode": params.mode.as_str(),
+                        "effective_mode": params.mode.as_str(),
+                        "fallback": false,
+                        "total": 0,
+                        "results": [],
+                    }));
+                }
+
+                let (effective_mode, fallback, final_hits): (&str, bool, Vec<SearchHit>) =
+                    match params.mode {
+                        SearchModeParam::Keyword => {
+                            let raw_hits = self
+                                .search_index()
+                                .search(
+                                    &prepared.query,
+                                    prepared.collection_filter.as_deref(),
+                                    prepared.site_filter.as_deref(),
+                                    prepared.fetch_limit,
+                                )
+                                .await
+                                .map_err(|err| {
+                                    McpToolError::internal_error(format!(
+                                        "Full-text search failed: {err}"
+                                    ))
+                                })?;
+                            let visible = filter_visible_fts_hits(
+                                raw_hits,
+                                &graph,
+                                prepared.published_only,
+                                now,
+                                prepared.limit,
+                            );
+                            ("keyword", false, visible)
+                        }
+                        SearchModeParam::Semantic => {
+                            // Always delegate directly (even on empty queries) so disabled or
+                            // unmigrated embeddings consistently return `AI_NOT_CONFIGURED`.
+                            let raw_hits = self
+                                .semantic_search_index()
+                                .search_similar(
+                                    &prepared.query,
+                                    prepared.collection_filter.as_deref(),
+                                    prepared.site_filter.as_deref(),
+                                    prepared.published_only,
+                                    prepared.min_similarity,
+                                    prepared.fetch_limit,
+                                )
+                                .await
+                                .map_err(map_semantic_search_error)?;
+                            let visible: Vec<SearchHit> = filter_visible_semantic_hits(
+                                raw_hits,
+                                &graph,
+                                prepared.published_only,
+                                now,
+                                prepared.limit,
+                            )
+                            .into_iter()
+                            .map(semantic_hit_to_search_hit)
+                            .collect();
+                            ("semantic", false, visible)
+                        }
+                        SearchModeParam::Hybrid => {
+                            let raw_fts = self
+                                .search_index()
+                                .search(
+                                    &prepared.query,
+                                    prepared.collection_filter.as_deref(),
+                                    prepared.site_filter.as_deref(),
+                                    prepared.fetch_limit,
+                                )
+                                .await
+                                .map_err(|err| {
+                                    McpToolError::internal_error(format!(
+                                        "Full-text search failed: {err}"
+                                    ))
+                                })?;
+                            let visible_fts = filter_visible_fts_hits(
+                                raw_fts,
+                                &graph,
+                                prepared.published_only,
+                                now,
+                                prepared.fetch_limit,
+                            );
+
+                            match self
+                                .semantic_search_index()
+                                .search_similar(
+                                    &prepared.query,
+                                    prepared.collection_filter.as_deref(),
+                                    prepared.site_filter.as_deref(),
+                                    prepared.published_only,
+                                    prepared.min_similarity,
+                                    prepared.fetch_limit,
+                                )
+                                .await
+                            {
+                                Ok(raw_sem) => {
+                                    let visible_sem = filter_visible_semantic_hits(
+                                        raw_sem,
+                                        &graph,
+                                        prepared.published_only,
+                                        now,
+                                        prepared.fetch_limit,
+                                    );
+                                    let merged =
+                                        hybrid_rrf_merge(&visible_fts, &visible_sem, prepared.limit);
+                                    ("hybrid", false, merged)
+                                }
+                                Err(SearchError::NotConfigured(_)) => {
+                                    let truncated =
+                                        visible_fts.into_iter().take(prepared.limit).collect();
+                                    ("keyword", true, truncated)
+                                }
+                                Err(SearchError::InvalidQuery(msg)) => {
+                                    return Err(McpToolError::blueprint_validation_failed(
+                                        msg,
+                                        vec![],
+                                        None,
+                                    ));
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        target: "stoke::mcp::search",
+                                        error = %err,
+                                        "semantic search failed during MCP hybrid query; falling back to FTS5"
+                                    );
+                                    let truncated =
+                                        visible_fts.into_iter().take(prepared.limit).collect();
+                                    ("keyword", true, truncated)
+                                }
+                            }
+                        }
+                    };
+
+                let results_json = serialize_search_hits(&graph, &final_hits);
+                let target_path = prepared
+                    .collection_filter
+                    .as_deref()
+                    .map(|c| format!("content/collections/{c}"))
+                    .unwrap_or_else(|| "content/collections".to_owned());
+
+                ToolOutcome::json(&json!({
+                    "query": prepared.query,
+                    "requested_mode": params.mode.as_str(),
+                    "effective_mode": effective_mode,
+                    "fallback": fallback,
+                    "total": results_json.len(),
+                    "results": results_json,
+                }))
+                .map(|o| o.with_target_path(target_path))
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        name = "semantic_search",
+        description = "Vector similarity search over indexed entries (returns AI_NOT_CONFIGURED when embeddings are disabled).",
+        annotations(
+            title = "Semantic Search",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub async fn semantic_search(
+        &self,
+        Parameters(params): Parameters<SemanticSearchParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpToolError> {
+        self.execute_tool(
+            &context,
+            "semantic_search",
+            McpScope::Read,
+            move |_| async move {
+                let graph = self.content_store().load();
+                let now = Utc::now();
+                let prepared = prepare_mcp_search(
+                    &graph,
+                    &params.query,
+                    params.collection.as_deref(),
+                    params.site.as_deref(),
+                    params.include_drafts,
+                    params.min_similarity,
+                    params.limit,
+                )?;
+
+                let raw_hits = self
+                    .semantic_search_index()
+                    .search_similar(
+                        &prepared.query,
+                        prepared.collection_filter.as_deref(),
+                        prepared.site_filter.as_deref(),
+                        prepared.published_only,
+                        prepared.min_similarity,
+                        prepared.fetch_limit,
+                    )
+                    .await
+                    .map_err(map_semantic_search_error)?;
+
+                let visible_hits: Vec<SearchHit> = filter_visible_semantic_hits(
+                    raw_hits,
+                    &graph,
+                    prepared.published_only,
+                    now,
+                    prepared.limit,
+                )
+                .into_iter()
+                .map(semantic_hit_to_search_hit)
+                .collect();
+
+                let results_json = serialize_search_hits(&graph, &visible_hits);
+                let target_path = prepared
+                    .collection_filter
+                    .as_deref()
+                    .map(|c| format!("content/collections/{c}"))
+                    .unwrap_or_else(|| "content/collections".to_owned());
+
+                ToolOutcome::json(&json!({
+                    "query": prepared.query,
+                    "mode": "semantic",
+                    "total": results_json.len(),
+                    "results": results_json,
+                }))
+                .map(|o| o.with_target_path(target_path))
+            },
+        )
+        .await
+    }
+
+    #[tool(
         name = "get_entry",
         description = "Retrieve a single entry by ID or (collection, slug) with raw data, Markdown body, current BLAKE3 ETag, backlinks, and optional augmented preview fields.",
         annotations(
@@ -1025,6 +1364,175 @@ impl StokeMcpServer {
         })
         .await
     }
+}
+
+struct PreparedMcpSearch {
+    query: String,
+    collection_filter: Option<String>,
+    site_filter: Option<String>,
+    published_only: bool,
+    min_similarity: f64,
+    limit: usize,
+    fetch_limit: usize,
+}
+
+fn prepare_mcp_search(
+    graph: &ContentGraph,
+    raw_query: &str,
+    raw_collection: Option<&str>,
+    raw_site: Option<&str>,
+    include_drafts: bool,
+    raw_min_similarity: Option<f64>,
+    raw_limit: Option<usize>,
+) -> Result<PreparedMcpSearch, McpToolError> {
+    let query: String = raw_query
+        .trim()
+        .chars()
+        .take(MAX_SEARCH_QUERY_CHARS)
+        .collect();
+    let limit = raw_limit.unwrap_or(10).clamp(1, 50);
+    let min_similarity = raw_min_similarity.unwrap_or(0.2);
+    if !min_similarity.is_finite() {
+        return Err(McpToolError::blueprint_validation_failed(
+            "Parameter 'min_similarity' must be a finite number.",
+            vec![],
+            None,
+        ));
+    }
+    let min_similarity = min_similarity.clamp(-1.0, 1.0);
+    let collection_filter = validate_optional_collection(graph, raw_collection)?;
+    let site_filter = match raw_site.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(site) => Some(resolve_site_handle(graph, Some(site))?),
+        None => None,
+    };
+    let published_only = !include_drafts;
+    let fetch_limit = if published_only {
+        limit.saturating_mul(4).clamp(limit, 200)
+    } else {
+        limit.saturating_mul(2).clamp(limit, 200)
+    };
+
+    Ok(PreparedMcpSearch {
+        query,
+        collection_filter,
+        site_filter,
+        published_only,
+        min_similarity,
+        limit,
+        fetch_limit,
+    })
+}
+
+fn validate_optional_collection(
+    graph: &ContentGraph,
+    raw: Option<&str>,
+) -> Result<Option<String>, McpToolError> {
+    let Some(collection) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if !graph.collections.contains_key(collection) {
+        let mut known: Vec<&str> = graph.collections.keys().map(String::as_str).collect();
+        known.sort();
+        return Err(McpToolError::not_found(format!(
+            "Collection '{collection}' was not found (available collections: [{}]).",
+            known.join(", ")
+        )));
+    }
+    Ok(Some(collection.to_owned()))
+}
+
+fn map_semantic_search_error(err: SearchError) -> McpToolError {
+    match err {
+        SearchError::NotConfigured(msg) => McpToolError::ai_not_configured(msg),
+        SearchError::InvalidQuery(msg) => {
+            McpToolError::blueprint_validation_failed(msg, vec![], None)
+        }
+        other => {
+            tracing::warn!(
+                target: "stoke::mcp::search",
+                error = %other,
+                "semantic search backend error"
+            );
+            McpToolError::internal_error(
+                "Semantic search failed due to an internal backend error.",
+            )
+        }
+    }
+}
+
+fn is_entry_published_now(entry: &Entry, now: chrono::DateTime<Utc>) -> bool {
+    entry.status == EntryStatus::Published && entry.published_at.is_none_or(|dt| dt <= now)
+}
+
+fn filter_visible_fts_hits(
+    hits: Vec<SearchHit>,
+    graph: &ContentGraph,
+    published_only: bool,
+    now: chrono::DateTime<Utc>,
+    limit: usize,
+) -> Vec<SearchHit> {
+    hits.into_iter()
+        .filter(|hit| {
+            graph.entries_by_id.get(&hit.entry_id).is_some_and(|entry| {
+                entry.site == hit.site
+                    && entry.collection == hit.collection
+                    && (!published_only || is_entry_published_now(entry, now))
+            })
+        })
+        .take(limit)
+        .collect()
+}
+
+fn filter_visible_semantic_hits(
+    hits: Vec<SemanticHit>,
+    graph: &ContentGraph,
+    published_only: bool,
+    now: chrono::DateTime<Utc>,
+    limit: usize,
+) -> Vec<SemanticHit> {
+    hits.into_iter()
+        .filter(|hit| {
+            graph.entries_by_id.get(&hit.entry_id).is_some_and(|entry| {
+                entry.site == hit.site
+                    && entry.collection == hit.collection
+                    && (!published_only || is_entry_published_now(entry, now))
+            })
+        })
+        .take(limit)
+        .collect()
+}
+
+fn semantic_hit_to_search_hit(hit: SemanticHit) -> SearchHit {
+    SearchHit {
+        entry_id: hit.entry_id,
+        collection: hit.collection,
+        site: hit.site,
+        title: hit.title,
+        slug: hit.slug,
+        snippet: hit.snippet,
+        score: hit.score,
+    }
+}
+
+fn serialize_search_hits(graph: &ContentGraph, hits: &[SearchHit]) -> Vec<Value> {
+    hits.iter()
+        .filter_map(|hit| {
+            let entry = graph.entries_by_id.get(&hit.entry_id)?;
+            Some(json!({
+                "id": entry.id,
+                "collection": entry.collection,
+                "site": entry.site,
+                "slug": entry.slug,
+                "uri": entry.uri,
+                "title": entry_display_title(graph, entry),
+                "status": entry.status,
+                "snippet": hit.snippet,
+                "score": hit.score,
+                "etag": entry.content_hash,
+                "source_path": posix_path(&entry.source_path),
+            }))
+        })
+        .collect()
 }
 
 fn summarize_blueprint_fields(
@@ -1404,5 +1912,272 @@ mod tests {
         .await;
         assert!(is_err);
         assert_eq!(bad["error"]["code"], PATH_TRAVERSAL_BLOCKED);
+    }
+
+    #[tokio::test]
+    async fn semantic_search_and_search_content_handle_disabled_ai_visibility_and_hybrid_rrf() {
+        use std::sync::Arc;
+        use stoke_core::models::Entry;
+        use stoke_core::search::{
+            BoxFuture as SearchBoxFuture, SearchError, SemanticHit, SemanticRebuildReport,
+            SemanticSearchIndex,
+        };
+        use stoke_core::store::ContentGraph;
+        use crate::error::AI_NOT_CONFIGURED;
+
+        let fx = build_rich_fixture(McpPolicy::default()).await;
+
+        // 1. Default server (NoopSemanticSearch): `semantic_search` returns clean AI_NOT_CONFIGURED.
+        let (is_err, disabled_resp) = call_tool_via_mcp(
+            fx.server.clone(),
+            "semantic_search",
+            json!({ "query": "blueprints architecture" }),
+        )
+        .await;
+        assert!(is_err);
+        assert_eq!(disabled_resp["error"]["code"], AI_NOT_CONFIGURED);
+
+        // `search_content(mode="semantic")` also returns AI_NOT_CONFIGURED.
+        let (is_err, sem_mode_err) = call_tool_via_mcp(
+            fx.server.clone(),
+            "search_content",
+            json!({ "query": "Blueprints", "mode": "semantic" }),
+        )
+        .await;
+        assert!(is_err);
+        assert_eq!(sem_mode_err["error"]["code"], AI_NOT_CONFIGURED);
+
+        // `search_content(mode="hybrid")` gracefully falls back to FTS5 keyword search.
+        let (is_err, hybrid_fallback) = call_tool_via_mcp(
+            fx.server.clone(),
+            "search_content",
+            json!({ "query": "Blueprints", "mode": "hybrid" }),
+        )
+        .await;
+        assert!(!is_err, "unexpected error: {hybrid_fallback}");
+        assert_eq!(hybrid_fallback["requested_mode"], "hybrid");
+        assert_eq!(hybrid_fallback["effective_mode"], "keyword");
+        assert_eq!(hybrid_fallback["fallback"], true);
+        assert_eq!(hybrid_fallback["total"], 1);
+        assert_eq!(hybrid_fallback["results"][0]["id"], "art_hello");
+
+        // 2. Attach a mock SemanticSearchIndex returning both a draft and published hit to verify
+        //    strict visibility enforcement (`include_drafts` default false) and hybrid RRF merge.
+        struct StubSemanticSearch;
+        impl SemanticSearchIndex for StubSemanticSearch {
+            fn is_enabled(&self) -> bool {
+                true
+            }
+            fn upsert_entry<'a>(
+                &'a self,
+                _entry: &'a Entry,
+                _graph: &'a ContentGraph,
+            ) -> SearchBoxFuture<'a, Result<bool, SearchError>> {
+                Box::pin(async { Ok(false) })
+            }
+            fn remove_entry<'a>(
+                &'a self,
+                _entry_id: &'a str,
+                _site: Option<&'a str>,
+            ) -> SearchBoxFuture<'a, Result<usize, SearchError>> {
+                Box::pin(async { Ok(0) })
+            }
+            fn rebuild_all<'a>(
+                &'a self,
+                _graph: &'a ContentGraph,
+            ) -> SearchBoxFuture<'a, Result<SemanticRebuildReport, SearchError>> {
+                Box::pin(async { Ok(SemanticRebuildReport::default()) })
+            }
+            fn search_similar<'a>(
+                &'a self,
+                _query: &'a str,
+                _collection: Option<&'a str>,
+                _site: Option<&'a str>,
+                _published_only: bool,
+                _min_similarity: f64,
+                _limit: usize,
+            ) -> SearchBoxFuture<'a, Result<Vec<SemanticHit>, SearchError>> {
+                // Intentionally include draft `art_draft` even when `published_only = true` to prove
+                // `StokeMcpServer` enforces live graph visibility as defense in depth!
+                Box::pin(async {
+                    Ok(vec![
+                        SemanticHit {
+                            entry_id: "art_draft".to_owned(),
+                            collection: "articles".to_owned(),
+                            site: "default".to_owned(),
+                            title: "Draft Article".to_owned(),
+                            slug: "draft-article".to_owned(),
+                            snippet: "Secret draft snippet".to_owned(),
+                            score: 0.99,
+                        },
+                        SemanticHit {
+                            entry_id: "art_hello".to_owned(),
+                            collection: "articles".to_owned(),
+                            site: "default".to_owned(),
+                            title: "Hello Stoke".to_owned(),
+                            slug: "hello-stoke".to_owned(),
+                            snippet: "Semantic hello snippet".to_owned(),
+                            score: 0.91,
+                        },
+                        SemanticHit {
+                            entry_id: "page_about".to_owned(),
+                            collection: "pages".to_owned(),
+                            site: "default".to_owned(),
+                            title: "About Stoke".to_owned(),
+                            slug: "about".to_owned(),
+                            snippet: "Semantic about snippet".to_owned(),
+                            score: 0.85,
+                        },
+                    ])
+                })
+            }
+        }
+
+        let server_with_sem = fx
+            .server
+            .clone()
+            .with_semantic_search(Arc::new(StubSemanticSearch));
+
+        // Published-only default excludes `art_draft`.
+        let (is_err, sem_pub) = call_tool_via_mcp(
+            server_with_sem.clone(),
+            "semantic_search",
+            json!({ "query": "blueprints" }),
+        )
+        .await;
+        assert!(!is_err, "unexpected error: {sem_pub}");
+        let ids: Vec<&str> = sem_pub["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["art_hello", "page_about"]);
+
+        // Explicit `include_drafts: true` allows `art_draft`.
+        let (is_err, sem_drafts) = call_tool_via_mcp(
+            server_with_sem.clone(),
+            "semantic_search",
+            json!({ "query": "blueprints", "include_drafts": true }),
+        )
+        .await;
+        assert!(!is_err, "unexpected error: {sem_drafts}");
+        assert_eq!(sem_drafts["results"][0]["id"], "art_draft");
+
+        // Hybrid mode merges FTS5 + semantic via RRF (`art_hello` matches BOTH -> ranks #1).
+        let (is_err, hybrid_ok) = call_tool_via_mcp(
+            server_with_sem,
+            "search_content",
+            json!({ "query": "Blueprints", "mode": "hybrid" }),
+        )
+        .await;
+        assert!(!is_err, "unexpected error: {hybrid_ok}");
+        assert_eq!(hybrid_ok["effective_mode"], "hybrid");
+        assert_eq!(hybrid_ok["fallback"], false);
+        assert_eq!(hybrid_ok["results"][0]["id"], "art_hello");
+        assert!(
+            hybrid_ok["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["id"] == "page_about"),
+            "expected semantic-only hit `page_about` included in hybrid results: {hybrid_ok}"
+        );
+        assert!(
+            !hybrid_ok["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["id"] == "art_draft"),
+            "draft must never leak when include_drafts is false: {hybrid_ok}"
+        );
+
+        // Regression test (#9):
+        // (a) When a backend reports `is_enabled() == true` but returns `NotConfigured` (e.g.
+        //     unmigrated `entry_embeddings`), `search_content(mode="semantic", query="")` must
+        //     match `semantic_search(query="")` and return `AI_NOT_CONFIGURED`.
+        // (b) When a backend fails transiently (`SearchError::Backend`) during hybrid search,
+        //     `search_content(mode="hybrid")` degrades gracefully to FTS5 (`fallback: true`).
+        struct FailingSemanticSearch {
+            unmigrated: bool,
+        }
+        impl SemanticSearchIndex for FailingSemanticSearch {
+            fn is_enabled(&self) -> bool {
+                true
+            }
+            fn upsert_entry<'a>(
+                &'a self,
+                _entry: &'a Entry,
+                _graph: &'a ContentGraph,
+            ) -> SearchBoxFuture<'a, Result<bool, SearchError>> {
+                Box::pin(async { Ok(false) })
+            }
+            fn remove_entry<'a>(
+                &'a self,
+                _entry_id: &'a str,
+                _site: Option<&'a str>,
+            ) -> SearchBoxFuture<'a, Result<usize, SearchError>> {
+                Box::pin(async { Ok(0) })
+            }
+            fn rebuild_all<'a>(
+                &'a self,
+                _graph: &'a ContentGraph,
+            ) -> SearchBoxFuture<'a, Result<SemanticRebuildReport, SearchError>> {
+                Box::pin(async { Ok(SemanticRebuildReport::default()) })
+            }
+            fn search_similar<'a>(
+                &'a self,
+                _query: &'a str,
+                _collection: Option<&'a str>,
+                _site: Option<&'a str>,
+                _published_only: bool,
+                _min_similarity: f64,
+                _limit: usize,
+            ) -> SearchBoxFuture<'a, Result<Vec<SemanticHit>, SearchError>> {
+                let unmigrated = self.unmigrated;
+                Box::pin(async move {
+                    if unmigrated {
+                        Err(SearchError::NotConfigured(
+                            "Table 'entry_embeddings' is not migrated yet.".to_owned(),
+                        ))
+                    } else {
+                        Err(SearchError::Backend(
+                            "upstream provider 429 rate limited".to_owned(),
+                        ))
+                    }
+                })
+            }
+        }
+
+        let unmigrated_srv = fx
+            .server
+            .clone()
+            .with_semantic_search(Arc::new(FailingSemanticSearch { unmigrated: true }));
+        let (is_err, empty_sem_err) = call_tool_via_mcp(
+            unmigrated_srv,
+            "search_content",
+            json!({ "query": "   ", "mode": "semantic" }),
+        )
+        .await;
+        assert!(is_err, "empty semantic query on unmigrated table must error");
+        assert_eq!(empty_sem_err["error"]["code"], "AI_NOT_CONFIGURED");
+
+        let transient_err_srv = fx
+            .server
+            .clone()
+            .with_semantic_search(Arc::new(FailingSemanticSearch { unmigrated: false }));
+        let (is_err, hybrid_degraded) = call_tool_via_mcp(
+            transient_err_srv,
+            "search_content",
+            json!({ "query": "Blueprints", "mode": "hybrid" }),
+        )
+        .await;
+        assert!(
+            !is_err,
+            "hybrid search should degrade gracefully to FTS5 on transient semantic backend errors: {hybrid_degraded}"
+        );
+        assert_eq!(hybrid_degraded["effective_mode"], "keyword");
+        assert_eq!(hybrid_degraded["fallback"], true);
+        assert_eq!(hybrid_degraded["results"][0]["id"], "art_hello");
     }
 }

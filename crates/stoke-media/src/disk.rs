@@ -827,6 +827,57 @@ impl MediaService {
         bytes: Vec<u8>,
         declared_mime: Option<&str>,
     ) -> Result<AssetItem, MediaError> {
+        self.upload_inner(
+            rel_path,
+            bytes,
+            declared_mime,
+            &self.config.allowed_mime_types,
+            false,
+        )
+        .await
+    }
+
+    /// Validates, inspects, and atomically creates a NEW asset and its `.meta/<file>.yaml`
+    /// sidecar under `write_lock`, failing with [`MediaError::AssetAlreadyExists`] instead of
+    /// overwriting if an asset already exists at `rel_path` (eliminating check-then-act races).
+    pub async fn upload_new(
+        &self,
+        rel_path: &str,
+        bytes: Vec<u8>,
+        declared_mime: Option<&str>,
+    ) -> Result<AssetItem, MediaError> {
+        self.upload_inner(
+            rel_path,
+            bytes,
+            declared_mime,
+            &self.config.allowed_mime_types,
+            true,
+        )
+        .await
+    }
+
+    /// Validates, inspects, and atomically stores an asset and its `.meta/<file>.yaml` sidecar
+    /// against an explicit MIME allowlist (while preserving all `SafePath`, `max_upload_bytes`,
+    /// magic-byte sniffing, SVG policy, and raster pixel-cap guards).
+    pub async fn upload_with_allowed_mimes(
+        &self,
+        rel_path: &str,
+        bytes: Vec<u8>,
+        declared_mime: Option<&str>,
+        allowed_mimes: &[String],
+    ) -> Result<AssetItem, MediaError> {
+        self.upload_inner(rel_path, bytes, declared_mime, allowed_mimes, false)
+            .await
+    }
+
+    async fn upload_inner(
+        &self,
+        rel_path: &str,
+        bytes: Vec<u8>,
+        declared_mime: Option<&str>,
+        allowed_mimes: &[String],
+        fail_if_exists: bool,
+    ) -> Result<AssetItem, MediaError> {
         let normalized_path = normalize_asset_rel_path(rel_path)?;
         let sidecar_path = sidecar_path_for(&normalized_path)?;
 
@@ -848,7 +899,15 @@ impl MediaService {
 
         if let Some(raw_declared) = declared_mime {
             let normalized_declared = normalize_declared_mime(raw_declared);
-            if normalized_declared != detected_mime {
+            let webm_compat = Path::new(file_name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("webm"))
+                && matches!(
+                    (normalized_declared.as_str(), detected_mime.as_str()),
+                    ("audio/webm", "video/webm") | ("video/webm", "audio/webm")
+                );
+            if normalized_declared != detected_mime && !webm_compat {
                 return Err(MediaError::MimeMismatch {
                     declared: raw_declared.to_owned(),
                     detected: detected_mime,
@@ -856,7 +915,7 @@ impl MediaService {
             }
         }
 
-        // Enforce SVG policy even when `image/svg+xml` appears in `allowed_mime_types`.
+        // Enforce SVG policy even when `image/svg+xml` appears in `allowed_mimes`.
         if detected_mime == "image/svg+xml" && self.svg_policy == SvgUploadPolicy::Reject {
             warn!(path = %normalized_path, "rejected SVG upload under SvgUploadPolicy::Reject");
             return Err(MediaError::UnsafeSvg(
@@ -864,7 +923,7 @@ impl MediaService {
             ));
         }
 
-        if !mime_matches_allowlist(&detected_mime, &self.config.allowed_mime_types) {
+        if !mime_matches_allowlist(&detected_mime, allowed_mimes) {
             return Err(MediaError::DisallowedMimeType {
                 mime: detected_mime,
             });
@@ -915,7 +974,12 @@ impl MediaService {
 
         let _guard = self.write_lock.lock().await;
 
-        let previous_bytes = if self.disk.exists(&normalized_path).await? {
+        let already_exists = self.disk.exists(&normalized_path).await?;
+        if fail_if_exists && already_exists {
+            return Err(MediaError::AssetAlreadyExists(normalized_path));
+        }
+
+        let previous_bytes = if already_exists {
             let read_limit = self.existing_asset_read_limit(&normalized_path).await?;
             self.disk.get_bytes(&normalized_path, read_limit).await?
         } else {
@@ -2065,6 +2129,71 @@ sections:
         assert_eq!(sniff_mime_type(avif_ftyp, "hero.avif").unwrap(), "image/avif");
         let mp4_ftyp = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41";
         assert_eq!(sniff_mime_type(mp4_ftyp, "clip.mp4").unwrap(), "video/mp4");
+        let m4a_ftyp = b"\x00\x00\x00\x18ftypM4A \x00\x00\x02\x00isommp42";
+        assert_eq!(sniff_mime_type(m4a_ftyp, "episode.m4a").unwrap(), "audio/mp4");
+        // Compatible-brand M4A (major `isom`, compatible `M4A `, no video brands) -> audio/mp4.
+        let m4a_compat_ftyp = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00M4A mp42";
+        assert_eq!(
+            sniff_mime_type(m4a_compat_ftyp, "narration.m4a").unwrap(),
+            "audio/mp4"
+        );
+        // Video MP4 carrying `avc1` alongside `M4A ` stays video/mp4.
+        let mp4_avc_ftyp = b"\x00\x00\x00\x1cftypisom\x00\x00\x02\x00M4A avc1mp42";
+        assert_eq!(
+            sniff_mime_type(mp4_avc_ftyp, "clip.mp4").unwrap(),
+            "video/mp4"
+        );
+        // Valid WebM EBML header (`DocType = "webm"`).
+        let webm_hdr = b"\x1A\x45\xDF\xA3\x87\x42\x82\x84webm";
+        assert_eq!(
+            sniff_mime_type(webm_hdr, "clip.webm").unwrap(),
+            "video/webm"
+        );
+        assert_eq!(
+            sniff_mime_type(webm_hdr, "voice.weba").unwrap(),
+            "audio/webm"
+        );
+        // Matroska EBML (`DocType = "matroska"`) renamed to `.webm` must be rejected!
+        let mkv_hdr = b"\x1A\x45\xDF\xA3\x8B\x42\x82\x88matroska";
+        assert!(matches!(
+            sniff_mime_type(mkv_hdr, "fake.webm"),
+            Err(MediaError::DisallowedMimeType { .. })
+        ));
+        let wav_hdr = b"RIFF\x24\x00\x00\x00WAVEfmt ";
+        assert_eq!(sniff_mime_type(wav_hdr, "clip.wav").unwrap(), "audio/wav");
+        let mp3_id3 = b"ID3\x03\x00\x00\x00\x00\x00\x00";
+        assert_eq!(sniff_mime_type(mp3_id3, "narration.mp3").unwrap(), "audio/mpeg");
+        // UTF-16LE BOM must NOT sniff as MP3.
+        assert!(matches!(
+            sniff_mime_type(&[0xFF, 0xFE, 0x41, 0x00], "notes.mp3"),
+            Err(MediaError::DisallowedMimeType { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn upload_new_rejects_existing_asset_without_overwriting() {
+        let dir = TempDir::new().unwrap();
+        let service = test_service(&dir);
+        let png1 = make_png(2, 2);
+        let png2 = make_png(4, 4);
+
+        service
+            .upload_new("generated/unique.png", png1.clone(), Some("image/png"))
+            .await
+            .unwrap();
+        let err = service
+            .upload_new("generated/unique.png", png2, Some("image/png"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MediaError::AssetAlreadyExists(ref p) if p == "generated/unique.png"));
+
+        let stored = service
+            .disk()
+            .get_bytes("generated/unique.png", 1024 * 1024)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored, png1);
     }
 
     #[tokio::test]
@@ -2259,5 +2388,317 @@ sections:
             .await
             .unwrap();
         assert_eq!(moved.path, "heroes/banner-final.jpg");
+    }
+
+    /// Helper to build a minimal valid WebM container with EBML header (`DocType = "webm"`),
+    /// an unknown-size `Segment` (matching browser `MediaRecorder` captures), and `Tracks`
+    /// containing the specified `(track_type, codec_id)` entries.
+    fn make_webm_with_tracks(tracks: &[(u8, &[u8])]) -> Vec<u8> {
+        fn ebml_vint_1b(len: usize) -> u8 {
+            let b = u8::try_from(len).expect("len fits in u8");
+            assert!(b < 127);
+            0x80 | b
+        }
+
+        let mut out = Vec::new();
+        // EBML header: DocType = "webm"
+        out.extend_from_slice(b"\x1A\x45\xDF\xA3\x87\x42\x82\x84webm");
+        // Segment (0x18538067) with unknown VINT size (0x01FFFFFFFFFFFFFF)
+        out.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+
+        let mut tracks_body = Vec::new();
+        for &(track_type, codec_id) in tracks {
+            let mut entry_body = Vec::new();
+            // TrackType (0x83), size 1
+            entry_body.extend_from_slice(&[0x83, 0x81, track_type]);
+            // CodecID (0x86)
+            entry_body.push(0x86);
+            entry_body.push(ebml_vint_1b(codec_id.len()));
+            entry_body.extend_from_slice(codec_id);
+
+            // TrackEntry (0xAE)
+            tracks_body.push(0xAE);
+            tracks_body.push(ebml_vint_1b(entry_body.len()));
+            tracks_body.extend_from_slice(&entry_body);
+        }
+
+        // Tracks (0x1654AE6B)
+        out.extend_from_slice(&[0x16, 0x54, 0xAE, 0x6B]);
+        out.push(ebml_vint_1b(tracks_body.len()));
+        out.extend_from_slice(&tracks_body);
+        out
+    }
+
+    #[tokio::test]
+    async fn audio_only_webm_recordings_sniff_and_upload_as_audio_webm_while_video_webm_stays_video() {
+        let opus_webm = make_webm_with_tracks(&[(2, b"A_OPUS")]);
+        let vorbis_webm = make_webm_with_tracks(&[(2, b"A_VORBIS")]);
+        let video_webm = make_webm_with_tracks(&[(1, b"V_VP9"), (2, b"A_OPUS")]);
+
+        assert_eq!(
+            sniff_mime_type(&opus_webm, "recording.webm").unwrap(),
+            "audio/webm"
+        );
+        assert_eq!(
+            sniff_mime_type(&vorbis_webm, "interview.webm").unwrap(),
+            "audio/webm"
+        );
+        assert_eq!(
+            sniff_mime_type(&video_webm, "clip.webm").unwrap(),
+            "video/webm"
+        );
+        // Video WebM disguised as `.weba` must fail extension consistency.
+        assert!(matches!(
+            sniff_mime_type(&video_webm, "disguised.weba"),
+            Err(MediaError::MimeMismatch { .. })
+        ));
+
+        let dir = TempDir::new().unwrap();
+        let audio_only_cfg = MediaConfig {
+            allowed_mime_types: vec!["audio/*".to_owned()],
+            ..Default::default()
+        };
+        let audio_svc = MediaService::new(
+            "public",
+            Arc::new(LocalMediaDisk::new(dir.path())),
+            audio_only_cfg,
+        );
+
+        // Browser MediaRecorder `.webm` upload with `audio/webm;codecs=opus` succeeds.
+        let rec = audio_svc
+            .upload(
+                "audio/voice-note.webm",
+                opus_webm.clone(),
+                Some("audio/webm;codecs=opus"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rec.meta.as_ref().unwrap().mime, "audio/webm");
+
+        // OS-guessed `video/webm` declared MIME on audio-only `.webm` still uploads as `audio/webm`.
+        let rec2 = audio_svc
+            .upload("audio/os-guessed.webm", vorbis_webm, Some("video/webm"))
+            .await
+            .unwrap();
+        assert_eq!(rec2.meta.as_ref().unwrap().mime, "audio/webm");
+
+        // True video `.webm` cannot bypass an `audio/*` allowlist even if declared `audio/webm`.
+        let err = audio_svc
+            .upload("audio/sneaky-video.webm", video_webm, Some("audio/webm"))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            MediaError::DisallowedMimeType { ref mime } if mime == "video/webm"
+        ));
+    }
+
+    #[tokio::test]
+    async fn webm_ebml_sniffer_fails_closed_against_void_padding_complex_tracks_and_truncated_weba()
+    {
+        fn encode_ebml_vint_size(val: usize) -> Vec<u8> {
+            if val < 127 {
+                vec![0x80 | (val as u8)]
+            } else if val < 16_383 {
+                vec![0x40 | ((val >> 8) as u8), (val & 0xFF) as u8]
+            } else {
+                vec![
+                    0x20 | ((val >> 16) as u8),
+                    ((val >> 8) & 0xFF) as u8,
+                    (val & 0xFF) as u8,
+                ]
+            }
+        }
+
+        fn make_track_entry(track_type: u8, codec_id: &[u8]) -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(&[0x83, 0x81, track_type]);
+            body.push(0x86);
+            body.extend_from_slice(&encode_ebml_vint_size(codec_id.len()));
+            body.extend_from_slice(codec_id);
+            let mut entry = vec![0xAE];
+            entry.extend_from_slice(&encode_ebml_vint_size(body.len()));
+            entry.extend_from_slice(&body);
+            entry
+        }
+
+        let ebml_and_segment = |segment_body: &[u8]| -> Vec<u8> {
+            let mut out = Vec::new();
+            // EBML Header (`DocType = "webm"`)
+            out.extend_from_slice(b"\x1A\x45\xDF\xA3\x87\x42\x82\x84webm");
+            // Unknown-size Segment (`0x18538067`)
+            out.extend_from_slice(&[
+                0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            ]);
+            out.extend_from_slice(segment_body);
+            out
+        };
+
+        // (a) Audio track + 63 `Void` (`0xEC`) elements + trailing video track exceeds
+        // `MAX_TRACK_ENTRIES` (64), so `Tracks` is incomplete and MUST fail closed to `"video/webm"`.
+        let mut padded_tracks_body = Vec::new();
+        padded_tracks_body.extend_from_slice(&make_track_entry(2, b"A_OPUS"));
+        for _ in 0..63 {
+            // Void (0xEC), size 0 (0x80)
+            padded_tracks_body.extend_from_slice(&[0xEC, 0x80]);
+        }
+        padded_tracks_body.extend_from_slice(&make_track_entry(1, b"V_VP9"));
+        let mut seg_a = vec![0x16, 0x54, 0xAE, 0x6B];
+        seg_a.extend_from_slice(&encode_ebml_vint_size(padded_tracks_body.len()));
+        seg_a.extend_from_slice(&padded_tracks_body);
+        let padded_video_webm = ebml_and_segment(&seg_a);
+
+        assert_eq!(
+            sniff_mime_type(&padded_video_webm, "padded.webm").unwrap(),
+            "video/webm"
+        );
+        assert!(matches!(
+            sniff_mime_type(&padded_video_webm, "padded.weba"),
+            Err(MediaError::MimeMismatch { ref detected, .. }) if detected == "video/webm"
+        ));
+
+        // (b) Matroska `TrackType = 3` (`Complex`, muxed audio+video) MUST sniff as `"video/webm"`.
+        let complex_webm = make_webm_with_tracks(&[(3, b"A_OPUS")]);
+        assert_eq!(
+            sniff_mime_type(&complex_webm, "complex.webm").unwrap(),
+            "video/webm"
+        );
+        assert!(matches!(
+            sniff_mime_type(&complex_webm, "complex.weba"),
+            Err(MediaError::MimeMismatch { ref detected, .. }) if detected == "video/webm"
+        ));
+
+        // (c) `.weba` with 64 KiB `Void` padding before `Tracks` exceeds `MAX_SCAN_BYTES` (64 KiB),
+        // so it MUST sniff as `"video/webm"` and fail `.weba` upload under an `audio/*` allowlist.
+        let mut seg_c = Vec::new();
+        seg_c.push(0xEC); // Void
+        let void_len = 64 * 1024;
+        seg_c.extend_from_slice(&encode_ebml_vint_size(void_len));
+        seg_c.resize(seg_c.len() + void_len, 0u8);
+        let audio_track = make_track_entry(2, b"A_OPUS");
+        seg_c.extend_from_slice(&[0x16, 0x54, 0xAE, 0x6B]);
+        seg_c.extend_from_slice(&encode_ebml_vint_size(audio_track.len()));
+        seg_c.extend_from_slice(&audio_track);
+        let huge_void_weba = ebml_and_segment(&seg_c);
+
+        assert_eq!(
+            sniff_mime_type(&huge_void_weba, "padded.webm").unwrap(),
+            "video/webm"
+        );
+        assert!(matches!(
+            sniff_mime_type(&huge_void_weba, "padded.weba"),
+            Err(MediaError::MimeMismatch { ref detected, .. }) if detected == "video/webm"
+        ));
+
+        let dir = TempDir::new().unwrap();
+        let audio_svc = MediaService::new(
+            "public",
+            Arc::new(LocalMediaDisk::new(dir.path())),
+            MediaConfig {
+                allowed_mime_types: vec!["audio/*".to_owned()],
+                ..Default::default()
+            },
+        );
+        let upload_err = audio_svc
+            .upload("audio/sneaky.weba", huge_void_weba, Some("audio/webm"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(upload_err, MediaError::MimeMismatch { ref detected, .. } if detected == "video/webm"),
+            "expected MimeMismatch rejecting 64 KiB Void-padded .weba, got {upload_err:?}"
+        );
+
+        // (d) Genuine audio-only MediaRecorder `.webm` (both definite-size `Tracks` + `Cluster`
+        // and unknown-size `Tracks` cleanly terminated by `Cluster`) still sniffs as `"audio/webm"`.
+        let mut media_recorder_webm = make_webm_with_tracks(&[(2, b"A_OPUS")]);
+        // Append Cluster (`0x1F43B675`) with unknown size + dummy frame bytes.
+        media_recorder_webm.extend_from_slice(&[
+            0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xE7, 0x81,
+            0x00,
+        ]);
+        assert_eq!(
+            sniff_mime_type(&media_recorder_webm, "recording.webm").unwrap(),
+            "audio/webm"
+        );
+
+        let mut seg_unknown_tracks = vec![
+            0x16, 0x54, 0xAE, 0x6B, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ];
+        seg_unknown_tracks.extend_from_slice(&make_track_entry(2, b"A_OPUS"));
+        seg_unknown_tracks.extend_from_slice(&[
+            0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ]);
+        let unknown_tracks_terminated = ebml_and_segment(&seg_unknown_tracks);
+        assert_eq!(
+            sniff_mime_type(&unknown_tracks_terminated, "streamed.webm").unwrap(),
+            "audio/webm"
+        );
+
+        // (e) Definite-size `Tracks #1 (A_OPUS)` + duplicate `Tracks #2 (V_VP9)` + `Cluster`
+        //     MUST sniff as `"video/webm"` (and reject `.weba`).
+        let opus_entry = make_track_entry(2, b"A_OPUS");
+        let vp9_entry = make_track_entry(1, b"V_VP9");
+        let mut seg_dup_definite = Vec::new();
+        seg_dup_definite.extend_from_slice(&[0x16, 0x54, 0xAE, 0x6B]);
+        seg_dup_definite.extend_from_slice(&encode_ebml_vint_size(opus_entry.len()));
+        seg_dup_definite.extend_from_slice(&opus_entry);
+        seg_dup_definite.extend_from_slice(&[0x16, 0x54, 0xAE, 0x6B]);
+        seg_dup_definite.extend_from_slice(&encode_ebml_vint_size(vp9_entry.len()));
+        seg_dup_definite.extend_from_slice(&vp9_entry);
+        seg_dup_definite.extend_from_slice(&[
+            0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ]);
+        let dup_definite_webm = ebml_and_segment(&seg_dup_definite);
+        assert_eq!(
+            sniff_mime_type(&dup_definite_webm, "dup-tracks.webm").unwrap(),
+            "video/webm"
+        );
+        assert!(matches!(
+            sniff_mime_type(&dup_definite_webm, "dup-tracks.weba"),
+            Err(MediaError::MimeMismatch { ref detected, .. }) if detected == "video/webm"
+        ));
+
+        // (f) Unknown-size `Tracks #1 (A_OPUS)` + sibling `Tracks #2 (V_VP9)` + `Cluster`
+        //     MUST fail closed and sniff as `"video/webm"` (and reject `.weba`).
+        let mut seg_dup_unknown = vec![
+            0x16, 0x54, 0xAE, 0x6B, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ];
+        seg_dup_unknown.extend_from_slice(&opus_entry);
+        seg_dup_unknown.extend_from_slice(&[0x16, 0x54, 0xAE, 0x6B]);
+        seg_dup_unknown.extend_from_slice(&encode_ebml_vint_size(vp9_entry.len()));
+        seg_dup_unknown.extend_from_slice(&vp9_entry);
+        seg_dup_unknown.extend_from_slice(&[
+            0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ]);
+        let dup_unknown_webm = ebml_and_segment(&seg_dup_unknown);
+        assert_eq!(
+            sniff_mime_type(&dup_unknown_webm, "dup-unknown.webm").unwrap(),
+            "video/webm"
+        );
+        assert!(matches!(
+            sniff_mime_type(&dup_unknown_webm, "dup-unknown.weba"),
+            Err(MediaError::MimeMismatch { ref detected, .. }) if detected == "video/webm"
+        ));
+
+        // (g) Definite-size `Tracks #1 (A_OPUS)` + 64 `Void` siblings + `Tracks #2 (V_VP9)`
+        //     exceeds `MAX_SEGMENT_CHILDREN` and MUST fail closed to `"video/webm"`.
+        let mut seg_padded_after_tracks = Vec::new();
+        seg_padded_after_tracks.extend_from_slice(&[0x16, 0x54, 0xAE, 0x6B]);
+        seg_padded_after_tracks.extend_from_slice(&encode_ebml_vint_size(opus_entry.len()));
+        seg_padded_after_tracks.extend_from_slice(&opus_entry);
+        for _ in 0..64 {
+            seg_padded_after_tracks.extend_from_slice(&[0xEC, 0x80]);
+        }
+        seg_padded_after_tracks.extend_from_slice(&[0x16, 0x54, 0xAE, 0x6B]);
+        seg_padded_after_tracks.extend_from_slice(&encode_ebml_vint_size(vp9_entry.len()));
+        seg_padded_after_tracks.extend_from_slice(&vp9_entry);
+        seg_padded_after_tracks.extend_from_slice(&[
+            0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ]);
+        let padded_after_tracks_webm = ebml_and_segment(&seg_padded_after_tracks);
+        assert_eq!(
+            sniff_mime_type(&padded_after_tracks_webm, "padded-after.webm").unwrap(),
+            "video/webm"
+        );
     }
 }

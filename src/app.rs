@@ -23,6 +23,9 @@ use stoke_core::search::sqlite_file_has_table;
 use stoke_core::store::ContentWatcher;
 use stoke_templates::TemplateWatcher;
 
+use crate::compat::ai::{
+    AiEnvBaseline, configure_laravel_ai_from_stoke, sanitize_unregistered_ai_defaults,
+};
 use crate::console::PruneRetentionConfig;
 use crate::http::errors::{
     ApiErrorFormat, JsonErrorEnvelope, cp_json_error, format_handled_error,
@@ -38,8 +41,12 @@ use crate::http::middleware::security_headers::StokeSecurityHeaders;
 use crate::http::origin::parse_origin_header;
 use crate::models::User;
 use crate::routes;
+use crate::services::ai_audit::register_ai_audit_listeners;
 use crate::services::auth_audit::register_auth_audit_listeners;
 use crate::services::mcp_sinks::McpHttpRuntime;
+use crate::services::semantic_search::{
+    attach_auto_index_store_hook, spawn_auto_index_out_of_context_worker,
+};
 use crate::services::webhooks::{
     WebhookDispatcher, WebhookDispatcherConfig, WebhooksConfig, register_webhook_job_listeners,
 };
@@ -49,10 +56,14 @@ use crate::state::{AppState, resolve_media_signing_key_from_config};
 /// (ensuring `STOKE_MEDIA_SIGNING_KEY` and `APP_KEY` from `.env` are honored and failing closed
 /// outside `local`/`testing` environments) and propagates [`AppState`] initialization errors
 /// cleanly through [`ServiceProvider::boot`] instead of panicking.
+type ConfigEnvSnapshot = Arc<std::collections::HashMap<String, Option<String>>>;
+
 struct StokeCoreProvider {
     root_dir: PathBuf,
     stoke_config: StokeConfig,
     resolved_stoke_config: Arc<OnceLock<StokeConfig>>,
+    resolved_config_env: Arc<OnceLock<ConfigEnvSnapshot>>,
+    resolved_ai_env_baseline: Arc<OnceLock<AiEnvBaseline>>,
     resolved_key: Arc<OnceLock<Result<Arc<[u8]>, String>>>,
     resolved_mcp_env: Arc<OnceLock<(bool, Option<String>)>>,
     resolved_is_local_env: Arc<OnceLock<bool>>,
@@ -64,6 +75,7 @@ struct StokeCoreProvider {
     content_watcher: OnceLock<ContentWatcher>,
     template_watcher: OnceLock<TemplateWatcher>,
     init_error: Arc<OnceLock<String>>,
+    ai_init_error: Arc<OnceLock<String>>,
 }
 
 impl StokeCoreProvider {
@@ -80,6 +92,8 @@ impl StokeCoreProvider {
             root_dir,
             stoke_config,
             resolved_stoke_config,
+            resolved_config_env: Arc::new(OnceLock::new()),
+            resolved_ai_env_baseline: Arc::new(OnceLock::new()),
             resolved_key: Arc::new(OnceLock::new()),
             resolved_mcp_env: Arc::new(OnceLock::new()),
             resolved_is_local_env: Arc::new(OnceLock::new()),
@@ -91,6 +105,7 @@ impl StokeCoreProvider {
             content_watcher: OnceLock::new(),
             template_watcher: OnceLock::new(),
             init_error,
+            ai_init_error: Arc::new(OnceLock::new()),
         }
     }
 }
@@ -307,11 +322,38 @@ impl ServiceProvider for StokeCoreProvider {
         // `.with_env(...)` overrides so `${APP_URL:-...}` and `STOKE_*` overrides resolve
         // against the active environment instead of only pre-dotenv process env.
         let config_path = self.root_dir.join("config/stoke.yaml");
+        let captured_env =
+            std::sync::Mutex::new(std::collections::HashMap::<String, Option<String>>::new());
         match StokeConfig::load_from_file_or_default_with_env(&config_path, |key| {
-            env.get::<String>(key)
+            let val = env.get::<String>(key);
+            if let Ok(mut map) = captured_env.lock() {
+                map.insert(key.to_owned(), val.clone());
+            }
+            val
         }) {
             Ok(resolved_cfg) => {
+                if let Ok(map) = captured_env.into_inner() {
+                    let _ = self.resolved_config_env.set(Arc::new(map));
+                }
                 sync_stoke_disks_to_laravel_filesystems(config, env, &resolved_cfg);
+                match configure_laravel_ai_from_stoke(config, env, &resolved_cfg) {
+                    Ok(baseline) => {
+                        let _ = self.resolved_ai_env_baseline.set(baseline);
+                    }
+                    Err(err) => {
+                        // Keep a sanitized `Ai` on `config` (while preserving the raw env
+                        // `AiEnvBaseline`) so `laravel::ai::provider::registry` and keyless /
+                        // diagnostic CLI invocations (`stoke --help`, `stoke init`, `stoke ai:status`)
+                        // are never bricked by AI provider configuration errors.
+                        let baseline = AiEnvBaseline::from_env(env);
+                        let mut safe_ai = baseline.ai.clone();
+                        sanitize_unregistered_ai_defaults(&mut safe_ai);
+                        config.set(baseline.clone());
+                        config.set(safe_ai);
+                        let _ = self.resolved_ai_env_baseline.set(baseline);
+                        let _ = self.ai_init_error.set(err);
+                    }
+                }
                 let _ = self.resolved_stoke_config.set(resolved_cfg);
             }
             Err(err) => {
@@ -398,6 +440,9 @@ impl ServiceProvider for StokeCoreProvider {
         ));
         app.instance(McpHttpRuntime::new(mcp_auth_state));
         app.instance(active_stoke_config.clone());
+        if let Some(ai_baseline) = self.resolved_ai_env_baseline.get().cloned() {
+            app.instance(ai_baseline);
+        }
         let allow_vite_hmr = self.resolved_is_local_env.get().copied().unwrap_or(false);
         let webhooks_path = self.root_dir.join("config/webhooks.yaml");
         match WebhooksConfig::load_from_file_or_default(&webhooks_path) {
@@ -425,6 +470,14 @@ impl ServiceProvider for StokeCoreProvider {
             allow_vite_hmr,
         ) {
             Ok(state) => {
+                if let Some(env_snapshot) = self.resolved_config_env.get().cloned() {
+                    state.content_store.set_config_env_lookup(Arc::new(move |k| {
+                        match env_snapshot.get(k) {
+                            Some(recorded) => recorded.clone(),
+                            None => std::env::var(k).ok(),
+                        }
+                    }));
+                }
                 app.instance(state.media_transform_state.clone());
                 app.instance(state);
             }
@@ -436,7 +489,10 @@ impl ServiceProvider for StokeCoreProvider {
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
         let keyless_cli = crate::console::is_keyless_cli_invocation(std::env::args_os());
+        let readonly_diag_cli =
+            crate::console::is_readonly_diagnostic_cli_invocation(std::env::args_os());
         if !keyless_cli
+            && !readonly_diag_cli
             && let Some(Err(msg)) = self.resolved_key.get()
         {
             return Err(std::io::Error::other(msg.clone()).into());
@@ -444,7 +500,13 @@ impl ServiceProvider for StokeCoreProvider {
         if let Some(msg) = self.init_error.get() {
             return Err(std::io::Error::other(msg.clone()).into());
         }
-        if keyless_cli {
+        if !keyless_cli
+            && !readonly_diag_cli
+            && let Some(msg) = self.ai_init_error.get()
+        {
+            return Err(std::io::Error::other(msg.clone()).into());
+        }
+        if keyless_cli || readonly_diag_cli {
             return Ok(());
         }
         if let Some(parent_dir) = self.sqlite_parent_dir.get()
@@ -508,6 +570,18 @@ impl ServiceProvider for StokeCoreProvider {
                     out_of_context_tx,
                 );
             }
+
+            // Attach the semantic auto-index hook unconditionally so toggling AI / embeddings on
+            // live via `PUT /cp/settings/ai` starts indexing saves without a server restart.
+            // The hook itself checks `graph.config.ai.{enabled, embeddings.enabled, auto_index_on_save}`.
+            let out_of_context_tx = if is_serve {
+                let (tx, rx) = tokio::sync::mpsc::channel(256);
+                let _auto_index_worker = spawn_auto_index_out_of_context_worker(rx);
+                Some(tx)
+            } else {
+                None
+            };
+            attach_auto_index_store_hook(&state.content_store, out_of_context_tx);
         }
         Ok(())
     }
@@ -576,6 +650,7 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
                 .remember_for(i64::from(remember_days).days());
         })
         .with_events(|events, _| {
+            register_ai_audit_listeners(events);
             register_auth_audit_listeners(events);
             register_webhook_job_listeners(events);
         })
@@ -1104,6 +1179,10 @@ fn is_missing_operational_table_message(raw_message: &str) -> bool {
         "workflow_attributes",
         "content_fts",
         "webhook_deliveries",
+        "agent_conversations",
+        "agent_conversation_messages",
+        "entry_embeddings",
+        "ai_proposals",
     ];
     OPERATIONAL_TABLES.contains(&table)
 }
@@ -1321,6 +1400,12 @@ mod tests {
         ));
         assert!(is_missing_operational_table_message(
             "Table 'stoke.sessions' doesn't exist"
+        ));
+        assert!(is_missing_operational_table_message(
+            "no such table: entry_embeddings"
+        ));
+        assert!(is_missing_operational_table_message(
+            r#"ERROR: relation "public.ai_proposals" does not exist"#
         ));
 
         // Unrelated missing tables must NOT false-positive even if "cache" or "users" appears elsewhere.

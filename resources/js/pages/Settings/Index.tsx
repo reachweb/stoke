@@ -5,22 +5,21 @@ import {
     AlertTriangle,
     CheckCircle2,
     Database,
-    Globe2,
-    Image as ImageIcon,
-    KeyRound,
     Loader2,
     Lock,
-    Palette,
     Plus,
     RefreshCw,
     ShieldCheck,
     Sparkles,
     Trash2,
-    Users,
-    Webhook,
-    Wrench,
 } from 'lucide-react';
 import { toast } from 'sonner';
+import {
+    SETTINGS_NAV_GROUPS,
+    SettingsDesktopNavRail,
+    SettingsMobileNavBar,
+    type SettingsNavKey,
+} from '@/components/settings/SettingsNavRail';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Kbd } from '@/components/ui/kbd';
@@ -40,14 +39,7 @@ import type {
 
 type SettingsPageProps = SharedPageProps & SettingsIndexPayload;
 
-type SettingsTabKey =
-    | 'general'
-    | 'sites'
-    | 'users'
-    | 'presets'
-    | 'mcp'
-    | 'webhooks'
-    | 'maintenance';
+type SettingsTabKey = Exclude<SettingsNavKey, 'ai'>;
 
 interface ValidationRunResult {
     valid: boolean;
@@ -65,32 +57,6 @@ interface ReindexRunResult {
     message: string;
 }
 
-const SETTINGS_NAV_GROUPS: Array<{
-    label: string;
-    items: Array<{ key: SettingsTabKey; label: string; icon: React.ComponentType<{ className?: string; strokeWidth?: number }> }>;
-}> = [
-    {
-        label: 'Studio',
-        items: [
-            { key: 'general', label: 'General', icon: Palette },
-            { key: 'sites', label: 'Sites', icon: Globe2 },
-            { key: 'users', label: 'Users & roles', icon: Users },
-            { key: 'presets', label: 'Image presets', icon: ImageIcon },
-        ],
-    },
-    {
-        label: 'Developers',
-        items: [
-            { key: 'mcp', label: 'MCP tokens', icon: KeyRound },
-            { key: 'webhooks', label: 'Webhooks', icon: Webhook },
-        ],
-    },
-    {
-        label: 'System',
-        items: [{ key: 'maintenance', label: 'Maintenance', icon: Wrench }],
-    },
-];
-
 /**
  * Control Panel Brand Settings, Multi-Site, Image Presets & On-Demand Maintenance UI
  * (`T4.11`, Paraframe `frame:sct0gptdt2`).
@@ -98,6 +64,8 @@ const SETTINGS_NAV_GROUPS: Array<{
 export default function SettingsIndexPage() {
     const props = usePage<SettingsPageProps>().props;
     const cpPrefix = props.brand?.cpPrefix?.replace(/\/+$/, '') || '/cp';
+    const settingsUrl = `${cpPrefix}/settings`;
+    const aiSettingsUrl = `${cpPrefix}/settings/ai`;
     const tokensUrl = `${cpPrefix}/settings/tokens`;
 
     const [activeTab, setActiveTab] = React.useState<SettingsTabKey>(() => {
@@ -482,92 +450,24 @@ export default function SettingsIndexPage() {
                 }
             >
                 <div className="flex h-[calc(100vh-52px)] w-full overflow-hidden">
-                    {/* Grouped Secondary Left Rail (`frame:sct0gptdt2`) */}
-                    <aside className="hidden w-[228px] shrink-0 flex-col gap-5 overflow-y-auto border-r border-border bg-canvas/50 p-4 md:flex">
-                        {SETTINGS_NAV_GROUPS.map((group) => (
-                            <div key={group.label} className="space-y-1">
-                                <div className="px-2.5 text-[10.5px] font-semibold uppercase tracking-[0.06em] text-ink-muted">
-                                    {group.label}
-                                </div>
-                                <div className="space-y-0.5">
-                                    {group.items.map((item) => {
-                                        const Icon = item.icon;
-                                        const active = activeTab === item.key;
-                                        if (item.key === 'mcp') {
-                                            return (
-                                                <Link
-                                                    key={item.key}
-                                                    href={tokensUrl}
-                                                    className="flex w-full items-center gap-2.5 rounded-sm px-2.5 py-1.5 text-left text-[13px] text-ink-secondary transition-colors hover:bg-subtle hover:text-ink"
-                                                >
-                                                    <Icon
-                                                        className="h-3.5 w-3.5 shrink-0 text-ink-muted"
-                                                        strokeWidth={1.75}
-                                                    />
-                                                    <span className="truncate">{item.label}</span>
-                                                </Link>
-                                            );
-                                        }
-                                        return (
-                                            <button
-                                                key={item.key}
-                                                type="button"
-                                                onClick={() => setActiveTab(item.key)}
-                                                aria-current={active ? 'page' : undefined}
-                                                className={cn(
-                                                    'flex w-full items-center gap-2.5 rounded-sm px-2.5 py-1.5 text-left text-[13px] transition-colors cursor-pointer',
-                                                    active
-                                                        ? 'bg-subtle font-medium text-ink'
-                                                        : 'text-ink-secondary hover:bg-subtle hover:text-ink',
-                                                )}
-                                            >
-                                                <Icon
-                                                    className={cn(
-                                                        'h-3.5 w-3.5 shrink-0',
-                                                        active ? 'text-signal-strong' : 'text-ink-muted',
-                                                    )}
-                                                    strokeWidth={1.75}
-                                                />
-                                                <span className="truncate">{item.label}</span>
-                                            </button>
-                                        );
-                                    })}
-                                </div>
-                            </div>
-                        ))}
-                    </aside>
+                    <SettingsDesktopNavRail
+                        activeKey={activeTab}
+                        settingsUrl={settingsUrl}
+                        aiSettingsUrl={aiSettingsUrl}
+                        tokensUrl={tokensUrl}
+                        onSelectIndexTab={setActiveTab}
+                    />
 
                     {/* Main Settings Content Canvas */}
                     <div className="flex-1 min-w-0 overflow-y-auto bg-canvas">
                         <div className="mx-auto max-w-[820px] space-y-6 px-6 py-7">
-                            {/* Mobile Tab Switcher */}
-                            <div className="flex flex-wrap gap-1.5 md:hidden">
-                                {SETTINGS_NAV_GROUPS.flatMap((g) => g.items).map((item) =>
-                                    item.key === 'mcp' ? (
-                                        <Link
-                                            key={item.key}
-                                            href={tokensUrl}
-                                            className="rounded-sm border border-border bg-surface px-2.5 py-1 text-[12px] font-medium text-ink-secondary"
-                                        >
-                                            {item.label}
-                                        </Link>
-                                    ) : (
-                                        <button
-                                            key={item.key}
-                                            type="button"
-                                            onClick={() => setActiveTab(item.key)}
-                                            className={cn(
-                                                'rounded-sm border px-2.5 py-1 text-[12px] font-medium cursor-pointer',
-                                                activeTab === item.key
-                                                    ? 'border-border-accent-soft bg-accent-soft text-ink font-medium'
-                                                    : 'border-border bg-surface text-ink-secondary',
-                                            )}
-                                        >
-                                            {item.label}
-                                        </button>
-                                    ),
-                                )}
-                            </div>
+                            <SettingsMobileNavBar
+                                activeKey={activeTab}
+                                settingsUrl={settingsUrl}
+                                aiSettingsUrl={aiSettingsUrl}
+                                tokensUrl={tokensUrl}
+                                onSelectIndexTab={setActiveTab}
+                            />
 
                             {activeTab === 'general' && (
                                 <>

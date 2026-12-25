@@ -21,8 +21,10 @@ pub fn sniff_mime_type(bytes: &[u8], file_name: &str) -> Result<String, MediaErr
     }
 
     // 2. Sniff genuine binary or SVG signatures.
-    let detected = detect_supported_magic(bytes).ok_or_else(|| MediaError::DisallowedMimeType {
-        mime: "application/octet-stream".to_owned(),
+    let detected = detect_supported_magic(bytes, file_name).ok_or_else(|| {
+        MediaError::DisallowedMimeType {
+            mime: "application/octet-stream".to_owned(),
+        }
     })?;
 
     // 3. Verify filename extension consistency when an extension is present.
@@ -55,6 +57,10 @@ pub(crate) fn normalize_declared_mime(raw: &str) -> String {
     match base.as_str() {
         "image/jpg" | "image/pjpeg" => "image/jpeg".to_owned(),
         "image/x-png" => "image/png".to_owned(),
+        "audio/mp3" => "audio/mpeg".to_owned(),
+        "audio/wave" | "audio/x-wav" => "audio/wav".to_owned(),
+        "audio/x-m4a" | "audio/m4a" => "audio/mp4".to_owned(),
+        "audio/x-flac" => "audio/flac".to_owned(),
         _ => base,
     }
 }
@@ -95,17 +101,24 @@ pub(crate) fn guess_content_type(path: &str) -> Option<&'static str> {
     match ext.as_str() {
         "avif" => Some("image/avif"),
         "css" => Some("text/css"),
+        "flac" => Some("audio/flac"),
         "gif" => Some("image/gif"),
         "html" | "htm" => Some("text/html"),
         "jpg" | "jpeg" => Some("image/jpeg"),
         "js" | "mjs" => Some("text/javascript"),
         "json" => Some("application/json"),
+        "m4a" => Some("audio/mp4"),
         "md" | "markdown" => Some("text/markdown"),
+        "mp3" => Some("audio/mpeg"),
         "mp4" | "m4v" => Some("video/mp4"),
+        "ogg" | "oga" | "opus" => Some("audio/ogg"),
         "pdf" => Some("application/pdf"),
         "png" => Some("image/png"),
         "svg" => Some("image/svg+xml"),
         "txt" => Some("text/plain"),
+        "wav" => Some("audio/wav"),
+        "weba" => Some("audio/webm"),
+        "webm" => Some("video/webm"),
         "webp" => Some("image/webp"),
         "xml" => Some("application/xml"),
         _ => None,
@@ -155,7 +168,7 @@ fn detect_executable_or_script(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
-fn detect_supported_magic(bytes: &[u8]) -> Option<&'static str> {
+fn detect_supported_magic(bytes: &[u8], file_name: &str) -> Option<&'static str> {
     if bytes.len() >= 3 && bytes[0..3] == [0xFF, 0xD8, 0xFF] {
         return Some("image/jpeg");
     }
@@ -168,6 +181,21 @@ fn detect_supported_magic(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return Some("image/webp");
     }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return Some("audio/wav");
+    }
+    if bytes.starts_with(b"OggS") {
+        return Some("audio/ogg");
+    }
+    if bytes.starts_with(b"fLaC") {
+        return Some("audio/flac");
+    }
+    if is_valid_id3v2_header(bytes) || is_valid_mp3_frame_sync(bytes) {
+        return Some("audio/mpeg");
+    }
+    if let Some(webm_mime) = detect_ebml_webm(bytes, file_name) {
+        return Some(webm_mime);
+    }
     if let Some(bmff_mime) = detect_iso_bmff(bytes) {
         return Some(bmff_mime);
     }
@@ -178,6 +206,458 @@ fn detect_supported_magic(bytes: &[u8]) -> Option<&'static str> {
         return Some("image/svg+xml");
     }
     None
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct WebmTrackKinds {
+    has_video: bool,
+    has_audio: bool,
+    has_other_non_audio: bool,
+    complete: bool,
+}
+
+/// Parses an EBML Header (`0x1A 0x45 0xDF 0xA3`), verifies its `DocType` element (`0x42 0x82`)
+/// is strictly `"webm"`, and inspects `Segment` (`0x18538067`) -> `Tracks` (`0x1654AE6B`) ->
+/// `TrackEntry` (`0xAE`) `TrackType` (`0x83`) / `CodecID` (`0x86`) elements so audio-only
+/// `.webm` recordings (`A_OPUS`, `A_VORBIS`, no video or other non-audio tracks) sniff as
+/// `"audio/webm"`. Fails closed to `"video/webm"` whenever payload bytes follow the EBML header
+/// and `Tracks` is not completely proven audio-only.
+fn detect_ebml_webm(bytes: &[u8], file_name: &str) -> Option<&'static str> {
+    if bytes.len() < 8 || bytes[0..4] != [0x1A, 0x45, 0xDF, 0xA3] {
+        return None;
+    }
+
+    let (header_size, size_len) = decode_ebml_vint_size(&bytes[4..])?;
+    let body_start = 4 + size_len;
+    let header_len = usize::try_from(header_size).ok()?;
+    let ebml_end = body_start.checked_add(header_len)?;
+    let header_end = ebml_end.min(bytes.len()).min(512);
+
+    let mut cursor = body_start;
+    let mut is_webm = false;
+    while cursor < header_end {
+        let (elem_id, id_len) = decode_ebml_element_id(&bytes[cursor..header_end])?;
+        cursor += id_len;
+        let (elem_size, elem_size_len) = decode_ebml_vint_size(&bytes[cursor..header_end])?;
+        cursor += elem_size_len;
+        let elem_len = usize::try_from(elem_size).ok()?;
+        let elem_end = cursor.checked_add(elem_len)?;
+        if elem_end > header_end {
+            break;
+        }
+        if elem_id == 0x4282 {
+            // EBML DocType strings may be null-padded; trim trailing NUL bytes before comparing.
+            let raw = &bytes[cursor..elem_end];
+            let trimmed = match raw.iter().position(|&b| b == 0) {
+                Some(idx) => &raw[..idx],
+                None => raw,
+            };
+            is_webm = trimmed == b"webm";
+            break;
+        }
+        cursor = elem_end;
+    }
+
+    if !is_webm {
+        return None;
+    }
+
+    if ebml_end < bytes.len() {
+        let tracks = inspect_webm_tracks(bytes, ebml_end);
+        return if tracks.complete
+            && tracks.has_audio
+            && !tracks.has_video
+            && !tracks.has_other_non_audio
+        {
+            Some("audio/webm")
+        } else {
+            Some("video/webm")
+        };
+    }
+
+    let is_weba = Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("weba"));
+    if ebml_end == bytes.len() && is_weba {
+        Some("audio/webm")
+    } else {
+        Some("video/webm")
+    }
+}
+
+/// Inspects WebM `Segment` (`0x18538067`) -> `Tracks` (`0x1654AE6B`) -> `TrackEntry` (`0xAE`)
+/// elements within a bounded prefix (`64 KiB`) and strict step caps, supporting unknown-size
+/// VINT segments produced by browser `MediaRecorder` audio captures.
+///
+/// Marks `complete = true` strictly when at least one `Tracks` element was parsed cleanly
+/// (allowing only `TrackEntry` `0xAE`, `Void` `0xEC`, and `CRC-32` `0xBF` inside `Tracks`, or
+/// terminating an unknown-size `Tracks` on sibling `Cluster` `0x1F43B675`) AND all Segment
+/// children through `Cluster` or end-of-segment (including any duplicate `Tracks` elements) were
+/// scanned without hitting `MAX_SCAN_BYTES`, `MAX_SEGMENT_CHILDREN`, `MAX_TRACK_ENTRIES`,
+/// `MAX_TRACK_FIELDS`, unknown-size child elements, or truncated/malformed bytes.
+fn inspect_webm_tracks(bytes: &[u8], after_ebml_header: usize) -> WebmTrackKinds {
+    const MAX_SCAN_BYTES: usize = 64 * 1024;
+    const MAX_TOP_ELEMENTS: usize = 16;
+    const MAX_SEGMENT_CHILDREN: usize = 64;
+    const MAX_TRACK_ENTRIES: usize = 64;
+    const MAX_TRACK_FIELDS: usize = 128;
+
+    let scan_end = bytes.len().min(MAX_SCAN_BYTES);
+    let mut cursor = after_ebml_header;
+    let mut kinds = WebmTrackKinds::default();
+
+    let mut seg_limit = None;
+    let mut top_steps = 0usize;
+    while cursor < scan_end && top_steps < MAX_TOP_ELEMENTS {
+        top_steps += 1;
+        let Some((elem_id, id_len)) = decode_ebml_element_id(&bytes[cursor..scan_end]) else {
+            break;
+        };
+        cursor += id_len;
+        let Some((elem_size, size_len)) =
+            decode_ebml_vint_size_allow_unknown(&bytes[cursor..scan_end])
+        else {
+            break;
+        };
+        cursor += size_len;
+
+        if elem_id == 0x1853_8067 {
+            let (end, truncated) = match elem_size {
+                Some(sz) => {
+                    let declared =
+                        cursor.saturating_add(usize::try_from(sz).unwrap_or(usize::MAX));
+                    if declared > scan_end {
+                        (scan_end, true)
+                    } else {
+                        (declared, false)
+                    }
+                }
+                None => (scan_end, scan_end < bytes.len()),
+            };
+            seg_limit = Some((end, truncated));
+            break;
+        }
+
+        let Some(len) = elem_size.and_then(|sz| usize::try_from(sz).ok()) else {
+            break;
+        };
+        let Some(next) = cursor.checked_add(len) else {
+            break;
+        };
+        if next > scan_end {
+            break;
+        }
+        cursor = next;
+    }
+
+    let Some((segment_end, segment_truncated)) = seg_limit else {
+        return kinds;
+    };
+
+    let mut saw_tracks = false;
+    let mut tracks_all_clean = true;
+    let mut terminated_by_cluster = false;
+    let mut segment_scan_clean = true;
+    let mut seg_steps = 0usize;
+
+    while cursor < segment_end {
+        if seg_steps >= MAX_SEGMENT_CHILDREN {
+            segment_scan_clean = false;
+            break;
+        }
+        seg_steps += 1;
+
+        let Some((elem_id, id_len)) = decode_ebml_element_id(&bytes[cursor..segment_end]) else {
+            segment_scan_clean = false;
+            break;
+        };
+        cursor += id_len;
+        let Some((elem_size, size_len)) =
+            decode_ebml_vint_size_allow_unknown(&bytes[cursor..segment_end])
+        else {
+            segment_scan_clean = false;
+            break;
+        };
+        cursor += size_len;
+
+        // `Cluster` (`0x1F43B675`) begins media frames; stop scanning once reached.
+        if elem_id == 0x1F43_B675 {
+            terminated_by_cluster = true;
+            break;
+        }
+
+        if elem_id == 0x1654_AE6B {
+            saw_tracks = true;
+            let (tracks_end, tracks_definite) = match elem_size {
+                Some(sz) => {
+                    let Some(len) = usize::try_from(sz).ok() else {
+                        tracks_all_clean = false;
+                        break;
+                    };
+                    let Some(declared_end) = cursor.checked_add(len) else {
+                        tracks_all_clean = false;
+                        break;
+                    };
+                    // Fail closed if `Tracks` extends past `segment_end` / `MAX_SCAN_BYTES` / EOF.
+                    if declared_end > segment_end {
+                        tracks_all_clean = false;
+                        break;
+                    }
+                    (declared_end, true)
+                }
+                None => (segment_end, false),
+            };
+
+            let mut t_cursor = cursor;
+            let mut track_count = 0usize;
+            let mut tracks_clean = true;
+            let mut tracks_terminated_by_cluster = false;
+
+            while t_cursor < tracks_end {
+                if track_count >= MAX_TRACK_ENTRIES {
+                    tracks_clean = false;
+                    break;
+                }
+                track_count += 1;
+
+                let Some((t_id, t_id_len)) = decode_ebml_element_id(&bytes[t_cursor..tracks_end])
+                else {
+                    tracks_clean = false;
+                    break;
+                };
+                // An unknown-size `Tracks` element ends cleanly upon encountering a sibling `Cluster`.
+                if !tracks_definite && t_id == 0x1F43_B675 {
+                    tracks_terminated_by_cluster = true;
+                    break;
+                }
+                // Only `TrackEntry` (`0xAE`), `Void` (`0xEC`), and `CRC-32` (`0xBF`) are permitted
+                // inside `Tracks`; fail closed on any other element ID (e.g. a sibling `Tracks`
+                // element immediately following an unknown-size `Tracks`).
+                if !matches!(t_id, 0xAE | 0xEC | 0xBF) {
+                    tracks_clean = false;
+                    break;
+                }
+                t_cursor += t_id_len;
+
+                let Some((t_size, t_size_len)) =
+                    decode_ebml_vint_size_allow_unknown(&bytes[t_cursor..tracks_end])
+                else {
+                    tracks_clean = false;
+                    break;
+                };
+                t_cursor += t_size_len;
+
+                // Reject unknown-size `TrackEntry` / child elements inside `Tracks` (fail closed).
+                let Some(t_len) = t_size.and_then(|sz| usize::try_from(sz).ok()) else {
+                    tracks_clean = false;
+                    break;
+                };
+                let Some(entry_end) = t_cursor.checked_add(t_len) else {
+                    tracks_clean = false;
+                    break;
+                };
+                if entry_end > tracks_end {
+                    tracks_clean = false;
+                    break;
+                }
+
+                if t_id == 0xAE {
+                    let mut f_cursor = t_cursor;
+                    let mut field_count = 0usize;
+                    let mut entry_saw_audio = false;
+                    let mut entry_saw_non_audio = false;
+
+                    while f_cursor < entry_end {
+                        if field_count >= MAX_TRACK_FIELDS {
+                            tracks_clean = false;
+                            break;
+                        }
+                        field_count += 1;
+
+                        let Some((f_id, f_id_len)) =
+                            decode_ebml_element_id(&bytes[f_cursor..entry_end])
+                        else {
+                            tracks_clean = false;
+                            break;
+                        };
+                        f_cursor += f_id_len;
+                        let Some((f_size, f_size_len)) =
+                            decode_ebml_vint_size(&bytes[f_cursor..entry_end])
+                        else {
+                            tracks_clean = false;
+                            break;
+                        };
+                        f_cursor += f_size_len;
+                        let Some(f_len) = usize::try_from(f_size).ok() else {
+                            tracks_clean = false;
+                            break;
+                        };
+                        let Some(field_end) = f_cursor.checked_add(f_len) else {
+                            tracks_clean = false;
+                            break;
+                        };
+                        if field_end > entry_end {
+                            tracks_clean = false;
+                            break;
+                        }
+
+                        match f_id {
+                            // `TrackType` (`0x83`): 1 = video, 2 = audio; any other value
+                            // (notably 3 = Matroska `Complex` muxed video+audio) is non-audio.
+                            0x83 => {
+                                let Some(track_type) =
+                                    decode_ebml_uint(&bytes[f_cursor..field_end])
+                                else {
+                                    tracks_clean = false;
+                                    break;
+                                };
+                                match track_type {
+                                    1 => {
+                                        kinds.has_video = true;
+                                        entry_saw_non_audio = true;
+                                    }
+                                    2 => {
+                                        kinds.has_audio = true;
+                                        entry_saw_audio = true;
+                                    }
+                                    _ => {
+                                        kinds.has_other_non_audio = true;
+                                        entry_saw_non_audio = true;
+                                    }
+                                }
+                            }
+                            // `CodecID` (`0x86`): `A_OPUS`/`A_VORBIS` vs `V_VP8`/`V_VP9`/`V_AV1`/other.
+                            0x86 => {
+                                let raw = &bytes[f_cursor..field_end];
+                                let trimmed = match raw.iter().position(|&b| b == 0) {
+                                    Some(idx) => &raw[..idx],
+                                    None => raw,
+                                };
+                                if trimmed.starts_with(b"V_") {
+                                    kinds.has_video = true;
+                                    entry_saw_non_audio = true;
+                                } else if trimmed.starts_with(b"A_") {
+                                    kinds.has_audio = true;
+                                    entry_saw_audio = true;
+                                } else {
+                                    kinds.has_other_non_audio = true;
+                                    entry_saw_non_audio = true;
+                                }
+                            }
+                            // `Video` settings master element (`0xE0`).
+                            0xE0 => {
+                                kinds.has_video = true;
+                                entry_saw_non_audio = true;
+                            }
+                            _ => {}
+                        }
+                        f_cursor = field_end;
+                    }
+
+                    if !tracks_clean || f_cursor != entry_end {
+                        tracks_clean = false;
+                        break;
+                    }
+                    if !entry_saw_audio && !entry_saw_non_audio {
+                        kinds.has_other_non_audio = true;
+                    }
+                }
+                t_cursor = entry_end;
+            }
+
+            if tracks_definite {
+                if !tracks_clean || t_cursor != tracks_end {
+                    tracks_all_clean = false;
+                    break;
+                }
+                // Continue scanning remaining Segment children until `Cluster` or `segment_end`
+                // so a subsequent duplicate `Tracks` cannot smuggle video/non-audio tracks.
+                cursor = tracks_end;
+                continue;
+            }
+
+            if !tracks_clean || !tracks_terminated_by_cluster {
+                tracks_all_clean = false;
+                break;
+            }
+            terminated_by_cluster = true;
+            break;
+        }
+
+        let Some(len) = elem_size.and_then(|sz| usize::try_from(sz).ok()) else {
+            segment_scan_clean = false;
+            break;
+        };
+        let Some(next) = cursor.checked_add(len) else {
+            segment_scan_clean = false;
+            break;
+        };
+        if next > segment_end {
+            segment_scan_clean = false;
+            break;
+        }
+        cursor = next;
+    }
+
+    let finished_segment =
+        terminated_by_cluster || (segment_scan_clean && cursor == segment_end && !segment_truncated);
+    kinds.complete = saw_tracks && tracks_all_clean && segment_scan_clean && finished_segment;
+    kinds
+}
+
+fn decode_ebml_element_id(slice: &[u8]) -> Option<(u32, usize)> {
+    let first = *slice.first()?;
+    if first == 0 {
+        return None;
+    }
+    let width = (first.leading_zeros() as usize) + 1;
+    if width > 4 || slice.len() < width {
+        return None;
+    }
+    let mut val = 0u32;
+    for &b in &slice[..width] {
+        val = (val << 8) | u32::from(b);
+    }
+    Some((val, width))
+}
+
+fn decode_ebml_vint_size(slice: &[u8]) -> Option<(u64, usize)> {
+    let (size, width) = decode_ebml_vint_size_allow_unknown(slice)?;
+    Some((size?, width))
+}
+
+fn decode_ebml_vint_size_allow_unknown(slice: &[u8]) -> Option<(Option<u64>, usize)> {
+    let first = *slice.first()?;
+    if first == 0 {
+        return None;
+    }
+    let width = (first.leading_zeros() as usize) + 1;
+    if width > 8 || slice.len() < width {
+        return None;
+    }
+    let mask = if width == 8 { 0 } else { (1u8 << (8 - width)) - 1 };
+    let mut val = u64::from(first & mask);
+    for &b in &slice[1..width] {
+        val = (val << 8) | u64::from(b);
+    }
+    let unknown_marker = (1u64 << (7 * width)) - 1;
+    if val == unknown_marker {
+        Some((None, width))
+    } else {
+        Some((Some(val), width))
+    }
+}
+
+fn decode_ebml_uint(slice: &[u8]) -> Option<u64> {
+    if slice.len() > 8 {
+        return None;
+    }
+    let mut val = 0u64;
+    for &b in slice {
+        val = (val << 8) | u64::from(b);
+    }
+    Some(val)
 }
 
 fn detect_iso_bmff(bytes: &[u8]) -> Option<&'static str> {
@@ -200,13 +680,25 @@ fn detect_iso_bmff(bytes: &[u8]) -> Option<&'static str> {
         offset += 4;
     }
 
+    if matches!(major, b"M4A " | b"M4B ") {
+        return Some("audio/mp4");
+    }
     if brands.iter().any(|b| matches!(*b, b"avif" | b"avis")) {
         return Some("image/avif");
+    }
+    // FFmpeg / iOS / TTS `.m4a` files frequently use major brand `isom`/`mp42` with compatible
+    // brand `M4A ` and no video codec/container brands.
+    if brands.iter().any(|b| matches!(*b, b"M4A " | b"M4B "))
+        && !brands
+            .iter()
+            .any(|b| matches!(*b, b"M4V " | b"avc1" | b"hvc1" | b"hev1" | b"qt  "))
+    {
+        return Some("audio/mp4");
     }
     if brands.iter().any(|b| {
         matches!(
             *b,
-            b"isom" | b"mp41" | b"mp42" | b"M4V " | b"qt  " | b"iso2" | b"avc1"
+            b"isom" | b"mp41" | b"mp42" | b"M4V " | b"qt  " | b"iso2" | b"avc1" | b"hvc1" | b"hev1"
         )
     }) {
         return Some("video/mp4");
@@ -303,6 +795,30 @@ fn starts_with_tag(lower: &[u8], tag: &[u8]) -> bool {
     }
 }
 
+fn is_valid_id3v2_header(bytes: &[u8]) -> bool {
+    bytes.len() >= 10
+        && bytes.starts_with(b"ID3")
+        && bytes[3] < 0xFF
+        && bytes[4] < 0xFF
+        && bytes[6..10].iter().all(|&b| b < 0x80)
+}
+
+/// Validates a strict 4-byte MPEG Layer III (MP3) frame header, rejecting UTF-16LE BOMs
+/// (`0xFF 0xFE`) and arbitrary `0xFF 0xFF` binary prefixes.
+fn is_valid_mp3_frame_sync(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 || bytes[0] != 0xFF {
+        return false;
+    }
+    let b1 = bytes[1];
+    let b2 = bytes[2];
+    let sync_ok = (b1 & 0xE0) == 0xE0;
+    let version_ok = (b1 & 0x18) != 0x08;
+    let layer_iii = (b1 & 0x06) == 0x02;
+    let bitrate_ok = (b2 & 0xF0) != 0xF0 && (b2 & 0xF0) != 0x00;
+    let sample_rate_ok = (b2 & 0x0C) != 0x0C;
+    sync_ok && version_ok && layer_iii && bitrate_ok && sample_rate_ok
+}
+
 fn extension_matches_mime(ext: &str, mime: &str) -> bool {
     match mime {
         "image/jpeg" => matches!(ext, "jpg" | "jpeg"),
@@ -313,6 +829,13 @@ fn extension_matches_mime(ext: &str, mime: &str) -> bool {
         "application/pdf" => ext == "pdf",
         "video/mp4" => matches!(ext, "mp4" | "m4v"),
         "image/svg+xml" => ext == "svg",
+        "audio/wav" => ext == "wav",
+        "audio/ogg" => matches!(ext, "ogg" | "oga" | "opus"),
+        "audio/flac" => ext == "flac",
+        "audio/mpeg" => ext == "mp3",
+        "audio/mp4" => matches!(ext, "m4a" | "mp4"),
+        "audio/webm" => matches!(ext, "weba" | "webm"),
+        "video/webm" => ext == "webm",
         _ => false,
     }
 }

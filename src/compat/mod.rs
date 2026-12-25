@@ -1,9 +1,13 @@
-//! Compatibility adapters isolating Stoke from volatile `laravel-rust` 0.1.x beta APIs.
+//! Compatibility adapters isolating Stoke from volatile `laravel-rust` 0.5.x APIs.
 //!
-//! `laravel-rust` follows pre-1.0 SemVer (`0.1.x` patch releases are non-breaking; `0.2` may
-//! change public APIs). Stoke's Control Panel, Media, and Workflow layers depend on the narrow
+//! `laravel-rust` follows pre-1.0 SemVer (`0.5.x` patch releases are non-breaking; `0.6` may
+//! change public APIs). Stoke's Control Panel, Media, AI, and Workflow layers depend on the narrow
 //! contracts in this module rather than binding directly to high-churn framework surfaces:
 //!
+//! - [`ai`]: Fail-closed `laravel::ai` capability guards (`503 ai_not_configured` /
+//!   `403 ai_capability_disabled`), secret-free [`ai::AiStatusReport`], shared-cache
+//!   [`ai::StokeTokenBudgetMiddleware`], per-user shared-store rate limiting, bounded
+//!   `MediaService`/`SafePath` asset attachments, and `laravel::config::ai::Ai` boot wiring.
 //! - [`inertia`]: Inertia.js v3 page rendering, Blueprint diagnostic-to-error-bag conversion
 //!   (with bracket-to-dot path normalization), and Reverb live-prop channel binding.
 //! - [`workflow`]: Durable workflow status mapping (decoupled from `#[non_exhaustive]`
@@ -13,6 +17,7 @@
 //!   (using `get_with_limit` to bypass the 8 MiB `Disk::get` cap) and a context-free
 //!   [`storage::LocalFsDisk`] for `stoke-media`, `stoke mcp`, and standalone unit tests.
 
+pub mod ai;
 pub mod inertia;
 pub mod storage;
 pub mod workflow;

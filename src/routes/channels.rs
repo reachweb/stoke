@@ -13,6 +13,9 @@
 //! - `private-cp.ai.inbox`: requires `Authenticated<User>` with super-admin status or an explicit
 //!   AI/MCP/review/settings/global-publish permission (`ai.{view,manage}`, `mcp.{view,manage}`,
 //!   `reviews.{view,approve,manage}`, `settings.manage`, or unscoped `entries.publish`).
+//! - `private-cp.ai.task.{task_id}`: requires `Authenticated<User>` who owns the durable
+//!   [`AiEditorialTaskWorkflow`](crate::workflows::AiEditorialTaskWorkflow) run (`owner_user_id == user.id`),
+//!   or is a super-admin / holds `ai.manage` or `settings.manage`.
 //! - `presence-cp.entry.{collection}.{id}`: requires `Authenticated<User>`, an existing entry `id`
 //!   belonging to `collection`, and collection read/edit access; returns a sanitized
 //!   [`PresenceMemberInfo`] containing only `{ id, name, email, initials }`.
@@ -28,6 +31,7 @@ use serde::Serialize;
 use crate::http::handlers::cp::shared::initials_for_name;
 use crate::models::{Role, User};
 use crate::state::{AppState, is_valid_preview_channel_token};
+use crate::workflows::load_authorized_task_run;
 
 /// Maximum combined byte length of `{collection}` + `{id}` for `presence-cp.entry.{collection}.{id}`
 /// so wire channel names never exceed Reverb's `164`-char `MAX_CHANNEL_NAME` ceiling.
@@ -72,6 +76,7 @@ pub fn routes(channel: &mut Channels) {
     channel.private("cp.preview.{token}", authorize_preview);
     channel.private("cp.collection.{handle}", authorize_collection);
     channel.private("cp.ai.inbox", authorize_ai_inbox);
+    channel.private("cp.ai.task.{task_id}", authorize_ai_task);
     channel.presence("cp.entry.{collection}.{id}", authorize_entry_presence);
 }
 
@@ -193,6 +198,16 @@ async fn authorize_ai_inbox(Authenticated(user): Authenticated<User>) -> laravel
     }
     let roles = load_user_roles(&user).await?;
     Ok(roles_allow_any(&user, &roles, AI_INBOX_PERMISSIONS, None))
+}
+
+/// Authorizes `private-cp.ai.task.{task_id}` strictly to the owning Control Panel user of the
+/// durable [`AiEditorialTaskWorkflow`](crate::workflows::AiEditorialTaskWorkflow) run or an
+/// AI/super administrator (`is_super_admin`, `ai.manage`, `settings.manage`).
+async fn authorize_ai_task(
+    Params(task_id): Params<String>,
+    Authenticated(user): Authenticated<User>,
+) -> laravel::Result<bool> {
+    Ok(load_authorized_task_run(&task_id, &user).await?.is_some())
 }
 
 /// Authorizes `presence-cp.entry.{collection}.{id}` for authenticated users permitted to access an

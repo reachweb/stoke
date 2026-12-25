@@ -121,7 +121,7 @@ services:
     depends_on:
       stoke:
         condition: service_healthy
-    command: ["queue:work", "--queue=default,workflows,webhooks"]
+    command: ["queue:work", "--queue=default,workflows,webhooks,ai"]
     environment:
       APP_NAME: "${APP_NAME:-Stoke}"
       APP_ENV: "${APP_ENV:-production}"

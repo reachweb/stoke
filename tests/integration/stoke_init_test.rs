@@ -193,6 +193,11 @@ async fn stoke_init_all_three_presets_pass_strict_validate_with_zero_errors_and_
         let stoke_yaml = fs::read_to_string(workspace.path().join("config/stoke.yaml")).unwrap();
         assert!(stoke_yaml.contains("${APP_URL:-http://127.0.0.1:8000}"));
 
+        // Verify starter .env.example includes default locale settings (`laravel-rust v0.5.0`).
+        let env_example = fs::read_to_string(workspace.path().join(".env.example")).unwrap();
+        assert!(env_example.contains("APP_LOCALE=en"));
+        assert!(env_example.contains("APP_FALLBACK_LOCALE=en"));
+
         // Verify portable .mcp.json (`R3.1 §5.4`), AGENTS.md (<=150 lines), CLAUDE.md (<=30 lines).
         let mcp_json: serde_json::Value = serde_json::from_str(
             &fs::read_to_string(workspace.path().join(".mcp.json")).unwrap(),

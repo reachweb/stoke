@@ -7,7 +7,7 @@
 //!    `^[a-z0-9]+(-[a-z0-9]+)*$`, equals the parent directory name, and obeys length & line-count
 //!    progressive-disclosure budgets (`<= 500` lines).
 //! 3. Every referenced MCP tool name exists in a real `StokeMcpServer::tool_router().list_all()`,
-//!    every `stoke://` resource URI matches one of the 6 canonical MCP resources, and all 22 MCP
+//!    every `stoke://` resource URI matches one of the 6 canonical MCP resources, and all 24 MCP
 //!    tools are documented across the skills.
 //! 4. Every fenced `yaml`, `html`/`jinja`/`minijinja`, and `json` code block across all 6 skills
 //!    parses/validates/compiles cleanly against real Stoke parsers (`serde-saphyr`, `StokeConfig`,
@@ -262,15 +262,15 @@ async fn all_referenced_mcp_tools_and_resources_exist_in_live_stoke_mcp_server()
         .collect();
     assert_eq!(
         live_tools.len(),
-        22,
-        "expected all 22 MCP tools registered in StokeMcpServer, got: {live_tools:?}"
+        24,
+        "expected all 24 MCP tools registered in StokeMcpServer, got: {live_tools:?}"
     );
 
     let canonical_resources: BTreeSet<&str> = CANONICAL_RESOURCE_URIS.iter().copied().collect();
 
     // Matches backticked snake_case MCP tool invocations/names (e.g., `upsert_entry` or `render_route_preview(...)`)
     let tool_ref_re = Regex::new(
-        r"`((?:get|list|query|create|upsert|delete|scaffold|validate|render|check)_[a-z0-9_]+)(?:\([^`]*\))?`",
+        r"`((?:get|list|query|search|semantic|create|upsert|delete|scaffold|validate|render|check)_[a-z0-9_]+)(?:\([^`]*\))?`",
     )
     .unwrap();
     let resource_ref_re = Regex::new(r"`(stoke://[^`]+)`").unwrap();
@@ -307,7 +307,7 @@ async fn all_referenced_mcp_tools_and_resources_exist_in_live_stoke_mcp_server()
         }
     }
 
-    // Verify all 22 live MCP tools and all 6 canonical resources are covered across the skills.
+    // Verify all 24 live MCP tools and all 6 canonical resources are covered across the skills.
     assert_eq!(
         documented_tools, live_tools,
         "mismatch between documented tools across skills and live StokeMcpServer tools"

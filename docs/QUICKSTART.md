@@ -2,7 +2,7 @@
 
 Go from a fresh install to a validated site, a signed-in Control Panel, a static export, and a local MCP connection for your coding agent.
 
-> **Beta note:** Stoke runs on `laravel-rust v0.4.0` (public beta). Keep `APP_ENV=local` locally and read [`docs/DEPLOYMENT.md`](DEPLOYMENT.md) before going to production.
+> **Beta note:** Stoke runs on `laravel-rust v0.5.0` (public beta). Keep `APP_ENV=local` locally and read [`docs/DEPLOYMENT.md`](DEPLOYMENT.md) before going to production.
 
 ## 1. Install or build Stoke
 
@@ -11,7 +11,7 @@ Go from a fresh install to a validated site, a signed-in Control Panel, a static
 GitHub Releases ships prebuilt `stoke` binaries (with the Control Panel embedded) for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, and `aarch64-unknown-linux-gnu`, plus multi-arch GHCR container images (`ghcr.io/reachweb/stoke`).
 
 ```bash
-VERSION="v0.2.1"
+VERSION="v0.3.0"
 TARGET="aarch64-apple-darwin" # or x86_64-unknown-linux-gnu / aarch64-unknown-linux-gnu
 
 curl -fsSLO "https://github.com/reachweb/stoke/releases/download/${VERSION}/stoke-${VERSION}-${TARGET}.tar.gz"
@@ -67,6 +67,8 @@ APP_NAME=Fieldnotes
 APP_ENV=local
 APP_DEBUG=true
 APP_URL=http://127.0.0.1:8000
+APP_LOCALE=en
+APP_FALLBACK_LOCALE=en
 DB_CONNECTION=sqlite
 DB_DATABASE=storage/stoke.sqlite
 SESSION_DRIVER=database
@@ -159,7 +161,7 @@ This writes clean-URL HTML files (`index.html`, `about/index.html`, `articles/in
 }
 ```
 
-Open the workspace in Claude Code, Cursor, or Antigravity to expose Stoke's 22 MCP tools, 6 `stoke://` resources, and 6 `.agents/skills/stoke-*/SKILL.md` skills.
+Open the workspace in Claude Code, Cursor, or Antigravity to expose Stoke's 24 MCP tools, 6 `stoke://` resources, and 6 `.agents/skills/stoke-*/SKILL.md` skills.
 
 To hold local agent writes as drafts for human review, change `"args"` to `["mcp", "--draft-only"]`. For remote Streamable HTTP (`/mcp`) and Personal Access Tokens (`stoke token:create`), see [`docs/MCP_GUIDE.md`](MCP_GUIDE.md).
 

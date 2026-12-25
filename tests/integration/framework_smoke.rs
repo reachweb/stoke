@@ -1,4 +1,4 @@
-//! Compile-verified integration smoke tests for `laravel-rust` v0.4.0 APIs and Stoke's
+//! Compile-verified integration smoke tests for `laravel-rust` v0.5.0 APIs and Stoke's
 //! `src/compat/` adapters (`inertia`, `workflow`, `storage`).
 
 use std::fs;
@@ -16,14 +16,16 @@ use app::compat::workflow::{
 };
 use chrono::{TimeZone, Utc};
 use laravel::Application;
-use laravel::auth::{Authenticatable, Authenticate, Authenticated, RequestGuard, UserProvider};
+use laravel::ai;
+use laravel::auth::{Auth, Authenticatable, Authenticate, Authenticated, RequestGuard, UserProvider};
 use laravel::broadcast::{self, Channel};
 use laravel::console::{Console, clap};
 use laravel::event::Event;
-use laravel::hash::PasswordHash;
+use laravel::hash::{Password, PasswordHash};
 use laravel::http::{Json, Method, Middleware, Next, Request, Response};
 use laravel::inertia::{self, AssertablePage, HttpResponse, Inertia, Page, Props, RootPage, props};
-use laravel::queue::Queueable;
+use laravel::lang;
+use laravel::queue::{self, Queueable};
 use laravel::routing::Params;
 use laravel::storage::{self, TooLarge};
 use laravel::testing::prelude::*;
@@ -77,6 +79,8 @@ struct SmokeUser {
     id: i64,
     email: String,
     name: String,
+    #[serde(skip)]
+    password: Option<PasswordHash>,
 }
 
 impl Authenticatable for SmokeUser {
@@ -87,7 +91,7 @@ impl Authenticatable for SmokeUser {
     }
 
     fn auth_password(&self) -> Option<&PasswordHash> {
-        None
+        self.password.as_ref()
     }
 
     fn remember_token(&self) -> Option<&str> {
@@ -102,10 +106,12 @@ impl UserProvider for SmokeUsers {
 
     async fn find(&self, id: &i64) -> laravel::Result<Option<SmokeUser>> {
         if *id == 7 {
+            let password = laravel::hash::make("smoke-pass-2026").await?;
             Ok(Some(SmokeUser {
                 id: 7,
                 email: "editor@stoke.test".to_owned(),
                 name: "Ada Editor".to_owned(),
+                password: Some(password),
             }))
         } else {
             Ok(None)
@@ -144,6 +150,7 @@ impl RequestGuard for SmokeBearerGuard {
                 id: 99,
                 email: "mcp@stoke.test".to_owned(),
                 name: "MCP Agent".to_owned(),
+                password: None,
             }))
         } else {
             Ok(None)
@@ -240,6 +247,31 @@ impl SmokeEditorialWorkflow {
     }
 }
 
+#[derive(Debug, Clone, Queueable)]
+struct SmokeUniqueJob {
+    pub key: String,
+}
+
+#[laravel::queue::job(unique_for = 5.minutes())]
+impl SmokeUniqueJob {
+    fn unique_id(&self) -> &str {
+        &self.key
+    }
+
+    async fn handle(self) -> laravel::Result<()> {
+        Ok(())
+    }
+}
+
+#[laravel::input]
+#[validate(anyone)]
+struct StatelessValidateBody {
+    #[validate(required, email)]
+    email: String,
+    #[validate(required)]
+    password: Password,
+}
+
 // ---------------------------------------------------------------------------
 // Custom isolated test Application factory
 // ---------------------------------------------------------------------------
@@ -277,6 +309,18 @@ fn smoke_app() -> Application {
                         Json(json!({ "id": user.id, "name": user.name }))
                     });
                 });
+
+                // Stateless `Auth::validate` without session middleware (`laravel-rust v0.5.0`).
+                route.post(
+                    "/stateless/validate",
+                    async |auth: Auth<SmokeUser>, Valid(body): Valid<StatelessValidateBody>| -> laravel::Result<Json<serde_json::Value>> {
+                        let matched = auth.validate(&body.email, &body.password).await?;
+                        Ok(Json(json!({
+                            "valid": matched.is_some(),
+                            "id": matched.map(|user| user.id),
+                        })))
+                    },
+                );
 
                 route.fallback(async |req: Request| {
                     Json(json!({
@@ -638,6 +682,7 @@ async fn authentication_guest_rejection_and_acting_as(app: Application) {
         id: 7,
         email: "editor@stoke.test".to_owned(),
         name: "Ada Editor".to_owned(),
+        password: None,
     };
 
     app.get("/auth/me")
@@ -1092,5 +1137,215 @@ async fn workflow_step_sleep_wait_resume_and_cancel_via_compat_controller(
     );
     assert_eq!(WorkflowController::retry_by_id_str("malformed-id").await?, None);
 
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 9. `laravel-rust v0.5.0` Smoke Coverage: `Option<JobId>`, `ip_network()`,
+//    Stateless `Auth::validate`, `laravel::lang` + `lang:publish`, `laravel::ai::fake()`
+// ---------------------------------------------------------------------------
+
+#[laravel::test(app = smoke_app)]
+async fn unique_job_dispatch_returns_option_job_id_none_when_absorbed(
+    _app: Application,
+) -> laravel::Result<()> {
+    let fake = queue::fake();
+
+    let first = SmokeUniqueJob {
+        key: "deploy-site-a".to_owned(),
+    }
+    .dispatch()
+    .await?;
+    assert!(first.is_some(), "first unique dispatch must return Some(JobId)");
+
+    let duplicate = SmokeUniqueJob {
+        key: "deploy-site-a".to_owned(),
+    }
+    .dispatch()
+    .await?;
+    assert!(
+        duplicate.is_none(),
+        "absorbed duplicate unique dispatch must return None"
+    );
+
+    let distinct = SmokeUniqueJob {
+        key: "deploy-site-b".to_owned(),
+    }
+    .dispatch()
+    .await?;
+    assert!(
+        distinct.is_some(),
+        "distinct unique_id must acquire its own lock and return Some(JobId)"
+    );
+
+    fake.assert_pushed_times::<SmokeUniqueJob>(2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn request_ip_network_buckets_ipv6_by_slash_64_and_preserves_ipv4() {
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_middleware(|middleware, _| {
+            middleware
+                .try_trust_proxies(["127.0.0.1"])
+                .expect("valid trusted proxy");
+        })
+        .with_routing(|routing, _| {
+            routing.routes(|route| {
+                route.get("/net/ip", async |req: Request| {
+                    Json(json!({
+                        "ip": req.ip().to_string(),
+                        "network": req.ip_network(),
+                    }))
+                });
+            });
+        })
+        .create();
+
+    app.get("/net/ip")
+        .header("X-Forwarded-For", "203.0.113.5")
+        .await
+        .assert_ok()
+        .assert_json(json!({
+            "ip": "203.0.113.5",
+            "network": "203.0.113.5",
+        }));
+
+    app.get("/net/ip")
+        .header("X-Forwarded-For", "2001:db8:abcd:1:1111::1")
+        .await
+        .assert_ok()
+        .assert_json(json!({
+            "ip": "2001:db8:abcd:1:1111::1",
+            "network": "2001:db8:abcd:1::/64",
+        }));
+
+    app.get("/net/ip")
+        .header("X-Forwarded-For", "2001:db8:abcd:1:ffff::99")
+        .await
+        .assert_ok()
+        .assert_json(json!({
+            "ip": "2001:db8:abcd:1:ffff::99",
+            "network": "2001:db8:abcd:1::/64",
+        }));
+
+    app.get("/net/ip")
+        .header("X-Forwarded-For", "2001:db8:abcd:2::1")
+        .await
+        .assert_ok()
+        .assert_json(json!({
+            "ip": "2001:db8:abcd:2::1",
+            "network": "2001:db8:abcd:2::/64",
+        }));
+}
+
+#[laravel::test(app = smoke_app)]
+async fn stateless_auth_validate_works_without_session_middleware(app: Application) {
+    app.post("/stateless/validate")
+        .json(json!({
+            "email": "editor@stoke.test",
+            "password": "smoke-pass-2026",
+        }))
+        .await
+        .assert_ok()
+        .assert_json(json!({
+            "valid": true,
+            "id": 7,
+        }));
+
+    app.post("/stateless/validate")
+        .json(json!({
+            "email": "editor@stoke.test",
+            "password": "wrong-password",
+        }))
+        .await
+        .assert_ok()
+        .assert_json(json!({
+            "valid": false,
+            "id": null,
+        }));
+}
+
+#[tokio::test]
+async fn lang_translations_plural_rules_and_lang_publish_command() -> laravel::Result<()> {
+    let dir = TempDirGuard::new("lang-smoke");
+    let lang_dir = dir.0.join("lang");
+    fs::create_dir_all(&lang_dir)?;
+    fs::write(
+        lang_dir.join("fr.json"),
+        r#"{
+    "Welcome, :name": "Bienvenue, :name",
+    ":count articles": {
+        "=0": "Aucun article",
+        "one": ":count article",
+        "other": ":count articles"
+    }
+}"#,
+    )?;
+
+    let app = Application::configure()
+        .for_testing(&dir.0)
+        .with_envs([("APP_LOCALE", "en"), ("APP_FALLBACK_LOCALE", "en")])
+        .create();
+
+    app.scope(async || {
+        assert_eq!(lang::locale(), "en");
+        assert_eq!(lang::get!("Welcome, :name", name = "Ada"), "Welcome, Ada");
+        assert_eq!(
+            lang::choice!(1, ":count article", ":count articles"),
+            "1 article"
+        );
+        assert_eq!(
+            lang::choice!(3, ":count article", ":count articles"),
+            "3 articles"
+        );
+
+        lang::set_locale("fr");
+        assert_eq!(lang::locale(), "fr");
+        assert_eq!(
+            lang::get!("Welcome, :name", name = "Ada"),
+            "Bienvenue, Ada"
+        );
+        assert_eq!(
+            lang::choice!(0, ":count article", ":count articles"),
+            "Aucun article"
+        );
+        assert_eq!(
+            lang::choice!(1, ":count article", ":count articles"),
+            "1 article"
+        );
+        assert_eq!(
+            lang::choice!(5, ":count article", ":count articles"),
+            "5 articles"
+        );
+    })
+    .await;
+
+    // Built-in `lang:publish` writes a valid JSON file under `<base_path>/lang/<locale>.json`.
+    app.command("lang:publish es").await.assert_successful();
+    let es_path = lang_dir.join("es.json");
+    assert!(es_path.is_file(), "expected lang/es.json to be created");
+    let parsed: serde_json::Value = serde_json::from_str(&fs::read_to_string(&es_path)?)?;
+    assert!(parsed.is_object(), "lang/es.json must be a JSON object");
+    assert!(
+        parsed.get("The given data was invalid.").is_some(),
+        "lang/es.json should include framework messages"
+    );
+
+    Ok(())
+}
+
+#[laravel::test(app = smoke_app)]
+async fn ai_fake_answers_and_records_smoke_prompt(_app: Application) -> laravel::Result<()> {
+    let fake = ai::fake()
+        .reply::<ai::AnonymousAgent<String>>("Stoke AI SDK ready.")
+        .prevent_stray_prompts();
+
+    let reply = ai::prompt("Ping Stoke AI SDK").await?;
+    assert_eq!(reply.output, "Stoke AI SDK ready.");
+
+    fake.assert_prompted::<ai::AnonymousAgent<String>>(|p| p.text() == "Ping Stoke AI SDK");
+    fake.assert_prompted_times::<ai::AnonymousAgent<String>>(1);
     Ok(())
 }

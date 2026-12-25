@@ -9,9 +9,10 @@
 //!    upgrade endpoints (`/app/{key}`) strictly require a valid allowed `Origin` header to block
 //!    Cross-Site WebSocket Hijacking (CSWSH); `/apps/*` and `/up` permit omitted `Origin` for
 //!    server-to-server API calls and health checks while rejecting disallowed `Origin` headers.
-//! 2. **Shared-store per-IP rate limiting via [`Throttle::by`]** (`reverb:upgrade:{ip}` on
-//!    WebSocket upgrade requests, `reverb:api:{ip}` on `/apps/*`, and `reverb:other:{ip}` on any
-//!    non-health fallback route) backed by Laravel's configured cache store. Route classification
+//! 2. **Shared-store per-network rate limiting via [`Throttle::by`]** (`reverb:upgrade:{bucket}` on
+//!    WebSocket upgrade requests, `reverb:api:{bucket}` on `/apps/*`, and `reverb:other:{bucket}`
+//!    on any non-health fallback route, using exact IPv4 and IPv6 `/64` buckets matching
+//!    `Request::ip_network()`) backed by Laravel's configured cache store. Route classification
 //!    inspects both WebSocket upgrade headers (`Upgrade: websocket`, `Sec-WebSocket-Key`,
 //!    `Sec-WebSocket-Version`) and path segments so runtime `reverb:start --path` overrides never
 //!    fail open.
@@ -33,6 +34,7 @@ use laravel::http::{Middleware, Next, Request, Response, StatusCode};
 use stoke_core::config::StokeConfig;
 
 use crate::http::errors::api_error_response;
+use crate::http::net::ip_rate_limit_bucket;
 use crate::http::origin::{
     OriginRule, ParsedOrigin, parse_allowed_origin_rule, parse_authority, parse_origin_from_url,
     parse_origin_header,
@@ -468,25 +470,25 @@ impl Middleware for ReverbHardeningMiddleware {
             (None, Some(_)) => unreachable!("second iterator item cannot exist without first"),
         }
 
-        // 2. Shared-store per-IP rate limiting via `Throttle::by`.
-        let client_ip = self.effective_client_ip(&request);
+        // 2. Shared-store per-IP (IPv6 /64) rate limiting via `Throttle::by`.
+        let client_bucket = ip_rate_limit_bucket(self.effective_client_ip(&request));
         let response_result = match route_kind {
             ReverbRouteKind::WebSocketUpgrade => {
-                let key = format!("reverb:upgrade:{client_ip}");
+                let key = format!("reverb:upgrade:{client_bucket}");
                 let throttle = Throttle::per_minute(self.upgrade_limit_rpm)
                     .bucket("reverb-upgrade")
                     .by(key);
                 throttle.handle(request, next).await
             }
             ReverbRouteKind::HttpApi => {
-                let key = format!("reverb:api:{client_ip}");
+                let key = format!("reverb:api:{client_bucket}");
                 let throttle = Throttle::per_minute(self.api_limit_rpm)
                     .bucket("reverb-api")
                     .by(key);
                 throttle.handle(request, next).await
             }
             ReverbRouteKind::Other => {
-                let key = format!("reverb:other:{client_ip}");
+                let key = format!("reverb:other:{client_bucket}");
                 let throttle = Throttle::per_minute(self.upgrade_limit_rpm)
                     .bucket("reverb-other")
                     .by(key);
@@ -874,5 +876,57 @@ mod tests {
         assert_eq!(throttled.header("x-content-type-options"), Some("nosniff"));
         assert_eq!(throttled.header("x-frame-options"), Some("DENY"));
         assert_eq!(throttled.header("referrer-policy"), Some("no-referrer"));
+    }
+
+    #[tokio::test]
+    async fn middleware_throttles_same_ipv6_slash_64_together_and_isolates_distinct_prefixes() {
+        let (stoke, cfg) = prod_config();
+        let trusted = vec!["127.0.0.1".to_owned()];
+        let mw = ReverbHardeningMiddleware::from_config(
+            &stoke,
+            &cfg,
+            &ReverbHardeningEnv {
+                upgrade_rpm: Some(1),
+                trusted_proxies: trusted.clone(),
+                ..ReverbHardeningEnv::default()
+            },
+        );
+
+        let app = Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_middleware(move |middleware, _| {
+                middleware
+                    .try_trust_proxies(&trusted)
+                    .expect("valid trusted proxies");
+            })
+            .with_routing(move |routing, _| {
+                routing.routes(move |route| {
+                    route.middleware(mw).group(|route| {
+                        route.get("/app/{key}", async || "upgrade-ok");
+                    });
+                });
+            })
+            .create();
+
+        // First IPv6 address in 2001:db8:cafe:1::/64 succeeds.
+        app.get("/app/key")
+            .header("Origin", "https://cms.example.com")
+            .header("X-Forwarded-For", "2001:db8:cafe:1::1")
+            .await
+            .assert_ok();
+
+        // Rotating interface ID within the same /64 shares the bucket and receives 429.
+        app.get("/app/key")
+            .header("Origin", "https://cms.example.com")
+            .header("X-Forwarded-For", "2001:db8:cafe:1:dead:beef::99")
+            .await
+            .assert_status(429);
+
+        // Distinct /64 prefix stays isolated and succeeds.
+        app.get("/app/key")
+            .header("Origin", "https://cms.example.com")
+            .header("X-Forwarded-For", "2001:db8:cafe:2::1")
+            .await
+            .assert_ok();
     }
 }

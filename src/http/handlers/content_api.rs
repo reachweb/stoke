@@ -15,7 +15,7 @@
 //! - Rejects private globals (`_`-prefixed, `private`-prefixed, `private: true`, `public: false`,
 //!   or private blueprint/section metadata) with `404 Not Found`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
@@ -23,6 +23,7 @@ use indexmap::IndexMap;
 use laravel::container::Inject;
 use laravel::http::header::{CACHE_CONTROL, HeaderValue, X_CONTENT_TYPE_OPTIONS};
 use laravel::http::{IntoResponse, Json, Request, Response, StatusCode};
+use laravel::rate_limit::{self, Limit};
 use laravel::routing::Params;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -33,12 +34,14 @@ use stoke_core::models::{Entry, GlobalSet, NavNode, SortDirection, Term};
 use stoke_core::query::EntryQuery;
 use stoke_core::schema::{EntryStatus, FieldValue};
 use stoke_core::search::{
-    MAX_SEARCH_QUERY_CHARS, SearchToken, extract_searchable_entry_fields_in_graph,
-    sanitize_search_tokens, sanitize_snippet_with_sentinels,
+    MAX_SEARCH_QUERY_CHARS, SearchError, SearchHit, SearchToken, SemanticHit,
+    extract_searchable_entry_fields_in_graph, hybrid_rrf_merge, sanitize_search_tokens,
+    sanitize_snippet_with_sentinels,
 };
 use stoke_core::store::ContentGraph;
 
 use crate::http::errors::api_error_response;
+use crate::services::semantic_search::DEFAULT_SEMANTIC_MIN_SIMILARITY;
 use crate::state::AppState;
 
 /// Default `Cache-Control` directive for read-only public Content API responses.
@@ -553,9 +556,18 @@ pub async fn show_nav(
 /// `GET /api/v1/content/search`
 ///
 /// Searches published entries with sanitized query tokens (`sanitize_search_tokens`), relevance
-/// scoring, and XSS-safe `<mark>` snippets (`sanitize_snippet_with_sentinels`).
-/// Strictly excludes drafts and future-dated scheduled entries.
+/// scoring, optional `mode=hybrid|semantic` vector search (gracefully falling back to keyword
+/// search when embeddings are disabled), and XSS-safe `<mark>` snippets
+/// (`sanitize_snippet_with_sentinels`).
+/// Strictly excludes drafts, in-review, archived, and future-dated scheduled entries.
 pub async fn search_content(state: Inject<AppState>, request: Request) -> Response {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum PublicSearchMode {
+        Keyword,
+        Semantic,
+        Hybrid,
+    }
+
     let now = Utc::now();
     let graph = state.content_store.load();
     let query_params = parse_query_params(&request);
@@ -573,6 +585,22 @@ pub async fn search_content(state: Inject<AppState>, request: Request) -> Respon
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(DEFAULT_SEARCH_LIMIT)
         .clamp(1, MAX_SEARCH_LIMIT);
+
+    let requested_mode = match query_params
+        .get("mode")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("hybrid") => PublicSearchMode::Hybrid,
+        Some("semantic") => PublicSearchMode::Semantic,
+        _ => PublicSearchMode::Keyword,
+    };
+
+    let min_similarity = query_params
+        .get("min_similarity")
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .map_or(DEFAULT_SEMANTIC_MIN_SIMILARITY, |v| v.clamp(-1.0, 1.0));
 
     let site_opt = match query_params.get("site").map(String::as_str) {
         Some(raw) if !raw.trim().is_empty() => match resolve_requested_site(&graph, Some(raw)) {
@@ -597,6 +625,8 @@ pub async fn search_content(state: Inject<AppState>, request: Request) -> Respon
                 "meta": {
                     "total": 0,
                     "limit": limit,
+                    "mode": "keyword",
+                    "fallback": false,
                 }
             }),
         );
@@ -613,44 +643,214 @@ pub async fn search_content(state: Inject<AppState>, request: Request) -> Respon
     }
 
     let candidates = entry_query.get();
-    let mut hits: Vec<PublicSearchHit> = Vec::new();
+    let mut visible_entries = Vec::with_capacity(candidates.len());
+    let mut allowed_public_keys: HashSet<(String, String)> = HashSet::with_capacity(candidates.len());
 
     for entry in candidates {
         if !is_entry_publicly_visible(&entry, now) {
             continue;
         }
-        let (title, body_text) = extract_searchable_entry_fields_in_graph(&entry, &graph);
-        let Some(score) = score_entry_match(&tokens, &title, &entry.slug, &body_text) else {
-            continue;
-        };
-
-        let snippet_source = if !body_text.is_empty() && has_any_token(&body_text, &tokens) {
-            body_text.as_str()
-        } else if !title.is_empty() {
-            title.as_str()
-        } else {
-            entry.slug.as_str()
-        };
-        let snippet = build_safe_snippet(snippet_source, &tokens);
-
-        hits.push(PublicSearchHit {
-            id: entry.id.clone(),
-            collection: entry.collection.clone(),
-            site: entry.site.clone(),
-            slug: entry.slug.clone(),
-            uri: entry.uri.clone(),
-            title,
-            published_at: entry.published_at,
-            snippet,
-            score,
-        });
+        allowed_public_keys.insert((entry.id.clone(), entry.site.clone()));
+        visible_entries.push(entry);
     }
 
-    hits.sort_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    // Short-circuit empty/unknown collections before rate-limiting or invoking the embedding API.
+    if visible_entries.is_empty() {
+        let (mode_label, fallback) = match requested_mode {
+            PublicSearchMode::Keyword => ("keyword", false),
+            PublicSearchMode::Hybrid => {
+                if state.semantic_search().is_enabled() {
+                    ("hybrid", false)
+                } else {
+                    ("keyword", true)
+                }
+            }
+            PublicSearchMode::Semantic => {
+                if state.semantic_search().is_enabled() {
+                    ("semantic", false)
+                } else {
+                    ("keyword", true)
+                }
+            }
+        };
+        return api_json_response(
+            StatusCode::OK,
+            json!({
+                "query": raw_query,
+                "data": [],
+                "meta": {
+                    "total": 0,
+                    "limit": limit,
+                    "mode": mode_label,
+                    "fallback": fallback,
+                }
+            }),
+        );
+    }
+
+    // Lazily evaluate keyword scoring + snippet generation so `mode=semantic` avoids scanning
+    // the full content graph unless fallback is needed.
+    let compute_keyword_hits = || -> Vec<SearchHit> {
+        let mut hits: Vec<SearchHit> = Vec::new();
+        for entry in &visible_entries {
+            let (title, body_text) = extract_searchable_entry_fields_in_graph(entry, &graph);
+            let Some(score) = score_entry_match(&tokens, &title, &entry.slug, &body_text) else {
+                continue;
+            };
+
+            let snippet_source = if !body_text.is_empty() && has_any_token(&body_text, &tokens) {
+                body_text.as_str()
+            } else if !title.is_empty() {
+                title.as_str()
+            } else {
+                entry.slug.as_str()
+            };
+            let snippet = build_safe_snippet(snippet_source, &tokens);
+
+            hits.push(SearchHit {
+                entry_id: entry.id.clone(),
+                collection: entry.collection.clone(),
+                site: entry.site.clone(),
+                title,
+                slug: entry.slug.clone(),
+                snippet,
+                score,
+            });
+        }
+
+        hits.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.entry_id.cmp(&b.entry_id))
+                .then_with(|| a.site.cmp(&b.site))
+        });
+        hits
+    };
+
+    let (effective_mode, fallback, ranked_hits): (&str, bool, Vec<SearchHit>) =
+        match requested_mode {
+            PublicSearchMode::Keyword => ("keyword", false, compute_keyword_hits()),
+            PublicSearchMode::Hybrid | PublicSearchMode::Semantic => {
+                // Guard unauthenticated public semantic/hybrid queries per IPv4 / IPv6 `/64`
+                // network so abusive traffic cannot burn workspace AI embedding quotas; fall back
+                // cleanly to zero-cost keyword search when disabled or rate-limited.
+                let semantic = state.semantic_search();
+                let allowed_by_rate_limit = if semantic.is_enabled() {
+                    let ip_bucket = request.ip_network();
+                    let rate_key = format!("content_api:semantic_search:{ip_bucket}");
+                    let rpm = graph.config.ai.rate_limit_rpm.max(1);
+                    matches!(
+                        rate_limit::attempt(&rate_key, Limit::per_minute(rpm)).await,
+                        Ok(Ok(_))
+                    )
+                } else {
+                    false
+                };
+
+                if !allowed_by_rate_limit {
+                    ("keyword", true, compute_keyword_hits())
+                } else {
+                    let fallback_chain: Option<Vec<String>> = site_opt
+                        .as_deref()
+                        .map(|site| graph.resolve_site_fallback_chain(site));
+                    let site_refs: Option<Vec<&str>> = fallback_chain
+                        .as_ref()
+                        .map(|chain| chain.iter().map(String::as_str).collect());
+                    let col_arr = collection_opt.map(|c| [c]);
+                    let fetch_limit = limit.saturating_mul(4).clamp(limit, 200);
+
+                    match semantic
+                        .search_similar_scoped(
+                            &raw_query,
+                            col_arr.as_ref().map(|a| a.as_slice()),
+                            site_refs.as_deref(),
+                            true,
+                            min_similarity,
+                            fetch_limit,
+                        )
+                        .await
+                    {
+                        Ok(raw_sem) => {
+                            // Intersect strictly against `allowed_public_keys` produced by
+                            // `EntryQuery::with_site_fallback(true)` so multi-site translations
+                            // never duplicate their origin entry and unpublished/future entries
+                            // can never leak.
+                            let visible_sem: Vec<SemanticHit> = raw_sem
+                                .into_iter()
+                                .filter(|hit| {
+                                    allowed_public_keys
+                                        .contains(&(hit.entry_id.clone(), hit.site.clone()))
+                                        && graph.entries_by_id.get(&hit.entry_id).is_some_and(
+                                            |entry| {
+                                                entry.site == hit.site
+                                                    && entry.collection == hit.collection
+                                                    && is_entry_publicly_visible(entry, now)
+                                            },
+                                        )
+                                })
+                                .collect();
+
+                            if requested_mode == PublicSearchMode::Hybrid {
+                                let keyword_hits = compute_keyword_hits();
+                                let merged =
+                                    hybrid_rrf_merge(&keyword_hits, &visible_sem, usize::MAX);
+                                ("hybrid", false, merged)
+                            } else {
+                                let sem_as_hits = visible_sem
+                                    .into_iter()
+                                    .map(|hit| SearchHit {
+                                        entry_id: hit.entry_id,
+                                        collection: hit.collection,
+                                        site: hit.site,
+                                        title: hit.title,
+                                        slug: hit.slug,
+                                        snippet: hit.snippet,
+                                        score: hit.score,
+                                    })
+                                    .collect();
+                                ("semantic", false, sem_as_hits)
+                            }
+                        }
+                        Err(err) => {
+                            if !matches!(err, SearchError::NotConfigured(_)) {
+                                tracing::warn!(
+                                    target: "stoke::search::content_api",
+                                    error = %err,
+                                    "semantic search failed during public Content API query; falling back to keyword search"
+                                );
+                            }
+                            ("keyword", true, compute_keyword_hits())
+                        }
+                    }
+                }
+            }
+        };
+
+    // Final defense-in-depth projection: strictly verify live public visibility & strip paths.
+    let mut hits: Vec<PublicSearchHit> = ranked_hits
+        .into_iter()
+        .filter_map(|hit| {
+            let entry = graph.entries_by_id.get(&hit.entry_id)?;
+            if entry.site != hit.site
+                || entry.collection != hit.collection
+                || !is_entry_publicly_visible(entry, now)
+            {
+                return None;
+            }
+            Some(PublicSearchHit {
+                id: entry.id.clone(),
+                collection: entry.collection.clone(),
+                site: entry.site.clone(),
+                slug: entry.slug.clone(),
+                uri: entry.uri.clone(),
+                title: hit.title,
+                published_at: entry.published_at,
+                snippet: hit.snippet,
+                score: hit.score,
+            })
+        })
+        .collect();
+
     let total = hits.len();
     hits.truncate(limit);
 
@@ -662,6 +862,8 @@ pub async fn search_content(state: Inject<AppState>, request: Request) -> Respon
             "meta": {
                 "total": total,
                 "limit": limit,
+                "mode": effective_mode,
+                "fallback": fallback,
             }
         }),
     )

@@ -1041,7 +1041,8 @@ pub struct QueuedWebhookDispatch {
     pub endpoint_id: String,
     /// Stable ULID delivery ID included in `X-Stoke-Delivery`.
     pub delivery_id: String,
-    /// Laravel queue [`JobId`], or `None` when coalesced onto `context::on_finish_for` until request end.
+    /// Laravel queue [`JobId`], or `None` when coalesced onto `context::on_finish_for` until
+    /// request end, retained as in-flight trailing-edge state, or absorbed by a `unique_for` lock.
     pub job_id: Option<JobId>,
     /// `true` when dispatched through the unique deploy-hook job ([`DeliverDeployWebhookJob`]).
     pub coalesced: bool,
@@ -1382,7 +1383,8 @@ impl WebhookDispatcher {
     ///   a trailing-edge follow-up once the in-flight job completes and releases its unique lock,
     ///   suppressing redundant queue pushes and phantom [`WebhookDispatched`] events.
     ///   (Cross-process `unique_for` deduplication across separate workers is handled by
-    ///   `laravel::queue::PendingDispatch`, which returns `Ok(JobId)` even when absorbed.)
+    ///   `laravel::queue::PendingDispatch`, which returns `Ok(None)` when absorbed, suppressing
+    ///   phantom [`WebhookDispatched`] events.)
     /// - Standard endpoints dispatch [`DeliverWebhookJob`] directly to the `webhooks` queue.
     pub async fn enqueue_event(
         &self,
@@ -1431,8 +1433,9 @@ impl WebhookDispatcher {
                             event: deferred_event.clone(),
                             data: deferred_data,
                         };
-                        job.dispatch().delay(delay_secs.seconds()).await?;
-                        if event::has_listeners::<WebhookDispatched>() {
+                        if job.dispatch().delay(delay_secs.seconds()).await?.is_some()
+                            && event::has_listeners::<WebhookDispatched>()
+                        {
                             event::dispatch(WebhookDispatched {
                                 event: deferred_event,
                                 matched_endpoints: 1,
@@ -1467,11 +1470,13 @@ impl WebhookDispatcher {
                         data: data.clone(),
                     };
                     let job_id = job.dispatch().delay(delay_secs.seconds()).await?;
-                    immediate_delivery_ids.push(delivery_id.clone());
+                    if job_id.is_some() {
+                        immediate_delivery_ids.push(delivery_id.clone());
+                    }
                     dispatched.push(QueuedWebhookDispatch {
                         endpoint_id: endpoint.id.clone(),
                         delivery_id,
-                        job_id: Some(job_id),
+                        job_id,
                         coalesced: true,
                         deferred_to_finish: false,
                     });
@@ -1484,11 +1489,13 @@ impl WebhookDispatcher {
                     data: data.clone(),
                 };
                 let job_id = job.dispatch().await?;
-                immediate_delivery_ids.push(delivery_id.clone());
+                if job_id.is_some() {
+                    immediate_delivery_ids.push(delivery_id.clone());
+                }
                 dispatched.push(QueuedWebhookDispatch {
                     endpoint_id: endpoint.id.clone(),
                     delivery_id,
-                    job_id: Some(job_id),
+                    job_id,
                     coalesced: false,
                     deferred_to_finish: false,
                 });
@@ -1552,8 +1559,9 @@ impl WebhookDispatcher {
                         event: event_owned.clone(),
                         data: payload_data,
                     };
-                    job.dispatch().delay(delay_secs.seconds()).await?;
-                    if event::has_listeners::<WebhookDispatched>() {
+                    if job.dispatch().delay(delay_secs.seconds()).await?.is_some()
+                        && event::has_listeners::<WebhookDispatched>()
+                    {
                         event::dispatch(WebhookDispatched {
                             event: event_owned,
                             matched_endpoints: 1,
@@ -1572,8 +1580,9 @@ impl WebhookDispatcher {
                 };
                 let finish_key = format!("stoke:webhook:std:{delivery_id}");
                 context::on_finish_for(&finish_key, move || async move {
-                    job.dispatch().await?;
-                    if event::has_listeners::<WebhookDispatched>() {
+                    if job.dispatch().await?.is_some()
+                        && event::has_listeners::<WebhookDispatched>()
+                    {
                         event::dispatch(WebhookDispatched {
                             event: event_owned,
                             matched_endpoints: 1,
@@ -2205,7 +2214,7 @@ async fn on_webhook_job_processed(event: Event<JobProcessed>) {
             data: trailing_data,
         };
         match follow_up.dispatch().delay(delay_secs.seconds()).await {
-            Ok(_) => {
+            Ok(Some(_)) => {
                 if event::has_listeners::<WebhookDispatched>() {
                     let _ = event::dispatch(WebhookDispatched {
                         event: trailing_event,
@@ -2214,6 +2223,13 @@ async fn on_webhook_job_processed(event: Event<JobProcessed>) {
                     })
                     .await;
                 }
+            }
+            Ok(None) => {
+                tracing::debug!(
+                    target: "stoke::webhooks",
+                    endpoint_id = %ep.id,
+                    "trailing-edge deploy webhook follow-up absorbed by existing unique lock"
+                );
             }
             Err(err) => {
                 tracing::warn!(

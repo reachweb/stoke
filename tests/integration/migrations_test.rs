@@ -45,6 +45,10 @@ async fn all_migrations_execute_cleanly_on_sqlite(_app: Application) -> laravel:
         "entry_localization_field_states",
         "content_fts",
         "webhook_deliveries",
+        "agent_conversations",
+        "agent_conversation_messages",
+        "entry_embeddings",
+        "ai_proposals",
     ];
 
     for table in expected_tables {
@@ -129,6 +133,12 @@ async fn all_migrations_execute_cleanly_on_sqlite(_app: Application) -> laravel:
         "webhook_deliveries_endpoint_id_index",
         "webhook_deliveries_status_index",
         "webhook_deliveries_created_at_index",
+        "agent_conversations_participant_type_participant_id_updated_at_index",
+        "agent_conversations_updated_at_index",
+        "agent_conversation_messages_conversation_id_id_index",
+        "agent_conversation_messages_conversation_id_status_created_at_index",
+        "entry_embeddings_entry_id_site_unique",
+        "entry_embeddings_collection_site_status_index",
     ] {
         assert!(
             index_names.iter().any(|name| name == expected_index),

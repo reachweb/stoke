@@ -1,6 +1,6 @@
 # Deployment Guide
 
-> **Framework status:** Stoke runs on `laravel-rust` `v0.4.0` (public beta). Run `cargo test --workspace` and test upgrades on staging before rolling out.
+> **Framework status:** Stoke runs on `laravel-rust` `v0.5.0` (public beta). Run `cargo test --workspace` and test upgrades on staging before rolling out.
 
 Stoke ships as a single Rust binary (`stoke`) with the Control Panel (`public/vendor/stoke-cp/`) and root Inertia shell embedded at build time. You can override `public/vendor/stoke-cp/` or `resources/views/app.html` on disk if needed; `public/build/` and `public/hot` belong to your public site. Because content lives in Markdown/YAML files and operational state lives in SQLite or PostgreSQL, you can deploy Stoke four ways:
 
@@ -19,6 +19,7 @@ Never commit `.env` or bake secrets into container images. Outside `APP_ENV=loca
 | `APP_DEBUG` | Yes | Set to `false`. |
 | `APP_URL` | Yes | Public canonical origin (e.g. `https://cms.example.com`). Used for canonicals, cookies, and MCP `Host`/`Origin` allowlists. |
 | `APP_KEY` | Yes | Encryption and session key (`stoke key:generate`). |
+| `APP_LOCALE` / `APP_FALLBACK_LOCALE` | Optional | Default application locale and fallback locale (default `en`) used by `laravel::lang`, `stoke lang:publish <locale>`, and public template `__(...)` / `trans_choice(...)` helpers. |
 | `STOKE_MEDIA_SIGNING_KEY` | Recommended | Dedicated HMAC-SHA256 key for `/img/custom/*` signed image URLs. Falls back to `APP_KEY` if unset; keeping it separate lets you rotate it without invalidating sessions. |
 | `DB_CONNECTION` | Yes | `sqlite` (default single-node) or `pgsql` (multi-node). |
 | `DB_DATABASE` / `DATABASE_URL` | Yes | Path to SQLite file (e.g. `/var/lib/stoke/storage/stoke.sqlite`) or Postgres connection URI. |
@@ -28,7 +29,7 @@ Never commit `.env` or bake secrets into container images. Outside `APP_ENV=loca
 | `STOKE_REVERB_ALLOWED_ORIGINS`, `STOKE_REVERB_UPGRADE_RPM`, `STOKE_REVERB_API_RPM` | Optional | Extra comma-separated RFC 6454 origins for `ReverbHardeningMiddleware` (which ignores bare `*` in `REVERB_APP_ALLOWED_ORIGINS` and checks `Origin` on `/app/{key}`), plus per-IP upgrade (default `60`/min) and `/apps/*` API (default `600`/min) rate limits. |
 | `STOKE_TRUSTED_PROXIES` | Recommended behind Caddy/Nginx/Herd TLS | Fail-closed comma-separated proxy IPs/CIDRs (e.g. `127.0.0.1` or `10.0.0.0/8`) trusted for `X-Forwarded-For` and `X-Forwarded-Proto` across HTTP (`TrustProxies`) and `ReverbHardeningMiddleware`. Unset by default (all `X-Forwarded-*` headers stripped). Required behind a TLS-terminating proxy so `Redirect::back()` keeps `https://` and Control Panel Inertia history encryption enables. |
 | `STOKE_AUTH_REMEMBER_DAYS` | Optional | Override `auth.remember_days` (default `30` days, max `400`). |
-| `STOKE_PRUNE_AUTOSAVES_DAYS`, `STOKE_PRUNE_WEBHOOK_DELIVERIES_DAYS`, `STOKE_PRUNE_AUDIT_LOGS_DAYS` | Optional | Retention windows in days for daily `stoke maintenance:prune` (`30`, `30`, `90` by default; `0` disables pruning for that table). |
+| `STOKE_PRUNE_AUTOSAVES_DAYS`, `STOKE_PRUNE_WEBHOOK_DELIVERIES_DAYS`, `STOKE_PRUNE_AUDIT_LOGS_DAYS`, `STOKE_PRUNE_AI_CONVERSATIONS_DAYS` | Optional | Retention windows in days for daily `stoke maintenance:prune` (`30`, `30`, `90`, `30` by default; `0` disables pruning for that table). |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_DEFAULT_REGION`, `AWS_PREFIX`, `AWS_ENDPOINT`, `AWS_URL`, `AWS_USE_PATH_STYLE_ENDPOINT`, `AWS_CONNECT_TIMEOUT_MS`, `AWS_TIMEOUT_MS` | When `storage.disks.*.driver: s3` | S3/R2/MinIO credentials, prefix, path-style, and timeout fallbacks mapped into `S3Disk` alongside `config/stoke.yaml` (`STOKE_S3_CONNECT_TIMEOUT_MS` and `STOKE_S3_TIMEOUT_MS` also supported). |
 | `STOKE_CACHE_ENABLED` / `STOKE_CACHE_TTL_SECONDS` | Optional | In-memory tag-invalidated static HTML cache (`true`, default TTL `3600` seconds). |
 | `STOKE_MCP_ENABLED` | Optional | Enable or disable the embedded MCP server (`true` / `false`). |
@@ -36,14 +37,19 @@ Never commit `.env` or bake secrets into container images. Outside `APP_ENV=loca
 | `STOKE_MCP_ALLOWED_ORIGINS` | When remote `/mcp` is used | Comma-separated explicit `Origin` allowlist (`https://cms.example.com,https://studio.example.com`). Never use `*`. |
 | `STOKE_MCP_DRAFT_ONLY` | Recommended for public sites | Set `true` so remote MCP agents can only write drafts into the CP AI Approval Inbox (`/cp/ai-inbox`). |
 | `STOKE_MCP_RATE_LIMIT_RPM` | Optional | Default per-token requests-per-minute limit (default `120`). |
-| `SERVER_IDLE_TIMEOUT` | Optional | HTTP keep-alive idle timeout in seconds (`laravel-rust v0.3+` defaults to `75`). Keep reverse-proxy upstream keep-alive shorter (e.g. `60s`) so proxies close pooled connections before Stoke does; active requests, `/mcp` SSE streams, and WebSockets are unaffected. |
+| `STOKE_AI_ENABLED`, `STOKE_AI_PROVIDER`, `STOKE_AI_FALLBACK_PROVIDERS`, `STOKE_AI_MODEL_TIER`, `STOKE_AI_DRAFT_ONLY` | Optional (opt-in) | Built-in AI SDK master switch (disabled / fail-closed by default; zero-config safe at boot), primary/failover provider selection, model tier (`cheapest` / `balanced` / `smartest`), and draft-only policy (`true` by default so AI writes stay in draft / approval inbox; `STOKE_AI_DRAFT_ONLY_POLICY` alias also accepted). |
+| `STOKE_AI_MAX_STEPS`, `STOKE_AI_MAX_TOKENS_PER_REQUEST`, `STOKE_AI_DAILY_TOKEN_BUDGET`, `STOKE_AI_RATE_LIMIT_RPM` | Optional | Built-in AI guardrails: agent step cap (default `8`), per-request token cap (default `4096`), optional shared-cache daily token budget, and per-user requests-per-minute limit (default `30`). |
+| `STOKE_AI_EMBEDDINGS_ENABLED`, `STOKE_AI_EMBEDDINGS_DIMENSIONS`, `STOKE_AI_EMBEDDINGS_CACHE_TTL_DAYS`, `STOKE_AI_EMBEDDINGS_AUTO_INDEX_ON_SAVE`, `STOKE_AI_ALT_TEXT_ENABLED`, `STOKE_AI_IMAGE_GENERATION_ENABLED`, `STOKE_AI_AUDIO_NARRATION_ENABLED`, `STOKE_AI_TRANSCRIPTION_ENABLED`, `STOKE_AI_MAX_ATTACHMENT_BYTES` | Optional | Per-capability toggles and limits for semantic vector embeddings (`1536` dims, `30`-day cache TTL) and multimodal media actions (raster alt text, image generation, audio narration, transcription, max attachment bytes defaulting to `10485760`). |
+| `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `LARAVEL_CLOUD_MODEL_GATEWAY_API_KEY`, `TYPESAFE_API_KEY`, `ELEVENLABS_API_KEY`, `XAI_API_KEY`, `OLLAMA_URL`, `AI_*_PROVIDER` | When `STOKE_AI_ENABLED=true` | Provider API credentials and per-capability provider routing (`AI_PROVIDER`, `AI_EMBEDDINGS_PROVIDER`, `AI_CLASSIFICATION_PROVIDER`, `AI_IMAGES_PROVIDER`, `AI_AUDIO_PROVIDER`, `AI_TRANSCRIPTION_PROVIDER`). AI is opt-in and zero-config safe at boot: missing keys never block startup and are validated lazily per AI call. |
+| `SERVER_IDLE_TIMEOUT` | Optional | HTTP keep-alive idle timeout in seconds (`laravel-rust v0.3+` defaults to `75`). Keep reverse-proxy upstream keep-alive shorter (e.g. `60s`) so proxies close pooled connections before Stoke does; active requests, `/mcp` SSE streams, `/cp/api/ai/*` SSE streams, and WebSockets are unaffected. |
 
-> **Upgrade notes (`laravel-rust v0.1.5` -> `v0.4.0`):**
-> - Run `stoke migrate --force` on deploy to apply `2026_12_20_000011_add_jobs_queue_id_index` (`jobs(queue, id)`) and `2026_12_20_000012_create_webhook_deliveries` (`webhook_deliveries`).
-> - Outgoing webhooks run on the `webhooks` queue (`DeliverWebhookJob` / `DeliverDeployWebhookJob`), while durable workflows run on `default`. Update workers to `stoke queue:work --queue=default,workflows,webhooks` so webhooks drain alongside workflows and any in-flight `v0.2.0` `workflows`-queue jobs finish.
+> **Upgrade notes (`laravel-rust v0.1.5` -> `v0.5.0`):**
+> - Run `stoke migrate --force` on deploy to apply `2026_12_20_000011_add_jobs_queue_id_index` (`jobs(queue, id)`), `2026_12_20_000012_create_webhook_deliveries` (`webhook_deliveries`), and the three `v0.5.0` AI operational migrations: `2026_12_22_000013_create_agent_conversations_tables` (`agent_conversations` and `agent_conversation_messages`), `2026_12_22_000014_create_entry_embeddings` (`entry_embeddings` — uses the optional `pgvector` extension on PostgreSQL when installed, with automatic binary `embedding_blob` cosine similarity fallback on vanilla PostgreSQL and SQLite), and `2026_12_25_000015_create_ai_proposals` (`ai_proposals`).
+> - Outgoing webhooks run on the `webhooks` queue (`DeliverWebhookJob` / `DeliverDeployWebhookJob`), background AI jobs (such as `ReindexEntryEmbeddingJob` and `ReconcileSemanticEmbeddingsJob`) run on the `ai` queue, and durable workflows run on `default`. Update workers to `stoke queue:work --queue=default,workflows,webhooks,ai` so webhooks, AI jobs, and workflows all drain alongside any in-flight `v0.2.0` `workflows`-queue jobs. In `v0.5.0`, `unique_for` deploy-hook absorption returns `Ok(None)` and suppresses phantom `WebhookDispatched` events.
 > - `ReverbHardeningMiddleware` ignores Reverb's `*` default on `REVERB_APP_ALLOWED_ORIGINS` and validates browser upgrade `Origin` against `sites[].url`, `APP_URL`, `STOKE_REVERB_ALLOWED_ORIGINS`, and non-wildcard `REVERB_APP_ALLOWED_ORIGINS`. Make sure Reverb containers/units can read `config/stoke.yaml` and the shared cache store (`storage/stoke.sqlite`, Postgres, or Redis).
-> - Behind Caddy or Nginx, set `STOKE_TRUSTED_PROXIES=127.0.0.1` (or your proxy CIDR) so per-IP rate limits (`cp:login`, Reverb upgrades) and `Redirect::back()` HTTPS checks see the real client IP and scheme.
-> - `laravel-rust v0.4.0` checks an `expires` timestamp on remember-me cookies; pre-`v0.4.0` remember-me cookies require a one-time re-login once the current session expires.
+> - Behind Caddy or Nginx, set `STOKE_TRUSTED_PROXIES=127.0.0.1` (or your proxy CIDR) so per-IP rate limits (`cp:login`, Reverb upgrades — both bucketed by IPv6 `/64` in `v0.5.0`) and `Redirect::back()` HTTPS checks see the real client IP and scheme.
+> - `laravel-rust v0.5.0` enables `laravel::lang` (`APP_LOCALE` / `APP_FALLBACK_LOCALE`, `stoke lang:publish <locale>`, multi-site `__(...)` / `trans_choice(...)`) and compiles the `ai` feature lazily (zero AI keys required at boot).
+> - `laravel-rust v0.4.0+` checks an `expires` timestamp on remember-me cookies; pre-`v0.4.0` remember-me cookies require a one-time re-login once the current session expires.
 > - Unattended production runs of `stoke queue:clear` now prompt for confirmation unless you pass `--force`.
 
 ## 2. Single-binary VPS deployment (`systemd` + reverse proxy)
@@ -53,7 +59,7 @@ Never commit `.env` or bake secrets into container images. Outside `APP_ENV=loca
 [GitHub Releases](https://github.com/reachweb/stoke/releases) ships tarballs (`stoke-<tag>-<target>.tar.gz`) and `SHA256SUMS.txt` for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin`, with the Control Panel (`public/vendor/stoke-cp/` and `resources/views/app.html`) embedded in the binary.
 
 ```bash
-VERSION="v0.2.1"
+VERSION="v0.3.0"
 TARGET="x86_64-unknown-linux-gnu" # or aarch64-unknown-linux-gnu
 
 curl -fsSLO "https://github.com/reachweb/stoke/releases/download/${VERSION}/stoke-${VERSION}-${TARGET}.tar.gz"
@@ -163,10 +169,10 @@ PrivateTmp=true
 WantedBy=multi-user.target
 ```
 
-For scheduled publishing, editorial workflows, or outgoing webhooks, run a worker unit alongside `stoke.service`:
+For scheduled publishing, editorial workflows, outgoing webhooks, or background AI indexing, run a worker unit alongside `stoke.service`:
 
 ```ini
-ExecStart=/srv/stoke/bin/stoke queue:work --queue=default,workflows,webhooks
+ExecStart=/srv/stoke/bin/stoke queue:work --queue=default,workflows,webhooks,ai
 ```
 
 To run the daily `maintenance:prune` schedule (pruning expired `draft_autosaves`, old `webhook_deliveries`, and aged `audit_logs` per `STOKE_PRUNE_*_DAYS`), either run `stoke schedule:work` as a sidecar unit or invoke `stoke schedule:run` every minute via cron or a systemd timer:
@@ -236,6 +242,19 @@ server {
         proxy_http_version 1.1;
         proxy_buffering off;
         proxy_cache off;
+        proxy_read_timeout 300s;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+
+    # Control Panel AI SSE streaming endpoints (disable response buffering for token streams)
+    location ^~ /cp/api/ai/ {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_http_version 1.1;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 300s;
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -266,17 +285,17 @@ sqlite3 /srv/stoke/storage/stoke.sqlite ".backup '/var/backups/stoke/stoke-$(dat
 
 Tagged releases publish `linux/amd64` and `linux/arm64` images to `ghcr.io/reachweb/stoke` from [`Dockerfile`](../Dockerfile), with Control Panel assets in `/app/public/vendor/stoke-cp` and embedded in `/usr/local/bin/stoke`:
 
-- **Slim runtime (`runtime`):** `ghcr.io/reachweb/stoke:0.2.1`, `ghcr.io/reachweb/stoke:0.2`, `ghcr.io/reachweb/stoke:latest`
-- **Distroless runtime (`runtime-distroless`):** `ghcr.io/reachweb/stoke:0.2.1-distroless`, `ghcr.io/reachweb/stoke:0.2-distroless`, `ghcr.io/reachweb/stoke:distroless`
+- **Slim runtime (`runtime`):** `ghcr.io/reachweb/stoke:0.3.0`, `ghcr.io/reachweb/stoke:0.3`, `ghcr.io/reachweb/stoke:latest`
+- **Distroless runtime (`runtime-distroless`):** `ghcr.io/reachweb/stoke:0.3.0-distroless`, `ghcr.io/reachweb/stoke:0.3-distroless`, `ghcr.io/reachweb/stoke:distroless`
 
 ```bash
-# Pull the slim runtime (or :0.2.1-distroless for distroless)
-docker pull ghcr.io/reachweb/stoke:0.2.1
+# Pull the slim runtime (or :0.3.0-distroless for distroless)
+docker pull ghcr.io/reachweb/stoke:0.3.0
 
 # Run migrations and start Stoke against your site directory
 docker run --rm --env-file .env \
   -v "$(pwd)/storage:/app/storage" \
-  ghcr.io/reachweb/stoke:0.2.1 migrate --force
+  ghcr.io/reachweb/stoke:0.3.0 migrate --force
 
 docker run -d --name stoke --restart unless-stopped --env-file .env \
   -p 8000:8000 \
@@ -288,10 +307,10 @@ docker run -d --name stoke --restart unless-stopped --env-file .env \
   -v "$(pwd)/templates:/app/templates" \
   -v "$(pwd)/public/build:/app/public/build:ro" \
   -v "$(pwd)/storage:/app/storage" \
-  ghcr.io/reachweb/stoke:0.2.1
+  ghcr.io/reachweb/stoke:0.3.0
 ```
 
-To use the GHCR image with `docker-compose.yml` instead of building locally, point `image:` (or `docker-compose.override.yml`) at `ghcr.io/reachweb/stoke:0.2.1` and run `docker compose up -d`.
+To use the GHCR image with `docker-compose.yml` instead of building locally, point `image:` (or `docker-compose.override.yml`) at `ghcr.io/reachweb/stoke:0.3.0` and run `docker compose up -d`.
 
 ### Image targets (`Dockerfile`)
 
@@ -384,5 +403,5 @@ What `stoke build --static` does:
 
 Point `config/webhooks.yaml` (`entry.published`, `entry.updated`, `entry.deleted`) from a private CP instance at your CI deploy hook (Cloudflare Pages Deploy Hook, Netlify Build Hook, or GitHub Actions `repository_dispatch`) so publishes run `stoke validate --strict && stoke build --static --clean --out dist --base-url https://example.com`.
 
-- Run a queue worker polling `default`, `workflows`, and `webhooks` (`stoke queue:work --queue=default,workflows,webhooks` or `docker compose --profile worker up -d`) so `DeliverWebhookJob` and `DeliverDeployWebhookJob` drain and log delivery history to `webhook_deliveries`.
+- Run a queue worker polling `default`, `workflows`, `webhooks`, and `ai` (`stoke queue:work --queue=default,workflows,webhooks,ai` or `docker compose --profile worker up -d`) so `DeliverWebhookJob`, `DeliverDeployWebhookJob`, and background AI jobs drain and log delivery history to `webhook_deliveries`.
 - Set `coalesce_seconds` (e.g. `30`–`300`) on deploy hooks in `config/webhooks.yaml` to batch rapid multi-entry editorial or MCP edits into one deploy trigger, scheduling a follow-up rebuild if another edit arrives mid-delivery.

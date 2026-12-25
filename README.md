@@ -6,7 +6,7 @@
 
 **Content as code. Editing as craft.** · [stoke.rs](https://stoke.rs)
 
-The flat-file CMS that agents and editors both understand. Ships as a single Rust binary built on [`laravel-rust`](https://github.com/laravel/rust-framework) (`v0.4.0`, public beta).
+The flat-file CMS that agents and editors both understand. Ships as a single Rust binary built on [`laravel-rust`](https://github.com/laravel/rust-framework) (`v0.5.0`, public beta).
 
 ## Why Stoke
 
@@ -15,7 +15,7 @@ Developers, editors, and coding agents share one content system backed by plain 
 - **Plain Markdown and YAML in Git:** Entries, Blueprints, Fieldsets, Blocks, Taxonomies, Globals, Navigations, and `.meta/*.yaml` sidecars write in fixed `IndexMap` key order via atomic temp-file/`fsync`/`rename`. Unchanged round-trips leave a zero-byte Git diff.
 - **Server-rendered public sites:** MiniJinja templates render with a 7-layer Data Cascade, on-the-fly WebP/AVIF/JPEG image resizing (`fast_image_resize`), and built-in SEO (`seo_head()`, JSON-LD `@graph`, `hreflang`, `/sitemap.xml`, `/robots.txt`, `/rss/*.xml`). `stoke init` scaffolds Vite+ (`vp`) and Tailwind CSS v4 with a pre-compiled starter bundle, or static CSS with `--frontend none`. React and Inertia load only under `/cp/*` from `/vendor/stoke-cp/`.
 - **Control Panel (`/cp`):** Built with React 19, TypeScript, Tailwind CSS v4, `shadcn/ui`, TipTap v3, and Inertia v3. Editors get the Aesop rich-text and block editor, drag-and-drop Replicator and nav trees (`@dnd-kit`), focal-point cropping, and split-screen `Idiomorph` Live Preview with click-to-edit overlays over Reverb. Teams get presence, ETag conflict handling, editorial approvals, scheduled publishing, Git diffs/commits, and an AI / MCP Approval Inbox.
-- **Built-in MCP server:** YAML Blueprints compile to JSON Schema Draft 2020-12 at runtime. The binary embeds an `rmcp` server (22 tools, 6 `stoke://` resources) over local `stdio` (`stoke mcp`) or Streamable HTTP (`/mcp`) with scoped Personal Access Tokens, draft-only approval policies, and structured self-healing errors.
+- **Built-in MCP server:** YAML Blueprints compile to JSON Schema Draft 2020-12 at runtime. The binary embeds an `rmcp` server (24 tools, 6 `stoke://` resources) over local `stdio` (`stoke mcp`) or Streamable HTTP (`/mcp`) with scoped Personal Access Tokens, draft-only approval policies, and structured self-healing errors.
 - **Static export:** `stoke build --static` renders published routes, writes `/sitemap.xml`, `/robots.txt`, `/rss/*.xml`, and resized `/img/*` images, copies `public/` assets, and checks for broken links before deploying to Cloudflare Pages, Netlify, or S3.
 
 ## 5-Minute Quickstart
@@ -25,7 +25,7 @@ Developers, editors, and coding agents share one content system backed by plain 
 GitHub Releases ships prebuilt `stoke` binaries (with the Control Panel embedded) for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin`, along with multi-arch GHCR container images (`ghcr.io/reachweb/stoke`).
 
 ```bash
-VERSION="v0.2.1"
+VERSION="v0.3.0"
 TARGET="aarch64-apple-darwin" # or x86_64-unknown-linux-gnu / aarch64-unknown-linux-gnu
 
 # 1. Download, verify SHA-256 checksum, and install the binary
@@ -87,7 +87,7 @@ See [`docs/QUICKSTART.md`](docs/QUICKSTART.md) for the full walkthrough, includi
 - `crates/stoke-core/`: Flat-file engine (no web runtime dependency): `SafePath`, atomic writer, YAML 1.2 (`serde-saphyr`), Blueprints/Fieldsets/Blocks, validator, Draft 2020-12 JSON Schema compiler, `ContentStore` (`ArcSwap`), `notify` watcher, `EntryQuery`, `Augmenter`, SQLite FTS5 search, and `stoke init`.
 - `crates/stoke-templates/`: Public rendering: multi-site `SiteRouter`, 7-layer `DataCascade`, MiniJinja `TemplateEngine` (`LazyEntry`), filters and functions, SEO/sitemap/RSS, `ProjectValidator`, `html5ever` `LinkChecker`, and `StaticExporter`.
 - `crates/stoke-media/`: `MediaDisk`, `.meta/*.yaml` sidecars, allowlist SVG sanitizer, HMAC URL signer, and `fast_image_resize` WebP/AVIF/JPEG/PNG pipeline with decompression-bomb guards.
-- `crates/stoke-mcp/`: Embedded `rmcp` MCP server (`stdio` and Streamable HTTP), 22 annotated tools, 6 `stoke://` resources, scope/policy checks, and `McpToolError` envelopes.
+- `crates/stoke-mcp/`: Embedded `rmcp` MCP server (`stdio` and Streamable HTTP), 24 annotated tools, 6 `stoke://` resources, scope/policy checks, and `McpToolError` envelopes.
 - `crates/stoke-git/`: `gix` (Gitoxide) status/diff/log reads paired with allowlisted non-interactive `git` commits.
 - `resources/`: React 19, TypeScript, Tailwind CSS v4, and `shadcn/ui` Control Panel SPA.
 
@@ -114,11 +114,11 @@ Measured on an Apple M4 Pro (12 cores, 24 GiB RAM, `rustc 1.100.1`, release buil
 | [`docs/FRONTEND.md`](docs/FRONTEND.md) | Public site frontend pipeline: Vite+ (`vp`), Tailwind CSS v4, `--frontend none`, `stoke dev`, `vite()`/`asset()`, and `/vendor/stoke-cp/` isolation |
 | [`docs/LIVE_PREVIEW.md`](docs/LIVE_PREVIEW.md) | Split-Screen Live Preview (`Idiomorph` + Reverb), `stoke_field()`/`stoke_block()`, automatic `render_blocks()` markers, block quick actions, and the `Details` sheet |
 | [`docs/BLUEPRINT_REFERENCE.md`](docs/BLUEPRINT_REFERENCE.md) | Collections, Taxonomies, Globals, Navigations, Trees, Fieldsets, Blocks, 18 fieldtypes, `show_when`/`hide_when`, validation, JSON Schema 2020-12, and MiniJinja templates |
-| [`docs/MCP_GUIDE.md`](docs/MCP_GUIDE.md) | Local `stdio` (`stoke mcp`), Streamable HTTP (`/mcp`), PAT scopes, `draft_only_policy` and AI Inbox, all 22 tools and 6 `stoke://` resources, client configs, and the Zero-to-Site benchmark |
+| [`docs/MCP_GUIDE.md`](docs/MCP_GUIDE.md) | Local `stdio` (`stoke mcp`), Streamable HTTP (`/mcp`), PAT scopes, `draft_only_policy` and AI Inbox, all 24 tools and 6 `stoke://` resources, client configs, and the Zero-to-Site benchmark |
 | [`docs/DESIGN_SYSTEM.md`](docs/DESIGN_SYSTEM.md) | Control Panel Ink & Coral CSS tokens, white-label accent overrides, status colors, `shadcn/ui` primitives, shortcuts, and custom fieldtypes |
 | [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) | Single-binary VPS (`systemd` + Caddy/Nginx + Reverb + SQLite WAL backups), Docker & Compose, Laravel Cloud, and static export |
 | [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) | Reproducible Criterion benchmarks (`benches/content_engine.rs`) and live HTTP load script (`scripts/bench_http.sh`) |
-| [`docs/LARAVEL_RUST_COMPAT.md`](docs/LARAVEL_RUST_COMPAT.md) | Verified `laravel-rust v0.4.0` contracts and `src/compat/` adapters |
+| [`docs/LARAVEL_RUST_COMPAT.md`](docs/LARAVEL_RUST_COMPAT.md) | Verified `laravel-rust v0.5.0` contracts and `src/compat/` adapters |
 | [`CHANGELOG.md`](CHANGELOG.md) | Release notes and unreleased changes |
 
 ## Development & verification

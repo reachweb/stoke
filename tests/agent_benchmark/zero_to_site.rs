@@ -602,7 +602,7 @@ async fn zero_to_site_ai_agent_benchmark_passes_all_r6_1_gates_under_10_seconds(
     let tools = tools_resp["result"]["tools"]
         .as_array()
         .expect("tools/list array");
-    assert_eq!(tools.len(), 22, "Stoke MCP must expose all 22 canonical tools");
+    assert_eq!(tools.len(), 24, "Stoke MCP must expose all 24 canonical tools");
     for tool in tools {
         let ann = &tool["annotations"];
         assert!(

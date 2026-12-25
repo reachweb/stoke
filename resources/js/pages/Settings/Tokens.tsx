@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { Head, Link, router, usePage } from '@inertiajs/react';
+import { Head, router, usePage } from '@inertiajs/react';
 import {
     AlertCircle,
     AlertTriangle,
@@ -8,22 +8,21 @@ import {
     Check,
     Copy,
     Globe2,
-    Image as ImageIcon,
     Info,
     KeyRound,
     Loader2,
     Lock,
     MoreHorizontal,
-    Palette,
     Plus,
     ShieldCheck,
     Terminal,
     Trash2,
-    Users,
-    Webhook,
-    Wrench,
 } from 'lucide-react';
 import { toast } from 'sonner';
+import {
+    SettingsDesktopNavRail,
+    SettingsMobileNavBar,
+} from '@/components/settings/SettingsNavRail';
 import {
     AlertDialog,
     AlertDialogCancel,
@@ -54,6 +53,7 @@ import { Kbd } from '@/components/ui/kbd';
 import { Label } from '@/components/ui/label';
 import { Switch } from '@/components/ui/switch';
 import { StudioLayout } from '@/layouts/StudioLayout';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import { buildJsonHeaders, cpFetch } from '@/lib/csrf';
 import { normalizeValidationErrors } from '@/lib/precognition';
 import { cn } from '@/lib/utils';
@@ -122,36 +122,6 @@ const SCOPE_OPTIONS: ReadonlyArray<{
     },
 ];
 
-const SETTINGS_NAV_GROUPS: ReadonlyArray<{
-    label: string;
-    items: ReadonlyArray<{
-        key: string;
-        label: string;
-        icon: React.ComponentType<{ className?: string; strokeWidth?: number }>;
-    }>;
-}> = [
-    {
-        label: 'Studio',
-        items: [
-            { key: 'general', label: 'General', icon: Palette },
-            { key: 'sites', label: 'Sites', icon: Globe2 },
-            { key: 'users', label: 'Users & roles', icon: Users },
-            { key: 'presets', label: 'Image presets', icon: ImageIcon },
-        ],
-    },
-    {
-        label: 'Developers',
-        items: [
-            { key: 'mcp', label: 'MCP tokens', icon: KeyRound },
-            { key: 'webhooks', label: 'Webhooks', icon: Webhook },
-        ],
-    },
-    {
-        label: 'System',
-        items: [{ key: 'maintenance', label: 'Maintenance', icon: Wrench }],
-    },
-];
-
 function computeFutureDateLabel(preset: ExpiryPreset, customDate: string): string {
     if (preset === 'never') return 'No expiration';
     if (preset === 'custom') {
@@ -173,33 +143,6 @@ function computeFutureDateLabel(preset: ExpiryPreset, customDate: string): strin
         year: 'numeric',
         timeZone: 'UTC',
     })}`;
-}
-
-async function copyTextToClipboard(text: string): Promise<boolean> {
-    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-        try {
-            await navigator.clipboard.writeText(text);
-            return true;
-        } catch {
-            // Fall through to legacy textarea copy.
-        }
-    }
-    if (typeof document !== 'undefined') {
-        const area = document.createElement('textarea');
-        area.value = text;
-        area.style.position = 'fixed';
-        area.style.opacity = '0';
-        document.body.appendChild(area);
-        area.select();
-        try {
-            const ok = document.execCommand('copy');
-            document.body.removeChild(area);
-            return ok;
-        } catch {
-            document.body.removeChild(area);
-        }
-    }
-    return false;
 }
 
 /**
@@ -442,75 +385,22 @@ export default function SettingsTokensPage() {
                 ]}
             >
                 <div className="flex h-[calc(100vh-52px)] w-full overflow-hidden">
-                    {/* Shared Grouped Secondary Left Rail (matches `Settings/Index.tsx` & `frame:g9a0kmamko`) */}
-                    <aside className="hidden w-[228px] shrink-0 flex-col gap-5 overflow-y-auto border-r border-border bg-canvas/50 p-4 md:flex">
-                        {SETTINGS_NAV_GROUPS.map((group) => (
-                            <div key={group.label} className="space-y-1">
-                                <div className="px-2.5 text-[10.5px] font-semibold uppercase tracking-[0.06em] text-ink-muted">
-                                    {group.label}
-                                </div>
-                                <div className="space-y-0.5">
-                                    {group.items.map((item) => {
-                                        const Icon = item.icon;
-                                        const active = item.key === 'mcp';
-                                        const href = active
-                                            ? '#'
-                                            : `${settingsUrl}?tab=${item.key}`;
-                                        return active ? (
-                                            <span
-                                                key={item.key}
-                                                aria-current="page"
-                                                className="flex w-full items-center gap-2.5 rounded-sm bg-subtle px-2.5 py-1.5 text-left text-[13px] font-medium text-ink"
-                                            >
-                                                <Icon
-                                                    className="h-3.5 w-3.5 shrink-0 text-signal-strong"
-                                                    strokeWidth={1.75}
-                                                />
-                                                <span className="truncate">{item.label}</span>
-                                            </span>
-                                        ) : (
-                                            <Link
-                                                key={item.key}
-                                                href={href}
-                                                className="flex w-full items-center gap-2.5 rounded-sm px-2.5 py-1.5 text-left text-[13px] text-ink-secondary transition-colors hover:bg-subtle hover:text-ink"
-                                            >
-                                                <Icon
-                                                    className="h-3.5 w-3.5 shrink-0 text-ink-muted"
-                                                    strokeWidth={1.75}
-                                                />
-                                                <span className="truncate">{item.label}</span>
-                                            </Link>
-                                        );
-                                    })}
-                                </div>
-                            </div>
-                        ))}
-                    </aside>
+                    <SettingsDesktopNavRail
+                        activeKey="mcp"
+                        settingsUrl={settingsUrl}
+                        aiSettingsUrl={`${settingsUrl}/ai`}
+                        tokensUrl={`${settingsUrl}/tokens`}
+                    />
 
                     {/* Main Tokens Workspace */}
                     <div className="flex-1 min-w-0 overflow-y-auto bg-canvas">
                         <div className="mx-auto max-w-[920px] space-y-6 px-6 py-7">
-                            {/* Mobile Settings Back Link */}
-                            <div className="flex flex-wrap gap-1.5 md:hidden">
-                                {SETTINGS_NAV_GROUPS.flatMap((g) => g.items).map((item) =>
-                                    item.key === 'mcp' ? (
-                                        <span
-                                            key={item.key}
-                                            className="rounded-sm border border-border-accent-soft bg-accent-soft px-2.5 py-1 text-[12px] font-medium text-ink"
-                                        >
-                                            {item.label}
-                                        </span>
-                                    ) : (
-                                        <Link
-                                            key={item.key}
-                                            href={`${settingsUrl}?tab=${item.key}`}
-                                            className="rounded-sm border border-border bg-surface px-2.5 py-1 text-[12px] font-medium text-ink-secondary"
-                                        >
-                                            {item.label}
-                                        </Link>
-                                    ),
-                                )}
-                            </div>
+                            <SettingsMobileNavBar
+                                activeKey="mcp"
+                                settingsUrl={settingsUrl}
+                                aiSettingsUrl={`${settingsUrl}/ai`}
+                                tokensUrl={`${settingsUrl}/tokens`}
+                            />
 
                             {/* Page Header (`frame:g9a0kmamko`) */}
                             <header className="flex flex-wrap items-start justify-between gap-4">

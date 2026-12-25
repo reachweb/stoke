@@ -15,7 +15,9 @@ import {
     Diff,
     Globe2,
     Languages,
+    Loader2,
     Plus,
+    Sparkles,
     X,
 } from 'lucide-react';
 import { FieldTypeIcon } from '@/components/fields/FieldTypeIcon';
@@ -43,15 +45,23 @@ export interface LocalizationPanelProps {
     localizingSite?: string | null;
     onLocalizeSite: (targetSite: string) => void | Promise<void>;
     onOpenReviewChanges?: () => void;
+    /** Enables the AI "Draft missing locales" trigger (`frame:gwlp7turlq`, `frame:y09kmyp1b6`). */
+    aiTranslateEnabled?: boolean;
+    draftOnlyPolicy?: boolean;
+    draftingMissingLocales?: boolean;
+    onDraftMissingLocales?: () => void | Promise<void>;
     className?: string;
 }
 
 /**
- * Multi-Site Localizations card rendered in the Entry Meta Inspector (`frame:1wo4w6opw7`):
+ * Multi-Site Localizations card rendered in the Entry Meta Inspector (`frame:1wo4w6opw7`,
+ * `frame:gwlp7turlq`, `frame:y09kmyp1b6`):
  * - Displays `Translated`, `Published`, `Missing` (with `+ Localize`), and `Outdated vs. Origin`
  *   status indicators per configured site.
  * - Shows an inset amber warning card with `"Review changes"` when origin `localizable: true`
  *   fields have changed since the translator's last review.
+ * - Shows a quiet full-width AI `"Draft missing locales (N)"` action when built-in AI translation
+ *   is enabled and at least one locale is missing.
  */
 export function LocalizationPanel({
     locales,
@@ -60,6 +70,10 @@ export function LocalizationPanel({
     localizingSite = null,
     onLocalizeSite,
     onOpenReviewChanges,
+    aiTranslateEnabled = false,
+    draftOnlyPolicy = true,
+    draftingMissingLocales = false,
+    onDraftMissingLocales,
     className,
 }: LocalizationPanelProps) {
     if (locales.length === 0) {
@@ -67,6 +81,7 @@ export function LocalizationPanel({
     }
 
     const localizedCount = locales.filter((loc) => Boolean(loc.entryId)).length;
+    const missingCount = locales.length - localizedCount;
     const outdatedFields = localization?.outdatedFields ?? [];
     const hasOutdated = Boolean(localization?.isLocalized && outdatedFields.length > 0);
     const originCode = localization?.originCode ?? 'EN';
@@ -75,7 +90,10 @@ export function LocalizationPanel({
     return (
         <div
             data-testid="localization-panel"
-            className={cn('space-y-3', className)}
+            className={cn(
+                'space-y-3 rounded-md border border-border bg-surface p-3',
+                className,
+            )}
         >
             {/* Section Header (`frame:1wo4w6opw7`: Globe + Localizations + `2 / 3 sites`) */}
             <div className="flex items-center justify-between gap-2">
@@ -137,7 +155,7 @@ export function LocalizationPanel({
                                         {canLocalize && (
                                             <button
                                                 type="button"
-                                                disabled={Boolean(localizingSite)}
+                                                disabled={Boolean(localizingSite) || draftingMissingLocales}
                                                 data-testid={`localize-btn-${loc.site}`}
                                                 onClick={() => void onLocalizeSite(loc.site)}
                                                 className="inline-flex h-6 items-center gap-1 rounded-sm border border-border-strong bg-surface px-2 text-[11px] font-medium text-ink transition-colors hover:bg-subtle disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
@@ -277,6 +295,40 @@ export function LocalizationPanel({
                     )}
                 </div>
             )}
+
+            {/* AI Draft Missing Locales Trigger (`frame:gwlp7turlq`, `frame:y09kmyp1b6`) */}
+            {aiTranslateEnabled &&
+                canLocalize &&
+                missingCount > 0 &&
+                onDraftMissingLocales && (
+                    <div className="space-y-1.5 border-t border-border pt-2.5">
+                        <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            disabled={draftingMissingLocales || Boolean(localizingSite)}
+                            data-testid="ai-draft-missing-locales-btn"
+                            onClick={() => void onDraftMissingLocales()}
+                            className="h-8 w-full justify-center gap-1.5 text-[12.5px] font-medium"
+                        >
+                            {draftingMissingLocales ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin text-ai" aria-hidden="true" />
+                            ) : (
+                                <Sparkles className="h-3.5 w-3.5 text-ai" strokeWidth={1.75} aria-hidden="true" />
+                            )}
+                            <span>
+                                {draftingMissingLocales
+                                    ? 'Drafting locales…'
+                                    : `Draft missing locales (${missingCount})`}
+                            </span>
+                        </Button>
+                        <p className="text-center text-[11px] text-ink-muted">
+                            {draftOnlyPolicy
+                                ? 'Creates in-review drafts in AI / MCP Inbox'
+                                : 'Creates draft localizations in AI / MCP Inbox'}
+                        </p>
+                    </div>
+                )}
         </div>
     );
 }

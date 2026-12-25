@@ -1,9 +1,10 @@
-//! Authenticated Control Panel Global Search Endpoint (`GET /cp/api/search?q=...`, `T4.4`).
+//! Authenticated Control Panel Global Search Endpoint (`GET /cp/api/search?q=...`, `T4.4`, `R8.1` Wave 4).
 //!
 //! Powered by `SqliteFts5Search` (BM25 + Porter stemmer + prefix queries, <15ms warm latency)
-//! combined with in-memory `ContentGraph` collection/blueprint matching, `MediaService` asset
-//! matching, and contextual quick actions — strictly scoped to authenticated CP users and
-//! respecting RBAC permissions.
+//! with optional `mode=hybrid` (Reciprocal Rank Fusion over FTS5 + semantic vector embeddings,
+//! gracefully falling back to FTS5 when semantic search is disabled), combined with in-memory
+//! `ContentGraph` collection/blueprint matching, `MediaService` asset matching, and contextual
+//! quick actions — strictly scoped to authenticated CP users and respecting RBAC permissions.
 
 use std::time::Instant;
 
@@ -14,11 +15,15 @@ use laravel::http::{IntoResponse, Json, Request, Response};
 use laravel::session::Session;
 use serde::Serialize;
 use stoke_core::schema::{EntryStatus, FieldValue};
-use stoke_core::search::{MAX_SEARCH_QUERY_CHARS, SearchIndex};
+use stoke_core::search::{
+    MAX_SEARCH_QUERY_CHARS, SearchError, SearchHit, SearchIndex, SemanticHit, hybrid_rrf_merge,
+};
 use stoke_media::preset_url;
 
+use crate::compat::ai::check_ai_user_rate_limit;
 use crate::http::handlers::cp::shared::ACTIVE_SITE_SESSION_KEY;
 use crate::models::{Role, User};
+use crate::services::semantic_search::DEFAULT_SEMANTIC_MIN_SIMILARITY;
 use crate::state::AppState;
 
 const MAX_ENTRY_HITS: usize = 8;
@@ -93,6 +98,7 @@ pub struct SearchActionHit {
 #[serde(rename_all = "camelCase")]
 pub struct CpSearchResponse {
     pub query: String,
+    pub mode: String,
     pub took_ms: f64,
     pub entries: Vec<SearchEntryHit>,
     pub collections: Vec<SearchCollectionHit>,
@@ -139,15 +145,44 @@ fn is_previewable_image(mime: Option<&str>, filename: &str) -> bool {
         || lower.ends_with(".gif")
 }
 
-fn extract_query_param(request: &Request) -> String {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CpSearchMode {
+    Keyword,
+    Semantic,
+    Hybrid,
+}
+
+fn extract_search_params(request: &Request) -> (String, CpSearchMode, f64) {
     let raw = request.uri().query().unwrap_or("");
+    let mut query = String::new();
+    let mut mode = CpSearchMode::Keyword;
+    let mut min_similarity = DEFAULT_SEMANTIC_MIN_SIMILARITY;
+
     for (k, v) in url::form_urlencoded::parse(raw.as_bytes()) {
-        if k == "q" {
-            let trimmed = v.trim();
-            return trimmed.chars().take(MAX_SEARCH_QUERY_CHARS).collect();
+        match k.as_ref() {
+            "q" => {
+                let trimmed = v.trim();
+                query = trimmed.chars().take(MAX_SEARCH_QUERY_CHARS).collect();
+            }
+            "mode" => {
+                mode = match v.trim().to_ascii_lowercase().as_str() {
+                    "hybrid" => CpSearchMode::Hybrid,
+                    "semantic" => CpSearchMode::Semantic,
+                    _ => CpSearchMode::Keyword,
+                };
+            }
+            "min_similarity" => {
+                if let Ok(parsed) = v.trim().parse::<f64>()
+                    && parsed.is_finite()
+                {
+                    min_similarity = parsed.clamp(-1.0, 1.0);
+                }
+            }
+            _ => {}
         }
     }
-    String::new()
+
+    (query, mode, min_similarity)
 }
 
 fn user_has_permission(
@@ -177,7 +212,156 @@ fn can_create_collection(user: &User, roles: &[Role], collection: &str) -> bool 
         || user_has_permission(user, roles, "entries.edit", Some(collection))
 }
 
-/// `GET /cp/api/search?q=...` — authenticated grouped instant search backed by `SqliteFts5Search`.
+#[allow(clippy::too_many_arguments)]
+async fn execute_cp_entry_search(
+    state: &AppState,
+    graph: &stoke_core::store::ContentGraph,
+    user: &User,
+    user_roles: &[Role],
+    active_site: &str,
+    query: &str,
+    requested_mode: CpSearchMode,
+    min_similarity: f64,
+) -> laravel::Result<(&'static str, Vec<SearchHit>)> {
+    let allowed_collections: Option<Vec<&str>> = if user.is_super_admin {
+        None
+    } else {
+        let mut allowed: Vec<&str> = graph
+            .collections
+            .keys()
+            .map(String::as_str)
+            .filter(|col| can_view_collection(user, user_roles, col))
+            .collect();
+        allowed.sort_unstable();
+        if allowed.is_empty() {
+            return Ok(("keyword", Vec::new()));
+        }
+        Some(allowed)
+    };
+
+    let fetch_limit = if user.is_super_admin {
+        MAX_ENTRY_HITS * 2
+    } else {
+        (MAX_ENTRY_HITS * 8).min(200)
+    };
+
+    let run_fts = || async {
+        let fts = state
+            .search_index()
+            .await
+            .map_err(|err| std::io::Error::other(format!("search index unavailable: {err}")))?;
+        let raw_hits = fts
+            .search_scoped(
+                query,
+                allowed_collections.as_deref(),
+                Some(active_site),
+                fetch_limit,
+            )
+            .await
+            .map_err(|err| std::io::Error::other(format!("FTS5 search query failed: {err}")))?;
+        let authorized: Vec<SearchHit> = raw_hits
+            .into_iter()
+            .filter(|hit| {
+                graph.entries_by_id.get(&hit.entry_id).is_some_and(|entry| {
+                    entry.site == active_site
+                        && can_view_collection(user, user_roles, &entry.collection)
+                })
+            })
+            .collect();
+        Ok::<_, laravel::Error>(authorized)
+    };
+
+    let run_semantic = || async {
+        let semantic = state.semantic_search();
+        if !semantic.is_enabled() {
+            return None;
+        }
+        let live_rpm = graph.config.ai.rate_limit_rpm;
+        if let Err(err) = check_ai_user_rate_limit(user.id, "search", live_rpm).await {
+            tracing::debug!(
+                target: "stoke::search::cp",
+                user_id = user.id,
+                error = %err,
+                "CP semantic search rate-limited or unavailable; falling back to FTS5"
+            );
+            return None;
+        }
+        let sites = [active_site];
+        match semantic
+            .search_similar_scoped(
+                query,
+                allowed_collections.as_deref(),
+                Some(&sites),
+                false,
+                min_similarity,
+                fetch_limit,
+            )
+            .await
+        {
+            Ok(raw_sem) => Some(
+                raw_sem
+                    .into_iter()
+                    .filter(|hit| {
+                        graph.entries_by_id.get(&hit.entry_id).is_some_and(|entry| {
+                            entry.site == active_site
+                                && can_view_collection(user, user_roles, &entry.collection)
+                        })
+                    })
+                    .collect::<Vec<SemanticHit>>(),
+            ),
+            Err(SearchError::NotConfigured(_)) => None,
+            Err(err) => {
+                tracing::warn!(
+                    target: "stoke::search::cp",
+                    error = %err,
+                    "semantic search failed during CP query; falling back to FTS5"
+                );
+                None
+            }
+        }
+    };
+
+    match requested_mode {
+        CpSearchMode::Keyword => {
+            let hits = run_fts().await?.into_iter().take(MAX_ENTRY_HITS).collect();
+            Ok(("keyword", hits))
+        }
+        CpSearchMode::Hybrid => {
+            let authorized_fts = run_fts().await?;
+            if let Some(authorized_sem) = run_semantic().await {
+                let merged = hybrid_rrf_merge(&authorized_fts, &authorized_sem, MAX_ENTRY_HITS);
+                Ok(("hybrid", merged))
+            } else {
+                let hits = authorized_fts.into_iter().take(MAX_ENTRY_HITS).collect();
+                Ok(("keyword", hits))
+            }
+        }
+        CpSearchMode::Semantic => {
+            if let Some(authorized_sem) = run_semantic().await {
+                let hits = authorized_sem
+                    .into_iter()
+                    .take(MAX_ENTRY_HITS)
+                    .map(|hit| SearchHit {
+                        entry_id: hit.entry_id,
+                        collection: hit.collection,
+                        site: hit.site,
+                        title: hit.title,
+                        slug: hit.slug,
+                        snippet: hit.snippet,
+                        score: hit.score,
+                    })
+                    .collect();
+                Ok(("semantic", hits))
+            } else {
+                let hits = run_fts().await?.into_iter().take(MAX_ENTRY_HITS).collect();
+                Ok(("keyword", hits))
+            }
+        }
+    }
+}
+
+/// `GET /cp/api/search?q=...&mode=keyword|hybrid|semantic` — authenticated grouped instant
+/// search backed by `SqliteFts5Search` with optional hybrid/semantic vector search.
 pub async fn search(
     Authenticated(user): Authenticated<User>,
     state: Inject<AppState>,
@@ -185,14 +369,15 @@ pub async fn search(
     request: Request,
 ) -> laravel::Result<Response> {
     let started = Instant::now();
-    let query = extract_query_param(&request);
+    let (query, requested_mode, min_similarity) = extract_search_params(&request);
     let query_lower = query.to_ascii_lowercase();
-    let cp_prefix = state.config.brand.cp_prefix.trim_end_matches('/');
+    let graph = state.content_store.load();
+    let cp_prefix = graph.config.brand.cp_prefix.trim_end_matches('/');
     let active_site = session
         .get::<String>(ACTIVE_SITE_SESSION_KEY)
-        .filter(|handle| state.config.sites.iter().any(|s| s.handle == *handle))
+        .filter(|handle| graph.config.sites.iter().any(|s| s.handle == *handle))
         .unwrap_or_else(|| {
-            state
+            graph
                 .config
                 .default_site()
                 .map_or_else(|| "default".to_owned(), |s| s.handle.clone())
@@ -207,26 +392,24 @@ pub async fn search(
         user.roles().get().await.unwrap_or_default()
     };
 
-    let graph = state.content_store.load();
-
-    // 1. Entries via SQLite FTS5 BM25 + Porter stemmer + prefix matching (collection-RBAC scoped).
+    // 1. Entries via SQLite FTS5 BM25 + optional semantic/hybrid RRF (strictly collection-RBAC scoped).
     let mut entries = Vec::new();
+    let mut effective_mode = "keyword";
     if !query.is_empty() {
-        let fts = state
-            .search_index()
-            .await
-            .map_err(|err| std::io::Error::other(format!("search index unavailable: {err}")))?;
-        let fetch_limit = if user.is_super_admin {
-            MAX_ENTRY_HITS
-        } else {
-            MAX_ENTRY_HITS * 4
-        };
-        let hits = fts
-            .search(&query, None, Some(&active_site), fetch_limit)
-            .await
-            .map_err(|err| std::io::Error::other(format!("FTS5 search query failed: {err}")))?;
+        let (mode_used, ranked_hits) = execute_cp_entry_search(
+            &state,
+            &graph,
+            &user,
+            &user_roles,
+            &active_site,
+            &query,
+            requested_mode,
+            min_similarity,
+        )
+        .await?;
+        effective_mode = mode_used;
 
-        for hit in hits {
+        for hit in ranked_hits {
             if entries.len() >= MAX_ENTRY_HITS {
                 break;
             }
@@ -477,6 +660,7 @@ pub async fn search(
     let took_ms = started.elapsed().as_secs_f64() * 1000.0;
     let payload = CpSearchResponse {
         query,
+        mode: effective_mode.to_owned(),
         took_ms,
         entries,
         collections,

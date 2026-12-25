@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use laravel::model::create;
+use laravel::model::{create, update};
 use stoke_core::search::SearchIndex;
 use stoke_mcp::{
     BoxFuture, CompositeAuditSink, EditorialReviewReceipt, EditorialReviewRequest,
@@ -92,18 +92,32 @@ impl McpAuditSink for SqlAuditSink {
                     let target_for_git = event.target_path.clone();
                     let actor_for_git = event.actor_id.clone();
 
-                    create!(AuditLog {
-                        actor_type: event.actor_type,
-                        actor_id: event.actor_id,
-                        transport: event.transport,
-                        action: event.action,
-                        target_path: event.target_path,
-                        diff_summary: event.diff_summary,
-                        before_hash: event.before_hash,
-                        after_hash: event.after_hash,
-                        outcome: event.outcome,
-                        duration_ms: event.duration_ms,
-                        created_at: created_at,
+                    let actor_type = event.actor_type;
+                    let actor_id = event.actor_id;
+                    let transport = event.transport;
+                    let action = event.action;
+                    let target_path = event.target_path;
+                    let diff_summary = event.diff_summary;
+                    let before_hash = event.before_hash;
+                    let after_hash = event.after_hash;
+                    let outcome = event.outcome;
+                    let duration_ms = event.duration_ms;
+
+                    laravel::db::transaction(async move |_tx| {
+                        create!(AuditLog {
+                            actor_type: actor_type,
+                            actor_id: actor_id,
+                            transport: transport,
+                            action: action,
+                            target_path: target_path,
+                            diff_summary: diff_summary,
+                            before_hash: before_hash,
+                            after_hash: after_hash,
+                            outcome: outcome,
+                            duration_ms: duration_ms,
+                            created_at: created_at,
+                        })
+                        .await
                     })
                     .await
                     .map_err(|err| format!("failed to persist audit_logs row: {err}"))?;
@@ -302,47 +316,71 @@ impl EditorialReviewSink for SqlEditorialReviewSink {
         Box::pin(async move {
             ctx.scope(async move {
                 let run = async move {
-                    let mut base_revision_id: Option<i64> = None;
-                    let base_etag = request.before_etag.clone();
-
-                    if let Some(ref yaml_snapshot) = request.before_snapshot {
-                        let snap_hash = blake3::hash(yaml_snapshot.as_bytes()).to_hex().to_string();
-                        let existing_rev = Revision::query()
-                            .filter(Revision::entry_id.eq(&request.entry_id))
-                            .filter(Revision::collection.eq(&request.collection))
-                            .filter(Revision::site.eq(&request.site))
-                            .filter(Revision::content_hash.eq(&snap_hash))
+                    let row = laravel::db::transaction(async move |_tx| {
+                        // Reuse any already-open `in_review` review for `(entry_id, site)` so
+                        // repeated policy-downgraded MCP writes update `notes` and `updated_at`
+                        // in place while preserving the original pre-AI `base_etag` and
+                        // `base_revision_id` (matching `cms_bridge/write.rs`).
+                        let existing_open = EditorialReview::query()
+                            .filter(EditorialReview::entry_id.eq(request.entry_id.as_str()))
+                            .filter(EditorialReview::site.eq(request.site.as_str()))
+                            .filter(EditorialReview::status.eq("in_review"))
+                            .order_by(EditorialReview::id.desc())
                             .first()
-                            .await
-                            .ok()
-                            .flatten();
+                            .await?;
 
-                        if let Some(rev) = existing_rev {
-                            base_revision_id = Some(rev.id);
-                        } else if let Ok(rev) = create!(Revision {
-                            entry_id: request.entry_id.clone(),
-                            collection: request.collection.clone(),
-                            site: request.site.clone(),
-                            content_hash: snap_hash,
-                            yaml_snapshot: yaml_snapshot.clone(),
-                            author_id: None,
-                            message: Some("Baseline snapshot before MCP draft".to_owned()),
+                        if let Some(mut open_review) = existing_open {
+                            let next_notes = request.notes.or_else(|| open_review.notes.clone());
+                            update!(open_review {
+                                notes: next_notes,
+                                updated_at: laravel::now().timestamp(),
+                            })
+                            .await?;
+                            return Ok::<_, laravel::Error>(open_review);
+                        }
+
+                        let mut base_revision_id: Option<i64> = None;
+                        let base_etag = request.before_etag.clone();
+
+                        if let Some(ref yaml_snapshot) = request.before_snapshot {
+                            let snap_hash =
+                                blake3::hash(yaml_snapshot.as_bytes()).to_hex().to_string();
+                            let existing_rev = Revision::query()
+                                .filter(Revision::entry_id.eq(&request.entry_id))
+                                .filter(Revision::collection.eq(&request.collection))
+                                .filter(Revision::site.eq(&request.site))
+                                .filter(Revision::content_hash.eq(&snap_hash))
+                                .first()
+                                .await?;
+
+                            if let Some(rev) = existing_rev {
+                                base_revision_id = Some(rev.id);
+                            } else {
+                                let rev = create!(Revision {
+                                    entry_id: request.entry_id.clone(),
+                                    collection: request.collection.clone(),
+                                    site: request.site.clone(),
+                                    content_hash: snap_hash,
+                                    yaml_snapshot: yaml_snapshot.clone(),
+                                    author_id: None,
+                                    message: Some("Baseline snapshot before MCP draft".to_owned()),
+                                })
+                                .await?;
+                                base_revision_id = Some(rev.id);
+                            }
+                        }
+
+                        create!(EditorialReview {
+                            entry_id: request.entry_id,
+                            collection: request.collection,
+                            site: request.site,
+                            status: "in_review",
+                            author_id: request.author_id,
+                            notes: request.notes,
+                            base_etag: base_etag,
+                            base_revision_id: base_revision_id,
                         })
                         .await
-                        {
-                            base_revision_id = Some(rev.id);
-                        }
-                    }
-
-                    let row = create!(EditorialReview {
-                        entry_id: request.entry_id,
-                        collection: request.collection,
-                        site: request.site,
-                        status: "in_review",
-                        author_id: request.author_id,
-                        notes: request.notes,
-                        base_etag: base_etag,
-                        base_revision_id: base_revision_id,
                     })
                     .await
                     .map_err(|err| format!("failed to persist editorial_reviews row: {err}"))?;
@@ -406,12 +444,14 @@ pub async fn build_http_mcp_server_with_policy_flag(
         .map_err(|err| format!("failed to initialize MCP FTS5 search index: {err}"))?;
 
     let search_index: Arc<dyn SearchIndex> = fts;
-    let policy = McpPolicy::from_config(&state.config.mcp, false, false);
+    let live_cfg = state.content_store.config();
+    let policy = McpPolicy::from_config(&live_cfg.mcp, false, false);
     let audit_sink: Arc<dyn McpAuditSink> = Arc::new(CompositeAuditSink::new(
         Arc::new(SqlAuditSink::new(ctx.clone())),
         Arc::new(ReverbMcpEventHook::new(ctx.clone())),
     ));
-    let review_sink: Arc<dyn EditorialReviewSink> = Arc::new(SqlEditorialReviewSink::new(ctx));
+    let review_sink: Arc<dyn EditorialReviewSink> = Arc::new(SqlEditorialReviewSink::new(ctx.clone()));
+    let semantic_search = state.semantic_search_with_context(ctx);
 
     let mut server = StokeMcpServer::new(
         Arc::clone(&state.content_store),
@@ -420,6 +460,7 @@ pub async fn build_http_mcp_server_with_policy_flag(
         search_index,
         policy,
     )
+    .with_semantic_search(semantic_search)
     .with_audit_sink(audit_sink)
     .with_review_sink(review_sink);
 

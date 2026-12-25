@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, Utc};
 use laravel::config::app::Environment;
@@ -13,7 +13,7 @@ use laravel::config::{Config, Env};
 use sha2::{Digest as _, Sha256};
 use stoke_core::config::{ConfigError, MediaConfig, MediaFit, StokeConfig, StorageConfig};
 use stoke_core::models::Entry;
-use stoke_core::search::{SearchError, SqliteFts5Search};
+use stoke_core::search::{NoopSemanticSearch, SearchError, SemanticSearchIndex, SqliteFts5Search};
 use stoke_core::store::{ContentStore, StoreError};
 use stoke_git::{GitAuthor, GitService, GitSummary};
 use subtle::ConstantTimeEq;
@@ -24,8 +24,9 @@ use stoke_media::{
     sidecar_path_for, signed_custom_url,
 };
 use stoke_templates::{
-    ImageTransformRequest, MediaUrlResolver, ResolvedImageMeta, SiteRouter, TemplateEngine,
-    TemplateEngineConfig,
+    DefaultTemplateTranslator, ImageTransformRequest, MediaUrlResolver, ResolvedImageMeta,
+    SiteRouter, TemplateEngine, TemplateEngineConfig, TemplateTranslator,
+    replace_translation_placeholders,
 };
 
 use crate::compat::storage::{LaravelStorageDisk, LocalFsDisk, StokeDisk, into_media_disk};
@@ -796,6 +797,600 @@ fn parse_media_fit(raw: &str) -> Option<MediaFit> {
     }
 }
 
+/// Maximum byte size accepted when reading `<root_dir>/lang/<locale>.json` out-of-context.
+const MAX_LANG_JSON_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum cached locale catalogs retained by [`LaravelTemplateTranslator`].
+const MAX_CACHED_LANG_LOCALES: usize = 64;
+
+/// Short TTL avoiding repeated `SafePath::resolve` / `stat` / `read_dir` syscalls per template
+/// render (including negative caching when `lang/` or `<locale>.json` does not exist).
+const LANG_CACHE_TTL: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone)]
+enum OutOfContextLangEntry {
+    Simple(String),
+    Plural(HashMap<String, String>),
+}
+
+#[derive(Debug, Clone)]
+struct CachedLangDirIndex {
+    checked_at: Instant,
+    dir_mtime: Option<SystemTime>,
+    /// Case-insensitive, separator-normalized locale stem (`pt_br`) -> actual filename (`pt_BR.json`).
+    /// `None` when `lang/` does not exist (negative-cached for `LANG_CACHE_TTL`).
+    normalized_files: Option<Arc<HashMap<String, String>>>,
+    /// Exact `<stem>.json` filenames present in `lang/` so exact casing wins when both exist.
+    exact_files: Option<Arc<std::collections::HashSet<String>>>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedLangCatalog {
+    checked_at: Instant,
+    mtime: Option<SystemTime>,
+    entries: Option<Arc<HashMap<String, OutOfContextLangEntry>>>,
+}
+
+/// Bridges `stoke-templates`'s context-free [`TemplateTranslator`] trait to `laravel::lang`
+/// whenever a booted [`laravel::context::Context`] is active, honoring any per-render site
+/// `locale` via an RAII restore guard (so `stoke build --static`, Split-Screen Live Preview, and
+/// HTTP MCP previews render in the target site's locale without mutating surrounding CP/request
+/// locale state).
+///
+/// When [`laravel::context::Context::current()`] is `None` (e.g., spawned Streamable HTTP MCP
+/// `render_route_preview` / `check_broken_links` tasks or standalone `stoke mcp` stdio), reads
+/// `<root_dir>/lang/<locale>.json` read-only with short-TTL + mtime-checked caching (including
+/// negative caching and case-insensitive locale stem matching) and zero shared `Context`
+/// mutation before falling back to [`DefaultTemplateTranslator`].
+#[derive(Debug, Clone)]
+pub struct LaravelTemplateTranslator {
+    root_dir: Option<Arc<PathBuf>>,
+    lang_dir_cache: Arc<RwLock<Option<CachedLangDirIndex>>>,
+    lang_cache: Arc<RwLock<HashMap<String, CachedLangCatalog>>>,
+}
+
+impl Default for LaravelTemplateTranslator {
+    fn default() -> Self {
+        Self {
+            root_dir: None,
+            lang_dir_cache: Arc::new(RwLock::new(None)),
+            lang_cache: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+}
+
+impl LaravelTemplateTranslator {
+    /// Creates a [`LaravelTemplateTranslator`] anchored at workspace `root_dir` so out-of-context
+    /// renders still resolve `<root_dir>/lang/<locale>.json` translations accurately.
+    #[must_use]
+    pub fn new(root_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            root_dir: Some(Arc::new(root_dir.into())),
+            lang_dir_cache: Arc::new(RwLock::new(None)),
+            lang_cache: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    fn lookup_out_of_context(
+        &self,
+        locale: Option<&str>,
+        key: &str,
+    ) -> Option<OutOfContextLangEntry> {
+        let root_dir = self.root_dir.as_deref()?;
+        let raw_locale = locale.map(str::trim).filter(|s| !s.is_empty())?;
+        for candidate in candidate_locale_tags(raw_locale) {
+            if let Some(catalog) = self.load_locale_catalog(root_dir, &candidate)
+                && let Some(entry) = catalog.get(key)
+            {
+                return Some(entry.clone());
+            }
+        }
+        None
+    }
+
+    fn resolve_lang_filename(&self, root_dir: &Path, locale_tag: &str) -> Option<String> {
+        let now = Instant::now();
+        let exact_name = format!("{locale_tag}.json");
+        let normalized_key = normalize_locale_stem(locale_tag);
+
+        if let Ok(guard) = self.lang_dir_cache.read()
+            && let Some(ref cached) = *guard
+            && now.saturating_duration_since(cached.checked_at) < LANG_CACHE_TTL
+        {
+            if cached
+                .exact_files
+                .as_ref()
+                .is_some_and(|set| set.contains(&exact_name))
+            {
+                return Some(exact_name);
+            }
+            return cached
+                .normalized_files
+                .as_ref()
+                .and_then(|map| map.get(&normalized_key).cloned());
+        }
+
+        let Ok(safe_lang_dir) = stoke_core::fs::SafePath::resolve(root_dir, "lang") else {
+            if let Ok(mut guard) = self.lang_dir_cache.write() {
+                *guard = Some(CachedLangDirIndex {
+                    checked_at: now,
+                    dir_mtime: None,
+                    normalized_files: None,
+                    exact_files: None,
+                });
+            }
+            return None;
+        };
+        let lang_dir = safe_lang_dir.as_path();
+        let dir_mtime = std::fs::metadata(lang_dir)
+            .ok()
+            .filter(|m| m.is_dir())
+            .and_then(|m| m.modified().ok());
+
+        let Some(current_dir_mtime) = dir_mtime else {
+            if let Ok(mut guard) = self.lang_dir_cache.write() {
+                *guard = Some(CachedLangDirIndex {
+                    checked_at: now,
+                    dir_mtime: None,
+                    normalized_files: None,
+                    exact_files: None,
+                });
+            }
+            return None;
+        };
+
+        // If `lang/` mtime is unchanged since the last scan, refresh TTL without re-reading dir.
+        if let Ok(mut guard) = self.lang_dir_cache.write()
+            && let Some(ref mut cached) = *guard
+            && cached.dir_mtime == Some(current_dir_mtime)
+            && cached.normalized_files.is_some()
+        {
+            cached.checked_at = now;
+            if cached
+                .exact_files
+                .as_ref()
+                .is_some_and(|set| set.contains(&exact_name))
+            {
+                return Some(exact_name);
+            }
+            return cached
+                .normalized_files
+                .as_ref()
+                .and_then(|map| map.get(&normalized_key).cloned());
+        }
+
+        let mut filenames: Vec<String> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(lang_dir) {
+            for entry in entries.flatten() {
+                let Ok(file_name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if let Some(stem) = file_name.strip_suffix(".json")
+                    && is_safe_locale_tag(stem)
+                {
+                    filenames.push(file_name);
+                }
+            }
+        }
+        filenames.sort();
+
+        let mut normalized_map = HashMap::with_capacity(filenames.len());
+        let mut exact_set = std::collections::HashSet::with_capacity(filenames.len());
+        for file_name in filenames {
+            if let Some(stem) = file_name.strip_suffix(".json") {
+                normalized_map
+                    .entry(normalize_locale_stem(stem))
+                    .or_insert_with(|| file_name.clone());
+            }
+            exact_set.insert(file_name);
+        }
+
+        let matched = if exact_set.contains(&exact_name) {
+            Some(exact_name)
+        } else {
+            normalized_map.get(&normalized_key).cloned()
+        };
+
+        if let Ok(mut guard) = self.lang_dir_cache.write() {
+            *guard = Some(CachedLangDirIndex {
+                checked_at: now,
+                dir_mtime: Some(current_dir_mtime),
+                normalized_files: Some(Arc::new(normalized_map)),
+                exact_files: Some(Arc::new(exact_set)),
+            });
+        }
+
+        matched
+    }
+
+    fn load_locale_catalog(
+        &self,
+        root_dir: &Path,
+        locale_tag: &str,
+    ) -> Option<Arc<HashMap<String, OutOfContextLangEntry>>> {
+        if !is_safe_locale_tag(locale_tag) {
+            return None;
+        }
+
+        // Check short-TTL cache BEFORE any `SafePath::resolve` or `std::fs::metadata` syscall,
+        // including negative cache entries when `lang/` or `<locale>.json` is absent.
+        let now = Instant::now();
+        let cache_key = normalize_locale_stem(locale_tag);
+        if let Ok(guard) = self.lang_cache.read()
+            && let Some(cached) = guard.get(&cache_key)
+            && now.saturating_duration_since(cached.checked_at) < LANG_CACHE_TTL
+        {
+            return cached.entries.clone();
+        }
+
+        let Some(file_name) = self.resolve_lang_filename(root_dir, locale_tag) else {
+            self.store_lang_cache_entry(cache_key, now, None, None);
+            return None;
+        };
+
+        let safe_path =
+            match stoke_core::fs::SafePath::resolve(root_dir, &format!("lang/{file_name}")) {
+                Ok(p) => p,
+                Err(_) => {
+                    self.store_lang_cache_entry(cache_key, now, None, None);
+                    return None;
+                }
+            };
+        let current_mtime = std::fs::metadata(safe_path.as_path())
+            .ok()
+            .filter(|m| m.is_file())
+            .and_then(|m| m.modified().ok());
+
+        // If TTL elapsed but file mtime is unchanged, refresh TTL without re-reading JSON.
+        if let Ok(mut guard) = self.lang_cache.write()
+            && let Some(cached) = guard.get_mut(&cache_key)
+            && cached.mtime == current_mtime
+        {
+            cached.checked_at = now;
+            return cached.entries.clone();
+        }
+
+        let parsed = current_mtime.and_then(|_| {
+            let bytes = read_bounded_local_file(safe_path.as_path(), MAX_LANG_JSON_BYTES)?;
+            parse_lang_json_catalog(&bytes).map(Arc::new)
+        });
+
+        self.store_lang_cache_entry(cache_key, now, current_mtime, parsed.clone());
+        parsed
+    }
+
+    fn store_lang_cache_entry(
+        &self,
+        cache_key: String,
+        checked_at: Instant,
+        mtime: Option<SystemTime>,
+        entries: Option<Arc<HashMap<String, OutOfContextLangEntry>>>,
+    ) {
+        if let Ok(mut guard) = self.lang_cache.write() {
+            if guard.len() >= MAX_CACHED_LANG_LOCALES && !guard.contains_key(&cache_key) {
+                guard.clear();
+            }
+            guard.insert(
+                cache_key,
+                CachedLangCatalog {
+                    checked_at,
+                    mtime,
+                    entries,
+                },
+            );
+        }
+    }
+}
+
+fn normalize_locale_stem(tag: &str) -> String {
+    tag.replace('-', "_").to_ascii_lowercase()
+}
+
+fn is_safe_locale_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= 32
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn candidate_locale_tags(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen_norm = Vec::new();
+    let mut push_unique = |candidate: String| {
+        if is_safe_locale_tag(&candidate) {
+            let norm = normalize_locale_stem(&candidate);
+            if !seen_norm.iter().any(|existing| existing == &norm) {
+                seen_norm.push(norm);
+                out.push(candidate);
+            }
+        }
+    };
+
+    push_unique(raw.to_owned());
+    // Strip trailing subtags step-by-step (e.g. `zh-Hans-CN` -> `zh-Hans` -> `zh`, `pt-br` -> `pt`).
+    let mut current = raw;
+    while let Some(idx) = current.rfind(['-', '_']) {
+        current = &current[..idx];
+        if current.is_empty() {
+            break;
+        }
+        push_unique(current.to_owned());
+    }
+    out
+}
+
+fn parse_lang_json_catalog(bytes: &[u8]) -> Option<HashMap<String, OutOfContextLangEntry>> {
+    let raw: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let obj = raw.as_object()?;
+    let mut catalog = HashMap::with_capacity(obj.len());
+    for (key, value) in obj {
+        match value {
+            serde_json::Value::String(s) if !s.is_empty() => {
+                catalog.insert(key.clone(), OutOfContextLangEntry::Simple(s.clone()));
+            }
+            serde_json::Value::Object(map) => {
+                let mut forms = HashMap::with_capacity(map.len());
+                for (form_key, form_val) in map {
+                    if let Some(s) = form_val.as_str()
+                        && !s.is_empty()
+                    {
+                        forms.insert(form_key.clone(), s.to_owned());
+                    }
+                }
+                if !forms.is_empty() {
+                    catalog.insert(key.clone(), OutOfContextLangEntry::Plural(forms));
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(catalog)
+}
+
+fn select_plural_form<'a>(
+    locale: Option<&str>,
+    count: &str,
+    forms: &'a HashMap<String, String>,
+) -> Option<&'a str> {
+    let trimmed = count.trim();
+    if let Some(exact) = forms.get(&format!("={trimmed}")) {
+        return Some(exact.as_str());
+    }
+
+    let parsed_int = trimmed.parse::<i64>().ok();
+    let parsed_f64 = trimmed.parse::<f64>().ok().filter(|v| v.is_finite());
+    if parsed_int.is_none()
+        && let Some(val) = parsed_f64
+        && val.fract() == 0.0
+    {
+        #[allow(clippy::cast_possible_truncation)]
+        let int_approx = val as i64;
+        if let Some(exact) = forms.get(&format!("={int_approx}")) {
+            return Some(exact.as_str());
+        }
+    }
+
+    let subtags: Vec<String> = locale
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|l| {
+            l.split(['-', '_'])
+                .filter(|part| !part.is_empty())
+                .map(str::to_ascii_lowercase)
+                .collect()
+        })
+        .unwrap_or_default();
+    let primary_lang = subtags.first().map(String::as_str).unwrap_or("en");
+    let is_pt_pt = primary_lang == "pt" && subtags.iter().skip(1).any(|tag| tag == "pt");
+
+    let category = match (primary_lang, parsed_int) {
+        ("ja" | "zh" | "ko" | "vi" | "th" | "id" | "ms" | "tr", _) => "other",
+        ("fr", Some(n)) if n == 0 || n == 1 => "one",
+        ("pt", Some(n)) if is_pt_pt => {
+            if n == 1 {
+                "one"
+            } else {
+                "other"
+            }
+        }
+        ("pt", Some(n)) if n == 0 || n == 1 => "one",
+        ("pt", _) => "other",
+        ("cs" | "sk", Some(n)) => {
+            let abs = n.unsigned_abs();
+            if abs == 1 {
+                "one"
+            } else if (2..=4).contains(&abs) {
+                "few"
+            } else {
+                "other"
+            }
+        }
+        ("cs" | "sk", None) if parsed_f64.is_some() => "many",
+        ("ar", Some(n)) => {
+            let abs = n.unsigned_abs();
+            let mod100 = abs % 100;
+            if abs == 0 {
+                "zero"
+            } else if abs == 1 {
+                "one"
+            } else if abs == 2 {
+                "two"
+            } else if (3..=10).contains(&mod100) {
+                "few"
+            } else if (11..=99).contains(&mod100) {
+                "many"
+            } else {
+                "other"
+            }
+        }
+        ("ru" | "uk" | "sr" | "hr" | "bs", Some(n)) => {
+            let abs = n.unsigned_abs();
+            let mod10 = abs % 10;
+            let mod100 = abs % 100;
+            if mod10 == 1 && mod100 != 11 {
+                "one"
+            } else if (2..=4).contains(&mod10) && !(12..=14).contains(&mod100) {
+                "few"
+            } else {
+                "many"
+            }
+        }
+        ("pl", Some(n)) => {
+            let abs = n.unsigned_abs();
+            let mod10 = abs % 10;
+            let mod100 = abs % 100;
+            if abs == 1 {
+                "one"
+            } else if (2..=4).contains(&mod10) && !(12..=14).contains(&mod100) {
+                "few"
+            } else {
+                "many"
+            }
+        }
+        (_, Some(1)) => "one",
+        (_, Some(0)) if forms.contains_key("zero") => "zero",
+        _ => "other",
+    };
+
+    forms
+        .get(category)
+        .or_else(|| forms.get("other"))
+        .map(String::as_str)
+}
+
+struct ScopedLocaleGuard {
+    previous: Option<String>,
+}
+
+impl ScopedLocaleGuard {
+    fn enter(target: Option<&str>) -> Self {
+        let Some(target) = target.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self { previous: None };
+        };
+        let current = laravel::lang::locale();
+        if current == target {
+            return Self { previous: None };
+        }
+        laravel::lang::set_locale(target);
+        Self {
+            previous: Some(current),
+        }
+    }
+}
+
+impl Drop for ScopedLocaleGuard {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous.take() {
+            laravel::lang::set_locale(previous);
+        }
+    }
+}
+
+impl TemplateTranslator for LaravelTemplateTranslator {
+    fn translate(&self, locale: Option<&str>, text: &str, args: &[(&str, String)]) -> String {
+        if laravel::context::Context::current().is_none() {
+            if let Some(entry) = self.lookup_out_of_context(locale, text) {
+                match entry {
+                    OutOfContextLangEntry::Simple(translated) => {
+                        return replace_translation_placeholders(&translated, args);
+                    }
+                    OutOfContextLangEntry::Plural(forms) => {
+                        if let Some(other) = forms.get("other") {
+                            return replace_translation_placeholders(other, args);
+                        }
+                    }
+                }
+            }
+            return DefaultTemplateTranslator.translate(locale, text, args);
+        }
+        let _locale_guard = ScopedLocaleGuard::enter(locale);
+        let translated = laravel::lang::get!(text);
+        replace_translation_placeholders(&translated, args)
+    }
+
+    fn choice(
+        &self,
+        locale: Option<&str>,
+        count: &str,
+        singular: &str,
+        plural: &str,
+        args: &[(&str, String)],
+    ) -> String {
+        if laravel::context::Context::current().is_none() {
+            let entry = self
+                .lookup_out_of_context(locale, plural)
+                .or_else(|| self.lookup_out_of_context(locale, singular));
+            if let Some(found) = entry {
+                let template = match &found {
+                    OutOfContextLangEntry::Simple(s) => Some(s.as_str()),
+                    OutOfContextLangEntry::Plural(forms) => {
+                        select_plural_form(locale, count, forms)
+                    }
+                };
+                if let Some(tpl) = template {
+                    let mut all_args = Vec::with_capacity(args.len() + 1);
+                    all_args.extend_from_slice(args);
+                    all_args.push(("count", count.to_owned()));
+                    return replace_translation_placeholders(tpl, &all_args);
+                }
+            }
+            return DefaultTemplateTranslator.choice(locale, count, singular, plural, args);
+        }
+
+        let _locale_guard = ScopedLocaleGuard::enter(locale);
+        let has_count_override = args
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("count"));
+
+        if !has_count_override {
+            // `count` is a raw MiniJinja number string, so it never contains `:placeholder`.
+            let chosen = laravel::lang::choice!(count, singular, plural);
+            return replace_translation_placeholders(&chosen, args);
+        }
+
+        // Preserve `:count` / `:Count` / `:COUNT` tokens across `laravel::lang::choice!` so a
+        // single pass of `replace_translation_placeholders` applies caller-supplied `count` /
+        // `Count` / `COUNT` overrides with exact-case precedence and zero double-expansion.
+        let sentinel = unique_count_sentinel(singular, plural, args);
+        let chosen = laravel::lang::choice!(count, singular, plural, count = sentinel);
+        let restored_template = restore_count_placeholders(&chosen, &sentinel);
+
+        let mut all_args = Vec::with_capacity(args.len() + 1);
+        all_args.extend_from_slice(args);
+        all_args.push(("count", count.to_owned()));
+        replace_translation_placeholders(&restored_template, &all_args)
+    }
+}
+
+fn unique_count_sentinel(singular: &str, plural: &str, args: &[(&str, String)]) -> String {
+    let mut index = 0usize;
+    loop {
+        let candidate = format!("s7k_cnt_4d9f1b2e_{index}");
+        let collides = singular.to_ascii_lowercase().contains(&candidate)
+            || plural.to_ascii_lowercase().contains(&candidate)
+            || args
+                .iter()
+                .any(|(_, val)| val.to_ascii_lowercase().contains(&candidate));
+        if !collides {
+            return candidate;
+        }
+        index += 1;
+    }
+}
+
+fn restore_count_placeholders(rendered: &str, sentinel: &str) -> String {
+    let mut cap = sentinel.to_owned();
+    if let Some(first) = cap.get_mut(0..1) {
+        first.make_ascii_uppercase();
+    }
+    let upper = sentinel.to_ascii_uppercase();
+    rendered
+        .replace(sentinel, ":count")
+        .replace(&cap, ":Count")
+        .replace(&upper, ":COUNT")
+}
+
 /// Shared CMS application state registered in the Laravel Rust service container.
 ///
 /// Handlers extract this via `laravel::container::Inject<AppState>` (or resolve it
@@ -960,6 +1555,7 @@ impl AppState {
         ));
         let template_config = TemplateEngineConfig::default()
             .with_media_resolver(Arc::clone(&media_resolver) as Arc<dyn MediaUrlResolver>)
+            .with_translator(Arc::new(LaravelTemplateTranslator::new(root_dir.clone())))
             .with_public_dir(root_dir.join("public"))
             .with_vite_hmr(allow_vite_hmr);
         let templates = Arc::new(
@@ -1070,6 +1666,25 @@ impl AppState {
             })
             .await?;
         Ok(Arc::clone(fts))
+    }
+
+    /// Returns a [`SemanticSearchIndex`] bound to an explicit booted [`laravel::context::Context`].
+    #[must_use]
+    pub fn semantic_search_with_context(
+        &self,
+        ctx: laravel::context::Context,
+    ) -> Arc<dyn SemanticSearchIndex> {
+        Arc::new(crate::services::semantic_search::LaravelSemanticSearch::from_state(self, ctx))
+    }
+
+    /// Returns a [`SemanticSearchIndex`] bound to [`laravel::context::Context::current()`],
+    /// falling back cleanly to [`NoopSemanticSearch`] outside a booted Laravel context.
+    #[must_use]
+    pub fn semantic_search(&self) -> Arc<dyn SemanticSearchIndex> {
+        match laravel::context::Context::current() {
+            Some(ctx) => self.semantic_search_with_context(ctx),
+            None => Arc::new(NoopSemanticSearch),
+        }
     }
 
     /// Overrides the [`StaticHtmlCache`] instance (useful in integration tests).
@@ -1530,5 +2145,355 @@ mod tests {
             .expect("recovered after transient error");
         assert_eq!(recovered.alt.as_deref(), Some("Updated S3 sunset"));
         assert_eq!(disk.reads.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn laravel_template_translator_falls_back_outside_context_restores_locale_and_guards_count_overrides() {
+        let translator = LaravelTemplateTranslator::default();
+
+        // Without a workspace root outside a booted `laravel::context::Context`, falls back cleanly.
+        assert_eq!(
+            translator.translate(Some("fr"), "Hello, :Name", &[("name", "ada".to_owned())]),
+            "Hello, Ada"
+        );
+        assert_eq!(
+            translator.choice(Some("fr"), "1", ":count item", ":count items", &[]),
+            "1 item"
+        );
+        assert_eq!(
+            translator.choice(Some("fr"), "3", ":count item", ":count items", &[]),
+            "3 items"
+        );
+
+        // Inside a booted `laravel::Application` context defaulting to `en`, passing `Some("fr")`
+        // translates via `lang/fr.json`, restores the ambient `en` locale afterward, honors exact
+        // `Count=...` overrides, and never double-expands `:name` when `count` contains `:name`.
+        let dir = TempDir::new().unwrap();
+        let lang_dir = dir.path().join("lang");
+        fs::create_dir_all(&lang_dir).unwrap();
+        fs::write(
+            lang_dir.join("fr.json"),
+            r#"{
+    "Read more": "Lire la suite",
+    ":count items for :Name": {
+        "=0": "Aucun élément pour :Name",
+        "one": ":count élément pour :Name",
+        "other": ":count éléments pour :Name"
+    },
+    ":Count items (:count)": {
+        "other": ":Count éléments (:count)"
+    }
+}"#,
+        )
+        .unwrap();
+
+        // Out-of-context workspace-rooted translator resolves `<root_dir>/lang/<locale>.json`
+        // (including base-locale fallback `fr-CA` -> `fr.json`, plural forms, exact `:Count`
+        // overrides, and path traversal rejection) with zero active `laravel::context::Context`.
+        assert!(laravel::context::Context::current().is_none());
+        let workspace_translator = LaravelTemplateTranslator::new(dir.path());
+        assert_eq!(
+            workspace_translator.translate(Some("fr"), "Read more", &[]),
+            "Lire la suite"
+        );
+        assert_eq!(
+            workspace_translator.translate(Some("fr-CA"), "Read more", &[]),
+            "Lire la suite"
+        );
+        assert_eq!(
+            workspace_translator.translate(Some("../etc/passwd"), "Read more", &[]),
+            "Read more"
+        );
+        assert_eq!(
+            workspace_translator.choice(
+                Some("fr"),
+                "0",
+                ":count item for :Name",
+                ":count items for :Name",
+                &[("name", "ada".to_owned())],
+            ),
+            "Aucun élément pour Ada"
+        );
+        assert_eq!(
+            workspace_translator.choice(
+                Some("fr"),
+                "1",
+                ":count item for :Name",
+                ":count items for :Name",
+                &[("name", "ada".to_owned())],
+            ),
+            "1 élément pour Ada"
+        );
+        assert_eq!(
+            workspace_translator.choice(
+                Some("fr"),
+                "2",
+                ":count item for :Name",
+                ":count items for :Name",
+                &[
+                    ("count", "2:name".to_owned()),
+                    ("name", "ada".to_owned()),
+                ],
+            ),
+            "2:name éléments pour Ada"
+        );
+        assert_eq!(
+            workspace_translator.choice(
+                Some("fr"),
+                "2",
+                ":Count item (:count)",
+                ":Count items (:count)",
+                &[("Count", "Deux".to_owned())],
+            ),
+            "Deux éléments (2)"
+        );
+
+        let app = laravel::Application::configure()
+            .for_testing(dir.path())
+            .with_envs([("APP_LOCALE", "en"), ("APP_FALLBACK_LOCALE", "en")])
+            .create();
+
+        app.scope(async || {
+            assert_eq!(laravel::lang::locale(), "en");
+            assert_eq!(translator.translate(Some("fr"), "Read more", &[]), "Lire la suite");
+            assert_eq!(
+                laravel::lang::locale(),
+                "en",
+                "scoped locale override must restore previous ambient locale"
+            );
+            assert_eq!(translator.translate(Some("en"), "Read more", &[]), "Read more");
+
+            assert_eq!(
+                translator.choice(
+                    Some("fr"),
+                    "0",
+                    ":count item for :Name",
+                    ":count items for :Name",
+                    &[("name", "ada".to_owned())],
+                ),
+                "Aucun élément pour Ada"
+            );
+            assert_eq!(
+                translator.choice(
+                    Some("fr"),
+                    "2",
+                    ":count item for :Name",
+                    ":count items for :Name",
+                    &[
+                        ("count", "2:name".to_owned()),
+                        ("name", "ada".to_owned()),
+                    ],
+                ),
+                "2:name éléments pour Ada"
+            );
+            assert_eq!(
+                translator.choice(
+                    Some("fr"),
+                    "2",
+                    ":Count item (:count)",
+                    ":Count items (:count)",
+                    &[("Count", "Deux".to_owned())],
+                ),
+                "Deux éléments (2)"
+            );
+            assert_eq!(laravel::lang::locale(), "en");
+        })
+        .await;
+    }
+
+    #[test]
+    fn laravel_template_translator_out_of_context_handles_case_insensitive_stems_empty_values_plural_translate_and_cldr_rules()
+    {
+        let dir = TempDir::new().unwrap();
+        let lang_dir = dir.path().join("lang");
+        fs::create_dir_all(&lang_dir).unwrap();
+
+        fs::write(
+            lang_dir.join("pt_BR.json"),
+            r#"{
+    "Read more": "Ler mais",
+    "Untranslated": "",
+    ":count items": {
+        "one": ":count item BR",
+        "other": ":count itens BR"
+    }
+}"#,
+        )
+        .unwrap();
+        fs::write(
+            lang_dir.join("pt_PT.json"),
+            r#"{
+    ":count items": {
+        "one": ":count item PT",
+        "other": ":count itens PT"
+    }
+}"#,
+        )
+        .unwrap();
+        fs::write(
+            lang_dir.join("cs.json"),
+            r#"{
+    ":count comments": {
+        "one": ":count komentář",
+        "few": ":count komentáře",
+        "many": ":count komentáře (des)",
+        "other": ":count komentářů"
+    }
+}"#,
+        )
+        .unwrap();
+        fs::write(
+            lang_dir.join("ar.json"),
+            r#"{
+    ":count notes": {
+        "zero": "لا ملاحظات",
+        "one": "ملاحظة واحدة",
+        "two": "ملاحظتان",
+        "few": ":count ملاحظات",
+        "many": ":count ملاحظة",
+        "other": ":count ملاحظة أخرى"
+    }
+}"#,
+        )
+        .unwrap();
+
+        let translator = LaravelTemplateTranslator::new(dir.path());
+
+        // Case-insensitive stem matching (`pt-br` -> `pt_BR.json` even on case-sensitive Linux).
+        assert_eq!(translator.translate(Some("pt-br"), "Read more", &[]), "Ler mais");
+
+        // Empty string values in JSON fall back to the key (matching `laravel::lang`).
+        assert_eq!(
+            translator.translate(Some("pt-br"), "Untranslated", &[]),
+            "Untranslated"
+        );
+
+        // `translate()` on a plural entry returns its `"other"` form (matching `laravel::lang::get!`).
+        assert_eq!(
+            translator.translate(Some("pt-br"), ":count items", &[("count", "5".to_owned())]),
+            "5 itens BR"
+        );
+
+        // `pt_BR` treats `0` as `"one"`, whereas `pt_PT` treats `0` as `"other"`.
+        assert_eq!(
+            translator.choice(Some("pt-br"), "0", ":count item", ":count items", &[]),
+            "0 item BR"
+        );
+        assert_eq!(
+            translator.choice(Some("pt-PT"), "0", ":count item", ":count items", &[]),
+            "0 itens PT"
+        );
+        assert_eq!(
+            translator.choice(Some("pt_PT"), "1", ":count item", ":count items", &[]),
+            "1 item PT"
+        );
+
+        // Czech/Slovak CLDR rules: 1 -> one, 2..=4 -> few, 1.5 -> many, 5 -> other.
+        assert_eq!(
+            translator.choice(Some("cs"), "1", ":count comment", ":count comments", &[]),
+            "1 komentář"
+        );
+        assert_eq!(
+            translator.choice(Some("cs"), "3", ":count comment", ":count comments", &[]),
+            "3 komentáře"
+        );
+        assert_eq!(
+            translator.choice(Some("cs"), "1.5", ":count comment", ":count comments", &[]),
+            "1.5 komentáře (des)"
+        );
+        assert_eq!(
+            translator.choice(Some("cs"), "5", ":count comment", ":count comments", &[]),
+            "5 komentářů"
+        );
+
+        // Arabic CLDR rules: 0 -> zero, 1 -> one, 2 -> two, 3..10 -> few, 11..99 -> many, 100 -> other.
+        assert_eq!(
+            translator.choice(Some("ar"), "0", ":count note", ":count notes", &[]),
+            "لا ملاحظات"
+        );
+        assert_eq!(
+            translator.choice(Some("ar"), "1", ":count note", ":count notes", &[]),
+            "ملاحظة واحدة"
+        );
+        assert_eq!(
+            translator.choice(Some("ar"), "2", ":count note", ":count notes", &[]),
+            "ملاحظتان"
+        );
+        assert_eq!(
+            translator.choice(Some("ar"), "5", ":count note", ":count notes", &[]),
+            "5 ملاحظات"
+        );
+        assert_eq!(
+            translator.choice(Some("ar"), "15", ":count note", ":count notes", &[]),
+            "15 ملاحظة"
+        );
+        assert_eq!(
+            translator.choice(Some("ar"), "100", ":count note", ":count notes", &[]),
+            "100 ملاحظة أخرى"
+        );
+
+        // Negative caching: missing `lang/` directory populates `lang_dir_cache` and `lang_cache`
+        // so subsequent lookups avoid repeated filesystem probes within `LANG_CACHE_TTL`.
+        let no_lang_dir = TempDir::new().unwrap();
+        let neg_translator = LaravelTemplateTranslator::new(no_lang_dir.path());
+        assert_eq!(neg_translator.translate(Some("de"), "Hello", &[]), "Hello");
+        assert!(
+            neg_translator
+                .lang_cache
+                .read()
+                .unwrap()
+                .get("de")
+                .is_some_and(|c| c.entries.is_none()),
+            "missing locale must be negative-cached"
+        );
+        assert!(
+            neg_translator
+                .lang_dir_cache
+                .read()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|c| c.normalized_files.is_none()),
+            "missing lang/ directory must be negative-cached"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn laravel_template_translator_rejects_symlinked_lang_dir_escaping_root() {
+        use std::os::unix::fs::symlink;
+
+        let workspace = TempDir::new().unwrap();
+        let external = TempDir::new().unwrap();
+        fs::write(
+            external.path().join("fr.json"),
+            r#"{"Secret": "Leaked Outside Workspace"}"#,
+        )
+        .unwrap();
+
+        symlink(external.path(), workspace.path().join("lang")).unwrap();
+
+        let translator = LaravelTemplateTranslator::new(workspace.path());
+        assert_eq!(
+            translator.translate(Some("fr"), "Secret", &[]),
+            "Secret",
+            "symlinked lang/ escaping root_dir must be rejected and fall back to key"
+        );
+
+        // Also verify a real `lang/` directory containing a symlinked locale file pointing
+        // outside `root_dir` is rejected cleanly.
+        let workspace2 = TempDir::new().unwrap();
+        fs::create_dir_all(workspace2.path().join("lang")).unwrap();
+        symlink(
+            external.path().join("fr.json"),
+            workspace2.path().join("lang/fr.json"),
+        )
+        .unwrap();
+
+        let translator2 = LaravelTemplateTranslator::new(workspace2.path());
+        assert_eq!(
+            translator2.translate(Some("fr"), "Secret", &[]),
+            "Secret",
+            "symlinked lang/fr.json escaping root_dir must be rejected"
+        );
     }
 }

@@ -1,6 +1,6 @@
 //! Dual-transport (`stdio` + Streamable HTTP) Stoke CMS MCP server (`rmcp v3.15.0`).
 //!
-//! Registers all 22 canonical Stoke MCP tools with explicit 4-flag [`rmcp::model::ToolAnnotations`],
+//! Registers all 24 canonical Stoke MCP tools with explicit 4-flag [`rmcp::model::ToolAnnotations`],
 //! advertises static & templated `stoke://` resources, resolves per-request caller identity across
 //! both transports as a pure-Rust crate, and exposes ergonomic transport runners.
 
@@ -23,7 +23,7 @@ use rmcp::transport::streamable_http_server::tower::{
 };
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt, tool_handler};
 use serde_json::Value;
-use stoke_core::search::SearchIndex;
+use stoke_core::search::{NoopSemanticSearch, SearchIndex, SemanticSearchIndex};
 use stoke_core::store::ContentStore;
 use stoke_media::MediaService;
 use stoke_templates::TemplateEngine;
@@ -53,6 +53,7 @@ pub struct StokeMcpServer {
     templates: Arc<TemplateEngine>,
     media_service: Arc<MediaService>,
     search_index: Arc<dyn SearchIndex>,
+    semantic_search: Arc<dyn SemanticSearchIndex>,
     policy: McpPolicy,
     dynamic_draft_only: Option<Arc<AtomicBool>>,
     default_caller: McpCallerContext,
@@ -76,12 +77,203 @@ impl fmt::Debug for StokeMcpServer {
 /// Drops keywords that say nothing from a tool's input schema. Agents load every schema into context,
 /// so these add up across the catalog.
 ///
-/// MCP reads a schema without `$schema` as Draft 2020-12, and every optional parameter is already
-/// absent from `required`, so `"default": null` adds no information.
+/// - MCP reads a schema without `$schema` as Draft 2020-12.
+/// - Root `description` duplicates `Tool.description`, and `title` on root/sub-schemas only
+///   exposes internal Rust parameter struct/enum names.
+/// - Optional parameters are absent from `required`, so `"default": null` adds no information.
+/// - `schemars` emits Rust-specific numeric `format` hints (`uint`, `int64`, `double`, …) that are
+///   not JSON Schema Draft 2020-12 formats, and `"additionalProperties": true` which is already
+///   the JSON Schema default.
+/// - Single-use leaf `$defs` entries (with no nested `$ref`) are inlined transitively at their
+///   sole reference site, keeping recursive `$defs` (such as navigation trees) untouched.
+/// - Nullable `anyOf: [{type: T, ...}, {type: "null"}]` wrappers (without type-agnostic keywords
+///   like `enum`/`const`/`not`/`$ref`) are collapsed to `type: [T, "null"]`.
 fn slim_input_schema(schema: &mut serde_json::Map<String, Value>) {
-    fn drop_null_defaults(map: &mut serde_json::Map<String, Value>) {
+    const RUST_NUMERIC_FORMATS: &[&str] = &[
+        "uint", "uint8", "uint16", "uint32", "uint64", "int8", "int16", "int32", "int64", "float",
+        "double",
+    ];
+    const TYPE_AGNOSTIC_KEYWORDS: &[&str] = &[
+        "enum", "const", "not", "anyOf", "oneOf", "allOf", "if", "then", "else", "$ref",
+    ];
+
+    fn is_null_only_schema(value: &Value) -> bool {
+        matches!(
+            value,
+            Value::Object(m) if m.len() == 1 && m.get("type") == Some(&Value::String("null".to_owned()))
+        )
+    }
+
+    fn collapse_nullable_any_of(map: &mut serde_json::Map<String, Value>) {
+        // Recurse into children first.
+        for (key, value) in map.iter_mut() {
+            if matches!(key.as_str(), "properties" | "$defs") {
+                for sub in value.as_object_mut().into_iter().flat_map(|m| m.values_mut()) {
+                    if let Value::Object(sub_map) = sub {
+                        collapse_nullable_any_of(sub_map);
+                    }
+                }
+            } else {
+                collapse_nullable_any_of_val(value);
+            }
+        }
+
+        let Some(Value::Array(branches)) = map.get("anyOf") else {
+            return;
+        };
+        if branches.len() != 2 {
+            return;
+        }
+        let non_null_idx = if is_null_only_schema(&branches[0]) {
+            1
+        } else if is_null_only_schema(&branches[1]) {
+            0
+        } else {
+            return;
+        };
+        let Some(Value::Object(inner)) = branches.get(non_null_idx) else {
+            return;
+        };
+        let Some(Value::String(ty)) = inner.get("type") else {
+            return;
+        };
+        if ty == "null"
+            || inner
+                .keys()
+                .any(|k| TYPE_AGNOSTIC_KEYWORDS.contains(&k.as_str()))
+        {
+            return;
+        }
+        // Only collapse if parent has no conflicting keywords (other than optional `description`).
+        if inner
+            .keys()
+            .any(|k| k != "description" && map.contains_key(k))
+        {
+            return;
+        }
+
+        let Some(Value::Array(mut owned_branches)) = map.remove("anyOf") else {
+            return;
+        };
+        let Value::Object(mut inner_owned) = owned_branches.swap_remove(non_null_idx) else {
+            return;
+        };
+        if map.contains_key("description") {
+            inner_owned.remove("description");
+        }
+        let Value::String(ty_owned) = inner_owned.remove("type").expect("checked above") else {
+            return;
+        };
+        map.insert(
+            "type".to_owned(),
+            Value::Array(vec![Value::String(ty_owned), Value::String("null".to_owned())]),
+        );
+        for (k, v) in inner_owned {
+            map.insert(k, v);
+        }
+    }
+
+    fn collapse_nullable_any_of_val(value: &mut Value) {
+        match value {
+            Value::Object(map) => collapse_nullable_any_of(map),
+            Value::Array(items) => items.iter_mut().for_each(collapse_nullable_any_of_val),
+            _ => {}
+        }
+    }
+
+    fn has_any_ref(value: &Value) -> bool {
+        match value {
+            Value::Object(map) => map.contains_key("$ref") || map.values().any(has_any_ref),
+            Value::Array(items) => items.iter().any(has_any_ref),
+            _ => false,
+        }
+    }
+
+    fn count_refs_map(
+        map: &serde_json::Map<String, Value>,
+        counts: &mut std::collections::HashMap<String, usize>,
+    ) {
+        if let Some(name) = map
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(|s| s.strip_prefix("#/$defs/"))
+        {
+            *counts.entry(name.to_owned()).or_insert(0) += 1;
+        }
+        for (key, child) in map {
+            if matches!(key.as_str(), "properties" | "$defs") {
+                for sub in child.as_object().into_iter().flat_map(|m| m.values()) {
+                    count_refs(sub, counts);
+                }
+            } else {
+                count_refs(child, counts);
+            }
+        }
+    }
+
+    fn count_refs(value: &Value, counts: &mut std::collections::HashMap<String, usize>) {
+        match value {
+            Value::Object(map) => count_refs_map(map, counts),
+            Value::Array(items) => items.iter().for_each(|v| count_refs(v, counts)),
+            _ => {}
+        }
+    }
+
+    fn inline_refs_map(
+        map: &mut serde_json::Map<String, Value>,
+        inlined: &mut std::collections::HashMap<String, Value>,
+    ) {
+        let ref_name = map
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(|s| s.strip_prefix("#/$defs/"))
+            .map(str::to_owned);
+        if let Some(name) = ref_name
+            && let Some(Value::Object(mut target)) = inlined.remove(&name)
+        {
+            map.remove("$ref");
+            if map.contains_key("description") {
+                target.remove("description");
+            }
+            // Keep referencing node's own keywords (`description`, `default`, etc.) on top.
+            for (k, v) in std::mem::take(map) {
+                target.insert(k, v);
+            }
+            *map = target;
+        }
+        for (key, child) in map.iter_mut() {
+            if matches!(key.as_str(), "properties" | "$defs") {
+                for sub in child.as_object_mut().into_iter().flat_map(|m| m.values_mut()) {
+                    inline_refs(sub, inlined);
+                }
+            } else {
+                inline_refs(child, inlined);
+            }
+        }
+    }
+
+    fn inline_refs(value: &mut Value, inlined: &mut std::collections::HashMap<String, Value>) {
+        match value {
+            Value::Object(map) => inline_refs_map(map, inlined),
+            Value::Array(items) => items.iter_mut().for_each(|v| inline_refs(v, inlined)),
+            _ => {}
+        }
+    }
+
+    fn strip_noise(map: &mut serde_json::Map<String, Value>) {
+        map.remove("title");
         if map.get("default") == Some(&Value::Null) {
             map.remove("default");
+        }
+        if map.get("additionalProperties") == Some(&Value::Bool(true)) {
+            map.remove("additionalProperties");
+        }
+        if map
+            .get("format")
+            .and_then(Value::as_str)
+            .is_some_and(|fmt| RUST_NUMERIC_FORMATS.contains(&fmt))
+        {
+            map.remove("format");
         }
         for (key, value) in map.iter_mut() {
             // The values of these two are maps from names to schemas, not schemas.
@@ -94,15 +286,56 @@ fn slim_input_schema(schema: &mut serde_json::Map<String, Value>) {
             }
         }
     }
+
     fn visit(value: &mut Value) {
         match value {
-            Value::Object(map) => drop_null_defaults(map),
+            Value::Object(map) => strip_noise(map),
             Value::Array(items) => items.iter_mut().for_each(visit),
             _ => {}
         }
     }
+
     schema.remove("$schema");
-    drop_null_defaults(schema);
+    schema.remove("description");
+    strip_noise(schema);
+
+    // Transitively inline single-use leaf `$defs` entries (without nested `$ref`s) to cut
+    // boilerplate while keeping recursive `$defs` intact.
+    loop {
+        let mut ref_counts = std::collections::HashMap::new();
+        count_refs_map(schema, &mut ref_counts);
+
+        let mut to_inline = std::collections::HashMap::new();
+        let remove_empty_defs = if let Some(Value::Object(defs)) = schema.get_mut("$defs") {
+            let candidates: Vec<String> = defs
+                .iter()
+                .filter(|(name, def)| {
+                    ref_counts.get(name.as_str()).copied().unwrap_or(0) == 1
+                        && def.is_object()
+                        && !has_any_ref(def)
+                })
+                .map(|(name, _)| name.clone())
+                .collect();
+            for name in candidates {
+                if let Some(def) = defs.remove(&name) {
+                    to_inline.insert(name, def);
+                }
+            }
+            defs.is_empty()
+        } else {
+            false
+        };
+
+        if remove_empty_defs {
+            schema.remove("$defs");
+        }
+        if to_inline.is_empty() {
+            break;
+        }
+        inline_refs_map(schema, &mut to_inline);
+    }
+
+    collapse_nullable_any_of(schema);
 }
 
 impl StokeMcpServer {
@@ -130,6 +363,7 @@ impl StokeMcpServer {
             templates,
             media_service,
             search_index,
+            semantic_search: Arc::new(NoopSemanticSearch),
             policy,
             dynamic_draft_only: None,
             default_caller,
@@ -169,6 +403,14 @@ impl StokeMcpServer {
         self
     }
 
+    /// Attaches a [`SemanticSearchIndex`] backend powering `semantic_search` and
+    /// `search_content(mode = "semantic" | "hybrid")`.
+    #[must_use]
+    pub fn with_semantic_search(mut self, semantic_search: Arc<dyn SemanticSearchIndex>) -> Self {
+        self.semantic_search = semantic_search;
+        self
+    }
+
     /// Returns a reference to the [`ContentStore`].
     #[must_use]
     pub const fn content_store(&self) -> &Arc<ContentStore> {
@@ -191,6 +433,12 @@ impl StokeMcpServer {
     #[must_use]
     pub const fn search_index(&self) -> &Arc<dyn SearchIndex> {
         &self.search_index
+    }
+
+    /// Returns a reference to the [`SemanticSearchIndex`].
+    #[must_use]
+    pub const fn semantic_search_index(&self) -> &Arc<dyn SemanticSearchIndex> {
+        &self.semantic_search
     }
 
     /// Returns the active server-wide [`McpPolicy`].
@@ -632,19 +880,21 @@ mod tests {
         let tools = list_resp["result"]["tools"]
             .as_array()
             .expect("tools array");
-        assert_eq!(tools.len(), 22, "expected exactly 22 canonical Stoke tools");
+        assert_eq!(tools.len(), 24, "expected exactly 24 canonical Stoke tools");
 
         let tools_by_name: HashMap<&str, &Value> = tools
             .iter()
             .map(|tool| (tool["name"].as_str().expect("tool name"), tool))
             .collect();
 
-        // Exact R3.1 §3 matrix: (name, readOnlyHint, destructiveHint, idempotentHint, openWorldHint)
-        let expected_matrix: [(&str, bool, bool, bool, bool); 22] = [
+        // Exact R3.1 §3 + R8.1 Wave 4 matrix: (name, readOnlyHint, destructiveHint, idempotentHint, openWorldHint)
+        let expected_matrix: [(&str, bool, bool, bool, bool); 24] = [
             ("get_site_map", true, false, true, false),
             ("list_blueprints", true, false, true, false),
             ("get_blueprint_json_schema", true, false, true, false),
             ("query_entries", true, false, true, false),
+            ("search_content", true, false, true, false),
+            ("semantic_search", true, false, true, false),
             ("get_entry", true, false, true, false),
             ("list_assets", true, false, true, false),
             ("create_collection", false, false, true, false),
@@ -963,13 +1213,14 @@ mod tests {
     #[tokio::test]
     async fn streamable_http_service_builder_and_accessors_work() {
         let (_dir, server) = build_test_server(McpPolicy::default()).await;
-        assert_eq!(server.tool_router().list_all().len(), 22);
+        assert_eq!(server.tool_router().list_all().len(), 24);
         assert!(!server.policy().read_only);
         assert!(!server.policy().draft_only_policy);
         let _ = server.content_store();
         let _ = server.templates();
         let _ = server.media_service();
         let _ = server.search_index();
+        let _ = server.semantic_search_index();
         let _ = server.audit_sink();
         let _ = server.review_sink();
 
@@ -977,6 +1228,56 @@ mod tests {
             StreamableHttpServerConfig::default()
                 .with_allowed_origins(["http://127.0.0.1:8000", "http://localhost:8000"])
                 .enforce_origin_validation(),
+        );
+    }
+
+    #[tokio::test]
+    async fn slim_input_schema_inlines_leaf_defs_and_preserves_recursive_defs() {
+        let (_dir, server) = build_test_server(McpPolicy::default()).await;
+        let tools = server.tool_router().list_all();
+
+        for tool in &tools {
+            let schema = tool.input_schema.as_ref();
+            assert!(
+                !schema.contains_key("$schema")
+                    && !schema.contains_key("title")
+                    && !schema.contains_key("description"),
+                "tool '{}' should not include redundant root schema metadata",
+                tool.name
+            );
+        }
+
+        let search_tool = tools
+            .iter()
+            .find(|t| t.name == "search_content")
+            .expect("search_content tool");
+        assert!(
+            !search_tool.input_schema.contains_key("$defs"),
+            "search_content should inline SearchModeParam"
+        );
+        let mode_prop = &search_tool.input_schema["properties"]["mode"];
+        assert_eq!(mode_prop["enum"], json!(["keyword", "semantic", "hybrid"]));
+
+        let query_tool = tools
+            .iter()
+            .find(|t| t.name == "query_entries")
+            .expect("query_entries tool");
+        assert!(
+            !query_tool.input_schema.contains_key("$defs"),
+            "query_entries should transitively inline single-use WhereClauseParam/WhereOperatorParam"
+        );
+        assert!(
+            query_tool.input_schema["properties"]["where"]["items"]["properties"]["op"]["enum"]
+                .is_array()
+        );
+
+        let nav_tool = tools
+            .iter()
+            .find(|t| t.name == "upsert_navigation")
+            .expect("upsert_navigation tool");
+        assert!(
+            nav_tool.input_schema.contains_key("$defs"),
+            "upsert_navigation must retain its recursive navigation node $defs"
         );
     }
 }

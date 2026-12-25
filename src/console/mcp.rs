@@ -7,23 +7,29 @@
 //! installed before `Application::run()` in `src/main.rs` so `.env` `LOG_CHANNEL=stdout` can
 //! never attach a `stdout` writer).
 
-use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use laravel::config::database::{ConnectionConfig as DbConnectionConfig, SqliteOptions};
+use laravel::config::ai::Ai;
 use laravel::console::{Console, clap};
-use stoke_core::search::{SearchIndex, SqliteFts5Search};
+use stoke_core::search::{SearchIndex, SemanticSearchIndex, SqliteFts5Search};
 use stoke_core::store::ContentWatcher;
 use stoke_mcp::{
     CompositeAuditSink, EditorialReviewSink, McpAuditSink, McpPolicy, StokeMcpServer,
 };
 use tracing_subscriber::EnvFilter;
 
-use crate::app::connection_source_ready;
+use crate::compat::ai::build_ai_config_for_workspace;
+use crate::console::workspace_db::{
+    is_same_workspace, parse_dotenv_file, probe_workspace_sql_connection,
+    resolve_workspace_signing_key,
+};
 use crate::services::mcp_sinks::{ReverbMcpEventHook, SqlAuditSink, SqlEditorialReviewSink};
-use crate::state::{AppState, generate_ephemeral_signing_key};
+use crate::services::semantic_search::LaravelSemanticSearch;
+use crate::state::AppState;
+
+const STDIO_CONN_PREFIX: &str = "stoke_mcp_stdio";
 
 /// Returns `true` when process CLI arguments invoke the `mcp` (or `stoke:mcp`) command.
 ///
@@ -202,243 +208,101 @@ pub async fn build_mcp_server_from_state(
         policy,
     );
 
-    // Connect operational SQL audit & editorial review sinks when running inside a booted
-    // application context with a migrated database (skipped under `--read-only` so read-only
-    // sessions perform zero disk writes).
-    if !policy.read_only
-        && let Some(ctx) = laravel::context::Context::current()
-    {
-        match resolve_stdio_sql_connection(state.root()).await {
-            Some(connection_opt) => {
-                let mut sql_audit = SqlAuditSink::new(ctx.clone());
-                let mut sql_review = SqlEditorialReviewSink::new(ctx.clone());
-                if let Some(ref conn_name) = connection_opt {
-                    sql_audit = sql_audit.with_connection(conn_name.clone());
-                    sql_review = sql_review.with_connection(conn_name.clone());
+    // Attach read-only semantic vector search and operational SQL audit/editorial review sinks
+    // using a SINGLE workspace DB probe so external `--path` pools never collide or get torn down
+    // while in use, and invalid external AI configs never open or leak a DB pool.
+    if let Some(ctx) = laravel::context::Context::current() {
+        let same_workspace = is_same_workspace(state.root()).await;
+
+        let mut want_semantic = state.config.ai.enabled && state.config.ai.embeddings.enabled;
+        let mut external_ws_ai: Option<Ai> = None;
+        if want_semantic && !same_workspace {
+            let host_ai = laravel::config().section::<Ai>().clone();
+            match build_ai_config_for_workspace(&host_ai, &state.config) {
+                Ok(ws_ai) => {
+                    external_ws_ai = Some(ws_ai);
                 }
-                let audit_sink: Arc<dyn McpAuditSink> = Arc::new(CompositeAuditSink::new(
-                    Arc::new(sql_audit),
-                    Arc::new(ReverbMcpEventHook::new(ctx)),
-                ));
-                let review_sink: Arc<dyn EditorialReviewSink> = Arc::new(sql_review);
-                server = server
-                    .with_audit_sink(audit_sink)
-                    .with_review_sink(review_sink);
+                Err(err) => {
+                    // Fail closed before touching any database pool: never inherit the host
+                    // workspace's AI provider when an external `--path` workspace has invalid AI config.
+                    tracing::warn!(
+                        target: "stoke::mcp",
+                        root = %state.root().display(),
+                        error = %err,
+                        "disabling semantic search for external MCP workspace due to invalid AI configuration"
+                    );
+                    want_semantic = false;
+                }
             }
-            None if policy.draft_only_policy => {
+        }
+
+        let want_ops = !policy.read_only;
+
+        let mut table_sets: Vec<&[&str]> = Vec::new();
+        let semantic_idx = if want_semantic {
+            let idx = table_sets.len();
+            table_sets.push(&["entry_embeddings"]);
+            Some(idx)
+        } else {
+            None
+        };
+        let ops_idx = if want_ops {
+            let idx = table_sets.len();
+            table_sets.push(&["editorial_reviews", "audit_logs"]);
+            Some(idx)
+        } else {
+            None
+        };
+
+        if !table_sets.is_empty() {
+            if let Some((connection_opt, probes)) =
+                probe_workspace_sql_connection(state.root(), STDIO_CONN_PREFIX, &table_sets).await
+            {
+                if semantic_idx.is_some_and(|i| probes[i]) {
+                    let mut semantic = LaravelSemanticSearch::from_state(state, ctx.clone());
+                    if let Some(ref conn_name) = connection_opt {
+                        semantic = semantic.with_connection(conn_name.clone());
+                    }
+                    if let Some(ws_ai) = external_ws_ai {
+                        semantic = semantic.with_ai_config(ws_ai);
+                    }
+                    let semantic_arc: Arc<dyn SemanticSearchIndex> = Arc::new(semantic);
+                    server = server.with_semantic_search(semantic_arc);
+                }
+
+                if ops_idx.is_some_and(|i| probes[i]) {
+                    let mut sql_audit = SqlAuditSink::new(ctx.clone());
+                    let mut sql_review = SqlEditorialReviewSink::new(ctx.clone());
+                    if let Some(ref conn_name) = connection_opt {
+                        sql_audit = sql_audit.with_connection(conn_name.clone());
+                        sql_review = sql_review.with_connection(conn_name.clone());
+                    }
+                    let audit_sink: Arc<dyn McpAuditSink> = Arc::new(CompositeAuditSink::new(
+                        Arc::new(sql_audit),
+                        Arc::new(ReverbMcpEventHook::new(ctx)),
+                    ));
+                    let review_sink: Arc<dyn EditorialReviewSink> = Arc::new(sql_review);
+                    server = server
+                        .with_audit_sink(audit_sink)
+                        .with_review_sink(review_sink);
+                } else if want_ops && policy.draft_only_policy {
+                    tracing::warn!(
+                        target: "stoke::mcp",
+                        root = %state.root().display(),
+                        "draft-only stdio session has no migrated operational database; downgraded drafts will not appear in /cp/ai-inbox until `stoke migrate --force` is run"
+                    );
+                }
+            } else if want_ops && policy.draft_only_policy {
                 tracing::warn!(
                     target: "stoke::mcp",
                     root = %state.root().display(),
                     "draft-only stdio session has no migrated operational database; downgraded drafts will not appear in /cp/ai-inbox until `stoke migrate --force` is run"
                 );
             }
-            None => {}
         }
     }
 
     Ok(server)
-}
-
-fn external_workspace_connection_name(root: &Path) -> String {
-    let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let hex = blake3::hash(canonical.to_string_lossy().as_bytes()).to_hex();
-    format!("stoke_mcp_stdio_{}", &hex[..16])
-}
-
-/// Probes whether `root` has a reachable, migrated operational database (`audit_logs` and
-/// `editorial_reviews` tables) without creating stray empty SQLite files.
-///
-/// Returns:
-/// - `Some(None)` to use the application's default database connection.
-/// - `Some(Some(name))` to use a per-workspace named connection for an explicit `--path`.
-/// - `None` when no migrated operational database is available.
-async fn resolve_stdio_sql_connection(root: &Path) -> Option<Option<String>> {
-    let base_path = laravel::config().app.base_path.clone();
-    let matches_app_state = laravel::resolve::<AppState>()
-        .await
-        .is_ok_and(|app_state| paths_match(root, app_state.root()));
-    let same_workspace = paths_match(root, &base_path) || matches_app_state;
-
-    if same_workspace {
-        let manager = laravel::db::manager();
-        let default_name = manager.default_connection_name();
-        let cfg = manager.configuration(&default_name).ok()?;
-        if !connection_source_ready(&cfg.source, &base_path) {
-            return None;
-        }
-        let conn = manager.connection(&default_name).ok()?;
-        if has_mcp_tables(&conn).await {
-            return Some(None);
-        }
-        return None;
-    }
-
-    // Explicit `--path <DIR>` targeting a different workspace: inspect `<root>/.env` and
-    // `<root>/storage/stoke.sqlite` without creating missing database files, using a
-    // per-workspace connection name so concurrent external workspaces never collide.
-    let conn_cfg = build_external_workspace_db_config(root)?;
-    let conn_name = external_workspace_connection_name(root);
-    let manager = laravel::db::manager();
-    manager.add_connection(conn_name.clone(), conn_cfg);
-    let conn = manager.connection(&conn_name).ok()?;
-    if has_mcp_tables(&conn).await {
-        return Some(Some(conn_name));
-    }
-    None
-}
-
-async fn has_mcp_tables(conn: &laravel::db::Connection) -> bool {
-    let has_reviews = conn
-        .schema()
-        .has_table("editorial_reviews")
-        .await
-        .unwrap_or(false);
-    let has_audit = conn.schema().has_table("audit_logs").await.unwrap_or(false);
-    has_reviews && has_audit
-}
-
-fn paths_match(a: &Path, b: &Path) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => a == b,
-    }
-}
-
-/// Resolves a SQLite path or `sqlite:` URL strictly relative to `root` (never `cwd`),
-/// returning a read/write `ConnectionConfig` only when the database file already exists on disk.
-fn resolve_existing_sqlite_db_config(raw: &str, root: &Path) -> Option<DbConnectionConfig> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == ":memory:" {
-        return None;
-    }
-
-    let path_str = if let Some(rest) = trimmed.strip_prefix("sqlite:") {
-        if rest.contains(":memory:") || rest.contains("mode=memory") {
-            return None;
-        }
-        let path_part = rest.split('?').next().unwrap_or("");
-        path_part.strip_prefix("//").unwrap_or(path_part)
-    } else {
-        trimmed
-    };
-
-    if path_str.is_empty() || path_str == ":memory:" {
-        return None;
-    }
-
-    let candidate = Path::new(path_str);
-    let resolved = if candidate.is_absolute() {
-        candidate.to_path_buf()
-    } else {
-        root.join(candidate)
-    };
-    if !resolved.is_file() {
-        return None;
-    }
-    let canonical = std::fs::canonicalize(&resolved).unwrap_or(resolved);
-    let opts = SqliteOptions::new()
-        .filename(canonical)
-        .create_if_missing(false);
-    Some(DbConnectionConfig::sqlite(opts))
-}
-
-fn build_external_workspace_db_config(root: &Path) -> Option<DbConnectionConfig> {
-    let dotenv = parse_dotenv_file(&root.join(".env"));
-    let db_conn = dotenv
-        .get("DB_CONNECTION")
-        .map(String::as_str)
-        .unwrap_or("sqlite");
-
-    if let Some(url) = dotenv.get("DATABASE_URL").filter(|v| !v.is_empty()) {
-        if url.starts_with("sqlite:") {
-            return resolve_existing_sqlite_db_config(url, root);
-        }
-        return Some(DbConnectionConfig::new(url.clone()));
-    }
-
-    if db_conn != "sqlite" {
-        return None;
-    }
-
-    let db_database = dotenv
-        .get("DB_DATABASE")
-        .map(String::as_str)
-        .filter(|v| !v.is_empty())
-        .unwrap_or("storage/stoke.sqlite");
-
-    resolve_existing_sqlite_db_config(db_database, root)
-}
-
-fn parse_dotenv_value(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if let Some(first) = trimmed.chars().next()
-        && (first == '"' || first == '\'')
-    {
-        let rest = &trimmed[first.len_utf8()..];
-        let mut out = String::with_capacity(rest.len());
-        let mut chars = rest.chars();
-        while let Some(ch) = chars.next() {
-            if first == '"' && ch == '\\' {
-                if let Some(escaped) = chars.next() {
-                    out.push(escaped);
-                }
-                continue;
-            }
-            if ch == first {
-                return out;
-            }
-            out.push(ch);
-        }
-        return out;
-    }
-
-    // Strip inline `# ...` comments preceded by whitespace on unquoted values while preserving
-    // `#` inside tokens like hex colors (`#1B1B1F`) or URL fragments.
-    let mut prev_ws = false;
-    for (idx, ch) in trimmed.char_indices() {
-        if ch == '#' && prev_ws {
-            return trimmed[..idx].trim_end().to_owned();
-        }
-        prev_ws = ch.is_whitespace();
-    }
-    trimmed.to_owned()
-}
-
-fn parse_dotenv_file(path: &Path) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    let Ok(contents) = std::fs::read_to_string(path) else {
-        return map;
-    };
-    for raw_line in contents.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let line = line.strip_prefix("export ").map(str::trim).unwrap_or(line);
-        let Some((k, v)) = line.split_once('=') else {
-            continue;
-        };
-        let key = k.trim();
-        if key.is_empty() {
-            continue;
-        }
-        map.insert(key.to_owned(), parse_dotenv_value(v));
-    }
-    map
-}
-
-fn resolve_workspace_signing_key(dotenv: &HashMap<String, String>) -> Arc<[u8]> {
-    for key in ["STOKE_MEDIA_SIGNING_KEY", "APP_KEY"] {
-        if let Some(val) = std::env::var(key)
-            .ok()
-            .or_else(|| dotenv.get(key).cloned())
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty())
-        {
-            return Arc::from(val.as_bytes());
-        }
-    }
-    generate_ephemeral_signing_key()
 }
 
 /// Loads a Stoke workspace from `root` and constructs a ready-to-serve [`StokeMcpServer`].
@@ -642,7 +506,7 @@ mod tests {
         line.clear();
         reader.read_line(&mut line).await.unwrap();
         let list_resp: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
-        assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 22);
+        assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 24);
 
         drop(client_write);
         drop(reader);
@@ -709,6 +573,10 @@ mod tests {
 
     #[test]
     fn external_workspace_db_config_resolves_relative_sqlite_url_against_target_root() {
+        use crate::console::workspace_db::{
+            build_external_workspace_db_config, external_workspace_connection_name,
+        };
+
         let dir_a = TempDir::new().expect("temp dir a");
         let dir_b = TempDir::new().expect("temp dir b");
 
@@ -734,8 +602,107 @@ mod tests {
 
         // Distinct roots receive distinct connection names so concurrent workspaces never collide.
         assert_ne!(
-            external_workspace_connection_name(dir_a.path()),
-            external_workspace_connection_name(dir_b.path())
+            external_workspace_connection_name(STDIO_CONN_PREFIX, dir_a.path()),
+            external_workspace_connection_name(STDIO_CONN_PREFIX, dir_b.path())
         );
+    }
+
+    #[tokio::test]
+    async fn external_mcp_workspace_probing_does_not_teardown_semantic_pool_or_leak_on_bad_ai_config()
+    {
+        use crate::console::workspace_db::external_workspace_connection_name;
+        use laravel::config::database::{ConnectionConfig as DbConnectionConfig, SqliteOptions};
+
+        let host_dir = build_mcp_fixture(false);
+        let app = crate::app::configure_with_root(host_dir.path())
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_envs([
+                ("APP_ENV", "testing"),
+                (
+                    "APP_KEY",
+                    "base64:dGVzdC1zdG9rZS1tY3AtcG9vbC10ZXN0LWtleS0zMmI=",
+                ),
+                ("DB_CONNECTION", "sqlite"),
+                ("DATABASE_URL", "sqlite::memory:"),
+                ("OPENAI_API_KEY", "sk-test-mcp-stdio-key"),
+            ])
+            .create();
+        app.command("migrate --force").await.assert_successful();
+
+        // 1. External workspace WITH `entry_embeddings` ONLY (missing `editorial_reviews`/`audit_logs`):
+        //    probing ops tables must NOT tear down the connection needed by semantic search!
+        let ext_semantic_only = build_mcp_fixture(false);
+        write_file(
+            ext_semantic_only.path(),
+            "config/stoke.yaml",
+            "brand:\n  name: Ext Semantic\nai:\n  enabled: true\n  provider: openai\n  embeddings:\n    enabled: true\nsites:\n  - handle: default\n    name: Default\n    locale: en\n    url_prefix: /\n    url: https://example.com\n    default: true\n",
+        );
+        let ext_db_path = ext_semantic_only.path().join("storage/stoke.sqlite");
+        fs::create_dir_all(ext_db_path.parent().unwrap()).expect("create storage dir");
+
+        app.scope(async || {
+            let conn = laravel::db::manager()
+                .connect(DbConnectionConfig::sqlite(
+                    SqliteOptions::new()
+                        .filename(&ext_db_path)
+                        .create_if_missing(true),
+                ))
+                .expect("create ext sqlite");
+            laravel::db::query!(&conn, "CREATE TABLE entry_embeddings (id INTEGER PRIMARY KEY)")
+                .statement()
+                .await
+                .expect("create entry_embeddings");
+            conn.close().await;
+
+            let _srv = build_mcp_server_for_workspace(ext_semantic_only.path(), false, false)
+                .await
+                .expect("build mcp server for semantic-only external workspace");
+
+            let expected_conn =
+                external_workspace_connection_name(STDIO_CONN_PREFIX, ext_semantic_only.path());
+            assert!(
+                laravel::db::manager().connection(&expected_conn).is_ok(),
+                "semantic connection must remain registered when ops tables are absent"
+            );
+            laravel::db::manager().remove_connection(&expected_conn);
+        })
+        .await;
+
+        // 2. External read-only workspace with invalid AI provider must NOT leak any DB connection.
+        let ext_bad_ai = build_mcp_fixture(false);
+        write_file(
+            ext_bad_ai.path(),
+            "config/stoke.yaml",
+            "brand:\n  name: Ext Bad AI\nai:\n  enabled: true\n  provider: nonexistent_provider\n  embeddings:\n    enabled: true\nsites:\n  - handle: default\n    name: Default\n    locale: en\n    url_prefix: /\n    url: https://example.com\n    default: true\n",
+        );
+        let bad_db_path = ext_bad_ai.path().join("storage/stoke.sqlite");
+        fs::create_dir_all(bad_db_path.parent().unwrap()).expect("create storage dir");
+
+        app.scope(async || {
+            let conn = laravel::db::manager()
+                .connect(DbConnectionConfig::sqlite(
+                    SqliteOptions::new()
+                        .filename(&bad_db_path)
+                        .create_if_missing(true),
+                ))
+                .expect("create bad ai sqlite");
+            laravel::db::query!(&conn, "CREATE TABLE entry_embeddings (id INTEGER PRIMARY KEY)")
+                .statement()
+                .await
+                .expect("create entry_embeddings");
+            conn.close().await;
+
+            let _srv = build_mcp_server_for_workspace(ext_bad_ai.path(), true, false)
+                .await
+                .expect("build read-only mcp server with invalid external ai config");
+
+            let leaked_conn =
+                external_workspace_connection_name(STDIO_CONN_PREFIX, ext_bad_ai.path());
+            assert!(
+                laravel::db::manager().connection(&leaked_conn).is_err(),
+                "invalid external AI config must not open or leak a database connection"
+            );
+        })
+        .await;
     }
 }

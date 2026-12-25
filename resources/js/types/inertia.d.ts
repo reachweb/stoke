@@ -93,6 +93,26 @@ export interface SharedReverbConfig {
     authEndpoint: string;
 }
 
+export interface SharedAiCapabilities {
+    text: boolean;
+    embeddings: boolean;
+    classification: boolean;
+    images: boolean;
+    audio: boolean;
+    transcription: boolean;
+    altText: boolean;
+}
+
+export interface SharedAiConfig {
+    enabled: boolean;
+    draftOnlyPolicy: boolean;
+    modelTier: 'cheapest' | 'balanced' | 'smartest' | string;
+    capabilities: SharedAiCapabilities;
+    semanticSearchEnabled: boolean;
+    dailyTokenUsage: number;
+    dailyTokenBudget: number | null;
+}
+
 export interface SharedPageProps {
     brand: SharedBrand;
     auth: SharedAuth;
@@ -102,6 +122,7 @@ export interface SharedPageProps {
     flash: SharedFlash;
     aiPendingCount: number;
     reverb?: SharedReverbConfig;
+    ai?: SharedAiConfig;
     errors: Record<string, string>;
     [key: string]: unknown;
 }

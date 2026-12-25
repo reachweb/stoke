@@ -29,6 +29,7 @@ use laravel::axum::extract::FromRequest;
 use laravel::axum::response::Response as AxumResponse;
 use laravel::broadcast;
 use laravel::container::Inject;
+use laravel::db;
 use laravel::http::header::{CACHE_CONTROL, HeaderValue, X_CONTENT_TYPE_OPTIONS};
 use laravel::http::{IntoResponse, Json, Redirect, Request, Response, StatusCode};
 use laravel::inertia::{self, Inertia, props};
@@ -51,6 +52,7 @@ use stoke_core::store::{ContentGraph, StoreError, UpsertEntryInput};
 use stoke_media::preset_url;
 use tokio::sync::OnceCell;
 
+use crate::compat::workflow::chrono_to_jiff;
 use crate::compat::inertia::{FieldError, live_on_private, render_cp, to_invalid_input};
 use crate::events::EntrySaved;
 use crate::http::precognition::{
@@ -2247,17 +2249,21 @@ pub(crate) async fn record_cp_audit(
     after_hash: Option<String>,
 ) {
     let actor_id = Some(user.id.to_string());
-    let _ = create!(AuditLog {
-        actor_type: "human",
-        actor_id: actor_id,
-        transport: Some("cp".to_owned()),
-        action: action,
-        target_path: target_path,
-        diff_summary: diff_summary,
-        before_hash: before_hash,
-        after_hash: after_hash,
-        outcome: "ok",
-        duration_ms: None,
+    let action_owned = action.to_owned();
+    let _ = db::transaction(async move |_tx| {
+        create!(AuditLog {
+            actor_type: "human",
+            actor_id: actor_id,
+            transport: Some("cp".to_owned()),
+            action: action_owned,
+            target_path: target_path,
+            diff_summary: diff_summary,
+            before_hash: before_hash,
+            after_hash: after_hash,
+            outcome: "ok",
+            duration_ms: None,
+        })
+        .await
     })
     .await;
 }
@@ -3547,6 +3553,19 @@ pub async fn bulk(
                 delete_all_autosaves_for_entry(&entry.id).await;
                 cleanup_entry_workflows_on_delete(&entry.id, &entry.site).await;
                 delete_localization_states_for_entry(&entry.id).await;
+                {
+                    let entry_id_key = entry.id.clone();
+                    let now_ts =
+                        chrono_to_jiff(Utc::now()).unwrap_or_else(|_| laravel::now().timestamp());
+                    let _ = db::transaction(async move |_tx| {
+                        db::query!(
+                            "UPDATE ai_proposals SET status = 'rejected', decided_at = {now_ts}, updated_at = {now_ts} WHERE kind = 'seo_metadata' AND status = 'pending' AND target_key = {entry_id_key}"
+                        )
+                        .update()
+                        .await
+                    })
+                    .await;
+                }
                 let deleted_title = entry_display_title(entry);
                 broadcast_entry_deleted(entry, &deleted_title, Some(user.name.clone())).await;
                 affected_ids.push(entry.id.clone());
@@ -4186,6 +4205,18 @@ pub async fn destroy(
     delete_all_autosaves_for_entry(&id).await;
     cleanup_entry_workflows_on_delete(&id, &existing.site).await;
     delete_localization_states_for_entry(&id).await;
+    {
+        let entry_id_key = id.clone();
+        let now_ts = chrono_to_jiff(Utc::now()).unwrap_or_else(|_| laravel::now().timestamp());
+        let _ = db::transaction(async move |_tx| {
+            db::query!(
+                "UPDATE ai_proposals SET status = 'rejected', decided_at = {now_ts}, updated_at = {now_ts} WHERE kind = 'seo_metadata' AND status = 'pending' AND target_key = {entry_id_key}"
+            )
+            .update()
+            .await
+        })
+        .await;
+    }
 
     let deleted_rel = existing.source_path.to_string_lossy().replace('\\', "/");
     record_cp_audit(

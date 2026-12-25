@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -27,6 +27,7 @@ fast_image_resize = { version = "6.2", features = ["image", "rayon"] }
 getrandom = "0.4"
 gix = { version = "0.91", default-features = false, features = ["basic", "status", "revision", "blob-diff", "index", "attributes", "excludes", "sha1", "parallel"] }
 hex = "0.4"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hmac = "0.13"
 http = "1"
 html5ever = "0.40"
@@ -35,7 +36,8 @@ image-webp = "0.2"
 imagesize = { version = "0.15", default-features = false, features = ["jpeg", "png", "gif", "webp", "heif", "ico", "bmp"] }
 indexmap = { version = "2", features = ["serde"] }
 jsonschema = { version = "0.64", default-features = false, features = ["idna"] }
-laravel-rust = { version = "0.4.0", default-features = false, features = [
+laravel-rust = { version = "0.5.0", default-features = false, features = [
+    "ai",
     "inertia",
     "minijinja",
     "database-sqlite",
@@ -96,6 +98,18 @@ name = "framework_smoke"
 path = "tests/integration/framework_smoke.rs"
 
 [[test]]
+name = "ai_foundation"
+path = "tests/integration/ai_foundation.rs"
+
+[[test]]
+name = "cp_ai_actions"
+path = "tests/integration/cp_ai_actions.rs"
+
+[[test]]
+name = "cp_ai_studio"
+path = "tests/integration/cp_ai_studio.rs"
+
+[[test]]
 name = "migrations_test"
 path = "tests/integration/migrations_test.rs"
 
@@ -134,6 +148,10 @@ path = "tests/integration/cp_auth.rs"
 [[test]]
 name = "cp_search"
 path = "tests/integration/cp_search.rs"
+
+[[test]]
+name = "semantic_search"
+path = "tests/integration/semantic_search.rs"
 
 [[test]]
 name = "cp_entries_index"
@@ -199,6 +217,7 @@ harness = false
 base64.workspace = true
 blake3.workspace = true
 chrono.workspace = true
+futures-util.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 hmac.workspace = true
@@ -212,6 +231,7 @@ serde-saphyr.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

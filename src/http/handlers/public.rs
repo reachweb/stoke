@@ -355,6 +355,11 @@ pub async fn resolve(state: Inject<AppState>, request: Request) -> Response {
     )
     .await;
 
+    let site_locale = resolved.route_match.site().locale.trim();
+    if !site_locale.is_empty() && laravel::context::Context::current().is_some() {
+        laravel::lang::set_locale(site_locale);
+    }
+
     match &resolved.route_match {
         RouteMatch::NotFound { .. } => render_not_found_response(
             &state,

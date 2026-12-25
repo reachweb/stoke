@@ -62,6 +62,8 @@ Variables merge from lowest to highest precedence. Later layers override earlier
 | `seo_head` | `seo_head(title=none, description=none, image=none, canonical=none, noindex=none)` — emits `<title>`, meta, OG, Twitter, `hreflang`, and JSON-LD. See `.agents/skills/stoke-media-seo/SKILL.md`. |
 | `vite` | `vite('resources/css/site.css', 'resources/js/site.js')` — emits Vite+ HMR tags in local dev (`public/hot`) or hashed `/build/assets/*` `<link>`/`<script type="module">` tags from `public/build/manifest.json` in production and static exports. |
 | `asset` | `asset('favicon.svg')` — resolves a static file path under `public/` to a safe root-relative URL (`/favicon.svg`). |
+| `__` | `__("Welcome back, :Name!", name=entry.author)` — translates UI copy from `lang/<locale>.json` for the active `site.locale` (across public SSR, `stoke build --static`, Live Preview, and HTTP MCP previews) with `:name` / `:Name` / `:NAME` placeholder substitution; always HTML auto-escaped, falling back to English passthrough when no translation matches or outside a booted application context (e.g. `stoke mcp` stdio). |
+| `trans_choice` | `trans_choice(count, ":count article", ":count articles", count="1,204")` — selects CLDR singular/plural wording from `lang/<locale>.json` for numeric `count` in the active `site.locale` and fills `:count` plus keyword placeholders. Run `stoke lang:publish <locale>` to initialize a site language file. |
 
 ## Visual Click-to-Edit Markers (Split-Screen Live Preview)
 

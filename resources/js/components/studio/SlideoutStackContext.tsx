@@ -27,6 +27,10 @@ export interface SlideoutLayer {
     headerMeta?: React.ReactNode;
     /** Omits the pill or breadcrumb above the title, for slideouts about the page itself. */
     hideTrail?: boolean;
+    /** Optional max-width utility overriding the default 672px panel width (e.g. `max-w-[480px]`). */
+    widthClass?: string;
+    /** Omits the default SlideoutDrawer header when `renderContent` renders its own accessible header. */
+    hideDefaultHeader?: boolean;
     /** Parent context label shown in depth-0 pill (`Opened from: Articles`). */
     parentTitle?: string;
     /** Target full-editor URL (used when max nesting depth is reached or when expanding). */
@@ -73,6 +77,8 @@ export interface OpenCustomSlideoutOptions {
     parentTitle?: string;
     editUrl?: string;
     hideTrail?: boolean;
+    widthClass?: string;
+    hideDefaultHeader?: boolean;
     /** Control to focus on close; defaults to the focused element. */
     openerElement?: HTMLElement | null;
     renderContent: NonNullable<SlideoutLayer['renderContent']>;
@@ -131,6 +137,9 @@ export function SlideoutStackProvider({ children }: { children: React.ReactNode 
             }
 
             const id = layerInit.id ?? `slideout-${slideoutSeq++}`;
+            if (layersRef.current.some((existing) => existing.id === id)) {
+                return id;
+            }
             const opener =
                 layerInit.openerElement ??
                 (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
@@ -145,7 +154,9 @@ export function SlideoutStackProvider({ children }: { children: React.ReactNode 
                 openerElement: opener,
             };
 
-            setLayers((prev) => [...prev, nextLayer]);
+            setLayers((prev) =>
+                prev.some((existing) => existing.id === id) ? prev : [...prev, nextLayer],
+            );
             return id;
         },
         [],

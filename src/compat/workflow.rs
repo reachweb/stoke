@@ -214,6 +214,32 @@ impl WorkflowController {
         workflow::find(run_id).await
     }
 
+    /// Reads the journaled output of a completed step.
+    ///
+    /// `RunInfo` lists steps without their output, so this queries the `workflow_steps` table of the
+    /// `database` workflow store (created by `laravel::workflow::tables!()`). Returns `Ok(None)` when
+    /// the step has no recorded output there or it doesn't decode as `T`.
+    pub async fn step_output<T: DeserializeOwned>(
+        run_id: RunId,
+        step: &str,
+    ) -> laravel::Result<Option<T>> {
+        #[derive(laravel::db::FromRow)]
+        struct StepOutputRow {
+            output: Option<String>,
+        }
+
+        let row: Option<StepOutputRow> = laravel::db::table("workflow_steps")
+            .select(["output"])
+            .filter(laravel::db::col("run_id").eq(run_id.to_string()))
+            .filter(laravel::db::col("kind").eq("step"))
+            .filter(laravel::db::col("name").eq(step))
+            .first()
+            .await?;
+        Ok(row
+            .and_then(|row| row.output)
+            .and_then(|output| serde_json::from_str(&output).ok()))
+    }
+
     /// Look up the current [`WorkflowRunStatus`] for `run_id`, or `Ok(None)` if no run exists.
     pub async fn status(run_id: RunId) -> laravel::Result<Option<WorkflowRunStatus>> {
         Ok(workflow::find(run_id).await?.map(|info| info.status().into()))

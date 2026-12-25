@@ -1,7 +1,7 @@
-//! All 22 canonical Stoke CMS MCP tools split by domain:
+//! All 24 canonical Stoke CMS MCP tools split by domain:
 //!
 //! - [`introspection`][]: `get_site_map`, `list_blueprints`, `get_blueprint_json_schema`,
-//!   `query_entries`, `get_entry`, `list_assets` (`mcp:read`)
+//!   `query_entries`, `search_content`, `semantic_search`, `get_entry`, `list_assets` (`mcp:read`)
 //! - [`authoring`][]: `create_collection`, `create_blueprint`, `upsert_entry`, `delete_entry`,
 //!   `upsert_global`, `upsert_navigation` (`mcp:schema` / `mcp:write` / `mcp:publish`)
 //! - [`taxonomies`][]: `query_terms`, `get_term`, `create_taxonomy`, `delete_taxonomy`,
@@ -1043,6 +1043,7 @@ tree:
                     credit: None,
                     focal_point: Some([0.25, 0.75]),
                     custom: None,
+                    ..Default::default()
                 },
             )
             .await

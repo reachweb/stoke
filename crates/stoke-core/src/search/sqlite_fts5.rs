@@ -2,11 +2,16 @@
 //! transactional upserts, XSS-safe `<mark>` snippets, and reactive [`StoreEvent`] sync.
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rusqlite::{Connection, MAIN_DB, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{
+    Connection, MAIN_DB, OpenFlags, OptionalExtension, TransactionBehavior, params,
+    params_from_iter,
+};
 use tokio::sync::{Mutex, broadcast};
 
 use crate::models::Entry;
@@ -760,33 +765,118 @@ impl SearchIndex for SqliteFts5Search {
             self.run_blocking(move |conn| {
                 let mut stmt = conn.prepare_cached(SEARCH_FTS_SQL)?;
                 let mut rows = stmt.query(params![&match_expr, &collection, &site, limit_i64])?;
-                let mut hits = Vec::new();
-                while let Some(row) = rows.next()? {
-                    let entry_id: String = row.get(0)?;
-                    let row_collection: String = row.get(1)?;
-                    let row_site: String = row.get(2)?;
-                    let title: String = row.get(3)?;
-                    let slug: String = row.get(4)?;
-                    let raw_snippet: String = row.get(5)?;
-                    let raw_score: f64 = row.get(6)?;
-                    let score = if raw_score == 0.0 { 0.0 } else { raw_score };
-
-                    hits.push(SearchHit {
-                        entry_id,
-                        collection: row_collection,
-                        site: row_site,
-                        title,
-                        slug,
-                        snippet: sanitize_snippet_with_sentinels(&raw_snippet),
-                        score,
-                    });
-                }
-
-                Ok(hits)
+                collect_fts_hits(&mut rows)
             })
             .await
         })
     }
+
+    fn search_scoped<'a>(
+        &'a self,
+        query: &'a str,
+        collections: Option<&'a [&'a str]>,
+        site: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<SearchHit>, SearchError>> {
+        if limit == 0 || collections.is_some_and(<[&str]>::is_empty) {
+            return Box::pin(async { Ok(Vec::new()) });
+        }
+
+        match collections {
+            None => self.search(query, None, site, limit),
+            Some([single]) => self.search(query, Some(*single), site, limit),
+            Some(cols) => {
+                let mut unique_cols: Vec<String> = Vec::with_capacity(cols.len());
+                for &col in cols {
+                    if !unique_cols.iter().any(|existing| existing == col) {
+                        unique_cols.push(col.to_owned());
+                    }
+                }
+                if unique_cols.len() == 1 {
+                    let single = unique_cols.pop().unwrap();
+                    let query = query.to_owned();
+                    let site = site.map(str::to_owned);
+                    return Box::pin(async move {
+                        self.search(&query, Some(single.as_str()), site.as_deref(), limit)
+                            .await
+                    });
+                }
+
+                let query = query.to_owned();
+                let site = site.map(str::to_owned);
+                Box::pin(async move {
+                    let tokens = sanitize_search_tokens(&query);
+                    if tokens.is_empty() {
+                        return Ok(Vec::new());
+                    }
+
+                    let match_expr = build_fts5_match_query(&tokens, true);
+                    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+
+                    self.run_blocking(move |conn| {
+                        let mut sql = String::from(
+                            "SELECT entry_id, collection, site, title, slug, \
+                                    snippet(content_fts, -1, char(2), char(3), '...', 24) AS raw_snippet, \
+                                    -bm25(content_fts, 0.0, 0.0, 0.0, 10.0, 5.0, 1.0) AS score \
+                             FROM content_fts \
+                             WHERE content_fts MATCH ?1 \
+                               AND (?2 IS NULL OR site = ?2) \
+                               AND collection IN (",
+                        );
+                        let mut bound = Vec::with_capacity(3 + unique_cols.len());
+                        bound.push(SqlValue::Text(match_expr));
+                        bound.push(match site {
+                            Some(s) => SqlValue::Text(s),
+                            None => SqlValue::Null,
+                        });
+                        for (idx, col) in unique_cols.into_iter().enumerate() {
+                            if idx > 0 {
+                                sql.push_str(", ");
+                            }
+                            let _ = write!(&mut sql, "?{}", idx + 3);
+                            bound.push(SqlValue::Text(col));
+                        }
+                        let limit_param = bound.len() + 1;
+                        let _ = write!(
+                            &mut sql,
+                            ") ORDER BY bm25(content_fts, 0.0, 0.0, 0.0, 10.0, 5.0, 1.0) ASC, entry_id ASC LIMIT ?{limit_param}"
+                        );
+                        bound.push(SqlValue::Integer(limit_i64));
+
+                        let mut stmt = conn.prepare(&sql)?;
+                        let mut rows = stmt.query(params_from_iter(bound))?;
+                        collect_fts_hits(&mut rows)
+                    })
+                    .await
+                })
+            }
+        }
+    }
+}
+
+fn collect_fts_hits(rows: &mut rusqlite::Rows<'_>) -> Result<Vec<SearchHit>, SearchError> {
+    let mut hits = Vec::new();
+    while let Some(row) = rows.next()? {
+        let entry_id: String = row.get(0)?;
+        let row_collection: String = row.get(1)?;
+        let row_site: String = row.get(2)?;
+        let title: String = row.get(3)?;
+        let slug: String = row.get(4)?;
+        let raw_snippet: String = row.get(5)?;
+        let raw_score: f64 = row.get(6)?;
+        let score = if raw_score == 0.0 { 0.0 } else { raw_score };
+
+        hits.push(SearchHit {
+            entry_id,
+            collection: row_collection,
+            site: row_site,
+            title,
+            slug,
+            snippet: sanitize_snippet_with_sentinels(&raw_snippet),
+            score,
+        });
+    }
+    Ok(hits)
 }
 
 fn entry_inherits_from(graph: &ContentGraph, candidate: &Entry, ancestor_id: &str) -> bool {
@@ -1695,5 +1785,81 @@ status: published
         let non_existent = dir.path().join("never-created.sqlite");
         assert!(!sqlite_file_has_table(&non_existent, "cache_locks"));
         assert!(!non_existent.exists());
+    }
+
+    #[tokio::test]
+    async fn search_scoped_pushes_multi_collection_filter_before_limit_without_starvation() {
+        let search = SqliteFts5Search::in_memory().await.unwrap();
+
+        // Seed 80 high-scoring entries in `articles` (title + slug + body match) so any
+        // post-LIMIT filter with limit=5 would be completely starved.
+        for i in 0..80 {
+            let entry = make_entry(
+                &format!("art-{i:03}"),
+                "articles",
+                "en",
+                &format!("focal-article-{i}"),
+                &format!("Focal Focal Focal Article {i}"),
+                "Focal photography notes in forbidden articles collection.",
+            );
+            search.index_entry(&entry).await.unwrap();
+        }
+
+        // Seed 2 lower-scoring matches across two allowed collections (`pages`, `notes`).
+        let page = make_entry(
+            "page-1",
+            "pages",
+            "en",
+            "studio",
+            "Studio Overview",
+            "Includes a single focal note in the body.",
+        );
+        let note = make_entry(
+            "note-1",
+            "notes",
+            "en",
+            "field-memo",
+            "Field Memo",
+            "Another focal observation in notes.",
+        );
+        let other_site_page = make_entry(
+            "page-fr",
+            "pages",
+            "fr",
+            "studio-fr",
+            "Studio FR",
+            "Focal note in French site.",
+        );
+        for e in [&page, &note, &other_site_page] {
+            search.index_entry(e).await.unwrap();
+        }
+
+        // Empty allowlist returns immediately with zero hits.
+        assert!(
+            search
+                .search_scoped("focal", Some(&[]), Some("en"), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Multi-collection pushdown returns both allowed collections even with limit=5.
+        let scoped = search
+            .search_scoped("focal", Some(&["pages", "notes"]), Some("en"), 5)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = scoped.iter().map(|h| h.entry_id.as_str()).collect();
+        assert_eq!(ids.len(), 2, "expected both allowed hits without starvation: {ids:?}");
+        assert!(ids.contains(&"page-1"));
+        assert!(ids.contains(&"note-1"));
+        assert!(!ids.contains(&"page-fr"));
+
+        // Trait-object dispatch (`Arc<dyn SearchIndex>`) uses the overridden pushdown cleanly.
+        let dyn_idx: Arc<dyn SearchIndex> = Arc::new(search);
+        let dyn_scoped = dyn_idx
+            .search_scoped("focal", Some(&["notes", "pages"]), Some("en"), 5)
+            .await
+            .unwrap();
+        assert_eq!(dyn_scoped.len(), 2);
     }
 }

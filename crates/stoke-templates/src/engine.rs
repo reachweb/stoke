@@ -26,7 +26,7 @@ use stoke_core::validation::{
 };
 
 use crate::filters::{DefaultMediaUrlResolver, MediaUrlResolver, register_filters};
-use crate::functions::register_functions;
+use crate::functions::{DefaultTemplateTranslator, TemplateTranslator, register_functions};
 use crate::seo::register_seo_function;
 use crate::vite::{SiteViteResolver, register_vite_functions};
 
@@ -198,6 +198,20 @@ pub(crate) fn current_render_scope_site_url() -> Option<String> {
     .flatten()
 }
 
+/// Returns the active [`RenderScope`] site's configured locale (e.g. `"en"`, `"fr"`), if available.
+pub(crate) fn current_render_scope_site_locale() -> Option<String> {
+    with_optional_render_scope(|scope| {
+        scope
+            .graph
+            .config
+            .site(&scope.site)
+            .or_else(|| scope.graph.config.default_site())
+            .map(|s| s.locale.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    })
+    .flatten()
+}
+
 // =============================================================================
 // Configuration & Errors
 // =============================================================================
@@ -218,6 +232,9 @@ pub struct TemplateEngineConfig {
     pub debug_info: bool,
     /// Decoupled media URL resolver for `| image(...)` and `picture(...)`.
     pub media_resolver: Arc<dyn MediaUrlResolver>,
+    /// Context-free translation bridge for `__(...)` and `trans_choice(...)` (defaults to
+    /// [`DefaultTemplateTranslator`] English passthrough).
+    pub translator: Arc<dyn TemplateTranslator>,
     /// Optional explicit `public/` directory for `vite()` and `asset()` resolution
     /// (defaults to `<templates_root>/../public`).
     pub public_dir: Option<PathBuf>,
@@ -235,6 +252,7 @@ impl Default for TemplateEngineConfig {
             strict_missing_blocks: false,
             debug_info: cfg!(debug_assertions),
             media_resolver: Arc::new(DefaultMediaUrlResolver),
+            translator: Arc::new(DefaultTemplateTranslator),
             public_dir: None,
             allow_vite_hmr: false,
         }
@@ -252,6 +270,7 @@ impl TemplateEngineConfig {
             strict_missing_blocks: true,
             debug_info: true,
             media_resolver: Arc::new(DefaultMediaUrlResolver),
+            translator: Arc::new(DefaultTemplateTranslator),
             public_dir: None,
             allow_vite_hmr: false,
         }
@@ -296,6 +315,13 @@ impl TemplateEngineConfig {
     #[must_use]
     pub fn with_media_resolver(mut self, resolver: Arc<dyn MediaUrlResolver>) -> Self {
         self.media_resolver = resolver;
+        self
+    }
+
+    /// Sets a custom [`TemplateTranslator`] (e.g. bridging `laravel::lang` in host applications).
+    #[must_use]
+    pub fn with_translator(mut self, translator: Arc<dyn TemplateTranslator>) -> Self {
+        self.translator = translator;
         self
     }
 
@@ -724,6 +750,7 @@ fn build_environment(templates_root: &Path, config: &TemplateEngineConfig) -> En
         templates_root.to_path_buf(),
         config.strict_missing_blocks,
         Arc::clone(&config.media_resolver),
+        Arc::clone(&config.translator),
     );
     register_seo_function(&mut env, Arc::clone(&config.media_resolver));
 

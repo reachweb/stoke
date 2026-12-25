@@ -4,23 +4,42 @@
 //! atomically synchronizes the target workspace's operational SQL `content_fts` table when
 //! migrated (never mutating the host workspace's database when `--path` targets an external root).
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Instant;
 
-use laravel::config::database::{ConnectionConfig as DbConnectionConfig, SqliteOptions};
+use laravel::config::ai::Ai;
 use laravel::console::{Console, clap};
+use laravel::context::Context;
 use laravel::db;
 use laravel::time::ToSpan;
 use serde::{Deserialize, Serialize};
 use stoke_core::config::StokeConfig;
-use stoke_core::search::{SearchIndex, extract_searchable_entry_fields_in_graph};
+use stoke_core::search::{
+    SearchIndex, SemanticSearchIndex, extract_searchable_entry_fields_in_graph,
+};
 
 use crate::app::connection_source_ready;
-use crate::state::{AppState, generate_ephemeral_signing_key};
+use crate::compat::ai::build_ai_config_for_workspace;
+use crate::console::workspace_db::{
+    ScopedDatabaseConnection, build_external_workspace_db_config,
+    external_workspace_connection_name, is_same_workspace, parse_dotenv_file,
+    resolve_workspace_signing_key,
+};
+use crate::services::semantic_search::LaravelSemanticSearch;
+use crate::state::AppState;
 
 const REINDEX_ISOLATION_LOCK_KEY: &str = "framework/command:14:search:reindex";
+
+/// Semantic vector reindex summary included in [`SearchReindexReport`] when `--semantic` is passed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SemanticReindexSummary {
+    /// Number of entries freshly embedded and persisted.
+    pub indexed: usize,
+    /// Number of unchanged entries skipped via BLAKE3 `content_hash` + provider/model/dimensions match.
+    pub skipped: usize,
+    /// Number of stale embedding rows removed for deleted entries.
+    pub removed: usize,
+}
 
 /// Structured report emitted by `stoke search:reindex --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,21 +55,28 @@ pub struct SearchReindexReport {
     pub indexed_terms: usize,
     /// `true` when the target workspace's operational SQL `content_fts` table was also rebuilt atomically.
     pub sql_fts_synced: bool,
+    /// Optional semantic vector embedding rebuild counts (populated when `--semantic` is set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic: Option<SemanticReindexSummary>,
     /// Wall-clock rebuild duration in milliseconds.
     pub duration_ms: u64,
 }
 
-/// Isolated CLI command rebuilding Stoke's full-text search index.
+/// Isolated CLI command rebuilding Stoke's full-text (and optional semantic vector) search index.
 #[derive(Debug, Clone, clap::Parser)]
 #[command(
     name = "search:reindex",
     alias = "stoke:search:reindex",
-    about = "Rebuild Stoke's full-text search index from flat-file content"
+    about = "Rebuild Stoke's full-text (and optional semantic vector) search index from flat-file content"
 )]
 pub struct SearchReindexCommand {
     /// Optional workspace root override (defaults to AppState::root() or current directory).
     #[arg(long, alias = "root")]
     pub path: Option<PathBuf>,
+
+    /// Also rebuild semantic vector embeddings in `entry_embeddings` (skips unchanged hashes).
+    #[arg(long)]
+    pub semantic: bool,
 
     /// Emit structured JSON summary to stdout.
     #[arg(long)]
@@ -61,8 +87,27 @@ pub struct SearchReindexCommand {
 impl SearchReindexCommand {
     async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
         let as_json = self.json;
-        let lock = laravel::cache::lock(REINDEX_ISOLATION_LOCK_KEY, 10.minutes())?;
-        if let Some(code) = lock.get(|| execute_reindex(self, console)).await? {
+        let lock = match laravel::cache::lock(REINDEX_ISOLATION_LOCK_KEY, 10.minutes()) {
+            Ok(lock) => lock,
+            Err(err) => {
+                return emit_reindex_error(
+                    console,
+                    as_json,
+                    &format!("Failed to initialize search:reindex lock: {err}"),
+                );
+            }
+        };
+        let lock_res = match lock.get(|| execute_reindex(self, console)).await {
+            Ok(res) => res,
+            Err(err) => {
+                return emit_reindex_error(
+                    console,
+                    as_json,
+                    &format!("Failed while running search:reindex: {err}"),
+                );
+            }
+        };
+        if let Some(code) = lock_res {
             return Ok(code);
         }
 
@@ -131,7 +176,32 @@ async fn execute_reindex(cmd: SearchReindexCommand, console: &mut Console) -> la
     }
 
     let sql_fts_synced =
-        sync_operational_content_fts(&graph, state.root(), cmd.json, console).await?;
+        match sync_operational_content_fts(&graph, state.root(), cmd.json, console).await {
+            Ok(synced) => synced,
+            Err(err) => {
+                return emit_reindex_error(
+                    console,
+                    cmd.json,
+                    &format!("Failed to sync operational SQL FTS table: {err}"),
+                );
+            }
+        };
+
+    let semantic = if cmd.semantic {
+        match rebuild_semantic_embeddings(&state, &graph).await {
+            Ok(summary) => Some(summary),
+            Err(err) => {
+                return emit_reindex_error(
+                    console,
+                    cmd.json,
+                    &format!("Failed to rebuild semantic search embeddings: {err}"),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
     let report = SearchReindexReport {
         ok: true,
@@ -139,6 +209,7 @@ async fn execute_reindex(cmd: SearchReindexCommand, console: &mut Console) -> la
         indexed_entries: graph.entries_by_id.len(),
         indexed_terms: graph.terms_by_id.len(),
         sql_fts_synced,
+        semantic,
         duration_ms,
     };
 
@@ -147,6 +218,17 @@ async fn execute_reindex(cmd: SearchReindexCommand, console: &mut Console) -> la
             std::io::Error::other(format!("failed to serialize reindex report: {err}"))
         })?;
         console.line(payload);
+    } else if let Some(ref sem) = report.semantic {
+        console.info(format!(
+            "Rebuilt search index ({} entries, {} terms, sql_fts_synced={}, semantic: indexed={}, skipped={}, removed={}) in {}ms.",
+            report.indexed_entries,
+            report.indexed_terms,
+            report.sql_fts_synced,
+            sem.indexed,
+            sem.skipped,
+            sem.removed,
+            report.duration_ms,
+        ));
     } else {
         console.info(format!(
             "Rebuilt search index ({} entries, {} terms, sql_fts_synced={}) in {}ms.",
@@ -158,13 +240,15 @@ async fn execute_reindex(cmd: SearchReindexCommand, console: &mut Console) -> la
 }
 
 fn emit_reindex_error(console: &mut Console, as_json: bool, message: &str) -> laravel::Result<u8> {
+    let safe_message = crate::services::ai_audit::redact_secrets(message);
     if as_json {
         let report = SearchReindexReport {
             ok: false,
-            error: Some(message.to_owned()),
+            error: Some(safe_message),
             indexed_entries: 0,
             indexed_terms: 0,
             sql_fts_synced: false,
+            semantic: None,
             duration_ms: 0,
         };
         let payload = serde_json::to_string_pretty(&report).map_err(|err| {
@@ -172,7 +256,7 @@ fn emit_reindex_error(console: &mut Console, as_json: bool, message: &str) -> la
         })?;
         console.line(payload);
     } else {
-        console.error(message);
+        console.error(safe_message);
     }
     Ok(1)
 }
@@ -206,12 +290,7 @@ async fn sync_operational_content_fts(
     console: &mut Console,
 ) -> laravel::Result<bool> {
     let base_path = laravel::config().app.base_path.clone();
-    let matches_app_state = laravel::resolve::<AppState>()
-        .await
-        .is_ok_and(|app_state| paths_match(target_root, app_state.root()));
-    let same_workspace = paths_match(target_root, &base_path) || matches_app_state;
-
-    if same_workspace {
+    if is_same_workspace(target_root).await {
         let manager = db::manager();
         let default_name = manager.default_connection_name();
         let Ok(cfg) = manager.configuration(&default_name) else {
@@ -248,6 +327,59 @@ async fn sync_operational_content_fts(
     let synced = sync_content_fts_on_connection(&conn, graph).await;
     conn.close().await;
     synced
+}
+
+async fn rebuild_semantic_embeddings(
+    state: &AppState,
+    graph: &stoke_core::store::ContentGraph,
+) -> Result<SemanticReindexSummary, String> {
+    let ctx = Context::current()
+        .ok_or_else(|| "cannot run semantic reindex outside a booted Laravel context".to_owned())?;
+
+    let base_path = laravel::config().app.base_path.clone();
+    let target_root = state.root();
+    let mut semantic = LaravelSemanticSearch::from_state(state, ctx);
+    let _ephemeral_conn_guard: Option<ScopedDatabaseConnection>;
+
+    if is_same_workspace(target_root).await {
+        _ephemeral_conn_guard = None;
+        let manager = db::manager();
+        let default_name = manager.default_connection_name();
+        let cfg = manager
+            .configuration(&default_name)
+            .map_err(|err| format!("database configuration unavailable: {err}"))?;
+        if !connection_source_ready(&cfg.source, &base_path) {
+            return Err(
+                "operational database is not ready yet; run `stoke migrate --force` first."
+                    .to_owned(),
+            );
+        }
+    } else {
+        let conn_cfg = build_external_workspace_db_config(target_root).ok_or_else(|| {
+            format!(
+                "no existing operational database found for external workspace '{}'",
+                target_root.display()
+            )
+        })?;
+        let host_ai = laravel::config().section::<Ai>().clone();
+        let ws_ai = build_ai_config_for_workspace(&host_ai, &state.config)?;
+        let conn_name = external_workspace_connection_name("stoke_reindex_semantic", target_root);
+        let guard = ScopedDatabaseConnection::register(conn_name, conn_cfg);
+        semantic = semantic
+            .with_connection(guard.name().to_owned())
+            .with_ai_config(ws_ai);
+        _ephemeral_conn_guard = Some(guard);
+    }
+
+    let report = semantic
+        .rebuild_all(graph)
+        .await
+        .map_err(|err| crate::services::ai_audit::sanitize_error(&err.to_string()))?;
+    Ok(SemanticReindexSummary {
+        indexed: report.indexed,
+        skipped: report.skipped,
+        removed: report.removed,
+    })
 }
 
 async fn sync_content_fts_on_connection(
@@ -298,150 +430,11 @@ async fn sync_content_fts_on_connection(
     Ok(true)
 }
 
-fn paths_match(a: &Path, b: &Path) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => a == b,
-    }
-}
-
-fn resolve_existing_sqlite_db_config(raw: &str, root: &Path) -> Option<DbConnectionConfig> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == ":memory:" {
-        return None;
-    }
-
-    let path_str = if let Some(rest) = trimmed.strip_prefix("sqlite:") {
-        if rest.contains(":memory:") || rest.contains("mode=memory") {
-            return None;
-        }
-        let path_part = rest.split('?').next().unwrap_or("");
-        path_part.strip_prefix("//").unwrap_or(path_part)
-    } else {
-        trimmed
-    };
-
-    if path_str.is_empty() || path_str == ":memory:" {
-        return None;
-    }
-
-    let candidate = Path::new(path_str);
-    let resolved = if candidate.is_absolute() {
-        candidate.to_path_buf()
-    } else {
-        root.join(candidate)
-    };
-    if !resolved.is_file() {
-        return None;
-    }
-    let canonical = std::fs::canonicalize(&resolved).unwrap_or(resolved);
-    let opts = SqliteOptions::new()
-        .filename(canonical)
-        .create_if_missing(false);
-    Some(DbConnectionConfig::sqlite(opts))
-}
-
-fn build_external_workspace_db_config(root: &Path) -> Option<DbConnectionConfig> {
-    let dotenv = parse_dotenv_file(&root.join(".env"));
-    let db_conn = dotenv
-        .get("DB_CONNECTION")
-        .map(String::as_str)
-        .unwrap_or("sqlite");
-
-    if let Some(url) = dotenv.get("DATABASE_URL").filter(|v| !v.is_empty()) {
-        if url.starts_with("sqlite:") {
-            return resolve_existing_sqlite_db_config(url, root);
-        }
-        return Some(DbConnectionConfig::new(url.clone()));
-    }
-
-    if db_conn != "sqlite" {
-        return None;
-    }
-
-    let db_database = dotenv
-        .get("DB_DATABASE")
-        .map(String::as_str)
-        .filter(|v| !v.is_empty())
-        .unwrap_or("storage/stoke.sqlite");
-
-    resolve_existing_sqlite_db_config(db_database, root)
-}
-
-fn parse_dotenv_value(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if let Some(first) = trimmed.chars().next()
-        && (first == '"' || first == '\'')
-    {
-        let rest = &trimmed[first.len_utf8()..];
-        let mut out = String::with_capacity(rest.len());
-        let mut chars = rest.chars();
-        while let Some(ch) = chars.next() {
-            if first == '"' && ch == '\\' {
-                if let Some(escaped) = chars.next() {
-                    out.push(escaped);
-                }
-                continue;
-            }
-            if ch == first {
-                return out;
-            }
-            out.push(ch);
-        }
-        return out;
-    }
-
-    let mut prev_ws = false;
-    for (idx, ch) in trimmed.char_indices() {
-        if ch == '#' && prev_ws {
-            return trimmed[..idx].trim_end().to_owned();
-        }
-        prev_ws = ch.is_whitespace();
-    }
-    trimmed.to_owned()
-}
-
-fn parse_dotenv_file(path: &Path) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    let Ok(contents) = std::fs::read_to_string(path) else {
-        return map;
-    };
-    for raw_line in contents.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let line = line.strip_prefix("export ").map(str::trim).unwrap_or(line);
-        let Some((k, v)) = line.split_once('=') else {
-            continue;
-        };
-        let key = k.trim();
-        if key.is_empty() {
-            continue;
-        }
-        map.insert(key.to_owned(), parse_dotenv_value(v));
-    }
-    map
-}
-
-fn resolve_workspace_signing_key(dotenv: &HashMap<String, String>) -> Arc<[u8]> {
-    for key in ["STOKE_MEDIA_SIGNING_KEY", "APP_KEY"] {
-        if let Some(val) = std::env::var(key)
-            .ok()
-            .or_else(|| dotenv.get(key).cloned())
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty())
-        {
-            return Arc::from(val.as_bytes());
-        }
-    }
-    generate_ephemeral_signing_key()
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
 
+    use laravel::config::database::{ConnectionConfig as DbConnectionConfig, SqliteOptions};
     use laravel::testing::prelude::*;
     use tempfile::TempDir;
 
