@@ -27,10 +27,10 @@ Variables merge from lowest to highest precedence. Later layers override earlier
 
 ## Template Resolution Fallback Order
 
-- **Entry:** `entry.template` -> `collection.template` -> `{collection}/show.html` -> `default.html`
-- **Collection archive:** `{collection}/index.html` -> `default.html`
-- **Taxonomy term:** `taxonomy.template` -> `{taxonomy}/term.html` -> `{taxonomy}/show.html` -> `default.html`
-- **Taxonomy index:** `{taxonomy}/index.html` -> `taxonomy/index.html` -> `default.html`
+- **Entry:** `entry.template` -> `collection.template` -> `{collection}/show.html` -> `default.html` (missing template is an error: HTTP `500`, `stoke validate` error, static export error)
+- **Collection archive:** `{collection}/index.html` -> `default.html` (optional — falls through to custom routes / `404` when none exists, and links to it fail `stoke validate`)
+- **Taxonomy term:** `taxonomy.template` -> `{taxonomy}/show.html` -> `taxonomy/show.html` -> `default.html` (optional — falls through to custom routes / `404` when none exists)
+- **Taxonomy index:** `{taxonomy}/index.html` -> `taxonomy/index.html` -> `default.html` (optional — falls through to custom routes / `404` when none exists)
 - **Errors:** `errors/404.html` -> `404.html` (and `errors/500.html` -> `500.html`)
 
 ## Custom Filters

@@ -1968,3 +1968,115 @@ storage:
             .await;
     }
 }
+
+#[tokio::test]
+async fn templateless_collection_and_taxonomy_archives_return_404_while_missing_entry_template_returns_500()
+{
+    let dir = TempDir::new().expect("temp workspace");
+    let root = dir.path();
+
+    write_fixture(
+        root,
+        "config/stoke.yaml",
+        r#"brand:
+  name: Archive 404 Test
+sites:
+  - handle: default
+    name: Default
+    locale: en
+    url_prefix: /
+    url: http://localhost:8000
+    default: true
+"#,
+    );
+    // Collection `docs` with `route: /docs/{slug}`, `docs/show.html`, NO `docs/index.html`, NO `default.html`.
+    write_fixture(
+        root,
+        "content/collections/docs/collection.yaml",
+        "title: Docs\nroute: /docs/{slug}\ntemplate: docs/show.html\n",
+    );
+    write_fixture(
+        root,
+        "content/collections/docs/intro.md",
+        "---\nid: doc_intro\nslug: intro\nstatus: published\ntitle: Getting Started\n---\nHello docs.\n",
+    );
+    // Collection `notes` with an entry whose template does NOT exist -> MUST stay 500!
+    write_fixture(
+        root,
+        "content/collections/notes/collection.yaml",
+        "title: Notes\nroute: /notes/{slug}\n",
+    );
+    write_fixture(
+        root,
+        "content/collections/notes/broken.md",
+        "---\nid: note_broken\nslug: broken\nstatus: published\ntitle: Missing Template Entry\n---\nBody.\n",
+    );
+    // Taxonomy `tags` with term `rust`, NO taxonomy templates and NO `default.html`.
+    write_fixture(
+        root,
+        "content/taxonomies/tags/taxonomy.yaml",
+        "title: Tags\nroute: /tags/{slug}\n",
+    );
+    write_fixture(
+        root,
+        "content/taxonomies/tags/rust.yaml",
+        "id: term_rust\nslug: rust\ntitle: Rust\n",
+    );
+
+    write_fixture(
+        root,
+        "templates/docs/show.html",
+        "<!doctype html><html><body><h1>{{ title }}</h1></body></html>",
+    );
+    write_fixture(
+        root,
+        "templates/errors/404.html",
+        "<!doctype html><html><body><h1>Site Custom 404</h1><p>{{ request.path }}</p></body></html>",
+    );
+    write_fixture(
+        root,
+        "templates/errors/500.html",
+        "<!doctype html><html><body><h1>Site Custom 500</h1></body></html>",
+    );
+
+    let app = app::app::configure_with_root(root)
+        .for_testing(root)
+        .with_envs([
+            ("APP_ENV", "testing"),
+            ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("SESSION_DRIVER", "cookie"),
+            ("CACHE_STORE", "memory"),
+            ("BROADCAST_CONNECTION", "discard"),
+        ])
+        .create();
+
+    // Valid entry with template renders 200 OK.
+    let doc_entry = app.get("/docs/intro").await;
+    doc_entry.assert_ok();
+    assert!(doc_entry.text().contains("Getting Started"));
+
+    // Templateless collection archive (`/docs/` and `/docs`) and taxonomy routes (`/tags`, `/tags/rust`)
+    // MUST return 404 rendered via `errors/404.html`, never 500!
+    for url in ["/docs/", "/docs", "/tags", "/tags/", "/tags/rust"] {
+        let resp = app.get(url).await;
+        assert_eq!(
+            resp.status(),
+            404,
+            "expected 404 for templateless route {url}, got {} body={}",
+            resp.status(),
+            resp.text()
+        );
+        assert!(
+            resp.text().contains("Site Custom 404"),
+            "expected custom errors/404.html for {url}, got: {}",
+            resp.text()
+        );
+    }
+
+    // An entry whose template is missing MUST remain a 500 error!
+    let missing_entry_tpl = app.get("/notes/broken").await;
+    missing_entry_tpl.assert_status(500);
+    assert!(missing_entry_tpl.text().contains("Site Custom 500"));
+}

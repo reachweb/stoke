@@ -753,3 +753,119 @@ async fn build_command_enforces_isolation_lock_when_output_dir_lock_is_held() {
     assert!(parsed.ok);
     assert!(dist.join("index.html").is_file());
 }
+
+#[tokio::test]
+async fn static_export_omits_templateless_archives_reports_broken_links_and_errors_on_missing_entry_template()
+{
+    let dir = TempDir::new().expect("temp workspace");
+    let root = dir.path();
+
+    write_file(
+        root,
+        "config/stoke.yaml",
+        "sites:\n  - handle: default\n    name: Export Archive Test\n    locale: en\n    url_prefix: /\n    url: https://example.com\n    default: true\n",
+    );
+    write_file(
+        root,
+        "content/collections/pages/collection.yaml",
+        "title: Pages\nroute: /\ntemplate: pages/home.html\n",
+    );
+    write_file(
+        root,
+        "content/collections/pages/home.md",
+        "---\nid: page_home\nslug: home\nstatus: published\ntitle: Home\n---\n",
+    );
+    write_file(
+        root,
+        "content/collections/docs/collection.yaml",
+        "title: Docs\nroute: /docs/{slug}\ntemplate: docs/show.html\n",
+    );
+    write_file(
+        root,
+        "content/collections/docs/intro.md",
+        "---\nid: doc_intro\nslug: intro\nstatus: published\ntitle: Intro\n---\n",
+    );
+    write_file(
+        root,
+        "content/taxonomies/tags/taxonomy.yaml",
+        "title: Tags\nroute: /tags/{slug}\n",
+    );
+    write_file(
+        root,
+        "content/taxonomies/tags/rust.yaml",
+        "id: term_rust\nslug: rust\ntitle: Rust\n",
+    );
+    write_file(
+        root,
+        "templates/pages/home.html",
+        r#"<!doctype html><html><body>
+<a href="/docs/intro">Intro</a>
+<a href="/docs/">Broken Docs Archive</a>
+<a href="/tags">Broken Tags Index</a>
+<a href="/tags/rust">Broken Tag Term</a>
+</body></html>"#,
+    );
+    write_file(
+        root,
+        "templates/docs/show.html",
+        "<!doctype html><html><body><h1>{{ title }}</h1></body></html>",
+    );
+
+    let config =
+        stoke_core::config::StokeConfig::load_from_file_or_default(root.join("config/stoke.yaml"))
+            .unwrap();
+    let state = AppState::from_config(root, config);
+    let out_dir = TempDir::new().expect("out dir");
+    let dist = out_dir.path().join("dist");
+
+    let report = StaticExporter::new(
+        state.content_store.load(),
+        Arc::clone(&state.templates),
+        Arc::clone(&state.site_router),
+        Arc::clone(&state.config),
+        &dist,
+    )
+    .with_options(StaticExportOptions::default().with_clean(true).with_workspace_root(root))
+    .export()
+    .await
+    .expect("export should succeed without crashing on templateless archives");
+
+    assert!(!dist.join("docs/index.html").exists());
+    assert!(!dist.join("tags/index.html").exists());
+    assert!(!dist.join("tags/rust/index.html").exists());
+    let broken: Vec<&str> = report
+        .broken_links
+        .iter()
+        .map(|b| b.resolved_target.as_str())
+        .collect();
+    assert_eq!(broken, vec!["/docs", "/tags", "/tags/rust"]);
+
+    // Adding an entry whose template is missing MUST fail export with `MissingTemplate`.
+    write_file(
+        root,
+        "content/collections/notes/collection.yaml",
+        "title: Notes\nroute: /notes/{slug}\n",
+    );
+    write_file(
+        root,
+        "content/collections/notes/broken.md",
+        "---\nid: note_broken\nslug: broken\nstatus: published\ntitle: Broken\n---\n",
+    );
+    state.content_store.reload_full().await.expect("reload");
+
+    let err = StaticExporter::new(
+        state.content_store.load(),
+        Arc::clone(&state.templates),
+        Arc::clone(&state.site_router),
+        Arc::clone(&state.config),
+        &dist,
+    )
+    .with_options(StaticExportOptions::default().with_clean(true).with_workspace_root(root))
+    .export()
+    .await
+    .expect_err("entry with missing template must fail static export");
+    assert!(
+        matches!(err, StaticExportError::MissingTemplate { ref uri, .. } if uri == "/notes/broken"),
+        "expected MissingTemplate for /notes/broken, got: {err:?}"
+    );
+}

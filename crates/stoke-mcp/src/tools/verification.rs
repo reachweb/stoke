@@ -419,7 +419,8 @@ fn render_preview_sync(
 ) -> Result<Value, McpToolError> {
     let start = Instant::now();
     let router = SiteRouter::new();
-    let route_match = router.resolve_request(&graph, host, uri, include_drafts);
+    let route_match =
+        router.resolve_request_with_templates(&graph, host, uri, include_drafts, templates);
     let mut warnings: Vec<String> = Vec::new();
 
     let (status, entry_id) = match &route_match {
@@ -819,5 +820,96 @@ mod tests {
         assert_eq!(no_img["broken_links"].as_array().unwrap().len(), 1);
         assert_eq!(no_img["broken_images"].as_array().unwrap().len(), 0);
         assert_eq!(no_img["missing_alt_images"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn render_route_preview_returns_404_for_templateless_archives_and_error_for_missing_entry_template()
+    {
+        let fx = build_rich_fixture(McpPolicy::default()).await;
+        let root = fx.dir.path();
+
+        // Add a `docs` collection without `docs/index.html` (and remove `default.html` if any),
+        // a `notes` entry with no template at all, a `topics` taxonomy without templates, and
+        // a custom `errors/404.html`.
+        let default_tpl = root.join("templates/default.html");
+        if default_tpl.exists() {
+            std::fs::remove_file(default_tpl).expect("remove default.html");
+        }
+        write_fixture_file(
+            root,
+            "content/collections/docs/collection.yaml",
+            "title: Docs\nroute: /docs/{slug}\ntemplate: docs/show.html\n",
+        );
+        write_fixture_file(
+            root,
+            "content/collections/docs/intro.md",
+            "---\nid: doc_intro\nslug: intro\nstatus: published\ntitle: Intro\n---\nDocs intro.\n",
+        );
+        write_fixture_file(
+            root,
+            "content/collections/notes/collection.yaml",
+            "title: Notes\nroute: /notes/{slug}\n",
+        );
+        write_fixture_file(
+            root,
+            "content/collections/notes/missing.md",
+            "---\nid: note_missing\nslug: missing\nstatus: published\ntitle: Missing Tpl\n---\nBody.\n",
+        );
+        write_fixture_file(
+            root,
+            "content/taxonomies/topics/taxonomy.yaml",
+            "title: Topics\nroute: /topics/{slug}\n",
+        );
+        write_fixture_file(
+            root,
+            "content/taxonomies/topics/rust.yaml",
+            "id: term_topics_rust\nslug: rust\ntitle: Rust\n",
+        );
+        write_fixture_file(
+            root,
+            "templates/docs/show.html",
+            "<!doctype html><html><head><title>{{ title }}</title></head><body><h1>{{ title }}</h1></body></html>",
+        );
+        write_fixture_file(
+            root,
+            "templates/errors/404.html",
+            "<!doctype html><html><head><title>Not Found</title></head><body><h1>Custom 404</h1></body></html>",
+        );
+
+        fx.server
+            .content_store()
+            .reload_full()
+            .await
+            .expect("reload content store");
+        fx.server.templates().reload().expect("reload templates");
+
+        // Collection archive, taxonomy index, and taxonomy term without templates -> 404 via errors/404.html.
+        for uri in ["/docs/", "/docs", "/topics", "/topics/rust"] {
+            let (is_err, resp) = call_tool_via_mcp(
+                fx.server.clone(),
+                "render_route_preview",
+                json!({ "uri": uri }),
+            )
+            .await;
+            assert!(
+                !is_err,
+                "expected 404 preview payload (not error) for {uri}, got error: {resp}"
+            );
+            assert_eq!(resp["status"], 404, "expected status 404 for {uri}: {resp}");
+            assert_eq!(resp["resolved_template"], "errors/404.html");
+            assert!(resp["html"].as_str().unwrap().contains("Custom 404"));
+        }
+
+        // Entry with missing template MUST stay an error.
+        let (is_err, err_resp) = call_tool_via_mcp(
+            fx.server.clone(),
+            "render_route_preview",
+            json!({ "uri": "/notes/missing" }),
+        )
+        .await;
+        assert!(
+            is_err,
+            "entry with missing template must fail render_route_preview, got: {err_resp}"
+        );
     }
 }

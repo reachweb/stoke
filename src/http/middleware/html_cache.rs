@@ -671,6 +671,7 @@ struct ExplicitCacheDeps {
     cache: Arc<StaticHtmlCache>,
     store: Arc<ContentStore>,
     router: Arc<SiteRouter>,
+    templates: Option<Arc<stoke_templates::TemplateEngine>>,
     cp_prefix: Arc<str>,
 }
 
@@ -704,6 +705,7 @@ impl StaticHtmlCacheMiddleware {
                 cache,
                 store,
                 router,
+                templates: None,
                 cp_prefix,
             }),
         }
@@ -719,6 +721,7 @@ impl StaticHtmlCacheMiddleware {
             cache: Arc::clone(&state.html_cache),
             store: Arc::clone(&state.content_store),
             router: Arc::clone(&state.site_router),
+            templates: Some(Arc::clone(&state.templates)),
             cp_prefix: Arc::from(state.config.brand.cp_prefix.as_str()),
         })
     }
@@ -816,9 +819,19 @@ impl Middleware for StaticHtmlCacheMiddleware {
                     Arc::from,
                 );
 
-            let route_match =
-                deps.router
-                    .resolve_request_at(&end_graph, &host, &path, false, now);
+            let route_match = match &deps.templates {
+                Some(templates) => deps.router.resolve_request_with_templates_at(
+                    &end_graph,
+                    &host,
+                    &path,
+                    false,
+                    now,
+                    |cand| templates.has_template(cand),
+                ),
+                None => deps
+                    .router
+                    .resolve_request_at(&end_graph, &host, &path, false, now),
+            };
             let tags = compute_cache_tags(&route_match, &end_graph);
             let expires_at = compute_cache_expiry(&end_graph, now, deps.cache.ttl());
 

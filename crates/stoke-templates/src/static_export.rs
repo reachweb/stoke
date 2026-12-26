@@ -388,12 +388,13 @@ impl StaticExporter {
         let mut claimed_html_paths: BTreeMap<String, String> = BTreeMap::new();
 
         for route in routes {
-            let route_match = self.router.resolve_request_at(
+            let route_match = self.router.resolve_request_with_templates_at(
                 &export_graph,
                 &route.host,
                 &route.uri,
                 false,
                 now,
+                |cand| self.templates.has_template(cand),
             );
             if route_match.is_not_found() {
                 continue;
@@ -1351,13 +1352,15 @@ fn collect_export_routes(
                 continue;
             };
             let full_uri = join_site_prefix(&site.url_prefix, &archive_local);
-            let matched = router.resolve_request_at(graph, &host, &full_uri, false, now);
-            if matches!(matched, RouteMatch::CollectionArchive { .. })
-                && matched
-                    .template_candidates()
-                    .iter()
-                    .any(|c| templates.has_template(c))
-            {
+            let matched = router.resolve_request_with_templates_at(
+                graph,
+                &host,
+                &full_uri,
+                false,
+                now,
+                |cand| templates.has_template(cand),
+            );
+            if matches!(matched, RouteMatch::CollectionArchive { .. }) {
                 routes.insert(ExportRoute {
                     is_secondary_site: is_secondary,
                     site: site.handle.clone(),
@@ -1381,13 +1384,15 @@ fn collect_export_routes(
             };
             if let Some(local_path) = index_local {
                 let full_uri = join_site_prefix(&site.url_prefix, &local_path);
-                let matched = router.resolve_request_at(graph, &host, &full_uri, false, now);
-                if matches!(matched, RouteMatch::TaxonomyIndex { .. })
-                    && matched
-                        .template_candidates()
-                        .iter()
-                        .any(|c| templates.has_template(c))
-                {
+                let matched = router.resolve_request_with_templates_at(
+                    graph,
+                    &host,
+                    &full_uri,
+                    false,
+                    now,
+                    |cand| templates.has_template(cand),
+                );
+                if matches!(matched, RouteMatch::TaxonomyIndex { .. }) {
                     routes.insert(ExportRoute {
                         is_secondary_site: is_secondary,
                         site: site.handle.clone(),
@@ -1403,13 +1408,15 @@ fn collect_export_routes(
                 }
                 let local_path = term_resolved_uri(tax, term);
                 let full_uri = join_site_prefix(&site.url_prefix, &local_path);
-                let matched = router.resolve_request_at(graph, &host, &full_uri, false, now);
-                if matches!(matched, RouteMatch::TaxonomyTerm { .. })
-                    && matched
-                        .template_candidates()
-                        .iter()
-                        .any(|c| templates.has_template(c))
-                {
+                let matched = router.resolve_request_with_templates_at(
+                    graph,
+                    &host,
+                    &full_uri,
+                    false,
+                    now,
+                    |cand| templates.has_template(cand),
+                );
+                if matches!(matched, RouteMatch::TaxonomyTerm { .. }) {
                     routes.insert(ExportRoute {
                         is_secondary_site: is_secondary,
                         site: site.handle.clone(),

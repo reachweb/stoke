@@ -532,12 +532,13 @@ async fn resolve_request_context(
     now: DateTime<Utc>,
 ) -> ResolvedRequestContext {
     let Some(token) = preview_token.filter(|t| !t.is_empty()) else {
-        let route_match = state.site_router.resolve_request_at(
+        let route_match = state.site_router.resolve_request_with_templates_at(
             base_graph,
             &cascade_req.host,
             &cascade_req.path,
             false,
             now,
+            |cand| state.templates.has_template(cand),
         );
         return ResolvedRequestContext {
             graph: Arc::clone(base_graph),
@@ -557,12 +558,13 @@ async fn resolve_request_context(
         }
 
         // Invalid, expired, missing, or out-of-scope overlay token -> fail closed to public view.
-        let route_match = state.site_router.resolve_request_at(
+        let route_match = state.site_router.resolve_request_with_templates_at(
             base_graph,
             &cascade_req.host,
             &cascade_req.path,
             false,
             now,
+            |cand| state.templates.has_template(cand),
         );
         return ResolvedRequestContext {
             graph: Arc::clone(base_graph),
@@ -573,12 +575,13 @@ async fn resolve_request_context(
     }
 
     // 2. Stateless draft preview token (`<exp>.<sig_hex>`).
-    let public_match = state.site_router.resolve_request_at(
+    let public_match = state.site_router.resolve_request_with_templates_at(
         base_graph,
         &cascade_req.host,
         &cascade_req.path,
         false,
         now,
+        |cand| state.templates.has_template(cand),
     );
 
     if verify_draft_preview_token(
@@ -588,12 +591,13 @@ async fn resolve_request_context(
         public_match.matched_path(),
         now,
     ) {
-        let preview_match = state.site_router.resolve_request_at(
+        let preview_match = state.site_router.resolve_request_with_templates_at(
             base_graph,
             &cascade_req.host,
             &cascade_req.path,
             true,
             now,
+            |cand| state.templates.has_template(cand),
         );
         return ResolvedRequestContext {
             graph: Arc::clone(base_graph),
@@ -655,12 +659,13 @@ async fn try_resolve_overlay(
         .ok()?;
 
         let allowed_uri = effective_uri?;
-        let candidate_match = state.site_router.resolve_request_at(
+        let candidate_match = state.site_router.resolve_request_with_templates_at(
             &overlaid_graph,
             &cascade_req.host,
             &cascade_req.path,
             true,
             now,
+            |cand| state.templates.has_template(cand),
         );
 
         if candidate_match.site().handle == allowed_site
@@ -684,12 +689,13 @@ async fn try_resolve_overlay(
         return None;
     }
 
-    let candidate_match = state.site_router.resolve_request_at(
+    let candidate_match = state.site_router.resolve_request_with_templates_at(
         base_graph,
         &cascade_req.host,
         &cascade_req.path,
         true,
         now,
+        |cand| state.templates.has_template(cand),
     );
 
     if candidate_match.site().handle == allowed_site
