@@ -563,6 +563,15 @@ pub async fn entry_narrate(
             )
             .await;
 
+            state
+                .auto_commit_media_if_enabled(
+                    &[result.path.as_str()],
+                    "upload",
+                    &result.path,
+                    &stoke_git::GitAuthor::new(&user.name, &user.email),
+                )
+                .await;
+
             Ok(ai_json_response(
                 StatusCode::CREATED,
                 json!({
@@ -688,6 +697,15 @@ pub async fn asset_alt_text(
                 .and_then(|m| m.content_hash.clone()),
         )
         .await;
+
+        state
+            .auto_commit_media_if_enabled(
+                &[generated.path.as_str()],
+                "update",
+                &generated.path,
+                &stoke_git::GitAuthor::new(&user.name, &user.email),
+            )
+            .await;
     }
 
     let verification = if payload.verify {
@@ -1158,6 +1176,15 @@ pub async fn asset_transcribe(
                     None,
                 )
                 .await;
+
+                state
+                    .auto_commit_media_if_enabled(
+                        &[result.path.as_str()],
+                        "update",
+                        &result.path,
+                        &stoke_git::GitAuthor::new(&user.name, &user.email),
+                    )
+                    .await;
             }
 
             Ok(ai_json_response(
@@ -1240,6 +1267,15 @@ pub async fn asset_generate(
                 None,
             )
             .await;
+
+            state
+                .auto_commit_media_if_enabled(
+                    &[result.path.as_str()],
+                    "upload",
+                    &result.path,
+                    &stoke_git::GitAuthor::new(&user.name, &user.email),
+                )
+                .await;
 
             let cp_prefix = live_config.brand.cp_prefix.trim_end_matches('/');
             let cp_preview_url = format!("{cp_prefix}/assets/file/{}", encode_url_path(&result.path));

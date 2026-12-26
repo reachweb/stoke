@@ -18,8 +18,8 @@ use chrono::{DateTime, Duration, Utc};
 use laravel::axum::body::{Body, HttpBody as _, to_bytes};
 use laravel::axum::http as axum_http;
 use laravel::http::header::{
-    CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ETAG, HeaderName, HeaderValue, SET_COOKIE,
-    X_CONTENT_TYPE_OPTIONS,
+    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, HeaderName,
+    HeaderValue, SET_COOKIE, X_CONTENT_TYPE_OPTIONS,
 };
 use laravel::http::{IntoResponse, Method, Middleware, Next, Request, Response, StatusCode};
 use stoke_core::config::CacheConfig;
@@ -586,7 +586,7 @@ fn is_response_cacheable(response: &Response) -> bool {
     }
 
     let headers = response.headers();
-    if headers.contains_key(SET_COOKIE) {
+    if headers.contains_key(SET_COOKIE) || headers.contains_key(CONTENT_DISPOSITION) {
         return false;
     }
 

@@ -1107,3 +1107,547 @@ Contenu français
         "expected English translations in static export, got: {exported_en}"
     );
 }
+
+// =============================================================================
+// 8. Public Media Library Serving (`public::resolve` Fallback)
+// =============================================================================
+
+fn write_binary_fixture(root: &Path, rel: &str, bytes: &[u8]) {
+    let abs = root.join(rel);
+    if let Some(parent) = abs.parent() {
+        fs::create_dir_all(parent).expect("create parent dirs");
+    }
+    fs::write(&abs, bytes).expect("write binary fixture");
+}
+
+#[tokio::test]
+async fn public_fallback_serves_media_library_files_with_security_headers_etag_head_and_precedence()
+{
+    let fixture = PublicFixture::build(true);
+    let root = fixture.dir.path();
+
+    // Minimal valid 1x1 PNG bytes.
+    let png_bytes: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T', 0x08, 0xD7, 0x63, 0xF8,
+        0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB4, 0x00, 0x00, 0x00,
+        0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let svg_bytes: &[u8] =
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>"#;
+    let pdf_bytes: &[u8] = b"%PDF-1.4\n%stoke-test-pdf\n%%EOF\n";
+
+    // Populate media library files + sidecars.
+    write_binary_fixture(root, "storage/app/public/assets/photo.png", png_bytes);
+    write_fixture(
+        root,
+        "storage/app/public/assets/.meta/photo.png.yaml",
+        "alt: Sample photo\nmime_type: image/png\nbytes: 67\n",
+    );
+    write_binary_fixture(root, "storage/app/public/assets/home/whale.svg", svg_bytes);
+    write_fixture(
+        root,
+        "storage/app/public/assets/home/.meta/whale.svg.yaml",
+        "alt: Whale mark\nmime_type: image/svg+xml\nbytes: 89\n",
+    );
+    write_binary_fixture(
+        root,
+        "storage/app/public/assets/docs/handbook.pdf",
+        pdf_bytes,
+    );
+    write_binary_fixture(
+        root,
+        "storage/app/public/assets/team photo+1.png",
+        png_bytes,
+    );
+    write_binary_fixture(
+        root,
+        "storage/app/public/assets/home/café.svg",
+        svg_bytes,
+    );
+    // Conflicting path in BOTH `public/` and media library: `public/` must win.
+    write_fixture(root, "public/assets/site.css", "body { color: #ff5a4d; }\n");
+    write_fixture(
+        root,
+        "storage/app/public/assets/site.css",
+        "body { color: #000000; }\n",
+    );
+
+    // Add a CMS collection & page routed under `/assets/brand-kit` to verify fallback keeps
+    // routing CMS pages when no media file exists at that path.
+    write_fixture(
+        root,
+        "content/collections/brand_assets/collection.yaml",
+        "title: Brand Assets\nroute: /assets/{slug}\ntemplate: home/show.html\n",
+    );
+    write_fixture(
+        root,
+        "content/collections/brand_assets/brand-kit.md",
+        r#"---
+id: page_brand_kit
+slug: brand-kit
+status: published
+title: Brand Kit Guidelines
+---
+Download approved marks here.
+"#,
+    );
+
+    // Escaping symlink inside media library pointing to an external secret file.
+    let outside_dir = TempDir::new().expect("outside temp dir");
+    let secret_file = outside_dir.path().join("secret.txt");
+    fs::write(&secret_file, "TOP-SECRET-OUTSIDE").expect("write outside secret");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        &secret_file,
+        root.join("storage/app/public/assets/escape.txt"),
+    )
+    .expect("create escaping symlink");
+
+    let app = app::app::configure_with_root(root)
+        .for_testing(root)
+        .with_envs([
+            ("APP_ENV", "testing"),
+            ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("SESSION_DRIVER", "cookie"),
+            ("CACHE_STORE", "memory"),
+            ("BROADCAST_CONNECTION", "discard"),
+        ])
+        .create();
+
+    // 1. Raster image: 200, image/png, nosniff, ETag, public non-immutable cache, inline, no sandbox CSP.
+    let img = app.get("/assets/photo.png").await;
+    img.assert_ok();
+    assert_eq!(img.bytes(), png_bytes);
+    assert_eq!(img.header("content-type"), Some("image/png"));
+    assert_eq!(img.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(
+        img.header("content-disposition"),
+        Some("inline; filename=\"photo.png\"")
+    );
+    assert!(
+        img.header("content-security-policy").is_none(),
+        "raster image should not require sandbox CSP"
+    );
+    let img_cc = img.header("cache-control").expect("cache-control");
+    assert!(img_cc.contains("public"), "expected public caching: {img_cc}");
+    assert!(
+        !img_cc.contains("immutable") && !img_cc.contains("private"),
+        "public media must not be immutable or private: {img_cc}"
+    );
+    let img_etag = img.header("etag").expect("ETag header").to_owned();
+    assert!(img_etag.starts_with('"') && img_etag.ends_with('"'));
+
+    // 2. Nested SVG: 200, image/svg+xml, sandbox CSP, inline disposition, nosniff.
+    let svg = app.get("/assets/home/whale.svg").await;
+    svg.assert_ok();
+    assert_eq!(svg.bytes(), svg_bytes);
+    assert_eq!(svg.header("content-type"), Some("image/svg+xml"));
+    assert_eq!(svg.header("x-content-type-options"), Some("nosniff"));
+    assert!(
+        svg.header("content-security-policy")
+            .is_some_and(|csp| csp.contains("sandbox") && csp.contains("default-src 'none'")),
+        "SVG must be served with sandbox CSP, got: {:?}",
+        svg.header("content-security-policy")
+    );
+    assert_eq!(
+        svg.header("content-disposition"),
+        Some("inline; filename=\"whale.svg\"")
+    );
+    let svg_etag = svg.header("etag").expect("SVG ETag").to_owned();
+
+    // 3. Non-image (PDF): 200, application/pdf, sandbox CSP, attachment disposition.
+    let pdf = app.get("/assets/docs/handbook.pdf").await;
+    pdf.assert_ok();
+    assert_eq!(pdf.bytes(), pdf_bytes);
+    assert_eq!(pdf.header("content-type"), Some("application/pdf"));
+    assert_eq!(pdf.header("x-content-type-options"), Some("nosniff"));
+    assert!(
+        pdf.header("content-security-policy")
+            .is_some_and(|csp| csp.contains("sandbox")),
+        "non-image must carry sandbox CSP"
+    );
+    assert_eq!(
+        pdf.header("content-disposition"),
+        Some("attachment; filename=\"handbook.pdf\"")
+    );
+
+    // 4. Percent-encoded filenames (spaces, literal `+`, UTF-8).
+    let encoded_space = app.get("/assets/team%20photo+1.png").await;
+    encoded_space.assert_ok();
+    assert_eq!(encoded_space.bytes(), png_bytes);
+    assert_eq!(encoded_space.header("content-type"), Some("image/png"));
+
+    let encoded_utf8 = app.get("/assets/home/caf%C3%A9.svg").await;
+    encoded_utf8.assert_ok();
+    assert_eq!(encoded_utf8.bytes(), svg_bytes);
+    assert_eq!(encoded_utf8.header("content-type"), Some("image/svg+xml"));
+
+    // 5. Missing file falls through to normal 404 HTML page.
+    let missing = app.get("/assets/does-not-exist.png").await;
+    missing.assert_not_found();
+    assert!(
+        missing
+            .header("content-type")
+            .is_some_and(|ct| ct.contains("text/html")),
+        "missing asset should fall through to normal 404 page"
+    );
+    assert!(missing.text().contains("Custom Missing Page"));
+
+    // 6. `.meta` sidecars are never served (raw or percent-encoded).
+    for sidecar_url in [
+        "/assets/.meta/photo.png.yaml",
+        "/assets/home/.meta/whale.svg.yaml",
+        "/assets/home/%2emeta/whale.svg.yaml",
+        "/assets/home/.meta%2Fwhale.svg.yaml",
+    ] {
+        let resp = app.get(sidecar_url).await;
+        resp.assert_not_found();
+        assert!(
+            !resp.text().contains("Sample photo") && !resp.text().contains("Whale mark"),
+            "sidecar body leaked at {sidecar_url}"
+        );
+    }
+
+    // 7. Path traversal, malformed percent-encoding, and escaping symlinks are rejected.
+    for bad_url in [
+        "/assets/%2e%2e/config/stoke.yaml",
+        "/assets/..%2F..%2Fconfig%2Fstoke.yaml",
+        "/assets/..%5Cconfig%5Cstoke.yaml",
+        "/assets/bad%ZZ.png",
+    ] {
+        let resp = app.get(bad_url).await;
+        resp.assert_status(400);
+        assert!(
+            !resp.text().contains("Fieldnotes"),
+            "traversal leaked config at {bad_url}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        let symlink_resp = app.get("/assets/escape.txt").await;
+        symlink_resp.assert_status(400);
+        assert!(!symlink_resp.text().contains("TOP-SECRET-OUTSIDE"));
+    }
+
+    // 8. Conditional GET `If-None-Match` -> 304 Not Modified (exact & weak ETag).
+    let not_mod = app
+        .get("/assets/photo.png")
+        .header("if-none-match", &img_etag)
+        .await;
+    not_mod.assert_not_modified();
+    assert!(not_mod.bytes().is_empty());
+    assert_eq!(not_mod.header("etag"), Some(img_etag.as_str()));
+    assert_eq!(not_mod.header("cache-control"), Some(img_cc));
+
+    let weak_not_mod = app
+        .get("/assets/photo.png")
+        .header("if-none-match", format!("W/{img_etag}"))
+        .await;
+    weak_not_mod.assert_not_modified();
+
+    let stale_etag = app
+        .get("/assets/photo.png")
+        .header("if-none-match", "\"0000000000000000\"")
+        .await;
+    stale_etag.assert_ok();
+    assert_eq!(stale_etag.bytes(), png_bytes);
+
+    // 9. HEAD works (200 with empty body + accurate Content-Length, and 304 with If-None-Match).
+    let head_svg = app.request(Method::HEAD, "/assets/home/whale.svg").await;
+    head_svg.assert_ok();
+    assert!(head_svg.bytes().is_empty());
+    assert_eq!(
+        head_svg.header("content-length"),
+        Some(svg_bytes.len().to_string().as_str())
+    );
+    assert_eq!(head_svg.header("content-type"), Some("image/svg+xml"));
+    assert_eq!(head_svg.header("etag"), Some(svg_etag.as_str()));
+    assert!(
+        head_svg
+            .header("content-security-policy")
+            .is_some_and(|csp| csp.contains("sandbox"))
+    );
+
+    let head_304 = app
+        .request(Method::HEAD, "/assets/home/whale.svg")
+        .header("if-none-match", &svg_etag)
+        .await;
+    head_304.assert_not_modified();
+    assert!(head_304.bytes().is_empty());
+
+    // 10. Real file in `public/` takes priority over same path in media library.
+    let public_wins = app.get("/assets/site.css").await;
+    public_wins.assert_ok();
+    assert!(
+        public_wins.text().contains("#ff5a4d"),
+        "expected public/assets/site.css to take priority, got: {}",
+        public_wins.text()
+    );
+
+    // 11. CMS pages routed under `/assets/` continue to render normally (with or without `/`).
+    for page_url in ["/assets/brand-kit", "/assets/brand-kit/"] {
+        let cms_page = app.get(page_url).await;
+        cms_page.assert_ok();
+        assert!(
+            cms_page
+                .header("content-type")
+                .is_some_and(|ct| ct.contains("text/html"))
+        );
+        assert!(cms_page.text().contains("Brand Kit Guidelines"));
+    }
+}
+
+#[tokio::test]
+async fn public_fallback_honors_custom_local_disk_url_and_falls_back_on_external_url() {
+    // (a) Custom local disk `url: /media` serves under `/media/*` and does not match `/assets/*`.
+    let dir = TempDir::new().expect("temp workspace");
+    let root = dir.path();
+    write_fixture(
+        root,
+        "config/stoke.yaml",
+        r#"brand:
+  name: Custom Media URL
+sites:
+  - handle: default
+    name: Default
+    locale: en
+    url_prefix: /
+    url: http://localhost:8000
+    default: true
+storage:
+  default_disk: library
+  asset_root: storage/app/public/library
+  disks:
+    library:
+      driver: local
+      root: storage/app/public/library
+      url: /media/
+      visibility: public
+"#,
+    );
+    let svg: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="4" height="4"/></svg>"#;
+    write_binary_fixture(root, "storage/app/public/library/brand/mark.svg", svg);
+
+    let app = app::app::configure_with_root(root)
+        .for_testing(root)
+        .with_envs([
+            ("APP_ENV", "testing"),
+            ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("SESSION_DRIVER", "cookie"),
+            ("CACHE_STORE", "memory"),
+            ("BROADCAST_CONNECTION", "discard"),
+        ])
+        .create();
+
+    let hit = app.get("/media/brand/mark.svg").await;
+    hit.assert_ok();
+    assert_eq!(hit.bytes(), svg);
+    assert_eq!(hit.header("content-type"), Some("image/svg+xml"));
+
+    let old_prefix = app.get("/assets/brand/mark.svg").await;
+    old_prefix.assert_not_found();
+
+    // (b) External URL (`https://cdn.example.com`) falls back to `/assets`.
+    let ext_dir = TempDir::new().expect("temp workspace");
+    let ext_root = ext_dir.path();
+    write_fixture(
+        ext_root,
+        "config/stoke.yaml",
+        r#"brand:
+  name: External Disk URL
+sites:
+  - handle: default
+    name: Default
+    locale: en
+    url_prefix: /
+    url: http://localhost:8000
+    default: true
+storage:
+  default_disk: public
+  asset_root: storage/app/public/assets
+  disks:
+    public:
+      driver: local
+      root: storage/app/public/assets
+      url: https://cdn.example.com/assets
+      visibility: public
+"#,
+    );
+    write_binary_fixture(ext_root, "storage/app/public/assets/logo.svg", svg);
+
+    let ext_app = app::app::configure_with_root(ext_root)
+        .for_testing(ext_root)
+        .with_envs([
+            ("APP_ENV", "testing"),
+            ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("SESSION_DRIVER", "cookie"),
+            ("CACHE_STORE", "memory"),
+            ("BROADCAST_CONNECTION", "discard"),
+        ])
+        .create();
+
+    let fallback_hit = ext_app.get("/assets/logo.svg").await;
+    fallback_hit.assert_ok();
+    assert_eq!(fallback_hit.bytes(), svg);
+
+    // (c) `visibility: private` local disk must NEVER be served publicly via `public::resolve`.
+    let priv_dir = TempDir::new().expect("temp workspace");
+    let priv_root = priv_dir.path();
+    write_fixture(
+        priv_root,
+        "config/stoke.yaml",
+        r#"brand:
+  name: Private Disk
+sites:
+  - handle: default
+    name: Default
+    locale: en
+    url_prefix: /
+    url: http://localhost:8000
+    default: true
+storage:
+  default_disk: private_media
+  asset_root: storage/app/private/media
+  disks:
+    private_media:
+      driver: local
+      root: storage/app/private/media
+      url: /assets
+      visibility: private
+"#,
+    );
+    write_binary_fixture(priv_root, "storage/app/private/media/secret.svg", svg);
+    let priv_app = app::app::configure_with_root(priv_root)
+        .for_testing(priv_root)
+        .with_envs([
+            ("APP_ENV", "testing"),
+            ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("SESSION_DRIVER", "cookie"),
+            ("CACHE_STORE", "memory"),
+            ("BROADCAST_CONNECTION", "discard"),
+        ])
+        .create();
+    priv_app.get("/assets/secret.svg").await.assert_not_found();
+
+    // (d) Remote S3 disks are NOT proxied via `/assets/*` in `public::resolve`.
+    let s3_dir = TempDir::new().expect("temp workspace");
+    let s3_root = s3_dir.path();
+    write_fixture(
+        s3_root,
+        "config/stoke.yaml",
+        r#"brand:
+  name: S3 Disk
+sites:
+  - handle: default
+    name: Default
+    locale: en
+    url_prefix: /
+    url: http://localhost:8000
+    default: true
+storage:
+  default_disk: s3
+  asset_root: storage/app/public/assets
+  disks:
+    s3:
+      driver: s3
+      bucket: fieldnotes-media
+      region: eu-west-1
+      url: https://cdn.fieldnotes.dev
+      visibility: public
+"#,
+    );
+    let s3_app = app::app::configure_with_root(s3_root)
+        .for_testing(s3_root)
+        .with_envs([
+            ("APP_ENV", "testing"),
+            ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("SESSION_DRIVER", "cookie"),
+            ("CACHE_STORE", "memory"),
+            ("BROADCAST_CONNECTION", "discard"),
+        ])
+        .create();
+    s3_app
+        .scope(async || {
+            let fake_s3 = laravel::storage::fake("s3").expect("fake s3");
+            fake_s3.put("logo.svg", svg).await.expect("put fake s3");
+            s3_app.get("/assets/logo.svg").await.assert_not_found();
+        })
+        .await;
+
+    // (e) Uppercase/parameterized sidecar MIME (`IMAGE/SVG+XML; charset=utf-8`) and large (>256 KiB)
+    //     payload hashing still apply inline/sandbox headers and ETag/304 accurately.
+    let mime_dir = TempDir::new().expect("temp workspace");
+    let mime_root = mime_dir.path();
+    write_fixture(
+        mime_root,
+        "config/stoke.yaml",
+        r#"brand:
+  name: Mime & Hash
+sites:
+  - handle: default
+    name: Default
+    locale: en
+    url_prefix: /
+    url: http://localhost:8000
+    default: true
+"#,
+    );
+    write_binary_fixture(mime_root, "storage/app/public/assets/cased.svg", svg);
+    write_fixture(
+        mime_root,
+        "storage/app/public/assets/.meta/cased.svg.yaml",
+        "mime_type: \"IMAGE/SVG+XML; charset=utf-8\"\nbytes: 74\n",
+    );
+    let large_pdf: Vec<u8> = {
+        let mut buf = b"%PDF-1.4\n".to_vec();
+        buf.resize(300 * 1024, b'A');
+        buf
+    };
+    write_binary_fixture(mime_root, "storage/app/public/assets/large.pdf", &large_pdf);
+    let mime_app = app::app::configure_with_root(mime_root)
+        .for_testing(mime_root)
+        .with_envs([
+            ("APP_ENV", "testing"),
+            ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("SESSION_DRIVER", "cookie"),
+            ("CACHE_STORE", "memory"),
+            ("BROADCAST_CONNECTION", "discard"),
+        ])
+        .create();
+
+    let cased_resp = mime_app.get("/assets/cased.svg").await;
+    cased_resp.assert_ok();
+    assert_eq!(
+        cased_resp.header("content-disposition"),
+        Some("inline; filename=\"cased.svg\"")
+    );
+    assert!(
+        cased_resp
+            .header("content-security-policy")
+            .is_some_and(|csp| csp.contains("sandbox"))
+    );
+
+    let large_resp = mime_app.get("/assets/large.pdf").await;
+    large_resp.assert_ok();
+    assert_eq!(large_resp.bytes().len(), large_pdf.len());
+    let large_etag = large_resp.header("etag").expect("large ETag").to_owned();
+    mime_app
+        .get("/assets/large.pdf")
+        .header("if-none-match", &large_etag)
+        .await
+        .assert_not_modified();
+}

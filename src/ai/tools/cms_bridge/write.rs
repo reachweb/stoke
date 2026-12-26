@@ -1236,6 +1236,13 @@ pub async fn update_asset_meta(
             );
         }
 
+        let actor_fallback = agent.session.actor_id();
+        let (_, git_author) = resolve_git_author(agent.session.user_id, &actor_fallback).await;
+        agent
+            .state
+            .auto_commit_media_if_enabled(&[clean.as_str()], "update", &clean, &git_author)
+            .await;
+
         Ok(json!({
             "path": clean,
             "alt": updated.alt,
