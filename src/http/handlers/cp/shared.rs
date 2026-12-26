@@ -646,10 +646,7 @@ pub async fn build_shared_props(request: &Request) -> laravel::Result<Props> {
     // the active public site branding so internal collection names, counts, and Git branches
     // are never disclosed to guests.
     let (nav, exposed_sites) = if let Some(user) = auth.user.as_ref() {
-        (
-            build_shared_nav(&config, &active_site.handle, user).await,
-            sites,
-        )
+        (build_shared_nav(&active_site.handle, user).await, sites)
     } else {
         (
             SharedNav {
@@ -658,13 +655,7 @@ pub async fn build_shared_props(request: &Request) -> laravel::Result<Props> {
                 globals: Vec::new(),
                 navigations_count: 0,
                 assets_count: 0,
-                git: SharedGitSummary {
-                    enabled: false,
-                    is_repo: false,
-                    branch: String::new(),
-                    ahead: 0,
-                    synced_label: String::new(),
-                },
+                git: SharedGitSummary::from_live_git(None),
             },
             vec![active_site.clone()],
         )
@@ -872,7 +863,7 @@ pub(crate) fn shared_user_can_view_collection(user: &SharedUser, handle: &str) -
     })
 }
 
-async fn build_shared_nav(_config: &StokeConfig, active_site: &str, user: &SharedUser) -> SharedNav {
+async fn build_shared_nav(active_site: &str, user: &SharedUser) -> SharedNav {
     let fallback_git = SharedGitSummary::from_live_git(None);
 
     let Ok(state) = laravel::resolve::<AppState>().await else {

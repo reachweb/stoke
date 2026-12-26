@@ -182,8 +182,15 @@ export function SlugField({
         }
     }, [disabled, locked, onChange, sourceStr, strVal]);
 
+    // Only the entry/term's own top-level `slug` field inherits the collection/taxonomy
+    // `routePattern` from context; blueprint/block `data.*` slug fields must declare an
+    // explicit `config.route` to show a public URL preview.
     const routePattern =
-        typeof field.config?.route === 'string' ? field.config.route : context?.routePattern;
+        typeof field.config?.route === 'string'
+            ? field.config.route
+            : name === 'slug'
+              ? context?.routePattern
+              : undefined;
     const preview = renderRoutePreview(routePattern, strVal, {
         parentUri: context?.parentUri,
         publishedAt: context?.publishedAt,

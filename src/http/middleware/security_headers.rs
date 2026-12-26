@@ -35,12 +35,21 @@ use laravel::config::Config;
 use laravel::config::app::Environment;
 use laravel::config::broadcasting::{Broadcasting, ConnectionConfig};
 use laravel::http::header::{
-    CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, REFERRER_POLICY,
-    X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+    CACHE_CONTROL, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderMap, HeaderName,
+    HeaderValue, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
-use laravel::http::{Middleware, Next, Request, Response};
+use laravel::http::{IntoResponse, Method, Middleware, Next, Request, Response, StatusCode};
 use laravel::view;
+use stoke_core::config::StorageConfig;
 use url::Url;
+
+use crate::http::handlers::cp::assets::has_hidden_path_segment;
+use crate::http::handlers::http_utils::percent_decode_utf8;
+
+/// Sandbox CSP applied to any `image/svg+xml` response that does not already carry a stricter
+/// `Content-Security-Policy` (protecting SVGs served via `ServeDir` / legacy `public/assets`
+/// symlinks identically to `public::resolve` and `/cp/favicon.svg`).
+pub const SVG_SANDBOX_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
 
 /// `Permissions-Policy` HTTP header name.
 pub const HEADER_PERMISSIONS_POLICY: HeaderName = HeaderName::from_static("permissions-policy");
@@ -61,6 +70,7 @@ pub struct StokeSecurityHeaders {
     is_local_env: bool,
     hot_file_path: PathBuf,
     reverb_ws_origin: Option<String>,
+    media_url_prefixes: Vec<String>,
 }
 
 impl StokeSecurityHeaders {
@@ -90,7 +100,36 @@ impl StokeSecurityHeaders {
                 &config.broadcasting,
                 reverb_public_url,
             ),
+            media_url_prefixes: vec!["/assets".to_owned()],
         }
+    }
+
+    /// Configures the local media URL prefixes guarded against `.meta/` sidecar and dotfile
+    /// disclosure (for sites that retain a `public/assets` or custom-prefix static symlink).
+    #[must_use]
+    pub fn with_storage_config(mut self, storage: &StorageConfig) -> Self {
+        let mut prefixes = Vec::new();
+        if let Some(active) = storage.active_local_public_url_prefix() {
+            prefixes.push(active);
+        }
+        for disk in storage.disks.values() {
+            if disk.driver == "local"
+                && let Some(url) = disk.url.as_deref()
+            {
+                let trimmed = url.trim();
+                if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+                    let norm = stoke_core::store::normalize_uri(trimmed);
+                    if norm != "/" && !prefixes.contains(&norm) {
+                        prefixes.push(norm);
+                    }
+                }
+            }
+        }
+        if !prefixes.iter().any(|p| p == "/assets") {
+            prefixes.push("/assets".to_owned());
+        }
+        self.media_url_prefixes = prefixes;
+        self
     }
 
     /// Extracts a safe `ws://host[:port]` or `wss://host[:port]` origin from Reverb broadcasting
@@ -148,7 +187,32 @@ impl StokeSecurityHeaders {
             is_local_env,
             hot_file_path,
             reverb_ws_origin,
+            media_url_prefixes: vec!["/assets".to_owned()],
         }
+    }
+
+    /// Returns `true` when `path` targets a `.meta/` sidecar or hidden dotfile segment beneath a
+    /// guarded local media URL prefix (while leaving `.` / `..` to traversal validation).
+    #[must_use]
+    pub fn is_blocked_hidden_media_path(&self, path: &str) -> bool {
+        for prefix in &self.media_url_prefixes {
+            let Some(raw_rel) = path
+                .strip_prefix(prefix.as_str())
+                .and_then(|rest| rest.strip_prefix('/'))
+            else {
+                continue;
+            };
+            if raw_rel.is_empty() {
+                continue;
+            }
+            let Some(decoded_rel) = percent_decode_utf8(raw_rel) else {
+                continue;
+            };
+            if stoke_media::is_sidecar_path(&decoded_rel) || has_hidden_path_segment(&decoded_rel) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Returns `true` when `path` targets the Control Panel (`cp_prefix` or `cp_prefix/...`).
@@ -250,7 +314,29 @@ impl StokeSecurityHeaders {
 
 impl Middleware for StokeSecurityHeaders {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
-        let is_cp = self.is_cp_path(request.uri().path());
+        let req_path = request.uri().path();
+        if self.is_blocked_hidden_media_path(req_path) {
+            let is_head = *request.method() == Method::HEAD;
+            let message = "Asset not found.";
+            let mut resp = if is_head {
+                StatusCode::NOT_FOUND.into_response()
+            } else {
+                (StatusCode::NOT_FOUND, message).into_response()
+            };
+            let headers = resp.headers_mut();
+            headers.insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            );
+            if is_head && let Ok(len_hdr) = HeaderValue::from_str(&message.len().to_string()) {
+                headers.insert(CONTENT_LENGTH, len_hdr);
+            }
+            headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            Self::apply_baseline_headers(headers);
+            return Ok(resp);
+        }
+
+        let is_cp = self.is_cp_path(req_path);
         let nonce = if is_cp {
             let generated = generate_csp_nonce()?;
             view::use_csp_nonce(&generated);
@@ -262,13 +348,19 @@ impl Middleware for StokeSecurityHeaders {
         let mut response = next.run(request).await;
         Self::apply_baseline_headers(response.headers_mut());
 
-        if let Some(ref nonce) = nonce
-            && is_html_response(response.headers())
-            && !response.headers().contains_key(CONTENT_SECURITY_POLICY)
-        {
-            let policy = self.build_cp_csp(nonce);
-            if let Ok(value) = HeaderValue::from_str(&policy) {
-                response.headers_mut().insert(CONTENT_SECURITY_POLICY, value);
+        if !response.headers().contains_key(CONTENT_SECURITY_POLICY) {
+            if let Some(ref nonce) = nonce
+                && is_html_response(response.headers())
+            {
+                let policy = self.build_cp_csp(nonce);
+                if let Ok(value) = HeaderValue::from_str(&policy) {
+                    response.headers_mut().insert(CONTENT_SECURITY_POLICY, value);
+                }
+            } else if is_svg_response(response.headers()) {
+                response.headers_mut().insert(
+                    CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_static(SVG_SANDBOX_CSP),
+                );
             }
         }
 
@@ -302,6 +394,14 @@ fn is_html_response(headers: &HeaderMap) -> bool {
     };
     let media_type = ct.split(';').next().unwrap_or("").trim();
     media_type.eq_ignore_ascii_case("text/html")
+}
+
+fn is_svg_response(headers: &HeaderMap) -> bool {
+    let Some(ct) = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let media_type = ct.split(';').next().unwrap_or("").trim();
+    media_type.eq_ignore_ascii_case("image/svg+xml")
 }
 
 fn is_safe_csp_nonce(nonce: &str) -> bool {
@@ -609,5 +709,34 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn blocks_hidden_and_meta_paths_under_media_prefixes_without_intercepting_traversal() {
+        let cfg = stoke_core::config::StokeConfig::load_from_str_with_env(
+            r#"
+storage:
+  default_disk: library
+  disks:
+    library:
+      driver: local
+      root: media/library
+      url: /media
+      visibility: public
+"#,
+            |_| None,
+        )
+        .expect("parse storage config");
+        let mw = StokeSecurityHeaders::new("/cp", false, PathBuf::from("public/hot"), None)
+            .with_storage_config(&cfg.storage);
+
+        assert!(mw.is_blocked_hidden_media_path("/assets/home/.meta/whale.svg.yaml"));
+        assert!(mw.is_blocked_hidden_media_path("/assets/home/%2emeta/whale.svg.yaml"));
+        assert!(mw.is_blocked_hidden_media_path("/media/home/.meta/whale.svg.yaml"));
+        assert!(mw.is_blocked_hidden_media_path("/media/.secret"));
+        // Normal files, traversal (`..` handled as 400 downstream), and root `.well-known` pass through.
+        assert!(!mw.is_blocked_hidden_media_path("/media/home/whale.svg"));
+        assert!(!mw.is_blocked_hidden_media_path("/assets/%2e%2e/config/stoke.yaml"));
+        assert!(!mw.is_blocked_hidden_media_path("/.well-known/security.txt"));
     }
 }

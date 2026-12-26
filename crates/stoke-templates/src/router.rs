@@ -353,12 +353,27 @@ impl SiteRouter {
         include_drafts: bool,
         templates: &crate::engine::TemplateEngine,
     ) -> RouteMatch {
+        self.resolve_request_with_engine_at(graph, host, path, include_drafts, Utc::now(), templates)
+    }
+
+    /// Resolves `(host, path)` against `graph` at `now`, checking `templates` before matching
+    /// optional collection archive, taxonomy term, and taxonomy index routes.
+    #[must_use]
+    pub fn resolve_request_with_engine_at(
+        &self,
+        graph: &ContentGraph,
+        host: &str,
+        path: &str,
+        include_drafts: bool,
+        now: DateTime<Utc>,
+        templates: &crate::engine::TemplateEngine,
+    ) -> RouteMatch {
         self.resolve_request_with_templates_at(
             graph,
             host,
             path,
             include_drafts,
-            Utc::now(),
+            now,
             |cand| templates.has_template(cand),
         )
     }

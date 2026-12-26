@@ -220,13 +220,13 @@ impl LinkChecker {
         let mut diagnostics = Vec::new();
 
         for route in routes {
-            let route_match = active_router.resolve_request_with_templates_at(
+            let route_match = active_router.resolve_request_with_engine_at(
                 &graph,
                 &route.host,
                 &route.uri,
                 options.include_drafts,
                 now,
-                |cand| templates.has_template(cand),
+                templates,
             );
 
             if route_match.is_not_found() {
@@ -673,13 +673,13 @@ fn collect_target_routes(
                 continue;
             };
             let full_uri = join_site_prefix(&site.url_prefix, &archive_local);
-            let matched = router.resolve_request_with_templates_at(
+            let matched = router.resolve_request_with_engine_at(
                 graph,
                 &host,
                 &full_uri,
                 options.include_drafts,
                 now,
-                |cand| templates.has_template(cand),
+                templates,
             );
             if matches!(matched, RouteMatch::CollectionArchive { .. }) {
                 routes.insert(TargetRoute {
@@ -704,13 +704,13 @@ fn collect_target_routes(
             };
             if let Some(local_path) = index_local {
                 let full_uri = join_site_prefix(&site.url_prefix, &local_path);
-                let matched = router.resolve_request_with_templates_at(
+                let matched = router.resolve_request_with_engine_at(
                     graph,
                     &host,
                     &full_uri,
                     options.include_drafts,
                     now,
-                    |cand| templates.has_template(cand),
+                    templates,
                 );
                 if matches!(matched, RouteMatch::TaxonomyIndex { .. }) {
                     routes.insert(TargetRoute {
@@ -727,13 +727,13 @@ fn collect_target_routes(
                 }
                 let local_path = term_resolved_uri(tax, term);
                 let full_uri = join_site_prefix(&site.url_prefix, &local_path);
-                let matched = router.resolve_request_with_templates_at(
+                let matched = router.resolve_request_with_engine_at(
                     graph,
                     &host,
                     &full_uri,
                     options.include_drafts,
                     now,
-                    |cand| templates.has_template(cand),
+                    templates,
                 );
                 if matches!(matched, RouteMatch::TaxonomyTerm { .. }) {
                     routes.insert(TargetRoute {
@@ -1097,13 +1097,13 @@ fn is_valid_internal_target(
     // 1. Dynamic CMS route match (entries, collection archives with templates, taxonomy archives
     //    with templates, and custom routes).
     if !router
-        .resolve_request_with_templates_at(
+        .resolve_request_with_engine_at(
             graph,
             host,
             resolved_uri,
             include_drafts,
             now,
-            |cand| templates.has_template(cand),
+            templates,
         )
         .is_not_found()
     {
@@ -1197,24 +1197,12 @@ fn resolve_internal_img_src(src: &str, site_origin: Option<&Url>) -> Option<Stri
 }
 
 fn collect_local_disk_url_prefixes(graph: &ContentGraph) -> Vec<String> {
-    let mut prefixes = Vec::new();
-    for disk in graph.config.storage.disks.values() {
-        if let Some(url) = disk.url.as_deref() {
-            let trimmed = url.trim();
-            if trimmed.starts_with('/') {
-                let norm = normalize_uri(trimmed);
-                if norm != "/" && !prefixes.contains(&norm) {
-                    prefixes.push(norm);
-                }
-            }
-        }
-    }
-    if !prefixes.iter().any(|p| p == "/assets") {
-        prefixes.push("/assets".to_owned());
-    }
-    // Sort longest prefix first so more specific prefixes match before shorter ones.
-    prefixes.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    prefixes
+    graph
+        .config
+        .storage
+        .active_local_public_url_prefix()
+        .into_iter()
+        .collect()
 }
 
 /// Extracts an asset-relative path from an `/img/...` or configured disk URL prefix URI.

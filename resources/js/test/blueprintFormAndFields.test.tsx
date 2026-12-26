@@ -1029,5 +1029,55 @@ describe('T4.5 Entries/Index & Taxonomies/Index — DataTable, bulk actions, del
         );
         expect(screen.getByTestId('slug-route-preview')).toHaveTextContent(/^\/$/);
         emptySlugRootRender.unmount();
+
+        // 8. Non-entry `data.*` slug fields (e.g. Replicator/block anchor slugs) MUST NOT
+        //    inherit the entry's collection `routePattern` unless `field.config.route` is set.
+        const blockSlugRender = render(
+            <SlugField
+                field={{
+                    handle: 'anchor',
+                    display: 'Anchor',
+                    type: 'slug',
+                    config: { from: 'heading' },
+                }}
+                name="data.blocks.0.anchor"
+                id="block-anchor-slug"
+                value="installation"
+                onChange={vi.fn()}
+                context={{
+                    site: 'default',
+                    collectionHandle: 'docs',
+                    routePattern: '/docs/{slug}',
+                }}
+            />,
+        );
+        expect(screen.queryByTestId('slug-route-preview')).not.toBeInTheDocument();
+        expect(screen.queryByText('/docs/installation')).not.toBeInTheDocument();
+        blockSlugRender.unmount();
+
+        // 9. Non-entry `data.*` slug field WITH an explicit `field.config.route` previews that route.
+        const explicitBlockSlugRender = render(
+            <SlugField
+                field={{
+                    handle: 'anchor',
+                    display: 'Anchor',
+                    type: 'slug',
+                    config: { route: '/guides/{slug}' },
+                }}
+                name="data.blocks.0.anchor"
+                id="block-anchor-explicit"
+                value="installation"
+                onChange={vi.fn()}
+                context={{
+                    site: 'default',
+                    collectionHandle: 'docs',
+                    routePattern: '/docs/{slug}',
+                }}
+            />,
+        );
+        expect(screen.getByTestId('slug-route-preview')).toHaveTextContent(
+            /^\/guides\/installation$/,
+        );
+        explicitBlockSlugRender.unmount();
     });
 });

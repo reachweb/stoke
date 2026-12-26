@@ -388,13 +388,13 @@ impl StaticExporter {
         let mut claimed_html_paths: BTreeMap<String, String> = BTreeMap::new();
 
         for route in routes {
-            let route_match = self.router.resolve_request_with_templates_at(
+            let route_match = self.router.resolve_request_with_engine_at(
                 &export_graph,
                 &route.host,
                 &route.uri,
                 false,
                 now,
-                |cand| self.templates.has_template(cand),
+                &self.templates,
             );
             if route_match.is_not_found() {
                 continue;
@@ -1352,13 +1352,13 @@ fn collect_export_routes(
                 continue;
             };
             let full_uri = join_site_prefix(&site.url_prefix, &archive_local);
-            let matched = router.resolve_request_with_templates_at(
+            let matched = router.resolve_request_with_engine_at(
                 graph,
                 &host,
                 &full_uri,
                 false,
                 now,
-                |cand| templates.has_template(cand),
+                templates,
             );
             if matches!(matched, RouteMatch::CollectionArchive { .. }) {
                 routes.insert(ExportRoute {
@@ -1384,13 +1384,13 @@ fn collect_export_routes(
             };
             if let Some(local_path) = index_local {
                 let full_uri = join_site_prefix(&site.url_prefix, &local_path);
-                let matched = router.resolve_request_with_templates_at(
+                let matched = router.resolve_request_with_engine_at(
                     graph,
                     &host,
                     &full_uri,
                     false,
                     now,
-                    |cand| templates.has_template(cand),
+                    templates,
                 );
                 if matches!(matched, RouteMatch::TaxonomyIndex { .. }) {
                     routes.insert(ExportRoute {
@@ -1408,13 +1408,13 @@ fn collect_export_routes(
                 }
                 let local_path = term_resolved_uri(tax, term);
                 let full_uri = join_site_prefix(&site.url_prefix, &local_path);
-                let matched = router.resolve_request_with_templates_at(
+                let matched = router.resolve_request_with_engine_at(
                     graph,
                     &host,
                     &full_uri,
                     false,
                     now,
-                    |cand| templates.has_template(cand),
+                    templates,
                 );
                 if matches!(matched, RouteMatch::TaxonomyTerm { .. }) {
                     routes.insert(ExportRoute {
@@ -1856,23 +1856,11 @@ fn collect_site_origin_urls(config: &StokeConfig) -> Vec<Url> {
 }
 
 fn collect_local_disk_url_prefixes(config: &StokeConfig) -> Vec<String> {
-    let mut prefixes = Vec::new();
-    for disk in config.storage.disks.values() {
-        if let Some(url) = disk.url.as_deref() {
-            let trimmed = url.trim();
-            if trimmed.starts_with('/') {
-                let norm = normalize_uri(trimmed);
-                if norm != "/" && !prefixes.contains(&norm) {
-                    prefixes.push(norm);
-                }
-            }
-        }
-    }
-    if !prefixes.iter().any(|p| p == "/assets") {
-        prefixes.push("/assets".to_owned());
-    }
-    prefixes.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    prefixes
+    config
+        .storage
+        .active_local_public_url_prefix()
+        .into_iter()
+        .collect()
 }
 
 fn classify_and_record_media_url(

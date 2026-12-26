@@ -1803,7 +1803,8 @@ storage:
     reload_app.get("/assets/secret.svg").await.assert_not_found();
 
     // (i) Sites that already have a `public/assets` symlink pointing to `storage/app/public/assets`
-    //     must keep serving media library files cleanly.
+    //     must keep serving media library files cleanly while STILL blocking `.meta/` sidecars,
+    //     hidden dotfiles, and enforcing sandbox CSP on SVGs.
     #[cfg(unix)]
     {
         let sym_dir = TempDir::new().expect("temp workspace");
@@ -1823,6 +1824,16 @@ sites:
 "#,
         );
         write_binary_fixture(sym_root, "storage/app/public/assets/home/whale.svg", svg);
+        write_fixture(
+            sym_root,
+            "storage/app/public/assets/home/.meta/whale.svg.yaml",
+            "alt: Secret sidecar note\nmime_type: image/svg+xml\n",
+        );
+        write_fixture(
+            sym_root,
+            "storage/app/public/assets/home/.secret",
+            "HIDDEN-DOTFILE-SECRET",
+        );
         fs::create_dir_all(sym_root.join("public")).expect("create public dir");
         std::os::unix::fs::symlink(
             "../storage/app/public/assets",
@@ -1846,11 +1857,33 @@ sites:
         let resp = sym_app.get("/assets/home/whale.svg").await;
         resp.assert_ok();
         assert_eq!(resp.bytes(), svg);
+        assert!(
+            resp.header("content-security-policy")
+                .is_some_and(|csp| csp.contains("sandbox")),
+            "SVG served via legacy public/assets symlink must carry sandbox CSP"
+        );
+        assert_eq!(resp.header("x-content-type-options"), Some("nosniff"));
+
+        for blocked_url in [
+            "/assets/home/.meta/whale.svg.yaml",
+            "/assets/home/%2emeta/whale.svg.yaml",
+            "/assets/home/.meta%2Fwhale.svg.yaml",
+            "/assets/home/.secret",
+        ] {
+            let blocked = sym_app.get(blocked_url).await;
+            blocked.assert_not_found();
+            let body = blocked.text();
+            assert!(
+                !body.contains("Secret sidecar note") && !body.contains("HIDDEN-DOTFILE-SECRET"),
+                "legacy public/assets symlink leaked hidden file at {blocked_url}"
+            );
+        }
     }
 
     // (j) Setting `storage.asset_root` alone (without overriding `storage.disks`) serves from that
-    //     configured folder under `/assets`, and setting a custom local disk `root` + `url`
-    //     without repeating `storage.asset_root` matches both `stoke serve` and `LinkChecker`.
+    //     configured folder under `/assets` AND aligns `ContentGraph::asset_info`, `Augmenter`,
+    //     `ProjectValidator`, and `LinkChecker`. Setting a custom local disk `root` + `url`
+    //     without repeating `storage.asset_root` honors `/media` and rejects unserved `/assets`.
     {
         let custom_dir = TempDir::new().expect("temp workspace");
         let custom_root = custom_dir.path();
@@ -1870,7 +1903,32 @@ storage:
   asset_root: media/custom
 "#,
         );
+        write_fixture(
+            custom_root,
+            "blueprints/collections/pages/page.yaml",
+            "handle: page\nnamespace: collections/pages\ntitle: Page\nsections:\n  main:\n    display: Main\n    fields:\n      - handle: title\n        display: Title\n        type: text\n        required: true\n      - handle: hero\n        display: Hero\n        type: asset\n",
+        );
+        write_fixture(
+            custom_root,
+            "content/collections/pages/collection.yaml",
+            "title: Pages\nroute: /\ndefault_blueprint: collections/pages/page\ntemplate: pages/home.html\n",
+        );
+        write_fixture(
+            custom_root,
+            "content/collections/pages/home.md",
+            "---\nid: page_home\nslug: home\nstatus: published\ntitle: Home\nhero: home/whale.svg\n---\n",
+        );
+        write_fixture(
+            custom_root,
+            "templates/pages/home.html",
+            "<!doctype html><html><body><img src=\"{{ hero.url }}\" alt=\"{{ hero.alt }}\"></body></html>",
+        );
         write_binary_fixture(custom_root, "media/custom/home/whale.svg", svg);
+        write_fixture(
+            custom_root,
+            "media/custom/home/.meta/whale.svg.yaml",
+            "alt: Custom root whale\nmime_type: image/svg+xml\n",
+        );
 
         let custom_app = app::app::configure_with_root(custom_root)
             .for_testing(custom_root)
@@ -1893,6 +1951,29 @@ storage:
             resp.header("content-security-policy")
                 .is_some_and(|csp| csp.contains("sandbox"))
         );
+
+        // Page rendering hydrates sidecar alt text from `media/custom/home/.meta/whale.svg.yaml`.
+        let home = custom_app.get("/").await;
+        home.assert_ok();
+        assert!(
+            home.text().contains("alt=\"Custom root whale\""),
+            "Augmenter should read sidecar from custom storage.asset_root: {}",
+            home.text()
+        );
+
+        // `stoke validate --strict` passes (including blueprint `asset` field validation).
+        custom_app
+            .scope(async || {
+                let state = laravel::resolve::<app::state::AppState>()
+                    .await
+                    .expect("resolve AppState");
+                let report = app::console::validate::run_state_validation(&state, true, false);
+                assert!(
+                    report.valid && report.broken_images.is_empty(),
+                    "validate should honor storage.asset_root for blueprint assets & links: {report:#?}"
+                );
+            })
+            .await;
     }
 
     {
@@ -1953,6 +2034,8 @@ storage:
         let resp = disk_app.get("/media/whale.svg").await;
         resp.assert_ok();
         assert_eq!(resp.bytes(), svg);
+        // `/assets/whale.svg` is NOT served when default disk uses `/media`.
+        disk_app.get("/assets/whale.svg").await.assert_not_found();
 
         disk_app
             .scope(async || {
@@ -1963,6 +2046,29 @@ storage:
                 assert!(
                     report.valid && report.broken_images.is_empty(),
                     "validate should honor custom local disk root: {report:#?}"
+                );
+            })
+            .await;
+
+        // Linking to unserved `/assets/whale.svg` MUST be flagged broken by `stoke validate`
+        // to match `stoke serve`'s 404.
+        write_fixture(
+            disk_root,
+            "templates/pages/home.html",
+            "<!doctype html><html><body><a href=\"/assets/whale.svg\">Wrong Prefix</a><img src=\"/assets/whale.svg\" alt=\"Wrong\"></body></html>",
+        );
+        disk_app
+            .scope(async || {
+                let state = laravel::resolve::<app::state::AppState>()
+                    .await
+                    .expect("resolve AppState");
+                state.templates.reload().expect("reload templates");
+                let report = app::console::validate::run_state_validation(&state, true, false);
+                assert!(
+                    !report.valid
+                        && !report.broken_links.is_empty()
+                        && !report.broken_images.is_empty(),
+                    "validate must reject /assets/* when active local disk serves /media: {report:#?}"
                 );
             })
             .await;

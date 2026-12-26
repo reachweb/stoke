@@ -671,7 +671,7 @@ struct ExplicitCacheDeps {
     cache: Arc<StaticHtmlCache>,
     store: Arc<ContentStore>,
     router: Arc<SiteRouter>,
-    templates: Option<Arc<stoke_templates::TemplateEngine>>,
+    templates: Arc<stoke_templates::TemplateEngine>,
     cp_prefix: Arc<str>,
 }
 
@@ -679,7 +679,7 @@ struct ExplicitCacheDeps {
 ///
 /// Construct via [`StaticHtmlCacheMiddleware::new()`] to resolve [`AppState`] lazily from the
 /// Laravel Rust service container, or via [`StaticHtmlCacheMiddleware::with_components`] to bind
-/// explicit cache/store/router instances directly.
+/// explicit cache/store/router/template instances directly.
 #[derive(Clone, Default)]
 pub struct StaticHtmlCacheMiddleware {
     deps: Option<ExplicitCacheDeps>,
@@ -692,12 +692,13 @@ impl StaticHtmlCacheMiddleware {
         Self { deps: None }
     }
 
-    /// Creates a middleware instance wired to explicit cache, store, and router components.
+    /// Creates a middleware instance wired to explicit cache, store, router, and template components.
     #[must_use]
     pub fn with_components(
         cache: Arc<StaticHtmlCache>,
         store: Arc<ContentStore>,
         router: Arc<SiteRouter>,
+        templates: Arc<stoke_templates::TemplateEngine>,
     ) -> Self {
         let cp_prefix: Arc<str> = Arc::from(store.config().brand.cp_prefix.as_str());
         Self {
@@ -705,7 +706,7 @@ impl StaticHtmlCacheMiddleware {
                 cache,
                 store,
                 router,
-                templates: None,
+                templates,
                 cp_prefix,
             }),
         }
@@ -721,7 +722,7 @@ impl StaticHtmlCacheMiddleware {
             cache: Arc::clone(&state.html_cache),
             store: Arc::clone(&state.content_store),
             router: Arc::clone(&state.site_router),
-            templates: Some(Arc::clone(&state.templates)),
+            templates: Arc::clone(&state.templates),
             cp_prefix: Arc::from(state.config.brand.cp_prefix.as_str()),
         })
     }
@@ -819,19 +820,14 @@ impl Middleware for StaticHtmlCacheMiddleware {
                     Arc::from,
                 );
 
-            let route_match = match &deps.templates {
-                Some(templates) => deps.router.resolve_request_with_templates_at(
-                    &end_graph,
-                    &host,
-                    &path,
-                    false,
-                    now,
-                    |cand| templates.has_template(cand),
-                ),
-                None => deps
-                    .router
-                    .resolve_request_at(&end_graph, &host, &path, false, now),
-            };
+            let route_match = deps.router.resolve_request_with_engine_at(
+                &end_graph,
+                &host,
+                &path,
+                false,
+                now,
+                &deps.templates,
+            );
             let tags = compute_cache_tags(&route_match, &end_graph);
             let expires_at = compute_cache_expiry(&end_graph, now, deps.cache.ttl());
 

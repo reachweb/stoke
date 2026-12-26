@@ -1824,16 +1824,7 @@ impl ReferentialLookup for ContentGraph {
     }
 
     fn asset_info(&self, disk: &str, path: &str) -> Option<AssetInfo> {
-        let disk_root = if let Some(settings) = self.config.storage.disks.get(disk) {
-            if settings.driver != "local" {
-                return None;
-            }
-            settings.root.as_deref()?
-        } else if disk == self.config.storage.default_disk {
-            self.config.storage.asset_root.as_str()
-        } else {
-            return None;
-        };
+        let disk_root = self.config.storage.local_disk_root(disk)?;
 
         let disk_safe = SafePath::resolve(&self.root, disk_root).ok()?;
         let asset_safe = SafePath::resolve(disk_safe.as_path(), path).ok()?;
