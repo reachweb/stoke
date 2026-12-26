@@ -1650,4 +1650,155 @@ sites:
         .header("if-none-match", &large_etag)
         .await
         .assert_not_modified();
+
+    // (f) Streamed `Range` requests (`206 Partial Content` & `416 Range Not Satisfiable`) plus
+    //     cached ETag invalidation when a local asset is overwritten on disk.
+    let range_resp = mime_app
+        .get("/assets/large.pdf")
+        .header("range", "bytes=0-15")
+        .await;
+    range_resp.assert_status(206);
+    assert_eq!(range_resp.bytes(), &large_pdf[..16]);
+    assert_eq!(
+        range_resp.header("content-range"),
+        Some(format!("bytes 0-15/{}", large_pdf.len()).as_str())
+    );
+    mime_app
+        .get("/assets/large.pdf")
+        .header("range", "bytes=9999999-")
+        .await
+        .assert_status(416);
+
+    let updated_pdf = b"%PDF-1.4\nupdated-content\n";
+    write_binary_fixture(mime_root, "storage/app/public/assets/large.pdf", updated_pdf);
+    let updated_resp = mime_app
+        .get("/assets/large.pdf")
+        .header("if-none-match", &large_etag)
+        .await;
+    updated_resp.assert_ok();
+    assert_eq!(updated_resp.bytes(), updated_pdf.as_slice());
+    assert_ne!(updated_resp.header("etag"), Some(large_etag.as_str()));
+
+    // (g) Case-insensitive `.META` sidecars, hidden dotfiles (`.env`, `.DS_Store`, `.hidden/*`),
+    //     and in-root symlinks targeting `.meta/` are strictly blocked.
+    write_fixture(mime_root, "storage/app/public/assets/.env", "SECRET=1\n");
+    write_fixture(mime_root, "storage/app/public/assets/.DS_Store", "finder\n");
+    write_fixture(
+        mime_root,
+        "storage/app/public/assets/.hidden/notes.txt",
+        "hidden\n",
+    );
+    for hidden_url in [
+        "/assets/.META/cased.svg.yaml",
+        "/assets/.Meta/cased.svg.yaml",
+        "/assets/.env",
+        "/assets/.DS_Store",
+        "/assets/.hidden/notes.txt",
+    ] {
+        let resp = mime_app.get(hidden_url).await;
+        resp.assert_not_found();
+        assert!(
+            !resp.text().contains("SECRET=1") && !resp.text().contains("IMAGE/SVG+XML"),
+            "hidden/sidecar file leaked at {hidden_url}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(
+            ".meta/cased.svg.yaml",
+            mime_root.join("storage/app/public/assets/sneaky.yaml"),
+        )
+        .expect("create in-root symlink to .meta");
+        let sym_resp = mime_app.get("/assets/sneaky.yaml").await;
+        sym_resp.assert_status(400);
+        assert!(!sym_resp.text().contains("IMAGE/SVG+XML"));
+    }
+
+    // (h) Hot-reloading `config/stoke.yaml` to flip `visibility: private` -> `public` MUST NOT
+    //     expose a boot-time private disk anonymously before restart.
+    let reload_dir = TempDir::new().expect("temp workspace");
+    let reload_root = reload_dir.path();
+    write_fixture(
+        reload_root,
+        "config/stoke.yaml",
+        r#"brand:
+  name: Private Boot
+sites:
+  - handle: default
+    name: Default
+    locale: en
+    url_prefix: /
+    url: http://localhost:8000
+    default: true
+storage:
+  default_disk: private_media
+  asset_root: storage/app/private/media
+  disks:
+    private_media:
+      driver: local
+      root: storage/app/private/media
+      url: /assets
+      visibility: private
+"#,
+    );
+    write_binary_fixture(
+        reload_root,
+        "storage/app/private/media/secret.svg",
+        svg,
+    );
+    let reload_app = app::app::configure_with_root(reload_root)
+        .for_testing(reload_root)
+        .with_envs([
+            ("APP_ENV", "testing"),
+            ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("SESSION_DRIVER", "cookie"),
+            ("CACHE_STORE", "memory"),
+            ("BROADCAST_CONNECTION", "discard"),
+        ])
+        .create();
+    reload_app.get("/assets/secret.svg").await.assert_not_found();
+
+    // Flip `visibility: public` on disk and trigger live `ContentStore::reload_full()`.
+    write_fixture(
+        reload_root,
+        "config/stoke.yaml",
+        r#"brand:
+  name: Private Boot
+sites:
+  - handle: default
+    name: Default
+    locale: en
+    url_prefix: /
+    url: http://localhost:8000
+    default: true
+storage:
+  default_disk: private_media
+  asset_root: storage/app/private/media
+  disks:
+    private_media:
+      driver: local
+      root: storage/app/private/media
+      url: /assets
+      visibility: public
+"#,
+    );
+    reload_app
+        .scope(async || {
+            let state = laravel::resolve::<app::state::AppState>()
+                .await
+                .expect("resolve AppState");
+            state
+                .content_store
+                .reload_full()
+                .await
+                .expect("reload updated config");
+            assert_eq!(
+                state.content_store.config().storage.disks["private_media"].visibility,
+                "public"
+            );
+        })
+        .await;
+    reload_app.get("/assets/secret.svg").await.assert_not_found();
 }

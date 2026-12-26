@@ -36,7 +36,8 @@ use stoke_templates::{
 };
 
 use crate::http::handlers::cp::assets::{
-    PUBLIC_ASSET_CACHE_CONTROL, RawAssetLookup, RawAssetServeOptions, serve_raw_asset,
+    PUBLIC_ASSET_CACHE_CONTROL, RawAssetLookup, RawAssetServeOptions, has_hidden_path_segment,
+    serve_raw_asset,
 };
 use crate::http::handlers::http_utils::{
     extract_host, if_none_match_matches, percent_decode_utf8,
@@ -340,10 +341,11 @@ pub async fn resolve(state: Inject<AppState>, request: Request) -> Response {
     let base_graph = state.content_store.load();
 
     // Serve raw media library files (e.g. `/assets/home/whale.svg`) after `public/` static
-    // files have already had priority and before CMS page routing. Missing files fall through
-    // cleanly so CMS pages under the media prefix and custom 404 pages continue to work.
+    // files have already had priority and before CMS page routing. Use boot-time `&state.config`
+    // (which matches `state.media_service`) rather than hot-reloaded `base_graph.config` so a
+    // pre-restart `config/stoke.yaml` edit can never expose a boot-time private or S3 disk.
     if let Some(asset_resp) =
-        try_serve_public_asset(&state, &base_graph.config, &request, is_head).await
+        try_serve_public_asset(&state, &state.config, &request, is_head).await
     {
         return asset_resp;
     }
@@ -434,12 +436,14 @@ async fn try_serve_public_asset(
     is_head: bool,
 ) -> Option<Response> {
     // Never serve private disks anonymously, and never proxy remote object-store disks (such as
-    // S3) through the public fallback handler.
+    // S3) through the public fallback handler. Also confirm the active `MediaDisk` is backed by
+    // a local directory as defense-in-depth against config/disk divergence.
     if let Some(disk) = config.storage.disks.get(&config.storage.default_disk)
         && (disk.visibility != "public" || disk.driver != "local")
     {
         return None;
     }
+    state.media_service.disk().local_path("")?;
 
     let prefix = local_media_url_prefix(config);
     let raw_path = request.uri().path();
@@ -459,7 +463,7 @@ async fn try_serve_public_asset(
         ));
     };
 
-    if stoke_media::is_sidecar_path(&decoded_rel) {
+    if stoke_media::is_sidecar_path(&decoded_rel) || has_hidden_path_segment(&decoded_rel) {
         return Some(asset_error_response(
             StatusCode::NOT_FOUND,
             "Asset not found.",

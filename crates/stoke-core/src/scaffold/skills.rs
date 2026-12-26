@@ -5,8 +5,8 @@
 
 use std::path::Path;
 
-use crate::fs::{SafePath, atomic_write_string};
-use crate::scaffold::{ScaffoldError, ScaffoldReport};
+use crate::fs::atomic_write_string;
+use crate::scaffold::{ScaffoldError, ScaffoldReport, resolve_non_symlink_scaffold_path};
 
 /// Metadata and verbatim Markdown content of an embedded Stoke Agent Skill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,7 +70,7 @@ pub fn sync_skills(
     let mut report = ScaffoldReport::default();
 
     for skill in EMBEDDED_SKILLS {
-        let safe = SafePath::resolve(root, skill.rel_path)?;
+        let safe = resolve_non_symlink_scaffold_path(root, skill.rel_path)?;
         let path = safe.as_path();
 
         if path.exists() {

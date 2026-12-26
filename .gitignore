@@ -19,6 +19,7 @@
 /storage/stoke.sqlite
 /storage/stoke.sqlite-shm
 /storage/stoke.sqlite-wal
+/storage/backups/
 /storage/cache/
 /storage/logs/*
 !/storage/logs/.gitkeep

@@ -280,12 +280,13 @@ fn validate_field_value_finite(val: &FieldValue) -> Result<(), MediaError> {
     }
 }
 
-/// Returns `true` if `rel_path` resides inside a `.meta` sidecar directory.
+/// Returns `true` if `rel_path` resides inside a `.meta` sidecar directory (case-insensitive to
+/// defend macOS APFS and Windows NTFS filesystems against `.META` casing bypasses).
 #[must_use]
 pub fn is_sidecar_path(rel_path: &str) -> bool {
     rel_path
         .split(['/', '\\'])
-        .any(|segment| segment == SIDECAR_DIR_NAME)
+        .any(|segment| segment.eq_ignore_ascii_case(SIDECAR_DIR_NAME))
 }
 
 /// Validates and normalizes an asset-relative POSIX path, rejecting `.meta` segments,
@@ -331,7 +332,7 @@ pub fn normalize_asset_rel_path(raw: &str) -> Result<String, MediaError> {
                         s.escape_debug()
                     )));
                 }
-                if s == SIDECAR_DIR_NAME {
+                if s.eq_ignore_ascii_case(SIDECAR_DIR_NAME) {
                     return Err(MediaError::InvalidPath(format!(
                         "asset path `{}` cannot target reserved `{SIDECAR_DIR_NAME}` directory",
                         raw.escape_debug()
@@ -374,9 +375,10 @@ fn has_windows_drive_prefix(raw: &str) -> bool {
 }
 
 pub(crate) fn is_reserved_temp_name(name: &str) -> bool {
-    name.starts_with(LARAVEL_TEMP_PREFIX)
-        || name.starts_with(STOKE_TEMP_PREFIX)
-        || name.starts_with(ATOMIC_TEMP_PREFIX)
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with(LARAVEL_TEMP_PREFIX)
+        || lower.starts_with(STOKE_TEMP_PREFIX)
+        || lower.starts_with(ATOMIC_TEMP_PREFIX)
 }
 
 /// Maps a relative asset path to its `.meta/<filename>.yaml` sidecar path.
@@ -784,5 +786,19 @@ bytes: 10
             }]),
         );
         assert!(matches!(meta2.validate(), Err(MediaError::SidecarSerialize(_))));
+    }
+
+    #[test]
+    fn sidecar_and_temp_checks_are_ascii_case_insensitive() {
+        assert!(is_sidecar_path(".meta/photo.png.yaml"));
+        assert!(is_sidecar_path(".META/photo.png.yaml"));
+        assert!(is_sidecar_path("home/.Meta/whale.svg.yaml"));
+        assert!(!is_sidecar_path("home/meta/whale.svg"));
+
+        assert!(normalize_asset_rel_path(".META/photo.png.yaml").is_err());
+        assert!(normalize_asset_rel_path("home/.Meta/whale.svg.yaml").is_err());
+        assert!(normalize_asset_rel_path(".STOKE-TMP-123.png").is_err());
+        assert!(normalize_asset_rel_path("home/.TMP.upload").is_err());
+        assert!(normalize_asset_rel_path(".LARAVEL-STORAGE-abc").is_err());
     }
 }

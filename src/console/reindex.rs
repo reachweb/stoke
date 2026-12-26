@@ -280,7 +280,17 @@ fn load_workspace_state_fallible(root: &Path) -> Result<AppState, String> {
         )
     })?;
     let signing_key = resolve_workspace_signing_key(&dotenv);
-    AppState::try_from_config_with_signing_key(root.to_path_buf(), config, signing_key)
+    let state =
+        AppState::try_from_config_with_signing_key(root.to_path_buf(), config, signing_key)?;
+    let dotenv_for_reload = std::sync::Arc::new(dotenv);
+    state
+        .content_store
+        .set_config_env_lookup(std::sync::Arc::new(move |key| {
+            std::env::var(key)
+                .ok()
+                .or_else(|| dotenv_for_reload.get(key).cloned())
+        }));
+    Ok(state)
 }
 
 pub(crate) async fn sync_operational_content_fts(

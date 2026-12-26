@@ -9,6 +9,7 @@ pub mod binary;
 pub mod checks;
 pub mod migrations;
 
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -16,6 +17,7 @@ use laravel::console::{Console, clap};
 use laravel::time::ToSpan;
 use serde::{Deserialize, Serialize};
 use stoke_core::config::StokeConfig;
+use stoke_core::fs::SafePath;
 use stoke_core::scaffold::ScaffoldReport;
 use stoke_core::scaffold::skills::sync_skills;
 use stoke_core::scaffold::upgrade::{EditableScaffoldReport, inspect_or_sync_editable_scaffold};
@@ -413,52 +415,207 @@ impl UpgradeCommand {
                 .await;
         }
 
-        // Acquire a workspace-scoped isolation lock ONLY for mutating site upgrades (never held
-        // across binary re-exec so the child binary never contends with its parent).
-        let lock_key = format!("framework/command:upgrade:{}", normalized_lock_id(&target_root));
-        let lock = match laravel::cache::lock(&lock_key, 10.minutes()) {
-            Ok(lock) => lock,
-            Err(err) => {
-                return emit_error_report(
-                    console,
-                    &self,
-                    started,
-                    Some(binary_report),
-                    &format!("failed to initialize upgrade isolation lock: {err}"),
-                );
-            }
-        };
-
+        // Acquire workspace-scoped mutual exclusion ONLY for mutating site upgrades (never held
+        // across binary re-exec so the child binary never contends with its parent):
+        //
+        // 1. Always take an OS advisory file lock on `<target_root>/storage/cache/.stoke-upgrade.lock`
+        //    (gitignored in every Stoke workspace) so single-host SQLite, pre-migration DBs, and
+        //    external `--path <OTHER_DIR>` runs serialize cleanly across processes with automatic
+        //    kernel release on crash/panic.
+        // 2. Also take `laravel::cache::lock` so multi-host PostgreSQL/Redis deployments serialize
+        //    across containers (tolerating a missing `cache_locks` table on pre-migration Postgres
+        //    while the OS file lock is held).
         let as_json = self.json;
         let cmd_for_err = self.clone();
         let binary_for_err = binary_report.clone();
-        let lock_res = match lock
-            .get(|| execute_site_upgrade(self, console, started, binary_report, target_root, false))
-            .await
-        {
-            Ok(res) => res,
+
+        let _workspace_file_lock = match acquire_workspace_file_lock(&target_root) {
+            Ok(Some(guard)) => guard,
+            Ok(None) => {
+                let msg = "The [upgrade] command is already running for this workspace.";
+                return if as_json {
+                    emit_error_report(console, &cmd_for_err, started, Some(binary_for_err), msg)
+                } else {
+                    console.error(msg);
+                    Ok(1)
+                };
+            }
+            Err(err) => {
+                return emit_error_report(console, &cmd_for_err, started, Some(binary_for_err), &err);
+            }
+        };
+
+        let lock_key = format!("framework/command:upgrade:{}", normalized_lock_id(&target_root));
+        let distributed_lock = match laravel::cache::lock(&lock_key, 10.minutes()) {
+            Ok(lock) => match lock.acquire().await {
+                Ok(true) => Some(lock),
+                Ok(false) => {
+                    let msg = "The [upgrade] command is already running for this workspace.";
+                    return if as_json {
+                        emit_error_report(
+                            console,
+                            &cmd_for_err,
+                            started,
+                            Some(binary_for_err),
+                            msg,
+                        )
+                    } else {
+                        console.error(msg);
+                        Ok(1)
+                    };
+                }
+                Err(err) if crate::app::is_missing_operational_table_error(&err) => {
+                    tracing::debug!(
+                        target: "stoke::upgrade",
+                        error = %err,
+                        "cache_locks table not yet migrated; proceeding with workspace OS file lock"
+                    );
+                    None
+                }
+                Err(err) => {
+                    return emit_error_report(
+                        console,
+                        &cmd_for_err,
+                        started,
+                        Some(binary_for_err),
+                        &format!("failed to acquire upgrade isolation lock: {err}"),
+                    );
+                }
+            },
             Err(err) => {
                 return emit_error_report(
                     console,
                     &cmd_for_err,
                     started,
                     Some(binary_for_err),
-                    &format!("failed while running upgrade: {err}"),
+                    &format!("failed to initialize upgrade isolation lock: {err}"),
                 );
             }
         };
 
-        if let Some(code) = lock_res {
-            return Ok(code);
+        let run_res =
+            execute_site_upgrade(self, console, started, binary_report, target_root, false).await;
+
+        if let Some(lock) = distributed_lock {
+            let _ = lock.release().await;
         }
 
-        let msg = "The [upgrade] command is already running for this workspace.";
-        if as_json {
-            emit_error_report(console, &cmd_for_err, started, Some(binary_for_err), msg)
-        } else {
-            console.error(msg);
-            Ok(1)
+        match run_res {
+            Ok(code) => Ok(code),
+            Err(err) => emit_error_report(
+                console,
+                &cmd_for_err,
+                started,
+                Some(binary_for_err),
+                &format!("failed while running upgrade: {err}"),
+            ),
         }
+    }
+}
+
+/// Process-lifetime OS advisory file lock guarding a single workspace against concurrent mutating
+/// `stoke upgrade` runs (automatically released by the kernel on drop, panic, or crash).
+struct WorkspaceUpgradeLock {
+    _file: std::fs::File,
+}
+
+fn ensure_non_symlink_dir(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "refusing to use unsafe non-directory or symlink at '{}'",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir(path)
+            .map_err(|create_err| {
+                format!(
+                    "failed to create directory '{}' for upgrade lock: {create_err}",
+                    path.display()
+                )
+            }),
+        Err(err) => Err(format!(
+            "failed to inspect directory '{}' for upgrade lock: {err}",
+            path.display()
+        )),
+    }
+}
+
+fn acquire_workspace_file_lock(target_root: &Path) -> Result<Option<WorkspaceUpgradeLock>, String> {
+    let canonical_root = std::fs::canonicalize(target_root).map_err(|err| {
+        format!(
+            "failed to resolve workspace root '{}' for upgrade lock: {err}",
+            target_root.display()
+        )
+    })?;
+
+    ensure_non_symlink_dir(&canonical_root.join("storage"))?;
+    ensure_non_symlink_dir(&canonical_root.join("storage/cache"))?;
+
+    let lock_safe = SafePath::resolve(&canonical_root, "storage/cache/.stoke-upgrade.lock")
+        .map_err(|err| format!("unsafe workspace upgrade lock path: {err}"))?;
+    let lock_path = lock_safe.as_path();
+
+    if let Ok(meta) = std::fs::symlink_metadata(lock_path)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err(format!(
+            "refusing to open unsafe upgrade lock path '{}'",
+            lock_path.display()
+        ));
+    }
+
+    let mut open_opts = OpenOptions::new();
+    open_opts.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open_opts.mode(0o600);
+    }
+    let file = open_opts.open(lock_path).map_err(|err| {
+        format!(
+            "failed to open workspace upgrade lock '{}': {err}",
+            lock_path.display()
+        )
+    })?;
+
+    // Verify the opened handle is a regular file matching the non-symlink path metadata.
+    let fd_meta = file
+        .metadata()
+        .map_err(|err| format!("failed to inspect workspace upgrade lock handle: {err}"))?;
+    if !fd_meta.is_file() {
+        return Err(format!(
+            "refusing to lock non-regular file '{}'",
+            lock_path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let path_meta = std::fs::symlink_metadata(lock_path).map_err(|err| {
+            format!(
+                "failed to verify workspace upgrade lock '{}': {err}",
+                lock_path.display()
+            )
+        })?;
+        if path_meta.file_type().is_symlink() || path_meta.ino() != fd_meta.ino() {
+            return Err(format!(
+                "refusing to lock replaced or symlinked path '{}'",
+                lock_path.display()
+            ));
+        }
+    }
+
+    match file.try_lock() {
+        Ok(()) => Ok(Some(WorkspaceUpgradeLock { _file: file })),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(err)) => Err(format!(
+            "failed to acquire workspace upgrade lock '{}': {err}",
+            lock_path.display()
+        )),
     }
 }
 
@@ -473,7 +630,7 @@ async fn execute_site_upgrade(
     let target_version = env!("CARGO_PKG_VERSION");
 
     // 1. Inspect Git working-tree cleanliness (non-blocking warning).
-    let git_status = match GitService::new(&target_root).working_tree_status().await {
+    let mut git_status = match GitService::new(&target_root).working_tree_status().await {
         Ok(status) => status,
         Err(err) => {
             tracing::warn!(
@@ -484,6 +641,17 @@ async fn execute_site_upgrade(
             WorkingTreeStatus::default()
         }
     };
+    if !dry_run {
+        let before = git_status.sample_paths.len();
+        git_status
+            .sample_paths
+            .retain(|p| p != "storage/cache/.stoke-upgrade.lock");
+        let removed = before.saturating_sub(git_status.sample_paths.len());
+        if removed > 0 {
+            git_status.changed_count = git_status.changed_count.saturating_sub(removed);
+            git_status.dirty = git_status.changed_count > 0;
+        }
+    }
 
     // 2. Load workspace StokeConfig (with target `.env` placeholder expansion).
     let stoke_config = match load_workspace_config(&target_root) {
@@ -1057,5 +1225,55 @@ fn render_human_report(console: &mut Console, report: &UpgradeReport) {
             "Stoke upgrade finished with errors in {}ms.",
             report.duration_ms
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_file_lock_enforces_mutual_exclusion_and_releases_on_drop() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let first = acquire_workspace_file_lock(dir.path())
+            .expect("first lock call succeeds")
+            .expect("first lock acquired");
+
+        // Second concurrent lock acquisition against the same workspace must fail contention.
+        let second = acquire_workspace_file_lock(dir.path()).expect("second lock call succeeds");
+        assert!(
+            second.is_none(),
+            "expected second concurrent workspace lock acquisition to block/return None"
+        );
+
+        drop(first);
+
+        // Once the first guard drops, acquisition succeeds again.
+        let third = acquire_workspace_file_lock(dir.path())
+            .expect("third lock call succeeds")
+            .expect("third lock acquired after drop");
+        drop(third);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_file_lock_rejects_symlinked_lock_file_and_cache_dir() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let outside = tempfile::TempDir::new().expect("outside dir");
+        std::fs::create_dir_all(dir.path().join("storage/cache")).unwrap();
+        let target = outside.path().join("evil.lock");
+        std::fs::write(&target, b"").unwrap();
+        symlink(
+            &target,
+            dir.path().join("storage/cache/.stoke-upgrade.lock"),
+        )
+        .unwrap();
+
+        let err = acquire_workspace_file_lock(dir.path())
+            .err()
+            .expect("symlinked lock file must be rejected");
+        assert!(err.contains("unsafe") || err.contains("symlink"), "err: {err}");
     }
 }

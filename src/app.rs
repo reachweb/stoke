@@ -308,13 +308,27 @@ impl ServiceProvider for StokeCoreProvider {
         // static-only workspace, pre-000009 SQLite DB, or CI runner pointing at an unreachable
         // Postgres `DATABASE_URL`, fall back to the in-process memory cache store so offline
         // flat-file commands never fail on missing or unreachable `cache_locks`.
+        //
+        // Exception: mutating `stoke upgrade` runs against a non-SQLite database (e.g. PostgreSQL)
+        // preserve `CACHE_STORE=database` so multi-host deployments keep cross-process DB locks
+        // active alongside the workspace OS file lock.
+        let keep_remote_db_cache_locks =
+            crate::console::is_mutating_upgrade_cli_invocation(std::env::args_os())
+                && config
+                    .database
+                    .connections
+                    .get(&config.database.default)
+                    .is_some_and(|db_cfg| !is_sqlite_db_source(&db_cfg.source));
         if crate::console::is_keyless_cli_invocation(std::env::args_os())
+            && !keep_remote_db_cache_locks
             && config.cache.default == "database"
             && config
                 .database
                 .connections
                 .get(&config.database.default)
-                .is_none_or(|db_cfg| !connection_source_ready_for_cache_locks(&db_cfg.source, &self.root_dir))
+                .is_none_or(|db_cfg| {
+                    !connection_source_ready_for_cache_locks(&db_cfg.source, &self.root_dir)
+                })
         {
             config.cache.default = "memory".to_owned();
         }
@@ -463,26 +477,31 @@ impl ServiceProvider for StokeCoreProvider {
                 ));
             }
         }
-        match AppState::try_from_config_with_signing_key_and_hmr(
-            self.root_dir.clone(),
-            active_stoke_config,
-            signing_key,
-            allow_vite_hmr,
-        ) {
-            Ok(state) => {
-                if let Some(env_snapshot) = self.resolved_config_env.get().cloned() {
-                    state.content_store.set_config_env_lookup(Arc::new(move |k| {
-                        match env_snapshot.get(k) {
-                            Some(recorded) => recorded.clone(),
-                            None => std::env::var(k).ok(),
-                        }
-                    }));
+        // Never register a fallback `AppState` when `config/stoke.yaml` (or `webhooks.yaml` /
+        // trusted proxies) failed to load; otherwise config-tolerant commands like `stoke validate`
+        // would resolve the default `AppState` and silently exit 0 on broken configuration.
+        if self.init_error.get().is_none() {
+            match AppState::try_from_config_with_signing_key_and_hmr(
+                self.root_dir.clone(),
+                active_stoke_config,
+                signing_key,
+                allow_vite_hmr,
+            ) {
+                Ok(state) => {
+                    if let Some(env_snapshot) = self.resolved_config_env.get().cloned() {
+                        state.content_store.set_config_env_lookup(Arc::new(move |k| {
+                            match env_snapshot.get(k) {
+                                Some(recorded) => recorded.clone(),
+                                None => std::env::var(k).ok(),
+                            }
+                        }));
+                    }
+                    app.instance(state.media_transform_state.clone());
+                    app.instance(state);
                 }
-                app.instance(state.media_transform_state.clone());
-                app.instance(state);
-            }
-            Err(err) => {
-                let _ = self.init_error.set(err);
+                Err(err) => {
+                    let _ = self.init_error.set(err);
+                }
             }
         }
     }
@@ -934,6 +953,16 @@ fn sqlite_file_path_from_source(source: &DbSource, base_path: &Path) -> Option<P
             })
         }
         _ => None,
+    }
+}
+
+/// Returns `true` when `source` targets SQLite (either explicit `DbSource::Sqlite` or a
+/// `sqlite:` URL).
+pub(crate) fn is_sqlite_db_source(source: &DbSource) -> bool {
+    match source {
+        DbSource::Sqlite(_) => true,
+        DbSource::Url(url) => url.trim().starts_with("sqlite:"),
+        _ => false,
     }
 }
 

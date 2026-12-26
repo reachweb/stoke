@@ -178,8 +178,16 @@ pub async fn run_workspace_validation(
 ) -> ValidateCommandReport {
     let templates_dir = root.join("templates");
     let templates_res = TemplateEngine::new(&templates_dir);
+    let dotenv = std::sync::Arc::new(crate::console::workspace_db::parse_dotenv_file(
+        &root.join(".env"),
+    ));
+    let env_lookup = std::sync::Arc::new(move |key: &str| {
+        std::env::var(key)
+            .ok()
+            .or_else(|| dotenv.get(key).cloned())
+    });
 
-    match ContentStore::open_from_disk(root).await {
+    match ContentStore::open_from_disk_with_env(root, env_lookup).await {
         Ok(store) => {
             let templates = match templates_res {
                 Ok(engine) => engine,

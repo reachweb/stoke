@@ -996,3 +996,150 @@ async fn binary_self_update_fails_closed_on_bad_checksum_missing_manifest_and_sm
     assert!(!downgraded.should_reexec);
     assert!(fs::read_to_string(&exe_path).unwrap().contains("0.2.0"));
 }
+
+#[tokio::test]
+async fn validate_fails_on_invalid_config_and_upgrade_propagates_dotenv_placeholders_and_json_version() {
+    use stoke_core::scaffold::{ScaffoldFrontend, ScaffoldOptions, ScaffoldPreset, init_workspace};
+
+    let stoke_bin = env!("CARGO_BIN_EXE_stoke");
+
+    // 1. P1 #1: `stoke validate --json` (without `--path`) MUST fail (`exit 1`, `valid: false`)
+    //    when `config/stoke.yaml` has schema/unknown-field/type errors (never silently succeed
+    //    against fallback `StokeConfig::default()`).
+    let broken_ws = TempDir::new().expect("broken workspace");
+    init_workspace(
+        broken_ws.path(),
+        &ScaffoldOptions {
+            name: "Broken Config Site".to_owned(),
+            preset: ScaffoldPreset::Minimal,
+            frontend: ScaffoldFrontend::None,
+            force: false,
+        },
+    )
+    .expect("init broken workspace");
+    fs::write(
+        broken_ws.path().join("config/stoke.yaml"),
+        "brand:\n  name: Broken\nunknown_invalid_top_level_key: true\n",
+    )
+    .expect("write invalid stoke.yaml");
+
+    let val_out = std::process::Command::new(stoke_bin)
+        .current_dir(broken_ws.path())
+        .args(["validate", "--json"])
+        .env("LOG_CHANNEL", "stdout")
+        .output()
+        .expect("run stoke validate --json");
+    assert!(
+        !val_out.status.success(),
+        "stoke validate must exit non-zero on invalid config/stoke.yaml; stdout={}",
+        String::from_utf8_lossy(&val_out.stdout)
+    );
+    let val_json: serde_json::Value = serde_json::from_slice(&val_out.stdout)
+        .expect("stoke validate --json must emit valid JSON on invalid config");
+    assert_eq!(val_json["valid"], serde_json::Value::Bool(false));
+
+    // 2. P1 #5 & P1 #9: `stoke init` `.gitignore` ignores `/storage/backups/`, and `stoke upgrade`
+    //    Steps 2, 7 (search reindex), and 8 (validate) succeed when `config/stoke.yaml` uses a
+    //    required `${CUSTOM_BRAND_TITLE}` placeholder defined only in `<workspace>/.env`.
+    let env_ws = TempDir::new().expect("env workspace");
+    init_workspace(
+        env_ws.path(),
+        &ScaffoldOptions {
+            name: "Env Placeholder Site".to_owned(),
+            preset: ScaffoldPreset::Minimal,
+            frontend: ScaffoldFrontend::None,
+            force: false,
+        },
+    )
+    .expect("init env workspace");
+
+    let gitignore = fs::read_to_string(env_ws.path().join(".gitignore")).expect("read .gitignore");
+    assert!(
+        gitignore.contains("/storage/backups/"),
+        "starter .gitignore must exclude /storage/backups/: {gitignore}"
+    );
+
+    let cfg_path = env_ws.path().join("config/stoke.yaml");
+    let updated_cfg = fs::read_to_string(&cfg_path)
+        .unwrap()
+        .replace("Env Placeholder Site", "${CUSTOM_BRAND_TITLE}");
+    fs::write(&cfg_path, updated_cfg).unwrap();
+
+    let env_path = env_ws.path().join(".env");
+    let mut env_contents = fs::read_to_string(&env_path).unwrap();
+    env_contents.push_str("\nCUSTOM_BRAND_TITLE=Env Resolved Journal\n");
+    fs::write(&env_path, env_contents).unwrap();
+
+    // Run from a separate cwd so process env does NOT contain CUSTOM_BRAND_TITLE.
+    let runner_cwd = TempDir::new().expect("runner cwd");
+    let upg_out = std::process::Command::new(stoke_bin)
+        .current_dir(runner_cwd.path())
+        .args([
+            "upgrade",
+            "--site-only",
+            "--json",
+            "--path",
+            env_ws.path().to_str().unwrap(),
+        ])
+        .env_remove("CUSTOM_BRAND_TITLE")
+        .env("LOG_CHANNEL", "stdout")
+        .output()
+        .expect("run stoke upgrade --site-only --json");
+    let stdout_str = String::from_utf8_lossy(&upg_out.stdout);
+    let stderr_str = String::from_utf8_lossy(&upg_out.stderr);
+    assert!(
+        upg_out.status.success(),
+        "stoke upgrade with .env placeholder must succeed; stdout={stdout_str}\nstderr={stderr_str}"
+    );
+    let upg_report: UpgradeReport = serde_json::from_str(&stdout_str)
+        .expect("upgrade --json output must be pure JSON");
+    assert!(upg_report.ok);
+    assert!(upg_report.validation.as_ref().unwrap().valid);
+
+    // 3. P1 #8: `stoke upgrade --binary-only --dry-run --version v9.9.9 --json` with
+    //    `LOG_CHANNEL=stdout` must still emit pure JSON on stdout.
+    let target = app::console::upgrade::BUILD_TARGET;
+    let fake_tar = build_tar_gz(&[(
+        &format!("stoke-v9.9.9-{target}/stoke"),
+        b'0',
+        b"#!/bin/sh\necho Stoke 9.9.9\n",
+    )]);
+    let fake_digest = hex::encode(Sha256::digest(&fake_tar));
+    let asset_name = format!("stoke-v9.9.9-{target}.tar.gz");
+    let mock_base = spawn_mock_github_server(Arc::new(MockReleaseFixture {
+        tag: "v9.9.9".to_owned(),
+        target: target.to_owned(),
+        tarball_bytes: fake_tar,
+        checksums_body: Some(format!("{fake_digest}  {asset_name}\n")),
+        override_tarball_url: None,
+        redirect_tarball_to: None,
+    }))
+    .await;
+
+    let ver_json_out = tokio::process::Command::new(stoke_bin)
+        .current_dir(runner_cwd.path())
+        .args([
+            "upgrade",
+            "--binary-only",
+            "--dry-run",
+            "--version",
+            "v9.9.9",
+            "--json",
+        ])
+        .env("STOKE_RELEASE_API_BASE", &mock_base)
+        .env("LOG_CHANNEL", "stdout")
+        .env("RUST_LOG", "info")
+        .output()
+        .await
+        .expect("run stoke upgrade --version --json");
+    let ver_stdout = String::from_utf8_lossy(&ver_json_out.stdout);
+    let ver_stderr = String::from_utf8_lossy(&ver_json_out.stderr);
+    assert!(
+        ver_json_out.status.success(),
+        "upgrade --version --json must succeed; stdout={ver_stdout}\nstderr={ver_stderr}"
+    );
+    let ver_report: UpgradeReport = serde_json::from_str(&ver_stdout)
+        .expect("upgrade --version --json must emit pure JSON even with LOG_CHANNEL=stdout");
+    assert_eq!(ver_report.binary.status, BinaryUpgradeStatus::UpdateAvailable);
+    assert_eq!(ver_report.binary.target_version.as_deref(), Some("9.9.9"));
+}

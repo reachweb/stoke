@@ -9,9 +9,11 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::config::StokeConfig;
-use crate::fs::{SafePath, atomic_write_string};
+use crate::fs::atomic_write_string;
 use crate::scaffold::templates::build_editable_scaffold_files;
-use crate::scaffold::{ScaffoldError, ScaffoldFrontend, ScaffoldPreset};
+use crate::scaffold::{
+    ScaffoldError, ScaffoldFrontend, ScaffoldPreset, resolve_non_symlink_scaffold_path,
+};
 
 /// Comparison state of a single editable companion scaffold file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,7 +157,7 @@ pub fn inspect_or_sync_editable_scaffold(
     };
 
     for file in expected_files {
-        let safe = SafePath::resolve(root, &file.rel_path)?;
+        let safe = resolve_non_symlink_scaffold_path(root, &file.rel_path)?;
         let path = safe.as_path();
 
         if !path.exists() {
@@ -349,6 +351,68 @@ mod tests {
                 .unwrap()
                 .contains("stoke upgrade")
         );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".env")).unwrap(),
+            original_env
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scaffold_and_skill_sync_reject_in_workspace_symlinks_without_clobbering_targets() {
+        use std::os::unix::fs::symlink;
+
+        use crate::scaffold::skills::sync_skills;
+        use crate::scaffold::{ScaffoldOptions, init_workspace};
+
+        let dir = TempDir::new().expect("temp dir");
+        init_workspace(
+            dir.path(),
+            &ScaffoldOptions {
+                name: "Symlink Guard".to_owned(),
+                preset: ScaffoldPreset::Minimal,
+                frontend: ScaffoldFrontend::None,
+                force: false,
+            },
+        )
+        .expect("init workspace");
+        let config = StokeConfig::load_from_file_or_default(dir.path().join("config/stoke.yaml"))
+            .expect("load config");
+
+        let original_agents = std::fs::read_to_string(dir.path().join("AGENTS.md")).unwrap();
+        let original_env = std::fs::read_to_string(dir.path().join(".env")).unwrap();
+
+        // 1. Common `CLAUDE.md -> AGENTS.md` symlink must NOT overwrite `AGENTS.md` with `@AGENTS.md`.
+        std::fs::remove_file(dir.path().join("CLAUDE.md")).unwrap();
+        symlink("AGENTS.md", dir.path().join("CLAUDE.md")).unwrap();
+        let err = inspect_or_sync_editable_scaffold(dir.path(), &config, true, false)
+            .expect_err("CLAUDE.md symlink must be rejected");
+        assert!(err.to_string().contains("symlink"), "err: {err}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("AGENTS.md")).unwrap(),
+            original_agents
+        );
+
+        // Restore regular CLAUDE.md, then symlink `.env.example -> .env`.
+        std::fs::remove_file(dir.path().join("CLAUDE.md")).unwrap();
+        std::fs::write(dir.path().join("CLAUDE.md"), "@AGENTS.md\n").unwrap();
+        std::fs::remove_file(dir.path().join(".env.example")).unwrap();
+        symlink(".env", dir.path().join(".env.example")).unwrap();
+        let err = inspect_or_sync_editable_scaffold(dir.path(), &config, true, false)
+            .expect_err(".env.example -> .env symlink must be rejected");
+        assert!(err.to_string().contains("symlink"), "err: {err}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".env")).unwrap(),
+            original_env
+        );
+
+        // 2. Skill symlink targeting `.env` must be rejected by `sync_skills`.
+        let skill_path = dir.path().join(".agents/skills/stoke-architecture/SKILL.md");
+        std::fs::remove_file(&skill_path).unwrap();
+        symlink("../../../.env", &skill_path).unwrap();
+        let err = sync_skills(dir.path(), true, false)
+            .expect_err("skill symlink targeting .env must be rejected");
+        assert!(err.to_string().contains("symlink"), "err: {err}");
         assert_eq!(
             std::fs::read_to_string(dir.path().join(".env")).unwrap(),
             original_env

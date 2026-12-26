@@ -12,11 +12,13 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
-use std::io;
-use std::path::{Component, Path};
+use std::io::{self, Read as _, SeekFrom};
+use std::path::{Component, Path, PathBuf};
 
 use chrono::{DateTime, Utc};
+use futures_util::stream;
 use laravel::auth::Authenticated;
+use laravel::axum::body::{Body, Bytes};
 use laravel::container::Inject;
 use laravel::db;
 use laravel::http::header::{
@@ -31,6 +33,7 @@ use laravel::validation::{Field, Rule, RuleError, Rules, ValidRequest, Validatio
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use stoke_core::config::MediaFit;
+use stoke_core::fs::SafePath;
 use stoke_core::models::{Entry, NavNode};
 use stoke_core::schema::{AesopNode, EntryStatus, FieldValue};
 use stoke_core::store::ContentGraph;
@@ -39,6 +42,7 @@ use stoke_media::{
     OutputFormat, SIDECAR_DIR_NAME, TransformParams, find_asset_backlinks, mime_matches_allowlist,
     normalize_asset_rel_path, preset_url, signed_custom_url,
 };
+use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 
 use crate::ai::media::is_alt_text_raster_mime;
 use crate::compat::inertia::{FieldError, render_cp, to_invalid_input};
@@ -50,7 +54,7 @@ use crate::http::handlers::cp::entries::{
 };
 use crate::http::handlers::http_utils::if_none_match_matches;
 use crate::models::{Role, User};
-use crate::state::AppState;
+use crate::state::{AppState, AssetFileFingerprint};
 
 const MAX_FOLDER_SCAN_DEPTH: usize = 16;
 const MAX_FILENAME_CHARS: usize = 120;
@@ -1810,144 +1814,199 @@ pub(crate) enum RawAssetLookup {
     IoError(MediaError),
 }
 
-/// Shared raw asset reader and HTTP response builder used by both Control Panel
-/// (`GET /cp/assets/file/{*path}`) and stateless public media delivery (`public::resolve`).
-///
-/// Enforces disk `SafePath` traversal & symlink guards, rejects `.meta` sidecars, computes a
-/// strong BLAKE3 `ETag` with `If-None-Match` (`304 Not Modified`) support, handles `HEAD` and
-/// single-range `Range` requests, emits `X-Content-Type-Options: nosniff`, applies a sandbox CSP
-/// on SVGs and non-raster files, and forces `Content-Disposition: attachment` on non-images.
-pub(crate) async fn serve_raw_asset(
-    state: &AppState,
-    request: &Request,
+/// Returns `true` if `rel_path` contains any hidden dot-prefixed segment (such as `.meta`,
+/// `.META`, `.env`, `.DS_Store`, `.htaccess`, or `.hidden`), while leaving `.` and `..` to path
+/// traversal validation (`400 Bad Request`).
+#[must_use]
+pub(crate) fn has_hidden_path_segment(rel_path: &str) -> bool {
+    rel_path
+        .split(['/', '\\'])
+        .any(|seg| seg.starts_with('.') && seg != "." && seg != "..")
+}
+
+enum LocalAssetProbe {
+    Ready {
+        canonical_path: PathBuf,
+        len: u64,
+        fingerprint: AssetFileFingerprint,
+    },
+    NotFound,
+    InvalidPath,
+    FileTooLarge {
+        size: u64,
+        max_bytes: u64,
+    },
+    IoError(MediaError),
+}
+
+/// Validates a local-disk asset path without reading file contents:
+/// - rejects traversal, control chars, backslashes, Windows prefixes, and escaping symlinks via
+///   [`SafePath::resolve`] (`InvalidPath`),
+/// - rejects ANY symlink along the component chain (including in-root symlinks targeting `.meta/`
+///   or hidden files) (`InvalidPath`),
+/// - rejects hidden dot-prefixed canonical segments (`NotFound`),
+/// - checks existence, regular-file status, and `max_bytes` cap.
+fn probe_safe_local_asset_file(
+    disk_root: &Path,
     rel_path: &str,
-    opts: RawAssetServeOptions,
-) -> RawAssetLookup {
-    if rel_path.is_empty() || stoke_media::is_sidecar_path(rel_path) {
-        return RawAssetLookup::NotFound;
+    max_bytes: u64,
+) -> LocalAssetProbe {
+    if rel_path.contains('\0')
+        || rel_path.contains('\\')
+        || rel_path.chars().any(char::is_control)
+    {
+        return LocalAssetProbe::InvalidPath;
     }
 
-    let max_bytes = state
-        .media_service
-        .config()
-        .max_upload_bytes
-        .max(64 * 1024 * 1024);
-    let bytes = match state.media_service.disk().get_bytes(rel_path, max_bytes).await {
-        Ok(Some(data)) => data,
-        Ok(None) => return RawAssetLookup::NotFound,
-        Err(MediaError::InvalidPath(_)) => return RawAssetLookup::InvalidPath,
-        Err(MediaError::FileTooLarge { size, max_bytes }) => {
-            return RawAssetLookup::FileTooLarge { size, max_bytes };
+    let canonical_root = match std::fs::canonicalize(disk_root) {
+        Ok(p) if p.is_dir() => p,
+        Ok(_) => return LocalAssetProbe::NotFound,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return LocalAssetProbe::NotFound,
+        Err(err) => {
+            return LocalAssetProbe::IoError(MediaError::Io(err));
         }
-        Err(err) => return RawAssetLookup::IoError(err),
     };
 
-    let filename = rel_path.rsplit('/').next().unwrap_or("asset");
-    let mime = state
-        .media_service
-        .get_meta(rel_path)
-        .await
-        .ok()
-        .flatten()
-        .map(|m| m.mime)
-        .unwrap_or_else(|| guess_mime_from_filename(filename).to_owned());
-    let mime_essence = normalized_mime_essence(&mime);
-
-    const INLINE_HASH_THRESHOLD_BYTES: usize = 256 * 1024;
-    let (bytes, etag_hex) = if bytes.len() > INLINE_HASH_THRESHOLD_BYTES {
-        match tokio::task::spawn_blocking(move || {
-            let hash = blake3::hash(&bytes).to_hex().to_string();
-            (bytes, hash)
-        })
-        .await
-        {
-            Ok(pair) => pair,
-            Err(err) => {
-                return RawAssetLookup::IoError(MediaError::Storage(format!(
-                    "asset hash task failed: {err}"
-                )));
-            }
-        }
-    } else {
-        let hash = blake3::hash(&bytes).to_hex().to_string();
-        (bytes, hash)
-    };
-    let quoted_etag = format!("\"{etag_hex}\"");
-
-    if if_none_match_matches(request, &etag_hex) {
-        let mut resp = StatusCode::NOT_MODIFIED.into_response();
-        let headers = resp.headers_mut();
-        if let Ok(etag_hdr) = HeaderValue::from_str(&quoted_etag) {
-            headers.insert(ETAG, etag_hdr);
-        }
-        headers.insert(CACHE_CONTROL, HeaderValue::from_static(opts.cache_control));
-        headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-        return RawAssetLookup::Served(resp);
-    }
-
-    let total_len = bytes.len();
-    let (status, body_bytes, body_len, content_range_val) = if opts.is_head {
-        (StatusCode::OK, Vec::new(), total_len, None)
-    } else {
-        let range_header = request
-            .header("range")
-            .or_else(|| {
-                request
-                    .headers()
-                    .get(RANGE)
-                    .and_then(|v| v.to_str().ok())
-            })
-            .map(str::to_owned);
-
-        if let Some(raw_range) = range_header {
-            match parse_single_byte_range(&raw_range, total_len) {
-                ByteRangeOutcome::Range(start, end_inclusive) => {
-                    let slice = bytes[start..=end_inclusive].to_vec();
-                    let len = slice.len();
-                    (
-                        StatusCode::PARTIAL_CONTENT,
-                        slice,
-                        len,
-                        Some(format!("bytes {start}-{end_inclusive}/{total_len}")),
-                    )
+    // Walk every lexical component under `canonical_root` and reject symlinks BEFORE following
+    // them (defends against both escaping symlinks and in-root symlinks pointing into `.meta/`).
+    let mut cursor = canonical_root.clone();
+    let mut saw_normal_segment = false;
+    for comp in Path::new(rel_path).components() {
+        match comp {
+            Component::Normal(seg) => {
+                saw_normal_segment = true;
+                let Some(s) = seg.to_str() else {
+                    return LocalAssetProbe::InvalidPath;
+                };
+                if s.starts_with('.') {
+                    return LocalAssetProbe::NotFound;
                 }
-                ByteRangeOutcome::Unsatisfiable => {
-                    let mut resp = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
-                    if let Ok(val) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
-                        resp.headers_mut().insert(CONTENT_RANGE, val);
+                cursor.push(seg);
+                match std::fs::symlink_metadata(&cursor) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return LocalAssetProbe::InvalidPath;
+                        }
                     }
-                    resp.headers_mut()
-                        .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-                    return RawAssetLookup::Served(resp);
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        // Still run `SafePath::resolve` below so traversal segments later in the
+                        // path (e.g. `missing/../../etc/passwd`) return `InvalidPath` (400).
+                        break;
+                    }
+                    Err(err) => {
+                        return LocalAssetProbe::IoError(MediaError::Io(err));
+                    }
                 }
-                ByteRangeOutcome::Ignore => (StatusCode::OK, bytes, total_len, None),
             }
-        } else {
-            (StatusCode::OK, bytes, total_len, None)
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return LocalAssetProbe::InvalidPath;
+            }
         }
+    }
+    if !saw_normal_segment {
+        return LocalAssetProbe::NotFound;
+    }
+
+    let safe = match SafePath::resolve(&canonical_root, rel_path) {
+        Ok(s) => s,
+        Err(_) => return LocalAssetProbe::InvalidPath,
     };
 
-    let mut resp = if opts.is_head {
-        status.into_response()
-    } else {
-        (status, body_bytes).into_response()
+    // Defense-in-depth: also verify the canonical relative path contains no dot-prefixed segment.
+    let safe_rel = safe.relative().to_string_lossy().replace('\\', "/");
+    if stoke_media::is_sidecar_path(&safe_rel) || has_hidden_path_segment(&safe_rel) {
+        return LocalAssetProbe::NotFound;
+    }
+
+    let resolved = safe.into_path_buf();
+    let meta = match std::fs::symlink_metadata(&resolved) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return LocalAssetProbe::NotFound,
+        Err(err) => {
+            return LocalAssetProbe::IoError(MediaError::Io(err));
+        }
     };
+    if meta.file_type().is_symlink() {
+        return LocalAssetProbe::InvalidPath;
+    }
+    if !meta.is_file() {
+        return LocalAssetProbe::NotFound;
+    }
+    let size = meta.len();
+    if size > max_bytes {
+        return LocalAssetProbe::FileTooLarge { size, max_bytes };
+    }
+
+    LocalAssetProbe::Ready {
+        canonical_path: resolved,
+        len: size,
+        fingerprint: AssetFileFingerprint::from_metadata(&meta),
+    }
+}
+
+/// Streams a local file through `blake3::Hasher` in fixed 64 KiB chunks so peak memory stays
+/// O(64 KiB) regardless of file size.
+fn stream_hash_local_file_blake3(path: &Path) -> Result<String, MediaError> {
+    const HASH_CHUNK_BYTES: usize = 64 * 1024;
+    let mut file = std::fs::File::open(path).map_err(MediaError::Io)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; HASH_CHUNK_BYTES];
+    loop {
+        let n = file.read(&mut buf).map_err(MediaError::Io)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+/// Builds a bounded 64 KiB-chunked HTTP streaming body reading at most `len` bytes from `file`.
+fn stream_local_file_body(file: tokio::fs::File, len: u64) -> Body {
+    const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+    let limited = file.take(len);
+    let chunk_stream = stream::try_unfold(
+        (limited, vec![0u8; STREAM_CHUNK_BYTES]),
+        |(mut reader, mut buf)| async move {
+            let n = reader.read(&mut buf).await?;
+            if n == 0 {
+                Ok::<_, io::Error>(None)
+            } else {
+                let chunk = Bytes::copy_from_slice(&buf[..n]);
+                Ok(Some((chunk, (reader, buf))))
+            }
+        },
+    );
+    Body::from_stream(chunk_stream)
+}
+
+fn attach_raw_asset_headers(
+    resp: &mut Response,
+    mime: &str,
+    filename: &str,
+    quoted_etag: &str,
+    body_len: u64,
+    content_range_val: Option<&str>,
+    opts: RawAssetServeOptions,
+) {
+    let mime_essence = normalized_mime_essence(mime);
     let headers = resp.headers_mut();
-    let valid_ct = HeaderValue::from_str(&mime).ok();
+    let valid_ct = HeaderValue::from_str(mime).ok();
     let effective_ct = valid_ct
         .clone()
         .unwrap_or_else(|| HeaderValue::from_static("application/octet-stream"));
     headers.insert(CONTENT_TYPE, effective_ct);
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    if let Ok(etag_hdr) = HeaderValue::from_str(&quoted_etag) {
+    if let Ok(etag_hdr) = HeaderValue::from_str(quoted_etag) {
         headers.insert(ETAG, etag_hdr);
     }
     if let Ok(cl) = HeaderValue::from_str(&body_len.to_string()) {
         headers.insert(CONTENT_LENGTH, cl);
     }
     if let Some(cr) = content_range_val
-        && let Ok(cr_val) = HeaderValue::from_str(&cr)
+        && let Ok(cr_val) = HeaderValue::from_str(cr)
     {
         headers.insert(CONTENT_RANGE, cr_val);
     }
@@ -1981,6 +2040,300 @@ pub(crate) async fn serve_raw_asset(
     if let Ok(val) = HeaderValue::from_str(&disposition) {
         headers.insert(CONTENT_DISPOSITION, val);
     }
+}
+
+/// Shared raw asset reader and HTTP response builder used by both Control Panel
+/// (`GET /cp/assets/file/{*path}`) and stateless public media delivery (`public::resolve`).
+///
+/// Enforces disk `SafePath` traversal & symlink guards, rejects `.meta` sidecars and dotfiles,
+/// computes a strong BLAKE3 `ETag` (cached by on-disk metadata fingerprint on local disks) with
+/// `If-None-Match` (`304 Not Modified`) support, streams local files in bounded 64 KiB chunks for
+/// `200`/`206` (zero body reads on `HEAD`/`304`/`416`), emits `X-Content-Type-Options: nosniff`,
+/// applies a sandbox CSP on SVGs and non-raster files, and forces `Content-Disposition: attachment`
+/// on non-images.
+pub(crate) async fn serve_raw_asset(
+    state: &AppState,
+    request: &Request,
+    rel_path: &str,
+    opts: RawAssetServeOptions,
+) -> RawAssetLookup {
+    if rel_path.is_empty()
+        || stoke_media::is_sidecar_path(rel_path)
+        || has_hidden_path_segment(rel_path)
+    {
+        return RawAssetLookup::NotFound;
+    }
+
+    let max_bytes = state
+        .media_service
+        .config()
+        .max_upload_bytes
+        .max(64 * 1024 * 1024);
+
+    // Local-disk fast path: probe metadata without buffering, cache BLAKE3 ETags by
+    // `(len, mtime, ctime, ino)`, serve `HEAD`/`304`/`416` with zero body reads, and stream
+    // `200`/`206` bodies in 64 KiB chunks.
+    if let Some(disk_root) = state.media_service.disk().local_path("") {
+        let rel_owned = rel_path.to_owned();
+        let probe = match tokio::task::spawn_blocking(move || {
+            probe_safe_local_asset_file(&disk_root, &rel_owned, max_bytes)
+        })
+        .await
+        {
+            Ok(probe) => probe,
+            Err(err) => {
+                return RawAssetLookup::IoError(MediaError::Storage(format!(
+                    "asset probe task failed: {err}"
+                )));
+            }
+        };
+
+        let (canonical_path, total_len, fingerprint) = match probe {
+            LocalAssetProbe::Ready {
+                canonical_path,
+                len,
+                fingerprint,
+            } => (canonical_path, len, fingerprint),
+            LocalAssetProbe::NotFound => return RawAssetLookup::NotFound,
+            LocalAssetProbe::InvalidPath => return RawAssetLookup::InvalidPath,
+            LocalAssetProbe::FileTooLarge { size, max_bytes } => {
+                return RawAssetLookup::FileTooLarge { size, max_bytes };
+            }
+            LocalAssetProbe::IoError(err) => return RawAssetLookup::IoError(err),
+        };
+
+        let etag_hex = if let Some(cached) = state.cached_asset_etag(&canonical_path, fingerprint) {
+            cached
+        } else {
+            let hash_path = canonical_path.clone();
+            let computed = match tokio::task::spawn_blocking(move || {
+                stream_hash_local_file_blake3(&hash_path)
+            })
+            .await
+            {
+                Ok(Ok(hex)) => hex,
+                Ok(Err(MediaError::Io(source)))
+                    if source.kind() == io::ErrorKind::NotFound =>
+                {
+                    return RawAssetLookup::NotFound;
+                }
+                Ok(Err(err)) => return RawAssetLookup::IoError(err),
+                Err(err) => {
+                    return RawAssetLookup::IoError(MediaError::Storage(format!(
+                        "asset hash task failed: {err}"
+                    )));
+                }
+            };
+            state.store_asset_etag(canonical_path.clone(), fingerprint, computed.clone());
+            computed
+        };
+
+        let quoted_etag = format!("\"{etag_hex}\"");
+        if if_none_match_matches(request, &etag_hex) {
+            let mut resp = StatusCode::NOT_MODIFIED.into_response();
+            let headers = resp.headers_mut();
+            if let Ok(etag_hdr) = HeaderValue::from_str(&quoted_etag) {
+                headers.insert(ETAG, etag_hdr);
+            }
+            headers.insert(CACHE_CONTROL, HeaderValue::from_static(opts.cache_control));
+            headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+            return RawAssetLookup::Served(resp);
+        }
+
+        let filename = rel_path.rsplit('/').next().unwrap_or("asset");
+        let mime = state
+            .media_service
+            .get_meta(rel_path)
+            .await
+            .ok()
+            .flatten()
+            .map(|m| m.mime)
+            .unwrap_or_else(|| guess_mime_from_filename(filename).to_owned());
+
+        if opts.is_head {
+            let mut resp = StatusCode::OK.into_response();
+            attach_raw_asset_headers(
+                &mut resp,
+                &mime,
+                filename,
+                &quoted_etag,
+                total_len,
+                None,
+                opts,
+            );
+            return RawAssetLookup::Served(resp);
+        }
+
+        let range_header = request
+            .header("range")
+            .or_else(|| {
+                request
+                    .headers()
+                    .get(RANGE)
+                    .and_then(|v| v.to_str().ok())
+            })
+            .map(str::to_owned);
+
+        let (status, start_offset, body_len, content_range_val) =
+            if let Some(raw_range) = range_header {
+                match parse_single_byte_range(&raw_range, total_len) {
+                    ByteRangeOutcome::Range(start, end_inclusive) => (
+                        StatusCode::PARTIAL_CONTENT,
+                        start,
+                        end_inclusive - start + 1,
+                        Some(format!("bytes {start}-{end_inclusive}/{total_len}")),
+                    ),
+                    ByteRangeOutcome::Unsatisfiable => {
+                        let mut resp = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+                        if let Ok(val) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
+                            resp.headers_mut().insert(CONTENT_RANGE, val);
+                        }
+                        resp.headers_mut()
+                            .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                        return RawAssetLookup::Served(resp);
+                    }
+                    ByteRangeOutcome::Ignore => (StatusCode::OK, 0, total_len, None),
+                }
+            } else {
+                (StatusCode::OK, 0, total_len, None)
+            };
+
+        let mut file = match tokio::fs::File::open(&canonical_path).await {
+            Ok(f) => f,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return RawAssetLookup::NotFound,
+            Err(err) => {
+                return RawAssetLookup::IoError(MediaError::Io(err));
+            }
+        };
+        if start_offset > 0
+            && let Err(err) = file.seek(SeekFrom::Start(start_offset)).await
+        {
+            return RawAssetLookup::IoError(MediaError::Io(err));
+        }
+
+        let mut resp = (status, stream_local_file_body(file, body_len)).into_response();
+        attach_raw_asset_headers(
+            &mut resp,
+            &mime,
+            filename,
+            &quoted_etag,
+            body_len,
+            content_range_val.as_deref(),
+            opts,
+        );
+        return RawAssetLookup::Served(resp);
+    }
+
+    // Remote disk fallback (e.g. S3, reachable only via authenticated `/cp/assets/file/*`).
+    let bytes = match state.media_service.disk().get_bytes(rel_path, max_bytes).await {
+        Ok(Some(data)) => data,
+        Ok(None) => return RawAssetLookup::NotFound,
+        Err(MediaError::InvalidPath(_)) => return RawAssetLookup::InvalidPath,
+        Err(MediaError::FileTooLarge { size, max_bytes }) => {
+            return RawAssetLookup::FileTooLarge { size, max_bytes };
+        }
+        Err(err) => return RawAssetLookup::IoError(err),
+    };
+
+    let filename = rel_path.rsplit('/').next().unwrap_or("asset");
+    let mime = state
+        .media_service
+        .get_meta(rel_path)
+        .await
+        .ok()
+        .flatten()
+        .map(|m| m.mime)
+        .unwrap_or_else(|| guess_mime_from_filename(filename).to_owned());
+
+    const INLINE_HASH_THRESHOLD_BYTES: usize = 256 * 1024;
+    let (bytes, etag_hex) = if bytes.len() > INLINE_HASH_THRESHOLD_BYTES {
+        match tokio::task::spawn_blocking(move || {
+            let hash = blake3::hash(&bytes).to_hex().to_string();
+            (bytes, hash)
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                return RawAssetLookup::IoError(MediaError::Storage(format!(
+                    "asset hash task failed: {err}"
+                )));
+            }
+        }
+    } else {
+        let hash = blake3::hash(&bytes).to_hex().to_string();
+        (bytes, hash)
+    };
+    let quoted_etag = format!("\"{etag_hex}\"");
+
+    if if_none_match_matches(request, &etag_hex) {
+        let mut resp = StatusCode::NOT_MODIFIED.into_response();
+        let headers = resp.headers_mut();
+        if let Ok(etag_hdr) = HeaderValue::from_str(&quoted_etag) {
+            headers.insert(ETAG, etag_hdr);
+        }
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static(opts.cache_control));
+        headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+        return RawAssetLookup::Served(resp);
+    }
+
+    let total_len = bytes.len() as u64;
+    let payload = Bytes::from(bytes);
+    let (status, body_bytes, body_len, content_range_val) = if opts.is_head {
+        (StatusCode::OK, Bytes::new(), total_len, None)
+    } else {
+        let range_header = request
+            .header("range")
+            .or_else(|| {
+                request
+                    .headers()
+                    .get(RANGE)
+                    .and_then(|v| v.to_str().ok())
+            })
+            .map(str::to_owned);
+
+        if let Some(raw_range) = range_header {
+            match parse_single_byte_range(&raw_range, total_len) {
+                ByteRangeOutcome::Range(start, end_inclusive) => {
+                    let slice = payload.slice((start as usize)..=(end_inclusive as usize));
+                    let len = slice.len() as u64;
+                    (
+                        StatusCode::PARTIAL_CONTENT,
+                        slice,
+                        len,
+                        Some(format!("bytes {start}-{end_inclusive}/{total_len}")),
+                    )
+                }
+                ByteRangeOutcome::Unsatisfiable => {
+                    let mut resp = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+                    if let Ok(val) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
+                        resp.headers_mut().insert(CONTENT_RANGE, val);
+                    }
+                    resp.headers_mut()
+                        .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                    return RawAssetLookup::Served(resp);
+                }
+                ByteRangeOutcome::Ignore => (StatusCode::OK, payload, total_len, None),
+            }
+        } else {
+            (StatusCode::OK, payload, total_len, None)
+        }
+    };
+
+    let mut resp = if opts.is_head {
+        status.into_response()
+    } else {
+        (status, body_bytes).into_response()
+    };
+    attach_raw_asset_headers(
+        &mut resp,
+        &mime,
+        filename,
+        &quoted_etag,
+        body_len,
+        content_range_val.as_deref(),
+        opts,
+    );
 
     RawAssetLookup::Served(resp)
 }
@@ -2034,12 +2387,12 @@ pub async fn serve_file(
 }
 
 enum ByteRangeOutcome {
-    Range(usize, usize),
+    Range(u64, u64),
     Unsatisfiable,
     Ignore,
 }
 
-fn parse_single_byte_range(header: &str, total_len: usize) -> ByteRangeOutcome {
+fn parse_single_byte_range(header: &str, total_len: u64) -> ByteRangeOutcome {
     let trimmed = header.trim();
     let Some(spec) = trimmed
         .strip_prefix("bytes=")
@@ -2061,7 +2414,7 @@ fn parse_single_byte_range(header: &str, total_len: usize) -> ByteRangeOutcome {
     let end_s = raw_end.trim();
     if start_s.is_empty() {
         // Suffix byte range: `bytes=-N`
-        let Ok(suffix) = end_s.parse::<usize>() else {
+        let Ok(suffix) = end_s.parse::<u64>() else {
             return ByteRangeOutcome::Ignore;
         };
         if suffix == 0 {
@@ -2070,7 +2423,7 @@ fn parse_single_byte_range(header: &str, total_len: usize) -> ByteRangeOutcome {
         let start = total_len.saturating_sub(suffix);
         return ByteRangeOutcome::Range(start, total_len - 1);
     }
-    let Ok(start) = start_s.parse::<usize>() else {
+    let Ok(start) = start_s.parse::<u64>() else {
         return ByteRangeOutcome::Ignore;
     };
     if start >= total_len {
@@ -2079,7 +2432,7 @@ fn parse_single_byte_range(header: &str, total_len: usize) -> ByteRangeOutcome {
     let end = if end_s.is_empty() {
         total_len - 1
     } else {
-        let Ok(parsed_end) = end_s.parse::<usize>() else {
+        let Ok(parsed_end) = end_s.parse::<u64>() else {
             return ByteRangeOutcome::Ignore;
         };
         if parsed_end < start {

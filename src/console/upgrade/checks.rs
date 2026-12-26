@@ -252,7 +252,7 @@ fn check_gitignore_hygiene(root: &Path, is_git_repo: bool, out: &mut Vec<Upgrade
 
     let has_env_ignore = contents.lines().any(|line| {
         let trimmed = line.trim();
-        matches!(trimmed, ".env" | "/.env" | ".env*")
+        matches!(trimmed, ".env" | "/.env" | ".env*" | "/.env*" | "**/.env")
     });
     if root.join(".env").is_file() && !has_env_ignore {
         out.push(UpgradeAdvisory {
@@ -261,6 +261,34 @@ fn check_gitignore_hygiene(root: &Path, is_git_repo: bool, out: &mut Vec<Upgrade
             path: Some(".gitignore".to_owned()),
             message: "`.env` exists in this Git repository without a matching `.env` entry in `.gitignore`.".to_owned(),
             hint: "Add `.env` to `.gitignore` so secrets (`APP_KEY`, provider API keys) are never committed.".to_owned(),
+        });
+    }
+
+    let has_backups_ignore = contents.lines().any(|line| {
+        let trimmed = line.trim();
+        matches!(
+            trimmed,
+            "storage/backups"
+                | "/storage/backups"
+                | "storage/backups/"
+                | "/storage/backups/"
+                | "storage/backups/*"
+                | "/storage/backups/*"
+                | "storage"
+                | "/storage"
+                | "storage/"
+                | "/storage/"
+                | "storage/*"
+                | "/storage/*"
+        )
+    });
+    if !has_backups_ignore {
+        out.push(UpgradeAdvisory {
+            severity: AdvisorySeverity::Warning,
+            code: "backups_not_gitignored".to_owned(),
+            path: Some(".gitignore".to_owned()),
+            message: "`storage/backups/` is not excluded in `.gitignore`.".to_owned(),
+            hint: "Add `/storage/backups/` to `.gitignore` so pre-migration SQLite backups written by `stoke upgrade` are never committed to Git.".to_owned(),
         });
     }
 }
@@ -372,5 +400,31 @@ mod tests {
         assert!(codes.contains(&"missing_gitignore"), "codes: {codes:?}");
         assert!(codes.contains(&"outdated_worker_queues"), "codes: {codes:?}");
         assert!(codes.contains(&"missing_frontend_build"), "codes: {codes:?}");
+
+        // Existing `.gitignore` without `/storage/backups/` warns; adding `/storage/backups/` clears it.
+        fs::write(dir.path().join(".gitignore"), ".env\n/storage/cache/\n").unwrap();
+        let warn_codes: Vec<String> = run_compatibility_checks(dir.path(), &config, true)
+            .into_iter()
+            .map(|a| a.code)
+            .collect();
+        assert!(
+            warn_codes.iter().any(|c| c == "backups_not_gitignored"),
+            "warn_codes: {warn_codes:?}"
+        );
+        assert!(!warn_codes.iter().any(|c| c == "dotenv_not_gitignored"));
+
+        fs::write(
+            dir.path().join(".gitignore"),
+            ".env\n/storage/backups/\n/storage/cache/\n",
+        )
+        .unwrap();
+        let clean_codes: Vec<String> = run_compatibility_checks(dir.path(), &config, true)
+            .into_iter()
+            .map(|a| a.code)
+            .collect();
+        assert!(
+            !clean_codes.iter().any(|c| c == "backups_not_gitignored"),
+            "clean_codes: {clean_codes:?}"
+        );
     }
 }

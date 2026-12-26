@@ -616,6 +616,35 @@ impl ContentStore {
         })
     }
 
+    /// Opens a [`ContentStore`] rooted at `root`, resolving `${ENV_VAR}` placeholders in
+    /// `config/stoke.yaml` via `lookup` and retaining `lookup` for future [`Self::reload_full`]
+    /// calls.
+    pub async fn open_from_disk_with_env(
+        root: impl Into<PathBuf>,
+        lookup: ConfigEnvLookup,
+    ) -> Result<Self, StoreError> {
+        let root_path = root.into();
+        let cfg_safe = SafePath::resolve(&root_path, "config/stoke.yaml")?;
+        let has_disk_cfg = cfg_safe.as_path().is_file();
+        let config = StokeConfig::load_from_file_or_default_with_env(cfg_safe.as_path(), |key| {
+            lookup(key)
+        })?;
+        let graph = ContentGraph::build(&root_path, config.clone()).await?;
+        let (events, _) = broadcast::channel(DEFAULT_EVENT_CHANNEL_CAPACITY);
+
+        Ok(Self {
+            root: root_path,
+            config: ArcSwap::from_pointee(config),
+            graph: ArcSwap::from_pointee(graph),
+            write_lock: AsyncMutex::new(()),
+            events,
+            event_hooks: std::sync::RwLock::new(Vec::new()),
+            echo_ring: std::sync::Mutex::new(EchoSuppressionRing::default()),
+            has_disk_config: AtomicBool::new(has_disk_cfg),
+            config_env_lookup: std::sync::RwLock::new(Some(lookup)),
+        })
+    }
+
     /// Registers an optional environment lookup used when [`Self::reload_full`] re-reads
     /// `config/stoke.yaml` so `.env` / test overrides are preserved across hot reloads.
     pub fn set_config_env_lookup(&self, lookup: ConfigEnvLookup) {

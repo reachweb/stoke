@@ -192,6 +192,48 @@ pub enum ScaffoldError {
     },
 }
 
+/// Resolves `rel_path` strictly inside `root` via [`SafePath::resolve`] while also rejecting any
+/// in-workspace symlink along `rel_path`'s component chain (so symlinks like `CLAUDE.md -> AGENTS.md`
+/// or `.env.example -> .env` can never cause managed skill/scaffold reads or writes to follow and
+/// overwrite another workspace file).
+pub(crate) fn resolve_non_symlink_scaffold_path(
+    root: &Path,
+    rel_path: &str,
+) -> Result<SafePath, ScaffoldError> {
+    let safe = SafePath::resolve(root, rel_path)?;
+    if let Ok(canonical_root) = std::fs::canonicalize(root) {
+        let mut cursor = canonical_root;
+        for comp in Path::new(rel_path).components() {
+            if let std::path::Component::Normal(seg) = comp {
+                cursor.push(seg);
+                match std::fs::symlink_metadata(&cursor) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(ScaffoldError::Io {
+                                path: cursor,
+                                source: std::io::Error::new(
+                                    std::io::ErrorKind::PermissionDenied,
+                                    format!(
+                                        "refusing to read or overwrite symlink at '{rel_path}'"
+                                    ),
+                                ),
+                            });
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(source) => {
+                        return Err(ScaffoldError::Io {
+                            path: cursor,
+                            source,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(safe)
+}
+
 /// Scaffolds a complete Stoke CMS workspace at `root` using `options`.
 ///
 /// Non-destructive by default (`options.force == false`): existing files are never clobbered

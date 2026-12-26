@@ -231,7 +231,17 @@ pub(crate) fn load_cli_workspace_state(
     )
     .map_err(|err| format!("invalid Stoke config: {err}"))?;
     let signing_key = workspace_db::resolve_workspace_signing_key(&dotenv);
-    crate::state::AppState::try_from_config_with_signing_key(dir, config, signing_key)
+    let state =
+        crate::state::AppState::try_from_config_with_signing_key(dir, config, signing_key)?;
+    let dotenv_for_reload = std::sync::Arc::new(dotenv);
+    state
+        .content_store
+        .set_config_env_lookup(std::sync::Arc::new(move |key| {
+            std::env::var(key)
+                .ok()
+                .or_else(|| dotenv_for_reload.get(key).cloned())
+        }));
+    Ok(state)
 }
 
 /// Returns `true` when CLI arguments explicitly invoke help/version output or an offline Stoke
@@ -386,8 +396,49 @@ where
     false
 }
 
+/// Returns `true` when CLI arguments invoke a mutating `stoke upgrade` (not `--dry-run`,
+/// `--check`, `--binary-only`, or help/version output).
+#[must_use]
+pub fn is_mutating_upgrade_cli_invocation<I, T>(args: I) -> bool
+where
+    I: IntoIterator<Item = T>,
+    T: AsRef<std::ffi::OsStr>,
+{
+    let mut subcommand: Option<String> = None;
+    let mut non_mutating_flag = false;
+
+    for raw in args.into_iter().skip(1) {
+        let Some(arg) = raw.as_ref().to_str() else {
+            return false;
+        };
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg, "-h" | "--help" | "-V")
+            || (arg == "--version" && subcommand.is_none())
+        {
+            return false;
+        }
+        if subcommand.is_none() {
+            if arg.starts_with('-') {
+                if is_safe_no_value_global_flag(arg) {
+                    continue;
+                }
+                return false;
+            }
+            subcommand = Some(arg.to_owned());
+            continue;
+        }
+        if matches!(arg, "--dry-run" | "--check" | "--binary-only") {
+            non_mutating_flag = true;
+        }
+    }
+
+    matches!(subcommand.as_deref(), Some("upgrade" | "stoke:upgrade")) && !non_mutating_flag
+}
+
 /// Returns `true` when CLI arguments invoke a JSON-emitting Stoke console command with `--json`
-/// enabled (before `--` and without `-h`/`--help`/`-V`/`--version`).
+/// enabled (before `--` and without `-h`/`--help`/`-V` or global `--version`).
 ///
 /// Used in `src/main.rs` before `laravel::Application::run()` so a `stderr`-only `tracing`
 /// subscriber is installed ahead of `Application::init_logging()`, ensuring `LOG_CHANNEL=stdout`
@@ -408,7 +459,11 @@ where
         if arg == "--" {
             break;
         }
-        if matches!(arg, "-h" | "--help" | "-V" | "--version") {
+        // Only treat `--version` as a global version-exit flag before a subcommand; subcommands
+        // such as `stoke upgrade --version v0.4.0 --json` accept `--version` as a value option.
+        if matches!(arg, "-h" | "--help" | "-V")
+            || (arg == "--version" && subcommand.is_none())
+        {
             return false;
         }
         if subcommand.is_none() {
@@ -643,7 +698,24 @@ mod tests {
             "--check",
             "--json"
         ]));
+        assert!(is_json_output_cli_invocation([
+            "stoke",
+            "upgrade",
+            "--version",
+            "v0.4.0",
+            "--json"
+        ]));
+        assert!(is_json_output_cli_invocation([
+            "stoke",
+            "upgrade",
+            "--binary-only",
+            "--version",
+            "v0.4.0",
+            "--json"
+        ]));
 
+        assert!(!is_json_output_cli_invocation(["stoke", "--version", "--json"]));
+        assert!(!is_json_output_cli_invocation(["stoke", "-V", "--json"]));
         assert!(!is_json_output_cli_invocation(["stoke", "ai:status"]));
         assert!(!is_json_output_cli_invocation(["stoke", "ai:status", "--json", "--help"]));
         assert!(!is_json_output_cli_invocation(["stoke", "ai:status", "--", "--json"]));
@@ -654,6 +726,37 @@ mod tests {
             "ai:status",
             "--json",
             "serve"
+        ]));
+
+        assert!(super::is_mutating_upgrade_cli_invocation([
+            "stoke", "upgrade"
+        ]));
+        assert!(super::is_mutating_upgrade_cli_invocation([
+            "stoke",
+            "upgrade",
+            "--site-only",
+            "--version",
+            "v0.4.0"
+        ]));
+        assert!(!super::is_mutating_upgrade_cli_invocation([
+            "stoke",
+            "upgrade",
+            "--dry-run"
+        ]));
+        assert!(!super::is_mutating_upgrade_cli_invocation([
+            "stoke",
+            "upgrade",
+            "--check"
+        ]));
+        assert!(!super::is_mutating_upgrade_cli_invocation([
+            "stoke",
+            "upgrade",
+            "--binary-only"
+        ]));
+        assert!(!super::is_mutating_upgrade_cli_invocation([
+            "stoke",
+            "upgrade",
+            "--help"
         ]));
     }
 

@@ -1434,12 +1434,69 @@ pub struct AppState {
     assets_count_cache: Arc<RwLock<Option<(Instant, usize)>>>,
     /// Monotonic invalidation epoch preventing in-flight directory scans from writing stale counts.
     assets_count_epoch: Arc<AtomicU64>,
+    /// Bounded on-disk metadata-fingerprinted BLAKE3 ETag cache for local media files so repeat
+    /// `GET`, `HEAD`, `304`, and `Range` requests avoid re-reading or re-hashing unchanged files.
+    asset_etag_cache: Arc<RwLock<HashMap<PathBuf, (AssetFileFingerprint, String)>>>,
     /// Optional fallback `laravel::context::Context` cell shared with [`LaravelStorageDisk`] so
     /// S3-backed media operations succeed inside spawned tasks (e.g. `rmcp::LocalSessionManager`).
     storage_fallback_context: Arc<OnceLock<laravel::context::Context>>,
     /// Lazily initialized, auto-synced SQLite FTS5 search index backing `/cp/api/search`.
     search_index: Arc<OnceCell<Arc<SqliteFts5Search>>>,
 }
+
+/// Lightweight on-disk metadata fingerprint used to cache BLAKE3 ETags for local media files
+/// without re-reading or re-hashing unchanged files on `HEAD`, `304`, or repeat `GET`/`Range`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AssetFileFingerprint {
+    pub len: u64,
+    pub mtime_secs: i64,
+    pub mtime_nanos: u32,
+    pub ctime_secs: i64,
+    pub ctime_nanos: u32,
+    pub ino: u64,
+}
+
+impl AssetFileFingerprint {
+    #[must_use]
+    pub fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        let (mtime_secs, mtime_nanos) = meta
+            .modified()
+            .ok()
+            .map(system_time_to_pair)
+            .unwrap_or((0, 0));
+        #[cfg(unix)]
+        let (ctime_secs, ctime_nanos, ino) = {
+            use std::os::unix::fs::MetadataExt as _;
+            (
+                meta.ctime(),
+                meta.ctime_nsec().clamp(0, 999_999_999) as u32,
+                meta.ino(),
+            )
+        };
+        #[cfg(not(unix))]
+        let (ctime_secs, ctime_nanos, ino) = (0, 0, 0);
+        Self {
+            len: meta.len(),
+            mtime_secs,
+            mtime_nanos,
+            ctime_secs,
+            ctime_nanos,
+            ino,
+        }
+    }
+}
+
+fn system_time_to_pair(t: std::time::SystemTime) -> (i64, u32) {
+    match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+        Err(err) => {
+            let d = err.duration();
+            (-(d.as_secs() as i64), d.subsec_nanos())
+        }
+    }
+}
+
+const MAX_ASSET_ETAG_CACHE_ENTRIES: usize = 2048;
 
 impl AppState {
     /// Load configuration from `<cwd>/config/stoke.yaml` (or defaults) and build state.
@@ -1561,10 +1618,11 @@ impl AppState {
         let live_preview_store = Arc::new(PreviewStore::new());
         let sitemap_cache = Arc::new(RwLock::new(HashMap::new()));
         let html_cache = Arc::new(StaticHtmlCache::from_config(&config.cache));
-        let git_service = build_git_service(&root_dir, &content_store);
+        let git_service = build_git_service(&root_dir, &config.storage, &content_store);
         let git_summary_cache = Arc::new(RwLock::new(None));
         let assets_count_cache = Arc::new(RwLock::new(None));
         let assets_count_epoch = Arc::new(AtomicU64::new(0));
+        let asset_etag_cache = Arc::new(RwLock::new(HashMap::new()));
         let search_index = Arc::new(OnceCell::new());
 
         Ok(Self {
@@ -1586,6 +1644,7 @@ impl AppState {
             git_summary_cache,
             assets_count_cache,
             assets_count_epoch,
+            asset_etag_cache,
             storage_fallback_context,
             search_index,
         })
@@ -1637,7 +1696,7 @@ impl AppState {
     /// Overrides the [`ContentStore`] instance (useful in integration tests).
     #[must_use]
     pub fn with_content_store(mut self, content_store: Arc<ContentStore>) -> Self {
-        self.git_service = build_git_service(&self.root_dir, &content_store);
+        self.git_service = build_git_service(&self.root_dir, &self.config.storage, &content_store);
         self.content_store = content_store;
         self.search_index = Arc::new(OnceCell::new());
         self
@@ -1789,7 +1848,42 @@ impl AppState {
             self.assets_count_epoch.fetch_add(1, Ordering::AcqRel);
             *guard = None;
         }
+        if let Ok(mut guard) = self.asset_etag_cache.write() {
+            guard.clear();
+        }
         self.media_resolver.invalidate_sidecar_cache(None);
+    }
+
+    /// Returns a cached BLAKE3 ETag hex digest for a local media file when its on-disk metadata
+    /// fingerprint `(len, mtime, ctime, ino)` still matches.
+    #[must_use]
+    pub fn cached_asset_etag(
+        &self,
+        canonical_path: &Path,
+        fingerprint: AssetFileFingerprint,
+    ) -> Option<String> {
+        let guard = self.asset_etag_cache.read().ok()?;
+        guard
+            .get(canonical_path)
+            .filter(|(cached_fp, _)| *cached_fp == fingerprint)
+            .map(|(_, etag)| etag.clone())
+    }
+
+    /// Stores a computed BLAKE3 ETag hex digest for a local media file in the bounded cache.
+    pub fn store_asset_etag(
+        &self,
+        canonical_path: PathBuf,
+        fingerprint: AssetFileFingerprint,
+        etag_hex: String,
+    ) {
+        if let Ok(mut guard) = self.asset_etag_cache.write() {
+            if guard.len() >= MAX_ASSET_ETAG_CACHE_ENTRIES
+                && !guard.contains_key(&canonical_path)
+            {
+                guard.clear();
+            }
+            guard.insert(canonical_path, (fingerprint, etag_hex));
+        }
     }
 
     /// Resolves repo-relative Git paths (each asset plus its `.meta/*.yaml` sidecar) when local
@@ -1868,14 +1962,22 @@ impl AppState {
     }
 }
 
-fn build_git_service(root_dir: &Path, content_store: &Arc<ContentStore>) -> Arc<GitService> {
+fn build_git_service(
+    root_dir: &Path,
+    boot_storage: &stoke_core::config::StorageConfig,
+    content_store: &Arc<ContentStore>,
+) -> Arc<GitService> {
     let git_root = root_dir.to_path_buf();
+    let fixed_storage = boot_storage.clone();
     let store_for_git = Arc::clone(content_store);
     Arc::new(GitService::with_media_prefix_resolver(
         root_dir.to_path_buf(),
         Arc::new(move || {
-            let cfg = store_for_git.config();
-            stoke_git::resolve_allowed_media_prefix(&git_root, &cfg)
+            // Keep `storage` anchored to boot-time `AppState::media_service` while honoring live
+            // hot-reloads of `git.track_media` from `ContentStore`.
+            let mut effective = (*store_for_git.config()).clone();
+            effective.storage = fixed_storage.clone();
+            stoke_git::resolve_allowed_media_prefix(&git_root, &effective)
         }),
     ))
 }

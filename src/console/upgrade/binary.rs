@@ -1188,13 +1188,13 @@ fn parse_tar_octal(field: &[u8]) -> Result<u64, String> {
     if let Some(&first) = field.first()
         && first & 0x80 != 0
     {
-        if first == 0xff {
+        if first & 0x40 != 0 {
             return Err("negative tar binary size field is not supported".to_owned());
         }
         let mut value: u64 = u64::from(first & 0x7f);
         for &b in &field[1..] {
             value = value
-                .checked_shl(8)
+                .checked_mul(256)
                 .and_then(|v| v.checked_add(u64::from(b)))
                 .ok_or_else(|| "tar binary numeric field overflow".to_owned())?;
         }
@@ -1284,7 +1284,7 @@ fn parse_pax_records(data: &[u8]) -> Result<(Option<String>, Option<u64>), Strin
         let record_len: usize = len_str
             .parse()
             .map_err(|err| format!("invalid PAX record length '{len_str}': {err}"))?;
-        if record_len == 0 || offset + record_len > data.len() || record_len <= space_pos + 1 {
+        if record_len == 0 || record_len > rest.len() || record_len <= space_pos + 1 {
             return Err("malformed PAX header record length".to_owned());
         }
         let body = &rest[(space_pos + 1)..record_len];
@@ -1684,5 +1684,34 @@ mod tests {
             extract_binary_from_tar_gz(&sym_path, "stoke-v0.4.0-aarch64-apple-darwin", &mut sink3)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn pax_and_base256_parsers_reject_integer_overflow_and_negative_sizes_without_panicking() {
+        // Second PAX record with `usize::MAX` length must fail cleanly instead of overflowing `offset + record_len`.
+        let crafted_pax = format!("11 a=1\n{} path=stoke\n", usize::MAX);
+        let err = parse_pax_records(crafted_pax.as_bytes())
+            .expect_err("usize::MAX PAX record length must fail cleanly");
+        assert!(err.contains("PAX"), "err: {err}");
+
+        // 96-bit GNU base-256 size exceeding u64::MAX must fail with overflow (not silently truncate).
+        let mut overflow_field = [0u8; 12];
+        overflow_field[0] = 0x80; // base-256 positive marker
+        overflow_field[3] = 0x01; // 2^64 (does not fit in u64)
+        let err = parse_tar_octal(&overflow_field)
+            .expect_err("base-256 size >= 2^64 must overflow");
+        assert!(err.contains("overflow"), "err: {err}");
+
+        // Valid 64-bit GNU base-256 size succeeds (`u64::MAX` in lower 8 bytes).
+        let mut max_u64_field = [0u8; 12];
+        max_u64_field[0] = 0x80;
+        max_u64_field[4..12].fill(0xff);
+        assert_eq!(parse_tar_octal(&max_u64_field).unwrap(), u64::MAX);
+
+        // Negative GNU base-256 sizes (bit 6 set, e.g. 0xc0 or 0xff) are rejected.
+        let mut neg_field = [0u8; 12];
+        neg_field[0] = 0xc0;
+        let err = parse_tar_octal(&neg_field).expect_err("negative base-256 must fail");
+        assert!(err.contains("negative"), "err: {err}");
     }
 }

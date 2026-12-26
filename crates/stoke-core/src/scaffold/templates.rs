@@ -1098,9 +1098,12 @@ const STARTER_GITIGNORE: &str = r#"# Environment & Local Secrets
 /storage/stoke.sqlite
 /storage/stoke.sqlite-shm
 /storage/stoke.sqlite-wal
+/storage/backups/
 /storage/cache/
 /storage/logs/*
 !/storage/logs/.gitkeep
+/storage/app/private/*
+!/storage/app/private/.gitkeep
 
 # OS & Editors
 .DS_Store
