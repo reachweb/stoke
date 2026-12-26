@@ -6,6 +6,7 @@ use std::fs;
 use app::models::{Role, User};
 use laravel::Application;
 use laravel::db;
+use laravel::http::Method;
 use laravel::http::client::Attachment;
 use laravel::inertia::AssertablePage;
 use laravel::model::create;
@@ -588,14 +589,40 @@ async fn asset_security_enforces_rbac_traversal_mime_spoof_pixel_cap_and_svg_san
             .await;
         served_svg.assert_ok();
         assert_eq!(served_svg.header("x-content-type-options"), Some("nosniff"));
+        assert_eq!(
+            served_svg.header("cache-control"),
+            Some("private, max-age=60")
+        );
         assert!(
             served_svg
                 .header("content-security-policy")
                 .unwrap_or_default()
                 .contains("sandbox")
         );
+        let cp_etag = served_svg
+            .header("etag")
+            .expect("CP serve_file must emit ETag")
+            .to_owned();
         // Comment should have been stripped by allowlist SVG sanitizer
         assert!(!served_svg.text().contains("<!-- comment -->"));
+
+        // CP serve_file stays `private` on 304 Not Modified and supports HEAD.
+        let cp_304 = app
+            .get("/cp/assets/file/wordmark.svg")
+            .header("if-none-match", &cp_etag)
+            .acting_as(&admin)
+            .await;
+        cp_304.assert_not_modified();
+        assert_eq!(cp_304.header("cache-control"), Some("private, max-age=60"));
+
+        let cp_head = app
+            .request(Method::HEAD, "/cp/assets/file/wordmark.svg")
+            .acting_as(&admin)
+            .await;
+        cp_head.assert_ok();
+        assert!(cp_head.bytes().is_empty());
+        assert_eq!(cp_head.header("cache-control"), Some("private, max-age=60"));
+        assert_eq!(cp_head.header("etag"), Some(cp_etag.as_str()));
 
         // 8. Accessing `.meta` sidecar via `/cp/assets/file/` is blocked (404)
         app.get("/cp/assets/file/.meta/wordmark.svg.yaml")

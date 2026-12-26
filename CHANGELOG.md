@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+
+- **Public Media Library Delivery (`stoke serve`):** `public::resolve` now serves raw media library files directly from the active media disk under the default disk's configured local `url` prefix (or `/assets` by default), behind `public/` static files and ahead of CMS page fallback routing. Responses share `serve_file`'s MIME detection, `X-Content-Type-Options: nosniff`, SVG/non-raster sandbox CSP, and `attachment` disposition for non-images, while adding strong BLAKE3 `ETag` / `304 Not Modified`, `HEAD`, percent-decoded paths, sidecar `.meta` blocking, `SafePath` traversal/symlink protection, and non-immutable `public` caching (keeping Control Panel `/cp/assets/file/*` responses `private`).
+
 ---
 
 ## [0.3.0] — 2026-12-25

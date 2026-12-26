@@ -21,9 +21,9 @@ use laravel::container::Inject;
 use laravel::db;
 use laravel::http::header::{
     ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
-    CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderValue, RANGE, X_CONTENT_TYPE_OPTIONS,
+    CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, HeaderValue, RANGE, X_CONTENT_TYPE_OPTIONS,
 };
-use laravel::http::{IntoResponse, Redirect, Request, Response, StatusCode, UploadedFile};
+use laravel::http::{IntoResponse, Method, Redirect, Request, Response, StatusCode, UploadedFile};
 use laravel::inertia::props;
 use laravel::routing::Params;
 use laravel::session::Session;
@@ -48,6 +48,7 @@ use crate::http::handlers::cp::entries::{
     json_no_store, load_user_roles, not_found_response, parse_query_map, read_json_payload,
     record_cp_audit, roles_allow_any, wants_json_api,
 };
+use crate::http::handlers::http_utils::if_none_match_matches;
 use crate::models::{Role, User};
 use crate::state::AppState;
 
@@ -335,6 +336,15 @@ pub(crate) fn encode_url_path(relative_path: &str) -> String {
     encoded
 }
 
+fn normalized_mime_essence(raw_mime: &str) -> String {
+    raw_mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
 fn is_raster_transformable(mime: &str) -> bool {
     matches!(
         mime,
@@ -377,7 +387,14 @@ pub(crate) fn guess_mime_from_filename(filename: &str) -> &'static str {
         Some("avif") => "image/avif",
         Some("gif") => "image/gif",
         Some("svg") => "image/svg+xml",
+        Some("ico") => "image/x-icon",
         Some("pdf") => "application/pdf",
+        Some("txt") => "text/plain; charset=utf-8",
+        Some("csv") => "text/csv; charset=utf-8",
+        Some("json") => "application/json",
+        Some("zip") => "application/zip",
+        Some("woff") => "font/woff",
+        Some("woff2") => "font/woff2",
         Some("mp4") => "video/mp4",
         Some("webm") => "video/webm",
         Some("mov") => "video/quicktime",
@@ -1769,19 +1786,45 @@ pub async fn index(
     .into_response())
 }
 
-/// `GET /cp/assets/file/{*path}` — Authenticated raw asset preview / download stream (`T4.10`).
+/// `Cache-Control` directive for authenticated Control Panel raw asset responses.
+pub(crate) const CP_ASSET_CACHE_CONTROL: &str = "private, max-age=60";
+
+/// `Cache-Control` directive for public raw media library responses (cacheable, never `immutable`
+/// because a file can be replaced in-place under the same path).
+pub(crate) const PUBLIC_ASSET_CACHE_CONTROL: &str = "public, max-age=3600";
+
+/// Options controlling how [`serve_raw_asset`] builds a raw media asset HTTP response.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RawAssetServeOptions {
+    pub cache_control: &'static str,
+    pub force_download: bool,
+    pub is_head: bool,
+}
+
+/// Outcome of resolving and reading a raw media library asset from `state.media_service.disk()`.
+pub(crate) enum RawAssetLookup {
+    Served(Response),
+    NotFound,
+    InvalidPath,
+    FileTooLarge { size: u64, max_bytes: u64 },
+    IoError(MediaError),
+}
+
+/// Shared raw asset reader and HTTP response builder used by both Control Panel
+/// (`GET /cp/assets/file/{*path}`) and stateless public media delivery (`public::resolve`).
 ///
-/// Enforces `SafePath`, rejects `.meta` sidecars, sets `X-Content-Type-Options: nosniff`,
-/// and applies `Content-Security-Policy: default-src 'none'; sandbox` on SVGs & non-raster files
-/// so user-uploaded documents or SVGs can never execute script in the CP origin.
-pub async fn serve_file(
-    Params(path): Params<String>,
-    state: Inject<AppState>,
-    request: Request,
-) -> laravel::Result<Response> {
-    let trimmed = path.trim().trim_start_matches('/');
-    if trimmed.is_empty() || stoke_media::is_sidecar_path(trimmed) {
-        return Ok(not_found_response(&request, "Asset not found."));
+/// Enforces disk `SafePath` traversal & symlink guards, rejects `.meta` sidecars, computes a
+/// strong BLAKE3 `ETag` with `If-None-Match` (`304 Not Modified`) support, handles `HEAD` and
+/// single-range `Range` requests, emits `X-Content-Type-Options: nosniff`, applies a sandbox CSP
+/// on SVGs and non-raster files, and forces `Content-Disposition: attachment` on non-images.
+pub(crate) async fn serve_raw_asset(
+    state: &AppState,
+    request: &Request,
+    rel_path: &str,
+    opts: RawAssetServeOptions,
+) -> RawAssetLookup {
+    if rel_path.is_empty() || stoke_media::is_sidecar_path(rel_path) {
+        return RawAssetLookup::NotFound;
     }
 
     let max_bytes = state
@@ -1789,77 +1832,106 @@ pub async fn serve_file(
         .config()
         .max_upload_bytes
         .max(64 * 1024 * 1024);
-    let bytes = match state.media_service.disk().get_bytes(trimmed, max_bytes).await {
+    let bytes = match state.media_service.disk().get_bytes(rel_path, max_bytes).await {
         Ok(Some(data)) => data,
-        Ok(None) => return Ok(not_found_response(&request, "Asset not found.")),
-        Err(MediaError::InvalidPath(_)) => {
-            return Ok((StatusCode::BAD_REQUEST, "Invalid asset path.").into_response());
-        }
+        Ok(None) => return RawAssetLookup::NotFound,
+        Err(MediaError::InvalidPath(_)) => return RawAssetLookup::InvalidPath,
         Err(MediaError::FileTooLarge { size, max_bytes }) => {
-            return Ok(cp_json_error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "file_too_large",
-                format!(
-                    "Asset size ({}) exceeds the {} limit.",
-                    format_bytes(size),
-                    format_bytes(max_bytes)
-                ),
-            ));
+            return RawAssetLookup::FileTooLarge { size, max_bytes };
         }
-        Err(err) => {
-            tracing::error!(error = %err, path = %trimmed, "failed reading CP asset file");
-            return Ok((StatusCode::INTERNAL_SERVER_ERROR, "Failed to read asset.").into_response());
-        }
+        Err(err) => return RawAssetLookup::IoError(err),
     };
 
-    let filename = trimmed.rsplit('/').next().unwrap_or("asset");
+    let filename = rel_path.rsplit('/').next().unwrap_or("asset");
     let mime = state
         .media_service
-        .get_meta(trimmed)
+        .get_meta(rel_path)
         .await
         .ok()
         .flatten()
         .map(|m| m.mime)
         .unwrap_or_else(|| guess_mime_from_filename(filename).to_owned());
+    let mime_essence = normalized_mime_essence(&mime);
 
-    let params = parse_query_map(&request);
-    let force_download = params.get("download").map(String::as_str) == Some("1");
-    let total_len = bytes.len();
-
-    let range_header = request
-        .header("range")
-        .or_else(|| {
-            request
-                .headers()
-                .get(RANGE)
-                .and_then(|v| v.to_str().ok())
+    const INLINE_HASH_THRESHOLD_BYTES: usize = 256 * 1024;
+    let (bytes, etag_hex) = if bytes.len() > INLINE_HASH_THRESHOLD_BYTES {
+        match tokio::task::spawn_blocking(move || {
+            let hash = blake3::hash(&bytes).to_hex().to_string();
+            (bytes, hash)
         })
-        .map(str::to_owned);
-
-    let (status, body_bytes, content_range_val) = if let Some(raw_range) = range_header {
-        match parse_single_byte_range(&raw_range, total_len) {
-            ByteRangeOutcome::Range(start, end_inclusive) => (
-                StatusCode::PARTIAL_CONTENT,
-                bytes[start..=end_inclusive].to_vec(),
-                Some(format!("bytes {start}-{end_inclusive}/{total_len}")),
-            ),
-            ByteRangeOutcome::Unsatisfiable => {
-                let mut resp = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
-                if let Ok(val) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
-                    resp.headers_mut().insert(CONTENT_RANGE, val);
-                }
-                resp.headers_mut()
-                    .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-                return Ok(resp);
+        .await
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                return RawAssetLookup::IoError(MediaError::Storage(format!(
+                    "asset hash task failed: {err}"
+                )));
             }
-            ByteRangeOutcome::Ignore => (StatusCode::OK, bytes, None),
         }
     } else {
-        (StatusCode::OK, bytes, None)
+        let hash = blake3::hash(&bytes).to_hex().to_string();
+        (bytes, hash)
+    };
+    let quoted_etag = format!("\"{etag_hex}\"");
+
+    if if_none_match_matches(request, &etag_hex) {
+        let mut resp = StatusCode::NOT_MODIFIED.into_response();
+        let headers = resp.headers_mut();
+        if let Ok(etag_hdr) = HeaderValue::from_str(&quoted_etag) {
+            headers.insert(ETAG, etag_hdr);
+        }
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static(opts.cache_control));
+        headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+        return RawAssetLookup::Served(resp);
+    }
+
+    let total_len = bytes.len();
+    let (status, body_bytes, body_len, content_range_val) = if opts.is_head {
+        (StatusCode::OK, Vec::new(), total_len, None)
+    } else {
+        let range_header = request
+            .header("range")
+            .or_else(|| {
+                request
+                    .headers()
+                    .get(RANGE)
+                    .and_then(|v| v.to_str().ok())
+            })
+            .map(str::to_owned);
+
+        if let Some(raw_range) = range_header {
+            match parse_single_byte_range(&raw_range, total_len) {
+                ByteRangeOutcome::Range(start, end_inclusive) => {
+                    let slice = bytes[start..=end_inclusive].to_vec();
+                    let len = slice.len();
+                    (
+                        StatusCode::PARTIAL_CONTENT,
+                        slice,
+                        len,
+                        Some(format!("bytes {start}-{end_inclusive}/{total_len}")),
+                    )
+                }
+                ByteRangeOutcome::Unsatisfiable => {
+                    let mut resp = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+                    if let Ok(val) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
+                        resp.headers_mut().insert(CONTENT_RANGE, val);
+                    }
+                    resp.headers_mut()
+                        .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                    return RawAssetLookup::Served(resp);
+                }
+                ByteRangeOutcome::Ignore => (StatusCode::OK, bytes, total_len, None),
+            }
+        } else {
+            (StatusCode::OK, bytes, total_len, None)
+        }
     };
 
-    let body_len = body_bytes.len();
-    let mut resp = (status, body_bytes).into_response();
+    let mut resp = if opts.is_head {
+        status.into_response()
+    } else {
+        (status, body_bytes).into_response()
+    };
     let headers = resp.headers_mut();
     let valid_ct = HeaderValue::from_str(&mime).ok();
     let effective_ct = valid_ct
@@ -1868,6 +1940,9 @@ pub async fn serve_file(
     headers.insert(CONTENT_TYPE, effective_ct);
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Ok(etag_hdr) = HeaderValue::from_str(&quoted_etag) {
+        headers.insert(ETAG, etag_hdr);
+    }
     if let Ok(cl) = HeaderValue::from_str(&body_len.to_string()) {
         headers.insert(CONTENT_LENGTH, cl);
     }
@@ -1876,13 +1951,10 @@ pub async fn serve_file(
     {
         headers.insert(CONTENT_RANGE, cr_val);
     }
-    headers.insert(
-        CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=60"),
-    );
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static(opts.cache_control));
 
     // Sandbox SVG and non-raster documents against same-origin script execution.
-    if !is_raster_transformable(&mime) && mime != "image/avif" {
+    if !is_raster_transformable(&mime_essence) && mime_essence != "image/avif" {
         headers.insert(
             CONTENT_SECURITY_POLICY,
             HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; sandbox"),
@@ -1898,9 +1970,9 @@ pub async fn serve_file(
     } else {
         safe_disposition_name
     };
-    let allow_inline = !force_download
+    let allow_inline = !opts.force_download
         && valid_ct.is_some()
-        && (is_image_mime(&mime) || is_inline_playable_media_mime(&mime));
+        && (is_image_mime(&mime_essence) || is_inline_playable_media_mime(&mime_essence));
     let disposition = if allow_inline {
         format!("inline; filename=\"{disp_name}\"")
     } else {
@@ -1910,7 +1982,55 @@ pub async fn serve_file(
         headers.insert(CONTENT_DISPOSITION, val);
     }
 
-    Ok(resp)
+    RawAssetLookup::Served(resp)
+}
+
+/// `GET /cp/assets/file/{*path}` — Authenticated raw asset preview / download stream (`T4.10`).
+///
+/// Enforces `SafePath`, rejects `.meta` sidecars, sets `X-Content-Type-Options: nosniff`,
+/// and applies `Content-Security-Policy: default-src 'none'; sandbox` on SVGs & non-raster files
+/// so user-uploaded documents or SVGs can never execute script in the CP origin.
+pub async fn serve_file(
+    Params(path): Params<String>,
+    state: Inject<AppState>,
+    request: Request,
+) -> laravel::Result<Response> {
+    let is_head = *request.method() == Method::HEAD;
+    let trimmed = path.trim().trim_start_matches('/');
+    let params = parse_query_map(&request);
+    let force_download = params.get("download").map(String::as_str) == Some("1");
+
+    match serve_raw_asset(
+        &state,
+        &request,
+        trimmed,
+        RawAssetServeOptions {
+            cache_control: CP_ASSET_CACHE_CONTROL,
+            force_download,
+            is_head,
+        },
+    )
+    .await
+    {
+        RawAssetLookup::Served(resp) => Ok(resp),
+        RawAssetLookup::NotFound => Ok(not_found_response(&request, "Asset not found.")),
+        RawAssetLookup::InvalidPath => {
+            Ok((StatusCode::BAD_REQUEST, "Invalid asset path.").into_response())
+        }
+        RawAssetLookup::FileTooLarge { size, max_bytes } => Ok(cp_json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "file_too_large",
+            format!(
+                "Asset size ({}) exceeds the {} limit.",
+                format_bytes(size),
+                format_bytes(max_bytes)
+            ),
+        )),
+        RawAssetLookup::IoError(err) => {
+            tracing::error!(error = %err, path = %trimmed, "failed reading CP asset file");
+            Ok((StatusCode::INTERNAL_SERVER_ERROR, "Failed to read asset.").into_response())
+        }
+    }
 }
 
 enum ByteRangeOutcome {
