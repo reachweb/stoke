@@ -304,6 +304,60 @@ where
     )
 }
 
+/// Returns `true` when CLI arguments invoke a command that must tolerate a missing, malformed, or
+/// version-incompatible `cwd/config/stoke.yaml` at process bootstrap (`help`, `list`, `init`,
+/// `validate`, `upgrade`, `skills:sync`, `key:generate`, or `--help`/`--version`), deferring any
+/// target workspace config diagnostics to the command handler itself so `--binary-only`,
+/// `--path <OTHER_DIR>`, and `--json` never panic before Clap runs.
+#[must_use]
+pub fn is_config_tolerant_cli_invocation<I, T>(args: I) -> bool
+where
+    I: IntoIterator<Item = T>,
+    T: AsRef<std::ffi::OsStr>,
+{
+    let mut first_command: Option<String> = None;
+    let mut saw_unknown_leading_flag = false;
+
+    for raw in args.into_iter().skip(1) {
+        let Some(arg) = raw.as_ref().to_str() else {
+            return false;
+        };
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg, "-h" | "--help" | "-V" | "--version") {
+            return true;
+        }
+        if first_command.is_none() && !saw_unknown_leading_flag {
+            if arg.starts_with('-') {
+                if is_safe_no_value_global_flag(arg) {
+                    continue;
+                }
+                saw_unknown_leading_flag = true;
+                continue;
+            }
+            first_command = Some(arg.to_owned());
+        }
+    }
+
+    matches!(
+        first_command.as_deref(),
+        Some(
+            "help"
+                | "list"
+                | "init"
+                | "stoke:init"
+                | "validate"
+                | "stoke:validate"
+                | "upgrade"
+                | "stoke:upgrade"
+                | "skills:sync"
+                | "stoke:skills:sync"
+                | "key:generate"
+        )
+    )
+}
+
 /// Returns `true` when CLI arguments explicitly invoke a read-only diagnostic command
 /// (`ai:status`) that does not serve HTTP traffic or sign media URLs, so it can inspect
 /// configuration/status cleanly even when `APP_KEY` is not yet configured (while still
@@ -438,8 +492,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        is_json_output_cli_invocation, is_keyless_cli_invocation,
-        is_readonly_diagnostic_cli_invocation, is_serve_invocation,
+        is_config_tolerant_cli_invocation, is_json_output_cli_invocation,
+        is_keyless_cli_invocation, is_readonly_diagnostic_cli_invocation, is_serve_invocation,
         is_top_level_version_invocation,
     };
 
@@ -469,6 +523,12 @@ mod tests {
         assert!(is_keyless_cli_invocation(["stoke", "skills:sync", "--check"]));
         assert!(is_keyless_cli_invocation(["stoke", "upgrade", "--dry-run"]));
         assert!(is_keyless_cli_invocation(["stoke", "stoke:upgrade", "--site-only"]));
+        assert!(is_config_tolerant_cli_invocation(["stoke", "upgrade", "--binary-only"]));
+        assert!(is_config_tolerant_cli_invocation(["stoke", "validate", "--json"]));
+        assert!(is_config_tolerant_cli_invocation(["stoke", "-q", "stoke:upgrade"]));
+        assert!(!is_config_tolerant_cli_invocation(["stoke", "serve"]));
+        assert!(!is_config_tolerant_cli_invocation(["stoke", "mcp"]));
+        assert!(!is_config_tolerant_cli_invocation(["stoke", "queue:work"]));
         assert!(is_keyless_cli_invocation(["stoke", "key:generate"]));
         assert!(is_keyless_cli_invocation(["stoke", "lang:publish", "es"]));
         assert!(is_keyless_cli_invocation(["stoke", "route:list"]));

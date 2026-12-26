@@ -54,8 +54,8 @@ impl BackupReport {
     }
 }
 
-/// Computes a collision-free relative backup path under `storage/backups/`.
-pub fn plan_sqlite_backup_rel_path(workspace_root: &Path, target_version: &str) -> String {
+/// Computes a unique, collision-free relative backup path under `storage/backups/`.
+pub fn plan_sqlite_backup_rel_path(_workspace_root: &Path, target_version: &str) -> String {
     let ts = Utc::now().format("%Y%m%dT%H%M%SZ");
     let clean_ver: String = target_version
         .chars()
@@ -67,22 +67,12 @@ pub fn plan_sqlite_backup_rel_path(workspace_root: &Path, target_version: &str) 
             }
         })
         .collect();
-    let base_name = format!("stoke-pre-upgrade-{ts}-v{clean_ver}");
-
-    let candidate = format!("storage/backups/{base_name}.sqlite");
-    if !workspace_root.join(&candidate).exists() {
-        return candidate;
-    }
-    for n in 1..=999 {
-        let numbered = format!("storage/backups/{base_name}-{n}.sqlite");
-        if !workspace_root.join(&numbered).exists() {
-            return numbered;
-        }
-    }
-    format!(
-        "storage/backups/{base_name}-{}.sqlite",
-        ulid::Ulid::generate()
-    )
+    let ulid_full = ulid::Ulid::generate().to_string();
+    let suffix = ulid_full
+        .get(ulid_full.len().saturating_sub(8)..)
+        .unwrap_or(&ulid_full)
+        .to_ascii_lowercase();
+    format!("storage/backups/stoke-pre-upgrade-{ts}-{suffix}-v{clean_ver}.sqlite")
 }
 
 /// Creates a consistent online SQLite backup of `source_db` inside `<workspace_root>/storage/backups/`
@@ -137,13 +127,31 @@ fn create_sqlite_backup_sync(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let _ = fs::set_permissions(backups_dir, fs::Permissions::from_mode(0o700));
+        fs::set_permissions(backups_dir, fs::Permissions::from_mode(0o700)).map_err(|err| {
+            format!(
+                "failed to set private 0700 permissions on backup directory '{}': {err}",
+                backups_dir.display()
+            )
+        })?;
     }
 
-    let dest_str = dest_path.to_str().ok_or_else(|| {
+    // Stage `VACUUM INTO` inside an atomic 0700 temporary directory so the snapshot is never
+    // exposed with default umask permissions while SQLite writes it, and is cleaned up
+    // automatically on any error.
+    let staging_dir = tempfile::Builder::new()
+        .prefix(".stoke-backup-")
+        .tempdir_in(backups_dir)
+        .map_err(|err| {
+            format!(
+                "failed to create private staging directory in '{}': {err}",
+                backups_dir.display()
+            )
+        })?;
+    let staged_snapshot = staging_dir.path().join("snapshot.sqlite");
+    let staged_str = staged_snapshot.to_str().ok_or_else(|| {
         format!(
-            "backup path '{}' is not valid UTF-8 for SQLite VACUUM INTO",
-            dest_path.display()
+            "backup staging path '{}' is not valid UTF-8 for SQLite VACUUM INTO",
+            staged_snapshot.display()
         )
     })?;
 
@@ -158,8 +166,7 @@ fn create_sqlite_backup_sync(
         })?;
     conn.busy_timeout(Duration::from_secs(5))
         .map_err(|err| format!("failed to configure SQLite backup busy timeout: {err}"))?;
-    conn.execute("VACUUM INTO ?1", [dest_str]).map_err(|err| {
-        let _ = fs::remove_file(dest_path);
+    conn.execute("VACUUM INTO ?1", [staged_str]).map_err(|err| {
         format!(
             "failed to create SQLite backup at '{}': {err}",
             dest_path.display()
@@ -169,12 +176,41 @@ fn create_sqlite_backup_sync(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(dest_path, fs::Permissions::from_mode(0o600)).map_err(|err| {
+        fs::set_permissions(&staged_snapshot, fs::Permissions::from_mode(0o600)).map_err(|err| {
             format!(
                 "failed to set private permissions on SQLite backup '{}': {err}",
                 dest_path.display()
             )
         })?;
+    }
+
+    if let Ok(file) = fs::File::open(&staged_snapshot) {
+        let _ = file.sync_all();
+    }
+
+    // Atomically publish without clobbering any pre-existing file (`hard_link` returns
+    // `AlreadyExists` atomically; fall back to `rename` only on filesystems without hard links).
+    match fs::hard_link(&staged_snapshot, dest_path) {
+        Ok(()) => {}
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            fs::rename(&staged_snapshot, dest_path).map_err(|rename_err| {
+                format!(
+                    "failed to move SQLite backup into '{}': {rename_err}",
+                    dest_path.display()
+                )
+            })?;
+        }
+        Err(err) => {
+            return Err(format!(
+                "failed to publish SQLite backup at '{}': {err}",
+                dest_path.display()
+            ));
+        }
     }
 
     let meta = fs::metadata(dest_path).map_err(|err| {
@@ -257,9 +293,28 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
+            let dir_mode = fs::metadata(dir.path().join("storage/backups"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700, "backup directory must be owner-only 0700");
             let mode = fs::metadata(&abs).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "SQLite backup must be owner-only 0600");
         }
+
+        // No temporary staging directory may remain behind, and a second immediate backup in the
+        // same second must get a distinct filename without colliding.
+        let second = create_sqlite_backup(dir.path(), &db_path, "0.3.0")
+            .await
+            .expect("second immediate backup succeeds");
+        assert_ne!(second.path.as_deref(), Some(rel.as_str()));
+        let entries: Vec<String> = fs::read_dir(dir.path().join("storage/backups"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries.len(), 2, "expected 2 backups and 0 temp dirs: {entries:?}");
+        assert!(entries.iter().all(|name| !name.starts_with(".stoke-backup-")));
 
         // Verify the backed-up SQLite database opens cleanly and preserves all rows.
         let verify = SqliteConnection::open(&abs).expect("open backup");

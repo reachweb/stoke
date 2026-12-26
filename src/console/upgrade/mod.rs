@@ -330,6 +330,7 @@ impl UpgradeCommand {
                 self.version.clone(),
                 self.prerelease,
                 dry_run,
+                self.binary_only,
             ) {
                 Ok(o) => o,
                 Err(err) => {

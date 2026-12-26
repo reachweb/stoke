@@ -74,6 +74,8 @@ struct MockReleaseFixture {
     target: String,
     tarball_bytes: Vec<u8>,
     checksums_body: Option<String>,
+    override_tarball_url: Option<String>,
+    redirect_tarball_to: Option<String>,
 }
 
 async fn spawn_mock_github_server(fixture: Arc<MockReleaseFixture>) -> String {
@@ -109,13 +111,17 @@ async fn spawn_mock_github_server(fixture: Arc<MockReleaseFixture>) -> String {
                 let asset_name = format!("stoke-{}-{}.tar.gz", fixture.tag, fixture.target);
                 let tarball_path = format!("/download/{asset_name}");
 
-                let (status, content_type, body): (&str, &str, Vec<u8>) = if path
+                let (status, extra_headers, content_type, body): (&str, String, &str, Vec<u8>) = if path
                     == "/repos/reachweb/stoke/releases/latest"
                     || path == format!("/repos/reachweb/stoke/releases/tags/{}", fixture.tag)
                 {
+                    let dl_url = fixture
+                        .override_tarball_url
+                        .clone()
+                        .unwrap_or_else(|| format!("{base}{tarball_path}"));
                     let mut assets = vec![serde_json::json!({
                         "name": asset_name,
-                        "browser_download_url": format!("{base}{tarball_path}"),
+                        "browser_download_url": dl_url,
                     })];
                     if fixture.checksums_body.is_some() {
                         assets.push(serde_json::json!({
@@ -132,27 +138,38 @@ async fn spawn_mock_github_server(fixture: Arc<MockReleaseFixture>) -> String {
                     });
                     (
                         "200 OK",
+                        String::new(),
                         "application/json",
                         serde_json::to_vec(&json).unwrap(),
                     )
                 } else if path == "/download/SHA256SUMS.txt" {
                     if let Some(ref sums) = fixture.checksums_body {
-                        ("200 OK", "text/plain", sums.as_bytes().to_vec())
+                        ("200 OK", String::new(), "text/plain", sums.as_bytes().to_vec())
                     } else {
-                        ("404 Not Found", "text/plain", b"not found".to_vec())
+                        ("404 Not Found", String::new(), "text/plain", b"not found".to_vec())
                     }
                 } else if path == tarball_path {
-                    (
-                        "200 OK",
-                        "application/gzip",
-                        fixture.tarball_bytes.clone(),
-                    )
+                    if let Some(ref redirect_target) = fixture.redirect_tarball_to {
+                        (
+                            "302 Found",
+                            format!("Location: {redirect_target}\r\n"),
+                            "text/plain",
+                            Vec::new(),
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            String::new(),
+                            "application/gzip",
+                            fixture.tarball_bytes.clone(),
+                        )
+                    }
                 } else {
-                    ("404 Not Found", "text/plain", b"not found".to_vec())
+                    ("404 Not Found", String::new(), "text/plain", b"not found".to_vec())
                 };
 
                 let header = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 {status}\r\n{extra_headers}Content-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
                 let _ = stream.write_all(header.as_bytes()).await;
@@ -589,6 +606,102 @@ async fn stoke_binary_upgrade_json_output_stays_pure_even_without_app_key_and_wi
 
 #[cfg(unix)]
 #[tokio::test]
+async fn stoke_binary_upgrade_tolerates_broken_cwd_config_and_syncs_fts_without_dotenv() {
+    let stoke_bin = env!("CARGO_BIN_EXE_stoke");
+
+    // 1. Broken `config/stoke.yaml` in `cwd` must NOT panic: emits valid JSON error for `cwd`,
+    //    and succeeds cleanly when `--path` targets a healthy site!
+    let broken_dir = TempDir::new().expect("broken dir");
+    fs::create_dir_all(broken_dir.path().join("config")).unwrap();
+    fs::write(
+        broken_dir.path().join("config/stoke.yaml"),
+        "brand:\n  name: Broken\nlegacy_unknown_field: true\n",
+    )
+    .unwrap();
+
+    let broken_out = std::process::Command::new(stoke_bin)
+        .args(["upgrade", "--site-only", "--json"])
+        .current_dir(broken_dir.path())
+        .output()
+        .expect("run stoke upgrade in broken dir");
+    assert_eq!(broken_out.status.code(), Some(1));
+    let broken_stdout = String::from_utf8(broken_out.stdout).expect("utf8 stdout");
+    let broken_report: UpgradeReport = serde_json::from_str(&broken_stdout).unwrap_or_else(|e| {
+        panic!("expected structured JSON error instead of panic ({e}):\n{broken_stdout}")
+    });
+    assert!(!broken_report.ok);
+    assert!(
+        broken_report
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("invalid Stoke config")
+    );
+
+    // 2. Site with `storage/stoke.sqlite` on disk and NO `.env` file must migrate AND sync
+    //    `content_fts` (even when launched from a broken `cwd` or from inside the site itself).
+    let site_dir = TempDir::new().expect("site dir");
+    let init = std::process::Command::new(stoke_bin)
+        .args(["init", "--name", "No Dotenv Site", "--preset", "minimal"])
+        .current_dir(site_dir.path())
+        .output()
+        .expect("init site");
+    assert!(init.status.success());
+    fs::remove_file(site_dir.path().join(".env")).unwrap();
+    let sqlite_path = site_dir.path().join("storage/stoke.sqlite");
+    fs::create_dir_all(sqlite_path.parent().unwrap()).unwrap();
+    let _ = SqliteConnection::open(&sqlite_path).expect("create sqlite");
+
+    // Run from inside `site_dir` (same workspace, no `.env`, `storage/stoke.sqlite` exists).
+    let no_env_out = std::process::Command::new(stoke_bin)
+        .args(["upgrade", "--site-only", "--json"])
+        .current_dir(site_dir.path())
+        .env_remove("DATABASE_URL")
+        .env_remove("DB_CONNECTION")
+        .env_remove("DB_DATABASE")
+        .output()
+        .expect("run stoke upgrade without .env");
+    assert!(
+        no_env_out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&no_env_out.stdout),
+        String::from_utf8_lossy(&no_env_out.stderr)
+    );
+    let no_env_report: UpgradeReport =
+        serde_json::from_str(&String::from_utf8(no_env_out.stdout).unwrap()).expect("valid JSON");
+    assert!(no_env_report.ok);
+    assert_eq!(
+        no_env_report.migrations.as_ref().unwrap().status,
+        MigrationsStatus::Migrated
+    );
+    assert!(
+        no_env_report.search.as_ref().unwrap().sql_fts_synced,
+        "expected content_fts to sync when storage/stoke.sqlite exists without .env"
+    );
+
+    // Also verify running from `broken_dir` with `--path <site_dir>` succeeds without panicking.
+    let cross_out = std::process::Command::new(stoke_bin)
+        .args([
+            "upgrade",
+            "--site-only",
+            "--dry-run",
+            "--json",
+            "--path",
+            &site_dir.path().to_string_lossy(),
+        ])
+        .current_dir(broken_dir.path())
+        .output()
+        .expect("run stoke upgrade --path from broken cwd");
+    assert!(
+        cross_out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&cross_out.stdout),
+        String::from_utf8_lossy(&cross_out.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn binary_self_update_verifies_sha256_smoke_tests_replaces_and_reexecs() {
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -598,8 +711,9 @@ async fn binary_self_update_verifies_sha256_smoke_tests_replaces_and_reexecs() {
     fs::set_permissions(&exe_path, fs::Permissions::from_mode(0o755)).unwrap();
 
     let marker_path = dir.path().join("reexec_marker.txt");
+    // Pre-swap `--version` smoke check MUST run with cleared env (e.g. `PATH` / secrets absent).
     let new_binary_script = format!(
-        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo \"Stoke 9.9.9\"\n  exit 0\nfi\nprintf '%s|%s|%s' \"$STOKE_UPGRADE_REEXEC_FROM\" \"$STOKE_UPGRADE_REEXEC_TO\" \"$*\" > \"{}\"\nexit 0\n",
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  if [ -n \"$APP_KEY\" ] || [ -n \"$GITHUB_TOKEN\" ] || [ -n \"$HOME\" ]; then\n    echo \"LEAKED_ENV\" >&2\n    exit 9\n  fi\n  echo \"Stoke 9.9.9\"\n  exit 0\nfi\nprintf '%s|%s|%s' \"$STOKE_UPGRADE_REEXEC_FROM\" \"$STOKE_UPGRADE_REEXEC_TO\" \"$*\" > \"{}\"\nexit 0\n",
         marker_path.display()
     );
 
@@ -619,6 +733,8 @@ async fn binary_self_update_verifies_sha256_smoke_tests_replaces_and_reexecs() {
         target: target.to_owned(),
         tarball_bytes: tarball,
         checksums_body: Some(checksums),
+        override_tarball_url: None,
+        redirect_tarball_to: None,
     }))
     .await;
 
@@ -629,6 +745,7 @@ async fn binary_self_update_verifies_sha256_smoke_tests_replaces_and_reexecs() {
         requested_version: None,
         include_prerelease: false,
         dry_run: true,
+        allow_downgrade: false,
         api_base: api_base.clone(),
         executable_path: exe_path.clone(),
     };
@@ -698,6 +815,8 @@ async fn binary_self_update_fails_closed_on_bad_checksum_missing_manifest_and_sm
         target: target.to_owned(),
         tarball_bytes: good_tarball.clone(),
         checksums_body: Some(format!("{}  {asset_name}\n", "0".repeat(64))),
+        override_tarball_url: None,
+        redirect_tarball_to: None,
     }))
     .await;
     let err = check_or_update_binary(&BinaryUpgradeOptions {
@@ -706,6 +825,7 @@ async fn binary_self_update_fails_closed_on_bad_checksum_missing_manifest_and_sm
         requested_version: None,
         include_prerelease: false,
         dry_run: false,
+        allow_downgrade: false,
         api_base: bad_sum_base,
         executable_path: exe_path.clone(),
     })
@@ -718,8 +838,10 @@ async fn binary_self_update_fails_closed_on_bad_checksum_missing_manifest_and_sm
     let no_sums_base = spawn_mock_github_server(Arc::new(MockReleaseFixture {
         tag: tag.to_owned(),
         target: target.to_owned(),
-        tarball_bytes: good_tarball,
+        tarball_bytes: good_tarball.clone(),
         checksums_body: None,
+        override_tarball_url: None,
+        redirect_tarball_to: None,
     }))
     .await;
     let err = check_or_update_binary(&BinaryUpgradeOptions {
@@ -728,6 +850,7 @@ async fn binary_self_update_fails_closed_on_bad_checksum_missing_manifest_and_sm
         requested_version: None,
         include_prerelease: false,
         dry_run: false,
+        allow_downgrade: false,
         api_base: no_sums_base,
         executable_path: exe_path.clone(),
     })
@@ -736,11 +859,12 @@ async fn binary_self_update_fails_closed_on_bad_checksum_missing_manifest_and_sm
     assert!(err.contains("SHA256SUMS.txt"), "err: {err}");
     assert_eq!(fs::read_to_string(&exe_path).unwrap(), original_bytes);
 
-    // 3. Valid checksum, but extracted binary reports wrong `--version` -> fails pre-swap smoke test.
+    // 3. Valid checksum, but extracted binary reports a substring-spoofed version (`19.9.9`
+    //    contains `9.9.9`) -> fails strict pre-swap smoke test.
     let wrong_ver_tarball = build_tar_gz(&[(
         &format!("stoke-{tag}-{target}/stoke"),
         b'0',
-        b"#!/bin/sh\necho Stoke 0.1.0\n",
+        b"#!/bin/sh\necho Stoke 19.9.9\n",
     )]);
     let wrong_digest = hex::encode(Sha256::digest(&wrong_ver_tarball));
     let wrong_ver_base = spawn_mock_github_server(Arc::new(MockReleaseFixture {
@@ -748,6 +872,8 @@ async fn binary_self_update_fails_closed_on_bad_checksum_missing_manifest_and_sm
         target: target.to_owned(),
         tarball_bytes: wrong_ver_tarball,
         checksums_body: Some(format!("{wrong_digest}  {asset_name}\n")),
+        override_tarball_url: None,
+        redirect_tarball_to: None,
     }))
     .await;
     let err = check_or_update_binary(&BinaryUpgradeOptions {
@@ -756,11 +882,117 @@ async fn binary_self_update_fails_closed_on_bad_checksum_missing_manifest_and_sm
         requested_version: None,
         include_prerelease: false,
         dry_run: false,
+        allow_downgrade: false,
         api_base: wrong_ver_base,
         executable_path: exe_path.clone(),
     })
     .await
-    .expect_err("version mismatch must fail smoke check");
+    .expect_err("substring version spoof must fail smoke check");
     assert!(err.contains("did not match expected version"), "err: {err}");
     assert_eq!(fs::read_to_string(&exe_path).unwrap(), original_bytes);
+
+    // 4. Untrusted third-party HTTPS download host fails closed.
+    let good_digest = hex::encode(Sha256::digest(&good_tarball));
+    let untrusted_host_base = spawn_mock_github_server(Arc::new(MockReleaseFixture {
+        tag: tag.to_owned(),
+        target: target.to_owned(),
+        tarball_bytes: good_tarball.clone(),
+        checksums_body: Some(format!("{good_digest}  {asset_name}\n")),
+        override_tarball_url: Some(format!("https://evil.example.com/{asset_name}")),
+        redirect_tarball_to: None,
+    }))
+    .await;
+    let err = check_or_update_binary(&BinaryUpgradeOptions {
+        current_version: "0.3.0".to_owned(),
+        target: target.to_owned(),
+        requested_version: None,
+        include_prerelease: false,
+        dry_run: false,
+        allow_downgrade: false,
+        api_base: untrusted_host_base,
+        executable_path: exe_path.clone(),
+    })
+    .await
+    .expect_err("untrusted asset host must fail closed");
+    assert!(err.contains("untrusted release asset URL"), "err: {err}");
+    assert_eq!(fs::read_to_string(&exe_path).unwrap(), original_bytes);
+
+    // 5. Redirect to untrusted third-party HTTPS host fails closed.
+    let bad_redirect_base = spawn_mock_github_server(Arc::new(MockReleaseFixture {
+        tag: tag.to_owned(),
+        target: target.to_owned(),
+        tarball_bytes: good_tarball,
+        checksums_body: Some(format!("{good_digest}  {asset_name}\n")),
+        override_tarball_url: None,
+        redirect_tarball_to: Some("https://evil.example.com/payload.tar.gz".to_owned()),
+    }))
+    .await;
+    let err = check_or_update_binary(&BinaryUpgradeOptions {
+        current_version: "0.3.0".to_owned(),
+        target: target.to_owned(),
+        requested_version: None,
+        include_prerelease: false,
+        dry_run: false,
+        allow_downgrade: false,
+        api_base: bad_redirect_base,
+        executable_path: exe_path.clone(),
+    })
+    .await
+    .expect_err("redirect to untrusted host must fail closed");
+    assert!(
+        err.contains("redirect") || err.contains("untrusted") || err.contains("failed to download"),
+        "err: {err}"
+    );
+    assert_eq!(fs::read_to_string(&exe_path).unwrap(), original_bytes);
+
+    // 6. Downgrading via `--version` without `--binary-only` (`allow_downgrade: false`) fails
+    //    fast before replacing the binary, while `allow_downgrade: true` succeeds without re-exec.
+    let old_tag = "v0.2.0";
+    let old_asset = format!("stoke-{old_tag}-{target}.tar.gz");
+    let old_tarball = build_tar_gz(&[(
+        &format!("stoke-{old_tag}-{target}/stoke"),
+        b'0',
+        b"#!/bin/sh\necho Stoke 0.2.0\n",
+    )]);
+    let old_digest = hex::encode(Sha256::digest(&old_tarball));
+    let downgrade_base = spawn_mock_github_server(Arc::new(MockReleaseFixture {
+        tag: old_tag.to_owned(),
+        target: target.to_owned(),
+        tarball_bytes: old_tarball,
+        checksums_body: Some(format!("{old_digest}  {old_asset}\n")),
+        override_tarball_url: None,
+        redirect_tarball_to: None,
+    }))
+    .await;
+
+    let err = check_or_update_binary(&BinaryUpgradeOptions {
+        current_version: "0.3.0".to_owned(),
+        target: target.to_owned(),
+        requested_version: Some("0.2.0".to_owned()),
+        include_prerelease: false,
+        dry_run: false,
+        allow_downgrade: false,
+        api_base: downgrade_base.clone(),
+        executable_path: exe_path.clone(),
+    })
+    .await
+    .expect_err("downgrade without --binary-only must be refused");
+    assert!(err.contains("--binary-only"), "err: {err}");
+    assert_eq!(fs::read_to_string(&exe_path).unwrap(), original_bytes);
+
+    let downgraded = check_or_update_binary(&BinaryUpgradeOptions {
+        current_version: "0.3.0".to_owned(),
+        target: target.to_owned(),
+        requested_version: Some("0.2.0".to_owned()),
+        include_prerelease: false,
+        dry_run: false,
+        allow_downgrade: true,
+        api_base: downgrade_base,
+        executable_path: exe_path.clone(),
+    })
+    .await
+    .expect("downgrade with --binary-only must succeed");
+    assert_eq!(downgraded.report.status, BinaryUpgradeStatus::Updated);
+    assert!(!downgraded.should_reexec);
+    assert!(fs::read_to_string(&exe_path).unwrap().contains("0.2.0"));
 }

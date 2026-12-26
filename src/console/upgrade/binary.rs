@@ -57,6 +57,19 @@ const MAX_TARBALL_BYTES: u64 = 256 * 1024 * 1024;
 /// Maximum bytes accepted for the extracted `stoke` binary (256 MiB).
 const MAX_BINARY_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Maximum cumulative decompressed bytes read from a `.tar.gz` archive across all headers,
+/// metadata, extracted binary, and skipped entries (512 MiB decompression-bomb cap).
+pub const MAX_TAR_DECOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Trusted GitHub release download hosts permitted when using the default GitHub Releases API.
+const TRUSTED_GITHUB_HOSTS: &[&str] = &[
+    "github.com",
+    "api.github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "codeload.github.com",
+];
+
 /// Maximum bytes accepted for a single PAX or GNU LongName tar metadata entry (64 KiB).
 const MAX_TAR_META_BYTES: usize = 64 * 1024;
 
@@ -134,6 +147,9 @@ pub struct BinaryUpgradeOptions {
     pub include_prerelease: bool,
     /// Check only — never download or replace the binary.
     pub dry_run: bool,
+    /// Permit installing an older pinned `--version` (allowed only for `--binary-only` so a newer
+    /// in-memory binary never runs migrations against a downgraded executable).
+    pub allow_downgrade: bool,
     /// GitHub API base URL (defaults to `STOKE_RELEASE_API_BASE` or `https://api.github.com`).
     pub api_base: String,
     /// Path to the executable to replace (defaults to `std::env::current_exe()`).
@@ -146,6 +162,7 @@ impl BinaryUpgradeOptions {
         requested_version: Option<String>,
         include_prerelease: bool,
         dry_run: bool,
+        allow_downgrade: bool,
     ) -> Result<Self, String> {
         let exe = std::env::current_exe()
             .map_err(|err| format!("failed to locate current `stoke` executable: {err}"))?;
@@ -161,6 +178,7 @@ impl BinaryUpgradeOptions {
             requested_version,
             include_prerelease,
             dry_run,
+            allow_downgrade,
             api_base,
             executable_path: exe,
         })
@@ -250,7 +268,7 @@ pub async fn check_or_update_binary(
     let api_base_url = validate_api_base_url(&opts.api_base)?;
     let allow_loopback_http = api_base_url.scheme() == "http" && is_loopback_url(&api_base_url);
 
-    let client = build_http_client(allow_loopback_http)?;
+    let client = build_http_client(&api_base_url, allow_loopback_http)?;
     let release = fetch_target_release(
         &client,
         &api_base_url,
@@ -267,6 +285,11 @@ pub async fn check_or_update_binary(
     })?;
 
     let is_explicit_version = opts.requested_version.is_some();
+    if is_explicit_version && target_ver < current && !opts.allow_downgrade {
+        return Err(format!(
+            "requested version v{target_ver} is older than installed Stoke v{current}; running site upgrades from a newer binary against a downgraded executable is unsafe. Pass `--binary-only` to downgrade only the CLI binary."
+        ));
+    }
     let needs_update = if is_explicit_version {
         target_ver != current
     } else {
@@ -322,10 +345,16 @@ pub async fn check_or_update_binary(
             )
         })?;
 
-    let tarball_url =
-        validate_release_download_url(&tarball_asset.browser_download_url, allow_loopback_http)?;
-    let checksums_url =
-        validate_release_download_url(&checksums_asset.browser_download_url, allow_loopback_http)?;
+    let tarball_url = validate_release_download_url(
+        &tarball_asset.browser_download_url,
+        &api_base_url,
+        allow_loopback_http,
+    )?;
+    let checksums_url = validate_release_download_url(
+        &checksums_asset.browser_download_url,
+        &api_base_url,
+        allow_loopback_http,
+    )?;
 
     if opts.dry_run {
         return Ok(BinaryUpgradeOutcome {
@@ -513,27 +542,25 @@ fn format_install_permission_error(target_exe: &Path, err: &std::io::Error) -> S
     }
 }
 
-fn build_http_client(allow_loopback_http: bool) -> Result<reqwest::Client, String> {
+fn build_http_client(api_base: &Url, allow_loopback_http: bool) -> Result<reqwest::Client, String> {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     }
 
+    let api_base_owned = api_base.clone();
     let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= 5 {
             return attempt.error("too many HTTP redirects while downloading release");
         }
         let next = attempt.url();
-        let allowed = match next.scheme() {
-            "https" => next.host_str().is_some(),
-            "http" => allow_loopback_http && is_loopback_url(next),
-            _ => false,
-        };
-        let scheme = next.scheme().to_owned();
+        let allowed = is_trusted_release_url(next, &api_base_owned, allow_loopback_http);
         if allowed {
             attempt.follow()
         } else {
+            let scheme = next.scheme().to_owned();
+            let host = next.host_str().unwrap_or("<missing>").to_owned();
             attempt.error(format!(
-                "refusing redirect to non-HTTPS release URL scheme '{scheme}'"
+                "refusing redirect to untrusted release URL ({scheme}://{host})"
             ))
         }
     });
@@ -588,19 +615,51 @@ fn validate_api_base_url(raw: &str) -> Result<Url, String> {
     }
 }
 
-fn validate_release_download_url(raw: &str, allow_loopback_http: bool) -> Result<Url, String> {
+fn is_trusted_github_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    TRUSTED_GITHUB_HOSTS.iter().any(|&h| h == lower)
+        || lower
+            .strip_suffix(".githubusercontent.com")
+            .is_some_and(|prefix| !prefix.is_empty() && !prefix.ends_with('.'))
+}
+
+fn is_trusted_release_url(url: &Url, api_base: &Url, allow_loopback_http: bool) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    match url.scheme() {
+        "https" => {
+            if is_trusted_github_host(host) {
+                return true;
+            }
+            api_base.host_str().is_some_and(|base_host| {
+                !base_host.eq_ignore_ascii_case("api.github.com")
+                    && host.eq_ignore_ascii_case(base_host)
+            })
+        }
+        "http" => allow_loopback_http && is_loopback_url(url),
+        _ => false,
+    }
+}
+
+fn validate_release_download_url(
+    raw: &str,
+    api_base: &Url,
+    allow_loopback_http: bool,
+) -> Result<Url, String> {
     let parsed = Url::parse(raw.trim())
         .map_err(|err| format!("invalid release asset URL '{raw}': {err}"))?;
-    if parsed.host_str().is_none() {
-        return Err(format!("release asset URL '{raw}' must include a host"));
+    if !is_trusted_release_url(&parsed, api_base, allow_loopback_http) {
+        return Err(format!(
+            "refusing untrusted release asset URL (scheme='{}', host='{}'): {raw}",
+            parsed.scheme(),
+            parsed.host_str().unwrap_or("<missing>")
+        ));
     }
-    match parsed.scheme() {
-        "https" => Ok(parsed),
-        "http" if allow_loopback_http && is_loopback_url(&parsed) => Ok(parsed),
-        scheme => Err(format!(
-            "refusing non-HTTPS release asset URL ('{scheme}'): {raw}"
-        )),
-    }
+    Ok(parsed)
 }
 
 fn apply_github_api_headers(
@@ -876,20 +935,85 @@ pub fn parse_sha256sums(contents: &str, target_filename: &str) -> Result<[u8; 32
     })
 }
 
+/// Reader wrapper enforcing a cumulative decompressed byte budget across the entire `.tar.gz`
+/// stream so crafted archives with oversized skipped entries cannot cause a decompression-bomb DoS.
+struct BudgetedReader<R> {
+    inner: R,
+    remaining: u64,
+    limit: u64,
+}
+
+impl<R> BudgetedReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            remaining: limit,
+            limit,
+        }
+    }
+
+    fn remaining(&self) -> u64 {
+        self.remaining
+    }
+}
+
+impl<R: Read> Read for BudgetedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            let mut probe = [0u8; 1];
+            match self.inner.read(&mut probe)? {
+                0 => return Ok(0),
+                _ => {
+                    return Err(std::io::Error::other(format!(
+                        "release archive exceeded maximum decompressed size ({} bytes)",
+                        self.limit
+                    )));
+                }
+            }
+        }
+        let max_to_read = usize::try_from(self.remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+        let n = self.inner.read(&mut buf[..max_to_read])?;
+        self.remaining = self.remaining.saturating_sub(n as u64);
+        Ok(n)
+    }
+}
+
 /// Extracts strictly the `stoke` regular executable from a `.tar.gz` archive (matching
 /// `<expected_prefix>/stoke` or bare `stoke`) into `dest`.
 ///
 /// Enforces POSIX tar header checksum verification, rejects path traversal/symlinks/hardlinks,
 /// supports PAX extended headers (`typeflag == b'x'`) and GNU LongName (`typeflag == b'L'`),
-/// and bounds output to [`MAX_BINARY_BYTES`].
+/// bounds extracted binary size to [`MAX_BINARY_BYTES`], and enforces a cumulative decompressed
+/// stream budget of [`MAX_TAR_DECOMPRESSED_BYTES`].
 pub fn extract_binary_from_tar_gz(
     tar_gz_path: &Path,
     expected_prefix: &str,
     dest: &mut File,
 ) -> Result<u64, String> {
+    extract_binary_from_tar_gz_with_budget(
+        tar_gz_path,
+        expected_prefix,
+        dest,
+        MAX_TAR_DECOMPRESSED_BYTES,
+    )
+}
+
+/// Same as [`extract_binary_from_tar_gz`] with an explicit cumulative decompressed byte budget.
+pub fn extract_binary_from_tar_gz_with_budget(
+    tar_gz_path: &Path,
+    expected_prefix: &str,
+    dest: &mut File,
+    max_decompressed_bytes: u64,
+) -> Result<u64, String> {
     let file = File::open(tar_gz_path)
         .map_err(|err| format!("failed to open downloaded archive: {err}"))?;
-    let mut decoder = GzDecoder::new(BufReader::new(file));
+    let mut decoder = BudgetedReader::new(
+        GzDecoder::new(BufReader::new(file)),
+        max_decompressed_bytes,
+    );
 
     let expected_nested = format!("{expected_prefix}/stoke");
     let mut extracted_bytes: Option<u64> = None;
@@ -911,11 +1035,12 @@ pub fn extract_binary_from_tar_gz(
 
         let typeflag = header[156];
         let raw_size = parse_tar_octal(&header[124..136])?;
-        let entry_size = pending_pax_size.take().unwrap_or(raw_size);
 
+        // Metadata entries (`x`, `g`, `L`) MUST strictly use their own `raw_size` and never
+        // consume `pending_pax_size` intended for the subsequent file entry.
         if typeflag == b'x' {
-            let meta = read_bounded_tar_entry(&mut decoder, entry_size, MAX_TAR_META_BYTES)?;
-            skip_tar_padding(&mut decoder, entry_size)?;
+            let meta = read_bounded_tar_entry(&mut decoder, raw_size, MAX_TAR_META_BYTES)?;
+            skip_tar_padding(&mut decoder, raw_size)?;
             let (pax_path, pax_size) = parse_pax_records(&meta)?;
             if pax_path.is_some() {
                 pending_pax_path = pax_path;
@@ -927,15 +1052,20 @@ pub fn extract_binary_from_tar_gz(
         }
 
         if typeflag == b'g' {
-            // Global PAX header — skip safely.
-            skip_tar_bytes(&mut decoder, entry_size)?;
-            skip_tar_padding(&mut decoder, entry_size)?;
+            // Global PAX header — skip safely without consuming per-file PAX overrides.
+            if raw_size > decoder.remaining() {
+                return Err(format!(
+                    "global PAX header size ({raw_size}) exceeds remaining archive budget"
+                ));
+            }
+            skip_tar_bytes(&mut decoder, raw_size)?;
+            skip_tar_padding(&mut decoder, raw_size)?;
             continue;
         }
 
         if typeflag == b'L' {
-            let meta = read_bounded_tar_entry(&mut decoder, entry_size, MAX_TAR_META_BYTES)?;
-            skip_tar_padding(&mut decoder, entry_size)?;
+            let meta = read_bounded_tar_entry(&mut decoder, raw_size, MAX_TAR_META_BYTES)?;
+            skip_tar_padding(&mut decoder, raw_size)?;
             let trimmed = meta
                 .split(|&b| b == 0)
                 .next()
@@ -946,6 +1076,7 @@ pub fn extract_binary_from_tar_gz(
             continue;
         }
 
+        let entry_size = pending_pax_size.take().unwrap_or(raw_size);
         let raw_path = if let Some(p) = pending_pax_path.take() {
             let _ = pending_gnu_longname.take();
             p
@@ -977,6 +1108,11 @@ pub fn extract_binary_from_tar_gz(
                     "binary entry '{clean_path}' exceeds maximum allowed size ({entry_size} > {MAX_BINARY_BYTES} bytes)"
                 ));
             }
+            if entry_size > decoder.remaining() {
+                return Err(format!(
+                    "binary entry '{clean_path}' exceeds remaining archive decompressed budget ({max_decompressed_bytes} bytes)"
+                ));
+            }
 
             let mut limited = (&mut decoder).take(entry_size);
             let copied = std::io::copy(&mut limited, dest)
@@ -991,6 +1127,11 @@ pub fn extract_binary_from_tar_gz(
             skip_tar_padding(&mut decoder, entry_size)?;
             extracted_bytes = Some(copied);
         } else {
+            if entry_size > decoder.remaining() {
+                return Err(format!(
+                    "archive entry '{clean_path}' ({entry_size} bytes) exceeds maximum decompressed budget ({max_decompressed_bytes} bytes)"
+                ));
+            }
             skip_tar_bytes(&mut decoder, entry_size)?;
             skip_tar_padding(&mut decoder, entry_size)?;
         }
@@ -1191,10 +1332,28 @@ fn skip_tar_padding<R: Read>(reader: &mut R, size: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// Verifies that `--version` output strictly matches `expected` (rejecting substring matches like
+/// `Stoke 10.3.0` or `Stoke 0.3.0-rc.1` when expecting `0.3.0`).
+fn version_banner_matches(stdout: &str, expected: &Version) -> bool {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+        return false;
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    match parts.as_slice() {
+        [ver_token] => parse_semver_version(ver_token).is_ok_and(|v| v == *expected),
+        [prefix, ver_token] if prefix.eq_ignore_ascii_case("stoke") => {
+            parse_semver_version(ver_token).is_ok_and(|v| v == *expected)
+        }
+        _ => false,
+    }
+}
+
 async fn smoke_test_staged_binary(staged_path: &Path, expected_version: &Version) -> Result<(), String> {
     let output = tokio::time::timeout(
         SMOKE_CHECK_TIMEOUT,
         Command::new(staged_path)
+            .env_clear()
             .arg("--version")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1220,11 +1379,9 @@ async fn smoke_test_staged_binary(staged_path: &Path, expected_version: &Version
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    let expected_ver_str = expected_version.to_string();
-    let expected_banner = format!("Stoke {expected_ver_str}");
-    if stdout != expected_banner && !stdout.contains(&expected_ver_str) {
+    if !version_banner_matches(&stdout, expected_version) {
         return Err(format!(
-            "staged binary `--version` output '{stdout}' did not match expected version '{expected_ver_str}'"
+            "staged binary `--version` output '{stdout}' did not match expected version '{expected_version}'"
         ));
     }
 
@@ -1304,25 +1461,174 @@ mod tests {
     }
 
     #[test]
-    fn validate_urls_enforce_https_outside_loopback() {
-        assert!(validate_api_base_url("https://api.github.com").is_ok());
-        assert!(validate_api_base_url("http://127.0.0.1:9999").is_ok());
+    fn validate_urls_enforce_https_and_trusted_hosts() {
+        let gh_api = validate_api_base_url("https://api.github.com").expect("gh api");
+        let loopback_api = validate_api_base_url("http://127.0.0.1:9999").expect("loopback api");
+        let mirror_api =
+            validate_api_base_url("https://releases.corp.example").expect("mirror api");
         assert!(validate_api_base_url("http://localhost:9999").is_ok());
         assert!(validate_api_base_url("http://evil.example.com").is_err());
 
+        // Trusted GitHub release download hosts succeed over HTTPS.
         assert!(
-            validate_release_download_url("https://github.com/reachweb/stoke/a.tar.gz", false)
+            validate_release_download_url(
+                "https://github.com/reachweb/stoke/releases/download/v0.4.0/a.tar.gz",
+                &gh_api,
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_release_download_url(
+                "https://objects.githubusercontent.com/github-production-release-asset/a.tar.gz",
+                &gh_api,
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_release_download_url(
+                "https://release-assets.githubusercontent.com/a.tar.gz",
+                &gh_api,
+                false
+            )
+            .is_ok()
+        );
+
+        // Untrusted HTTPS hosts, spoofed suffixes, private IPs, userinfo, and plaintext HTTP fail closed.
+        for bad in [
+            "https://evil.example.com/a.tar.gz",
+            "https://169.254.169.254/latest/meta-data",
+            "https://notgithub.com/a.tar.gz",
+            "https://evilgithubusercontent.com/a.tar.gz",
+            "https://user:pass@github.com/a.tar.gz",
+            "http://github.com/a.tar.gz",
+            "http://127.0.0.1:9999/a.tar.gz",
+        ] {
+            assert!(
+                validate_release_download_url(bad, &gh_api, false).is_err(),
+                "expected untrusted URL to be rejected: {bad}"
+            );
+        }
+
+        // Custom HTTPS mirror allows its own host and GitHub hosts, but blocks third-party hosts.
+        assert!(
+            validate_release_download_url(
+                "https://releases.corp.example/stoke/a.tar.gz",
+                &mirror_api,
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_release_download_url("https://evil.example.com/a.tar.gz", &mirror_api, false)
+                .is_err()
+        );
+
+        // Loopback test server permits loopback HTTP, while still rejecting non-loopback hosts.
+        assert!(
+            validate_release_download_url("http://127.0.0.1:9999/a.tar.gz", &loopback_api, true)
                 .is_ok()
         );
         assert!(
-            validate_release_download_url("http://127.0.0.1:9999/a.tar.gz", false).is_err()
+            validate_release_download_url("http://evil.example.com/a.tar.gz", &loopback_api, true)
+                .is_err()
         );
         assert!(
-            validate_release_download_url("http://127.0.0.1:9999/a.tar.gz", true).is_ok()
+            validate_release_download_url("https://evil.example.com/a.tar.gz", &loopback_api, true)
+                .is_err()
         );
-        assert!(
-            validate_release_download_url("http://evil.example.com/a.tar.gz", true).is_err()
-        );
+    }
+
+    #[test]
+    fn version_banner_matches_rejects_substrings_and_prerelease_mismatches() {
+        let expected = Version::parse("0.3.0").unwrap();
+        assert!(version_banner_matches("Stoke 0.3.0", &expected));
+        assert!(version_banner_matches("stoke v0.3.0\n", &expected));
+        assert!(version_banner_matches("0.3.0", &expected));
+
+        assert!(!version_banner_matches("Stoke 10.3.0", &expected));
+        assert!(!version_banner_matches("Stoke 0.3.0-rc.1", &expected));
+        assert!(!version_banner_matches("error: 0.3.0", &expected));
+        assert!(!version_banner_matches("Stoke 0.3.0\nextra", &expected));
+        assert!(!version_banner_matches("", &expected));
+    }
+
+    #[test]
+    fn extract_binary_handles_pax_size_before_gnu_longname_and_blocks_decompression_bombs() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let payload = b"#!/bin/sh\necho Stoke 0.4.0\n";
+        let pax_rec = format!("{} size={}\n", 0, payload.len());
+        let pax_len = pax_rec.len() - 1
+            + format!("{}", pax_rec.len() - 1 + format!("{}", pax_rec.len()).len()).len();
+        let pax_body = format!("{pax_len} size={}\n", payload.len());
+        assert_eq!(pax_body.len(), pax_len);
+
+        let long_name = b"stoke-v0.4.0-aarch64-apple-darwin/stoke\0";
+        // Build archive: PAX (`x`) sets `size`, followed by GNU LongName (`L`) setting path,
+        // followed by regular file header with octal size 0 (must use PAX size!).
+        let mut tar_bytes = Vec::new();
+        let push_entry = |buf: &mut Vec<u8>, name: &str, typeflag: u8, size_field: usize, data: &[u8]| {
+            let mut header = [0u8; 512];
+            header[..name.len()].copy_from_slice(name.as_bytes());
+            header[100..108].copy_from_slice(b"0000755\0");
+            header[108..116].copy_from_slice(b"0000000\0");
+            header[116..124].copy_from_slice(b"0000000\0");
+            let size_oct = format!("{size_field:011o}\0");
+            header[124..136].copy_from_slice(size_oct.as_bytes());
+            header[136..148].copy_from_slice(b"00000000000\0");
+            header[148..156].copy_from_slice(b"        ");
+            header[156] = typeflag;
+            header[257..263].copy_from_slice(b"ustar\0");
+            header[263..265].copy_from_slice(b"00");
+            let checksum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+            header[148..156].copy_from_slice(format!("{checksum:06o}\0 ").as_bytes());
+            buf.extend_from_slice(&header);
+            buf.extend_from_slice(data);
+            let rem = data.len() % 512;
+            if rem != 0 {
+                buf.resize(buf.len() + (512 - rem), 0);
+            }
+        };
+        push_entry(&mut tar_bytes, "PaxHeader/stoke", b'x', pax_body.len(), pax_body.as_bytes());
+        push_entry(&mut tar_bytes, "././@LongLink", b'L', long_name.len(), long_name);
+        push_entry(&mut tar_bytes, "truncated", b'0', 0, payload);
+        tar_bytes.resize(tar_bytes.len() + 1024, 0);
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&tar_bytes).unwrap();
+        let pax_tar_gz = encoder.finish().unwrap();
+
+        let pax_path = dir.path().join("pax.tar.gz");
+        fs::write(&pax_path, pax_tar_gz).unwrap();
+        let out_path = dir.path().join("pax_out");
+        let mut out_file = File::create(&out_path).unwrap();
+        let extracted = extract_binary_from_tar_gz(
+            &pax_path,
+            "stoke-v0.4.0-aarch64-apple-darwin",
+            &mut out_file,
+        )
+        .expect("PAX size + GNU LongName extraction must succeed");
+        assert_eq!(extracted, payload.len() as u64);
+        assert_eq!(fs::read(&out_path).unwrap(), payload);
+
+        // Decompression bomb in a skipped non-target entry must fail closed against the budget.
+        let big_zeros = vec![0u8; 128 * 1024];
+        let bomb_tar = build_test_tar_gz(&[
+            ("stoke-v0.4.0-aarch64-apple-darwin/README.md", b'0', &big_zeros),
+            ("stoke-v0.4.0-aarch64-apple-darwin/stoke", b'0', payload),
+        ]);
+        let bomb_path = dir.path().join("bomb.tar.gz");
+        fs::write(&bomb_path, bomb_tar).unwrap();
+        let mut bomb_sink = File::create(dir.path().join("bomb_out")).unwrap();
+        let err = extract_binary_from_tar_gz_with_budget(
+            &bomb_path,
+            "stoke-v0.4.0-aarch64-apple-darwin",
+            &mut bomb_sink,
+            64 * 1024,
+        )
+        .expect_err("oversized skipped entry must exceed decompressed budget");
+        assert!(err.contains("budget") || err.contains("decompressed"), "err: {err}");
     }
 
     #[test]
