@@ -457,15 +457,25 @@ export default function GitIndexPage() {
         }
     };
 
+    const isActiveBinary = Boolean(activeDiff?.isBinary ?? activeFile?.isBinary);
+
     const renderDiffBody = (diff: FileDiffDto) => {
         if (diff.isBinary) {
+            const binaryHeading =
+                diff.status === 'added'
+                    ? 'Binary file added'
+                    : diff.status === 'deleted'
+                      ? 'Binary file deleted'
+                      : diff.status === 'renamed'
+                        ? 'Binary file renamed'
+                        : 'Binary file modified';
             return (
                 <div
                     className="flex flex-col items-center justify-center gap-2 px-6 py-12 text-center"
                     data-testid="git-diff-binary"
                 >
                     <FileCode2 className="h-6 w-6 text-ink-muted" strokeWidth={1.5} />
-                    <p className="text-[13px] font-medium text-ink">Binary file modified</p>
+                    <p className="text-[13px] font-medium text-ink">{binaryHeading}</p>
                     <p className="max-w-sm text-[12px] text-ink-muted">
                         Text diff preview is disabled for binary files. The file can still be staged
                         and committed normally.
@@ -806,7 +816,8 @@ export default function GitIndexPage() {
                                     Nothing to commit
                                 </h2>
                                 <p className="text-[13px] text-ink-secondary">
-                                    All tracked content, blueprints, templates, and config files on{' '}
+                                    All tracked content, media, blueprints, templates, and config
+                                    files on{' '}
                                     <code className="font-mono text-[12px] text-ink">
                                         {summary.branch}
                                     </code>{' '}
@@ -1034,57 +1045,68 @@ export default function GitIndexPage() {
                                     </div>
 
                                     <div className="flex items-center gap-3">
-                                        {(activeDiff || activeFile) && (
-                                            <div className="flex items-center gap-1.5 font-mono text-[12px] font-medium tabular-nums">
-                                                <span className="text-published">
-                                                    +
-                                                    {activeDiff?.additions ??
-                                                        activeFile?.additions ??
-                                                        0}
-                                                </span>
-                                                <span className="text-danger">
-                                                    -
-                                                    {activeDiff?.deletions ??
-                                                        activeFile?.deletions ??
-                                                        0}
-                                                </span>
-                                            </div>
-                                        )}
+                                        {isActiveBinary ? (
+                                            <span
+                                                data-testid="git-diff-binary-badge"
+                                                className="rounded-xs border border-border bg-subtle px-1.5 py-0.5 font-mono text-[11px] font-medium text-ink-muted"
+                                            >
+                                                Binary
+                                            </span>
+                                        ) : (
+                                            <>
+                                                {(activeDiff || activeFile) && (
+                                                    <div className="flex items-center gap-1.5 font-mono text-[12px] font-medium tabular-nums">
+                                                        <span className="text-published">
+                                                            +
+                                                            {activeDiff?.additions ??
+                                                                activeFile?.additions ??
+                                                                0}
+                                                        </span>
+                                                        <span className="text-danger">
+                                                            -
+                                                            {activeDiff?.deletions ??
+                                                                activeFile?.deletions ??
+                                                                0}
+                                                        </span>
+                                                    </div>
+                                                )}
 
-                                        <div
-                                            role="group"
-                                            aria-label="Diff view layout"
-                                            className="inline-flex items-center rounded-md border border-border bg-subtle p-0.5 text-[12px]"
-                                        >
-                                            <button
-                                                type="button"
-                                                onClick={() => setDiffMode('unified')}
-                                                aria-pressed={diffMode === 'unified'}
-                                                className={cn(
-                                                    'inline-flex items-center gap-1 rounded-[4px] px-2 py-1 font-medium transition-colors cursor-pointer',
-                                                    diffMode === 'unified'
-                                                        ? 'bg-surface text-ink shadow-xs'
-                                                        : 'text-ink-muted hover:text-ink',
-                                                )}
-                                            >
-                                                <Rows3 className="h-3 w-3" />
-                                                <span>Unified</span>
-                                            </button>
-                                            <button
-                                                type="button"
-                                                onClick={() => setDiffMode('split')}
-                                                aria-pressed={diffMode === 'split'}
-                                                className={cn(
-                                                    'inline-flex items-center gap-1 rounded-[4px] px-2 py-1 font-medium transition-colors cursor-pointer',
-                                                    diffMode === 'split'
-                                                        ? 'bg-surface text-ink shadow-xs'
-                                                        : 'text-ink-muted hover:text-ink',
-                                                )}
-                                            >
-                                                <Columns2 className="h-3 w-3" />
-                                                <span>Split</span>
-                                            </button>
-                                        </div>
+                                                <div
+                                                    role="group"
+                                                    aria-label="Diff view layout"
+                                                    className="inline-flex items-center rounded-md border border-border bg-subtle p-0.5 text-[12px]"
+                                                >
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setDiffMode('unified')}
+                                                        aria-pressed={diffMode === 'unified'}
+                                                        className={cn(
+                                                            'inline-flex items-center gap-1 rounded-[4px] px-2 py-1 font-medium transition-colors cursor-pointer',
+                                                            diffMode === 'unified'
+                                                                ? 'bg-surface text-ink shadow-xs'
+                                                                : 'text-ink-muted hover:text-ink',
+                                                        )}
+                                                    >
+                                                        <Rows3 className="h-3 w-3" />
+                                                        <span>Unified</span>
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setDiffMode('split')}
+                                                        aria-pressed={diffMode === 'split'}
+                                                        className={cn(
+                                                            'inline-flex items-center gap-1 rounded-[4px] px-2 py-1 font-medium transition-colors cursor-pointer',
+                                                            diffMode === 'split'
+                                                                ? 'bg-surface text-ink shadow-xs'
+                                                                : 'text-ink-muted hover:text-ink',
+                                                        )}
+                                                    >
+                                                        <Columns2 className="h-3 w-3" />
+                                                        <span>Split</span>
+                                                    </button>
+                                                </div>
+                                            </>
+                                        )}
                                     </div>
                                 </div>
 
