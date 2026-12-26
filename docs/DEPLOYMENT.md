@@ -32,6 +32,7 @@ Never commit `.env` or bake secrets into container images. Outside `APP_ENV=loca
 | `STOKE_PRUNE_AUTOSAVES_DAYS`, `STOKE_PRUNE_WEBHOOK_DELIVERIES_DAYS`, `STOKE_PRUNE_AUDIT_LOGS_DAYS`, `STOKE_PRUNE_AI_CONVERSATIONS_DAYS` | Optional | Retention windows in days for daily `stoke maintenance:prune` (`30`, `30`, `90`, `30` by default; `0` disables pruning for that table). |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_DEFAULT_REGION`, `AWS_PREFIX`, `AWS_ENDPOINT`, `AWS_URL`, `AWS_USE_PATH_STYLE_ENDPOINT`, `AWS_CONNECT_TIMEOUT_MS`, `AWS_TIMEOUT_MS` | When `storage.disks.*.driver: s3` | S3/R2/MinIO credentials, prefix, path-style, and timeout fallbacks mapped into `S3Disk` alongside `config/stoke.yaml` (`STOKE_S3_CONNECT_TIMEOUT_MS` and `STOKE_S3_TIMEOUT_MS` also supported). |
 | `STOKE_CACHE_ENABLED` / `STOKE_CACHE_TTL_SECONDS` | Optional | In-memory tag-invalidated static HTML cache (`true`, default TTL `3600` seconds). |
+| `STOKE_GIT_ENABLED`, `STOKE_GIT_AUTO_COMMIT`, `STOKE_GIT_TRACK_MEDIA`, `STOKE_GIT_BRANCH` | Optional | Override `git.*` settings from `config/stoke.yaml`. `git.track_media` defaults to `true` (tracks the configured local media folder and `.meta/*.yaml` sidecars in CP Git status, diffs, commits, and auto-commits; set `false` to exclude media files from Git). Has no effect for non-local disks such as S3. |
 | `STOKE_MCP_ENABLED` | Optional | Enable or disable the embedded MCP server (`true` / `false`). |
 | `STOKE_MCP_HTTP_PATH` | Optional | Streamable HTTP mount path (default `/mcp`). |
 | `STOKE_MCP_ALLOWED_ORIGINS` | When remote `/mcp` is used | Comma-separated explicit `Origin` allowlist (`https://cms.example.com,https://studio.example.com`). Never use `*`. |
@@ -273,7 +274,9 @@ server {
 
 ### SQLite WAL backups
 
-Git tracks your flat-file content (`content/`, `blueprints/`, `fieldsets/`, `blocks/`, `templates/`, `config/`, and asset `.meta/*.yaml` sidecars). For the operational SQLite database (`users`, `roles`, `mcp_tokens`, `audit_logs`, `editorial_reviews`, `revisions`), use SQLite's online `.backup` command instead of `cp` so WAL frames are captured consistently:
+Git tracks your flat-file content (`content/`, `blueprints/`, `fieldsets/`, `blocks/`, `templates/`, `config/`) and, when using a local media disk with `git.track_media: true` (the default), your configured local media folder (such as `storage/app/public/assets/`) together with its `.meta/*.yaml` sidecars. Other files under `storage/` (the SQLite database, caches, logs, and private storage) always remain excluded from Git; non-local disks such as S3 are untouched by Git. To stop tracking local media in Git, set `git.track_media: false` in `config/stoke.yaml` (or `STOKE_GIT_TRACK_MEDIA=false`).
+
+For the operational SQLite database (`users`, `roles`, `mcp_tokens`, `audit_logs`, `editorial_reviews`, `revisions`), use SQLite's online `.backup` command instead of `cp` so WAL frames are captured consistently:
 
 ```bash
 sqlite3 /srv/stoke/storage/stoke.sqlite ".backup '/var/backups/stoke/stoke-$(date -u +%Y%m%dT%H%M%SZ).sqlite'"

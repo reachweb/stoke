@@ -8,6 +8,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- **Git Media Tracking Toggle (`git.track_media`):** Added `git.track_media` in `config/stoke.yaml` (and `STOKE_GIT_TRACK_MEDIA` environment override, defaulting to `true`) to control whether the configured local media folder and its `.meta/*.yaml` sidecars are included in Control Panel Git status, diffs, commits, and auto-commits.
+
+### Changed
+
+- **Automatic Media Commits on Existing `git.auto_commit` Sites:** Existing sites with `git.enabled: true` and `git.auto_commit: true` using a local media disk will now automatically commit uploaded, replaced, metadata-updated, moved/renamed, and deleted media files together with their `.meta/*.yaml` sidecars. Set `git.track_media: false` (or `STOKE_GIT_TRACK_MEDIA=false`) if you prefer to keep media assets out of Git. Non-local storage disks (such as S3) and unsafe or out-of-repo media roots are unaffected.
+
+### Fixed
+
+- **Public Media Library Delivery (`stoke serve`):** `public::resolve` now serves raw media library files directly from the active media disk under the default disk's configured local `url` prefix (or `/assets` by default), behind `public/` static files and ahead of CMS page fallback routing. Responses share `serve_file`'s MIME detection, `X-Content-Type-Options: nosniff`, SVG/non-raster sandbox CSP, and `attachment` disposition for non-images, while adding strong BLAKE3 `ETag` / `304 Not Modified`, `HEAD`, percent-decoded paths, sidecar `.meta` blocking, `SafePath` traversal/symlink protection, and non-immutable `public` caching (keeping Control Panel `/cp/assets/file/*` responses `private`).
+- **Control Panel Git Media Commits:** `GitService` and `/cp/git` now allow the configured local media folder (including `.meta/*.yaml` sidecars) in Git status, diffs, and commits while keeping `storage/stoke.sqlite`, caches, logs, private storage, sensitive extensions, symlinks, and traversal paths strictly blocked. Control Panel and AI media mutations now trigger best-effort `git.auto_commit` alongside each asset's sidecar without ever failing the media operation on Git errors.
+
 ---
 
 ## [0.3.0] — 2026-12-25

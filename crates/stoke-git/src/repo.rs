@@ -2,6 +2,7 @@
 //! commit execution (`T5.6`, `R5.1 §3`).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fmt;
 use std::fs::{self, File};
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
@@ -15,7 +16,7 @@ use gix::diff::blob::{Algorithm, InternedInput, diff_with_slider_heuristics};
 use gix::revision::walk::{CommitTimeOrder, Sorting};
 use gix::status::{Item as StatusItem, UntrackedFiles};
 use serde::{Deserialize, Serialize};
-use stoke_core::config::GitConfig;
+use stoke_core::config::{GitConfig, StokeConfig};
 use stoke_core::fs::SafePath;
 use thiserror::Error;
 use tokio::process::Command;
@@ -356,11 +357,20 @@ pub struct CommitResult {
 // Path Validation (Strict Allowlist + Hard Blocklist + Symlink Rejection)
 // =============================================================================
 
-/// Returns the display category (`content`, `blueprints`, `fieldsets`, `blocks`, `templates`,
-/// `config`) for an allowlisted relative POSIX path.
+/// Returns the display category (`media`, `content`, `blueprints`, `fieldsets`, `blocks`,
+/// `templates`, `config`) for an allowlisted relative POSIX path.
 #[must_use]
 pub fn category_for_path(rel_path: &str) -> &'static str {
-    if rel_path.starts_with("content/") {
+    category_for_path_with_media(rel_path, None)
+}
+
+/// Returns the display category for an allowlisted relative POSIX path, classifying files under
+/// an active configured `media_prefix` as `"media"`.
+#[must_use]
+pub fn category_for_path_with_media(rel_path: &str, media_prefix: Option<&str>) -> &'static str {
+    if media_prefix.is_some_and(|prefix| !prefix.is_empty() && rel_path.starts_with(prefix)) {
+        "media"
+    } else if rel_path.starts_with("content/") {
         "content"
     } else if rel_path.starts_with("blueprints/") {
         "blueprints"
@@ -377,16 +387,195 @@ pub fn category_for_path(rel_path: &str) -> &'static str {
     }
 }
 
+/// Directories that a configured local media folder may never equal, reside inside, or contain
+/// as an ancestor (prevents exposing Git internals, SQLite databases, caches, logs, private
+/// storage, or compiled frontend artifacts).
+const SENSITIVE_MEDIA_OVERLAP_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "public/build",
+    "public/vendor/stoke-cp",
+    "storage/cache",
+    "storage/logs",
+    "storage/framework",
+    "storage/app/private",
+];
+
+fn dir_paths_overlap(a_lower: &str, b_lower: &str) -> bool {
+    a_lower == b_lower
+        || a_lower
+            .strip_prefix(b_lower)
+            .is_some_and(|rest| rest.starts_with('/'))
+        || b_lower
+            .strip_prefix(a_lower)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn normalize_repo_relative_dir(
+    repo_root: &Path,
+    canonical_repo: &Path,
+    raw: &str,
+) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+
+    let rel_candidate = if Path::new(trimmed).is_absolute() {
+        let mut clean_abs = PathBuf::new();
+        for comp in Path::new(trimmed).components() {
+            match comp {
+                Component::RootDir | Component::Normal(_) => clean_abs.push(comp.as_os_str()),
+                Component::CurDir => {}
+                Component::ParentDir | Component::Prefix(_) => return None,
+            }
+        }
+        let stripped = clean_abs
+            .strip_prefix(canonical_repo)
+            .or_else(|_| clean_abs.strip_prefix(repo_root))
+            .ok()?;
+        stripped.to_string_lossy().replace('\\', "/")
+    } else {
+        trimmed.to_owned()
+    };
+
+    let mut segments: Vec<&str> = Vec::new();
+    for comp in Path::new(&rel_candidate).components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_str()?;
+                if s.is_empty()
+                    || s.contains(':')
+                    || s.contains('*')
+                    || s.contains('?')
+                    || s.contains('[')
+                    || s.contains(']')
+                {
+                    return None;
+                }
+                segments.push(s);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+
+    if segments.is_empty() || segments[0].starts_with('-') {
+        return None;
+    }
+
+    Some(segments.join("/"))
+}
+
+/// Resolves a safe, repo-relative POSIX media directory prefix (with trailing `/`, e.g.
+/// `"storage/app/public/assets/"`) from `config`, or returns `None` when:
+///
+/// - `config.git.track_media` is `false`,
+/// - the active default disk is non-local (e.g. `driver: s3`),
+/// - the configured local media folder is outside `repo_root`, contains traversal, wildcards,
+///   or symlinks, or is set so broadly that it would expose the database, cache, logs, private
+///   storage, or other blocked directories.
+#[must_use]
+pub fn resolve_allowed_media_prefix(repo_root: &Path, config: &StokeConfig) -> Option<String> {
+    if !config.git.track_media {
+        return None;
+    }
+
+    let raw_root = config.storage.active_local_asset_root()?;
+    let canonical_repo = fs::canonicalize(repo_root).ok()?;
+    if !canonical_repo.is_dir() {
+        return None;
+    }
+
+    let normalized = normalize_repo_relative_dir(repo_root, &canonical_repo, raw_root)?;
+    let lower = normalized.to_ascii_lowercase();
+
+    for seg in normalized.split('/') {
+        if seg.starts_with('.') {
+            return None;
+        }
+    }
+
+    if BLOCKED_EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) {
+        return None;
+    }
+
+    // Never allow `storage/` as a whole (exposes `storage/stoke.sqlite`, caches, and logs) or any
+    // folder equal to, inside, or broader than sensitive operational directories.
+    if lower == "storage"
+        || SENSITIVE_MEDIA_OVERLAP_DIRS
+            .iter()
+            .any(|sensitive| dir_paths_overlap(&lower, sensitive))
+    {
+        return None;
+    }
+
+    // Reject overlap with the configured image or HTML cache directories as well.
+    for cache_dir in [
+        config.storage.image_cache_dir.as_str(),
+        config.storage.html_cache_dir.as_str(),
+    ] {
+        if let Some(norm_cache) =
+            normalize_repo_relative_dir(repo_root, &canonical_repo, cache_dir)
+            && dir_paths_overlap(&lower, &norm_cache.to_ascii_lowercase())
+        {
+            return None;
+        }
+    }
+
+    // Reject symlinks or regular files anywhere along the media directory component chain.
+    let mut current = canonical_repo.clone();
+    for segment in normalized.split('/') {
+        current.push(segment);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return None;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(_) => return None,
+        }
+    }
+
+    // Defense-in-depth through SafePath containment, returning the canonical on-disk casing
+    // (`safe_rel`) so case-insensitive filesystems match paths reported by `gix` and `git`.
+    let safe = SafePath::resolve(&canonical_repo, &normalized).ok()?;
+    let safe_rel = safe.relative().to_string_lossy().replace('\\', "/");
+    if safe_rel.to_lowercase() != lower {
+        return None;
+    }
+
+    Some(format!("{safe_rel}/"))
+}
+
 /// Checks purely lexical allowlist/blocklist rules for a repository-relative POSIX path.
 ///
 /// Used when filtering `gix` status/log entries before exposing them in the Control Panel.
 #[must_use]
 pub fn is_allowlisted_display_path(raw_path: &str) -> bool {
-    normalize_and_check_lexical(raw_path).is_ok()
+    normalize_and_check_lexical_with_media(raw_path, None).is_ok()
 }
 
-/// Lexically validates a relative path against all Stoke Git allowlist and blocklist rules.
-fn normalize_and_check_lexical(raw_path: &str) -> Result<String, GitError> {
+/// Checks purely lexical allowlist/blocklist rules for a repository-relative POSIX path,
+/// optionally permitting files under a validated `media_prefix` (e.g. `"storage/app/public/assets/"`).
+#[must_use]
+pub fn is_allowlisted_display_path_with_media(raw_path: &str, media_prefix: Option<&str>) -> bool {
+    normalize_and_check_lexical_with_media(raw_path, media_prefix).is_ok()
+}
+
+/// Lexically validates a relative path against all Stoke Git allowlist and blocklist rules,
+/// optionally allowing files under a pre-validated local `media_prefix` while preserving every
+/// sensitive-file, `.env*`, `.git`, and non-media `storage/` block.
+fn normalize_and_check_lexical_with_media(
+    raw_path: &str,
+    media_prefix: Option<&str>,
+) -> Result<String, GitError> {
     if raw_path.is_empty() {
         return Err(GitError::DisallowedPath {
             path: raw_path.to_owned(),
@@ -480,9 +669,16 @@ fn normalize_and_check_lexical(raw_path: &str) -> Result<String, GitError> {
 
     let normalized = segments.join("/");
     let lower = normalized.to_ascii_lowercase();
+    let in_allowed_media = media_prefix
+        .filter(|prefix| !prefix.is_empty() && prefix.ends_with('/'))
+        .is_some_and(|prefix| normalized.starts_with(prefix));
 
     // 1. Hard blocklist: forbidden directories, `.git`, `.env*`, and sensitive extensions.
+    //    `storage/` remains blocked for every path outside the validated local media folder.
     for blocked_prefix in BLOCKED_PREFIXES {
+        if *blocked_prefix == "storage/" && in_allowed_media {
+            continue;
+        }
         if lower == blocked_prefix.trim_end_matches('/') || lower.starts_with(blocked_prefix) {
             return Err(GitError::DisallowedPath {
                 path: raw_path.to_owned(),
@@ -516,10 +712,12 @@ fn normalize_and_check_lexical(raw_path: &str) -> Result<String, GitError> {
         }
     }
 
-    // 2. Explicit allowlist: only flat-file CMS directories may be staged/diffed.
-    if !ALLOWED_PREFIXES
-        .iter()
-        .any(|prefix| normalized.starts_with(prefix))
+    // 2. Explicit allowlist: only flat-file CMS directories (and the validated local media folder)
+    //    may be staged/diffed.
+    if !in_allowed_media
+        && !ALLOWED_PREFIXES
+            .iter()
+            .any(|prefix| normalized.starts_with(prefix))
     {
         return Err(GitError::DisallowedPath {
             path: raw_path.to_owned(),
@@ -539,7 +737,18 @@ fn normalize_and_check_lexical(raw_path: &str) -> Result<String, GitError> {
 /// Works for existing files, untracked new files, and deleted tracked files whose parent
 /// directory may or may not still exist on disk.
 pub fn validate_allowlisted_path(repo_root: &Path, raw_path: &str) -> Result<String, GitError> {
-    let normalized = normalize_and_check_lexical(raw_path)?;
+    validate_allowlisted_path_with_media(repo_root, raw_path, None)
+}
+
+/// Strictly validates `raw_path` against the Stoke Git allowlist (including an optional
+/// pre-validated local `media_prefix`), blocklist, `SafePath` sandbox, and per-component symlink
+/// rejection.
+pub fn validate_allowlisted_path_with_media(
+    repo_root: &Path,
+    raw_path: &str,
+    media_prefix: Option<&str>,
+) -> Result<String, GitError> {
+    let normalized = normalize_and_check_lexical_with_media(raw_path, media_prefix)?;
 
     let canonical_root = fs::canonicalize(repo_root)?;
     if !canonical_root.is_dir() {
@@ -683,19 +892,60 @@ fn sanitize_template_token(raw: &str) -> String {
 ///   `tokio::sync::Mutex`, invoking non-interactive `git` CLI (`GIT_TERMINAL_PROMPT=0`,
 ///   `-c core.hooksPath=/dev/null`, `-c commit.gpgsign=false`, `--only -- <paths>`) with
 ///   strict allowlist/blocklist validation and bounded `.git/index.lock` retries.
-#[derive(Debug, Clone)]
+type MediaPrefixResolver = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+#[derive(Clone)]
 pub struct GitService {
     root: Arc<PathBuf>,
     write_lock: Arc<Mutex<()>>,
+    media_prefix_resolver: Option<MediaPrefixResolver>,
+}
+
+impl fmt::Debug for GitService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GitService")
+            .field("root", &self.root)
+            .field("has_media_resolver", &self.media_prefix_resolver.is_some())
+            .finish()
+    }
 }
 
 impl GitService {
-    /// Creates a [`GitService`] anchored at `root`.
+    /// Creates a [`GitService`] anchored at `root` with the default flat-file allowlist only.
     #[must_use]
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: Arc::new(root.into()),
             write_lock: Arc::new(Mutex::new(())),
+            media_prefix_resolver: None,
+        }
+    }
+
+    /// Creates a [`GitService`] anchored at `root` configured from a [`StokeConfig`] snapshot
+    /// (allowing the validated local media folder when `git.track_media` is enabled).
+    #[must_use]
+    pub fn with_config(root: impl Into<PathBuf>, config: &StokeConfig) -> Self {
+        let root_path: PathBuf = root.into();
+        let config_owned = config.clone();
+        let root_for_closure = root_path.clone();
+        Self::with_media_prefix_resolver(
+            root_path,
+            Arc::new(move || resolve_allowed_media_prefix(&root_for_closure, &config_owned)),
+        )
+    }
+
+    /// Creates a [`GitService`] anchored at `root` with a dynamic media-prefix resolver
+    /// (used by the host app so live `config/stoke.yaml` reloads of `git.track_media` take
+    /// effect immediately).
+    #[must_use]
+    pub fn with_media_prefix_resolver(
+        root: impl Into<PathBuf>,
+        resolver: MediaPrefixResolver,
+    ) -> Self {
+        Self {
+            root: Arc::new(root.into()),
+            write_lock: Arc::new(Mutex::new(())),
+            media_prefix_resolver: Some(resolver),
         }
     }
 
@@ -703,6 +953,40 @@ impl GitService {
     #[must_use]
     pub fn root(&self) -> &Path {
         self.root.as_path()
+    }
+
+    /// Returns the currently active, safety-validated repo-relative media prefix (trailing `/`)
+    /// if local media tracking is enabled and safe for this repository.
+    #[must_use]
+    pub fn allowed_media_prefix(&self) -> Option<String> {
+        self.media_prefix_resolver
+            .as_ref()
+            .and_then(|resolver| resolver())
+    }
+
+    /// Async variant of [`Self::allowed_media_prefix`] offloading filesystem metadata checks to
+    /// `tokio::task::spawn_blocking`.
+    pub async fn allowed_media_prefix_async(&self) -> Option<String> {
+        let resolver = self.media_prefix_resolver.clone()?;
+        tokio::task::spawn_blocking(move || resolver())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Lexically checks whether `raw_path` falls inside the allowlist (including any active
+    /// local media folder) without violating any blocklist rule.
+    #[must_use]
+    pub fn is_allowlisted_path(&self, raw_path: &str) -> bool {
+        let media_prefix = self.allowed_media_prefix();
+        is_allowlisted_display_path_with_media(raw_path, media_prefix.as_deref())
+    }
+
+    /// Validates `raw_path` against this service's allowlist (including any active local media
+    /// folder), blocklist, `SafePath` sandbox, and symlink rules.
+    pub fn validate_path(&self, raw_path: &str) -> Result<String, GitError> {
+        let media_prefix = self.allowed_media_prefix();
+        validate_allowlisted_path_with_media(&self.root, raw_path, media_prefix.as_deref())
     }
 
     /// Returns `true` if `self.root` is itself the working tree root of a Git repository
@@ -718,31 +1002,41 @@ impl GitService {
     pub async fn summary(&self, default_branch: &str) -> GitSummary {
         let root = Arc::clone(&self.root);
         let fallback_branch = default_branch.to_owned();
-        tokio::task::spawn_blocking(move || read_summary_sync(&root, &fallback_branch))
-            .await
-            .unwrap_or_else(|_| GitSummary::not_a_repo(default_branch))
+        let resolver = self.media_prefix_resolver.clone();
+        tokio::task::spawn_blocking(move || {
+            let media_prefix = resolver.as_ref().and_then(|f| f());
+            read_summary_sync(&root, &fallback_branch, media_prefix.as_deref())
+        })
+        .await
+        .unwrap_or_else(|_| GitSummary::not_a_repo(default_branch))
     }
 
     /// Synchronous summary helper for unit tests and CLI tools.
     #[must_use]
     pub fn summary_sync(&self, default_branch: &str) -> GitSummary {
-        read_summary_sync(&self.root, default_branch)
+        let media_prefix = self.allowed_media_prefix();
+        read_summary_sync(&self.root, default_branch, media_prefix.as_deref())
     }
 
     /// Lists all modified, added, and deleted files strictly within Stoke's flat-file allowlist,
     /// deterministically sorted by path.
     pub async fn status(&self) -> Result<Vec<ChangedFile>, GitError> {
         let root = Arc::clone(&self.root);
-        tokio::task::spawn_blocking(move || read_status_sync(&root))
-            .await
-            .map_err(|err| GitError::Gix {
-                message: format!("status task failed: {err}"),
-            })?
+        let resolver = self.media_prefix_resolver.clone();
+        tokio::task::spawn_blocking(move || {
+            let media_prefix = resolver.as_ref().and_then(|f| f());
+            read_status_sync(&root, media_prefix.as_deref())
+        })
+        .await
+        .map_err(|err| GitError::Gix {
+            message: format!("status task failed: {err}"),
+        })?
     }
 
     /// Synchronous working-tree + index status helper.
     pub fn status_sync(&self) -> Result<Vec<ChangedFile>, GitError> {
-        read_status_sync(&self.root)
+        let media_prefix = self.allowed_media_prefix();
+        read_status_sync(&self.root, media_prefix.as_deref())
     }
 
     /// Computes a structured hunk + unified diff between `HEAD` and the working tree for a single
@@ -750,16 +1044,21 @@ impl GitService {
     pub async fn diff_file(&self, rel_path: &str) -> Result<FileDiff, GitError> {
         let root = Arc::clone(&self.root);
         let path = rel_path.to_owned();
-        tokio::task::spawn_blocking(move || read_file_diff_sync(&root, &path))
-            .await
-            .map_err(|err| GitError::Gix {
-                message: format!("diff task failed: {err}"),
-            })?
+        let resolver = self.media_prefix_resolver.clone();
+        tokio::task::spawn_blocking(move || {
+            let media_prefix = resolver.as_ref().and_then(|f| f());
+            read_file_diff_sync(&root, &path, media_prefix.as_deref())
+        })
+        .await
+        .map_err(|err| GitError::Gix {
+            message: format!("diff task failed: {err}"),
+        })?
     }
 
     /// Synchronous file diff helper.
     pub fn diff_file_sync(&self, rel_path: &str) -> Result<FileDiff, GitError> {
-        read_file_diff_sync(&self.root, rel_path)
+        let media_prefix = self.allowed_media_prefix();
+        read_file_diff_sync(&self.root, rel_path, media_prefix.as_deref())
     }
 
     /// Reads recent commit history from `HEAD`, newest-first, capped at `limit` (1..=100).
@@ -805,28 +1104,34 @@ impl GitService {
         let sanitized_message = sanitize_commit_message(message)?;
         let clean_author = author.sanitized();
 
-        // Validate repo & every single path before acquiring lock or spawning git.
-        let canonical_root = {
+        // Validate repo & every single path off the async runtime before acquiring lock or spawning git.
+        let (canonical_root, validated_paths) = {
             let root = Arc::clone(&self.root);
+            let resolver = self.media_prefix_resolver.clone();
+            let raw_paths = paths.to_vec();
             tokio::task::spawn_blocking(move || {
                 let repo = open_repo_exact(&root)?;
                 let workdir = repo.workdir().ok_or_else(|| GitError::NotARepository {
                     root: root.as_ref().clone(),
                 })?;
-                fs::canonicalize(workdir).map_err(GitError::Io)
+                let canonical_root = fs::canonicalize(workdir).map_err(GitError::Io)?;
+                let media_prefix = resolver.as_ref().and_then(|f| f());
+                let mut validated_set = BTreeSet::new();
+                for raw in &raw_paths {
+                    let clean = validate_allowlisted_path_with_media(
+                        &canonical_root,
+                        raw,
+                        media_prefix.as_deref(),
+                    )?;
+                    validated_set.insert(clean);
+                }
+                Ok::<_, GitError>((canonical_root, validated_set.into_iter().collect::<Vec<_>>()))
             })
             .await
             .map_err(|err| GitError::Gix {
                 message: format!("repo check task failed: {err}"),
             })??
         };
-
-        let mut validated_set = BTreeSet::new();
-        for raw in paths {
-            let clean = validate_allowlisted_path(&canonical_root, raw)?;
-            validated_set.insert(clean);
-        }
-        let validated_paths: Vec<String> = validated_set.into_iter().collect();
 
         // Serialize in-process Git writes so concurrent CP/MCP mutations never contend.
         let _guard = self.write_lock.lock().await;
@@ -1093,7 +1398,11 @@ fn compute_upstream_divergence(
     (true, ahead, behind, unpushed)
 }
 
-fn read_summary_sync(root: &Path, default_branch: &str) -> GitSummary {
+fn read_summary_sync(
+    root: &Path,
+    default_branch: &str,
+    media_prefix: Option<&str>,
+) -> GitSummary {
     let Ok(repo) = open_repo_exact(root) else {
         return GitSummary::not_a_repo(default_branch);
     };
@@ -1121,7 +1430,7 @@ fn read_summary_sync(root: &Path, default_branch: &str) -> GitSummary {
         (None, None)
     };
 
-    let changed_count = collect_status_entries(&repo, root, false)
+    let changed_count = collect_status_entries(&repo, root, media_prefix, false)
         .map(|items| items.len())
         .unwrap_or(0);
 
@@ -1186,14 +1495,15 @@ struct RawStatusEntry {
     unstaged_status: Option<FileChangeStatus>,
 }
 
-fn read_status_sync(root: &Path) -> Result<Vec<ChangedFile>, GitError> {
+fn read_status_sync(root: &Path, media_prefix: Option<&str>) -> Result<Vec<ChangedFile>, GitError> {
     let repo = open_repo_exact(root)?;
-    collect_status_entries(&repo, root, true)
+    collect_status_entries(&repo, root, media_prefix, true)
 }
 
 fn collect_status_entries(
     repo: &gix::Repository,
     root: &Path,
+    media_prefix: Option<&str>,
     compute_diff_stats: bool,
 ) -> Result<Vec<ChangedFile>, GitError> {
     let canonical_root = fs::canonicalize(root)?;
@@ -1218,7 +1528,9 @@ fn collect_status_entries(
         })?;
 
         let raw_path = item.location().to_str_lossy().replace('\\', "/");
-        let Ok(clean_path) = validate_allowlisted_path(&canonical_root, &raw_path) else {
+        let Ok(clean_path) =
+            validate_allowlisted_path_with_media(&canonical_root, &raw_path, media_prefix)
+        else {
             continue;
         };
 
@@ -1318,7 +1630,7 @@ fn collect_status_entries(
         }
 
         results.push(ChangedFile {
-            category: category_for_path(&path).to_owned(),
+            category: category_for_path_with_media(&path, media_prefix).to_owned(),
             status: effective_status,
             status_code: effective_status.code().to_owned(),
             path,
@@ -1359,10 +1671,14 @@ fn is_binary_bytes(bytes: &[u8]) -> bool {
     bytes[..sample_len].contains(&0)
 }
 
-fn read_file_diff_sync(root: &Path, raw_path: &str) -> Result<FileDiff, GitError> {
+fn read_file_diff_sync(
+    root: &Path,
+    raw_path: &str,
+    media_prefix: Option<&str>,
+) -> Result<FileDiff, GitError> {
     let repo = open_repo_exact(root)?;
     let canonical_root = fs::canonicalize(root)?;
-    let clean_path = validate_allowlisted_path(&canonical_root, raw_path)?;
+    let clean_path = validate_allowlisted_path_with_media(&canonical_root, raw_path, media_prefix)?;
     let head_tree = repo.head_tree().ok();
 
     let in_head = head_tree
@@ -2459,5 +2775,322 @@ mod tests {
         assert!(commits[0].is_unpushed);
         assert!(commits[1].is_unpushed);
         assert!(!commits[2].is_unpushed);
+    }
+
+    #[tokio::test]
+    async fn media_folder_and_sidecars_appear_in_status_diff_and_commit_while_other_storage_stays_blocked() {
+        let dir = init_fixture_repo();
+        let cfg = StokeConfig::default();
+        assert!(cfg.git.track_media);
+        let svc = GitService::with_config(dir.path(), &cfg);
+        assert_eq!(
+            svc.allowed_media_prefix().as_deref(),
+            Some("storage/app/public/assets/")
+        );
+
+        // Starter-style `.gitignore` ignores sqlite/cache/logs but NOT `storage/app/public/assets/`.
+        write_file(
+            dir.path(),
+            ".gitignore",
+            b"/storage/stoke.sqlite\n/storage/cache/\n/storage/logs/*\n",
+        );
+
+        // Add binary PNG, text SVG, and their `.meta/*.yaml` sidecars inside the media folder.
+        let png_path = "storage/app/public/assets/home/hero.png";
+        let png_sidecar = "storage/app/public/assets/home/.meta/hero.png.yaml";
+        let svg_path = "storage/app/public/assets/home/whale.svg";
+        let svg_sidecar = "storage/app/public/assets/home/.meta/whale.svg.yaml";
+        write_file(dir.path(), png_path, &[0x89, b'P', b'N', b'G', 0x00, 0x01]);
+        write_file(dir.path(), png_sidecar, b"alt: Hero image\nmime_type: image/png\n");
+        write_file(
+            dir.path(),
+            svg_path,
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"><circle r=\"4\"/></svg>\n",
+        );
+        write_file(
+            dir.path(),
+            svg_sidecar,
+            b"alt: Whale icon\nmime_type: image/svg+xml\n",
+        );
+
+        // Sensitive / operational files outside & inside the media folder MUST remain refused.
+        write_file(dir.path(), "storage/stoke.sqlite", b"sqlite");
+        write_file(dir.path(), "storage/stoke.sqlite-wal", b"wal");
+        write_file(dir.path(), "storage/cache/images/thumb.webp", b"cached");
+        write_file(dir.path(), "storage/logs/stoke.log", b"log");
+        write_file(dir.path(), "storage/app/private/secret.txt", b"private");
+        write_file(dir.path(), "storage/app/public/other.txt", b"sibling");
+        write_file(dir.path(), "storage/app/public/assets/.env", b"SECRET=1");
+        write_file(dir.path(), "storage/app/public/assets/leak.sqlite", b"db");
+        write_file(dir.path(), "storage/app/public/assets/priv.key", b"key");
+
+        let outside = TempDir::new().unwrap();
+        write_file(outside.path(), "secret.txt", b"outside");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.txt"),
+            dir.path().join("storage/app/public/assets/escape.png"),
+        )
+        .unwrap();
+
+        let changes = svc.status().await.unwrap();
+        let paths: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![png_sidecar, svg_sidecar, png_path, svg_path]
+        );
+        for change in &changes {
+            assert_eq!(change.category, "media");
+            assert_eq!(change.status, FileChangeStatus::Added);
+        }
+
+        // Diff works for binary media, text SVG, and YAML sidecars.
+        let png_diff = svc.diff_file(png_path).await.unwrap();
+        assert!(png_diff.is_binary);
+        let sidecar_diff = svc.diff_file(svg_sidecar).await.unwrap();
+        assert!(!sidecar_diff.is_binary);
+        assert!(sidecar_diff.unified.contains("+alt: Whale icon"));
+
+        // Sensitive paths are refused for both diff and commit.
+        let author = GitAuthor::new("Editor", "editor@fieldnotes.dev");
+        for forbidden in [
+            "storage/stoke.sqlite",
+            "storage/stoke.sqlite-wal",
+            "storage/cache/images/thumb.webp",
+            "storage/logs/stoke.log",
+            "storage/app/private/secret.txt",
+            "storage/app/public/other.txt",
+            "storage/app/public/assets/.env",
+            "storage/app/public/assets/leak.sqlite",
+            "storage/app/public/assets/priv.key",
+            "storage/app/public/assets/../../storage/stoke.sqlite",
+        ] {
+            assert!(
+                matches!(svc.diff_file(forbidden).await, Err(GitError::DisallowedPath { .. })),
+                "diff_file must reject '{forbidden}'"
+            );
+            assert!(
+                matches!(
+                    svc.stage_and_commit(&[forbidden.to_owned()], "nope", &author)
+                        .await,
+                    Err(GitError::DisallowedPath { .. })
+                ),
+                "stage_and_commit must reject '{forbidden}'"
+            );
+        }
+        #[cfg(unix)]
+        assert!(matches!(
+            svc.stage_and_commit(
+                &["storage/app/public/assets/escape.png".to_owned()],
+                "symlink",
+                &author,
+            )
+            .await,
+            Err(GitError::DisallowedPath { .. })
+        ));
+
+        // Commit media + sidecars succeeds and cleans status.
+        let committed = svc
+            .stage_and_commit(
+                &[
+                    png_path.to_owned(),
+                    png_sidecar.to_owned(),
+                    svg_path.to_owned(),
+                    svg_sidecar.to_owned(),
+                ],
+                "assets: upload hero and whale",
+                &author,
+            )
+            .await
+            .unwrap();
+        assert_eq!(committed.committed_files.len(), 4);
+        assert!(svc.status().await.unwrap().is_empty());
+
+        // Move/rename media + sidecar commits removal of old files and addition of new files.
+        let moved_svg = "storage/app/public/assets/brand/whale-v2.svg";
+        let moved_sidecar = "storage/app/public/assets/brand/.meta/whale-v2.svg.yaml";
+        fs::create_dir_all(dir.path().join("storage/app/public/assets/brand/.meta")).unwrap();
+        fs::rename(dir.path().join(svg_path), dir.path().join(moved_svg)).unwrap();
+        fs::rename(dir.path().join(svg_sidecar), dir.path().join(moved_sidecar)).unwrap();
+        let moved_res = svc
+            .stage_and_commit(
+                &[
+                    svg_path.to_owned(),
+                    svg_sidecar.to_owned(),
+                    moved_svg.to_owned(),
+                    moved_sidecar.to_owned(),
+                ],
+                "assets: move whale to brand",
+                &author,
+            )
+            .await
+            .unwrap();
+        assert_eq!(moved_res.committed_files.len(), 4);
+        assert!(svc.status().await.unwrap().is_empty());
+        let tree = git_output(dir.path(), &["ls-tree", "-r", "--name-only", "HEAD"]);
+        assert!(tree.contains(moved_svg) && tree.contains(moved_sidecar), "{tree}");
+        assert!(!tree.contains(svg_path) && !tree.contains(svg_sidecar), "{tree}");
+    }
+
+    #[tokio::test]
+    async fn custom_media_folder_track_media_off_s3_and_unsafe_media_roots_behave_safely() {
+        let dir = init_fixture_repo();
+        let author = GitAuthor::stoke_default();
+
+        // 1. Custom local media folder (`media/library`) works and excludes default `storage/app/public/assets/`.
+        let mut custom_cfg = StokeConfig::default();
+        custom_cfg.storage.asset_root = "media/library".to_owned();
+        let custom_svc = GitService::with_config(dir.path(), &custom_cfg);
+        assert_eq!(
+            custom_svc.allowed_media_prefix().as_deref(),
+            Some("media/library/")
+        );
+
+        let custom_file = "media/library/banner.png";
+        let custom_meta = "media/library/.meta/banner.png.yaml";
+        write_file(dir.path(), custom_file, &[0x89, b'P', b'N', b'G', 0x00]);
+        write_file(dir.path(), custom_meta, b"alt: Banner\n");
+        write_file(
+            dir.path(),
+            "storage/app/public/assets/ignored.png",
+            &[0x89, b'P', b'N', b'G', 0x00],
+        );
+
+        let custom_changes = custom_svc.status().await.unwrap();
+        let custom_paths: Vec<&str> = custom_changes.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(custom_paths, vec![custom_meta, custom_file]);
+        custom_svc
+            .stage_and_commit(
+                &[custom_file.to_owned(), custom_meta.to_owned()],
+                "assets: custom folder",
+                &author,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            custom_svc
+                .stage_and_commit(
+                    &["storage/app/public/assets/ignored.png".to_owned()],
+                    "old default",
+                    &author,
+                )
+                .await,
+            Err(GitError::DisallowedPath { .. })
+        ));
+
+        // 2. Setting `git.track_media = false` disables media tracking completely.
+        let mut off_cfg = StokeConfig::default();
+        off_cfg.git.track_media = false;
+        let off_svc = GitService::with_config(dir.path(), &off_cfg);
+        assert_eq!(off_svc.allowed_media_prefix(), None);
+        assert!(off_svc.status().await.unwrap().is_empty());
+        assert!(matches!(
+            off_svc
+                .stage_and_commit(
+                    &["storage/app/public/assets/ignored.png".to_owned()],
+                    "track_media off",
+                    &author,
+                )
+                .await,
+            Err(GitError::DisallowedPath { .. })
+        ));
+
+        // 3. Non-local disk (`driver: s3`) does nothing in Git.
+        let mut s3_cfg = StokeConfig::default();
+        s3_cfg.storage.default_disk = "s3".to_owned();
+        s3_cfg.storage.disks.insert(
+            "s3".to_owned(),
+            stoke_core::config::DiskSettings {
+                driver: "s3".to_owned(),
+                bucket: Some("fieldnotes-media".to_owned()),
+                ..Default::default()
+            },
+        );
+        let s3_svc = GitService::with_config(dir.path(), &s3_cfg);
+        assert_eq!(s3_svc.allowed_media_prefix(), None);
+        assert!(s3_svc.status().await.unwrap().is_empty());
+
+        // 4. Unsafe media folders (outside repo, broad `storage`, cache, logs, private, `.git`,
+        //    `public`, symlinked folder, or overlapping custom cache dir) are all refused!
+        let outside = TempDir::new().unwrap();
+        let outside_abs = outside.path().to_string_lossy().into_owned();
+        for unsafe_root in [
+            "",
+            ".",
+            "/",
+            "../outside-media",
+            outside_abs.as_str(),
+            "storage",
+            "storage/",
+            "storage/cache",
+            "storage/cache/images",
+            "storage/cache/html",
+            "storage/logs",
+            "storage/logs/sub",
+            "storage/framework",
+            "storage/app",
+            "storage/app/private",
+            "storage/app/private/docs",
+            "public",
+            "public/build",
+            "public/vendor/stoke-cp",
+            ".git",
+            ".github",
+            ".github/workflows",
+            ".ssh",
+            "storage/.hidden",
+            "node_modules",
+            "target",
+            "storage/stoke.sqlite",
+        ] {
+            let mut unsafe_cfg = StokeConfig::default();
+            unsafe_cfg.storage.asset_root = unsafe_root.to_owned();
+            assert_eq!(
+                resolve_allowed_media_prefix(dir.path(), &unsafe_cfg),
+                None,
+                "unsafe media root '{unsafe_root}' must be rejected"
+            );
+        }
+
+        // Custom `image_cache_dir` overlap is rejected too.
+        let mut cache_overlap_cfg = StokeConfig::default();
+        cache_overlap_cfg.storage.image_cache_dir = "custom-cache/img".to_owned();
+        cache_overlap_cfg.storage.asset_root = "custom-cache".to_owned();
+        assert_eq!(
+            resolve_allowed_media_prefix(dir.path(), &cache_overlap_cfg),
+            None
+        );
+
+        // Symlinked media directory is rejected even if its relative name looks benign.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.path(), dir.path().join("linked-media")).unwrap();
+            let mut symlink_cfg = StokeConfig::default();
+            symlink_cfg.storage.asset_root = "linked-media".to_owned();
+            assert_eq!(
+                resolve_allowed_media_prefix(dir.path(), &symlink_cfg),
+                None
+            );
+        }
+
+        // On case-insensitive filesystems, configured casing resolves to canonical on-disk casing
+        // so `gix status` paths still match the allowlisted media prefix.
+        let lower_dir = dir.path().join("cased-media");
+        fs::create_dir_all(&lower_dir).unwrap();
+        if dir.path().join("Cased-Media").is_dir() {
+            let mut cased_cfg = StokeConfig::default();
+            cased_cfg.storage.asset_root = "Cased-Media".to_owned();
+            let cased_svc = GitService::with_config(dir.path(), &cased_cfg);
+            assert_eq!(
+                cased_svc.allowed_media_prefix().as_deref(),
+                Some("cased-media/")
+            );
+            write_file(dir.path(), "cased-media/pic.png", &[0x89, b'P', b'N', b'G', 0x00]);
+            let status = cased_svc.status().await.unwrap();
+            assert!(
+                status.iter().any(|f| f.path == "cased-media/pic.png"),
+                "expected canonical on-disk path in status: {status:?}"
+            );
+        }
     }
 }

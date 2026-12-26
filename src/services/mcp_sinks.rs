@@ -83,11 +83,11 @@ impl McpAuditSink for SqlAuditSink {
                         format!("failed to convert audit created_at timestamp: {err}")
                     })?;
                     let action_for_git = event.action.clone();
-                    let changed_files: Vec<String> = event
+                    let raw_changed_files: Vec<String> = event
                         .changed_files
                         .iter()
                         .map(|path| path.trim().trim_start_matches('/').replace('\\', "/"))
-                        .filter(|path| stoke_git::is_allowlisted_display_path(path))
+                        .filter(|path| !path.is_empty())
                         .collect();
                     let target_for_git = event.target_path.clone();
                     let actor_for_git = event.actor_id.clone();
@@ -127,35 +127,48 @@ impl McpAuditSink for SqlAuditSink {
                     // Skipped when scoped to an external `--path` connection so we never commit against
                     // the current working directory's `AppState` / Git repository.
                     if allow_default_git_autocommit
-                        && !changed_files.is_empty()
+                        && !raw_changed_files.is_empty()
                         && let Ok(state) = laravel::resolve::<AppState>().await
                     {
-                        let actor_label = match actor_for_git.as_deref() {
-                            Some("local_stdio") => Some("local-stdio".to_owned()),
-                            Some(raw) => {
-                                if let Some(id_str) = raw.strip_prefix("mcp_token:")
-                                    && let Ok(tid) = id_str.parse::<i64>()
-                                    && let Ok(Some(tok)) = McpToken::find(tid).await
-                                {
-                                    Some(tok.name)
-                                } else {
-                                    Some(raw.to_owned())
+                        let media_prefix = state.git_service.allowed_media_prefix_async().await;
+                        let changed_files: Vec<String> = raw_changed_files
+                            .into_iter()
+                            .filter(|path| {
+                                stoke_git::is_allowlisted_display_path_with_media(
+                                    path,
+                                    media_prefix.as_deref(),
+                                )
+                            })
+                            .collect();
+                        if !changed_files.is_empty() {
+                            let actor_label = match actor_for_git.as_deref() {
+                                Some("local_stdio") => Some("local-stdio".to_owned()),
+                                Some(raw) => {
+                                    if let Some(id_str) = raw.strip_prefix("mcp_token:")
+                                        && let Ok(tid) = id_str.parse::<i64>()
+                                        && let Ok(Some(tok)) = McpToken::find(tid).await
+                                    {
+                                        Some(tok.name)
+                                    } else {
+                                        Some(raw.to_owned())
+                                    }
                                 }
-                            }
-                            None => None,
-                        };
-                        let subject =
-                            commit_subject(target_for_git.as_deref().unwrap_or(&changed_files[0]));
-                        let author = stoke_git::GitAuthor::mcp_agent(actor_label.as_deref());
-                        state
-                            .auto_commit_if_enabled(
-                                &changed_files,
-                                "mcp",
-                                &action_for_git,
-                                &subject,
-                                &author,
-                            )
-                            .await;
+                                None => None,
+                            };
+                            let subject = commit_subject(
+                                target_for_git.as_deref().unwrap_or(&changed_files[0]),
+                            );
+                            let author = stoke_git::GitAuthor::mcp_agent(actor_label.as_deref());
+                            state
+                                .auto_commit_if_enabled(
+                                    &changed_files,
+                                    "mcp",
+                                    &action_for_git,
+                                    &subject,
+                                    &author,
+                                )
+                                .await;
+                        }
                     }
                     Ok(())
                 };

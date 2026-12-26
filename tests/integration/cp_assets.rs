@@ -6,6 +6,7 @@ use std::fs;
 use app::models::{Role, User};
 use laravel::Application;
 use laravel::db;
+use laravel::http::Method;
 use laravel::http::client::Attachment;
 use laravel::inertia::AssertablePage;
 use laravel::model::create;
@@ -588,14 +589,40 @@ async fn asset_security_enforces_rbac_traversal_mime_spoof_pixel_cap_and_svg_san
             .await;
         served_svg.assert_ok();
         assert_eq!(served_svg.header("x-content-type-options"), Some("nosniff"));
+        assert_eq!(
+            served_svg.header("cache-control"),
+            Some("private, max-age=60")
+        );
         assert!(
             served_svg
                 .header("content-security-policy")
                 .unwrap_or_default()
                 .contains("sandbox")
         );
+        let cp_etag = served_svg
+            .header("etag")
+            .expect("CP serve_file must emit ETag")
+            .to_owned();
         // Comment should have been stripped by allowlist SVG sanitizer
         assert!(!served_svg.text().contains("<!-- comment -->"));
+
+        // CP serve_file stays `private` on 304 Not Modified and supports HEAD.
+        let cp_304 = app
+            .get("/cp/assets/file/wordmark.svg")
+            .header("if-none-match", &cp_etag)
+            .acting_as(&admin)
+            .await;
+        cp_304.assert_not_modified();
+        assert_eq!(cp_304.header("cache-control"), Some("private, max-age=60"));
+
+        let cp_head = app
+            .request(Method::HEAD, "/cp/assets/file/wordmark.svg")
+            .acting_as(&admin)
+            .await;
+        cp_head.assert_ok();
+        assert!(cp_head.bytes().is_empty());
+        assert_eq!(cp_head.header("cache-control"), Some("private, max-age=60"));
+        assert_eq!(cp_head.header("etag"), Some(cp_etag.as_str()));
 
         // 8. Accessing `.meta` sidecar via `/cp/assets/file/` is blocked (404)
         app.get("/cp/assets/file/.meta/wordmark.svg.yaml")
@@ -1053,4 +1080,581 @@ async fn cp_assets_serve_file_returns_413_for_files_exceeding_max_bytes() -> lar
         Ok(())
     })
     .await
+}
+
+fn init_git_repo(root: &std::path::Path) {
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(root)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["-c", "user.name=Init Bot", "-c", "user.email=init@stoke.test"])
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    fs::write(
+        root.join(".gitignore"),
+        "/storage/stoke.sqlite\n/storage/stoke.sqlite-shm\n/storage/stoke.sqlite-wal\n/storage/cache/\n/storage/logs/*\n",
+    )
+    .unwrap();
+    run(&["init", "-b", "main"]);
+    run(&["add", "."]);
+    run(&["commit", "-m", "chore: initial workspace"]);
+}
+
+fn git_cmd_stdout(root: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn git_commit_count(root: &std::path::Path) -> usize {
+    git_cmd_stdout(root, &["rev-list", "--count", "HEAD"])
+        .trim()
+        .parse()
+        .expect("commit count")
+}
+
+#[laravel::test]
+async fn cp_git_tracks_commits_and_auto_commits_media_lifecycle_while_protecting_storage()
+-> laravel::Result<()> {
+    let dir = TempDir::new().expect("temp workspace");
+    let root = dir.path();
+
+    fs::create_dir_all(root.join("config")).unwrap();
+    fs::create_dir_all(root.join("storage/app/public/assets")).unwrap();
+    fs::create_dir_all(root.join("templates")).unwrap();
+    fs::write(
+        root.join("config/stoke.yaml"),
+        r##"
+brand:
+  name: Stoke Git Media
+  accent_hex: "#1B1B1F"
+  cp_prefix: /cp
+sites:
+  - handle: default
+    name: Fieldnotes
+    locale: en
+    url_prefix: /
+    url: https://fieldnotes.dev
+    default: true
+storage:
+  default_disk: public
+  asset_root: storage/app/public/assets
+  image_cache_dir: storage/cache/images
+  html_cache_dir: storage/cache/html
+  disks:
+    public:
+      driver: local
+      root: storage/app/public/assets
+      url: /assets
+      visibility: public
+media:
+  max_width: 4096
+  max_height: 4096
+  max_upload_bytes: 5242880
+  allowed_mime_types:
+    - image/png
+    - image/jpeg
+    - image/webp
+    - image/svg+xml
+git:
+  enabled: true
+  auto_commit: true
+  branch: main
+  commit_template: "content({collection}): {action} {slug}"
+"##,
+    )
+    .unwrap();
+    init_git_repo(root);
+
+    // Plant operational files under `storage/` that must NEVER appear in `/cp/git`.
+    fs::write(root.join("storage/stoke.sqlite"), b"fake-db").unwrap();
+    fs::create_dir_all(root.join("storage/logs")).unwrap();
+    fs::write(root.join("storage/logs/app.log"), b"log-line").unwrap();
+
+    let app = app_for_workspace(&dir);
+
+    app.scope(async || {
+        let admin = create_admin().await?;
+        let state = laravel::resolve::<app::state::AppState>().await?;
+        let mut expected_commits = git_commit_count(root);
+
+        // 1. Upload auto-commits both the asset and its `.meta/*.yaml` sidecar.
+        let png_v1 = build_solid_png(32, 24, [10, 80, 160]);
+        app.post("/cp/assets/upload")
+            .header("Accept", "application/json")
+            .attach(
+                "file",
+                Attachment::from_data(png_v1, "hero.png").mime("image/png"),
+            )
+            .form([("folder", "home"), ("alt", "Initial alt")])
+            .acting_as(&admin)
+            .await
+            .assert_status(201);
+
+        expected_commits += 1;
+        assert_eq!(git_commit_count(root), expected_commits);
+        let upload_files = git_cmd_stdout(root, &["show", "--name-only", "--format=", "HEAD"]);
+        assert!(
+            upload_files.contains("storage/app/public/assets/home/hero.png")
+                && upload_files.contains("storage/app/public/assets/home/.meta/hero.png.yaml"),
+            "upload commit must include asset and sidecar: {upload_files}"
+        );
+
+        // 2. Replacement (`replace_path`) auto-commits updated asset and sidecar.
+        let png_v2 = build_solid_png(48, 32, [200, 40, 20]);
+        app.post("/cp/assets/upload")
+            .header("Accept", "application/json")
+            .attach(
+                "file",
+                Attachment::from_data(png_v2, "replacement.png").mime("image/png"),
+            )
+            .form([("replace_path", "home/hero.png")])
+            .acting_as(&admin)
+            .await
+            .assert_status(201);
+
+        expected_commits += 1;
+        assert_eq!(git_commit_count(root), expected_commits);
+        let replace_files = git_cmd_stdout(root, &["show", "--name-only", "--format=", "HEAD"]);
+        assert!(
+            replace_files.contains("storage/app/public/assets/home/hero.png")
+                && replace_files.contains("storage/app/public/assets/home/.meta/hero.png.yaml"),
+            "replace commit must include asset and sidecar: {replace_files}"
+        );
+
+        // 3. Metadata edit auto-commits the updated `.meta/*.yaml` sidecar.
+        app.put("/cp/assets/meta")
+            .header("Accept", "application/json")
+            .json(json!({
+                "path": "home/hero.png",
+                "alt": "Updated hero alt text",
+                "caption": "Lisbon studio"
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_ok();
+
+        expected_commits += 1;
+        assert_eq!(git_commit_count(root), expected_commits);
+        let meta_files = git_cmd_stdout(root, &["show", "--name-only", "--format=", "HEAD"]);
+        assert!(
+            meta_files.contains("storage/app/public/assets/home/.meta/hero.png.yaml"),
+            "metadata commit must include sidecar: {meta_files}"
+        );
+
+        // 4. Rename/move auto-commits removal of old asset + sidecar and addition of new ones.
+        state
+            .media_service
+            .rename("home/hero.png", "archive/hero-moved.png", None, false)
+            .await
+            .expect("rename asset");
+        state
+            .auto_commit_media_if_enabled(
+                &["home/hero.png", "archive/hero-moved.png"],
+                "move",
+                "archive/hero-moved.png",
+                &stoke_git::GitAuthor::new(&admin.name, &admin.email),
+            )
+            .await;
+
+        expected_commits += 1;
+        assert_eq!(git_commit_count(root), expected_commits);
+        let move_files = git_cmd_stdout(
+            root,
+            &["show", "--name-status", "--no-renames", "--format=", "HEAD"],
+        );
+        assert!(
+            move_files.contains("storage/app/public/assets/home/hero.png")
+                && move_files.contains("storage/app/public/assets/home/.meta/hero.png.yaml")
+                && move_files.contains("storage/app/public/assets/archive/hero-moved.png")
+                && move_files
+                    .contains("storage/app/public/assets/archive/.meta/hero-moved.png.yaml"),
+            "move commit must include old and new asset + sidecar: {move_files}"
+        );
+
+        // 5. Deletion auto-commits removal of both asset and sidecar.
+        app.delete("/cp/assets")
+            .header("Accept", "application/json")
+            .json(json!({ "path": "archive/hero-moved.png" }))
+            .acting_as(&admin)
+            .await
+            .assert_ok();
+
+        expected_commits += 1;
+        assert_eq!(git_commit_count(root), expected_commits);
+        let del_files = git_cmd_stdout(root, &["show", "--name-status", "--format=", "HEAD"]);
+        assert!(
+            del_files.contains("D\tstorage/app/public/assets/archive/hero-moved.png")
+                && del_files
+                    .contains("D\tstorage/app/public/assets/archive/.meta/hero-moved.png.yaml"),
+            "delete commit must remove both asset and sidecar: {del_files}"
+        );
+
+        // 6. Manual CP Git status, diff, and commit flow for an uncommitted media file + sidecar,
+        //    while `/cp/git/diff` & `/cp/git/commit` still refuse `storage/stoke.sqlite` & logs.
+        let manual_svg =
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="8" height="8"/></svg>"#;
+        fs::create_dir_all(root.join("storage/app/public/assets/icons/.meta")).unwrap();
+        fs::write(root.join("storage/app/public/assets/icons/mark.svg"), manual_svg).unwrap();
+        fs::write(
+            root.join("storage/app/public/assets/icons/.meta/mark.svg.yaml"),
+            "alt: Manual icon\nmime_type: image/svg+xml\n",
+        )
+        .unwrap();
+
+        let git_index = app
+            .get("/cp/git")
+            .header("Accept", "application/json")
+            .acting_as(&admin)
+            .await;
+        git_index.assert_ok();
+        let git_body: Value = git_index.json();
+        let changed_paths: Vec<&str> = git_body["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["path"].as_str())
+            .collect();
+        assert_eq!(
+            changed_paths,
+            vec![
+                "storage/app/public/assets/icons/.meta/mark.svg.yaml",
+                "storage/app/public/assets/icons/mark.svg",
+            ]
+        );
+        assert_eq!(git_body["changes"][0]["category"], "media");
+        assert_eq!(git_body["changes"][0]["categoryLabel"], "Media");
+
+        app.get("/cp/git/diff?path=storage/app/public/assets/icons/.meta/mark.svg.yaml")
+            .header("Accept", "application/json")
+            .acting_as(&admin)
+            .await
+            .assert_ok();
+
+        app.get("/cp/git/diff?path=storage/stoke.sqlite")
+            .header("Accept", "application/json")
+            .acting_as(&admin)
+            .await
+            .assert_status(422);
+
+        app.post("/cp/git/commit")
+            .header("Accept", "application/json")
+            .json(json!({
+                "paths": ["storage/stoke.sqlite"],
+                "message": "should fail"
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_status(422);
+
+        app.post("/cp/git/commit")
+            .header("Accept", "application/json")
+            .json(json!({
+                "paths": [
+                    "storage/app/public/assets/icons/mark.svg",
+                    "storage/app/public/assets/icons/.meta/mark.svg.yaml"
+                ],
+                "message": "media: commit mark icon"
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_ok();
+        expected_commits += 1;
+        assert_eq!(git_commit_count(root), expected_commits);
+
+        // 7. A Git failure (simulated via `.git/MERGE_HEAD`) must NEVER fail the media operation.
+        fs::write(root.join(".git/MERGE_HEAD"), "0000000000000000000000000000000000000000\n")
+            .unwrap();
+        let resilient_png = build_solid_png(16, 16, [50, 150, 90]);
+        app.post("/cp/assets/upload")
+            .header("Accept", "application/json")
+            .attach(
+                "file",
+                Attachment::from_data(resilient_png, "still-works.png").mime("image/png"),
+            )
+            .acting_as(&admin)
+            .await
+            .assert_status(201);
+        assert!(
+            root.join("storage/app/public/assets/still-works.png")
+                .is_file()
+        );
+        assert_eq!(git_commit_count(root), expected_commits);
+        fs::remove_file(root.join(".git/MERGE_HEAD")).unwrap();
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn cp_assets_git_respects_track_media_false_s3_custom_and_unsafe_media_roots()
+-> laravel::Result<()> {
+    // (a) `git.track_media: false` skips auto-commit and hides media from `/cp/git`.
+    {
+        let dir = TempDir::new().expect("temp workspace");
+        let root = dir.path();
+        fs::create_dir_all(root.join("config")).unwrap();
+        fs::create_dir_all(root.join("storage/app/public/assets")).unwrap();
+        fs::create_dir_all(root.join("templates")).unwrap();
+        fs::write(
+            root.join("config/stoke.yaml"),
+            r##"
+brand:
+  name: Track Media Off
+  cp_prefix: /cp
+sites:
+  - handle: default
+    name: Default
+    locale: en
+    url_prefix: /
+    url: https://fieldnotes.dev
+    default: true
+media:
+  allowed_mime_types:
+    - image/png
+git:
+  enabled: true
+  auto_commit: true
+  track_media: false
+  branch: main
+"##,
+        )
+        .unwrap();
+        init_git_repo(root);
+        let commits_before = git_commit_count(root);
+        let app = app_for_workspace(&dir);
+
+        app.scope(async || {
+            let admin = create_admin().await?;
+            let png = build_solid_png(16, 16, [1, 2, 3]);
+            app.post("/cp/assets/upload")
+                .header("Accept", "application/json")
+                .attach("file", Attachment::from_data(png, "off.png").mime("image/png"))
+                .acting_as(&admin)
+                .await
+                .assert_status(201);
+
+            assert_eq!(git_commit_count(root), commits_before);
+            let git_body = app
+                .get("/cp/git")
+                .header("Accept", "application/json")
+                .acting_as(&admin)
+                .await
+                .json();
+            assert!(git_body["changes"].as_array().unwrap().is_empty());
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    // (b) Custom local media root (`media/library`) commits from the configured folder.
+    {
+        let dir = TempDir::new().expect("temp workspace");
+        let root = dir.path();
+        fs::create_dir_all(root.join("config")).unwrap();
+        fs::create_dir_all(root.join("media/library")).unwrap();
+        fs::create_dir_all(root.join("templates")).unwrap();
+        fs::write(
+            root.join("config/stoke.yaml"),
+            r##"
+brand:
+  name: Custom Media Dir
+  cp_prefix: /cp
+sites:
+  - handle: default
+    name: Default
+    locale: en
+    url_prefix: /
+    url: https://fieldnotes.dev
+    default: true
+storage:
+  default_disk: library
+  asset_root: media/library
+  disks:
+    library:
+      driver: local
+      root: media/library
+      url: /media
+media:
+  allowed_mime_types:
+    - image/png
+git:
+  enabled: true
+  auto_commit: true
+  branch: main
+"##,
+        )
+        .unwrap();
+        init_git_repo(root);
+        let commits_before = git_commit_count(root);
+        let app = app_for_workspace(&dir);
+
+        app.scope(async || {
+            let admin = create_admin().await?;
+            let png = build_solid_png(16, 16, [4, 5, 6]);
+            app.post("/cp/assets/upload")
+                .header("Accept", "application/json")
+                .attach("file", Attachment::from_data(png, "custom.png").mime("image/png"))
+                .acting_as(&admin)
+                .await
+                .assert_status(201);
+
+            assert_eq!(git_commit_count(root), commits_before + 1);
+            let committed = git_cmd_stdout(root, &["show", "--name-only", "--format=", "HEAD"]);
+            assert!(
+                committed.contains("media/library/custom.png")
+                    && committed.contains("media/library/.meta/custom.png.yaml"),
+                "expected custom media folder in HEAD commit: {committed}"
+            );
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    // (c) Unsafe media folder (`storage`) is never allowed into Git.
+    {
+        let dir = TempDir::new().expect("temp workspace");
+        let root = dir.path();
+        fs::create_dir_all(root.join("config")).unwrap();
+        fs::create_dir_all(root.join("storage")).unwrap();
+        fs::create_dir_all(root.join("templates")).unwrap();
+        fs::write(
+            root.join("config/stoke.yaml"),
+            r##"
+brand:
+  name: Unsafe Media Dir
+  cp_prefix: /cp
+sites:
+  - handle: default
+    name: Default
+    locale: en
+    url_prefix: /
+    url: https://fieldnotes.dev
+    default: true
+storage:
+  default_disk: public
+  asset_root: storage
+  disks:
+    public:
+      driver: local
+      root: storage
+      url: /assets
+media:
+  allowed_mime_types:
+    - image/png
+git:
+  enabled: true
+  auto_commit: true
+  branch: main
+"##,
+        )
+        .unwrap();
+        init_git_repo(root);
+        let commits_before = git_commit_count(root);
+        let app = app_for_workspace(&dir);
+
+        app.scope(async || {
+            let admin = create_admin().await?;
+            let png = build_solid_png(16, 16, [7, 8, 9]);
+            app.post("/cp/assets/upload")
+                .header("Accept", "application/json")
+                .attach("file", Attachment::from_data(png, "broad.png").mime("image/png"))
+                .acting_as(&admin)
+                .await
+                .assert_status(201);
+
+            assert_eq!(git_commit_count(root), commits_before);
+            let git_body = app
+                .get("/cp/git")
+                .header("Accept", "application/json")
+                .acting_as(&admin)
+                .await
+                .json();
+            assert!(git_body["changes"].as_array().unwrap().is_empty());
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    // (d) S3 disk does nothing in Git even when `git.auto_commit: true` and `track_media: true`.
+    {
+        let dir = TempDir::new().expect("temp workspace");
+        let root = dir.path();
+        fs::create_dir_all(root.join("config")).unwrap();
+        fs::create_dir_all(root.join("templates")).unwrap();
+        fs::write(
+            root.join("config/stoke.yaml"),
+            r##"
+brand:
+  name: S3 Git Noop
+  cp_prefix: /cp
+sites:
+  - handle: default
+    name: Default
+    locale: en
+    url_prefix: /
+    url: https://fieldnotes.dev
+    default: true
+storage:
+  default_disk: s3
+  asset_root: storage/app/public/assets
+  disks:
+    s3:
+      driver: s3
+      bucket: fieldnotes-media
+      region: eu-west-1
+      url: https://cdn.fieldnotes.dev
+media:
+  allowed_mime_types:
+    - image/png
+git:
+  enabled: true
+  auto_commit: true
+  track_media: true
+  branch: main
+"##,
+        )
+        .unwrap();
+        init_git_repo(root);
+        let commits_before = git_commit_count(root);
+        let app = app_for_workspace(&dir);
+
+        app.scope(async || {
+            let fake_s3 = laravel::storage::fake("s3")?;
+            let admin = create_admin().await?;
+            let png = build_solid_png(16, 16, [11, 22, 33]);
+            app.post("/cp/assets/upload")
+                .header("Accept", "application/json")
+                .attach("file", Attachment::from_data(png, "cloud.png").mime("image/png"))
+                .acting_as(&admin)
+                .await
+                .assert_status(201);
+
+            fake_s3.assert_exists("cloud.png").await;
+            fake_s3.assert_exists(".meta/cloud.png.yaml").await;
+            assert_eq!(git_commit_count(root), commits_before);
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
 }

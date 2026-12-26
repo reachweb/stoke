@@ -27,6 +27,7 @@ use laravel::http::{IntoResponse, Method, Request, Response, StatusCode};
 use minijinja::Value as MiniJinjaValue;
 use sha2::Sha256;
 use stoke_core::augment::Augmenter;
+use stoke_core::config::StokeConfig;
 use stoke_core::models::Entry;
 use stoke_core::store::{ContentGraph, normalize_uri};
 use stoke_templates::{
@@ -34,7 +35,12 @@ use stoke_templates::{
     SiteRouter, is_vite_manifest_missing_error,
 };
 
-use crate::http::handlers::http_utils::{extract_host, if_none_match_matches};
+use crate::http::handlers::cp::assets::{
+    PUBLIC_ASSET_CACHE_CONTROL, RawAssetLookup, RawAssetServeOptions, serve_raw_asset,
+};
+use crate::http::handlers::http_utils::{
+    extract_host, if_none_match_matches, percent_decode_utf8,
+};
 use crate::state::{AppState, PreviewOverlay};
 
 /// Default `Cache-Control` directive for public cache-validatable HTML responses carrying `ETag`.
@@ -331,9 +337,19 @@ pub async fn resolve(state: Inject<AppState>, request: Request) -> Response {
     }
     let is_head = *request.method() == Method::HEAD;
 
+    let base_graph = state.content_store.load();
+
+    // Serve raw media library files (e.g. `/assets/home/whale.svg`) after `public/` static
+    // files have already had priority and before CMS page routing. Missing files fall through
+    // cleanly so CMS pages under the media prefix and custom 404 pages continue to work.
+    if let Some(asset_resp) =
+        try_serve_public_asset(&state, &base_graph.config, &request, is_head).await
+    {
+        return asset_resp;
+    }
+
     let now = crate::compat::workflow::jiff_to_chrono(laravel::now().timestamp())
         .unwrap_or_else(|_| Utc::now());
-    let base_graph = state.content_store.load();
 
     let host = extract_host(&request).to_owned();
     let path_and_query = request
@@ -370,6 +386,130 @@ pub async fn resolve(state: Inject<AppState>, request: Request) -> Response {
             is_head,
         ),
         _ => render_matched_response(&state, &base_graph, &resolved, &cascade_req, &request, now, is_head),
+    }
+}
+
+fn local_media_url_prefix(config: &StokeConfig) -> String {
+    if let Some(url) = config
+        .storage
+        .disks
+        .get(&config.storage.default_disk)
+        .and_then(|disk| disk.url.as_deref())
+    {
+        let trimmed = url.trim();
+        if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+            let norm = normalize_uri(trimmed);
+            if norm != "/" {
+                return norm;
+            }
+        }
+    }
+    "/assets".to_owned()
+}
+
+fn asset_error_response(status: StatusCode, message: &'static str, is_head: bool) -> Response {
+    let body_len = message.len();
+    let mut resp = if is_head {
+        status.into_response()
+    } else {
+        (status, message).into_response()
+    };
+    let headers = resp.headers_mut();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    if is_head && let Ok(len_hdr) = HeaderValue::from_str(&body_len.to_string()) {
+        headers.insert(CONTENT_LENGTH, len_hdr);
+    }
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+async fn try_serve_public_asset(
+    state: &AppState,
+    config: &StokeConfig,
+    request: &Request,
+    is_head: bool,
+) -> Option<Response> {
+    // Never serve private disks anonymously, and never proxy remote object-store disks (such as
+    // S3) through the public fallback handler.
+    if let Some(disk) = config.storage.disks.get(&config.storage.default_disk)
+        && (disk.visibility != "public" || disk.driver != "local")
+    {
+        return None;
+    }
+
+    let prefix = local_media_url_prefix(config);
+    let raw_path = request.uri().path();
+    let raw_rel = raw_path
+        .strip_prefix(&prefix)
+        .and_then(|rest| rest.strip_prefix('/'))?;
+
+    if raw_rel.is_empty() {
+        return None;
+    }
+
+    let Some(decoded_rel) = percent_decode_utf8(raw_rel) else {
+        return Some(asset_error_response(
+            StatusCode::BAD_REQUEST,
+            "Invalid asset path.",
+            is_head,
+        ));
+    };
+
+    if stoke_media::is_sidecar_path(&decoded_rel) {
+        return Some(asset_error_response(
+            StatusCode::NOT_FOUND,
+            "Asset not found.",
+            is_head,
+        ));
+    }
+
+    // Trailing-slash paths without traversal/control tricks target directory-style routes (such as
+    // a CMS page under `/assets/.../`) rather than a file on disk.
+    if decoded_rel.ends_with('/')
+        && !decoded_rel.contains("..")
+        && !decoded_rel.contains('\\')
+        && !decoded_rel.contains('\0')
+        && !decoded_rel.chars().any(char::is_control)
+    {
+        return None;
+    }
+
+    match serve_raw_asset(
+        state,
+        request,
+        &decoded_rel,
+        RawAssetServeOptions {
+            cache_control: PUBLIC_ASSET_CACHE_CONTROL,
+            force_download: false,
+            is_head,
+        },
+    )
+    .await
+    {
+        RawAssetLookup::Served(resp) => Some(resp),
+        RawAssetLookup::NotFound => None,
+        RawAssetLookup::InvalidPath => Some(asset_error_response(
+            StatusCode::BAD_REQUEST,
+            "Invalid asset path.",
+            is_head,
+        )),
+        RawAssetLookup::FileTooLarge { .. } => Some(asset_error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Asset exceeds maximum servable size.",
+            is_head,
+        )),
+        RawAssetLookup::IoError(err) => {
+            tracing::error!(error = %err, path = %decoded_rel, "failed reading public media asset");
+            Some(asset_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to read asset.",
+                is_head,
+            ))
+        }
     }
 }
 
@@ -946,5 +1086,31 @@ mod tests {
         let draft_tok = sign_draft_preview_token(KEY, "default", "/articles/x", exp);
         assert!(verify_preview_overlay_token(KEY, &draft_tok, now).is_none());
         assert!(!verify_draft_preview_token(KEY, &token, "default", "/articles/x", now));
+    }
+
+    #[test]
+    fn local_media_url_prefix_matches_local_disk_url_and_falls_back_to_assets() {
+        let mut cfg = StokeConfig::default();
+        assert_eq!(local_media_url_prefix(&cfg), "/assets");
+
+        cfg.storage.disks.get_mut("public").unwrap().url = Some("/media/".to_owned());
+        assert_eq!(local_media_url_prefix(&cfg), "/media");
+
+        cfg.storage.disks.get_mut("public").unwrap().url = Some("/files/uploads/".to_owned());
+        assert_eq!(local_media_url_prefix(&cfg), "/files/uploads");
+
+        cfg.storage.disks.get_mut("public").unwrap().url =
+            Some("https://cdn.example.com/media".to_owned());
+        assert_eq!(local_media_url_prefix(&cfg), "/assets");
+
+        cfg.storage.disks.get_mut("public").unwrap().url =
+            Some("//cdn.example.com/media".to_owned());
+        assert_eq!(local_media_url_prefix(&cfg), "/assets");
+
+        cfg.storage.disks.get_mut("public").unwrap().url = Some("/".to_owned());
+        assert_eq!(local_media_url_prefix(&cfg), "/assets");
+
+        cfg.storage.disks.get_mut("public").unwrap().url = None;
+        assert_eq!(local_media_url_prefix(&cfg), "/assets");
     }
 }

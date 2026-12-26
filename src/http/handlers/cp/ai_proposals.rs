@@ -344,7 +344,7 @@ async fn apply_validated_alt_text(
     alt: &str,
     caption: Option<String>,
     auto_commit: bool,
-) -> Result<Option<String>, Response> {
+) -> Result<Vec<String>, Response> {
     let mut patch = AssetMetaUpdate::new().with_alt(Some(alt.to_owned()));
     if let Some(cap) = caption {
         patch = patch.with_caption(Some(cap));
@@ -425,25 +425,12 @@ async fn apply_validated_alt_text(
     )
     .await;
 
-    let git_path = stoke_media::sidecar_path_for(norm_path)
-        .ok()
-        .map(|sidecar_rel| {
-            let asset_root = state
-                .content_store
-                .config()
-                .storage
-                .asset_root
-                .trim_end_matches('/')
-                .to_owned();
-            format!("{asset_root}/{sidecar_rel}")
-        });
+    let git_paths = state.media_git_paths(&[norm_path]).await;
 
-    if auto_commit
-        && let Some(ref path) = git_path
-    {
+    if auto_commit && !git_paths.is_empty() {
         state
             .auto_commit_if_enabled(
-                std::slice::from_ref(path),
+                &git_paths,
                 "assets",
                 "update",
                 norm_path,
@@ -452,7 +439,7 @@ async fn apply_validated_alt_text(
             .await;
     }
 
-    Ok(git_path)
+    Ok(git_paths)
 }
 
 /// Loads pending `alt_text` and `seo_metadata` proposals separately (avoiding cross-kind
@@ -1413,12 +1400,12 @@ pub async fn approve_all_proposals(
         match apply_validated_alt_text(&state, &user, prop_id, &norm_path, &alt, caption, false)
             .await
         {
-            Ok(maybe_git_path) => {
+            Ok(batch_paths) => {
                 approved_count += 1;
-                if let Some(gp) = maybe_git_path
-                    && seen_git_paths.insert(gp.clone())
-                {
-                    git_paths.push(gp);
+                for gp in batch_paths {
+                    if seen_git_paths.insert(gp.clone()) {
+                        git_paths.push(gp);
+                    }
                 }
             }
             Err(_) => {
