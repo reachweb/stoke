@@ -19,10 +19,18 @@ export interface FieldLocalizationRenderMeta {
 export interface FieldRenderContext {
     /** Active site handle for relation searches and inline term creation. */
     site: string;
-    /** Active collection handle (for slideout breadcrumbs like `Opened from: Articles`). */
+    /** Active collection handle (for `{collection}` route previews in `SlugField`). */
+    collectionHandle?: string;
+    /** Active collection title (for slideout breadcrumbs like `Opened from: Articles`). */
     collectionTitle?: string;
     /** Route pattern for live URI previews on `SlugField` (e.g. `/blog/{year}/{slug}`). */
     routePattern?: string | null;
+    /** Structured collection ancestor path for `{parent_uri}` route previews in `SlugField`. */
+    parentUri?: string | null;
+    /** Active entry ID for `{id}` route previews in `SlugField`. */
+    entryId?: string | null;
+    /** Active entry publish timestamp (ISO 8601) for `{year}`/`{month}`/`{day}` route previews. */
+    publishedAt?: string | null;
     /** Color presets sourced from `config/stoke.yaml` (eliminating hardcoded hex literals in TSX). */
     colorPresets?: string[];
     /** Multi-site localization state for inherited / localizable / outdated field chrome (`T5.8`). */

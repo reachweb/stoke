@@ -243,8 +243,12 @@ function EntrySlideoutBody({
 
     const fieldContext = useSlideoutFieldContext({
         site: payload?.entry.site ?? 'default',
+        collectionHandle: payload?.collection.handle,
         collectionTitle: payload?.collection.title,
         routePattern: payload?.collection.route,
+        parentUri: payload?.entry.parentUri ?? null,
+        entryId: payload?.entry.id ?? null,
+        publishedAt: payload?.entry.publishedAt ?? null,
         colorPresets: payload?.colorPresets,
         parentTitle: payload?.collection.title ?? layer.title,
         hydratedRelations: payload?.hydratedRelations,

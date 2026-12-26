@@ -487,6 +487,7 @@ export interface EntryEditorData {
     originId?: string | null;
     slug: string;
     uri?: string | null;
+    parentUri?: string | null;
     status: string;
     publishedAt?: string | null;
     updatedAt?: string | null;

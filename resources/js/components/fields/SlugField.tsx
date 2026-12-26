@@ -15,27 +15,114 @@ export function slugifyText(raw: string): string {
         .replace(/-{2,}/g, '-');
 }
 
-function renderRoutePreview(routePattern: string | null | undefined, slug: string): {
+export interface RoutePreviewContext {
+    parentUri?: string | null;
+    publishedAt?: string | null;
+    collection?: string | null;
+    site?: string | null;
+    id?: string | null;
+}
+
+export interface RoutePreviewParts {
     prefix: string;
     slugPart: string;
-} {
-    const cleanSlug = slug.trim() || 'your-slug';
-    if (!routePattern) {
-        return { prefix: '/', slugPart: cleanSlug };
+    suffix: string;
+}
+
+function normalizeRouteUri(raw: string): string {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+        return '/';
     }
-    const year = String(new Date().getUTCFullYear());
-    const replaced = routePattern
-        .replace('{year}', year)
-        .replace('{parent_uri}/', '')
-        .replace('{parent_uri}', '');
-    const idx = replaced.indexOf('{slug}');
-    if (idx === -1) {
-        const base = replaced.endsWith('/') ? replaced : `${replaced}/`;
-        return { prefix: base, slugPart: cleanSlug };
+    const withLeading = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+    const collapsed = withLeading.replace(/\/{2,}/g, '/');
+    if (collapsed.length > 1 && collapsed.endsWith('/')) {
+        return collapsed.slice(0, -1);
+    }
+    return collapsed || '/';
+}
+
+function extractUtcDateParts(publishedAt: string | null | undefined): {
+    year: string;
+    month: string;
+    day: string;
+} {
+    const trimmed = typeof publishedAt === 'string' ? publishedAt.trim() : '';
+    if (!trimmed) {
+        return { year: '', month: '', day: '' };
+    }
+    const parsed = new Date(trimmed);
+    if (Number.isNaN(parsed.getTime())) {
+        return { year: '', month: '', day: '' };
     }
     return {
-        prefix: replaced.slice(0, idx),
+        year: String(parsed.getUTCFullYear()).padStart(4, '0'),
+        month: String(parsed.getUTCMonth() + 1).padStart(2, '0'),
+        day: String(parsed.getUTCDate()).padStart(2, '0'),
+    };
+}
+
+/**
+ * Computes the live public URI preview matching `stoke_core::store::substitute_entry_route`
+ * and `normalize_uri`.
+ *
+ * - Returns `null` when no route pattern is configured (unrouted collections have no public URL).
+ * - Preserves literal routes without `{slug}` (e.g. `route: /` previews as `/`, never `/home`).
+ * - Substitutes `{parent_uri}`, `{year}`, `{month}`, `{day}` (UTC from `publishedAt`),
+ *   `{collection}`, `{site}`, and `{id}` cleanly.
+ */
+export function renderRoutePreview(
+    routePattern: string | null | undefined,
+    slug: string,
+    ctx?: RoutePreviewContext,
+): RoutePreviewParts | null {
+    const trimmedPattern = typeof routePattern === 'string' ? routePattern.trim() : '';
+    if (!trimmedPattern) {
+        return null;
+    }
+
+    const parentUri = (ctx?.parentUri ?? '').trim().replace(/^\/+|\/+$/g, '');
+    const { year, month, day } = extractUtcDateParts(ctx?.publishedAt);
+    const collection = (ctx?.collection ?? '').trim();
+    const site = (ctx?.site ?? '').trim();
+    const entryId = (ctx?.id ?? '').trim() || '{id}';
+
+    const substitutedBase = trimmedPattern
+        .replaceAll('{parent_uri}', parentUri)
+        .replaceAll('{year}', year)
+        .replaceAll('{month}', month)
+        .replaceAll('{day}', day)
+        .replaceAll('{collection}', collection)
+        .replaceAll('{site}', site)
+        .replaceAll('{id}', entryId);
+
+    if (!substitutedBase.includes('{slug}')) {
+        return {
+            prefix: normalizeRouteUri(substitutedBase),
+            slugPart: '',
+            suffix: '',
+        };
+    }
+
+    const cleanSlug = slug.trim().replace(/^\/+|\/+$/g, '') || 'your-slug';
+    const sentinel = '\u0000STOKE_SLUG\u0000';
+    const withSentinel = substitutedBase
+        .replace('{slug}', sentinel)
+        .replaceAll('{slug}', cleanSlug);
+    const normalized = normalizeRouteUri(withSentinel);
+    const sentinelIdx = normalized.indexOf(sentinel);
+    if (sentinelIdx === -1) {
+        return {
+            prefix: normalized,
+            slugPart: '',
+            suffix: '',
+        };
+    }
+
+    return {
+        prefix: normalized.slice(0, sentinelIdx),
         slugPart: cleanSlug,
+        suffix: normalized.slice(sentinelIdx + sentinel.length),
     };
 }
 
@@ -97,7 +184,13 @@ export function SlugField({
 
     const routePattern =
         typeof field.config?.route === 'string' ? field.config.route : context?.routePattern;
-    const preview = renderRoutePreview(routePattern, strVal);
+    const preview = renderRoutePreview(routePattern, strVal, {
+        parentUri: context?.parentUri,
+        publishedAt: context?.publishedAt,
+        collection: context?.collectionHandle,
+        site: context?.site,
+        id: context?.entryId,
+    });
 
     return (
         <FieldWrapper
@@ -111,13 +204,18 @@ export function SlugField({
             error={error}
             headerMeta={locked && lockedHint ? <span>{lockedHint}</span> : undefined}
             footerMeta={
-                <div className="flex items-center gap-1.5 font-mono text-[11px] text-ink-muted">
-                    <Link2 className="h-3 w-3 shrink-0" aria-hidden="true" />
-                    <span className="truncate">
-                        <span>{preview.prefix}</span>
-                        <span className="text-ink-secondary">{preview.slugPart}</span>
-                    </span>
-                </div>
+                preview ? (
+                    <div className="flex items-center gap-1.5 font-mono text-[11px] text-ink-muted">
+                        <Link2 className="h-3 w-3 shrink-0" aria-hidden="true" />
+                        <span className="truncate" data-testid="slug-route-preview">
+                            <span>{preview.prefix}</span>
+                            {preview.slugPart && (
+                                <span className="text-ink-secondary">{preview.slugPart}</span>
+                            )}
+                            {preview.suffix && <span>{preview.suffix}</span>}
+                        </span>
+                    </div>
+                ) : undefined
             }
         >
             <div className="relative flex items-center">

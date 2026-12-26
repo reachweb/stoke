@@ -880,4 +880,154 @@ describe('T4.5 Entries/Index & Taxonomies/Index — DataTable, bulk actions, del
         fireEvent.click(screen.getAllByRole('button', { name: /New tag/i })[0]);
         expect(screen.getByRole('heading', { name: 'New Tag' })).toBeInTheDocument();
     });
+
+    it('renders accurate SlugField route previews for literal routes, unrouted collections, and all route tokens', () => {
+        const slugField = {
+            handle: 'slug',
+            display: 'Slug',
+            type: 'slug' as const,
+            config: { from: 'title' },
+        };
+
+        // 1. Literal root route `/` with slug `home` must show `/` (NOT `/home`)
+        const rootRender = render(
+            <SlugField
+                field={slugField}
+                name="slug"
+                id="slug-root"
+                value="home"
+                onChange={vi.fn()}
+                context={{ site: 'default', routePattern: '/' }}
+            />,
+        );
+        expect(screen.getByTestId('slug-route-preview')).toHaveTextContent(/^\/$/);
+        rootRender.unmount();
+
+        // 2. Literal non-root route `/about` without `{slug}` must show `/about` (NOT `/about/company`)
+        const literalRender = render(
+            <SlugField
+                field={slugField}
+                name="slug"
+                id="slug-literal"
+                value="company"
+                onChange={vi.fn()}
+                context={{ site: 'default', routePattern: '/about' }}
+            />,
+        );
+        expect(screen.getByTestId('slug-route-preview')).toHaveTextContent(/^\/about$/);
+        literalRender.unmount();
+
+        // 3. Unrouted collection (`routePattern: null` or `undefined`) must NOT render a fake `/slug` URL
+        const unroutedRender = render(
+            <SlugField
+                field={slugField}
+                name="slug"
+                id="slug-unrouted"
+                value="team-member"
+                onChange={vi.fn()}
+                context={{ site: 'default', routePattern: null }}
+            />,
+        );
+        expect(screen.queryByTestId('slug-route-preview')).not.toBeInTheDocument();
+        expect(screen.queryByText('/team-member')).not.toBeInTheDocument();
+        unroutedRender.unmount();
+
+        // 4. Dated route uses `publishedAt` UTC parts (`{year}`, `{month}`, `{day}`), never today's date
+        const datedRender = render(
+            <SlugField
+                field={slugField}
+                name="slug"
+                id="slug-dated"
+                value="field-notes"
+                onChange={vi.fn()}
+                context={{
+                    site: 'default',
+                    routePattern: '/articles/{year}/{month}/{day}/{slug}',
+                    publishedAt: '2023-07-04T15:30:00Z',
+                }}
+            />,
+        );
+        expect(screen.getByTestId('slug-route-preview')).toHaveTextContent(
+            /^\/articles\/2023\/07\/04\/field-notes$/,
+        );
+        datedRender.unmount();
+
+        // 5. Undated entry on a dated route collapses empty date segments (matching Rust `substitute_entry_route`)
+        const undatedRender = render(
+            <SlugField
+                field={slugField}
+                name="slug"
+                id="slug-undated"
+                value="draft-note"
+                onChange={vi.fn()}
+                context={{
+                    site: 'default',
+                    routePattern: '/articles/{year}/{month}/{day}/{slug}',
+                    publishedAt: null,
+                }}
+            />,
+        );
+        expect(screen.getByTestId('slug-route-preview')).toHaveTextContent(
+            /^\/articles\/draft-note$/,
+        );
+        undatedRender.unmount();
+
+        // 6. All metadata & structured tokens (`{site}`, `{collection}`, `{id}`, `{parent_uri}`, suffix)
+        const fullTokensRender = render(
+            <SlugField
+                field={slugField}
+                name="slug"
+                id="slug-tokens"
+                value="routing"
+                onChange={vi.fn()}
+                context={{
+                    site: 'fr',
+                    collectionHandle: 'docs',
+                    entryId: '01JDOCS0000000000000000001',
+                    parentUri: 'guides/basics',
+                    routePattern: '/{site}/{collection}/{parent_uri}/{id}/{slug}.html',
+                }}
+            />,
+        );
+        expect(screen.getByTestId('slug-route-preview')).toHaveTextContent(
+            /^\/fr\/docs\/guides\/basics\/01JDOCS0000000000000000001\/routing\.html$/,
+        );
+        fullTokensRender.unmount();
+
+        // 7. Create mode keeps `{id}` placeholder when entryId is unset, timezone offsets resolve in UTC,
+        //    and empty slug on literal `/` still shows `/` rather than `/your-slug`
+        const createIdRender = render(
+            <SlugField
+                field={slugField}
+                name="slug"
+                id="slug-create-id"
+                value="new-item"
+                onChange={vi.fn()}
+                context={{
+                    site: 'default',
+                    collectionHandle: 'items',
+                    entryId: null,
+                    publishedAt: '2025-12-31T23:30:00-05:00',
+                    routePattern: '/{collection}/{year}/{month}/{day}/{id}/{slug}',
+                }}
+            />,
+        );
+        expect(screen.getByTestId('slug-route-preview')).toHaveTextContent(
+            /^\/items\/2026\/01\/01\/\{id\}\/new-item$/,
+        );
+        createIdRender.unmount();
+
+        const emptySlugRootRender = render(
+            <SlugField
+                field={slugField}
+                name="slug"
+                id="slug-empty-root"
+                value=""
+                onChange={vi.fn()}
+                context={{ site: 'default', routePattern: '/' }}
+            />,
+        );
+        expect(screen.getByTestId('slug-route-preview')).toHaveTextContent(/^\/$/);
+        emptySlugRootRender.unmount();
+    });
 });

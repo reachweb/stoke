@@ -335,6 +335,7 @@ pub struct EntryEditorDataDto {
     pub origin_id: Option<String>,
     pub slug: String,
     pub uri: Option<String>,
+    pub parent_uri: Option<String>,
     pub status: String,
     pub published_at: Option<String>,
     pub updated_at: Option<String>,
@@ -1945,6 +1946,11 @@ async fn build_editor_payload(
             let data_value = build_effective_editor_data(graph, entry, &all_fields);
             let backlinks =
                 collect_backlinks_for_targets(graph, std::slice::from_ref(&entry.id), cp_prefix);
+            let parent_uri = graph
+                .tree_meta_by_entry_id
+                .get(&entry.id)
+                .map(|meta| meta.parent_uri.clone())
+                .filter(|p| !p.is_empty());
             let dto = EntryEditorDataDto {
                 id: Some(entry.id.clone()),
                 collection: entry.collection.clone(),
@@ -1953,6 +1959,7 @@ async fn build_editor_payload(
                 origin_id: entry.origin_id.clone(),
                 slug: entry.slug.clone(),
                 uri: entry.uri.clone(),
+                parent_uri,
                 status: status_slug(entry.status).to_owned(),
                 published_at: entry.published_at.map(|dt| dt.to_rfc3339()),
                 updated_at: Some(entry.updated_at.to_rfc3339()),
@@ -1980,6 +1987,7 @@ async fn build_editor_payload(
                 origin_id: None,
                 slug: String::new(),
                 uri: None,
+                parent_uri: None,
                 status: "draft".to_owned(),
                 published_at: None,
                 updated_at: None,
