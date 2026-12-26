@@ -39,25 +39,29 @@ let currentMockUser = {
     primaryRole: 'Admin',
     permissions: ['*'],
 };
+let currentMockNavOverride: SharedPageProps['nav'] | null | undefined = undefined;
 
 function buildMockSharedProps(): SharedPageProps {
+    const defaultNav: SharedPageProps['nav'] = {
+        collections: [
+            { handle: 'articles', title: 'Articles', entryCount: 42, routePattern: '/blog/{year}/{slug}' },
+            { handle: 'pages', title: 'Pages', entryCount: 8, routePattern: '/{slug}' },
+            { handle: 'changelog', title: 'Changelog', entryCount: 12, routePattern: '/changelog/{slug}' },
+        ],
+        taxonomies: [{ handle: 'tags', title: 'Tags', termCount: 14 }],
+        globals: [{ handle: 'site', title: 'Site settings' }],
+        navigationsCount: 2,
+        assetsCount: 218,
+        git: { enabled: true, isRepo: true, branch: 'main', ahead: 2, syncedLabel: 'synced 2m ago' },
+    };
     return {
         brand: currentMockBrand,
         auth: {
             user: currentMockUser,
         },
-        nav: {
-            collections: [
-                { handle: 'articles', title: 'Articles', entryCount: 42, routePattern: '/blog/{year}/{slug}' },
-                { handle: 'pages', title: 'Pages', entryCount: 8, routePattern: '/{slug}' },
-                { handle: 'changelog', title: 'Changelog', entryCount: 12, routePattern: '/changelog/{slug}' },
-            ],
-            taxonomies: [{ handle: 'tags', title: 'Tags', termCount: 14 }],
-            globals: [{ handle: 'site', title: 'Site settings' }],
-            navigationsCount: 2,
-            assetsCount: 218,
-            git: { enabled: true, branch: 'main', ahead: 2, syncedLabel: 'synced 2m ago' },
-        },
+        nav: (currentMockNavOverride === null
+            ? undefined
+            : (currentMockNavOverride ?? defaultNav)) as SharedPageProps['nav'],
         sites: [
             {
                 handle: 'default',
@@ -128,6 +132,7 @@ describe('T4.2 StudioLayout, Dashboard & StudioPortalContext', () => {
         resetFlashToastsForTests();
         currentMockFlash = {};
         currentMockPropFlash = {};
+        currentMockNavOverride = undefined;
         currentMockBrand = {
             name: 'Stoke',
             logoSvg: null,
@@ -513,5 +518,119 @@ describe('T4.2 StudioLayout, Dashboard & StudioPortalContext', () => {
             </TooltipProvider>,
         );
         expect(mockToastSuccess).toHaveBeenCalledTimes(1);
+    });
+
+    it('never claims synced, shows a branch, or renders a green dot without a Git repo across expanded rail, collapsed rail, and mobile drawer', () => {
+        const scenarios: Array<{
+            label: string;
+            nav: SharedPageProps['nav'] | null;
+        }> = [
+            {
+                label: 'backend non-repo payload',
+                nav: {
+                    collections: [],
+                    taxonomies: [],
+                    globals: [],
+                    navigationsCount: 0,
+                    assetsCount: 0,
+                    git: {
+                        enabled: false,
+                        isRepo: false,
+                        branch: '',
+                        ahead: 0,
+                        syncedLabel: 'local files',
+                    },
+                },
+            },
+            {
+                label: 'non-repo payload with stale branch and synced label',
+                nav: {
+                    collections: [],
+                    taxonomies: [],
+                    globals: [],
+                    navigationsCount: 0,
+                    assetsCount: 0,
+                    git: {
+                        enabled: true,
+                        isRepo: false,
+                        branch: 'main',
+                        ahead: 3,
+                        syncedLabel: 'synced',
+                    },
+                },
+            },
+            {
+                label: 'omitted nav fallback',
+                nav: null,
+            },
+        ];
+
+        for (const scenario of scenarios) {
+            currentMockNavOverride = scenario.nav;
+
+            // 1. Expanded rail + mobile drawer
+            const expanded = render(
+                <TooltipProvider>
+                    <StudioLayout breadcrumbs={[{ label: 'Home' }]} activeSection="home">
+                        <div>{scenario.label}</div>
+                    </StudioLayout>
+                </TooltipProvider>,
+            );
+
+            const railStatus = screen.getByTestId('rail-git-status');
+            expect(railStatus).toHaveTextContent('local files');
+            expect(railStatus.textContent).not.toMatch(/main|synced/i);
+            expect(screen.getByTestId('rail-git-dot').className).not.toContain('bg-published');
+            expect(screen.queryByText(/ahead/i)).not.toBeInTheDocument();
+
+            // Open mobile drawer and verify its footer too
+            fireEvent.click(screen.getByRole('button', { name: 'Open navigation menu' }));
+            const mobileStatus = screen.getByTestId('mobile-git-status');
+            expect(mobileStatus).toHaveTextContent('local files');
+            expect(mobileStatus.textContent).not.toMatch(/main|synced/i);
+            expect(screen.getByTestId('mobile-git-dot').className).not.toContain('bg-published');
+            expanded.unmount();
+
+            // 2. Collapsed rail (focusMode / collapseRail)
+            const collapsed = render(
+                <TooltipProvider>
+                    <StudioLayout breadcrumbs={[{ label: 'Home' }]} activeSection="home" collapseRail>
+                        <div>{scenario.label}</div>
+                    </StudioLayout>
+                </TooltipProvider>,
+            );
+            const collapsedDot = screen.getByTestId('collapsed-rail-git-dot');
+            expect(collapsedDot).toHaveAttribute('aria-label', 'local files');
+            expect(collapsedDot.className).not.toContain('bg-published');
+            collapsed.unmount();
+        }
+
+        // 3. Real Git repository shows branch, status label, and green dot in all three views
+        currentMockNavOverride = undefined;
+        const repoExpanded = render(
+            <TooltipProvider>
+                <StudioLayout breadcrumbs={[{ label: 'Home' }]} activeSection="home">
+                    <div>Real repo</div>
+                </StudioLayout>
+            </TooltipProvider>,
+        );
+        expect(screen.getByTestId('rail-git-status')).toHaveTextContent('main · synced 2m ago');
+        expect(screen.getByTestId('rail-git-dot').className).toContain('bg-published');
+        fireEvent.click(screen.getByRole('button', { name: 'Open navigation menu' }));
+        expect(screen.getByTestId('mobile-git-status')).toHaveTextContent('main · synced 2m ago');
+        expect(screen.getByTestId('mobile-git-dot').className).toContain('bg-published');
+        repoExpanded.unmount();
+
+        const repoCollapsed = render(
+            <TooltipProvider>
+                <StudioLayout breadcrumbs={[{ label: 'Home' }]} activeSection="home" collapseRail>
+                    <div>Real repo collapsed</div>
+                </StudioLayout>
+            </TooltipProvider>,
+        );
+        const repoCollapsedDot = screen.getByTestId('collapsed-rail-git-dot');
+        expect(repoCollapsedDot).toHaveAttribute('aria-label', 'main · synced 2m ago');
+        expect(repoCollapsedDot.className).toContain('bg-published');
+        repoCollapsed.unmount();
     });
 });

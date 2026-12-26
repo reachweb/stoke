@@ -1787,3 +1787,54 @@ async fn cp_login_throttles_ipv6_by_slash_64_and_preserves_exact_ip_in_audit_log
 
     Ok(())
 }
+
+#[laravel::test]
+async fn shared_nav_git_never_claims_synced_or_branch_when_not_a_git_repo() -> laravel::Result<()> {
+    let workspace = tempfile::TempDir::new().expect("temp workspace");
+    let opts = stoke_core::scaffold::ScaffoldOptions {
+        name: "No Git Site".to_owned(),
+        preset: stoke_core::scaffold::ScaffoldPreset::Minimal,
+        frontend: stoke_core::scaffold::ScaffoldFrontend::default(),
+        force: false,
+    };
+    stoke_core::scaffold::init_workspace(workspace.path(), &opts).expect("init workspace");
+
+    // Deliberately enable `git.enabled: true` in config even though there is NO `.git/` directory.
+    let app = app::app::configure_with_root(workspace.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("STOKE_GIT_ENABLED", "true"),
+            ("STOKE_GIT_BRANCH", "main"),
+        ])
+        .refresh_database()
+        .create();
+
+    app.scope(async || {
+        let user = create!(User {
+            name: "Local Editor",
+            email: "local@fieldnotes.dev",
+            password: "LocalEditorPass2026!",
+            is_super_admin: true,
+        })
+        .await?;
+
+        let resp = app.get("/cp").acting_as(&user).await;
+        resp.assert_ok();
+        let page = resp.assert_inertia();
+        let git = &page.page().props["nav"]["git"];
+        assert_eq!(git["isRepo"], serde_json::json!(false), "got git={git}");
+        assert_eq!(git["enabled"], serde_json::json!(false), "got git={git}");
+        assert_eq!(git["branch"], serde_json::json!(""), "got git={git}");
+        assert_eq!(git["ahead"], serde_json::json!(0), "got git={git}");
+        assert_eq!(
+            git["syncedLabel"],
+            serde_json::json!("local files"),
+            "got git={git}"
+        );
+
+        Ok(())
+    })
+    .await
+}

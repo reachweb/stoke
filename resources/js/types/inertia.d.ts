@@ -43,6 +43,7 @@ export interface SharedNavGlobal {
 
 export interface SharedGitSummary {
     enabled: boolean;
+    isRepo?: boolean;
     branch: string;
     ahead: number;
     syncedLabel: string;

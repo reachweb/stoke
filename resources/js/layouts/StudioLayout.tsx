@@ -228,8 +228,19 @@ export function StudioLayout({
         globals: [],
         navigationsCount: 0,
         assetsCount: 0,
-        git: { enabled: false, branch: 'main', ahead: 0, syncedLabel: 'synced' },
+        git: { enabled: false, isRepo: false, branch: '', ahead: 0, syncedLabel: 'local files' },
     };
+    const gitBranch = (nav.git?.branch ?? '').trim();
+    const hasGitRepo =
+        (typeof nav.git?.isRepo === 'boolean' ? nav.git.isRepo : Boolean(nav.git?.enabled)) &&
+        gitBranch.length > 0;
+    const rawGitLabel = (nav.git?.syncedLabel ?? '').trim();
+    const gitStatusText = hasGitRepo
+        ? `${gitBranch} · ${rawGitLabel || 'clean'}`
+        : rawGitLabel && !rawGitLabel.toLowerCase().startsWith('synced')
+          ? rawGitLabel
+          : 'local files';
+    const gitDotClass = hasGitRepo ? 'bg-published' : 'bg-ink-disabled';
     const sites: SharedSite[] = page.props.sites ?? [];
     const activeSite: SharedSite = page.props.activeSite ??
         sites[0] ?? {
@@ -358,7 +369,7 @@ export function StudioLayout({
                 label: 'Git',
                 href: `${cpPrefix}/git`,
                 icon: GitBranch,
-                ahead: nav.git.ahead,
+                ahead: hasGitRepo ? nav.git.ahead : 0,
             },
             {
                 key: 'ai-inbox',
@@ -376,7 +387,7 @@ export function StudioLayout({
                 lockedTitle: 'Requires the settings.manage permission',
             },
         ],
-        [aiPendingCount, cpPrefix, isLocked, nav.git.ahead],
+        [aiPendingCount, cpPrefix, hasGitRepo, isLocked, nav.git.ahead],
     );
 
     const brandInitial = brand.name.trim().charAt(0).toUpperCase() || 'S';
@@ -775,13 +786,14 @@ export function StudioLayout({
                                 <TooltipTrigger asChild>
                                     <span className="inline-flex h-7 w-7 items-center justify-center">
                                         <span
-                                            className="h-2 w-2 rounded-full bg-published"
-                                            aria-label={`${nav.git.branch} · ${nav.git.syncedLabel}`}
+                                            data-testid="collapsed-rail-git-dot"
+                                            className={cn('h-2 w-2 rounded-full', gitDotClass)}
+                                            aria-label={gitStatusText}
                                         />
                                     </span>
                                 </TooltipTrigger>
                                 <TooltipContent side="right">
-                                    {nav.git.branch} · {nav.git.syncedLabel}
+                                    {gitStatusText}
                                 </TooltipContent>
                             </Tooltip>
                         ) : (
@@ -797,11 +809,12 @@ export function StudioLayout({
                     ) : (
                         <>
                             <span
-                                className="h-1.5 w-1.5 shrink-0 rounded-full bg-published"
+                                data-testid="rail-git-dot"
+                                className={cn('h-1.5 w-1.5 shrink-0 rounded-full', gitDotClass)}
                                 aria-hidden="true"
                             />
-                            <span className="truncate">
-                                {nav.git.branch} · {nav.git.syncedLabel}
+                            <span data-testid="rail-git-status" className="truncate">
+                                {gitStatusText}
                             </span>
                         </>
                     )}
@@ -858,10 +871,12 @@ export function StudioLayout({
 
                     <div className="shrink-0 border-t border-border px-4 pb-6 pt-3">
                         <div className="flex items-center gap-2 px-0.5 pb-3 font-mono text-xs text-ink-muted">
-                            <span className="h-1.5 w-1.5 rounded-full bg-published" aria-hidden="true" />
-                            <span>
-                                {nav.git.branch} · {nav.git.syncedLabel}
-                            </span>
+                            <span
+                                data-testid="mobile-git-dot"
+                                className={cn('h-1.5 w-1.5 rounded-full', gitDotClass)}
+                                aria-hidden="true"
+                            />
+                            <span data-testid="mobile-git-status">{gitStatusText}</span>
                         </div>
                         <div className="flex items-center gap-2.5">
                             <span
