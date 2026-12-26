@@ -2149,6 +2149,12 @@ pub async fn upload(
         ));
     }
 
+    let is_replace = input
+        .replace_path
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+
     let target_rel_path = if let Some(raw_replace) = input
         .replace_path
         .as_deref()
@@ -2293,6 +2299,15 @@ pub async fn upload(
         uploaded.meta.as_ref().and_then(|m| m.content_hash.clone()),
     )
     .await;
+
+    state
+        .auto_commit_media_if_enabled(
+            &[dto.path.as_str()],
+            if is_replace { "replace" } else { "upload" },
+            &dto.path,
+            &stoke_git::GitAuthor::new(&user.name, &user.email),
+        )
+        .await;
 
     Ok(json_no_store(
         StatusCode::CREATED,
@@ -2587,6 +2602,15 @@ pub async fn update_meta(
     )
     .await;
 
+    state
+        .auto_commit_media_if_enabled(
+            &[dto.path.as_str()],
+            "update",
+            &dto.path,
+            &stoke_git::GitAuthor::new(&user.name, &user.email),
+        )
+        .await;
+
     if wants_json_api(&request) {
         return Ok(json_no_store(
             StatusCode::OK,
@@ -2713,6 +2737,15 @@ pub async fn destroy(
         None,
     )
     .await;
+
+    state
+        .auto_commit_media_if_enabled(
+            &[clean_path.as_str()],
+            "delete",
+            &clean_path,
+            &stoke_git::GitAuthor::new(&user.name, &user.email),
+        )
+        .await;
 
     if wants_json_api(&request) {
         return Ok(json_no_store(

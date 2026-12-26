@@ -296,6 +296,28 @@ pub struct StorageConfig {
     pub disks: IndexMap<String, DiskSettings>,
 }
 
+impl StorageConfig {
+    /// Resolves the active local media root path from [`Self::default_disk`], [`Self::disks`],
+    /// and [`Self::asset_root`].
+    ///
+    /// Returns `None` when the active default disk uses a non-local storage driver (such as S3).
+    #[must_use]
+    pub fn active_local_asset_root(&self) -> Option<&str> {
+        let active_disk = self.disks.get(&self.default_disk);
+        if active_disk.is_some_and(|disk| disk.driver != "local") {
+            return None;
+        }
+        let default_asset_root = Self::default().asset_root;
+        let local_root = active_disk
+            .and_then(|d| d.root.as_deref())
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .filter(|&r| self.asset_root == default_asset_root || r != default_asset_root)
+            .unwrap_or(self.asset_root.trim());
+        (!local_root.is_empty()).then_some(local_root)
+    }
+}
+
 impl Default for StorageConfig {
     fn default() -> Self {
         Self {
@@ -435,6 +457,10 @@ pub struct GitConfig {
     pub enabled: bool,
     /// Automatically commit content mutations when enabled.
     pub auto_commit: bool,
+    /// Include the configured local media folder (and `.meta/*.yaml` sidecars) in Git status,
+    /// diffs, commits, and auto-commits. Defaults to `true`; has no effect for remote disks
+    /// (such as S3) or unsafe/out-of-repo media roots.
+    pub track_media: bool,
     /// Target branch for content commits.
     pub branch: String,
     /// Commit message template supporting `{collection}`, `{action}`, `{slug}`.
@@ -446,6 +472,7 @@ impl Default for GitConfig {
         Self {
             enabled: false,
             auto_commit: false,
+            track_media: true,
             branch: "main".to_string(),
             commit_template: "content({collection}): {action} {slug}".to_string(),
         }
@@ -808,6 +835,9 @@ impl StokeConfig {
         }
         if let Some(val) = env("STOKE_GIT_AUTO_COMMIT") {
             self.git.auto_commit = parse_env_bool("STOKE_GIT_AUTO_COMMIT", &val)?;
+        }
+        if let Some(val) = env("STOKE_GIT_TRACK_MEDIA") {
+            self.git.track_media = parse_env_bool("STOKE_GIT_TRACK_MEDIA", &val)?;
         }
         if let Some(val) = env("STOKE_GIT_BRANCH") {
             self.git.branch = val;
@@ -3098,5 +3128,95 @@ git:
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn git_track_media_defaults_true_supports_yaml_and_env_and_active_local_asset_root() {
+        // Default config & YAML omitting `track_media` both default to `true`.
+        let defaults = StokeConfig::default();
+        assert!(defaults.git.track_media);
+        assert_eq!(
+            defaults.storage.active_local_asset_root(),
+            Some("storage/app/public/assets")
+        );
+
+        let from_yaml_omitted = StokeConfig::load_from_str_with_env(
+            "git:\n  enabled: true\n  auto_commit: true\n",
+            env_from(&[]),
+        )
+        .expect("parse git config");
+        assert!(from_yaml_omitted.git.track_media);
+
+        let from_yaml_false = StokeConfig::load_from_str_with_env(
+            "git:\n  enabled: true\n  track_media: false\n",
+            env_from(&[]),
+        )
+        .expect("parse track_media false");
+        assert!(!from_yaml_false.git.track_media);
+
+        // `STOKE_GIT_TRACK_MEDIA` overrides YAML cleanly.
+        let env_disabled = StokeConfig::load_from_str_with_env(
+            "git:\n  track_media: true\n",
+            env_from(&[("STOKE_GIT_TRACK_MEDIA", "false")]),
+        )
+        .expect("env override false");
+        assert!(!env_disabled.git.track_media);
+
+        let env_invalid = StokeConfig::load_from_str_with_env(
+            "",
+            env_from(&[("STOKE_GIT_TRACK_MEDIA", "nope")]),
+        )
+        .expect_err("invalid bool");
+        assert!(matches!(
+            env_invalid,
+            ConfigError::InvalidEnvOverride {
+                var: "STOKE_GIT_TRACK_MEDIA",
+                ..
+            }
+        ));
+
+        // Custom `asset_root` wins over default disk root; explicit custom disk root wins;
+        // S3 returns `None`.
+        let custom_asset_root = StokeConfig::load_from_str_with_env(
+            "storage:\n  asset_root: media/library\n",
+            env_from(&[]),
+        )
+        .expect("custom asset_root");
+        assert_eq!(
+            custom_asset_root.storage.active_local_asset_root(),
+            Some("media/library")
+        );
+
+        let custom_disk_root = StokeConfig::load_from_str_with_env(
+            r#"
+storage:
+  default_disk: uploads
+  disks:
+    uploads:
+      driver: local
+      root: storage/uploads
+      url: /uploads
+"#,
+            env_from(&[]),
+        )
+        .expect("custom disk root");
+        assert_eq!(
+            custom_disk_root.storage.active_local_asset_root(),
+            Some("storage/uploads")
+        );
+
+        let s3_cfg = StokeConfig::load_from_str_with_env(
+            r#"
+storage:
+  default_disk: s3
+  disks:
+    s3:
+      driver: s3
+      bucket: my-media
+"#,
+            env_from(&[]),
+        )
+        .expect("s3 config");
+        assert_eq!(s3_cfg.storage.active_local_asset_root(), None);
     }
 }

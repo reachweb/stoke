@@ -464,6 +464,7 @@ media:
 git:
   enabled: false
   auto_commit: false
+  track_media: true
   branch: main
   commit_template: "content({{collection}}): {{action}} {{slug}}"
 cache:

@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use laravel::config::app::Environment;
 use laravel::config::{Config, Env};
 use sha2::{Digest as _, Sha256};
-use stoke_core::config::{ConfigError, MediaConfig, MediaFit, StokeConfig, StorageConfig};
+use stoke_core::config::{ConfigError, MediaConfig, MediaFit, StokeConfig};
 use stoke_core::models::Entry;
 use stoke_core::search::{NoopSemanticSearch, SearchError, SemanticSearchIndex, SqliteFts5Search};
 use stoke_core::store::{ContentStore, StoreError};
@@ -1500,26 +1500,9 @@ impl AppState {
         let cache_dir = root_dir.join(&config.storage.image_cache_dir);
         let storage_fallback_context = Arc::new(OnceLock::new());
         let active_disk_settings = config.storage.disks.get(&config.storage.default_disk);
-        let stoke_disk: Arc<dyn StokeDisk> = if active_disk_settings
-            .is_some_and(|disk| disk.driver != "local")
+        let stoke_disk: Arc<dyn StokeDisk> = if let Some(local_root_rel) =
+            config.storage.active_local_asset_root()
         {
-            // Non-local disks (e.g. `driver: s3`) resolve lazily through Laravel's configured
-            // storage manager (`LaravelStorageDisk` -> `StokeDiskMediaAdapter`), with a fallback
-            // `Context` cell populated at boot for spawned MCP tasks.
-            Arc::new(LaravelStorageDisk::with_fallback_context(
-                &config.storage.default_disk,
-                Arc::clone(&storage_fallback_context),
-            ))
-        } else {
-            let default_asset_root = StorageConfig::default().asset_root;
-            let local_root_rel = active_disk_settings
-                .and_then(|d| d.root.as_deref())
-                .map(str::trim)
-                .filter(|r| !r.is_empty())
-                .filter(|&r| {
-                    config.storage.asset_root == default_asset_root || r != default_asset_root
-                })
-                .unwrap_or(&config.storage.asset_root);
             let asset_root = if Path::new(local_root_rel).is_absolute() {
                 PathBuf::from(local_root_rel)
             } else {
@@ -1529,6 +1512,14 @@ impl AppState {
                 .and_then(|d| d.url.clone())
                 .unwrap_or_else(|| "/assets".to_owned());
             Arc::new(LocalFsDisk::new(&asset_root).with_url_prefix(url_prefix))
+        } else {
+            // Non-local disks (e.g. `driver: s3`) resolve lazily through Laravel's configured
+            // storage manager (`LaravelStorageDisk` -> `StokeDiskMediaAdapter`), with a fallback
+            // `Context` cell populated at boot for spawned MCP tasks.
+            Arc::new(LaravelStorageDisk::with_fallback_context(
+                &config.storage.default_disk,
+                Arc::clone(&storage_fallback_context),
+            ))
         };
 
         let disk = into_media_disk(stoke_disk);
@@ -1570,7 +1561,7 @@ impl AppState {
         let live_preview_store = Arc::new(PreviewStore::new());
         let sitemap_cache = Arc::new(RwLock::new(HashMap::new()));
         let html_cache = Arc::new(StaticHtmlCache::from_config(&config.cache));
-        let git_service = Arc::new(GitService::new(root_dir.clone()));
+        let git_service = build_git_service(&root_dir, &content_store);
         let git_summary_cache = Arc::new(RwLock::new(None));
         let assets_count_cache = Arc::new(RwLock::new(None));
         let assets_count_epoch = Arc::new(AtomicU64::new(0));
@@ -1646,6 +1637,7 @@ impl AppState {
     /// Overrides the [`ContentStore`] instance (useful in integration tests).
     #[must_use]
     pub fn with_content_store(mut self, content_store: Arc<ContentStore>) -> Self {
+        self.git_service = build_git_service(&self.root_dir, &content_store);
         self.content_store = content_store;
         self.search_index = Arc::new(OnceCell::new());
         self
@@ -1800,6 +1792,55 @@ impl AppState {
         self.media_resolver.invalidate_sidecar_cache(None);
     }
 
+    /// Resolves repo-relative Git paths (each asset plus its `.meta/*.yaml` sidecar) when local
+    /// media Git tracking is active and safe, returning an empty list when disabled, on remote
+    /// disks (e.g. S3), or when the configured media folder is outside safe repo boundaries.
+    pub async fn media_git_paths(&self, asset_paths: &[&str]) -> Vec<String> {
+        let Some(media_prefix) = self.git_service.allowed_media_prefix_async().await else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(asset_paths.len() * 2);
+        let mut seen = std::collections::HashSet::with_capacity(asset_paths.len() * 2);
+        for raw in asset_paths {
+            let trimmed = raw.trim().trim_start_matches('/');
+            let Ok(norm) = stoke_media::normalize_asset_rel_path(trimmed) else {
+                continue;
+            };
+            let asset_git = format!("{media_prefix}{norm}");
+            if seen.insert(asset_git.clone()) {
+                out.push(asset_git);
+            }
+            if let Ok(sidecar_rel) = stoke_media::sidecar_path_for(&norm) {
+                let sidecar_git = format!("{media_prefix}{sidecar_rel}");
+                if seen.insert(sidecar_git.clone()) {
+                    out.push(sidecar_git);
+                }
+            }
+        }
+        out
+    }
+
+    /// Triggers a best-effort `git.auto_commit` for one or more media asset paths alongside their
+    /// matching `.meta/*.yaml` sidecars (pass `[old_path, new_path]` for renames/moves).
+    ///
+    /// Never fails callers if the workspace is not a Git repo, `git.auto_commit` or
+    /// `git.track_media` is `false`, the active disk is remote (e.g. S3), or Git fails.
+    pub async fn auto_commit_media_if_enabled(
+        &self,
+        asset_paths: &[&str],
+        action: &str,
+        subject: &str,
+        author: &GitAuthor,
+    ) {
+        self.invalidate_git_summary_cache();
+        let paths = self.media_git_paths(asset_paths).await;
+        if paths.is_empty() {
+            return;
+        }
+        self.auto_commit_if_enabled(&paths, "assets", action, subject, author)
+            .await;
+    }
+
     /// Triggers a best-effort `git.auto_commit` for `paths` when enabled in `config/stoke.yaml`.
     ///
     /// Never fails callers if the workspace is not a Git repo or `git.auto_commit` is `false`.
@@ -1825,6 +1866,18 @@ impl AppState {
             self.invalidate_git_summary_cache();
         }
     }
+}
+
+fn build_git_service(root_dir: &Path, content_store: &Arc<ContentStore>) -> Arc<GitService> {
+    let git_root = root_dir.to_path_buf();
+    let store_for_git = Arc::clone(content_store);
+    Arc::new(GitService::with_media_prefix_resolver(
+        root_dir.to_path_buf(),
+        Arc::new(move || {
+            let cfg = store_for_git.config();
+            stoke_git::resolve_allowed_media_prefix(&git_root, &cfg)
+        }),
+    ))
 }
 
 impl Default for AppState {

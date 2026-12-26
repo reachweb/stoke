@@ -20,7 +20,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use stoke_git::{
     ChangedFile, CommitRecord, DEFAULT_LOG_LIMIT, FileDiff, GitAuthor, GitError, GitSummary,
-    validate_allowlisted_path,
 };
 
 use crate::compat::inertia::{FieldError, render_cp, to_invalid_input};
@@ -125,6 +124,7 @@ struct CommitPayload {
 fn category_label(cat: &str) -> &'static str {
     match cat {
         "content" => "Content",
+        "media" => "Media",
         "blueprints" => "Blueprints",
         "fieldsets" => "Fieldsets",
         "blocks" => "Blocks",
@@ -470,28 +470,6 @@ pub async fn diff(
                 "message": "Query parameter 'path' is required.",
             }),
         ));
-    }
-
-    if let Err(err) = validate_allowlisted_path(state.root(), raw_path) {
-        return match err {
-            GitError::DisallowedPath { reason, .. } => Ok(json_no_store(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                json!({
-                    "ok": false,
-                    "error": "disallowed_path",
-                    "message": reason,
-                }),
-            )),
-            GitError::NotARepository { .. } => Ok(json_no_store(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                json!({
-                    "ok": false,
-                    "error": "not_a_repository",
-                    "message": "Workspace is not a Git repository.",
-                }),
-            )),
-            other => Err(other.into()),
-        };
     }
 
     match state.git_service.diff_file(raw_path).await {

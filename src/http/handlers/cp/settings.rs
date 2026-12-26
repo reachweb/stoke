@@ -391,6 +391,7 @@ pub async fn index(
         "enabled": config.git.enabled,
         "branch": config.git.branch,
         "autoCommit": config.git.auto_commit,
+        "trackMedia": config.git.track_media,
         "commitTemplate": config.git.commit_template,
     });
 

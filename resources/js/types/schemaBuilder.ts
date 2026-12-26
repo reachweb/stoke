@@ -248,6 +248,7 @@ export interface SettingsIndexPayload {
         enabled: boolean;
         branch: string;
         autoCommit: boolean;
+        trackMedia?: boolean;
         commitTemplate: string;
     };
     mcp: {

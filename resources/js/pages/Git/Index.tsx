@@ -126,7 +126,7 @@ interface SplitRow {
     right: DiffLineDto | null;
 }
 
-const CATEGORY_ORDER = ['content', 'blueprints', 'fieldsets', 'blocks', 'templates', 'config'];
+const CATEGORY_ORDER = ['content', 'media', 'blueprints', 'fieldsets', 'blocks', 'templates', 'config'];
 
 function statusBadgeTone(code: string): string {
     switch (code.toUpperCase()) {
@@ -214,7 +214,8 @@ function CommitsSkeleton() {
  *
  * Uses pure-Rust `gix` reads and hardened non-interactive `git` CLI commits scoped strictly to
  * allowlisted flat-file directories (`content/`, `blueprints/`, `fieldsets/`, `blocks/`,
- * `templates/`, `config/`). Heavy initial diff and commit history use Inertia deferred props.
+ * `templates/`, `config/`, plus the configured local media folder when `git.track_media` is on).
+ * Heavy initial diff and commit history use Inertia deferred props.
  */
 export default function GitIndexPage() {
     const props = usePage<GitPageProps>().props;
