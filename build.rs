@@ -62,6 +62,35 @@ fn main() {
         writeln!(out, "pub const EMBEDDED_ASSET_FILES: &[(&str, &[u8])] = &[];")
             .expect("write empty assets");
     }
+
+    emit_upgrade_metadata(&manifest_dir, &out_dir);
+}
+
+fn emit_upgrade_metadata(manifest_dir: &Path, out_dir: &Path) {
+    let target = env::var("TARGET").unwrap_or_else(|_| "unknown".to_owned());
+    let migrations_dir = manifest_dir.join("database/migrations");
+    let mut migration_names: Vec<String> = Vec::new();
+    if let Ok(entries) = fs::read_dir(&migrations_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && path.extension().and_then(|ext| ext.to_str()) == Some("rs")
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            {
+                migration_names.push(stem.to_owned());
+            }
+        }
+    }
+    migration_names.sort();
+
+    let meta_path = out_dir.join("upgrade_metadata.rs");
+    let mut out = fs::File::create(&meta_path).expect("create upgrade_metadata.rs");
+    writeln!(out, "pub const BUILD_TARGET: &str = {target:?};").expect("write BUILD_TARGET");
+    writeln!(out, "pub const EMBEDDED_MIGRATIONS: &[&str] = &[").expect("write start");
+    for name in &migration_names {
+        writeln!(out, "    {name:?},").expect("write migration name");
+    }
+    writeln!(out, "];").expect("write end");
 }
 
 fn collect_files(base: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {

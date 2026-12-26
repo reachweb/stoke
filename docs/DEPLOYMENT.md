@@ -43,6 +43,41 @@ Never commit `.env` or bake secrets into container images. Outside `APP_ENV=loca
 | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `LARAVEL_CLOUD_MODEL_GATEWAY_API_KEY`, `TYPESAFE_API_KEY`, `ELEVENLABS_API_KEY`, `XAI_API_KEY`, `OLLAMA_URL`, `AI_*_PROVIDER` | When `STOKE_AI_ENABLED=true` | Provider API credentials and per-capability provider routing (`AI_PROVIDER`, `AI_EMBEDDINGS_PROVIDER`, `AI_CLASSIFICATION_PROVIDER`, `AI_IMAGES_PROVIDER`, `AI_AUDIO_PROVIDER`, `AI_TRANSCRIPTION_PROVIDER`). AI is opt-in and zero-config safe at boot: missing keys never block startup and are validated lazily per AI call. |
 | `SERVER_IDLE_TIMEOUT` | Optional | HTTP keep-alive idle timeout in seconds (`laravel-rust v0.3+` defaults to `75`). Keep reverse-proxy upstream keep-alive shorter (e.g. `60s`) so proxies close pooled connections before Stoke does; active requests, `/mcp` SSE streams, `/cp/api/ai/*` SSE streams, and WebSockets are unaffected. |
 
+### Upgrading an existing site (`stoke upgrade`)
+
+To upgrade both the `stoke` binary and your site workspace in one step:
+
+```bash
+# Preview available binary updates, pending migrations, outdated skills, and advisories
+stoke upgrade --dry-run
+
+# Upgrade the binary (verified against SHA256SUMS.txt) and apply site upgrades
+stoke upgrade
+```
+
+`stoke upgrade` checks GitHub Releases for a newer binary, verifies its SHA-256 digest against `SHA256SUMS.txt`, runs a pre-swap `--version` smoke check, atomically replaces the executable, and re-execs into the site upgrade pass:
+
+1. Checks Git working-tree cleanliness (warns on uncommitted edits without aborting).
+2. Creates a consistent, owner-only (`0600`) online SQLite backup (`VACUUM INTO`) in `storage/backups/` whenever migrations are pending (`--no-backup` skips).
+3. Applies pending operational SQL migrations (`--skip-migrations` skips).
+4. Synchronizes Stoke's 6 embedded `.agents/skills/stoke-*/SKILL.md` files (preserving custom skills).
+5. Reports drift in editable companion files (`AGENTS.md`, `CLAUDE.md`, `.mcp.json`, `herd.yml`, `.env.example`) without overwriting them — pass `--sync-scaffold` to refresh them (never touches `.env`, `config/stoke.yaml`, schemas, content, or templates).
+6. Checks for stale on-disk Control Panel overrides (`public/vendor/stoke-cp/`, `resources/views/app.html`), `.env` hygiene, worker queue flags, and missing Vite builds.
+7. Rebuilds the operational FTS5 search index (`content_fts`, plus `--semantic` for vector embeddings; `--skip-reindex` skips).
+8. Finishes with `stoke validate` (`--strict`, `--skip-links`, or `--skip-validate`).
+
+For container, PaaS, or package-managed deployments where you swap the binary/image yourself, pass `--site-only`:
+
+```bash
+stoke upgrade --site-only --strict
+```
+
+For CI drift checks (exits `1` if a binary update, pending migration, outdated skill, or validation error exists):
+
+```bash
+stoke upgrade --check --json
+```
+
 > **Upgrade notes (`laravel-rust v0.1.5` -> `v0.5.0`):**
 > - Run `stoke migrate --force` on deploy to apply `2026_12_20_000011_add_jobs_queue_id_index` (`jobs(queue, id)`), `2026_12_20_000012_create_webhook_deliveries` (`webhook_deliveries`), and the three `v0.5.0` AI operational migrations: `2026_12_22_000013_create_agent_conversations_tables` (`agent_conversations` and `agent_conversation_messages`), `2026_12_22_000014_create_entry_embeddings` (`entry_embeddings` — uses the optional `pgvector` extension on PostgreSQL when installed, with automatic binary `embedding_blob` cosine similarity fallback on vanilla PostgreSQL and SQLite), and `2026_12_25_000015_create_ai_proposals` (`ai_proposals`).
 > - Outgoing webhooks run on the `webhooks` queue (`DeliverWebhookJob` / `DeliverDeployWebhookJob`), background AI jobs (such as `ReindexEntryEmbeddingJob` and `ReconcileSemanticEmbeddingsJob`) run on the `ai` queue, and durable workflows run on `default`. Update workers to `stoke queue:work --queue=default,workflows,webhooks,ai` so webhooks, AI jobs, and workflows all drain alongside any in-flight `v0.2.0` `workflows`-queue jobs. In `v0.5.0`, `unique_for` deploy-hook absorption returns `Ok(None)` and suppresses phantom `WebhookDispatched` events.

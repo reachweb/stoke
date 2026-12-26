@@ -283,7 +283,7 @@ fn load_workspace_state_fallible(root: &Path) -> Result<AppState, String> {
     AppState::try_from_config_with_signing_key(root.to_path_buf(), config, signing_key)
 }
 
-async fn sync_operational_content_fts(
+pub(crate) async fn sync_operational_content_fts(
     graph: &stoke_core::store::ContentGraph,
     target_root: &Path,
     as_json: bool,
@@ -329,7 +329,7 @@ async fn sync_operational_content_fts(
     synced
 }
 
-async fn rebuild_semantic_embeddings(
+pub(crate) async fn rebuild_semantic_embeddings(
     state: &AppState,
     graph: &stoke_core::store::ContentGraph,
 ) -> Result<SemanticReindexSummary, String> {

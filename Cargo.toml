@@ -24,6 +24,7 @@ base64 = "0.23"
 blake3 = "1"
 chrono = { version = "0.4", features = ["serde"] }
 fast_image_resize = { version = "6.2", features = ["image", "rayon"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 getrandom = "0.4"
 gix = { version = "0.91", default-features = false, features = ["basic", "status", "revision", "blob-diff", "index", "attributes", "excludes", "sha1", "parallel"] }
 hex = "0.4"
@@ -56,6 +57,7 @@ rmcp = { version = "3.15", default-features = false, features = ["server", "macr
 rusqlite = { version = "0.43", default-features = false, features = ["bundled", "cache"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }
 schemars = { version = "1.2", features = ["derive", "chrono04", "indexmap2", "preserve_order"] }
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize", "serialize"] }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -138,6 +140,10 @@ name = "stoke_init_test"
 path = "tests/integration/stoke_init_test.rs"
 
 [[test]]
+name = "stoke_upgrade_test"
+path = "tests/integration/stoke_upgrade_test.rs"
+
+[[test]]
 name = "skills_consistency"
 path = "tests/integration/skills_consistency.rs"
 
@@ -217,6 +223,7 @@ harness = false
 base64.workspace = true
 blake3.workspace = true
 chrono.workspace = true
+flate2.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 hex.workspace = true
@@ -225,12 +232,15 @@ indexmap.workspace = true
 laravel-rust.workspace = true
 minijinja.workspace = true
 reqwest.workspace = true
+rusqlite.workspace = true
 rustls.workspace = true
+semver.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -251,4 +261,3 @@ libc = "0.2"
 criterion = { version = "0.8", features = ["async_tokio", "html_reports"] }
 image.workspace = true
 regex.workspace = true
-tempfile.workspace = true

@@ -8,6 +8,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- **One-Command Binary & Site Upgrade (`stoke upgrade`):**
+  - Added `stoke upgrade` (`alias: stoke:upgrade`) to upgrade both the `stoke` binary and a site workspace in one flow: checks GitHub Releases (`reachweb/stoke`) via semver, verifies the release tarball's SHA-256 digest against `SHA256SUMS.txt` in constant time, extracts strictly `stoke-{tag}-{target}/stoke` via a pure-Rust ustar/PAX `.tar.gz` reader, runs a pre-swap `<staged> --version` smoke test, atomically replaces the executable, and re-execs with `--site-only` to finish the site upgrade on the new binary.
+  - Added full site upgrade orchestration: pure-Rust `gix` Git dirty working-tree warnings (`GitService::working_tree_status`), consistent owner-only (`0600`) pre-migration SQLite `VACUUM INTO` backups in `storage/backups/` (`--no-backup` to skip), pending operational migration detection & execution (for both cwd and isolated `--path <DIR>` workspaces), automatic `.agents/skills/stoke-*/SKILL.md` synchronization, editable starter companion file drift detection (`AGENTS.md`, `CLAUDE.md`, `.mcp.json`, `herd.yml`, `.env.example`, refreshable with `--sync-scaffold` without ever touching `.env`, `config/stoke.yaml`, content, schemas, or templates), read-only compatibility/override advisories (stale `public/vendor/stoke-cp/` and `resources/views/app.html` overrides, `.env` hygiene, worker queue flags, missing Vite build), FTS5 / `--semantic` search reindexing, and final `stoke validate` verification.
+  - Added `--site-only`, `--binary-only`, `--version <vX.Y.Z>`, `--prerelease`, `--dry-run`, `--check`, `--sync-scaffold`, `--no-backup`, `--skip-migrations`, `--skip-reindex`, `--semantic`, `--skip-validate`, `--strict`, `--skip-links`, `--json`, and `--path <DIR>` flags with workspace-scoped isolation locking.
+
 ---
 
 ## [0.3.0] — 2026-12-25

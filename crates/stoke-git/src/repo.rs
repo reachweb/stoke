@@ -240,6 +240,23 @@ impl GitSummary {
     }
 }
 
+/// Whole-repository working-tree cleanliness snapshot used by CLI pre-flight checks (`stoke upgrade`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkingTreeStatus {
+    /// `true` when the workspace root itself is a Git repository.
+    pub is_repo: bool,
+    /// Current branch name (or detached/unborn label) when `is_repo` is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// `true` when any tracked or non-ignored untracked file has uncommitted changes.
+    pub dirty: bool,
+    /// Total number of uncommitted working-tree or index paths across the repository.
+    pub changed_count: usize,
+    /// Up to 10 sample uncommitted relative paths in deterministic order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sample_paths: Vec<String>,
+}
+
 /// Kind of working-tree / index change detected on an allowlisted file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -777,6 +794,24 @@ impl GitService {
         read_log_sync(&self.root, limit)
     }
 
+    /// Inspects whole-repository working-tree cleanliness (all non-ignored tracked & untracked
+    /// paths, not restricted to `ALLOWED_PREFIXES`) via pure-Rust `gix` without spawning `git`.
+    ///
+    /// Returns [`WorkingTreeStatus`] with `is_repo: false` when `self.root` is not a Git repo.
+    pub async fn working_tree_status(&self) -> Result<WorkingTreeStatus, GitError> {
+        let root = Arc::clone(&self.root);
+        tokio::task::spawn_blocking(move || read_working_tree_status_sync(&root))
+            .await
+            .map_err(|err| GitError::Gix {
+                message: format!("working-tree status task failed: {err}"),
+            })?
+    }
+
+    /// Synchronous whole-repository working-tree cleanliness helper.
+    pub fn working_tree_status_sync(&self) -> Result<WorkingTreeStatus, GitError> {
+        read_working_tree_status_sync(&self.root)
+    }
+
     /// Stages and commits strictly the given allowlisted paths using hardened non-interactive `git`.
     ///
     /// - Rejects any non-allowlisted, blocklisted, symlinked, or traversal path before executing `git`.
@@ -1189,6 +1224,60 @@ struct RawStatusEntry {
 fn read_status_sync(root: &Path) -> Result<Vec<ChangedFile>, GitError> {
     let repo = open_repo_exact(root)?;
     collect_status_entries(&repo, root, true)
+}
+
+fn read_working_tree_status_sync(root: &Path) -> Result<WorkingTreeStatus, GitError> {
+    const SAMPLE_LIMIT: usize = 10;
+
+    let repo = match open_repo_exact(root) {
+        Ok(repo) => repo,
+        Err(GitError::NotARepository { .. }) => {
+            return Ok(WorkingTreeStatus::default());
+        }
+        Err(err) => return Err(err),
+    };
+
+    let (branch, _, _) = read_branch_info(&repo);
+    let status_platform = repo
+        .status(gix::progress::Discard)
+        .map_err(|err| GitError::Gix {
+            message: format!("failed to initialize gix status: {err}"),
+        })?
+        .untracked_files(UntrackedFiles::Files);
+
+    let iter = status_platform
+        .into_iter(Vec::new())
+        .map_err(|err| GitError::Gix {
+            message: format!("failed to iterate gix status: {err}"),
+        })?;
+
+    let mut dirty_paths: BTreeSet<String> = BTreeSet::new();
+    for item_res in iter {
+        let item = item_res.map_err(|err| GitError::Gix {
+            message: format!("gix status item error: {err}"),
+        })?;
+        let raw_path = item.location().to_str_lossy().replace('\\', "/");
+        if raw_path.is_empty() || raw_path == ".git" || raw_path.starts_with(".git/") {
+            continue;
+        }
+        let is_dirty = match item {
+            StatusItem::TreeIndex(_) => true,
+            StatusItem::IndexWorktree(iw_item) => iw_item.summary().is_some(),
+        };
+        if is_dirty {
+            dirty_paths.insert(raw_path);
+        }
+    }
+
+    let changed_count = dirty_paths.len();
+    let sample_paths = dirty_paths.into_iter().take(SAMPLE_LIMIT).collect();
+    Ok(WorkingTreeStatus {
+        is_repo: true,
+        branch: Some(branch),
+        dirty: changed_count > 0,
+        changed_count,
+        sample_paths,
+    })
 }
 
 fn collect_status_entries(
@@ -2459,5 +2548,33 @@ mod tests {
         assert!(commits[0].is_unpushed);
         assert!(commits[1].is_unpushed);
         assert!(!commits[2].is_unpushed);
+    }
+
+    #[tokio::test]
+    async fn working_tree_status_reports_non_repo_clean_and_dirty_paths_outside_allowlist() {
+        let non_repo = TempDir::new().unwrap();
+        let non_repo_status = GitService::new(non_repo.path())
+            .working_tree_status()
+            .await
+            .unwrap();
+        assert!(!non_repo_status.is_repo);
+        assert!(!non_repo_status.dirty);
+        assert_eq!(non_repo_status.changed_count, 0);
+
+        let repo = init_fixture_repo();
+        let svc = GitService::new(repo.path());
+        let clean = svc.working_tree_status().await.unwrap();
+        assert!(clean.is_repo);
+        assert!(!clean.dirty);
+        assert_eq!(clean.changed_count, 0);
+
+        // Editing a file outside `ALLOWED_PREFIXES` (e.g., `AGENTS.md`) still marks the
+        // repository dirty for CLI upgrade pre-flight warnings.
+        write_file(repo.path(), "AGENTS.md", b"# Edited\n");
+        let dirty = svc.working_tree_status().await.unwrap();
+        assert!(dirty.is_repo);
+        assert!(dirty.dirty);
+        assert_eq!(dirty.changed_count, 1);
+        assert_eq!(dirty.sample_paths, vec!["AGENTS.md"]);
     }
 }

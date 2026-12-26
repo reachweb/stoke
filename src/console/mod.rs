@@ -1,4 +1,4 @@
-//! Stoke CLI console commands (`stoke init`, `stoke dev`, `stoke validate`, `stoke build`, `stoke mcp`, `stoke ai:status`, `stoke ai:translate`, `stoke ai:alt-text`, `stoke skills:sync`, `stoke search:reindex`, `stoke maintenance:prune`, `stoke token:create`, `stoke token:revoke`, `stoke user:create`, `stoke user:role`).
+//! Stoke CLI console commands (`stoke init`, `stoke dev`, `stoke validate`, `stoke build`, `stoke upgrade`, `stoke mcp`, `stoke ai:status`, `stoke ai:translate`, `stoke ai:alt-text`, `stoke skills:sync`, `stoke search:reindex`, `stoke maintenance:prune`, `stoke token:create`, `stoke token:revoke`, `stoke user:create`, `stoke user:role`).
 
 pub mod ai_alt_text;
 pub mod ai_status;
@@ -12,6 +12,7 @@ pub mod reindex;
 pub mod skills;
 pub mod token;
 pub mod token_revoke;
+pub mod upgrade;
 pub mod user;
 pub mod user_role;
 pub mod validate;
@@ -34,6 +35,7 @@ pub use reindex::{SearchReindexCommand, SearchReindexReport, SemanticReindexSumm
 pub use skills::SkillsSyncCommand;
 pub use token::TokenCreateCommand;
 pub use token_revoke::TokenRevokeCommand;
+pub use upgrade::{UpgradeCommand, UpgradeReport};
 pub use user::UserCreateCommand;
 pub use user_role::UserRoleCommand;
 pub use validate::{ValidateCommand, ValidateCommandReport, run_workspace_validation};
@@ -293,6 +295,8 @@ where
                 | "stoke:mcp"
                 | "skills:sync"
                 | "stoke:skills:sync"
+                | "upgrade"
+                | "stoke:upgrade"
                 | "key:generate"
                 | "lang:publish"
                 | "route:list"
@@ -388,6 +392,8 @@ where
                     | "stoke:token:create"
                     | "token:revoke"
                     | "stoke:token:revoke"
+                    | "upgrade"
+                    | "stoke:upgrade"
                     | "user:create"
                     | "stoke:user:create"
                     | "user:role"
@@ -461,6 +467,8 @@ mod tests {
         assert!(is_keyless_cli_invocation(["stoke", "build", "--static", "--out", "dist"]));
         assert!(is_keyless_cli_invocation(["stoke", "mcp", "--draft-only"]));
         assert!(is_keyless_cli_invocation(["stoke", "skills:sync", "--check"]));
+        assert!(is_keyless_cli_invocation(["stoke", "upgrade", "--dry-run"]));
+        assert!(is_keyless_cli_invocation(["stoke", "stoke:upgrade", "--site-only"]));
         assert!(is_keyless_cli_invocation(["stoke", "key:generate"]));
         assert!(is_keyless_cli_invocation(["stoke", "lang:publish", "es"]));
         assert!(is_keyless_cli_invocation(["stoke", "route:list"]));
@@ -561,6 +569,18 @@ mod tests {
             "stoke",
             "maintenance:prune",
             "--dry-run",
+            "--json"
+        ]));
+        assert!(is_json_output_cli_invocation([
+            "stoke",
+            "upgrade",
+            "--site-only",
+            "--json"
+        ]));
+        assert!(is_json_output_cli_invocation([
+            "stoke",
+            "stoke:upgrade",
+            "--check",
             "--json"
         ]));
 

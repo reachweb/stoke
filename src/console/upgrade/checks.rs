@@ -1,0 +1,376 @@
+//! Read-only workspace compatibility, Control Panel override, and `.env` hygiene checks
+//! reported by `stoke upgrade`.
+//!
+//! Never reads or logs secret values from `.env` (only inspects presence or non-secret operational
+//! settings like `APP_URL`, `BROADCAST_CONNECTION`, `REVERB_APP_ALLOWED_ORIGINS`, and `APP_LOCALE`).
+
+use std::fs;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use stoke_core::config::StokeConfig;
+
+use crate::console::workspace_db::parse_dotenv_file;
+use crate::embedded_cp;
+
+/// Severity level for an upgrade advisory check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdvisorySeverity {
+    /// Action strongly recommended to avoid stale overrides, security gaps, or broken assets.
+    Warning,
+    /// Informational upgrade tip or new feature recommendation.
+    Info,
+}
+
+/// Structured read-only advisory emitted by `stoke upgrade`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpgradeAdvisory {
+    /// Advisory severity (`warning` or `info`).
+    pub severity: AdvisorySeverity,
+    /// Stable machine-readable diagnostic code.
+    pub code: String,
+    /// Optional workspace-relative path related to this advisory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Human-readable explanation.
+    pub message: String,
+    /// Actionable next step for the operator.
+    pub hint: String,
+}
+
+/// Runs all read-only workspace compatibility, CP override, `.env`, and hygiene checks.
+#[must_use]
+pub fn run_compatibility_checks(
+    root: &Path,
+    config: &StokeConfig,
+    is_git_repo: bool,
+) -> Vec<UpgradeAdvisory> {
+    let mut advisories = Vec::new();
+    let is_stoke_source_repo = is_stoke_cms_source_repo(root);
+
+    check_cp_overrides(root, is_stoke_source_repo, &mut advisories);
+    check_dotenv_hygiene(root, config, &mut advisories);
+    check_gitignore_hygiene(root, is_git_repo, &mut advisories);
+    check_compose_worker_queues(root, &mut advisories);
+    check_public_frontend_build(root, &mut advisories);
+    check_public_templates_for_cp_leakage(root, &mut advisories);
+
+    advisories
+}
+
+/// Detects when `root` is the Stoke CMS source repository itself so CP development builds in
+/// `public/vendor/stoke-cp/` and `resources/views/app.html` don't trigger false-positive site
+/// override warnings.
+fn is_stoke_cms_source_repo(root: &Path) -> bool {
+    root.join("src/embedded_cp.rs").is_file()
+        && root.join("crates/stoke-core/Cargo.toml").is_file()
+}
+
+fn check_cp_overrides(
+    root: &Path,
+    is_stoke_source_repo: bool,
+    out: &mut Vec<UpgradeAdvisory>,
+) {
+    let cp_hot = root.join("public").join(embedded_cp::CP_HOT_REL_PATH);
+    if !is_stoke_source_repo && cp_hot.is_file() {
+        out.push(UpgradeAdvisory {
+            severity: AdvisorySeverity::Warning,
+            code: "stale_cp_hot_file".to_owned(),
+            path: Some(format!("public/{}", embedded_cp::CP_HOT_REL_PATH)),
+            message: "Found stale Control Panel Vite HMR hot file on disk.".to_owned(),
+            hint: "Delete `public/vendor/stoke-cp/hot` unless you are actively running a local Control Panel Vite dev server.".to_owned(),
+        });
+    }
+
+    if is_stoke_source_repo {
+        return;
+    }
+
+    let cp_dir = root.join("public").join(embedded_cp::CP_BUILD_SUBDIR);
+    let vite_manifest = cp_dir.join(".vite/manifest.json");
+    let root_manifest = cp_dir.join("manifest.json");
+    let on_disk_manifest = if vite_manifest.is_file() {
+        Some(vite_manifest)
+    } else if root_manifest.is_file() {
+        Some(root_manifest)
+    } else {
+        None
+    };
+
+    if let Some(manifest_path) = on_disk_manifest {
+        let on_disk_hash = fs::read_to_string(&manifest_path)
+            .ok()
+            .map(|raw| blake3::hash(raw.as_bytes()).to_hex()[..16].to_owned());
+        let embedded_hash = embedded_cp::manifest_hash();
+        let differs = match (on_disk_hash.as_deref(), embedded_hash) {
+            (Some(disk), Some(embedded)) => disk != embedded,
+            _ => true,
+        };
+        let message = if differs {
+            format!(
+                "On-disk `public/vendor/stoke-cp/` overrides the Control Panel embedded in Stoke v{} (manifest differs from the installed binary).",
+                env!("CARGO_PKG_VERSION")
+            )
+        } else {
+            format!(
+                "On-disk `public/vendor/stoke-cp/` overrides the Control Panel embedded in Stoke v{}.",
+                env!("CARGO_PKG_VERSION")
+            )
+        };
+        out.push(UpgradeAdvisory {
+            severity: AdvisorySeverity::Warning,
+            code: "stale_cp_override".to_owned(),
+            path: Some("public/vendor/stoke-cp".to_owned()),
+            message,
+            hint: "Remove `public/vendor/stoke-cp/` so Stoke serves the Control Panel compiled into the binary, or rebuild your custom CP override.".to_owned(),
+        });
+    }
+
+    if root.join("resources/views/app.html").is_file() {
+        out.push(UpgradeAdvisory {
+            severity: AdvisorySeverity::Warning,
+            code: "custom_cp_shell_override".to_owned(),
+            path: Some("resources/views/app.html".to_owned()),
+            message: "On-disk `resources/views/app.html` overrides the embedded Control Panel Inertia root shell.".to_owned(),
+            hint: "Verify `resources/views/app.html` stays compatible with this Stoke release, or remove it to use the embedded shell.".to_owned(),
+        });
+    }
+}
+
+fn check_dotenv_hygiene(root: &Path, config: &StokeConfig, out: &mut Vec<UpgradeAdvisory>) {
+    let env_path = root.join(".env");
+    if !env_path.is_file() {
+        return;
+    }
+    let dotenv = parse_dotenv_file(&env_path);
+
+    let app_key_present = dotenv
+        .get("APP_KEY")
+        .is_some_and(|v| !v.trim().is_empty())
+        || std::env::var("APP_KEY").is_ok_and(|v| !v.trim().is_empty());
+    if !app_key_present {
+        out.push(UpgradeAdvisory {
+            severity: AdvisorySeverity::Warning,
+            code: "missing_app_key".to_owned(),
+            path: Some(".env".to_owned()),
+            message: "`APP_KEY` is empty or missing in `.env`.".to_owned(),
+            hint: "Run `stoke key:generate` before starting `stoke serve`.".to_owned(),
+        });
+    }
+
+    if !dotenv.contains_key("APP_LOCALE") {
+        out.push(UpgradeAdvisory {
+            severity: AdvisorySeverity::Info,
+            code: "missing_app_locale".to_owned(),
+            path: Some(".env".to_owned()),
+            message: "`APP_LOCALE` is not set in `.env` (defaults to `en`).".to_owned(),
+            hint: "Add `APP_LOCALE=en` and `APP_FALLBACK_LOCALE=en` to `.env` if you use `laravel::lang` or multi-site `__(...)` translations.".to_owned(),
+        });
+    }
+
+    if let Some(app_url) = dotenv.get("APP_URL")
+        && app_url.trim().to_ascii_lowercase().starts_with("https://")
+        && dotenv
+            .get("STOKE_TRUSTED_PROXIES")
+            .is_none_or(|v| v.trim().is_empty())
+    {
+        out.push(UpgradeAdvisory {
+            severity: AdvisorySeverity::Info,
+            code: "https_without_trusted_proxies".to_owned(),
+            path: Some(".env".to_owned()),
+            message: "`APP_URL` uses `https://` while `STOKE_TRUSTED_PROXIES` is unset.".to_owned(),
+            hint: "If Stoke runs behind Caddy, Nginx, or Laravel Herd TLS, set `STOKE_TRUSTED_PROXIES=127.0.0.1` (or your proxy CIDR) so redirects and Inertia history encryption work over HTTPS.".to_owned(),
+        });
+    }
+
+    if dotenv
+        .get("BROADCAST_CONNECTION")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("reverb"))
+        && dotenv
+            .get("REVERB_APP_ALLOWED_ORIGINS")
+            .is_some_and(|v| v.trim() == "*")
+    {
+        out.push(UpgradeAdvisory {
+            severity: AdvisorySeverity::Warning,
+            code: "reverb_wildcard_origin".to_owned(),
+            path: Some(".env".to_owned()),
+            message: "`REVERB_APP_ALLOWED_ORIGINS=*` is ignored by Stoke's `ReverbHardeningMiddleware`.".to_owned(),
+            hint: "Set `REVERB_APP_ALLOWED_ORIGINS` (or `STOKE_REVERB_ALLOWED_ORIGINS`) to your explicit Control Panel origin(s).".to_owned(),
+        });
+    }
+
+    let ai_enabled = config.ai.enabled
+        || dotenv
+            .get("STOKE_AI_ENABLED")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true") || v.trim() == "1");
+    if ai_enabled {
+        let has_any_provider_key = [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+            "LARAVEL_CLOUD_MODEL_GATEWAY_API_KEY",
+            "TYPESAFE_API_KEY",
+            "ELEVENLABS_API_KEY",
+            "XAI_API_KEY",
+            "OLLAMA_URL",
+        ]
+        .iter()
+        .any(|key| {
+            dotenv
+                .get(*key)
+                .is_some_and(|v| !v.trim().is_empty())
+                || std::env::var(key).is_ok_and(|v| !v.trim().is_empty())
+        });
+        if !has_any_provider_key {
+            out.push(UpgradeAdvisory {
+                severity: AdvisorySeverity::Info,
+                code: "ai_enabled_without_provider_credentials".to_owned(),
+                path: Some(".env".to_owned()),
+                message: "Built-in AI is enabled but no AI provider API key or `OLLAMA_URL` was detected in `.env` or environment.".to_owned(),
+                hint: "Run `stoke ai:status` to verify provider readiness and configure your provider credentials.".to_owned(),
+            });
+        }
+    }
+}
+
+fn check_gitignore_hygiene(root: &Path, is_git_repo: bool, out: &mut Vec<UpgradeAdvisory>) {
+    if !is_git_repo {
+        return;
+    }
+    let gitignore_path = root.join(".gitignore");
+    let Ok(contents) = fs::read_to_string(&gitignore_path) else {
+        out.push(UpgradeAdvisory {
+            severity: AdvisorySeverity::Warning,
+            code: "missing_gitignore".to_owned(),
+            path: Some(".gitignore".to_owned()),
+            message: "Git repository has no `.gitignore` file.".to_owned(),
+            hint: "Add a `.gitignore` excluding `.env`, `storage/stoke.sqlite*`, `storage/backups/`, and `public/hot`.".to_owned(),
+        });
+        return;
+    };
+
+    let has_env_ignore = contents.lines().any(|line| {
+        let trimmed = line.trim();
+        matches!(trimmed, ".env" | "/.env" | ".env*")
+    });
+    if root.join(".env").is_file() && !has_env_ignore {
+        out.push(UpgradeAdvisory {
+            severity: AdvisorySeverity::Warning,
+            code: "dotenv_not_gitignored".to_owned(),
+            path: Some(".gitignore".to_owned()),
+            message: "`.env` exists in this Git repository without a matching `.env` entry in `.gitignore`.".to_owned(),
+            hint: "Add `.env` to `.gitignore` so secrets (`APP_KEY`, provider API keys) are never committed.".to_owned(),
+        });
+    }
+}
+
+fn check_compose_worker_queues(root: &Path, out: &mut Vec<UpgradeAdvisory>) {
+    for rel in ["docker-compose.yml", "compose.yml"] {
+        let path = root.join(rel);
+        let Ok(contents) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if contents.contains("queue:work")
+            && (!contents.contains("webhooks") || !contents.contains("ai"))
+        {
+            out.push(UpgradeAdvisory {
+                severity: AdvisorySeverity::Info,
+                code: "outdated_worker_queues".to_owned(),
+                path: Some(rel.to_owned()),
+                message: format!(
+                    "`{rel}` runs `queue:work` without subscribing to all Stoke v0.3+ queues (`default,workflows,webhooks,ai`)."
+                ),
+                hint: "Update worker commands to `stoke queue:work --queue=default,workflows,webhooks,ai` so scheduled publishes, webhooks, and background AI jobs all drain.".to_owned(),
+            });
+        }
+    }
+}
+
+fn check_public_frontend_build(root: &Path, out: &mut Vec<UpgradeAdvisory>) {
+    if !root.join("package.json").is_file() {
+        return;
+    }
+    let has_manifest = root.join("public/build/manifest.json").is_file()
+        || root.join("public/build/.vite/manifest.json").is_file();
+    if !has_manifest {
+        out.push(UpgradeAdvisory {
+            severity: AdvisorySeverity::Warning,
+            code: "missing_frontend_build".to_owned(),
+            path: Some("public/build/manifest.json".to_owned()),
+            message: "Site has `package.json` but no compiled `public/build/manifest.json`.".to_owned(),
+            hint: "Run `npm install && npm run build` (or `stoke dev` locally) so `{{ vite(...) }}` resolves production assets.".to_owned(),
+        });
+    }
+}
+
+fn check_public_templates_for_cp_leakage(root: &Path, out: &mut Vec<UpgradeAdvisory>) {
+    let base_layout = root.join("templates/layouts/base.html");
+    if let Ok(contents) = fs::read_to_string(&base_layout)
+        && contents.contains("/vendor/stoke-cp/")
+    {
+        out.push(UpgradeAdvisory {
+            severity: AdvisorySeverity::Warning,
+            code: "public_template_references_cp_assets".to_owned(),
+            path: Some("templates/layouts/base.html".to_owned()),
+            message: "Public layout `templates/layouts/base.html` references Control Panel assets under `/vendor/stoke-cp/`.".to_owned(),
+            hint: "Keep public templates isolated from Control Panel React/Inertia bundles; use `{{ vite(...) }}` or `{{ asset(...) }}` instead.".to_owned(),
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn compatibility_checks_detect_stale_cp_overrides_env_and_build_issues() {
+        let dir = TempDir::new().expect("temp dir");
+        fs::create_dir_all(dir.path().join("public/vendor/stoke-cp")).unwrap();
+        fs::write(
+            dir.path().join("public/vendor/stoke-cp/manifest.json"),
+            r#"{"resources/js/app.tsx":{"file":"assets/old.js"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("public/vendor/stoke-cp/hot"),
+            "http://127.0.0.1:5173\n",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.path().join("resources/views")).unwrap();
+        fs::write(dir.path().join("resources/views/app.html"), "<html></html>").unwrap();
+        fs::write(
+            dir.path().join(".env"),
+            "APP_URL=https://site.example.com\nBROADCAST_CONNECTION=reverb\nREVERB_APP_ALLOWED_ORIGINS=*\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("package.json"), "{}\n").unwrap();
+        fs::write(
+            dir.path().join("docker-compose.yml"),
+            "command: [\"queue:work\", \"--queue=default\"]\n",
+        )
+        .unwrap();
+
+        let config = StokeConfig::default();
+        let advisories = run_compatibility_checks(dir.path(), &config, true);
+        let codes: Vec<&str> = advisories.iter().map(|a| a.code.as_str()).collect();
+
+        assert!(codes.contains(&"stale_cp_override"), "codes: {codes:?}");
+        assert!(codes.contains(&"stale_cp_hot_file"), "codes: {codes:?}");
+        assert!(
+            codes.contains(&"custom_cp_shell_override"),
+            "codes: {codes:?}"
+        );
+        assert!(codes.contains(&"missing_app_key"), "codes: {codes:?}");
+        assert!(codes.contains(&"missing_app_locale"), "codes: {codes:?}");
+        assert!(
+            codes.contains(&"https_without_trusted_proxies"),
+            "codes: {codes:?}"
+        );
+        assert!(codes.contains(&"reverb_wildcard_origin"), "codes: {codes:?}");
+        assert!(codes.contains(&"missing_gitignore"), "codes: {codes:?}");
+        assert!(codes.contains(&"outdated_worker_queues"), "codes: {codes:?}");
+        assert!(codes.contains(&"missing_frontend_build"), "codes: {codes:?}");
+    }
+}

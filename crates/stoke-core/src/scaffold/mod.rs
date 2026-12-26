@@ -6,6 +6,7 @@
 
 pub mod skills;
 pub mod templates;
+pub mod upgrade;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
