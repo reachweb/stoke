@@ -1801,4 +1801,388 @@ storage:
         })
         .await;
     reload_app.get("/assets/secret.svg").await.assert_not_found();
+
+    // (i) Sites that already have a `public/assets` symlink pointing to `storage/app/public/assets`
+    //     must keep serving media library files cleanly while STILL blocking `.meta/` sidecars,
+    //     hidden dotfiles, and enforcing sandbox CSP on SVGs.
+    #[cfg(unix)]
+    {
+        let sym_dir = TempDir::new().expect("temp workspace");
+        let sym_root = sym_dir.path();
+        write_fixture(
+            sym_root,
+            "config/stoke.yaml",
+            r#"brand:
+  name: Symlinked Public Assets
+sites:
+  - handle: default
+    name: Default
+    locale: en
+    url_prefix: /
+    url: http://localhost:8000
+    default: true
+"#,
+        );
+        write_binary_fixture(sym_root, "storage/app/public/assets/home/whale.svg", svg);
+        write_fixture(
+            sym_root,
+            "storage/app/public/assets/home/.meta/whale.svg.yaml",
+            "alt: Secret sidecar note\nmime_type: image/svg+xml\n",
+        );
+        write_fixture(
+            sym_root,
+            "storage/app/public/assets/home/.secret",
+            "HIDDEN-DOTFILE-SECRET",
+        );
+        fs::create_dir_all(sym_root.join("public")).expect("create public dir");
+        std::os::unix::fs::symlink(
+            "../storage/app/public/assets",
+            sym_root.join("public/assets"),
+        )
+        .expect("create public/assets symlink");
+
+        let sym_app = app::app::configure_with_root(sym_root)
+            .for_testing(sym_root)
+            .with_envs([
+                ("APP_ENV", "testing"),
+                ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+                ("DB_CONNECTION", "sqlite"),
+                ("DATABASE_URL", "sqlite::memory:"),
+                ("SESSION_DRIVER", "cookie"),
+                ("CACHE_STORE", "memory"),
+                ("BROADCAST_CONNECTION", "discard"),
+            ])
+            .create();
+
+        let resp = sym_app.get("/assets/home/whale.svg").await;
+        resp.assert_ok();
+        assert_eq!(resp.bytes(), svg);
+        assert!(
+            resp.header("content-security-policy")
+                .is_some_and(|csp| csp.contains("sandbox")),
+            "SVG served via legacy public/assets symlink must carry sandbox CSP"
+        );
+        assert_eq!(resp.header("x-content-type-options"), Some("nosniff"));
+
+        for blocked_url in [
+            "/assets/home/.meta/whale.svg.yaml",
+            "/assets/home/%2emeta/whale.svg.yaml",
+            "/assets/home/.meta%2Fwhale.svg.yaml",
+            "/assets/home/.secret",
+        ] {
+            let blocked = sym_app.get(blocked_url).await;
+            blocked.assert_not_found();
+            let body = blocked.text();
+            assert!(
+                !body.contains("Secret sidecar note") && !body.contains("HIDDEN-DOTFILE-SECRET"),
+                "legacy public/assets symlink leaked hidden file at {blocked_url}"
+            );
+        }
+    }
+
+    // (j) Setting `storage.asset_root` alone (without overriding `storage.disks`) serves from that
+    //     configured folder under `/assets` AND aligns `ContentGraph::asset_info`, `Augmenter`,
+    //     `ProjectValidator`, and `LinkChecker`. Setting a custom local disk `root` + `url`
+    //     without repeating `storage.asset_root` honors `/media` and rejects unserved `/assets`.
+    {
+        let custom_dir = TempDir::new().expect("temp workspace");
+        let custom_root = custom_dir.path();
+        write_fixture(
+            custom_root,
+            "config/stoke.yaml",
+            r#"brand:
+  name: Asset Root Only
+sites:
+  - handle: default
+    name: Default
+    locale: en
+    url_prefix: /
+    url: http://localhost:8000
+    default: true
+storage:
+  asset_root: media/custom
+"#,
+        );
+        write_fixture(
+            custom_root,
+            "blueprints/collections/pages/page.yaml",
+            "handle: page\nnamespace: collections/pages\ntitle: Page\nsections:\n  main:\n    display: Main\n    fields:\n      - handle: title\n        display: Title\n        type: text\n        required: true\n      - handle: hero\n        display: Hero\n        type: asset\n",
+        );
+        write_fixture(
+            custom_root,
+            "content/collections/pages/collection.yaml",
+            "title: Pages\nroute: /\ndefault_blueprint: collections/pages/page\ntemplate: pages/home.html\n",
+        );
+        write_fixture(
+            custom_root,
+            "content/collections/pages/home.md",
+            "---\nid: page_home\nslug: home\nstatus: published\ntitle: Home\nhero: home/whale.svg\n---\n",
+        );
+        write_fixture(
+            custom_root,
+            "templates/pages/home.html",
+            "<!doctype html><html><body><img src=\"{{ hero.url }}\" alt=\"{{ hero.alt }}\"></body></html>",
+        );
+        write_binary_fixture(custom_root, "media/custom/home/whale.svg", svg);
+        write_fixture(
+            custom_root,
+            "media/custom/home/.meta/whale.svg.yaml",
+            "alt: Custom root whale\nmime_type: image/svg+xml\n",
+        );
+
+        let custom_app = app::app::configure_with_root(custom_root)
+            .for_testing(custom_root)
+            .with_envs([
+                ("APP_ENV", "testing"),
+                ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+                ("DB_CONNECTION", "sqlite"),
+                ("DATABASE_URL", "sqlite::memory:"),
+                ("SESSION_DRIVER", "cookie"),
+                ("CACHE_STORE", "memory"),
+                ("BROADCAST_CONNECTION", "discard"),
+            ])
+            .create();
+
+        let resp = custom_app.get("/assets/home/whale.svg").await;
+        resp.assert_ok();
+        assert_eq!(resp.bytes(), svg);
+        assert_eq!(resp.header("content-type"), Some("image/svg+xml"));
+        assert!(
+            resp.header("content-security-policy")
+                .is_some_and(|csp| csp.contains("sandbox"))
+        );
+
+        // Page rendering hydrates sidecar alt text from `media/custom/home/.meta/whale.svg.yaml`.
+        let home = custom_app.get("/").await;
+        home.assert_ok();
+        assert!(
+            home.text().contains("alt=\"Custom root whale\""),
+            "Augmenter should read sidecar from custom storage.asset_root: {}",
+            home.text()
+        );
+
+        // `stoke validate --strict` passes (including blueprint `asset` field validation).
+        custom_app
+            .scope(async || {
+                let state = laravel::resolve::<app::state::AppState>()
+                    .await
+                    .expect("resolve AppState");
+                let report = app::console::validate::run_state_validation(&state, true, false);
+                assert!(
+                    report.valid && report.broken_images.is_empty(),
+                    "validate should honor storage.asset_root for blueprint assets & links: {report:#?}"
+                );
+            })
+            .await;
+    }
+
+    {
+        let disk_dir = TempDir::new().expect("temp workspace");
+        let disk_root = disk_dir.path();
+        write_fixture(
+            disk_root,
+            "config/stoke.yaml",
+            r#"brand:
+  name: Custom Disk Root Only
+sites:
+  - handle: default
+    name: Default
+    locale: en
+    url_prefix: /
+    url: http://localhost:8000
+    default: true
+storage:
+  default_disk: library
+  disks:
+    library:
+      driver: local
+      root: media/library
+      url: /media
+      visibility: public
+"#,
+        );
+        write_fixture(
+            disk_root,
+            "content/collections/pages/collection.yaml",
+            "title: Pages\nroute: /\ntemplate: pages/home.html\n",
+        );
+        write_fixture(
+            disk_root,
+            "content/collections/pages/home.md",
+            "---\nid: page_home\nslug: home\nstatus: published\ntitle: Home\n---\n",
+        );
+        write_fixture(
+            disk_root,
+            "templates/pages/home.html",
+            "<!doctype html><html><body><img src=\"/media/whale.svg\" alt=\"Whale\"></body></html>",
+        );
+        write_binary_fixture(disk_root, "media/library/whale.svg", svg);
+
+        let disk_app = app::app::configure_with_root(disk_root)
+            .for_testing(disk_root)
+            .with_envs([
+                ("APP_ENV", "testing"),
+                ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+                ("DB_CONNECTION", "sqlite"),
+                ("DATABASE_URL", "sqlite::memory:"),
+                ("SESSION_DRIVER", "cookie"),
+                ("CACHE_STORE", "memory"),
+                ("BROADCAST_CONNECTION", "discard"),
+            ])
+            .create();
+
+        let resp = disk_app.get("/media/whale.svg").await;
+        resp.assert_ok();
+        assert_eq!(resp.bytes(), svg);
+        // `/assets/whale.svg` is NOT served when default disk uses `/media`.
+        disk_app.get("/assets/whale.svg").await.assert_not_found();
+
+        disk_app
+            .scope(async || {
+                let state = laravel::resolve::<app::state::AppState>()
+                    .await
+                    .expect("resolve AppState");
+                let report = app::console::validate::run_state_validation(&state, true, false);
+                assert!(
+                    report.valid && report.broken_images.is_empty(),
+                    "validate should honor custom local disk root: {report:#?}"
+                );
+            })
+            .await;
+
+        // Linking to unserved `/assets/whale.svg` MUST be flagged broken by `stoke validate`
+        // to match `stoke serve`'s 404.
+        write_fixture(
+            disk_root,
+            "templates/pages/home.html",
+            "<!doctype html><html><body><a href=\"/assets/whale.svg\">Wrong Prefix</a><img src=\"/assets/whale.svg\" alt=\"Wrong\"></body></html>",
+        );
+        disk_app
+            .scope(async || {
+                let state = laravel::resolve::<app::state::AppState>()
+                    .await
+                    .expect("resolve AppState");
+                state.templates.reload().expect("reload templates");
+                let report = app::console::validate::run_state_validation(&state, true, false);
+                assert!(
+                    !report.valid
+                        && !report.broken_links.is_empty()
+                        && !report.broken_images.is_empty(),
+                    "validate must reject /assets/* when active local disk serves /media: {report:#?}"
+                );
+            })
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn templateless_collection_and_taxonomy_archives_return_404_while_missing_entry_template_returns_500()
+{
+    let dir = TempDir::new().expect("temp workspace");
+    let root = dir.path();
+
+    write_fixture(
+        root,
+        "config/stoke.yaml",
+        r#"brand:
+  name: Archive 404 Test
+sites:
+  - handle: default
+    name: Default
+    locale: en
+    url_prefix: /
+    url: http://localhost:8000
+    default: true
+"#,
+    );
+    // Collection `docs` with `route: /docs/{slug}`, `docs/show.html`, NO `docs/index.html`, NO `default.html`.
+    write_fixture(
+        root,
+        "content/collections/docs/collection.yaml",
+        "title: Docs\nroute: /docs/{slug}\ntemplate: docs/show.html\n",
+    );
+    write_fixture(
+        root,
+        "content/collections/docs/intro.md",
+        "---\nid: doc_intro\nslug: intro\nstatus: published\ntitle: Getting Started\n---\nHello docs.\n",
+    );
+    // Collection `notes` with an entry whose template does NOT exist -> MUST stay 500!
+    write_fixture(
+        root,
+        "content/collections/notes/collection.yaml",
+        "title: Notes\nroute: /notes/{slug}\n",
+    );
+    write_fixture(
+        root,
+        "content/collections/notes/broken.md",
+        "---\nid: note_broken\nslug: broken\nstatus: published\ntitle: Missing Template Entry\n---\nBody.\n",
+    );
+    // Taxonomy `tags` with term `rust`, NO taxonomy templates and NO `default.html`.
+    write_fixture(
+        root,
+        "content/taxonomies/tags/taxonomy.yaml",
+        "title: Tags\nroute: /tags/{slug}\n",
+    );
+    write_fixture(
+        root,
+        "content/taxonomies/tags/rust.yaml",
+        "id: term_rust\nslug: rust\ntitle: Rust\n",
+    );
+
+    write_fixture(
+        root,
+        "templates/docs/show.html",
+        "<!doctype html><html><body><h1>{{ title }}</h1></body></html>",
+    );
+    write_fixture(
+        root,
+        "templates/errors/404.html",
+        "<!doctype html><html><body><h1>Site Custom 404</h1><p>{{ request.path }}</p></body></html>",
+    );
+    write_fixture(
+        root,
+        "templates/errors/500.html",
+        "<!doctype html><html><body><h1>Site Custom 500</h1></body></html>",
+    );
+
+    let app = app::app::configure_with_root(root)
+        .for_testing(root)
+        .with_envs([
+            ("APP_ENV", "testing"),
+            ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("SESSION_DRIVER", "cookie"),
+            ("CACHE_STORE", "memory"),
+            ("BROADCAST_CONNECTION", "discard"),
+        ])
+        .create();
+
+    // Valid entry with template renders 200 OK.
+    let doc_entry = app.get("/docs/intro").await;
+    doc_entry.assert_ok();
+    assert!(doc_entry.text().contains("Getting Started"));
+
+    // Templateless collection archive (`/docs/` and `/docs`) and taxonomy routes (`/tags`, `/tags/rust`)
+    // MUST return 404 rendered via `errors/404.html`, never 500!
+    for url in ["/docs/", "/docs", "/tags", "/tags/", "/tags/rust"] {
+        let resp = app.get(url).await;
+        assert_eq!(
+            resp.status(),
+            404,
+            "expected 404 for templateless route {url}, got {} body={}",
+            resp.status(),
+            resp.text()
+        );
+        assert!(
+            resp.text().contains("Site Custom 404"),
+            "expected custom errors/404.html for {url}, got: {}",
+            resp.text()
+        );
+    }
+
+    // An entry whose template is missing MUST remain a 500 error!
+    let missing_entry_tpl = app.get("/notes/broken").await;
+    missing_entry_tpl.assert_status(500);
+    assert!(missing_entry_tpl.text().contains("Site Custom 500"));
 }

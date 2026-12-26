@@ -391,24 +391,6 @@ pub async fn resolve(state: Inject<AppState>, request: Request) -> Response {
     }
 }
 
-fn local_media_url_prefix(config: &StokeConfig) -> String {
-    if let Some(url) = config
-        .storage
-        .disks
-        .get(&config.storage.default_disk)
-        .and_then(|disk| disk.url.as_deref())
-    {
-        let trimmed = url.trim();
-        if trimmed.starts_with('/') && !trimmed.starts_with("//") {
-            let norm = normalize_uri(trimmed);
-            if norm != "/" {
-                return norm;
-            }
-        }
-    }
-    "/assets".to_owned()
-}
-
 fn asset_error_response(status: StatusCode, message: &'static str, is_head: bool) -> Response {
     let body_len = message.len();
     let mut resp = if is_head {
@@ -438,14 +420,9 @@ async fn try_serve_public_asset(
     // Never serve private disks anonymously, and never proxy remote object-store disks (such as
     // S3) through the public fallback handler. Also confirm the active `MediaDisk` is backed by
     // a local directory as defense-in-depth against config/disk divergence.
-    if let Some(disk) = config.storage.disks.get(&config.storage.default_disk)
-        && (disk.visibility != "public" || disk.driver != "local")
-    {
-        return None;
-    }
+    let prefix = config.storage.active_local_public_url_prefix()?;
     state.media_service.disk().local_path("")?;
 
-    let prefix = local_media_url_prefix(config);
     let raw_path = request.uri().path();
     let raw_rel = raw_path
         .strip_prefix(&prefix)
@@ -524,6 +501,23 @@ struct ResolvedRequestContext {
     is_preview: bool,
 }
 
+fn resolve_public_route(
+    state: &AppState,
+    graph: &ContentGraph,
+    cascade_req: &CascadeRequest,
+    include_drafts: bool,
+    now: DateTime<Utc>,
+) -> RouteMatch {
+    state.site_router.resolve_request_with_engine_at(
+        graph,
+        &cascade_req.host,
+        &cascade_req.path,
+        include_drafts,
+        now,
+        &state.templates,
+    )
+}
+
 async fn resolve_request_context(
     state: &AppState,
     base_graph: &Arc<ContentGraph>,
@@ -532,13 +526,7 @@ async fn resolve_request_context(
     now: DateTime<Utc>,
 ) -> ResolvedRequestContext {
     let Some(token) = preview_token.filter(|t| !t.is_empty()) else {
-        let route_match = state.site_router.resolve_request_at(
-            base_graph,
-            &cascade_req.host,
-            &cascade_req.path,
-            false,
-            now,
-        );
+        let route_match = resolve_public_route(state, base_graph, cascade_req, false, now);
         return ResolvedRequestContext {
             graph: Arc::clone(base_graph),
             route_match,
@@ -557,13 +545,7 @@ async fn resolve_request_context(
         }
 
         // Invalid, expired, missing, or out-of-scope overlay token -> fail closed to public view.
-        let route_match = state.site_router.resolve_request_at(
-            base_graph,
-            &cascade_req.host,
-            &cascade_req.path,
-            false,
-            now,
-        );
+        let route_match = resolve_public_route(state, base_graph, cascade_req, false, now);
         return ResolvedRequestContext {
             graph: Arc::clone(base_graph),
             route_match,
@@ -573,13 +555,7 @@ async fn resolve_request_context(
     }
 
     // 2. Stateless draft preview token (`<exp>.<sig_hex>`).
-    let public_match = state.site_router.resolve_request_at(
-        base_graph,
-        &cascade_req.host,
-        &cascade_req.path,
-        false,
-        now,
-    );
+    let public_match = resolve_public_route(state, base_graph, cascade_req, false, now);
 
     if verify_draft_preview_token(
         state.signing_key(),
@@ -588,13 +564,7 @@ async fn resolve_request_context(
         public_match.matched_path(),
         now,
     ) {
-        let preview_match = state.site_router.resolve_request_at(
-            base_graph,
-            &cascade_req.host,
-            &cascade_req.path,
-            true,
-            now,
-        );
+        let preview_match = resolve_public_route(state, base_graph, cascade_req, true, now);
         return ResolvedRequestContext {
             graph: Arc::clone(base_graph),
             route_match: preview_match,
@@ -655,13 +625,7 @@ async fn try_resolve_overlay(
         .ok()?;
 
         let allowed_uri = effective_uri?;
-        let candidate_match = state.site_router.resolve_request_at(
-            &overlaid_graph,
-            &cascade_req.host,
-            &cascade_req.path,
-            true,
-            now,
-        );
+        let candidate_match = resolve_public_route(state, &overlaid_graph, cascade_req, true, now);
 
         if candidate_match.site().handle == allowed_site
             && normalize_uri(candidate_match.matched_path()) == allowed_uri
@@ -684,13 +648,7 @@ async fn try_resolve_overlay(
         return None;
     }
 
-    let candidate_match = state.site_router.resolve_request_at(
-        base_graph,
-        &cascade_req.host,
-        &cascade_req.path,
-        true,
-        now,
-    );
+    let candidate_match = resolve_public_route(state, base_graph, cascade_req, true, now);
 
     if candidate_match.site().handle == allowed_site
         && normalize_uri(candidate_match.matched_path()) == allowed_uri
@@ -1093,28 +1051,49 @@ mod tests {
     }
 
     #[test]
-    fn local_media_url_prefix_matches_local_disk_url_and_falls_back_to_assets() {
+    fn active_local_public_url_prefix_matches_local_disk_url_and_falls_back_to_assets() {
         let mut cfg = StokeConfig::default();
-        assert_eq!(local_media_url_prefix(&cfg), "/assets");
+        assert_eq!(
+            cfg.storage.active_local_public_url_prefix().as_deref(),
+            Some("/assets")
+        );
 
         cfg.storage.disks.get_mut("public").unwrap().url = Some("/media/".to_owned());
-        assert_eq!(local_media_url_prefix(&cfg), "/media");
+        assert_eq!(
+            cfg.storage.active_local_public_url_prefix().as_deref(),
+            Some("/media")
+        );
 
         cfg.storage.disks.get_mut("public").unwrap().url = Some("/files/uploads/".to_owned());
-        assert_eq!(local_media_url_prefix(&cfg), "/files/uploads");
+        assert_eq!(
+            cfg.storage.active_local_public_url_prefix().as_deref(),
+            Some("/files/uploads")
+        );
 
         cfg.storage.disks.get_mut("public").unwrap().url =
             Some("https://cdn.example.com/media".to_owned());
-        assert_eq!(local_media_url_prefix(&cfg), "/assets");
+        assert_eq!(
+            cfg.storage.active_local_public_url_prefix().as_deref(),
+            Some("/assets")
+        );
 
         cfg.storage.disks.get_mut("public").unwrap().url =
             Some("//cdn.example.com/media".to_owned());
-        assert_eq!(local_media_url_prefix(&cfg), "/assets");
+        assert_eq!(
+            cfg.storage.active_local_public_url_prefix().as_deref(),
+            Some("/assets")
+        );
 
         cfg.storage.disks.get_mut("public").unwrap().url = Some("/".to_owned());
-        assert_eq!(local_media_url_prefix(&cfg), "/assets");
+        assert_eq!(
+            cfg.storage.active_local_public_url_prefix().as_deref(),
+            Some("/assets")
+        );
 
         cfg.storage.disks.get_mut("public").unwrap().url = None;
-        assert_eq!(local_media_url_prefix(&cfg), "/assets");
+        assert_eq!(
+            cfg.storage.active_local_public_url_prefix().as_deref(),
+            Some("/assets")
+        );
     }
 }

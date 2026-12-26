@@ -316,6 +316,51 @@ impl StorageConfig {
             .unwrap_or(self.asset_root.trim());
         (!local_root.is_empty()).then_some(local_root)
     }
+
+    /// Resolves the local filesystem root for a named storage `disk`.
+    ///
+    /// When `disk` matches [`Self::default_disk`], delegates to [`Self::active_local_asset_root`]
+    /// so overriding `storage.asset_root` without redefining `storage.disks` stays consistent
+    /// across `stoke serve`, `LinkChecker`, `ProjectValidator`, `ContentGraph::asset_info`, and
+    /// `Augmenter::resolve_asset`. Returns `None` for unknown or non-local disks.
+    #[must_use]
+    pub fn local_disk_root(&self, disk: &str) -> Option<&str> {
+        if disk == self.default_disk {
+            return self.active_local_asset_root();
+        }
+        let settings = self.disks.get(disk)?;
+        if settings.driver != "local" {
+            return None;
+        }
+        settings
+            .root
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+    }
+
+    /// Resolves the normalized public URL prefix (for example `"/assets"` or `"/media"`) served
+    /// for the active default disk when it is a `driver: local` + `visibility: public` disk.
+    ///
+    /// Returns `None` when the active default disk is remote (e.g. `driver: s3`) or non-public
+    /// (`visibility != "public"`).
+    #[must_use]
+    pub fn active_local_public_url_prefix(&self) -> Option<String> {
+        let active_disk = self.disks.get(&self.default_disk);
+        if active_disk.is_some_and(|disk| disk.driver != "local" || disk.visibility != "public") {
+            return None;
+        }
+        if let Some(url) = active_disk.and_then(|disk| disk.url.as_deref()) {
+            let trimmed = url.trim();
+            if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+                let norm = crate::store::normalize_uri(trimmed);
+                if norm != "/" {
+                    return Some(norm);
+                }
+            }
+        }
+        Some("/assets".to_owned())
+    }
 }
 
 impl Default for StorageConfig {
@@ -3186,6 +3231,14 @@ git:
             custom_asset_root.storage.active_local_asset_root(),
             Some("media/library")
         );
+        assert_eq!(
+            custom_asset_root.storage.local_disk_root("public"),
+            Some("media/library")
+        );
+        assert_eq!(
+            custom_asset_root.storage.active_local_public_url_prefix(),
+            Some("/assets".to_owned())
+        );
 
         let custom_disk_root = StokeConfig::load_from_str_with_env(
             r#"
@@ -3195,7 +3248,7 @@ storage:
     uploads:
       driver: local
       root: storage/uploads
-      url: /uploads
+      url: /uploads/
 "#,
             env_from(&[]),
         )
@@ -3203,6 +3256,37 @@ storage:
         assert_eq!(
             custom_disk_root.storage.active_local_asset_root(),
             Some("storage/uploads")
+        );
+        assert_eq!(
+            custom_disk_root.storage.local_disk_root("uploads"),
+            Some("storage/uploads")
+        );
+        assert_eq!(
+            custom_disk_root.storage.active_local_public_url_prefix(),
+            Some("/uploads".to_owned())
+        );
+
+        let private_disk_cfg = StokeConfig::load_from_str_with_env(
+            r#"
+storage:
+  default_disk: private_local
+  disks:
+    private_local:
+      driver: local
+      root: storage/private
+      url: /private
+      visibility: private
+"#,
+            env_from(&[]),
+        )
+        .expect("private local disk");
+        assert_eq!(
+            private_disk_cfg.storage.active_local_asset_root(),
+            Some("storage/private")
+        );
+        assert_eq!(
+            private_disk_cfg.storage.active_local_public_url_prefix(),
+            None
         );
 
         let s3_cfg = StokeConfig::load_from_str_with_env(
@@ -3218,5 +3302,7 @@ storage:
         )
         .expect("s3 config");
         assert_eq!(s3_cfg.storage.active_local_asset_root(), None);
+        assert_eq!(s3_cfg.storage.local_disk_root("s3"), None);
+        assert_eq!(s3_cfg.storage.active_local_public_url_prefix(), None);
     }
 }

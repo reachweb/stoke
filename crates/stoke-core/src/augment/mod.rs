@@ -381,17 +381,7 @@ impl<'a> Augmenter<'a> {
             .unwrap_or("/assets")
             .trim_end_matches('/');
 
-        let disk_root_rel = if let Some(settings) = disk_settings {
-            if settings.driver == "local" {
-                settings.root.as_deref()
-            } else {
-                None
-            }
-        } else if disk == self.graph.config.storage.default_disk {
-            Some(self.graph.config.storage.asset_root.as_str())
-        } else {
-            None
-        };
+        let disk_root_rel = self.graph.config.storage.local_disk_root(disk);
 
         let Some(safe_rel_path) = sanitize_asset_relative_path(raw_path) else {
             return empty_asset_ref(disk);

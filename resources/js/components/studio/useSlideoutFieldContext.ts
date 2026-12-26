@@ -18,15 +18,23 @@ export function countDirtyKeys(value: unknown): number {
  */
 export function useSlideoutFieldContext({
     site,
+    collectionHandle,
     collectionTitle,
     routePattern,
+    parentUri,
+    entryId,
+    publishedAt,
     colorPresets,
     parentTitle,
     hydratedRelations,
 }: {
     site: string;
+    collectionHandle?: string;
     collectionTitle?: string;
     routePattern?: string | null;
+    parentUri?: string | null;
+    entryId?: string | null;
+    publishedAt?: string | null;
     colorPresets?: string[];
     /** Shown as `Opened from: …` in the next layer. */
     parentTitle: string;
@@ -56,8 +64,12 @@ export function useSlideoutFieldContext({
         };
         return {
             site,
+            collectionHandle,
             collectionTitle,
             routePattern,
+            parentUri,
+            entryId,
+            publishedAt,
             colorPresets,
             entriesByRef,
             termsByRef,
@@ -87,11 +99,15 @@ export function useSlideoutFieldContext({
         };
     }, [
         assetsByPath,
+        collectionHandle,
         collectionTitle,
         colorPresets,
         entriesByRef,
+        entryId,
         openEntrySlideout,
         parentTitle,
+        parentUri,
+        publishedAt,
         routePattern,
         site,
         termsByRef,

@@ -321,6 +321,69 @@ describe('Git/Index.tsx (T5.6)', () => {
         expect(screen.getByTestId('git-clean-state')).toHaveTextContent('Nothing to commit');
         expect(screen.queryByTestId('git-commit-submit')).not.toBeInTheDocument();
     });
+
+    it('groups media assets with sidecars and handles added binary files in the diff view', () => {
+        mockPageProps = {
+            ...baseSharedProps(),
+            ...sampleGitPayload,
+            changes: [
+                {
+                    path: 'storage/app/public/assets/home/hero.png',
+                    dirPath: 'storage/app/public/assets/home/',
+                    fileName: 'hero.png',
+                    status: 'added',
+                    statusCode: 'A',
+                    category: 'media',
+                    categoryLabel: 'Media',
+                    staged: false,
+                    unstaged: true,
+                    additions: 0,
+                    deletions: 0,
+                    isBinary: true,
+                    byMcp: false,
+                    mcpActor: null,
+                },
+                {
+                    path: 'storage/app/public/assets/home/.meta/hero.png.yaml',
+                    dirPath: 'storage/app/public/assets/home/.meta/',
+                    fileName: 'hero.png.yaml',
+                    status: 'added',
+                    statusCode: 'A',
+                    category: 'media',
+                    categoryLabel: 'Media',
+                    staged: false,
+                    unstaged: true,
+                    additions: 3,
+                    deletions: 0,
+                    isBinary: false,
+                    byMcp: false,
+                    mcpActor: null,
+                },
+            ],
+            initialDiff: {
+                path: 'storage/app/public/assets/home/hero.png',
+                status: 'added',
+                statusCode: 'A',
+                isBinary: true,
+                truncated: false,
+                additions: 0,
+                deletions: 0,
+                hunks: [],
+                unified: 'Binary file storage/app/public/assets/home/hero.png differs',
+            },
+            suggestedCommitMessage: 'media: update 2 files',
+        };
+
+        renderWithProviders(<GitIndexPage />);
+
+        expect(screen.getByText('Media')).toBeInTheDocument();
+        expect(screen.getByText('hero.png')).toBeInTheDocument();
+        expect(screen.getByText('hero.png.yaml')).toBeInTheDocument();
+        expect(screen.getByTestId('git-diff-binary')).toHaveTextContent('Binary file added');
+        expect(screen.getByTestId('git-diff-binary-badge')).toHaveTextContent('Binary');
+        expect(screen.queryByRole('group', { name: 'Diff view layout' })).not.toBeInTheDocument();
+        expect(screen.getByTestId('git-commit-submit')).toHaveTextContent('Commit 2 changes');
+    });
 });
 
 // ===========================================================================

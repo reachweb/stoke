@@ -2402,8 +2402,12 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
     const fieldContext = React.useMemo<FieldRenderContext>(
         () => ({
             site: entry.site,
+            collectionHandle: collection.handle,
             collectionTitle: collection.title,
             routePattern: collection.route,
+            parentUri: entry.parentUri ?? null,
+            entryId: entry.id ?? null,
+            publishedAt: watchedPublishedAt ?? null,
             colorPresets,
             localization: localizationFieldMeta,
             entriesByRef,
@@ -2449,14 +2453,18 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
         }),
         [
             assetsByPath,
+            collection.handle,
             collection.route,
             collection.title,
             colorPresets,
             entriesByRef,
+            entry.id,
+            entry.parentUri,
             entry.site,
             localizationFieldMeta,
             openEntrySlideout,
             termsByRef,
+            watchedPublishedAt,
         ],
     );
 

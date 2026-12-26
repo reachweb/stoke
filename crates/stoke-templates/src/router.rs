@@ -325,6 +325,11 @@ impl SiteRouter {
     }
 
     /// Resolves `(host, path)` against `graph` (including registered custom routes) at `now`.
+    ///
+    /// This template-agnostic variant matches collection and taxonomy archive routes unconditionally;
+    /// callers with access to a [`crate::engine::TemplateEngine`] should prefer
+    /// [`Self::resolve_request_with_templates`] or [`Self::resolve_request_with_templates_at`] so
+    /// optional archive/taxonomy routes without any candidate template fall through cleanly.
     #[must_use]
     pub fn resolve_request_at(
         &self,
@@ -333,6 +338,72 @@ impl SiteRouter {
         path: &str,
         include_drafts: bool,
         now: DateTime<Utc>,
+    ) -> RouteMatch {
+        self.resolve_request_inner(graph, host, path, include_drafts, now, None)
+    }
+
+    /// Resolves `(host, path)` against `graph` using `Utc::now()`, requiring at least one existing
+    /// template in `templates` for optional collection archive and taxonomy index/term routes.
+    #[must_use]
+    pub fn resolve_request_with_templates(
+        &self,
+        graph: &ContentGraph,
+        host: &str,
+        path: &str,
+        include_drafts: bool,
+        templates: &crate::engine::TemplateEngine,
+    ) -> RouteMatch {
+        self.resolve_request_with_engine_at(graph, host, path, include_drafts, Utc::now(), templates)
+    }
+
+    /// Resolves `(host, path)` against `graph` at `now`, checking `templates` before matching
+    /// optional collection archive, taxonomy term, and taxonomy index routes.
+    #[must_use]
+    pub fn resolve_request_with_engine_at(
+        &self,
+        graph: &ContentGraph,
+        host: &str,
+        path: &str,
+        include_drafts: bool,
+        now: DateTime<Utc>,
+        templates: &crate::engine::TemplateEngine,
+    ) -> RouteMatch {
+        self.resolve_request_with_templates_at(
+            graph,
+            host,
+            path,
+            include_drafts,
+            now,
+            |cand| templates.has_template(cand),
+        )
+    }
+
+    /// Resolves `(host, path)` against `graph` at `now`, checking `has_template` before matching
+    /// optional collection archive, taxonomy term, and taxonomy index routes.
+    ///
+    /// Exact entry matches (`RouteMatch::Entry`) always resolve regardless of `has_template` so a
+    /// missing entry template continues to surface as an explicit error.
+    #[must_use]
+    pub fn resolve_request_with_templates_at(
+        &self,
+        graph: &ContentGraph,
+        host: &str,
+        path: &str,
+        include_drafts: bool,
+        now: DateTime<Utc>,
+        has_template: impl Fn(&str) -> bool,
+    ) -> RouteMatch {
+        self.resolve_request_inner(graph, host, path, include_drafts, now, Some(&has_template))
+    }
+
+    fn resolve_request_inner(
+        &self,
+        graph: &ContentGraph,
+        host: &str,
+        path: &str,
+        include_drafts: bool,
+        now: DateTime<Utc>,
+        template_exists: Option<&dyn Fn(&str) -> bool>,
     ) -> RouteMatch {
         let normalized_path = normalize_request_path(path);
         let (site, local_path) = resolve_site_and_local_path(graph, host, &normalized_path);
@@ -379,12 +450,11 @@ impl SiteRouter {
         }
 
         // 2. Collection archive route (e.g. `/articles` from `/articles/{slug}`).
-        if let Some(collection) = match_collection_archive(graph, &site.handle, &local_path) {
-            let template_candidates = collection_archive_template_candidates(&collection.handle);
-            let template = template_candidates
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "default.html".to_owned());
+        //    When `template_exists` is supplied, skip collections that have no matching archive
+        //    template so requests fall through to custom routes or 404 instead of 500.
+        if let Some((collection, template, template_candidates)) =
+            match_collection_archive(graph, &site.handle, &local_path, template_exists)
+        {
             return RouteMatch::CollectionArchive {
                 site,
                 matched_path: local_path,
@@ -395,31 +465,28 @@ impl SiteRouter {
         }
 
         // 3. Taxonomy archive routes (specific term first, then taxonomy index).
-        if let Some((taxonomy, term, fallback_from_site)) =
-            match_taxonomy_term(graph, &site.handle, &site_chain, &local_path)
-        {
-            let template_candidates = taxonomy_term_template_candidates(&taxonomy);
-            let template = template_candidates
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "default.html".to_owned());
+        //    Same optional-template rule: skip when no candidate template exists.
+        if let Some(matched) = match_taxonomy_term(
+            graph,
+            &site.handle,
+            &site_chain,
+            &local_path,
+            template_exists,
+        ) {
             return RouteMatch::TaxonomyTerm {
                 site,
                 matched_path: local_path,
-                taxonomy,
-                term,
-                fallback_from_site,
-                template,
-                template_candidates,
+                taxonomy: matched.taxonomy,
+                term: matched.term,
+                fallback_from_site: matched.fallback_from_site,
+                template: matched.template,
+                template_candidates: matched.template_candidates,
             };
         }
 
-        if let Some(taxonomy) = match_taxonomy_index(graph, &site.handle, &local_path) {
-            let template_candidates = taxonomy_index_template_candidates(&taxonomy.handle);
-            let template = template_candidates
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "default.html".to_owned());
+        if let Some((taxonomy, template, template_candidates)) =
+            match_taxonomy_index(graph, &site.handle, &local_path, template_exists)
+        {
             return RouteMatch::TaxonomyIndex {
                 site,
                 matched_path: local_path,
@@ -768,11 +835,27 @@ fn static_prefix_before_placeholder(pattern: &str) -> Option<String> {
     }
 }
 
+fn pick_optional_route_template(
+    candidates: &[String],
+    template_exists: Option<&dyn Fn(&str) -> bool>,
+) -> Option<String> {
+    match template_exists {
+        Some(exists) => candidates.iter().find(|cand| exists(cand)).cloned(),
+        None => Some(
+            candidates
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "default.html".to_owned()),
+        ),
+    }
+}
+
 fn match_collection_archive(
     graph: &ContentGraph,
     site_handle: &str,
     local_path: &str,
-) -> Option<Arc<CollectionConfig>> {
+    template_exists: Option<&dyn Fn(&str) -> bool>,
+) -> Option<(Arc<CollectionConfig>, String, Vec<String>)> {
     let mut handles: Vec<&String> = graph.collections.keys().collect();
     handles.sort();
 
@@ -785,11 +868,23 @@ fn match_collection_archive(
             continue;
         };
         if static_prefix_before_placeholder(route_pattern).as_deref() == Some(local_path) {
-            return Some(Arc::clone(col));
+            let candidates = collection_archive_template_candidates(&col.handle);
+            let Some(selected) = pick_optional_route_template(&candidates, template_exists) else {
+                continue;
+            };
+            return Some((Arc::clone(col), selected, candidates));
         }
     }
 
     None
+}
+
+struct MatchedTaxonomyTerm {
+    taxonomy: Arc<TaxonomyConfig>,
+    term: Arc<Term>,
+    fallback_from_site: Option<String>,
+    template: String,
+    template_candidates: Vec<String>,
 }
 
 fn match_taxonomy_term(
@@ -797,7 +892,8 @@ fn match_taxonomy_term(
     site_handle: &str,
     site_chain: &[String],
     local_path: &str,
-) -> Option<(Arc<TaxonomyConfig>, Arc<Term>, Option<String>)> {
+    template_exists: Option<&dyn Fn(&str) -> bool>,
+) -> Option<MatchedTaxonomyTerm> {
     let mut tax_handles: Vec<&String> = graph.taxonomies.keys().collect();
     tax_handles.sort();
 
@@ -806,6 +902,11 @@ fn match_taxonomy_term(
         if !taxonomy_allows_site(taxonomy, site_handle) {
             continue;
         }
+
+        let candidates = taxonomy_term_template_candidates(taxonomy);
+        let Some(selected) = pick_optional_route_template(&candidates, template_exists) else {
+            continue;
+        };
 
         let expanded_pattern = match taxonomy.route.as_deref() {
             Some(pattern) => pattern.replace("{taxonomy}", &taxonomy.handle),
@@ -830,7 +931,13 @@ fn match_taxonomy_term(
                     } else {
                         None
                     };
-                    return Some((Arc::clone(taxonomy), Arc::clone(term), fallback_from_site));
+                    return Some(MatchedTaxonomyTerm {
+                        taxonomy: Arc::clone(taxonomy),
+                        term: Arc::clone(term),
+                        fallback_from_site,
+                        template: selected,
+                        template_candidates: candidates,
+                    });
                 }
             }
             continue;
@@ -852,7 +959,13 @@ fn match_taxonomy_term(
                 } else {
                     None
                 };
-                return Some((Arc::clone(taxonomy), Arc::clone(term), fallback_from_site));
+                return Some(MatchedTaxonomyTerm {
+                    taxonomy: Arc::clone(taxonomy),
+                    term: Arc::clone(term),
+                    fallback_from_site,
+                    template: selected,
+                    template_candidates: candidates,
+                });
             }
         }
     }
@@ -864,7 +977,8 @@ fn match_taxonomy_index(
     graph: &ContentGraph,
     site_handle: &str,
     local_path: &str,
-) -> Option<Arc<TaxonomyConfig>> {
+    template_exists: Option<&dyn Fn(&str) -> bool>,
+) -> Option<(Arc<TaxonomyConfig>, String, Vec<String>)> {
     let mut tax_handles: Vec<&String> = graph.taxonomies.keys().collect();
     tax_handles.sort();
 
@@ -883,7 +997,11 @@ fn match_taxonomy_index(
         };
 
         if index_path.as_deref() == Some(local_path) {
-            return Some(Arc::clone(taxonomy));
+            let candidates = taxonomy_index_template_candidates(&taxonomy.handle);
+            let Some(selected) = pick_optional_route_template(&candidates, template_exists) else {
+                continue;
+            };
+            return Some((Arc::clone(taxonomy), selected, candidates));
         }
     }
 
@@ -1803,5 +1921,98 @@ sections:
         let fr_match = SiteRouter::resolve_at(&graph, "example.com", "/fr/articles/lancement", false, now);
         assert_eq!(fr_match.template(), "landing/hero.html");
         assert_eq!(fr_match.template_candidates()[0], "landing/hero.html");
+    }
+
+    #[tokio::test]
+    async fn resolve_request_with_templates_skips_templateless_archives_and_taxonomies_but_keeps_entries()
+    {
+        let dir = TempDir::new().unwrap();
+        let graph = build_multi_site_graph(&dir).await;
+        let now = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+        let router = SiteRouter::new();
+
+        // With zero templates available, collection archives and taxonomy routes resolve to 404.
+        for path in ["/articles", "/articles/", "/tags", "/tags/", "/tags/rust"] {
+            let m = router.resolve_request_with_templates_at(
+                &graph,
+                "example.com",
+                path,
+                false,
+                now,
+                |_| false,
+            );
+            assert!(
+                m.is_not_found(),
+                "expected 404 when no candidate template exists for {path}, got {m:?}"
+            );
+        }
+
+        // Exact entry routes ALWAYS remain `RouteMatch::Entry` even when no template exists.
+        let entry_match = router.resolve_request_with_templates_at(
+            &graph,
+            "example.com",
+            "/articles/hello",
+            false,
+            now,
+            |_| false,
+        );
+        assert!(matches!(entry_match, RouteMatch::Entry { .. }));
+
+        // When a candidate template exists, archives and taxonomy routes resolve cleanly and pick
+        // the first existing candidate as `template`.
+        let archive_default = router.resolve_request_with_templates_at(
+            &graph,
+            "example.com",
+            "/articles",
+            false,
+            now,
+            |c| c == "default.html",
+        );
+        assert!(matches!(
+            archive_default,
+            RouteMatch::CollectionArchive { ref template, .. } if template == "default.html"
+        ));
+
+        let tax_index_fallback = router.resolve_request_with_templates_at(
+            &graph,
+            "example.com",
+            "/tags",
+            false,
+            now,
+            |c| c == "taxonomy/index.html",
+        );
+        assert!(matches!(
+            tax_index_fallback,
+            RouteMatch::TaxonomyIndex { ref template, .. } if template == "taxonomy/index.html"
+        ));
+
+        let tax_term_fallback = router.resolve_request_with_templates_at(
+            &graph,
+            "example.com",
+            "/tags/rust",
+            false,
+            now,
+            |c| c == "taxonomy/show.html",
+        );
+        assert!(matches!(
+            tax_term_fallback,
+            RouteMatch::TaxonomyTerm { ref template, .. } if template == "taxonomy/show.html"
+        ));
+
+        // When a collection archive has no template, resolution falls through to CustomRoute.
+        let custom_router =
+            SiteRouter::with_custom_routes(vec![CustomRoute::new("/articles", "custom/articles.html")]);
+        let fell_through = custom_router.resolve_request_with_templates_at(
+            &graph,
+            "example.com",
+            "/articles",
+            false,
+            now,
+            |c| c == "custom/articles.html",
+        );
+        assert!(matches!(
+            fell_through,
+            RouteMatch::Custom { ref route, .. } if route.template == "custom/articles.html"
+        ));
     }
 }

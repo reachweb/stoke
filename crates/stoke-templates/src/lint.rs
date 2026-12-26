@@ -224,7 +224,7 @@ impl ProjectValidator {
     /// Runs all static checks against `store` and `templates` with `strict = false`.
     ///
     /// When `media` is `None`, falls back to a [`FilesystemAssetChecker`] anchored at
-    /// `store.root().join(&graph.config.storage.asset_root)`.
+    /// `store.root().join(graph.config.storage.active_local_asset_root())` (or `storage.asset_root`).
     #[must_use]
     pub fn validate_all(
         store: &ContentStore,
@@ -259,8 +259,12 @@ impl ProjectValidator {
         media: Option<&dyn AssetChecker>,
         strict: bool,
     ) -> ValidationReport {
-        let default_checker =
-            FilesystemAssetChecker::new(root.join(&graph.config.storage.asset_root));
+        let local_asset_root = graph
+            .config
+            .storage
+            .active_local_asset_root()
+            .unwrap_or(&graph.config.storage.asset_root);
+        let default_checker = FilesystemAssetChecker::new(root.join(local_asset_root));
         let asset_checker: &dyn AssetChecker = media.unwrap_or(&default_checker);
 
         let mut diagnostics = Vec::new();
@@ -1103,6 +1107,34 @@ fn validate_configured_templates(
                     actual: truncate_actual(tpl),
                     message: format!(
                         "Collection '{handle}' specifies template '{tpl}' which does not exist in templates/."
+                    ),
+                    fix_hint: format!(
+                        "Create 'templates/{tpl}' or update 'template' in '{file}'."
+                    ),
+                });
+            }
+        }
+    }
+
+    let mut tax_handles: Vec<&String> = graph.taxonomies.keys().collect();
+    tax_handles.sort();
+
+    for handle in tax_handles {
+        let tax = &graph.taxonomies[handle];
+        if let Some(raw_tpl) = tax.template.as_deref() {
+            let tpl = raw_tpl.trim();
+            if !tpl.is_empty() && !templates.has_template(tpl) {
+                let file = format!("content/taxonomies/{handle}/taxonomy.yaml");
+                diagnostics.push(ValidationDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    category: DiagnosticCategory::Template,
+                    file: file.clone(),
+                    field_path: Some("template".to_owned()),
+                    rule: "missing_template".to_owned(),
+                    expected: "Existing template file inside templates/".to_owned(),
+                    actual: truncate_actual(tpl),
+                    message: format!(
+                        "Taxonomy '{handle}' specifies template '{tpl}' which does not exist in templates/."
                     ),
                     fix_hint: format!(
                         "Create 'templates/{tpl}' or update 'template' in '{file}'."
@@ -2067,5 +2099,47 @@ sections:
         assert!(report.valid);
         assert_eq!(report.error_count, 0);
         assert_eq!(report.warning_count, 0);
+    }
+
+    #[tokio::test]
+    async fn validates_explicit_taxonomy_template_existence() {
+        let dir = TempDir::new().expect("temp dir");
+        let root = dir.path();
+
+        write_file(
+            root,
+            "content/taxonomies/tags/taxonomy.yaml",
+            "title: Tags\nroute: /tags/{slug}\ntemplate: tags/custom.html\n",
+        );
+        write_file(
+            root,
+            "content/taxonomies/topics/taxonomy.yaml",
+            "title: Topics\nroute: /topics/{slug}\n",
+        );
+
+        let store = ContentStore::open(root, StokeConfig::default())
+            .await
+            .expect("open store");
+        let templates = TemplateEngine::new(root.join("templates")).expect("templates");
+
+        let report = ProjectValidator::validate_all_with_options(&store, &templates, None, true);
+        assert!(!report.valid);
+        assert!(
+            report.diagnostics.iter().any(|d| {
+                d.rule == "missing_template"
+                    && d.file == "content/taxonomies/tags/taxonomy.yaml"
+                    && d.actual == "tags/custom.html"
+            }),
+            "expected missing_template error for explicit taxonomy.template: {:#?}",
+            report.diagnostics
+        );
+        assert!(
+            !report
+                .diagnostics
+                .iter()
+                .any(|d| d.file == "content/taxonomies/topics/taxonomy.yaml"),
+            "taxonomy without explicit template should remain optional: {:#?}",
+            report.diagnostics
+        );
     }
 }

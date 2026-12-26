@@ -107,6 +107,7 @@ media:
 git:
   enabled: false
   auto_commit: false
+  track_media: true
   branch: main
   commit_template: "content({collection}): {action} {slug}"
 cache:
@@ -136,8 +137,8 @@ ai:
 
 1. **Site selection:** Matched `sites[].url` host + longest segment-aligned `url_prefix`, falling back to the single `default: true` site.
 2. **Exact entry URI (`entries_by_uri`):** Published entries with `published_at <= now` (drafts return `404` publicly unless a signed preview token is supplied).
-3. **Collection archive:** Static route prefix (e.g., `/articles` for `/articles/{slug}`) when `{collection}/index.html` exists.
-4. **Taxonomy routes:** Term URI (`/tags/{slug}`) then taxonomy index (`/tags`).
+3. **Collection archive:** Static route prefix (e.g., `/articles` for `/articles/{slug}`) only when `{collection}/index.html` or `default.html` exists (otherwise falls through to custom routes or `404`).
+4. **Taxonomy routes:** Term URI (`/tags/{slug}`) then taxonomy index (`/tags`), only when a candidate taxonomy or `default.html` template exists (otherwise falls through to custom routes or `404`).
 5. **Custom routes** and built-in endpoints (`/sitemap.xml`, `/robots.txt`, `/rss/{collection}.xml`, `/img/*`, `/api/v1/content/*`, `/mcp`).
 6. **`404 Not Found`:** `templates/errors/404.html` -> `templates/404.html` -> built-in fallback.
 

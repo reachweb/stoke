@@ -199,8 +199,12 @@ impl LinkChecker {
     ) -> LinkCheckReport {
         let default_router = SiteRouter::new();
         let active_router = router.unwrap_or(&default_router);
-        let default_checker =
-            FilesystemAssetChecker::new(root.join(&graph.config.storage.asset_root));
+        let local_asset_root = graph
+            .config
+            .storage
+            .active_local_asset_root()
+            .unwrap_or(&graph.config.storage.asset_root);
+        let default_checker = FilesystemAssetChecker::new(root.join(local_asset_root));
         let asset_checker: &dyn AssetChecker = media.unwrap_or(&default_checker);
         let public_dir = root.join("public");
         let now = options.effective_now();
@@ -216,12 +220,13 @@ impl LinkChecker {
         let mut diagnostics = Vec::new();
 
         for route in routes {
-            let route_match = active_router.resolve_request_at(
+            let route_match = active_router.resolve_request_with_engine_at(
                 &graph,
                 &route.host,
                 &route.uri,
                 options.include_drafts,
                 now,
+                templates,
             );
 
             if route_match.is_not_found() {
@@ -343,6 +348,7 @@ impl LinkChecker {
 
                 if !is_valid_internal_target(
                     &graph,
+                    templates,
                     active_router,
                     asset_checker,
                     &public_dir,
@@ -667,14 +673,15 @@ fn collect_target_routes(
                 continue;
             };
             let full_uri = join_site_prefix(&site.url_prefix, &archive_local);
-            let matched =
-                router.resolve_request_at(graph, &host, &full_uri, options.include_drafts, now);
-            if matches!(matched, RouteMatch::CollectionArchive { .. })
-                && matched
-                    .template_candidates()
-                    .iter()
-                    .any(|c| templates.has_template(c))
-            {
+            let matched = router.resolve_request_with_engine_at(
+                graph,
+                &host,
+                &full_uri,
+                options.include_drafts,
+                now,
+                templates,
+            );
+            if matches!(matched, RouteMatch::CollectionArchive { .. }) {
                 routes.insert(TargetRoute {
                     site: site.handle.clone(),
                     host: host.clone(),
@@ -697,14 +704,15 @@ fn collect_target_routes(
             };
             if let Some(local_path) = index_local {
                 let full_uri = join_site_prefix(&site.url_prefix, &local_path);
-                let matched =
-                    router.resolve_request_at(graph, &host, &full_uri, options.include_drafts, now);
-                if matches!(matched, RouteMatch::TaxonomyIndex { .. })
-                    && matched
-                        .template_candidates()
-                        .iter()
-                        .any(|c| templates.has_template(c))
-                {
+                let matched = router.resolve_request_with_engine_at(
+                    graph,
+                    &host,
+                    &full_uri,
+                    options.include_drafts,
+                    now,
+                    templates,
+                );
+                if matches!(matched, RouteMatch::TaxonomyIndex { .. }) {
                     routes.insert(TargetRoute {
                         site: site.handle.clone(),
                         host: host.clone(),
@@ -719,14 +727,15 @@ fn collect_target_routes(
                 }
                 let local_path = term_resolved_uri(tax, term);
                 let full_uri = join_site_prefix(&site.url_prefix, &local_path);
-                let matched =
-                    router.resolve_request_at(graph, &host, &full_uri, options.include_drafts, now);
-                if matches!(matched, RouteMatch::TaxonomyTerm { .. })
-                    && matched
-                        .template_candidates()
-                        .iter()
-                        .any(|c| templates.has_template(c))
-                {
+                let matched = router.resolve_request_with_engine_at(
+                    graph,
+                    &host,
+                    &full_uri,
+                    options.include_drafts,
+                    now,
+                    templates,
+                );
+                if matches!(matched, RouteMatch::TaxonomyTerm { .. }) {
                     routes.insert(TargetRoute {
                         site: site.handle.clone(),
                         host: host.clone(),
@@ -1074,6 +1083,7 @@ fn has_uri_scheme(raw: &str) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn is_valid_internal_target(
     graph: &ContentGraph,
+    templates: &TemplateEngine,
     router: &SiteRouter,
     asset_checker: &dyn AssetChecker,
     public_dir: &Path,
@@ -1084,9 +1094,17 @@ fn is_valid_internal_target(
     include_drafts: bool,
     now: DateTime<Utc>,
 ) -> bool {
-    // 1. Dynamic CMS route match (entries, collection archives, taxonomy archives, custom routes).
+    // 1. Dynamic CMS route match (entries, collection archives with templates, taxonomy archives
+    //    with templates, and custom routes).
     if !router
-        .resolve_request_at(graph, host, resolved_uri, include_drafts, now)
+        .resolve_request_with_engine_at(
+            graph,
+            host,
+            resolved_uri,
+            include_drafts,
+            now,
+            templates,
+        )
         .is_not_found()
     {
         return true;
@@ -1179,24 +1197,12 @@ fn resolve_internal_img_src(src: &str, site_origin: Option<&Url>) -> Option<Stri
 }
 
 fn collect_local_disk_url_prefixes(graph: &ContentGraph) -> Vec<String> {
-    let mut prefixes = Vec::new();
-    for disk in graph.config.storage.disks.values() {
-        if let Some(url) = disk.url.as_deref() {
-            let trimmed = url.trim();
-            if trimmed.starts_with('/') {
-                let norm = normalize_uri(trimmed);
-                if norm != "/" && !prefixes.contains(&norm) {
-                    prefixes.push(norm);
-                }
-            }
-        }
-    }
-    if !prefixes.iter().any(|p| p == "/assets") {
-        prefixes.push("/assets".to_owned());
-    }
-    // Sort longest prefix first so more specific prefixes match before shorter ones.
-    prefixes.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    prefixes
+    graph
+        .config
+        .storage
+        .active_local_public_url_prefix()
+        .into_iter()
+        .collect()
 }
 
 /// Extracts an asset-relative path from an `/img/...` or configured disk URL prefix URI.
@@ -1760,5 +1766,81 @@ sites:
         assert_eq!(extracted.images[1].src.as_deref(), Some("/favicon.svg"));
         assert!(!extracted.images[1].has_alt);
         assert_eq!(extracted.public_assets.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn reports_links_to_templateless_collection_and_taxonomy_archives_as_broken() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path();
+
+        write_file(
+            root,
+            "config/stoke.yaml",
+            "sites:\n  - handle: default\n    name: Docs\n    locale: en\n    url_prefix: /\n    url: https://example.com\n    default: true\n",
+        );
+        write_file(
+            root,
+            "content/collections/pages/collection.yaml",
+            "title: Pages\nroute: /\ntemplate: pages/home.html\n",
+        );
+        write_file(
+            root,
+            "content/collections/pages/home.md",
+            "---\nid: page_home\nslug: home\nstatus: published\ntitle: Home\n---\n",
+        );
+        // `docs` has `route: /docs/{slug}` and `docs/show.html`, but NO `docs/index.html` and NO `default.html`.
+        write_file(
+            root,
+            "content/collections/docs/collection.yaml",
+            "title: Docs\nroute: /docs/{slug}\ntemplate: docs/show.html\n",
+        );
+        write_file(
+            root,
+            "content/collections/docs/intro.md",
+            "---\nid: doc_intro\nslug: intro\nstatus: published\ntitle: Intro\n---\n",
+        );
+        // `tags` taxonomy has a term `rust`, but NO taxonomy templates and NO `default.html`.
+        write_file(
+            root,
+            "content/taxonomies/tags/taxonomy.yaml",
+            "title: Tags\nroute: /tags/{slug}\n",
+        );
+        write_file(
+            root,
+            "content/taxonomies/tags/rust.yaml",
+            "id: term_rust\nslug: rust\ntitle: Rust\n",
+        );
+
+        write_file(
+            root,
+            "templates/pages/home.html",
+            r#"<!doctype html><html><body>
+<a href="/docs/intro">Valid Doc Entry</a>
+<a href="/docs/">Templateless Docs Archive</a>
+<a href="/tags">Templateless Taxonomy Index</a>
+<a href="/tags/rust">Templateless Taxonomy Term</a>
+</body></html>"#,
+        );
+        write_file(
+            root,
+            "templates/docs/show.html",
+            "<!doctype html><html><body><h1>{{ title }}</h1></body></html>",
+        );
+
+        let store = ContentStore::open_from_disk(root).await.expect("open store");
+        let templates = TemplateEngine::new(root.join("templates")).expect("templates");
+        let report = LinkChecker::check_all(&store, &templates);
+
+        let broken_targets: Vec<&str> = report
+            .broken_links
+            .iter()
+            .map(|b| b.resolved_uri.as_str())
+            .collect();
+        assert_eq!(
+            broken_targets,
+            vec!["/docs", "/tags", "/tags/rust"],
+            "links to templateless collection/taxonomy routes must be reported as broken: {:#?}",
+            report.broken_links
+        );
     }
 }

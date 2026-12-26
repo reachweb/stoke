@@ -144,9 +144,42 @@ pub struct SharedNavGlobal {
 #[serde(rename_all = "camelCase")]
 pub struct SharedGitSummary {
     pub enabled: bool,
+    pub is_repo: bool,
     pub branch: String,
     pub ahead: usize,
     pub synced_label: String,
+}
+
+impl SharedGitSummary {
+    fn from_live_git(live_git: Option<&stoke_git::GitSummary>) -> Self {
+        match live_git {
+            Some(live) if live.is_repo => Self {
+                enabled: true,
+                is_repo: true,
+                branch: live.branch.clone(),
+                ahead: live.ahead,
+                synced_label: live.synced_label.clone(),
+            },
+            Some(live) => Self {
+                enabled: false,
+                is_repo: false,
+                branch: String::new(),
+                ahead: 0,
+                synced_label: if live.synced_label.trim().is_empty() {
+                    "local files".to_owned()
+                } else {
+                    live.synced_label.clone()
+                },
+            },
+            None => Self {
+                enabled: false,
+                is_repo: false,
+                branch: String::new(),
+                ahead: 0,
+                synced_label: "local files".to_owned(),
+            },
+        }
+    }
 }
 
 /// Control Panel navigation counts & lists shared as `props.nav`.
@@ -613,10 +646,7 @@ pub async fn build_shared_props(request: &Request) -> laravel::Result<Props> {
     // the active public site branding so internal collection names, counts, and Git branches
     // are never disclosed to guests.
     let (nav, exposed_sites) = if let Some(user) = auth.user.as_ref() {
-        (
-            build_shared_nav(&config, &active_site.handle, user).await,
-            sites,
-        )
+        (build_shared_nav(&active_site.handle, user).await, sites)
     } else {
         (
             SharedNav {
@@ -625,12 +655,7 @@ pub async fn build_shared_props(request: &Request) -> laravel::Result<Props> {
                 globals: Vec::new(),
                 navigations_count: 0,
                 assets_count: 0,
-                git: SharedGitSummary {
-                    enabled: false,
-                    branch: String::new(),
-                    ahead: 0,
-                    synced_label: String::new(),
-                },
+                git: SharedGitSummary::from_live_git(None),
             },
             vec![active_site.clone()],
         )
@@ -838,17 +863,8 @@ pub(crate) fn shared_user_can_view_collection(user: &SharedUser, handle: &str) -
     })
 }
 
-async fn build_shared_nav(config: &StokeConfig, active_site: &str, user: &SharedUser) -> SharedNav {
-    let fallback_git = SharedGitSummary {
-        enabled: config.git.enabled,
-        branch: config.git.branch.clone(),
-        ahead: 0,
-        synced_label: if config.git.enabled {
-            "synced".to_owned()
-        } else {
-            "local files".to_owned()
-        },
-    };
+async fn build_shared_nav(active_site: &str, user: &SharedUser) -> SharedNav {
+    let fallback_git = SharedGitSummary::from_live_git(None);
 
     let Ok(state) = laravel::resolve::<AppState>().await else {
         return SharedNav {
@@ -862,16 +878,7 @@ async fn build_shared_nav(config: &StokeConfig, active_site: &str, user: &Shared
     };
 
     let live_git = state.git_summary_cached().await;
-    let git = if live_git.is_repo {
-        SharedGitSummary {
-            enabled: true,
-            branch: live_git.branch,
-            ahead: live_git.ahead,
-            synced_label: live_git.synced_label,
-        }
-    } else {
-        fallback_git
-    };
+    let git = SharedGitSummary::from_live_git(Some(&live_git));
 
     let graph = state.content_store.load();
 
@@ -1224,5 +1231,43 @@ mod tests {
         assert!(!serialized.contains("sk-live-secret-never-leak-to-cp"));
         assert!(!serialized.contains("apiKey"));
         assert!(!serialized.contains("api_key"));
+    }
+
+    #[test]
+    fn shared_git_summary_never_claims_synced_or_branch_without_repo() {
+        let missing = SharedGitSummary::from_live_git(None);
+        assert!(!missing.is_repo);
+        assert!(!missing.enabled);
+        assert!(missing.branch.is_empty());
+        assert_eq!(missing.ahead, 0);
+        assert_eq!(missing.synced_label, "local files");
+
+        let non_repo = stoke_git::GitSummary::not_a_repo("main");
+        let projected_non_repo = SharedGitSummary::from_live_git(Some(&non_repo));
+        assert!(!projected_non_repo.is_repo);
+        assert!(!projected_non_repo.enabled);
+        assert!(projected_non_repo.branch.is_empty());
+        assert_eq!(projected_non_repo.ahead, 0);
+        assert_eq!(projected_non_repo.synced_label, "local files");
+
+        let repo = stoke_git::GitSummary {
+            is_repo: true,
+            branch: "main".to_owned(),
+            detached: false,
+            unborn: false,
+            ahead: 2,
+            behind: 0,
+            has_upstream: true,
+            changed_count: 0,
+            last_commit_at: None,
+            last_commit_author: None,
+            synced_label: "2 ahead".to_owned(),
+        };
+        let projected_repo = SharedGitSummary::from_live_git(Some(&repo));
+        assert!(projected_repo.is_repo);
+        assert!(projected_repo.enabled);
+        assert_eq!(projected_repo.branch, "main");
+        assert_eq!(projected_repo.ahead, 2);
+        assert_eq!(projected_repo.synced_label, "2 ahead");
     }
 }
