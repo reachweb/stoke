@@ -1,4 +1,4 @@
-//! Stoke CLI console commands (`stoke init`, `stoke dev`, `stoke validate`, `stoke build`, `stoke mcp`, `stoke ai:status`, `stoke ai:translate`, `stoke ai:alt-text`, `stoke skills:sync`, `stoke search:reindex`, `stoke maintenance:prune`, `stoke token:create`, `stoke token:revoke`, `stoke user:create`, `stoke user:role`).
+//! Stoke CLI console commands (`stoke init`, `stoke dev`, `stoke validate`, `stoke build`, `stoke upgrade`, `stoke mcp`, `stoke ai:status`, `stoke ai:translate`, `stoke ai:alt-text`, `stoke skills:sync`, `stoke search:reindex`, `stoke maintenance:prune`, `stoke token:create`, `stoke token:revoke`, `stoke user:create`, `stoke user:role`).
 
 pub mod ai_alt_text;
 pub mod ai_status;
@@ -12,6 +12,7 @@ pub mod reindex;
 pub mod skills;
 pub mod token;
 pub mod token_revoke;
+pub mod upgrade;
 pub mod user;
 pub mod user_role;
 pub mod validate;
@@ -34,6 +35,7 @@ pub use reindex::{SearchReindexCommand, SearchReindexReport, SemanticReindexSumm
 pub use skills::SkillsSyncCommand;
 pub use token::TokenCreateCommand;
 pub use token_revoke::TokenRevokeCommand;
+pub use upgrade::{UpgradeCommand, UpgradeReport};
 pub use user::UserCreateCommand;
 pub use user_role::UserRoleCommand;
 pub use validate::{ValidateCommand, ValidateCommandReport, run_workspace_validation};
@@ -293,9 +295,65 @@ where
                 | "stoke:mcp"
                 | "skills:sync"
                 | "stoke:skills:sync"
+                | "upgrade"
+                | "stoke:upgrade"
                 | "key:generate"
                 | "lang:publish"
                 | "route:list"
+        )
+    )
+}
+
+/// Returns `true` when CLI arguments invoke a command that must tolerate a missing, malformed, or
+/// version-incompatible `cwd/config/stoke.yaml` at process bootstrap (`help`, `list`, `init`,
+/// `validate`, `upgrade`, `skills:sync`, `key:generate`, or `--help`/`--version`), deferring any
+/// target workspace config diagnostics to the command handler itself so `--binary-only`,
+/// `--path <OTHER_DIR>`, and `--json` never panic before Clap runs.
+#[must_use]
+pub fn is_config_tolerant_cli_invocation<I, T>(args: I) -> bool
+where
+    I: IntoIterator<Item = T>,
+    T: AsRef<std::ffi::OsStr>,
+{
+    let mut first_command: Option<String> = None;
+    let mut saw_unknown_leading_flag = false;
+
+    for raw in args.into_iter().skip(1) {
+        let Some(arg) = raw.as_ref().to_str() else {
+            return false;
+        };
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg, "-h" | "--help" | "-V" | "--version") {
+            return true;
+        }
+        if first_command.is_none() && !saw_unknown_leading_flag {
+            if arg.starts_with('-') {
+                if is_safe_no_value_global_flag(arg) {
+                    continue;
+                }
+                saw_unknown_leading_flag = true;
+                continue;
+            }
+            first_command = Some(arg.to_owned());
+        }
+    }
+
+    matches!(
+        first_command.as_deref(),
+        Some(
+            "help"
+                | "list"
+                | "init"
+                | "stoke:init"
+                | "validate"
+                | "stoke:validate"
+                | "upgrade"
+                | "stoke:upgrade"
+                | "skills:sync"
+                | "stoke:skills:sync"
+                | "key:generate"
         )
     )
 }
@@ -388,6 +446,8 @@ where
                     | "stoke:token:create"
                     | "token:revoke"
                     | "stoke:token:revoke"
+                    | "upgrade"
+                    | "stoke:upgrade"
                     | "user:create"
                     | "stoke:user:create"
                     | "user:role"
@@ -432,8 +492,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        is_json_output_cli_invocation, is_keyless_cli_invocation,
-        is_readonly_diagnostic_cli_invocation, is_serve_invocation,
+        is_config_tolerant_cli_invocation, is_json_output_cli_invocation,
+        is_keyless_cli_invocation, is_readonly_diagnostic_cli_invocation, is_serve_invocation,
         is_top_level_version_invocation,
     };
 
@@ -461,6 +521,14 @@ mod tests {
         assert!(is_keyless_cli_invocation(["stoke", "build", "--static", "--out", "dist"]));
         assert!(is_keyless_cli_invocation(["stoke", "mcp", "--draft-only"]));
         assert!(is_keyless_cli_invocation(["stoke", "skills:sync", "--check"]));
+        assert!(is_keyless_cli_invocation(["stoke", "upgrade", "--dry-run"]));
+        assert!(is_keyless_cli_invocation(["stoke", "stoke:upgrade", "--site-only"]));
+        assert!(is_config_tolerant_cli_invocation(["stoke", "upgrade", "--binary-only"]));
+        assert!(is_config_tolerant_cli_invocation(["stoke", "validate", "--json"]));
+        assert!(is_config_tolerant_cli_invocation(["stoke", "-q", "stoke:upgrade"]));
+        assert!(!is_config_tolerant_cli_invocation(["stoke", "serve"]));
+        assert!(!is_config_tolerant_cli_invocation(["stoke", "mcp"]));
+        assert!(!is_config_tolerant_cli_invocation(["stoke", "queue:work"]));
         assert!(is_keyless_cli_invocation(["stoke", "key:generate"]));
         assert!(is_keyless_cli_invocation(["stoke", "lang:publish", "es"]));
         assert!(is_keyless_cli_invocation(["stoke", "route:list"]));
@@ -561,6 +629,18 @@ mod tests {
             "stoke",
             "maintenance:prune",
             "--dry-run",
+            "--json"
+        ]));
+        assert!(is_json_output_cli_invocation([
+            "stoke",
+            "upgrade",
+            "--site-only",
+            "--json"
+        ]));
+        assert!(is_json_output_cli_invocation([
+            "stoke",
+            "stoke:upgrade",
+            "--check",
             "--json"
         ]));
 

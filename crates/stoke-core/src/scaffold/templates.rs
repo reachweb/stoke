@@ -245,22 +245,34 @@ pub fn build_starter_files(
 
     // 6. Cross-Agent AI Workspace, Environment Example & Local Server Files (`R3.1 §5.3–5.4`)
     files.push(ScaffoldFile::new(
-        ".env.example",
-        render_env_example(&clean_name),
-    ));
-    files.push(ScaffoldFile::new(
         "README.md",
         render_starter_readme(&clean_name, preset, frontend),
     ));
-    files.push(ScaffoldFile::new(".mcp.json", MCP_JSON));
-    files.push(ScaffoldFile::new("herd.yml", HERD_YML));
-    files.push(ScaffoldFile::new(
-        "AGENTS.md",
-        render_agents_md(&clean_name, preset, frontend),
-    ));
-    files.push(ScaffoldFile::new("CLAUDE.md", CLAUDE_MD));
+    files.extend(build_editable_scaffold_files(&clean_name, preset, frontend));
 
     files
+}
+
+/// Builds the 5 editable Stoke workspace companion files (`AGENTS.md`, `CLAUDE.md`, `.mcp.json`,
+/// `herd.yml`, `.env.example`) checked for drift by `stoke upgrade` and refreshed when
+/// `--sync-scaffold` is passed.
+///
+/// Never includes `.env`, `config/stoke.yaml`, `blueprints/`, `content/`, `templates/`, or
+/// `resources/` so user configuration, secrets, schemas, and content are never overwritten.
+#[must_use]
+pub fn build_editable_scaffold_files(
+    site_name: &str,
+    preset: ScaffoldPreset,
+    frontend: ScaffoldFrontend,
+) -> Vec<ScaffoldFile> {
+    let clean_name = sanitize_display_name(site_name);
+    vec![
+        ScaffoldFile::new(".env.example", render_env_example(&clean_name)),
+        ScaffoldFile::new(".mcp.json", MCP_JSON),
+        ScaffoldFile::new("herd.yml", HERD_YML),
+        ScaffoldFile::new("AGENTS.md", render_agents_md(&clean_name, preset, frontend)),
+        ScaffoldFile::new("CLAUDE.md", CLAUDE_MD),
+    ]
 }
 
 /// Renders a committed `.env.example` template with blank `APP_KEY=` suitable for fresh clones.
@@ -1748,6 +1760,7 @@ fn render_agents_md(
 - `stoke build --static --clean --out dist` — Export static HTML, SEO feeds, `/img/*` derivatives, and `public/` assets.
 - `stoke mcp` (or `--draft-only` / `--read-only`) — Start the embedded `stdio` MCP server (`.mcp.json`).
 - `stoke token:create --name "<agent>" --scopes "mcp:read,mcp:write" --draft-only` — Mint a scoped HTTP `/mcp` PAT.
+- `stoke upgrade [--dry-run] [--site-only] [--sync-scaffold]` — Upgrade the `stoke` binary and site workspace (migrations, Agent Skills, search index, validation).
 - `stoke skills:sync` — Refresh `.agents/skills/stoke-*/SKILL.md` after upgrading Stoke.
 
 ## Mandatory MCP Workflow

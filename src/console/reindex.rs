@@ -283,7 +283,7 @@ fn load_workspace_state_fallible(root: &Path) -> Result<AppState, String> {
     AppState::try_from_config_with_signing_key(root.to_path_buf(), config, signing_key)
 }
 
-async fn sync_operational_content_fts(
+pub(crate) async fn sync_operational_content_fts(
     graph: &stoke_core::store::ContentGraph,
     target_root: &Path,
     as_json: bool,
@@ -293,16 +293,18 @@ async fn sync_operational_content_fts(
     if is_same_workspace(target_root).await {
         let manager = db::manager();
         let default_name = manager.default_connection_name();
-        let Ok(cfg) = manager.configuration(&default_name) else {
-            return Ok(false);
-        };
-        if !connection_source_ready(&cfg.source, &base_path) {
-            return Ok(false);
+        if let Ok(cfg) = manager.configuration(&default_name) {
+            if !connection_source_ready(&cfg.source, &base_path) {
+                return Ok(false);
+            }
+            let Ok(conn) = manager.connection(&default_name) else {
+                return Ok(false);
+            };
+            return sync_content_fts_on_connection(&conn, graph).await;
         }
-        let Ok(conn) = manager.connection(&default_name) else {
-            return Ok(false);
-        };
-        return sync_content_fts_on_connection(&conn, graph).await;
+        // If no default DB connection is configured (e.g., workspace has `storage/stoke.sqlite`
+        // on disk without a `.env` file, leaving `DB_CONNECTION` at Laravel's unconfigured
+        // `postgres` default), fall through to local SQLite inspection below.
     }
 
     // Explicit `--path <OTHER_DIR>` targeting a different workspace: inspect `<root>/.env` and
@@ -329,7 +331,7 @@ async fn sync_operational_content_fts(
     synced
 }
 
-async fn rebuild_semantic_embeddings(
+pub(crate) async fn rebuild_semantic_embeddings(
     state: &AppState,
     graph: &stoke_core::store::ContentGraph,
 ) -> Result<SemanticReindexSummary, String> {

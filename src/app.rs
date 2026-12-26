@@ -489,6 +489,8 @@ impl ServiceProvider for StokeCoreProvider {
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
         let keyless_cli = crate::console::is_keyless_cli_invocation(std::env::args_os());
+        let config_tolerant_cli =
+            crate::console::is_config_tolerant_cli_invocation(std::env::args_os());
         let readonly_diag_cli =
             crate::console::is_readonly_diagnostic_cli_invocation(std::env::args_os());
         if !keyless_cli
@@ -497,7 +499,9 @@ impl ServiceProvider for StokeCoreProvider {
         {
             return Err(std::io::Error::other(msg.clone()).into());
         }
-        if let Some(msg) = self.init_error.get() {
+        if !config_tolerant_cli
+            && let Some(msg) = self.init_error.get()
+        {
             return Err(std::io::Error::other(msg.clone()).into());
         }
         if !keyless_cli
@@ -610,6 +614,9 @@ pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
     let stoke_config = match StokeConfig::load_from_file_or_default(&config_path) {
         Ok(cfg) => cfg,
         Err(ConfigError::MissingEnvVar { .. }) => StokeConfig::default(),
+        Err(_) if crate::console::is_config_tolerant_cli_invocation(std::env::args_os()) => {
+            StokeConfig::default()
+        }
         Err(err) => panic!("invalid Stoke configuration: {err}"),
     };
     let fallback_cp_prefix = stoke_config.brand.cp_prefix.clone();

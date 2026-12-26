@@ -165,6 +165,25 @@ Open the workspace in Claude Code, Cursor, or Antigravity to expose Stoke's 24 M
 
 To hold local agent writes as drafts for human review, change `"args"` to `["mcp", "--draft-only"]`. For remote Streamable HTTP (`/mcp`) and Personal Access Tokens (`stoke token:create`), see [`docs/MCP_GUIDE.md`](MCP_GUIDE.md).
 
+## 8. Upgrade to the latest Stoke release (`stoke upgrade`)
+
+When a new Stoke version ships, run `stoke upgrade` inside your site directory:
+
+```bash
+# Preview what will change without touching disk or the database
+stoke upgrade --dry-run
+
+# Download/verify the latest release binary, back up SQLite, run migrations,
+# sync Agent Skills, reindex search, and validate the site
+stoke upgrade
+```
+
+Useful flags:
+- `--site-only`: skip downloading a new binary and upgrade only the current site workspace (ideal for Docker or source builds).
+- `--binary-only`: update only the `stoke` binary (`--version vX.Y.Z` pins a release, `--prerelease` opts into prereleases).
+- `--sync-scaffold`: refresh drifted starter companion files (`AGENTS.md`, `CLAUDE.md`, `.mcp.json`, `herd.yml`, `.env.example`) without touching `.env`, `config/stoke.yaml`, schemas, content, or templates.
+- `--check --json`: non-mutating CI check that exits `1` when updates or validation errors are detected.
+
 ## Next steps
 
 - Wire custom templates for Live Preview and Click-to-Edit in [`docs/LIVE_PREVIEW.md`](LIVE_PREVIEW.md).

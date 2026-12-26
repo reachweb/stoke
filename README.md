@@ -69,6 +69,8 @@ cp ../stoke/.env.example .env
 npm install && ../stoke/target/release/stoke dev
 ```
 
+When a newer Stoke release is published, run `stoke upgrade` inside your site directory (or `stoke upgrade --site-only` when managing the binary/container separately) to verify and update the binary, back up SQLite, apply pending migrations, sync embedded Agent Skills, rebuild search, report scaffold/override drift, and validate the site.
+
 See [`docs/QUICKSTART.md`](docs/QUICKSTART.md) for the full walkthrough, including first-run setup, `stoke dev`, `stoke validate --strict`, static export, and connecting Claude Code, Cursor, or Antigravity via `stoke mcp`.
 
 ## Architecture
