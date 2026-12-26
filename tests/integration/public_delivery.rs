@@ -1801,4 +1801,170 @@ storage:
         })
         .await;
     reload_app.get("/assets/secret.svg").await.assert_not_found();
+
+    // (i) Sites that already have a `public/assets` symlink pointing to `storage/app/public/assets`
+    //     must keep serving media library files cleanly.
+    #[cfg(unix)]
+    {
+        let sym_dir = TempDir::new().expect("temp workspace");
+        let sym_root = sym_dir.path();
+        write_fixture(
+            sym_root,
+            "config/stoke.yaml",
+            r#"brand:
+  name: Symlinked Public Assets
+sites:
+  - handle: default
+    name: Default
+    locale: en
+    url_prefix: /
+    url: http://localhost:8000
+    default: true
+"#,
+        );
+        write_binary_fixture(sym_root, "storage/app/public/assets/home/whale.svg", svg);
+        fs::create_dir_all(sym_root.join("public")).expect("create public dir");
+        std::os::unix::fs::symlink(
+            "../storage/app/public/assets",
+            sym_root.join("public/assets"),
+        )
+        .expect("create public/assets symlink");
+
+        let sym_app = app::app::configure_with_root(sym_root)
+            .for_testing(sym_root)
+            .with_envs([
+                ("APP_ENV", "testing"),
+                ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+                ("DB_CONNECTION", "sqlite"),
+                ("DATABASE_URL", "sqlite::memory:"),
+                ("SESSION_DRIVER", "cookie"),
+                ("CACHE_STORE", "memory"),
+                ("BROADCAST_CONNECTION", "discard"),
+            ])
+            .create();
+
+        let resp = sym_app.get("/assets/home/whale.svg").await;
+        resp.assert_ok();
+        assert_eq!(resp.bytes(), svg);
+    }
+
+    // (j) Setting `storage.asset_root` alone (without overriding `storage.disks`) serves from that
+    //     configured folder under `/assets`, and setting a custom local disk `root` + `url`
+    //     without repeating `storage.asset_root` matches both `stoke serve` and `LinkChecker`.
+    {
+        let custom_dir = TempDir::new().expect("temp workspace");
+        let custom_root = custom_dir.path();
+        write_fixture(
+            custom_root,
+            "config/stoke.yaml",
+            r#"brand:
+  name: Asset Root Only
+sites:
+  - handle: default
+    name: Default
+    locale: en
+    url_prefix: /
+    url: http://localhost:8000
+    default: true
+storage:
+  asset_root: media/custom
+"#,
+        );
+        write_binary_fixture(custom_root, "media/custom/home/whale.svg", svg);
+
+        let custom_app = app::app::configure_with_root(custom_root)
+            .for_testing(custom_root)
+            .with_envs([
+                ("APP_ENV", "testing"),
+                ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+                ("DB_CONNECTION", "sqlite"),
+                ("DATABASE_URL", "sqlite::memory:"),
+                ("SESSION_DRIVER", "cookie"),
+                ("CACHE_STORE", "memory"),
+                ("BROADCAST_CONNECTION", "discard"),
+            ])
+            .create();
+
+        let resp = custom_app.get("/assets/home/whale.svg").await;
+        resp.assert_ok();
+        assert_eq!(resp.bytes(), svg);
+        assert_eq!(resp.header("content-type"), Some("image/svg+xml"));
+        assert!(
+            resp.header("content-security-policy")
+                .is_some_and(|csp| csp.contains("sandbox"))
+        );
+    }
+
+    {
+        let disk_dir = TempDir::new().expect("temp workspace");
+        let disk_root = disk_dir.path();
+        write_fixture(
+            disk_root,
+            "config/stoke.yaml",
+            r#"brand:
+  name: Custom Disk Root Only
+sites:
+  - handle: default
+    name: Default
+    locale: en
+    url_prefix: /
+    url: http://localhost:8000
+    default: true
+storage:
+  default_disk: library
+  disks:
+    library:
+      driver: local
+      root: media/library
+      url: /media
+      visibility: public
+"#,
+        );
+        write_fixture(
+            disk_root,
+            "content/collections/pages/collection.yaml",
+            "title: Pages\nroute: /\ntemplate: pages/home.html\n",
+        );
+        write_fixture(
+            disk_root,
+            "content/collections/pages/home.md",
+            "---\nid: page_home\nslug: home\nstatus: published\ntitle: Home\n---\n",
+        );
+        write_fixture(
+            disk_root,
+            "templates/pages/home.html",
+            "<!doctype html><html><body><img src=\"/media/whale.svg\" alt=\"Whale\"></body></html>",
+        );
+        write_binary_fixture(disk_root, "media/library/whale.svg", svg);
+
+        let disk_app = app::app::configure_with_root(disk_root)
+            .for_testing(disk_root)
+            .with_envs([
+                ("APP_ENV", "testing"),
+                ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+                ("DB_CONNECTION", "sqlite"),
+                ("DATABASE_URL", "sqlite::memory:"),
+                ("SESSION_DRIVER", "cookie"),
+                ("CACHE_STORE", "memory"),
+                ("BROADCAST_CONNECTION", "discard"),
+            ])
+            .create();
+
+        let resp = disk_app.get("/media/whale.svg").await;
+        resp.assert_ok();
+        assert_eq!(resp.bytes(), svg);
+
+        disk_app
+            .scope(async || {
+                let state = laravel::resolve::<app::state::AppState>()
+                    .await
+                    .expect("resolve AppState");
+                let report = app::console::validate::run_state_validation(&state, true, false);
+                assert!(
+                    report.valid && report.broken_images.is_empty(),
+                    "validate should honor custom local disk root: {report:#?}"
+                );
+            })
+            .await;
+    }
 }

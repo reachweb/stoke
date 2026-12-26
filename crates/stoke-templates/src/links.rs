@@ -199,8 +199,12 @@ impl LinkChecker {
     ) -> LinkCheckReport {
         let default_router = SiteRouter::new();
         let active_router = router.unwrap_or(&default_router);
-        let default_checker =
-            FilesystemAssetChecker::new(root.join(&graph.config.storage.asset_root));
+        let local_asset_root = graph
+            .config
+            .storage
+            .active_local_asset_root()
+            .unwrap_or(&graph.config.storage.asset_root);
+        let default_checker = FilesystemAssetChecker::new(root.join(local_asset_root));
         let asset_checker: &dyn AssetChecker = media.unwrap_or(&default_checker);
         let public_dir = root.join("public");
         let now = options.effective_now();
