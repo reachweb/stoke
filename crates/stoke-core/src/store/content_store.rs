@@ -2024,6 +2024,7 @@ impl ContentStore {
     }
 
     /// Serializes a read-modify-write update to `config/stoke.yaml` under `self.write_lock`,
+    /// patches only the changed keys while preserving existing key order, quoting, and comments,
     /// validates the resulting [`StokeConfig`], writes atomically via [`SafePath`], and runs a
     /// full reload before releasing the lock.
     ///
@@ -2035,24 +2036,24 @@ impl ContentStore {
     {
         let _guard = self.write_lock.lock().await;
         let safe_path = SafePath::resolve(&self.root, "config/stoke.yaml")?;
-        // Load base configuration from disk WITHOUT expanding `${ENV_VAR}` placeholders or
-        // applying transient `STOKE_*` env overrides so saving one setting preserves literal
-        // placeholders and never bakes temporary environment overrides permanently into
-        // `config/stoke.yaml`.
-        let mut updated = if safe_path.as_path().is_file() {
-            StokeConfig::load_from_file_raw(safe_path.as_path())?
+        // Load raw YAML from disk WITHOUT expanding `${ENV_VAR}` placeholders or applying
+        // transient `STOKE_*` env overrides so saving one setting preserves literal placeholders,
+        // keeps untouched keys/comments/quoting intact, and never bakes temporary environment
+        // overrides or omitted struct defaults permanently into `config/stoke.yaml`.
+        let file_existed = safe_path.as_path().is_file();
+        let (raw_yaml, before) = if file_existed {
+            let raw = StokeConfig::read_raw_file(safe_path.as_path())?;
+            let parsed = StokeConfig::load_from_str_raw(&raw)?;
+            (raw, parsed)
         } else {
-            StokeConfig::default()
+            (String::new(), StokeConfig::default())
         };
+        let mut updated = before.clone();
         mutate(&mut updated)?;
 
-        let mut yaml =
-            serde_saphyr::to_string_with_options(&updated, frontmatter_serializer_options())?;
-        if !yaml.ends_with('\n') {
-            yaml.push('\n');
-        }
+        let yaml = super::yaml_patch::patch_stoke_config_yaml(&raw_yaml, &before, &updated)?;
 
-        // Validate the serialized YAML by expanding `${...}` placeholders against the active
+        // Validate the patched YAML by expanding `${...}` placeholders against the active
         // environment WITHOUT applying `STOKE_*` overrides, so invalid edits are rejected even
         // if masked by an env override while `${APP_URL:-...}` / `${VAR}` remain unexpanded on disk.
         let env_lookup = self
@@ -2067,21 +2068,24 @@ impl ContentStore {
             }
         };
 
-        let abs_path = safe_path.as_path().to_path_buf();
         let digest = blake3::hash(yaml.as_bytes()).to_hex().to_string();
-        let yaml_to_write = yaml;
 
-        self.record_self_write(Path::new("config/stoke.yaml"), &digest);
-        if let Err(err) =
-            tokio::task::spawn_blocking(move || atomic_write_string(&abs_path, &yaml_to_write))
-                .await
-                .map_err(|err| StoreError::Io {
-                    path: PathBuf::from("config/stoke.yaml"),
-                    source: std::io::Error::other(format!("config writer task failed: {err}")),
-                })?
-        {
-            self.clear_self_echo(Path::new("config/stoke.yaml"));
-            return Err(err.into());
+        if !file_existed || yaml != raw_yaml {
+            let abs_path = safe_path.as_path().to_path_buf();
+            let yaml_to_write = yaml;
+
+            self.record_self_write(Path::new("config/stoke.yaml"), &digest);
+            if let Err(err) =
+                tokio::task::spawn_blocking(move || atomic_write_string(&abs_path, &yaml_to_write))
+                    .await
+                    .map_err(|err| StoreError::Io {
+                        path: PathBuf::from("config/stoke.yaml"),
+                        source: std::io::Error::other(format!("config writer task failed: {err}")),
+                    })?
+            {
+                self.clear_self_echo(Path::new("config/stoke.yaml"));
+                return Err(err.into());
+            }
         }
 
         let generation = self.reload_full_locked().await?;
@@ -4832,5 +4836,226 @@ ai:
             disk_yaml,
             "rejected config edit must not modify config/stoke.yaml on disk"
         );
+    }
+
+    #[tokio::test]
+    async fn update_config_writes_only_changed_keys_preserving_order_quoting_and_comments() {
+        let dir = TempDir::new().unwrap();
+        let config_path = dir.path().join("config/stoke.yaml");
+        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+
+        // Deliberately non-default key order (`git` before `brand`, `cp_prefix` before `name`),
+        // comments, custom quoting, and zero optional default sections (no `storage.disks`,
+        // `media.allowed_mime_types`, `auth`, `ai`, `git.track_media`, or `null`s).
+        let initial_yaml = concat!(
+            "# Top-level config comment\n",
+            "git:\n",
+            "  # Keep git before brand\n",
+            "  enabled: false\n",
+            "  auto_commit: false\n",
+            "  branch: main\n",
+            "\n",
+            "# Studio branding\n",
+            "brand:\n",
+            "  cp_prefix: /cp\n",
+            "  accent_hex: '#1B1B1F' # ink token\n",
+            "  name: \"Old Studio\" # display name\n",
+            "\n",
+            "sites:\n",
+            "  # Primary site\n",
+            "  - handle: default\n",
+            "    name: \"Old Studio\"\n",
+            "    locale: en\n",
+            "    url_prefix: /\n",
+            "    url: \"${APP_URL:-http://127.0.0.1:8000}\"\n",
+            "    default: true\n",
+        );
+        fs::write(&config_path, initial_yaml).unwrap();
+
+        let env_lookup = |key: &str| match key {
+            "APP_URL" => Some("http://127.0.0.1:8462".to_owned()),
+            _ => None,
+        };
+        let initial_cfg = StokeConfig::load_from_file_with_env(&config_path, env_lookup).unwrap();
+        let store = ContentStore::open(dir.path().to_path_buf(), initial_cfg)
+            .await
+            .unwrap();
+        store.set_config_env_lookup(Arc::new(env_lookup));
+
+        // 1. Change ONLY brand.name -> ONLY that line changes; comments, order, quoting, and
+        //    absence of all omitted default fields are strictly preserved.
+        let (effective, digest, _gen) = store
+            .update_config(|cfg| {
+                cfg.brand.name = "New Studio".to_owned();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(effective.brand.name, "New Studio");
+        assert!(store.is_self_echo(Path::new("config/stoke.yaml"), Some(&digest)));
+
+        let after_brand = fs::read_to_string(&config_path).unwrap();
+        let expected_after_brand =
+            initial_yaml.replace("name: \"Old Studio\" # display name", "name: \"New Studio\" # display name");
+        assert_eq!(
+            after_brand, expected_after_brand,
+            "changing only brand.name must touch only that line"
+        );
+        for forbidden in [
+            "track_media",
+            "disks:",
+            "auth:",
+            "ai:",
+            "allowed_mime_types",
+            "max_upload_bytes",
+            "logo_svg",
+            "fallback_site",
+            "null",
+        ] {
+            assert!(
+                !after_brand.contains(forbidden),
+                "unexpected default '{forbidden}' written into config/stoke.yaml:\n{after_brand}"
+            );
+        }
+
+        // 2. Enable ONLY ai.enabled -> adds minimal `ai:\n  enabled: true\n` with zero AI defaults.
+        store
+            .update_config(|cfg| {
+                cfg.ai.enabled = true;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let after_ai_on = fs::read_to_string(&config_path).unwrap();
+        assert_eq!(
+            after_ai_on,
+            format!("{expected_after_brand}ai:\n  enabled: true\n"),
+            "enabling ai.enabled must append only the changed key"
+        );
+
+        // 3. Setting ai.enabled BACK to its default (`false`) must persist and reload cleanly.
+        let (after_ai_off_cfg, _, _) = store
+            .update_config(|cfg| {
+                cfg.ai.enabled = false;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(!after_ai_off_cfg.ai.enabled);
+        let after_ai_off = fs::read_to_string(&config_path).unwrap();
+        assert_eq!(
+            after_ai_off,
+            format!("{expected_after_brand}ai:\n  enabled: false\n"),
+            "resetting ai.enabled back to default false must update the key in place"
+        );
+
+        // 4. Setting brand.name BACK to its default ("Stoke") must persist and reload cleanly.
+        let (after_default_brand, _, _) = store
+            .update_config(|cfg| {
+                cfg.brand.name = "Stoke".to_owned();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(after_default_brand.brand.name, "Stoke");
+        let after_default_brand_yaml = fs::read_to_string(&config_path).unwrap();
+        assert!(after_default_brand_yaml.contains("name: \"Stoke\" # display name"));
+
+        // 5. Changing ONLY sites[0].url updates only that line without adding `fallback_site: null`.
+        store
+            .update_config(|cfg| {
+                cfg.sites[0].url = "https://prod.example.com".to_owned();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let after_url = fs::read_to_string(&config_path).unwrap();
+        assert!(after_url.contains("url: \"https://prod.example.com\""));
+        assert!(!after_url.contains("fallback_site"));
+        assert!(!after_url.contains("track_media"));
+        assert!(after_url.contains("# Primary site"));
+
+        // 6. No-op update produces a zero-byte diff.
+        store.update_config(|_| Ok(())).await.unwrap();
+        assert_eq!(fs::read_to_string(&config_path).unwrap(), after_url);
+
+        // 7. Adding, reordering, and removing sites never introduces nulls or unrelated defaults.
+        store
+            .update_config(|cfg| {
+                cfg.sites.push(crate::config::SiteConfig {
+                    handle: "fr".to_owned(),
+                    name: "French".to_owned(),
+                    locale: "fr".to_owned(),
+                    url_prefix: "/fr".to_owned(),
+                    url: "https://fr.example.com".to_owned(),
+                    default: false,
+                    fallback_site: Some("default".to_owned()),
+                });
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let after_add_site = fs::read_to_string(&config_path).unwrap();
+        assert!(after_add_site.contains("handle: fr"));
+        assert!(after_add_site.contains("fallback_site: default"));
+        assert!(!after_add_site.contains("null"));
+        assert!(!after_add_site.contains("track_media"));
+
+        store
+            .update_config(|cfg| {
+                cfg.sites.reverse();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let reordered = StokeConfig::load_from_file_raw(&config_path).unwrap();
+        assert_eq!(reordered.sites[0].handle, "fr");
+        assert_eq!(reordered.sites[1].handle, "default");
+        assert!(!fs::read_to_string(&config_path).unwrap().contains("null"));
+
+        // 8. Flow-style YAML falls back cleanly to minimal YAML (still zero unrelated defaults).
+        fs::write(
+            &config_path,
+            "{brand: {name: Flow Brand}, git: {enabled: false}}\n",
+        )
+        .unwrap();
+        store.reload_full().await.unwrap();
+        store
+            .update_config(|cfg| {
+                cfg.brand.name = "Flow Updated".to_owned();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let after_flow = fs::read_to_string(&config_path).unwrap();
+        assert!(after_flow.contains("Flow Updated"));
+        assert!(!after_flow.contains("track_media"));
+        assert!(!after_flow.contains("auth:"));
+        assert!(!after_flow.contains("ai:"));
+        assert!(!after_flow.contains("disks:"));
+
+        // 9. Editing media.presets when `presets` was omitted keeps all default presets intact.
+        store
+            .update_config(|cfg| {
+                cfg.media.presets.insert(
+                    "banner".to_owned(),
+                    crate::config::MediaPreset {
+                        width: Some(1440),
+                        height: Some(480),
+                        fit: crate::config::MediaFit::Cover,
+                        quality: 85,
+                        format: Some("webp".to_owned()),
+                    },
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let reloaded_presets = StokeConfig::load_from_file_raw(&config_path).unwrap();
+        assert!(reloaded_presets.media.presets.contains_key("thumb"));
+        assert!(reloaded_presets.media.presets.contains_key("card"));
+        assert!(reloaded_presets.media.presets.contains_key("hero"));
+        assert!(reloaded_presets.media.presets.contains_key("og"));
+        assert!(reloaded_presets.media.presets.contains_key("banner"));
     }
 }

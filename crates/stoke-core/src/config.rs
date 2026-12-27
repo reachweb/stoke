@@ -793,6 +793,35 @@ impl StokeConfig {
         }
     }
 
+    /// Reads a raw `config/stoke.yaml` file from disk under the [`MAX_CONFIG_BYTES`] cap.
+    pub fn read_raw_file(path: impl AsRef<Path>) -> Result<String, ConfigError> {
+        read_capped_file(path.as_ref(), MAX_CONFIG_BYTES)
+    }
+
+    /// Parses configuration from a YAML 1.2 string under [`config_yaml_options()`] directly into
+    /// [`StokeConfig`] without expanding `${ENV_VAR}` placeholders, without applying
+    /// `STOKE_*` environment overrides, and without running semantic validation on
+    /// unexpanded placeholders.
+    pub fn load_from_str_raw(raw: &str) -> Result<Self, ConfigError> {
+        if raw.len() > MAX_CONFIG_BYTES {
+            return Err(ConfigError::FileTooLarge {
+                size: raw.len(),
+                max_bytes: MAX_CONFIG_BYTES,
+            });
+        }
+        if is_effectively_empty_yaml(raw) {
+            return Ok(Self::default());
+        }
+
+        let options = config_yaml_options();
+        let value: serde_json::Value = serde_saphyr::from_str_with_options(raw, options)?;
+        match value {
+            serde_json::Value::Null => Ok(Self::default()),
+            serde_json::Value::Object(_) => Ok(serde_json::from_value(value)?),
+            _ => Err(ConfigError::InvalidRootType),
+        }
+    }
+
     /// Loads configuration from `path` under [`config_yaml_options()`] directly into
     /// [`StokeConfig`] without expanding `${ENV_VAR}` placeholders, without applying
     /// `STOKE_*` environment overrides, and without running semantic validation on
@@ -801,19 +830,8 @@ impl StokeConfig {
     /// Preserves `${APP_URL:-http://127.0.0.1:8000}`, `${S3_BUCKET}`, and `$${LITERAL}`
     /// verbatim for safe read-modify-write config updates.
     pub fn load_from_file_raw(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
-        let path = path.as_ref();
-        let raw = read_capped_file(path, MAX_CONFIG_BYTES)?;
-        if is_effectively_empty_yaml(&raw) {
-            return Ok(Self::default());
-        }
-
-        let options = config_yaml_options();
-        let value: serde_json::Value = serde_saphyr::from_str_with_options(&raw, options)?;
-        match value {
-            serde_json::Value::Null => Ok(Self::default()),
-            serde_json::Value::Object(_) => Ok(serde_json::from_value(value)?),
-            _ => Err(ConfigError::InvalidRootType),
-        }
+        let raw = Self::read_raw_file(path)?;
+        Self::load_from_str_raw(&raw)
     }
 
     /// Loads configuration from `path` using the process environment.
