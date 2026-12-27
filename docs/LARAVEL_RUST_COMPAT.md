@@ -187,7 +187,7 @@ When upgrading `laravel-rust` across a minor bump (`0.7.x -> 0.8`):
    - Confirm whether `storage::disk(...)` still needs a booted `laravel::context::Context` (keep `LocalFsDisk` either way for standalone `stoke mcp` and unit tests).
 5. **Audit `src/compat/ai/` & `src/services/ai_audit.rs`:**
    - Check `laravel::config::ai::{Ai, ProviderConfig, EmbeddingsCache}`, `laravel::ai::{Middleware, PendingStep, StepResult, Attachment, StoppedBy, prune_conversations}`, `laravel::ai::tables!()`, and `laravel::ai::events::*`.
-   - Verify `ProviderConfig` model accessors (`default_model`, `embedding_model`, `classification_model`, `image_model`, `audio_model`, `transcription_model`) match `provider_supports_capability` and `is_provider_configured`.
+   - Verify `ProviderConfig` model accessors (`default_model`, `embedding_model`, `classification_model`, `image_model`, `audio_model`, `transcription_model`) and `Ai::supports` match `ai_provider_supports_capability` and `is_provider_configured`.
    - Run `cargo test --test ai_foundation` alongside the smoke suite.
 6. **Audit framework surfaces outside `src/compat/`:**
    - **Routing:** `Router::fallback` (`GET`/`HEAD`-only + `ServeDir`), `{*path}`, `routing.routes(...)`, `/api/{fallback}`, and `PreventRequestForgery` (`TokenMismatch` `403` + `X-CSRF-Error: token-mismatch`).

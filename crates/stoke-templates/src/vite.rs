@@ -443,15 +443,52 @@ fn render_hmr_tags(origin: &str, entries: &[String]) -> String {
     html
 }
 
-fn sanitize_asset_base_url(raw: &str) -> Option<String> {
+/// Validates and normalizes an optional CDN base URL (e.g. `ASSET_URL=https://cdn.example.com`).
+///
+/// Accepts clean `http://` or `https://` URLs with a non-empty host and optional clean path
+/// prefix, rejecting credentials, query strings, fragments, HTML/attribute metacharacters (`&`,
+/// quotes, `<`, `>`), backslashes, whitespace, control characters, empty `//` path segments, and
+/// dot-segment traversal (`.` / `..`, including percent-encoded forms) *before* `Url::parse`
+/// dot-segment normalization runs. Returns the normalized URL without a trailing slash, or `None`
+/// if invalid.
+#[must_use]
+pub fn sanitize_asset_base_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty()
         || trimmed.chars().any(|c| {
-            c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '<' | '>' | '\\')
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '"' | '\'' | '<' | '>' | '\\' | '&')
         })
     {
         return None;
     }
+
+    // Validate raw and percent-decoded path segments BEFORE `Url::parse` normalizes `.` / `..`.
+    let (_, after_scheme) = trimmed.split_once("://")?;
+    if let Some((_, raw_path)) = after_scheme.split_once('/') {
+        for seg in raw_path.split('/') {
+            if seg.is_empty() || seg == "." || seg == ".." {
+                return None;
+            }
+            let decoded = percent_decode_utf8(seg)?;
+            if decoded.is_empty()
+                || decoded == "."
+                || decoded == ".."
+                || decoded.contains('/')
+                || decoded.contains('\\')
+                || decoded.contains('\0')
+                || decoded.chars().any(|c| {
+                    c.is_whitespace()
+                        || c.is_control()
+                        || matches!(c, '"' | '\'' | '<' | '>' | '&')
+                })
+            {
+                return None;
+            }
+        }
+    }
+
     let parsed = Url::parse(trimmed).ok()?;
     if !matches!(parsed.scheme(), "http" | "https")
         || !parsed.username().is_empty()
@@ -461,11 +498,16 @@ fn sanitize_asset_base_url(raw: &str) -> Option<String> {
     {
         return None;
     }
-    if parsed.path().split('/').any(|seg| seg == "..") {
+    parsed.host_str().filter(|h| !h.is_empty())?;
+    let normalized = parsed.as_str().trim_end_matches('/');
+    if normalized.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c, '"' | '\'' | '<' | '>' | '\\' | '&')
+    }) {
         return None;
     }
-    parsed.host_str().filter(|h| !h.is_empty())?;
-    Some(trimmed.to_owned())
+    Some(normalized.to_owned())
 }
 
 fn render_manifest_tags(
@@ -860,12 +902,41 @@ mod tests {
         assert!(cdn_dev_html.contains("http://127.0.0.1:5173/resources/css/site.css"));
         assert!(!cdn_dev_html.contains("cdn.example.com"));
 
-        // Unsafe CDN URLs fail closed to root-relative paths.
-        let bad_cdn = SiteViteResolver::new(dir.path()).with_asset_url(Some("javascript:alert(1)"));
-        let bad_cdn_html = bad_cdn
-            .render_tags(&["resources/css/site.css".to_owned()], None)
-            .unwrap();
-        assert!(bad_cdn_html.contains(r#"href="/build/assets/site-prod.css""#));
+        // Unsafe CDN URLs (non-http(s), credentials, query, traversal, percent-encoded traversal,
+        // empty path segments, or raw HTML metacharacters like `&`) fail closed to root-relative paths.
+        for bad in [
+            "javascript:alert(1)",
+            "https://cdn.example.com/static/..",
+            "https://cdn.example.com/a/../b",
+            "https://cdn.example.com/a/%2e%2e/b",
+            "https://cdn.example.com/a%2f..",
+            "https://cdn.example.com//assets",
+            "https://cdn.example.com/a&b",
+            "https://cdn.example.com/a%26b",
+            "https://user:pass@cdn.example.com",
+            "https://cdn.example.com?v=1",
+            "https://cdn.example.com#frag",
+            "cdn.example.com",
+        ] {
+            assert!(
+                sanitize_asset_base_url(bad).is_none(),
+                "expected invalid ASSET_URL '{bad}' to be rejected"
+            );
+            let bad_cdn = SiteViteResolver::new(dir.path()).with_asset_url(Some(bad));
+            let bad_cdn_html = bad_cdn
+                .render_tags(&["resources/css/site.css".to_owned()], None)
+                .unwrap();
+            assert!(
+                bad_cdn_html.contains(r#"href="/build/assets/site-prod.css""#),
+                "expected fallback for '{bad}', got: {bad_cdn_html}"
+            );
+        }
+
+        // Valid CDN URL with clean path prefix and default port normalizes cleanly.
+        assert_eq!(
+            sanitize_asset_base_url("https://cdn.example.com:443/static/"),
+            Some("https://cdn.example.com/static".to_owned())
+        );
     }
 
     #[test]

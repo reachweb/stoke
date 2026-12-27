@@ -272,3 +272,21 @@ pub(crate) fn resolve_workspace_signing_key(dotenv: &HashMap<String, String>) ->
     }
     generate_ephemeral_signing_key()
 }
+
+pub(crate) fn resolve_workspace_asset_url(dotenv: &HashMap<String, String>) -> Option<String> {
+    let raw = std::env::var("ASSET_URL")
+        .ok()
+        .or_else(|| dotenv.get("ASSET_URL").cloned())
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())?;
+    match stoke_templates::sanitize_asset_base_url(&raw) {
+        Some(valid) => Some(valid),
+        None => {
+            tracing::warn!(
+                target: "stoke::config",
+                "ignoring invalid ASSET_URL (expected clean http:// or https:// base URL without credentials, query, fragment, or traversal)"
+            );
+            None
+        }
+    }
+}

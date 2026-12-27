@@ -1094,6 +1094,14 @@ fn is_safe_locale_tag(tag: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
+fn is_traditional_chinese_subtags(subtags: &[String]) -> bool {
+    subtags.first().map(String::as_str) == Some("zh")
+        && subtags
+            .iter()
+            .skip(1)
+            .any(|tag| matches!(tag.as_str(), "hant" | "tw" | "hk" | "mo"))
+}
+
 fn candidate_locale_tags(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen_norm = Vec::new();
@@ -1108,6 +1116,20 @@ fn candidate_locale_tags(raw: &str) -> Vec<String> {
     };
 
     push_unique(raw.to_owned());
+
+    // Match `laravel-rust v0.6.0`'s CLDR parent-locale rules for Traditional Chinese:
+    // `zh_TW`, `zh_HK`, `zh_MO`, and `zh_Hant_*` fall back to `zh_Hant`, never to Simplified
+    // Chinese `zh`.
+    let subtags: Vec<String> = raw
+        .split(['-', '_'])
+        .filter(|part| !part.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    if is_traditional_chinese_subtags(&subtags) {
+        push_unique("zh_Hant".to_owned());
+        return out;
+    }
+
     // Strip trailing subtags step-by-step (e.g. `zh-Hans-CN` -> `zh-Hans` -> `zh`, `pt-br` -> `pt`).
     let mut current = raw;
     while let Some(idx) = current.rfind(['-', '_']) {
@@ -1498,6 +1520,31 @@ fn system_time_to_pair(t: std::time::SystemTime) -> (i64, u32) {
 
 const MAX_ASSET_ETAG_CACHE_ENTRIES: usize = 2048;
 
+/// Runtime options for constructing [`AppState`].
+#[derive(Debug, Clone, Default)]
+pub struct AppStateOptions {
+    /// Whether public `vite()` may read `public/hot` for local HMR dev mode (`APP_ENV=local`).
+    pub allow_vite_hmr: bool,
+    /// Optional CDN base URL (`ASSET_URL`) prepended to built public Vite manifest paths (`v0.7.0`).
+    pub asset_url: Option<String>,
+}
+
+impl AppStateOptions {
+    /// Enables or disables Vite HMR (`public/hot`) resolution.
+    #[must_use]
+    pub const fn with_vite_hmr(mut self, allow: bool) -> Self {
+        self.allow_vite_hmr = allow;
+        self
+    }
+
+    /// Sets an optional CDN base URL (`ASSET_URL`) for production `vite()` manifest assets.
+    #[must_use]
+    pub fn with_asset_url(mut self, asset_url: Option<String>) -> Self {
+        self.asset_url = asset_url;
+        self
+    }
+}
+
 impl AppState {
     /// Load configuration from `<cwd>/config/stoke.yaml` (or defaults) and build state.
     pub fn new() -> Self {
@@ -1539,7 +1586,7 @@ impl AppState {
         config: StokeConfig,
         signing_key: Arc<[u8]>,
     ) -> Result<Self, String> {
-        Self::try_from_config_with_signing_key_and_hmr(root_dir, config, signing_key, false)
+        Self::try_from_config_with_options(root_dir, config, signing_key, AppStateOptions::default())
     }
 
     /// Fallible constructor for [`AppState`] with an explicit Vite HMR flag (`allow_vite_hmr`
@@ -1550,23 +1597,21 @@ impl AppState {
         signing_key: Arc<[u8]>,
         allow_vite_hmr: bool,
     ) -> Result<Self, String> {
-        Self::try_from_config_with_signing_key_hmr_and_asset_url(
+        Self::try_from_config_with_options(
             root_dir,
             config,
             signing_key,
-            allow_vite_hmr,
-            None,
+            AppStateOptions::default().with_vite_hmr(allow_vite_hmr),
         )
     }
 
-    /// Fallible constructor for [`AppState`] with explicit Vite HMR and optional CDN `ASSET_URL`
-    /// (`laravel-rust v0.7.0`) settings.
-    pub fn try_from_config_with_signing_key_hmr_and_asset_url(
+    /// Fallible constructor for [`AppState`] with explicit runtime [`AppStateOptions`] (Vite HMR
+    /// and optional CDN `ASSET_URL`).
+    pub fn try_from_config_with_options(
         root_dir: impl Into<PathBuf>,
         config: StokeConfig,
         signing_key: Arc<[u8]>,
-        allow_vite_hmr: bool,
-        asset_url: Option<String>,
+        options: AppStateOptions,
     ) -> Result<Self, String> {
         let root_dir = root_dir.into();
         let brand_name: Arc<str> = Arc::from(config.brand.name.as_str());
@@ -1621,8 +1666,8 @@ impl AppState {
             .with_media_resolver(Arc::clone(&media_resolver) as Arc<dyn MediaUrlResolver>)
             .with_translator(Arc::new(LaravelTemplateTranslator::new(root_dir.clone())))
             .with_public_dir(root_dir.join("public"))
-            .with_vite_hmr(allow_vite_hmr)
-            .with_asset_url(asset_url);
+            .with_vite_hmr(options.allow_vite_hmr)
+            .with_asset_url(options.asset_url);
         let templates = Arc::new(
             TemplateEngine::with_config(root_dir.join("templates"), template_config)
                 .map_err(|err| format!("failed to initialize Stoke template engine: {err}"))?,
@@ -2608,6 +2653,49 @@ mod tests {
         assert_eq!(
             translator.choice(Some("ar"), "15", ":count note", ":count notes", &[]),
             "15 ملاحظة"
+        );
+
+        // Traditional Chinese (`zh_TW`, `zh_HK`, `zh_MO`, `zh_Hant_TW`) falls back to `zh_Hant.json`
+        // and NEVER to Simplified Chinese `zh.json` (matching `laravel-rust v0.6.0` #1399).
+        fs::write(
+            lang_dir.join("zh.json"),
+            r#"{"Read more": "阅读更多", "Only Simplified": "仅简体"}"#,
+        )
+        .unwrap();
+        fs::write(
+            lang_dir.join("zh_Hant.json"),
+            r#"{"Read more": "閱讀更多"}"#,
+        )
+        .unwrap();
+        let zh_translator = LaravelTemplateTranslator::new(dir.path());
+        assert_eq!(
+            zh_translator.translate(Some("zh_TW"), "Read more", &[]),
+            "閱讀更多"
+        );
+        assert_eq!(
+            zh_translator.translate(Some("zh-HK"), "Read more", &[]),
+            "閱讀更多"
+        );
+        assert_eq!(
+            zh_translator.translate(Some("zh_Hant_TW"), "Read more", &[]),
+            "閱讀更多"
+        );
+        assert_eq!(
+            zh_translator.translate(Some("zh_TW"), "Only Simplified", &[]),
+            "Only Simplified"
+        );
+        assert_eq!(
+            zh_translator.translate(Some("zh_Hant_TW"), "Only Simplified", &[]),
+            "Only Simplified"
+        );
+        // Simplified Chinese (`zh_CN`, `zh-Hans-CN`) continues falling back to `zh.json`.
+        assert_eq!(
+            zh_translator.translate(Some("zh_CN"), "Read more", &[]),
+            "阅读更多"
+        );
+        assert_eq!(
+            zh_translator.translate(Some("zh-Hans-CN"), "Only Simplified", &[]),
+            "仅简体"
         );
         assert_eq!(
             translator.choice(Some("ar"), "100", ":count note", ":count notes", &[]),

@@ -51,7 +51,7 @@ use crate::services::semantic_search::{
 use crate::services::webhooks::{
     WebhookDispatcher, WebhookDispatcherConfig, WebhooksConfig, register_webhook_job_listeners,
 };
-use crate::state::{AppState, resolve_media_signing_key_from_config};
+use crate::state::{AppState, AppStateOptions, resolve_media_signing_key_from_config};
 
 /// Service provider that resolves the media HMAC signing key AFTER `laravel-rust` loads `.env`
 /// (ensuring `STOKE_MEDIA_SIGNING_KEY` and `APP_KEY` from `.env` are honored and failing closed
@@ -126,13 +126,23 @@ fn is_private_in_memory_sqlite(source: &DbSource) -> bool {
             let trimmed = raw.trim();
             let lower = trimmed.to_ascii_lowercase();
             let (base, query) = lower.split_once('?').unwrap_or((lower.as_str(), ""));
-            let is_memory = matches!(base, "sqlite::memory:" | "sqlite://:memory:" | ":memory:");
-            let shared_cache = query
-                .split('&')
-                .any(|pair| pair == "cache=shared" || pair.ends_with("cache=shared"));
+            let query_pairs: Vec<&str> = query.split('&').map(str::trim).collect();
+            let is_memory = matches!(
+                base,
+                "sqlite::memory:" | "sqlite://:memory:" | "sqlite:file::memory:" | ":memory:"
+            ) || (base.starts_with("sqlite:") && query_pairs.contains(&"mode=memory"));
+            let shared_cache = query_pairs.contains(&"cache=shared");
             is_memory && !shared_cache
         }
         _ => false,
+    }
+}
+
+fn clamp_private_in_memory_sqlite_pools(config: &mut Config) {
+    for conn in config.database.connections.values_mut() {
+        if is_private_in_memory_sqlite(&conn.source) && conn.max_connections > 1 {
+            conn.max_connections = 1;
+        }
     }
 }
 
@@ -145,11 +155,7 @@ fn ensure_sqlite_connection_from_db_database(
     env: &Env,
     root_dir: &Path,
 ) -> Option<PathBuf> {
-    for conn in config.database.connections.values_mut() {
-        if is_private_in_memory_sqlite(&conn.source) && conn.max_connections > 1 {
-            conn.max_connections = 1;
-        }
-    }
+    clamp_private_in_memory_sqlite_pools(config);
 
     if config.database.default != "sqlite" || config.database.connections.contains_key("sqlite") {
         return None;
@@ -171,6 +177,7 @@ fn ensure_sqlite_connection_from_db_database(
         config
             .database
             .add_connection("sqlite", DbConnectionConfig::new(db_database));
+        clamp_private_in_memory_sqlite_pools(config);
         return None;
     }
 
@@ -380,7 +387,33 @@ impl ServiceProvider for StokeCoreProvider {
             .resolved_mcp_env
             .set((include_loopback, app_url.clone()));
         let _ = self.resolved_is_local_env.set(is_local_env);
-        let _ = self.resolved_asset_url.set(config.app.asset_url.clone());
+        let asset_url = match config
+            .app
+            .asset_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            Some(raw) => match stoke_templates::sanitize_asset_base_url(raw) {
+                Some(valid) => {
+                    config.app.asset_url = Some(valid.clone());
+                    Some(valid)
+                }
+                None => {
+                    tracing::warn!(
+                        target: "stoke::config",
+                        "ignoring invalid ASSET_URL (expected clean http:// or https:// base URL without credentials, query, fragment, or traversal)"
+                    );
+                    config.app.asset_url = None;
+                    None
+                }
+            },
+            None => {
+                config.app.asset_url = None;
+                None
+            }
+        };
+        let _ = self.resolved_asset_url.set(asset_url);
         let reverb_public_url = env
             .get::<String>("STOKE_REVERB_PUBLIC_URL")
             .map(|v| v.trim().to_owned())
@@ -416,7 +449,7 @@ impl ServiceProvider for StokeCoreProvider {
         };
         let _ = self.resolved_trusted_proxies.set(TrustedProxySettings {
             proxies: trusted_proxies.clone(),
-            forwarded_headers: trusted_forwarded_headers,
+            forwarded_headers: trusted_forwarded_headers.clone(),
         });
 
         let reverb_hardening_env = ReverbHardeningEnv {
@@ -428,6 +461,7 @@ impl ServiceProvider for StokeCoreProvider {
             upgrade_rpm: env.get::<u32>("STOKE_REVERB_UPGRADE_RPM"),
             api_rpm: env.get::<u32>("STOKE_REVERB_API_RPM"),
             trusted_proxies,
+            trusted_forwarded_headers,
         };
         let _ = self.resolved_reverb_hardening_env.set(reverb_hardening_env);
         let _ = self
@@ -492,12 +526,13 @@ impl ServiceProvider for StokeCoreProvider {
         // trusted proxies) failed to load; otherwise config-tolerant commands like `stoke validate`
         // would resolve the default `AppState` and silently exit 0 on broken configuration.
         if self.init_error.get().is_none() {
-            match AppState::try_from_config_with_signing_key_hmr_and_asset_url(
+            match AppState::try_from_config_with_options(
                 self.root_dir.clone(),
                 active_stoke_config,
                 signing_key,
-                allow_vite_hmr,
-                asset_url,
+                AppStateOptions::default()
+                    .with_vite_hmr(allow_vite_hmr)
+                    .with_asset_url(asset_url),
             ) {
                 Ok(state) => {
                     if let Some(env_snapshot) = self.resolved_config_env.get().cloned() {
@@ -1714,5 +1749,64 @@ mod tests {
         let err = parse_trusted_forwarded_headers_env("X-Forwarded-For, X-Evil-Header")
             .expect_err("unknown forwarded header must fail closed");
         assert!(err.contains("X-Evil-Header"));
+
+        // Separator-only strings must fail closed instead of silently trusting all headers.
+        for empty_list in [",", " , , ", "   "] {
+            assert!(
+                parse_trusted_forwarded_headers_env(empty_list).is_err(),
+                "expected separator-only STOKE_TRUSTED_FORWARDED_HEADERS '{empty_list}' to fail closed"
+            );
+            assert!(
+                parse_trusted_proxies_env(empty_list).is_err(),
+                "expected separator-only STOKE_TRUSTED_PROXIES '{empty_list}' to fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn ensure_sqlite_clamps_private_in_memory_pools_including_sqlite_url_and_mode_memory() {
+        let root = Path::new("/tmp/stoke-sqlite-clamp-test");
+
+        // Existing private `DATABASE_URL=sqlite::memory:` pool is clamped to 1.
+        let mut cfg_url = Config::default();
+        let mut conn = DbConnectionConfig::new("sqlite::memory:");
+        conn.max_connections = 5;
+        cfg_url.database.add_connection("sqlite", conn);
+        ensure_sqlite_connection_from_db_database(&mut cfg_url, &Env::default(), root);
+        assert_eq!(cfg_url.database.connections["sqlite"].max_connections, 1);
+
+        // `DB_DATABASE=sqlite::memory:` and `sqlite://file:memdb?mode=memory` are clamped to 1.
+        for db_val in [
+            "sqlite::memory:",
+            "sqlite://:memory:",
+            "sqlite:file::memory:",
+            "sqlite://file:memdb?mode=memory",
+            "sqlite::memory:?not_cache=shared",
+        ] {
+            let mut cfg = Config::default();
+            cfg.database.default = "sqlite".to_owned();
+            let env = Env::from_iter([("DB_DATABASE", db_val)]);
+            ensure_sqlite_connection_from_db_database(&mut cfg, &env, root);
+            assert_eq!(
+                cfg.database.connections["sqlite"].max_connections, 1,
+                "expected private in-memory SQLite '{db_val}' to clamp max_connections to 1"
+            );
+        }
+
+        // Shared-cache in-memory SQLite keeps multi-connection pool sizing intact.
+        for shared_url in [
+            "sqlite::memory:?cache=shared",
+            "sqlite://file:memdb?mode=memory&cache=shared",
+        ] {
+            let mut cfg = Config::default();
+            let mut conn = DbConnectionConfig::new(shared_url);
+            conn.max_connections = 4;
+            cfg.database.add_connection("sqlite", conn);
+            ensure_sqlite_connection_from_db_database(&mut cfg, &Env::default(), root);
+            assert_eq!(
+                cfg.database.connections["sqlite"].max_connections, 4,
+                "expected shared-cache SQLite '{shared_url}' to preserve max_connections"
+            );
+        }
     }
 }

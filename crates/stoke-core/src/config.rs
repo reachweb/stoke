@@ -1247,27 +1247,69 @@ impl StokeConfig {
                             ),
                         });
                     }
-                    for (field_name, field_val) in [
+                    for (field_name, field_val, forbid_whitespace) in [
                         (
                             "storage.disks[].server_side_encryption",
                             disk.server_side_encryption.as_deref(),
+                            true,
                         ),
-                        ("storage.disks[].kms_key_id", disk.kms_key_id.as_deref()),
+                        (
+                            "storage.disks[].kms_key_id",
+                            disk.kms_key_id.as_deref(),
+                            false,
+                        ),
                         (
                             "storage.disks[].storage_class",
                             disk.storage_class.as_deref(),
+                            true,
                         ),
                     ] {
-                        if let Some(raw) = field_val
-                            && raw.chars().any(char::is_control)
-                        {
-                            errors.push(ConfigError::InvalidField {
-                                field: field_name,
-                                message: format!(
-                                    "s3 disk '{disk_name}' {field_name} must not contain control characters"
-                                ),
-                            });
+                        if let Some(raw) = field_val {
+                            let trimmed = raw.trim();
+                            if trimmed.is_empty()
+                                || raw.chars().any(char::is_control)
+                                || (forbid_whitespace && trimmed.chars().any(char::is_whitespace))
+                            {
+                                errors.push(ConfigError::InvalidField {
+                                    field: field_name,
+                                    message: format!(
+                                        "s3 disk '{disk_name}' {field_name} must be a non-empty value without control characters{}",
+                                        if forbid_whitespace {
+                                            " or whitespace"
+                                        } else {
+                                            ""
+                                        }
+                                    ),
+                                });
+                            }
                         }
+                    }
+                    let sse_mode = disk
+                        .server_side_encryption
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty());
+                    let is_kms_sse = sse_mode.is_some_and(|mode| mode.starts_with("aws:kms"));
+                    if disk
+                        .kms_key_id
+                        .as_deref()
+                        .is_some_and(|v| !v.trim().is_empty())
+                        && !is_kms_sse
+                    {
+                        errors.push(ConfigError::InvalidField {
+                            field: "storage.disks[].kms_key_id",
+                            message: format!(
+                                "s3 disk '{disk_name}' kms_key_id requires server_side_encryption to be a KMS mode (e.g. 'aws:kms')"
+                            ),
+                        });
+                    }
+                    if disk.bucket_key_enabled && !is_kms_sse {
+                        errors.push(ConfigError::InvalidField {
+                            field: "storage.disks[].bucket_key_enabled",
+                            message: format!(
+                                "s3 disk '{disk_name}' bucket_key_enabled requires server_side_encryption to be a KMS mode (e.g. 'aws:kms')"
+                            ),
+                        });
                     }
                 }
                 other => {
@@ -2764,13 +2806,63 @@ git:
             }
         ));
 
-        // Valid S3 disk with private visibility succeeds.
+        // Valid S3 disk with private visibility, KMS encryption, and storage class succeeds.
         let valid_s3 = StokeConfig::load_from_str_with_env(
-            "storage:\n  disks:\n    public:\n      driver: s3\n      bucket: my-assets\n      visibility: private\n",
+            "storage:\n  disks:\n    public:\n      driver: s3\n      bucket: my-assets\n      visibility: private\n      server_side_encryption: aws:kms\n      kms_key_id: alias/stoke-media\n      bucket_key_enabled: true\n      storage_class: STANDARD_IA\n",
             no_env(),
         )
         .expect("valid s3 disk should pass");
         assert_eq!(valid_s3.storage.disks["public"].driver, "s3");
+        assert_eq!(
+            valid_s3.storage.disks["public"]
+                .server_side_encryption
+                .as_deref(),
+            Some("aws:kms")
+        );
+        assert_eq!(
+            valid_s3.storage.disks["public"].kms_key_id.as_deref(),
+            Some("alias/stoke-media")
+        );
+        assert!(valid_s3.storage.disks["public"].bucket_key_enabled);
+        assert_eq!(
+            valid_s3.storage.disks["public"].storage_class.as_deref(),
+            Some("STANDARD_IA")
+        );
+
+        // S3 encryption / storage class validation catches invalid or contradictory settings.
+        for (bad_s3_yaml, expected_field) in [
+            (
+                "storage:\n  disks:\n    public:\n      driver: s3\n      bucket: b\n      kms_key_id: alias/k\n",
+                "storage.disks[].kms_key_id",
+            ),
+            (
+                "storage:\n  disks:\n    public:\n      driver: s3\n      bucket: b\n      server_side_encryption: AES256\n      kms_key_id: alias/k\n",
+                "storage.disks[].kms_key_id",
+            ),
+            (
+                "storage:\n  disks:\n    public:\n      driver: s3\n      bucket: b\n      server_side_encryption: AES256\n      bucket_key_enabled: true\n",
+                "storage.disks[].bucket_key_enabled",
+            ),
+            (
+                "storage:\n  disks:\n    public:\n      driver: s3\n      bucket: b\n      server_side_encryption: \"   \"\n",
+                "storage.disks[].server_side_encryption",
+            ),
+            (
+                "storage:\n  disks:\n    public:\n      driver: s3\n      bucket: b\n      server_side_encryption: \"AES256\\nX-Bad\"\n",
+                "storage.disks[].server_side_encryption",
+            ),
+            (
+                "storage:\n  disks:\n    public:\n      driver: s3\n      bucket: b\n      storage_class: \"STANDARD IA\"\n",
+                "storage.disks[].storage_class",
+            ),
+        ] {
+            let err = StokeConfig::load_from_str_with_env(bad_s3_yaml, no_env())
+                .expect_err("invalid S3 encryption/storage_class config must fail");
+            assert!(
+                matches!(err, ConfigError::InvalidField { field, .. } if field == expected_field),
+                "expected {expected_field}, got {err:?} for:\n{bad_s3_yaml}"
+            );
+        }
 
         // Invalid git branches.
         for bad_branch in [

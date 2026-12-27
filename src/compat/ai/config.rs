@@ -714,32 +714,6 @@ pub fn ai_provider_supports_capability(
         && provider_has_configured_model(provider_cfg, capability)
 }
 
-/// Returns `true` if `provider_cfg` supports `capability` by checking `laravel-rust`'s
-/// [`ProviderConfig`] model accessors (prefer [`ai_provider_supports_capability`] when an [`Ai`]
-/// config and provider name are available so [`Ai::supports`] is consulted directly).
-#[must_use]
-pub fn provider_supports_capability(
-    provider_cfg: &ProviderConfig,
-    capability: AiCapability,
-    all_providers: &BTreeMap<String, ProviderConfig>,
-) -> bool {
-    if let ProviderConfig::Failover(failover) = provider_cfg {
-        // Upstream `laravel::ai` rejects failover providers for embeddings so document/query
-        // vector spaces stay consistent on one embedding model.
-        if capability == AiCapability::Embeddings {
-            return false;
-        }
-        return failover.providers.iter().any(|target| {
-            all_providers.get(target).is_some_and(|cfg| {
-                !matches!(cfg, ProviderConfig::Failover(_))
-                    && provider_supports_capability(cfg, capability, all_providers)
-            })
-        });
-    }
-
-    provider_has_configured_model(provider_cfg, capability)
-}
-
 fn has_non_empty_key(key: Option<&String>) -> bool {
     key.map(String::as_str)
         .is_some_and(|k| !k.trim().is_empty())
@@ -1277,5 +1251,14 @@ mod tests {
                 .message()
                 .contains("unknown images provider 'custom'")
         );
+    }
+
+    #[test]
+    fn ai_capability_round_trips_with_laravel_modality() {
+        for cap in AiCapability::ALL {
+            let modality: Modality = cap.into();
+            assert_eq!(modality, cap.to_modality());
+            assert_eq!(AiCapability::try_from(modality), Ok(cap));
+        }
     }
 }

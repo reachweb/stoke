@@ -59,6 +59,9 @@ pub struct ReverbHardeningEnv {
     pub api_rpm: Option<u32>,
     /// Opt-in comma-separated `STOKE_TRUSTED_PROXIES` IP/CIDR list (fail-closed when empty).
     pub trusted_proxies: Vec<String>,
+    /// Optional `STOKE_TRUSTED_FORWARDED_HEADERS` allowlist (empty = trust all 6 headers when
+    /// `trusted_proxies` matches; non-empty = trust `X-Forwarded-For` only if listed).
+    pub trusted_forwarded_headers: Vec<String>,
 }
 
 /// Parsed IP/CIDR trusted proxy matcher mirroring `laravel-rust`'s `TrustProxies`.
@@ -168,6 +171,11 @@ pub(crate) fn parse_trusted_proxies_env(raw: &str) -> Result<Vec<String>, String
         }
         entries.push(trimmed.to_owned());
     }
+    if entries.is_empty() {
+        return Err(format!(
+            "invalid STOKE_TRUSTED_PROXIES value '{raw}': expected at least one IP address, CIDR network (e.g. 127.0.0.1, 10.0.0.0/8), or '*'"
+        ));
+    }
     Ok(entries)
 }
 
@@ -196,6 +204,12 @@ pub(crate) fn parse_trusted_forwarded_headers_env(raw: &str) -> Result<Vec<Strin
         {
             headers.push(canonical.to_owned());
         }
+    }
+    if headers.is_empty() {
+        return Err(format!(
+            "invalid STOKE_TRUSTED_FORWARDED_HEADERS value '{raw}': expected at least one of {}",
+            KNOWN_FORWARDED_HEADERS.join(", ")
+        ));
     }
     Ok(headers)
 }
@@ -229,6 +243,7 @@ pub struct ReverbHardeningMiddleware {
     upgrade_limit_rpm: u32,
     api_limit_rpm: u32,
     trusted_proxies: Vec<TrustedProxyEntry>,
+    trust_forwarded_for: bool,
 }
 
 impl ReverbHardeningMiddleware {
@@ -325,6 +340,11 @@ impl ReverbHardeningMiddleware {
             .iter()
             .filter_map(|raw| TrustedProxyEntry::parse(raw))
             .collect();
+        let trust_forwarded_for = env_overrides.trusted_forwarded_headers.is_empty()
+            || env_overrides
+                .trusted_forwarded_headers
+                .iter()
+                .any(|header| header.trim().eq_ignore_ascii_case("x-forwarded-for"));
 
         Self {
             path_prefix: normalize_reverb_path_prefix(&config.reverb.path),
@@ -332,6 +352,7 @@ impl ReverbHardeningMiddleware {
             upgrade_limit_rpm,
             api_limit_rpm,
             trusted_proxies,
+            trust_forwarded_for,
         }
     }
 
@@ -345,7 +366,10 @@ impl ReverbHardeningMiddleware {
             .map(|info| info.0.ip().to_canonical())
             .unwrap_or_else(|| request.ip().to_canonical());
 
-        if self.trusted_proxies.is_empty() || !self.is_trusted_proxy(peer) {
+        if self.trusted_proxies.is_empty()
+            || !self.trust_forwarded_for
+            || !self.is_trusted_proxy(peer)
+        {
             return peer;
         }
 
@@ -665,6 +689,7 @@ mod tests {
             upgrade_rpm: None,
             api_rpm: None,
             trusted_proxies: Vec::new(),
+            trusted_forwarded_headers: Vec::new(),
         };
         let mw = ReverbHardeningMiddleware::from_config(&stoke, &cfg, &env);
 
@@ -769,6 +794,39 @@ mod tests {
         assert_eq!(
             proxied_mw.effective_client_ip(&build_req(peer_untrusted, "203.0.113.10")),
             peer_untrusted
+        );
+
+        // When an explicit forwarded-header allowlist omits `x-forwarded-for`, Reverb ignores XFF
+        // even from a trusted proxy (matching HTTP `TrustProxies::only_headers`).
+        let proto_only_mw = ReverbHardeningMiddleware::from_config(
+            &stoke,
+            &cfg,
+            &ReverbHardeningEnv {
+                trusted_proxies: vec!["127.0.0.1".to_owned()],
+                trusted_forwarded_headers: vec!["x-forwarded-proto".to_owned()],
+                ..ReverbHardeningEnv::default()
+            },
+        );
+        assert_eq!(
+            proto_only_mw.effective_client_ip(&build_req(peer_loopback, "203.0.113.10")),
+            peer_loopback
+        );
+
+        let xff_allowed_mw = ReverbHardeningMiddleware::from_config(
+            &stoke,
+            &cfg,
+            &ReverbHardeningEnv {
+                trusted_proxies: vec!["127.0.0.1".to_owned()],
+                trusted_forwarded_headers: vec![
+                    "x-forwarded-proto".to_owned(),
+                    "X-Forwarded-For".to_owned(),
+                ],
+                ..ReverbHardeningEnv::default()
+            },
+        );
+        assert_eq!(
+            xff_allowed_mw.effective_client_ip(&build_req(peer_loopback, "203.0.113.10")),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))
         );
 
         // 2. End-to-end throttling with HTTP kernel TrustProxies aligned to STOKE_TRUSTED_PROXIES.

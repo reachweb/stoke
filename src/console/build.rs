@@ -19,7 +19,8 @@ use stoke_templates::{
     StaticImageRenderer, StaticImageRequest,
 };
 
-use crate::state::{AppState, generate_ephemeral_signing_key};
+use crate::console::workspace_db::{parse_dotenv_file, resolve_workspace_asset_url};
+use crate::state::{AppState, AppStateOptions, generate_ephemeral_signing_key};
 
 /// Structured output emitted by `stoke build --static --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,11 +185,14 @@ pub async fn run_static_build(
     // Use configured signing key when available, else a per-build ephemeral key shared exclusively
     // between this build's template resolver and image renderer (signatures are stripped when
     // custom URLs are rewritten to query-free static filenames).
+    let dotenv = parse_dotenv_file(&workspace_root.join(".env"));
+    let asset_url = resolve_workspace_asset_url(&dotenv);
     let signing_key = resolve_build_signing_key();
-    let state = match AppState::try_from_config_with_signing_key(
+    let state = match AppState::try_from_config_with_options(
         workspace_root.to_path_buf(),
         config,
         Arc::clone(&signing_key),
+        AppStateOptions::default().with_asset_url(asset_url),
     ) {
         Ok(s) => s,
         Err(err) => {
