@@ -231,8 +231,13 @@ pub(crate) fn load_cli_workspace_state(
     )
     .map_err(|err| format!("invalid Stoke config: {err}"))?;
     let signing_key = workspace_db::resolve_workspace_signing_key(&dotenv);
-    let state =
-        crate::state::AppState::try_from_config_with_signing_key(dir, config, signing_key)?;
+    let asset_url = workspace_db::resolve_workspace_asset_url(&dotenv);
+    let state = crate::state::AppState::try_from_config_with_options(
+        dir,
+        config,
+        signing_key,
+        crate::state::AppStateOptions::default().with_asset_url(asset_url),
+    )?;
     let dotenv_for_reload = std::sync::Arc::new(dotenv);
     state
         .content_store

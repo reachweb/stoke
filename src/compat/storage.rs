@@ -55,6 +55,17 @@ pub trait StokeDisk: Send + Sync {
     /// Delete the file at `path`. Succeeds if the file is already missing.
     fn delete<'a>(&'a self, path: &'a str) -> BoxFuture<'a, laravel::Result<()>>;
 
+    /// Delete several files in a single batch where supported (e.g. S3 `DeleteObjects`).
+    /// Missing files succeed silently. Defaults to sequential [`Self::delete`] calls.
+    fn delete_many<'a>(&'a self, paths: &'a [String]) -> BoxFuture<'a, laravel::Result<()>> {
+        Box::pin(async move {
+            for path in paths {
+                self.delete(path).await?;
+            }
+            Ok(())
+        })
+    }
+
     /// List relative file paths under `dir` (pass `""` for the disk root).
     fn list_files<'a>(
         &'a self,
@@ -198,6 +209,16 @@ impl StokeDisk for LaravelStorageDisk {
     fn delete<'a>(&'a self, path: &'a str) -> BoxFuture<'a, laravel::Result<()>> {
         Box::pin(async move {
             self.run_in_context(|disk| async move { disk.delete(path).await })
+                .await
+        })
+    }
+
+    fn delete_many<'a>(&'a self, paths: &'a [String]) -> BoxFuture<'a, laravel::Result<()>> {
+        Box::pin(async move {
+            if paths.is_empty() {
+                return Ok(());
+            }
+            self.run_in_context(|disk| async move { disk.delete_many(paths).await })
                 .await
         })
     }
@@ -421,7 +442,8 @@ pub struct StokeDiskMediaAdapter {
 
 impl std::fmt::Debug for StokeDiskMediaAdapter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StokeDiskMediaAdapter").finish_non_exhaustive()
+        f.debug_struct("StokeDiskMediaAdapter")
+            .finish_non_exhaustive()
     }
 }
 
@@ -470,7 +492,11 @@ fn map_read_err(err: laravel::Error, max_bytes: u64) -> MediaError {
 }
 
 impl MediaDisk for StokeDiskMediaAdapter {
-    fn put<'a>(&'a self, path: &'a str, bytes: Vec<u8>) -> MediaBoxFuture<'a, Result<(), MediaError>> {
+    fn put<'a>(
+        &'a self,
+        path: &'a str,
+        bytes: Vec<u8>,
+    ) -> MediaBoxFuture<'a, Result<(), MediaError>> {
         Box::pin(async move { self.inner.put(path, bytes).await.map_err(map_storage_err) })
     }
 
@@ -494,6 +520,13 @@ impl MediaDisk for StokeDiskMediaAdapter {
 
     fn delete<'a>(&'a self, path: &'a str) -> MediaBoxFuture<'a, Result<(), MediaError>> {
         Box::pin(async move { self.inner.delete(path).await.map_err(map_storage_err) })
+    }
+
+    fn delete_many<'a>(
+        &'a self,
+        paths: &'a [String],
+    ) -> MediaBoxFuture<'a, Result<(), MediaError>> {
+        Box::pin(async move { self.inner.delete_many(paths).await.map_err(map_storage_err) })
     }
 
     fn list_files<'a>(
@@ -580,9 +613,8 @@ mod tests {
     #[tokio::test]
     async fn stoke_disk_media_adapter_round_trips_media_service_operations_and_preserves_errors() {
         let dir = TempDir::new().expect("temp dir");
-        let stoke_disk: Arc<dyn StokeDisk> = Arc::new(
-            LocalFsDisk::new(dir.path()).with_url_prefix("/assets"),
-        );
+        let stoke_disk: Arc<dyn StokeDisk> =
+            Arc::new(LocalFsDisk::new(dir.path()).with_url_prefix("/assets"));
         let media_disk = into_media_disk(stoke_disk);
 
         // Verify typed error preservation (`FileTooLarge` & `InvalidPath`) across the bridge.
@@ -647,7 +679,11 @@ mod tests {
     #[tokio::test]
     async fn laravel_storage_disk_returns_error_instead_of_panicking_outside_context() {
         let disk = LaravelStorageDisk::new("s3");
-        assert!(disk.local_path("heroes/a.jpg").expect("local_path").is_none());
+        assert!(
+            disk.local_path("heroes/a.jpg")
+                .expect("local_path")
+                .is_none()
+        );
 
         let exists_err = disk
             .exists("heroes/a.jpg")
@@ -700,13 +736,29 @@ mod tests {
             assert_eq!(listed, vec!["heroes/pixel.png".to_owned()]);
 
             let disk_for_read = disk.clone();
-            let read_bytes = tokio::spawn(async move {
-                disk_for_read.get_bytes("heroes/pixel.png", 4096).await
-            })
-            .await
-            .expect("spawned read joined")
-            .expect("get_bytes via fallback context");
+            let read_bytes =
+                tokio::spawn(
+                    async move { disk_for_read.get_bytes("heroes/pixel.png", 4096).await },
+                )
+                .await
+                .expect("spawned read joined")
+                .expect("get_bytes via fallback context");
             assert_eq!(read_bytes.as_deref(), Some(TINY_PNG));
+
+            // Batch deletion via `laravel-rust v0.6.0`'s `Disk::delete_many` removes existing
+            // files and tolerates missing paths cleanly.
+            fake.put("heroes/second.png", TINY_PNG.to_vec())
+                .await
+                .expect("seed second");
+            disk.delete_many(&[
+                "heroes/pixel.png".to_owned(),
+                "heroes/second.png".to_owned(),
+                "heroes/does-not-exist.yaml".to_owned(),
+            ])
+            .await
+            .expect("delete_many succeeds");
+            assert!(!disk.exists("heroes/pixel.png").await.expect("exists"));
+            assert!(!disk.exists("heroes/second.png").await.expect("exists"));
         })
         .await;
     }

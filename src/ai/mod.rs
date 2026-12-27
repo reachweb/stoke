@@ -18,9 +18,7 @@ use stoke_core::validation::ValidationDiagnostic;
 use stoke_media::MediaError;
 use thiserror::Error;
 
-use crate::compat::ai::{
-    AiAttachmentError, AiUnavailable, has_daily_token_budget_remaining,
-};
+use crate::compat::ai::{AiAttachmentError, AiUnavailable, has_daily_token_budget_remaining};
 use crate::http::errors::{cp_json_error, cp_json_error_with};
 
 /// Unified error type shared across Wave 3 AI agents, media services, classification services,
@@ -200,12 +198,16 @@ fn map_media_error_to_cp_response(err: &MediaError) -> Response {
         MediaError::AssetNotFound(_) => {
             cp_json_error(StatusCode::NOT_FOUND, "asset_not_found", err.to_string())
         }
-        MediaError::FileTooLarge { .. } => {
-            cp_json_error(StatusCode::PAYLOAD_TOO_LARGE, "file_too_large", err.to_string())
-        }
-        MediaError::EmptyUpload => {
-            cp_json_error(StatusCode::UNPROCESSABLE_ENTITY, "empty_upload", err.to_string())
-        }
+        MediaError::FileTooLarge { .. } => cp_json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "file_too_large",
+            err.to_string(),
+        ),
+        MediaError::EmptyUpload => cp_json_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "empty_upload",
+            err.to_string(),
+        ),
         MediaError::DisallowedMimeType { .. } => cp_json_error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "disallowed_mime_type",
@@ -216,9 +218,11 @@ fn map_media_error_to_cp_response(err: &MediaError) -> Response {
             "mime_mismatch",
             err.to_string(),
         ),
-        MediaError::UnsafeSvg(_) => {
-            cp_json_error(StatusCode::UNPROCESSABLE_ENTITY, "unsafe_svg", err.to_string())
-        }
+        MediaError::UnsafeSvg(_) => cp_json_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsafe_svg",
+            err.to_string(),
+        ),
         MediaError::DimensionsExceeded { .. } => cp_json_error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "dimensions_exceeded",
@@ -400,8 +404,7 @@ pub(crate) fn apply_provider_to_agent_options(
     }
     for fb in fallbacks {
         let trimmed = fb.trim();
-        if !trimmed.is_empty()
-            && trimmed != stoke_core::config::INTERNAL_AI_FAILOVER_PROVIDER_NAME
+        if !trimmed.is_empty() && trimmed != stoke_core::config::INTERNAL_AI_FAILOVER_PROVIDER_NAME
         {
             opts = opts.fallback(trimmed.to_owned());
         }
@@ -433,13 +436,9 @@ pub(crate) fn resolve_capability_provider(
                 .find(|name| {
                     !name.is_empty()
                         && *name != stoke_core::config::INTERNAL_AI_FAILOVER_PROVIDER_NAME
-                        && ai_config.provider(name).is_some_and(|cfg| {
-                            crate::compat::ai::provider_supports_capability(
-                                cfg,
-                                capability,
-                                &ai_config.providers,
-                            )
-                        })
+                        && crate::compat::ai::ai_provider_supports_capability(
+                            ai_config, name, capability,
+                        )
                 })
                 .map(str::to_owned),
             _ => None,

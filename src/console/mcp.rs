@@ -23,11 +23,11 @@ use tracing_subscriber::EnvFilter;
 use crate::compat::ai::build_ai_config_for_workspace;
 use crate::console::workspace_db::{
     is_same_workspace, parse_dotenv_file, probe_workspace_sql_connection,
-    resolve_workspace_signing_key,
+    resolve_workspace_asset_url, resolve_workspace_signing_key,
 };
 use crate::services::mcp_sinks::{ReverbMcpEventHook, SqlAuditSink, SqlEditorialReviewSink};
 use crate::services::semantic_search::LaravelSemanticSearch;
-use crate::state::AppState;
+use crate::state::{AppState, AppStateOptions};
 
 const STDIO_CONN_PREFIX: &str = "stoke_mcp_stdio";
 
@@ -319,8 +319,14 @@ pub async fn build_mcp_server_for_workspace(
     )
     .map_err(|err| format!("failed to load Stoke workspace at '{}': {err}", root.display()))?;
     let signing_key = resolve_workspace_signing_key(&dotenv);
-    let state = AppState::try_from_config_with_signing_key(root.to_path_buf(), config, signing_key)
-        .map_err(|err| {
+    let asset_url = resolve_workspace_asset_url(&dotenv);
+    let state = AppState::try_from_config_with_options(
+        root.to_path_buf(),
+        config,
+        signing_key,
+        AppStateOptions::default().with_asset_url(asset_url),
+    )
+    .map_err(|err| {
             format!(
                 "failed to initialize Stoke workspace at '{}': {err}",
                 root.display()

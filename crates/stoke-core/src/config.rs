@@ -399,8 +399,24 @@ pub struct DiskSettings {
     pub connect_timeout_ms: Option<u64>,
     /// Optional S3 per-attempt request timeout in milliseconds (`S3Disk::timeout`).
     pub timeout_ms: Option<u64>,
+    /// Optional S3 server-side encryption mode (e.g. `"AES256"` or `"aws:kms"`, `S3Disk::server_side_encryption`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_side_encryption: Option<String>,
+    /// Optional AWS KMS key ID, ARN, or alias (`S3Disk::kms_key_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kms_key_id: Option<String>,
+    /// Whether to enable S3 Bucket Keys for KMS encryption (`S3Disk::bucket_key_enabled`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bucket_key_enabled: bool,
+    /// Optional S3 object storage class (e.g. `"STANDARD_IA"`, `S3Disk::storage_class`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_class: Option<String>,
     /// Default object visibility (`"public"` or `"private"`).
     pub visibility: String,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl Default for DiskSettings {
@@ -416,6 +432,10 @@ impl Default for DiskSettings {
             path_style: false,
             connect_timeout_ms: None,
             timeout_ms: None,
+            server_side_encryption: None,
+            kms_key_id: None,
+            bucket_key_enabled: false,
+            storage_class: None,
             visibility: "public".to_string(),
         }
     }
@@ -850,7 +870,9 @@ impl StokeConfig {
         let path = path.as_ref();
         match read_capped_file(path, MAX_CONFIG_BYTES) {
             Ok(raw) => Self::load_from_str_with_env(&raw, env),
-            Err(ConfigError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            Err(ConfigError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
                 let mut config = Self::default();
                 config.apply_env_overrides(env)?;
                 config.validate()?;
@@ -1222,6 +1244,70 @@ impl StokeConfig {
                             field: "storage.disks[].timeout_ms",
                             message: format!(
                                 "s3 disk '{disk_name}' timeout_ms must be between 1 and {MAX_S3_TIMEOUT_MS} ms"
+                            ),
+                        });
+                    }
+                    for (field_name, field_val, forbid_whitespace) in [
+                        (
+                            "storage.disks[].server_side_encryption",
+                            disk.server_side_encryption.as_deref(),
+                            true,
+                        ),
+                        (
+                            "storage.disks[].kms_key_id",
+                            disk.kms_key_id.as_deref(),
+                            false,
+                        ),
+                        (
+                            "storage.disks[].storage_class",
+                            disk.storage_class.as_deref(),
+                            true,
+                        ),
+                    ] {
+                        if let Some(raw) = field_val {
+                            let trimmed = raw.trim();
+                            if trimmed.is_empty()
+                                || raw.chars().any(char::is_control)
+                                || (forbid_whitespace && trimmed.chars().any(char::is_whitespace))
+                            {
+                                errors.push(ConfigError::InvalidField {
+                                    field: field_name,
+                                    message: format!(
+                                        "s3 disk '{disk_name}' {field_name} must be a non-empty value without control characters{}",
+                                        if forbid_whitespace {
+                                            " or whitespace"
+                                        } else {
+                                            ""
+                                        }
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    let sse_mode = disk
+                        .server_side_encryption
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty());
+                    let is_kms_sse = sse_mode.is_some_and(|mode| mode.starts_with("aws:kms"));
+                    if disk
+                        .kms_key_id
+                        .as_deref()
+                        .is_some_and(|v| !v.trim().is_empty())
+                        && !is_kms_sse
+                    {
+                        errors.push(ConfigError::InvalidField {
+                            field: "storage.disks[].kms_key_id",
+                            message: format!(
+                                "s3 disk '{disk_name}' kms_key_id requires server_side_encryption to be a KMS mode (e.g. 'aws:kms')"
+                            ),
+                        });
+                    }
+                    if disk.bucket_key_enabled && !is_kms_sse {
+                        errors.push(ConfigError::InvalidField {
+                            field: "storage.disks[].bucket_key_enabled",
+                            message: format!(
+                                "s3 disk '{disk_name}' bucket_key_enabled requires server_side_encryption to be a KMS mode (e.g. 'aws:kms')"
                             ),
                         });
                     }
@@ -1980,7 +2066,10 @@ mod tests {
         assert_eq!(expected.brand.name, "Stoke");
         assert_eq!(expected.brand.accent_hex, "#1B1B1F");
         assert_eq!(expected.brand.cp_prefix, "/cp");
-        assert_eq!(expected.default_site().map(|s| s.handle.as_str()), Some("default"));
+        assert_eq!(
+            expected.default_site().map(|s| s.handle.as_str()),
+            Some("default")
+        );
         assert_eq!(expected.storage.default_disk, "public");
         assert_eq!(expected.media.max_width, 4096);
         assert_eq!(expected.media.max_height, 4096);
@@ -2263,11 +2352,9 @@ brand:
     #[test]
     fn semantic_validation_catches_invalid_configurations() {
         // Bad hex color
-        let bad_hex = StokeConfig::load_from_str_with_env(
-            "brand:\n  accent_hex: 'not-a-color'\n",
-            no_env(),
-        )
-        .expect_err("bad hex must fail");
+        let bad_hex =
+            StokeConfig::load_from_str_with_env("brand:\n  accent_hex: 'not-a-color'\n", no_env())
+                .expect_err("bad hex must fail");
         assert!(matches!(
             bad_hex,
             ConfigError::InvalidHexColor {
@@ -2283,11 +2370,8 @@ brand:
         assert_eq!(short_hex.brand.accent_hex, "#f80");
 
         // Missing leading slash on cp_prefix
-        let bad_cp = StokeConfig::load_from_str_with_env(
-            "brand:\n  cp_prefix: 'cp'\n",
-            no_env(),
-        )
-        .expect_err("cp_prefix without leading / must fail");
+        let bad_cp = StokeConfig::load_from_str_with_env("brand:\n  cp_prefix: 'cp'\n", no_env())
+            .expect_err("cp_prefix without leading / must fail");
         assert!(matches!(
             bad_cp,
             ConfigError::InvalidPathPrefix {
@@ -2297,11 +2381,8 @@ brand:
         ));
 
         // Missing leading slash on mcp.http_path
-        let bad_mcp = StokeConfig::load_from_str_with_env(
-            "mcp:\n  http_path: 'mcp'\n",
-            no_env(),
-        )
-        .expect_err("mcp.http_path without leading / must fail");
+        let bad_mcp = StokeConfig::load_from_str_with_env("mcp:\n  http_path: 'mcp'\n", no_env())
+            .expect_err("mcp.http_path without leading / must fail");
         assert!(matches!(
             bad_mcp,
             ConfigError::InvalidPathPrefix {
@@ -2350,9 +2431,8 @@ sites:
         assert!(matches!(zero_sites, ConfigError::NoSitesConfigured));
 
         // Zero media dimensions / MCP rate limit
-        let zero_width =
-            StokeConfig::load_from_str_with_env("media:\n  max_width: 0\n", no_env())
-                .expect_err("max_width 0 must fail");
+        let zero_width = StokeConfig::load_from_str_with_env("media:\n  max_width: 0\n", no_env())
+            .expect_err("max_width 0 must fail");
         assert!(matches!(
             zero_width,
             ConfigError::InvalidField {
@@ -2361,9 +2441,8 @@ sites:
             }
         ));
 
-        let zero_rpm =
-            StokeConfig::load_from_str_with_env("mcp:\n  rate_limit_rpm: 0\n", no_env())
-                .expect_err("rate_limit_rpm 0 must fail");
+        let zero_rpm = StokeConfig::load_from_str_with_env("mcp:\n  rate_limit_rpm: 0\n", no_env())
+            .expect_err("rate_limit_rpm 0 must fail");
         assert!(matches!(
             zero_rpm,
             ConfigError::InvalidField {
@@ -2373,11 +2452,9 @@ sites:
         ));
 
         // Invalid boolean env override
-        let bad_bool = StokeConfig::load_from_str_with_env(
-            "{}",
-            env_from(&[("STOKE_GIT_ENABLED", "maybe")]),
-        )
-        .expect_err("invalid bool override must fail");
+        let bad_bool =
+            StokeConfig::load_from_str_with_env("{}", env_from(&[("STOKE_GIT_ENABLED", "maybe")]))
+                .expect_err("invalid bool override must fail");
         assert!(matches!(
             bad_bool,
             ConfigError::InvalidEnvOverride {
@@ -2565,10 +2642,7 @@ sites:
 
         // Invalid site handle characters.
         for bad_handle in ["", "en/us", "en us", "en.us"] {
-            let yaml = format!(
-                "sites:\n  - handle: {:?}\n    default: true\n",
-                bad_handle
-            );
+            let yaml = format!("sites:\n  - handle: {:?}\n    default: true\n", bad_handle);
             let err = StokeConfig::load_from_str_with_env(&yaml, no_env())
                 .expect_err("invalid site handle must fail");
             assert!(matches!(
@@ -2732,16 +2806,75 @@ git:
             }
         ));
 
-        // Valid S3 disk with private visibility succeeds.
+        // Valid S3 disk with private visibility, KMS encryption, and storage class succeeds.
         let valid_s3 = StokeConfig::load_from_str_with_env(
-            "storage:\n  disks:\n    public:\n      driver: s3\n      bucket: my-assets\n      visibility: private\n",
+            "storage:\n  disks:\n    public:\n      driver: s3\n      bucket: my-assets\n      visibility: private\n      server_side_encryption: aws:kms\n      kms_key_id: alias/stoke-media\n      bucket_key_enabled: true\n      storage_class: STANDARD_IA\n",
             no_env(),
         )
         .expect("valid s3 disk should pass");
         assert_eq!(valid_s3.storage.disks["public"].driver, "s3");
+        assert_eq!(
+            valid_s3.storage.disks["public"]
+                .server_side_encryption
+                .as_deref(),
+            Some("aws:kms")
+        );
+        assert_eq!(
+            valid_s3.storage.disks["public"].kms_key_id.as_deref(),
+            Some("alias/stoke-media")
+        );
+        assert!(valid_s3.storage.disks["public"].bucket_key_enabled);
+        assert_eq!(
+            valid_s3.storage.disks["public"].storage_class.as_deref(),
+            Some("STANDARD_IA")
+        );
+
+        // S3 encryption / storage class validation catches invalid or contradictory settings.
+        for (bad_s3_yaml, expected_field) in [
+            (
+                "storage:\n  disks:\n    public:\n      driver: s3\n      bucket: b\n      kms_key_id: alias/k\n",
+                "storage.disks[].kms_key_id",
+            ),
+            (
+                "storage:\n  disks:\n    public:\n      driver: s3\n      bucket: b\n      server_side_encryption: AES256\n      kms_key_id: alias/k\n",
+                "storage.disks[].kms_key_id",
+            ),
+            (
+                "storage:\n  disks:\n    public:\n      driver: s3\n      bucket: b\n      server_side_encryption: AES256\n      bucket_key_enabled: true\n",
+                "storage.disks[].bucket_key_enabled",
+            ),
+            (
+                "storage:\n  disks:\n    public:\n      driver: s3\n      bucket: b\n      server_side_encryption: \"   \"\n",
+                "storage.disks[].server_side_encryption",
+            ),
+            (
+                "storage:\n  disks:\n    public:\n      driver: s3\n      bucket: b\n      server_side_encryption: \"AES256\\nX-Bad\"\n",
+                "storage.disks[].server_side_encryption",
+            ),
+            (
+                "storage:\n  disks:\n    public:\n      driver: s3\n      bucket: b\n      storage_class: \"STANDARD IA\"\n",
+                "storage.disks[].storage_class",
+            ),
+        ] {
+            let err = StokeConfig::load_from_str_with_env(bad_s3_yaml, no_env())
+                .expect_err("invalid S3 encryption/storage_class config must fail");
+            assert!(
+                matches!(err, ConfigError::InvalidField { field, .. } if field == expected_field),
+                "expected {expected_field}, got {err:?} for:\n{bad_s3_yaml}"
+            );
+        }
 
         // Invalid git branches.
-        for bad_branch in ["", "   ", "-main", "--upload-pack=x", "main..dev", "a b", "a\nb", "a\u{0007}b"] {
+        for bad_branch in [
+            "",
+            "   ",
+            "-main",
+            "--upload-pack=x",
+            "main..dev",
+            "a b",
+            "a\nb",
+            "a\u{0007}b",
+        ] {
             let quoted = serde_json::to_string(bad_branch).expect("valid JSON/YAML scalar");
             let yaml = format!("git:\n  branch: {quoted}\n");
             let err = StokeConfig::load_from_str_with_env(&yaml, no_env())
@@ -2800,7 +2933,14 @@ git:
         ));
 
         // Invalid MIME entries.
-        for bad_mime in ["", "image", "image/", "/png", "image/png/extra", "image/png; q=1"] {
+        for bad_mime in [
+            "",
+            "image",
+            "image/",
+            "/png",
+            "image/png/extra",
+            "image/png; q=1",
+        ] {
             let yaml = format!("media:\n  allowed_mime_types:\n    - {:?}\n", bad_mime);
             let err = StokeConfig::load_from_str_with_env(&yaml, no_env())
                 .expect_err("invalid MIME type must fail");
@@ -2852,10 +2992,12 @@ git:
             no_env(),
         )
         .expect("explicit opt-in to image/svg+xml must validate as a valid MIME type");
-        assert!(opt_in
-            .media
-            .allowed_mime_types
-            .contains(&"image/svg+xml".to_string()));
+        assert!(
+            opt_in
+                .media
+                .allowed_mime_types
+                .contains(&"image/svg+xml".to_string())
+        );
     }
 
     #[test]
@@ -2863,11 +3005,9 @@ git:
         let default_cfg = StokeConfig::default();
         assert_eq!(default_cfg.auth.remember_days, DEFAULT_AUTH_REMEMBER_DAYS);
 
-        let yaml_cfg = StokeConfig::load_from_str_with_env(
-            "auth:\n  remember_days: 14\n",
-            no_env(),
-        )
-        .expect("valid auth.remember_days");
+        let yaml_cfg =
+            StokeConfig::load_from_str_with_env("auth:\n  remember_days: 14\n", no_env())
+                .expect("valid auth.remember_days");
         assert_eq!(yaml_cfg.auth.remember_days, 14);
 
         let env_cfg = StokeConfig::load_from_str_with_env(
@@ -2877,11 +3017,8 @@ git:
         .expect("env override auth.remember_days");
         assert_eq!(env_cfg.auth.remember_days, 7);
 
-        let zero_err = StokeConfig::load_from_str_with_env(
-            "auth:\n  remember_days: 0\n",
-            no_env(),
-        )
-        .unwrap_err();
+        let zero_err = StokeConfig::load_from_str_with_env("auth:\n  remember_days: 0\n", no_env())
+            .unwrap_err();
         assert!(matches!(
             zero_err,
             ConfigError::InvalidField {
@@ -2890,11 +3027,9 @@ git:
             }
         ));
 
-        let high_err = StokeConfig::load_from_str_with_env(
-            "auth:\n  remember_days: 401\n",
-            no_env(),
-        )
-        .unwrap_err();
+        let high_err =
+            StokeConfig::load_from_str_with_env("auth:\n  remember_days: 401\n", no_env())
+                .unwrap_err();
         assert!(matches!(
             high_err,
             ConfigError::InvalidField {
@@ -3048,7 +3183,10 @@ ai:
         for (bad_yaml, expected_field) in [
             ("ai:\n  max_steps: 0\n", "ai.max_steps"),
             ("ai:\n  max_steps: 26\n", "ai.max_steps"),
-            ("ai:\n  max_tokens_per_request: 0\n", "ai.max_tokens_per_request"),
+            (
+                "ai:\n  max_tokens_per_request: 0\n",
+                "ai.max_tokens_per_request",
+            ),
             ("ai:\n  daily_token_budget: 0\n", "ai.daily_token_budget"),
             ("ai:\n  rate_limit_rpm: 0\n", "ai.rate_limit_rpm"),
             ("ai:\n  provider: stoke-default\n", "ai.provider"),
@@ -3082,11 +3220,9 @@ ai:
             );
         }
 
-        let bad_tier = StokeConfig::load_from_str_with_env(
-            "",
-            env_from(&[("STOKE_AI_MODEL_TIER", "ultra")]),
-        )
-        .expect_err("invalid tier must fail");
+        let bad_tier =
+            StokeConfig::load_from_str_with_env("", env_from(&[("STOKE_AI_MODEL_TIER", "ultra")]))
+                .expect_err("invalid tier must fail");
         assert!(matches!(
             bad_tier,
             ConfigError::InvalidEnvOverride {
@@ -3207,11 +3343,9 @@ git:
         .expect("env override false");
         assert!(!env_disabled.git.track_media);
 
-        let env_invalid = StokeConfig::load_from_str_with_env(
-            "",
-            env_from(&[("STOKE_GIT_TRACK_MEDIA", "nope")]),
-        )
-        .expect_err("invalid bool");
+        let env_invalid =
+            StokeConfig::load_from_str_with_env("", env_from(&[("STOKE_GIT_TRACK_MEDIA", "nope")]))
+                .expect_err("invalid bool");
         assert!(matches!(
             env_invalid,
             ConfigError::InvalidEnvOverride {

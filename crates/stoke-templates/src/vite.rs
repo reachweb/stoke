@@ -78,6 +78,7 @@ struct CachedManifest {
 pub struct SiteViteResolver {
     public_dir: PathBuf,
     build_dir: String,
+    asset_url: Option<String>,
     allow_hmr: bool,
     cache: RwLock<Option<CachedManifest>>,
 }
@@ -89,6 +90,7 @@ impl SiteViteResolver {
         Self {
             public_dir: public_dir.into(),
             build_dir: DEFAULT_SITE_BUILD_DIR.to_owned(),
+            asset_url: None,
             allow_hmr: false,
             cache: RwLock::new(None),
         }
@@ -98,6 +100,15 @@ impl SiteViteResolver {
     #[must_use]
     pub const fn with_allow_hmr(mut self, allow_hmr: bool) -> Self {
         self.allow_hmr = allow_hmr;
+        self
+    }
+
+    /// Sets an optional CDN base URL (e.g. `ASSET_URL=https://cdn.example.com`) prepended to
+    /// production manifest asset paths (matching `laravel-rust v0.7.0`). Invalid or non-`http(s)`
+    /// URLs fail closed to root-relative paths, and local HMR dev mode ignores this setting.
+    #[must_use]
+    pub fn with_asset_url(mut self, asset_url: Option<&str>) -> Self {
+        self.asset_url = asset_url.and_then(sanitize_asset_base_url);
         self
     }
 
@@ -140,7 +151,10 @@ impl SiteViteResolver {
         scope_allow_hmr: Option<bool>,
     ) -> Result<String, String> {
         if entries.is_empty() {
-            return Err("vite() requires at least one entry point (e.g. vite('resources/css/site.css'))".to_owned());
+            return Err(
+                "vite() requires at least one entry point (e.g. vite('resources/css/site.css'))"
+                    .to_owned(),
+            );
         }
 
         let mut normalized_entries = Vec::with_capacity(entries.len());
@@ -158,7 +172,12 @@ impl SiteViteResolver {
         }
 
         let manifest = self.load_manifest()?;
-        render_manifest_tags(&manifest, &self.build_dir, &normalized_entries)
+        render_manifest_tags(
+            &manifest,
+            &self.build_dir,
+            self.asset_url.as_deref(),
+            &normalized_entries,
+        )
     }
 
     fn load_manifest(&self) -> Result<Arc<BTreeMap<String, SiteViteManifestEntry>>, String> {
@@ -340,7 +359,9 @@ pub fn public_static_file_exists(public_dir: &Path, uri_path: &str) -> bool {
     }
     let trimmed = uri_path.trim();
     let without_frag = trimmed.split_once('#').map_or(trimmed, |(p, _)| p);
-    let path_only = without_frag.split_once('?').map_or(without_frag, |(p, _)| p);
+    let path_only = without_frag
+        .split_once('?')
+        .map_or(without_frag, |(p, _)| p);
     let Some(decoded) = percent_decode_utf8(path_only) else {
         return false;
     };
@@ -380,9 +401,7 @@ pub fn read_validated_hot_origin(hot_file: &Path) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.chars().any(|c| {
-            c.is_whitespace()
-                || c.is_control()
-                || matches!(c, ';' | ',' | '\'' | '"' | '<' | '>')
+            c.is_whitespace() || c.is_control() || matches!(c, ';' | ',' | '\'' | '"' | '<' | '>')
         })
     {
         return None;
@@ -424,9 +443,77 @@ fn render_hmr_tags(origin: &str, entries: &[String]) -> String {
     html
 }
 
+/// Validates and normalizes an optional CDN base URL (e.g. `ASSET_URL=https://cdn.example.com`).
+///
+/// Accepts clean `http://` or `https://` URLs with a non-empty host and optional clean path
+/// prefix, rejecting credentials, query strings, fragments, HTML/attribute metacharacters (`&`,
+/// quotes, `<`, `>`), backslashes, whitespace, control characters, empty `//` path segments, and
+/// dot-segment traversal (`.` / `..`, including percent-encoded forms) *before* `Url::parse`
+/// dot-segment normalization runs. Returns the normalized URL without a trailing slash, or `None`
+/// if invalid.
+#[must_use]
+pub fn sanitize_asset_base_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '"' | '\'' | '<' | '>' | '\\' | '&')
+        })
+    {
+        return None;
+    }
+
+    // Validate raw and percent-decoded path segments BEFORE `Url::parse` normalizes `.` / `..`.
+    let (_, after_scheme) = trimmed.split_once("://")?;
+    if let Some((_, raw_path)) = after_scheme.split_once('/') {
+        for seg in raw_path.split('/') {
+            if seg.is_empty() || seg == "." || seg == ".." {
+                return None;
+            }
+            let decoded = percent_decode_utf8(seg)?;
+            if decoded.is_empty()
+                || decoded == "."
+                || decoded == ".."
+                || decoded.contains('/')
+                || decoded.contains('\\')
+                || decoded.contains('\0')
+                || decoded.chars().any(|c| {
+                    c.is_whitespace()
+                        || c.is_control()
+                        || matches!(c, '"' | '\'' | '<' | '>' | '&')
+                })
+            {
+                return None;
+            }
+        }
+    }
+
+    let parsed = Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    parsed.host_str().filter(|h| !h.is_empty())?;
+    let normalized = parsed.as_str().trim_end_matches('/');
+    if normalized.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c, '"' | '\'' | '<' | '>' | '\\' | '&')
+    }) {
+        return None;
+    }
+    Some(normalized.to_owned())
+}
+
 fn render_manifest_tags(
     manifest: &BTreeMap<String, SiteViteManifestEntry>,
     build_dir: &str,
+    asset_url: Option<&str>,
     entries: &[String],
 ) -> Result<String, String> {
     let mut seen_css: HashSet<String> = HashSet::new();
@@ -527,26 +614,30 @@ fn render_manifest_tags(
         }
     }
 
+    let prefix = match asset_url {
+        Some(base) => format!("{base}/{build_dir}"),
+        None => format!("/{build_dir}"),
+    };
     let mut html = String::new();
     for css in css_files {
         html.push_str(&format!(
-            r#"<link rel="stylesheet" href="/{build_dir}/{css}" />"#
+            r#"<link rel="stylesheet" href="{prefix}/{css}" />"#
         ));
         html.push('\n');
     }
     for preload in preload_files {
         html.push_str(&format!(
-            r#"<link rel="modulepreload" href="/{build_dir}/{preload}" />"#
+            r#"<link rel="modulepreload" href="{prefix}/{preload}" />"#
         ));
         html.push('\n');
     }
     for (script, sri) in script_files {
         match sri {
             Some(integrity) => html.push_str(&format!(
-                r#"<script type="module" src="/{build_dir}/{script}" integrity="{integrity}"></script>"#
+                r#"<script type="module" src="{prefix}/{script}" integrity="{integrity}"></script>"#
             )),
             None => html.push_str(&format!(
-                r#"<script type="module" src="/{build_dir}/{script}"></script>"#
+                r#"<script type="module" src="{prefix}/{script}"></script>"#
             )),
         }
         html.push('\n');
@@ -606,13 +697,14 @@ fn is_safe_manifest_asset_path(raw: &str) -> bool {
         && raw
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
-        && raw.split('/').all(|seg| !seg.is_empty() && !seg.starts_with('.'))
+        && raw
+            .split('/')
+            .all(|seg| !seg.is_empty() && !seg.starts_with('.'))
 }
 
 fn is_safe_sri_hash(raw: &str) -> bool {
-    let valid_prefix = raw.starts_with("sha256-")
-        || raw.starts_with("sha384-")
-        || raw.starts_with("sha512-");
+    let valid_prefix =
+        raw.starts_with("sha256-") || raw.starts_with("sha384-") || raw.starts_with("sha512-");
     valid_prefix
         && raw.len() <= 256
         && raw
@@ -773,9 +865,15 @@ mod tests {
                 Some(true),
             )
             .unwrap();
-        assert!(dev_html.contains(r#"<script type="module" src="http://127.0.0.1:5173/@vite/client"></script>"#));
-        assert!(dev_html.contains(r#"<link rel="stylesheet" href="http://127.0.0.1:5173/resources/css/site.css" />"#));
-        assert!(dev_html.contains(r#"<script type="module" src="http://127.0.0.1:5173/resources/js/site.js"></script>"#));
+        assert!(dev_html.contains(
+            r#"<script type="module" src="http://127.0.0.1:5173/@vite/client"></script>"#
+        ));
+        assert!(dev_html.contains(
+            r#"<link rel="stylesheet" href="http://127.0.0.1:5173/resources/css/site.css" />"#
+        ));
+        assert!(dev_html.contains(
+            r#"<script type="module" src="http://127.0.0.1:5173/resources/js/site.js"></script>"#
+        ));
 
         // ...but static export / validation scope (`Some(false)`) forces manifest mode!
         let static_html = dev
@@ -783,6 +881,62 @@ mod tests {
             .unwrap();
         assert!(static_html.contains("/build/assets/site-prod.css"));
         assert!(!static_html.contains("5173"));
+
+        // CDN `ASSET_URL` prefixes production manifest tags while HMR keeps dev-server URLs.
+        let cdn_prod =
+            SiteViteResolver::new(dir.path()).with_asset_url(Some("https://cdn.example.com/"));
+        let cdn_html = cdn_prod
+            .render_tags(&["resources/css/site.css".to_owned()], None)
+            .unwrap();
+        assert!(
+            cdn_html.contains(r#"href="https://cdn.example.com/build/assets/site-prod.css""#),
+            "expected CDN prefix, got: {cdn_html}"
+        );
+
+        let cdn_dev = SiteViteResolver::new(dir.path())
+            .with_allow_hmr(true)
+            .with_asset_url(Some("https://cdn.example.com"));
+        let cdn_dev_html = cdn_dev
+            .render_tags(&["resources/css/site.css".to_owned()], Some(true))
+            .unwrap();
+        assert!(cdn_dev_html.contains("http://127.0.0.1:5173/resources/css/site.css"));
+        assert!(!cdn_dev_html.contains("cdn.example.com"));
+
+        // Unsafe CDN URLs (non-http(s), credentials, query, traversal, percent-encoded traversal,
+        // empty path segments, or raw HTML metacharacters like `&`) fail closed to root-relative paths.
+        for bad in [
+            "javascript:alert(1)",
+            "https://cdn.example.com/static/..",
+            "https://cdn.example.com/a/../b",
+            "https://cdn.example.com/a/%2e%2e/b",
+            "https://cdn.example.com/a%2f..",
+            "https://cdn.example.com//assets",
+            "https://cdn.example.com/a&b",
+            "https://cdn.example.com/a%26b",
+            "https://user:pass@cdn.example.com",
+            "https://cdn.example.com?v=1",
+            "https://cdn.example.com#frag",
+            "cdn.example.com",
+        ] {
+            assert!(
+                sanitize_asset_base_url(bad).is_none(),
+                "expected invalid ASSET_URL '{bad}' to be rejected"
+            );
+            let bad_cdn = SiteViteResolver::new(dir.path()).with_asset_url(Some(bad));
+            let bad_cdn_html = bad_cdn
+                .render_tags(&["resources/css/site.css".to_owned()], None)
+                .unwrap();
+            assert!(
+                bad_cdn_html.contains(r#"href="/build/assets/site-prod.css""#),
+                "expected fallback for '{bad}', got: {bad_cdn_html}"
+            );
+        }
+
+        // Valid CDN URL with clean path prefix and default port normalizes cleanly.
+        assert_eq!(
+            sanitize_asset_base_url("https://cdn.example.com:443/static/"),
+            Some("https://cdn.example.com/static".to_owned())
+        );
     }
 
     #[test]
@@ -845,10 +999,7 @@ mod tests {
         assert!(variadic.contains(r#"href="/favicon.svg""#));
 
         let list_call = env
-            .render_str(
-                r#"{{ vite(["resources/css/site.css"]) }}"#,
-                context! {},
-            )
+            .render_str(r#"{{ vite(["resources/css/site.css"]) }}"#, context! {})
             .unwrap();
         assert!(list_call.contains("/build/assets/site-1.css"));
     }
@@ -870,7 +1021,10 @@ mod tests {
         fs::write(dir.path().join("images/café.png"), "png").unwrap();
 
         assert!(public_static_file_exists(dir.path(), "/favicon.svg"));
-        assert!(public_static_file_exists(dir.path(), "/build/assets/site.css"));
+        assert!(public_static_file_exists(
+            dir.path(),
+            "/build/assets/site.css"
+        ));
         assert!(public_static_file_exists(
             dir.path(),
             &resolve_public_asset_url("images/hero banner.png").unwrap()
@@ -880,10 +1034,22 @@ mod tests {
             &resolve_public_asset_url("images/café.png").unwrap()
         ));
         assert!(!public_static_file_exists(dir.path(), "/hot"));
-        assert!(!public_static_file_exists(dir.path(), "/build/manifest.json"));
-        assert!(!public_static_file_exists(dir.path(), "/build/%6danifest.json"));
-        assert!(!public_static_file_exists(dir.path(), "/build/.vite/manifest.json"));
-        assert!(!public_static_file_exists(dir.path(), "/vendor/stoke-cp/assets/cp.js"));
+        assert!(!public_static_file_exists(
+            dir.path(),
+            "/build/manifest.json"
+        ));
+        assert!(!public_static_file_exists(
+            dir.path(),
+            "/build/%6danifest.json"
+        ));
+        assert!(!public_static_file_exists(
+            dir.path(),
+            "/build/.vite/manifest.json"
+        ));
+        assert!(!public_static_file_exists(
+            dir.path(),
+            "/vendor/stoke-cp/assets/cp.js"
+        ));
         assert!(!public_static_file_exists(
             dir.path(),
             "/vendor%2fstoke-cp/assets/cp.js"

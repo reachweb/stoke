@@ -175,6 +175,17 @@ pub trait MediaDisk: Send + Sync {
     /// Delete the file at `path`. Succeeds if the file is already missing.
     fn delete<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), MediaError>>;
 
+    /// Delete several files in a single batch where supported (e.g. S3 `DeleteObjects`).
+    /// Missing files succeed silently. Defaults to sequential [`Self::delete`] calls.
+    fn delete_many<'a>(&'a self, paths: &'a [String]) -> BoxFuture<'a, Result<(), MediaError>> {
+        Box::pin(async move {
+            for path in paths {
+                self.delete(path).await?;
+            }
+            Ok(())
+        })
+    }
+
     /// List relative file paths under `dir` (pass `""` for the disk root).
     fn list_files<'a>(
         &'a self,
@@ -1178,9 +1189,7 @@ impl MediaService {
         let normalized = normalize_asset_rel_path(path)?;
         let sidecar_path = sidecar_path_for(&normalized)?;
 
-        if !force
-            && let Some(content_graph) = graph
-        {
+        if !force && let Some(content_graph) = graph {
             let referencing_entries =
                 find_asset_backlinks(content_graph, &self.disk_name, &normalized);
             if !referencing_entries.is_empty() {
@@ -1197,8 +1206,7 @@ impl MediaService {
             return Err(MediaError::AssetNotFound(normalized));
         }
 
-        self.disk.delete(&normalized).await?;
-        self.disk.delete(&sidecar_path).await?;
+        self.disk.delete_many(&[normalized, sidecar_path]).await?;
         Ok(())
     }
 
@@ -1244,9 +1252,7 @@ impl MediaService {
         let is_case_only_rename = old_norm.eq_ignore_ascii_case(&new_norm);
         if is_case_only_rename {
             // On case-sensitive disks, verify no distinct file already exists with exact `new_norm`.
-            let parent_dir = old_norm
-                .rsplit_once('/')
-                .map_or("", |(parent, _)| parent);
+            let parent_dir = old_norm.rsplit_once('/').map_or("", |(parent, _)| parent);
             let siblings = self.disk.list_files(parent_dir, false).await?;
             if siblings.iter().any(|p| p == &new_norm) {
                 return Err(MediaError::AssetAlreadyExists(new_norm));
@@ -1255,9 +1261,7 @@ impl MediaService {
             return Err(MediaError::AssetAlreadyExists(new_norm));
         }
 
-        if !force
-            && let Some(content_graph) = graph
-        {
+        if !force && let Some(content_graph) = graph {
             let referencing_entries =
                 find_asset_backlinks(content_graph, &self.disk_name, &old_norm);
             if !referencing_entries.is_empty() {
@@ -1519,10 +1523,16 @@ mod tests {
         assert_eq!(png_meta.height, Some(720));
         assert_eq!(png_meta.mime, "image/png");
         assert_eq!(png_meta.focal_point, [0.5, 0.5]);
-        assert!(png_meta.content_hash.as_deref().is_some_and(|h| h.len() == 64));
+        assert!(
+            png_meta
+                .content_hash
+                .as_deref()
+                .is_some_and(|h| h.len() == 64)
+        );
 
         // Verify sidecar file exists on disk at `heroes/.meta/banner.png.yaml` with `mime_type`.
-        let sidecar_raw = fs::read_to_string(dir.path().join("heroes/.meta/banner.png.yaml")).unwrap();
+        let sidecar_raw =
+            fs::read_to_string(dir.path().join("heroes/.meta/banner.png.yaml")).unwrap();
         assert!(sidecar_raw.contains("mime_type: image/png"));
 
         let jpg = svc
@@ -1569,7 +1579,10 @@ mod tests {
             ("evil-macho.png", &[0xCF, 0xFA, 0xED, 0xFE, 0x07, 0x00]),
             ("evil-pe.jpg", b"MZ\x90\x00\x03\x00\x00\x00"),
             ("evil-sh.png", b"#!/bin/sh\nrm -rf /\n"),
-            ("evil-html.jpg", b"<!DOCTYPE html><html><script>alert(1)</script></html>"),
+            (
+                "evil-html.jpg",
+                b"<!DOCTYPE html><html><script>alert(1)</script></html>",
+            ),
             ("evil-script.png", b"   <script>alert(1)</script>"),
         ];
 
@@ -1636,11 +1649,13 @@ mod tests {
             Err(MediaError::InvalidPath(_))
         ));
         assert!(matches!(
-            svc.upload(".meta/cover.png.yaml", make_png(10, 10), None).await,
+            svc.upload(".meta/cover.png.yaml", make_png(10, 10), None)
+                .await,
             Err(MediaError::InvalidPath(_))
         ));
         assert!(matches!(
-            svc.upload("heroes/.meta/cover.png", make_png(10, 10), None).await,
+            svc.upload("heroes/.meta/cover.png", make_png(10, 10), None)
+                .await,
             Err(MediaError::InvalidPath(_))
         ));
     }
@@ -1660,7 +1675,9 @@ mod tests {
             config.clone(),
         );
         assert!(matches!(
-            reject_svc.upload("logo.svg", clean_svg.to_vec(), None).await,
+            reject_svc
+                .upload("logo.svg", clean_svg.to_vec(), None)
+                .await,
             Err(MediaError::UnsafeSvg(_))
         ));
 
@@ -1741,7 +1758,9 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let svc = test_service(&dir);
 
-        svc.upload("root.png", make_png(100, 100), None).await.unwrap();
+        svc.upload("root.png", make_png(100, 100), None)
+            .await
+            .unwrap();
         svc.upload("heroes/cover.jpg", make_jpeg(1920, 1080), None)
             .await
             .unwrap();
@@ -1750,7 +1769,10 @@ mod tests {
             .unwrap();
 
         let mut custom = IndexMap::new();
-        custom.insert("photographer".to_owned(), FieldValue::String("Grace Hopper".to_owned()));
+        custom.insert(
+            "photographer".to_owned(),
+            FieldValue::String("Grace Hopper".to_owned()),
+        );
         let updated = svc
             .update_meta(
                 "heroes/cover.jpg",
@@ -1782,11 +1804,11 @@ mod tests {
         // Recursive root listing returns all 3 assets, zero `.meta/*.yaml` sidecars.
         let all_items = svc.list_folder("", true).await.unwrap();
         let paths: Vec<&str> = all_items.iter().map(|i| i.path.as_str()).collect();
-        assert_eq!(paths, vec!["heroes/cover.jpg", "heroes/sub/nested.webp", "root.png"]);
         assert_eq!(
-            all_items[0].meta.as_ref().unwrap().focal_point,
-            [0.2, 0.8]
+            paths,
+            vec!["heroes/cover.jpg", "heroes/sub/nested.webp", "root.png"]
         );
+        assert_eq!(all_items[0].meta.as_ref().unwrap().focal_point, [0.2, 0.8]);
     }
 
     async fn build_graph_with_asset_refs(asset_path: &str) -> (TempDir, ContentGraph) {
@@ -2013,7 +2035,12 @@ sections:
 
         // Rename blocked when referenced and `force: false`.
         let rename_err = svc
-            .rename("heroes/cover.png", "heroes/cover-v2.png", Some(&graph), false)
+            .rename(
+                "heroes/cover.png",
+                "heroes/cover-v2.png",
+                Some(&graph),
+                false,
+            )
             .await
             .unwrap_err();
         match rename_err {
@@ -2037,21 +2064,44 @@ sections:
 
         // Rename succeeds when `force: true`, preserving sidecar metadata and removing old files.
         let moved = svc
-            .rename("heroes/cover.png", "archive/cover-v2.png", Some(&graph), true)
+            .rename(
+                "heroes/cover.png",
+                "archive/cover-v2.png",
+                Some(&graph),
+                true,
+            )
             .await
             .unwrap();
         assert_eq!(moved.path, "archive/cover-v2.png");
         assert_eq!(moved.url, "/assets/archive/cover-v2.png");
-        assert_eq!(moved.meta.as_ref().unwrap().alt.as_deref(), Some("Keep this alt"));
+        assert_eq!(
+            moved.meta.as_ref().unwrap().alt.as_deref(),
+            Some("Keep this alt")
+        );
         assert_eq!(moved.meta.as_ref().unwrap().focal_point, [0.3, 0.7]);
         assert!(!svc.disk().exists("heroes/cover.png").await.unwrap());
-        assert!(!svc.disk().exists("heroes/.meta/cover.png.yaml").await.unwrap());
+        assert!(
+            !svc.disk()
+                .exists("heroes/.meta/cover.png.yaml")
+                .await
+                .unwrap()
+        );
         assert!(svc.disk().exists("archive/cover-v2.png").await.unwrap());
-        assert!(svc.disk().exists("archive/.meta/cover-v2.png.yaml").await.unwrap());
+        assert!(
+            svc.disk()
+                .exists("archive/.meta/cover-v2.png.yaml")
+                .await
+                .unwrap()
+        );
 
         // Rename of unreferenced asset succeeds with `force: false`.
         let moved_unused = svc
-            .rename("heroes/unused.png", "heroes/renamed-unused.png", Some(&graph), false)
+            .rename(
+                "heroes/unused.png",
+                "heroes/renamed-unused.png",
+                Some(&graph),
+                false,
+            )
             .await
             .unwrap();
         assert_eq!(moved_unused.path, "heroes/renamed-unused.png");
@@ -2072,8 +2122,18 @@ sections:
         svc.delete("heroes/renamed-unused.png", Some(&graph), false)
             .await
             .unwrap();
-        assert!(!svc.disk().exists("heroes/renamed-unused.png").await.unwrap());
-        assert!(!svc.disk().exists("heroes/.meta/renamed-unused.png.yaml").await.unwrap());
+        assert!(
+            !svc.disk()
+                .exists("heroes/renamed-unused.png")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !svc.disk()
+                .exists("heroes/.meta/renamed-unused.png.yaml")
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]
@@ -2081,7 +2141,9 @@ sections:
         let dir = TempDir::new().unwrap();
         let disk = Arc::new(LocalMediaDisk::new(dir.path()));
         // Place a raw PNG directly on the disk without a sidecar.
-        disk.put("legacy/photo.png", make_png(640, 360)).await.unwrap();
+        disk.put("legacy/photo.png", make_png(640, 360))
+            .await
+            .unwrap();
 
         let svc = MediaService::new("public", disk, MediaConfig::default());
         assert!(svc.get_meta("legacy/photo.png").await.unwrap().is_none());
@@ -2111,7 +2173,9 @@ sections:
     async fn local_media_disk_enforces_max_bytes_url_encoding_and_avif_mp4_sniffing() {
         let dir = TempDir::new().unwrap();
         let disk = LocalMediaDisk::new(dir.path()).with_url_prefix("/media/");
-        disk.put("folder/my file.png", make_png(16, 16)).await.unwrap();
+        disk.put("folder/my file.png", make_png(16, 16))
+            .await
+            .unwrap();
 
         assert_eq!(
             disk.public_url("folder/my file.png").await.unwrap(),
@@ -2126,11 +2190,17 @@ sections:
 
         // Verify AVIF & MP4 ISO BMFF magic-byte sniffing.
         let avif_ftyp = b"\x00\x00\x00\x1cftypavif\x00\x00\x00\x00mif1avif";
-        assert_eq!(sniff_mime_type(avif_ftyp, "hero.avif").unwrap(), "image/avif");
+        assert_eq!(
+            sniff_mime_type(avif_ftyp, "hero.avif").unwrap(),
+            "image/avif"
+        );
         let mp4_ftyp = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41";
         assert_eq!(sniff_mime_type(mp4_ftyp, "clip.mp4").unwrap(), "video/mp4");
         let m4a_ftyp = b"\x00\x00\x00\x18ftypM4A \x00\x00\x02\x00isommp42";
-        assert_eq!(sniff_mime_type(m4a_ftyp, "episode.m4a").unwrap(), "audio/mp4");
+        assert_eq!(
+            sniff_mime_type(m4a_ftyp, "episode.m4a").unwrap(),
+            "audio/mp4"
+        );
         // Compatible-brand M4A (major `isom`, compatible `M4A `, no video brands) -> audio/mp4.
         let m4a_compat_ftyp = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00M4A mp42";
         assert_eq!(
@@ -2162,7 +2232,10 @@ sections:
         let wav_hdr = b"RIFF\x24\x00\x00\x00WAVEfmt ";
         assert_eq!(sniff_mime_type(wav_hdr, "clip.wav").unwrap(), "audio/wav");
         let mp3_id3 = b"ID3\x03\x00\x00\x00\x00\x00\x00";
-        assert_eq!(sniff_mime_type(mp3_id3, "narration.mp3").unwrap(), "audio/mpeg");
+        assert_eq!(
+            sniff_mime_type(mp3_id3, "narration.mp3").unwrap(),
+            "audio/mpeg"
+        );
         // UTF-16LE BOM must NOT sniff as MP3.
         assert!(matches!(
             sniff_mime_type(&[0xFF, 0xFE, 0x41, 0x00], "notes.mp3"),
@@ -2185,7 +2258,9 @@ sections:
             .upload_new("generated/unique.png", png2, Some("image/png"))
             .await
             .unwrap_err();
-        assert!(matches!(err, MediaError::AssetAlreadyExists(ref p) if p == "generated/unique.png"));
+        assert!(
+            matches!(err, MediaError::AssetAlreadyExists(ref p) if p == "generated/unique.png")
+        );
 
         let stored = service
             .disk()
@@ -2259,7 +2334,11 @@ sections:
 
         // Clean SVG with safe `<style>` and internal `#grad` `url(...)` succeeds.
         let safe_styled = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><defs><linearGradient id="g"><stop offset="0%"/></linearGradient></defs><style>.c { fill: url(#g); }</style><rect class="c" width="10" height="10"/></svg>"#;
-        assert!(svc.upload("styled.svg", safe_styled.to_vec(), None).await.is_ok());
+        assert!(
+            svc.upload("styled.svg", safe_styled.to_vec(), None)
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]
@@ -2351,7 +2430,11 @@ sections:
 
         // Re-uploading a replacement image preserves editorial metadata while refreshing dimensions.
         let replaced = svc
-            .upload("heroes/Banner.jpg", make_jpeg(1280, 720), Some("image/jpeg"))
+            .upload(
+                "heroes/Banner.jpg",
+                make_jpeg(1280, 720),
+                Some("image/jpeg"),
+            )
             .await
             .unwrap();
         let meta = replaced.meta.unwrap();
@@ -2381,8 +2464,7 @@ sections:
             max_upload_bytes: 4,
             ..Default::default()
         };
-        let stricter_svc =
-            MediaService::new("public", Arc::clone(svc.disk()), strict_cfg);
+        let stricter_svc = MediaService::new("public", Arc::clone(svc.disk()), strict_cfg);
         let moved = stricter_svc
             .rename("heroes/banner.jpg", "heroes/banner-final.jpg", None, false)
             .await
@@ -2404,7 +2486,9 @@ sections:
         // EBML header: DocType = "webm"
         out.extend_from_slice(b"\x1A\x45\xDF\xA3\x87\x42\x82\x84webm");
         // Segment (0x18538067) with unknown VINT size (0x01FFFFFFFFFFFFFF)
-        out.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        out.extend_from_slice(&[
+            0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ]);
 
         let mut tracks_body = Vec::new();
         for &(track_type, codec_id) in tracks {
@@ -2430,7 +2514,8 @@ sections:
     }
 
     #[tokio::test]
-    async fn audio_only_webm_recordings_sniff_and_upload_as_audio_webm_while_video_webm_stays_video() {
+    async fn audio_only_webm_recordings_sniff_and_upload_as_audio_webm_while_video_webm_stays_video()
+     {
         let opus_webm = make_webm_with_tracks(&[(2, b"A_OPUS")]);
         let vorbis_webm = make_webm_with_tracks(&[(2, b"A_VORBIS")]);
         let video_webm = make_webm_with_tracks(&[(1, b"V_VP9"), (2, b"A_OPUS")]);
