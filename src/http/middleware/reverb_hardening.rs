@@ -79,7 +79,11 @@ impl TrustedProxyEntry {
             let prefix: u32 = prefix_str.parse().ok()?;
             match IpAddr::from_str(ip_str).ok()?.to_canonical() {
                 IpAddr::V4(v4) if prefix <= 32 => {
-                    let mask = if prefix == 0 { 0 } else { !0u32 << (32 - prefix) };
+                    let mask = if prefix == 0 {
+                        0
+                    } else {
+                        !0u32 << (32 - prefix)
+                    };
                     Some(Self::V4 {
                         network: u32::from(v4) & mask,
                         mask,
@@ -138,6 +142,17 @@ fn parse_forwarded_ip(entry: &str) -> Option<IpAddr> {
     Some(ip.to_canonical())
 }
 
+/// Forwarded headers recognized by `laravel-rust v0.6.0`'s `TrustProxies::only_headers`
+/// (`middleware.trust_forwarded_headers(...)`).
+const KNOWN_FORWARDED_HEADERS: [&str; 6] = [
+    "forwarded",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-port",
+    "x-forwarded-prefix",
+    "x-forwarded-proto",
+];
+
 /// Validates a comma-separated `STOKE_TRUSTED_PROXIES` list, returning normalized entries or an error.
 pub(crate) fn parse_trusted_proxies_env(raw: &str) -> Result<Vec<String>, String> {
     let mut entries = Vec::new();
@@ -154,6 +169,35 @@ pub(crate) fn parse_trusted_proxies_env(raw: &str) -> Result<Vec<String>, String
         entries.push(trimmed.to_owned());
     }
     Ok(entries)
+}
+
+/// Validates a comma-separated `STOKE_TRUSTED_FORWARDED_HEADERS` allowlist against Laravel's
+/// supported forwarded headers so invalid configuration fails closed at boot instead of panicking
+/// inside `middleware.trust_forwarded_headers(...)`.
+pub(crate) fn parse_trusted_forwarded_headers_env(raw: &str) -> Result<Vec<String>, String> {
+    let mut headers = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(&canonical) = KNOWN_FORWARDED_HEADERS
+            .iter()
+            .find(|known| known.eq_ignore_ascii_case(trimmed))
+        else {
+            return Err(format!(
+                "invalid STOKE_TRUSTED_FORWARDED_HEADERS entry '{trimmed}': expected one of {}",
+                KNOWN_FORWARDED_HEADERS.join(", ")
+            ));
+        };
+        if !headers
+            .iter()
+            .any(|existing: &String| existing == canonical)
+        {
+            headers.push(canonical.to_owned());
+        }
+    }
+    Ok(headers)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -260,11 +304,7 @@ impl ReverbHardeningMiddleware {
 
         // 5. In local development, allow loopback HTTP origins on any dev port (`stoke dev` / Vite).
         if is_local {
-            for loopback in [
-                "http://localhost:*",
-                "http://127.0.0.1:*",
-                "http://[::1]:*",
-            ] {
+            for loopback in ["http://localhost:*", "http://127.0.0.1:*", "http://[::1]:*"] {
                 if let Some(rule) = parse_allowed_origin_rule(loopback, false) {
                     push_unique(&mut rules, ReverbOriginRule::Origin(rule));
                 }
@@ -449,7 +489,9 @@ impl Middleware for ReverbHardeningMiddleware {
             }
             (Some(origin_hdr), None) => {
                 let Ok(origin_str) = origin_hdr.to_str() else {
-                    return Ok(reverb_forbidden_response("Origin header is not valid UTF-8."));
+                    return Ok(reverb_forbidden_response(
+                        "Origin header is not valid UTF-8.",
+                    ));
                 };
                 if !self.is_origin_allowed(origin_str) {
                     return Ok(reverb_forbidden_response(
@@ -511,7 +553,10 @@ impl Middleware for ReverbHardeningMiddleware {
 
 fn reverb_forbidden_response(message: &str) -> Response {
     let mut response = api_error_response(StatusCode::FORBIDDEN, "forbidden_origin", message);
-    ReverbHardeningMiddleware::apply_security_headers(response.headers_mut(), StatusCode::FORBIDDEN);
+    ReverbHardeningMiddleware::apply_security_headers(
+        response.headers_mut(),
+        StatusCode::FORBIDDEN,
+    );
     response
 }
 
@@ -654,7 +699,8 @@ mod tests {
             "[cms.example.com]junk".to_owned(),
             "bad.example.com:notaport".to_owned(),
         ];
-        let mw = ReverbHardeningMiddleware::from_config(&stoke, &cfg, &ReverbHardeningEnv::default());
+        let mw =
+            ReverbHardeningMiddleware::from_config(&stoke, &cfg, &ReverbHardeningEnv::default());
 
         assert!(mw.is_origin_allowed("https://desk.editorial.example.com"));
         assert!(mw.is_origin_allowed("https://admin.example.com"));

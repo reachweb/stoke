@@ -6,7 +6,6 @@
 use std::path::PathBuf;
 
 use laravel::console::{Console, clap};
-use laravel::time::{Span, ToSpan};
 use stoke_core::scaffold::skills::sync_skills;
 
 /// CLI command synchronizing Stoke's 6 embedded Agent Skills into `.agents/skills/`.
@@ -34,7 +33,7 @@ pub struct SkillsSyncCommand {
     pub path: Option<PathBuf>,
 }
 
-#[laravel::console::command(isolated, isolated_exit_code = 1)]
+#[laravel::console::command(isolated, isolated_for = 5.minutes(), isolated_exit_code = 1)]
 impl SkillsSyncCommand {
     fn isolatable_id(&self) -> String {
         let target = self
@@ -42,10 +41,6 @@ impl SkillsSyncCommand {
             .clone()
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         crate::console::normalized_lock_id(&target)
-    }
-
-    fn isolation_lock_expires_at(&self) -> Span {
-        5.minutes()
     }
 
     async fn handle(self, console: &mut Console) -> laravel::Result<u8> {

@@ -16,8 +16,6 @@ use stoke_core::models::Entry;
 use stoke_core::search::{NoopSemanticSearch, SearchError, SemanticSearchIndex, SqliteFts5Search};
 use stoke_core::store::{ContentStore, StoreError};
 use stoke_git::{GitAuthor, GitService, GitSummary};
-use subtle::ConstantTimeEq;
-use tokio::sync::OnceCell;
 use stoke_media::{
     DEFAULT_TRANSFORM_QUALITY, ImageTransformer, LocalMediaDisk, MAX_SIDECAR_BYTES, MediaDisk,
     MediaService, OutputFormat, SvgUploadPolicy, TransformParams, parse_sidecar_yaml, preset_url,
@@ -28,6 +26,8 @@ use stoke_templates::{
     SiteRouter, TemplateEngine, TemplateEngineConfig, TemplateTranslator,
     replace_translation_placeholders,
 };
+use subtle::ConstantTimeEq;
+use tokio::sync::OnceCell;
 
 use crate::compat::storage::{LaravelStorageDisk, LocalFsDisk, StokeDisk, into_media_disk};
 use crate::http::handlers::media::MediaTransformState;
@@ -123,8 +123,8 @@ impl PreviewOverlayStore {
         ttl: chrono::Duration,
     ) -> String {
         let token_id = ulid::Ulid::generate().to_string();
-        let effective_collection = collection
-            .or_else(|| entry.as_ref().map(|item| item.collection.clone()));
+        let effective_collection =
+            collection.or_else(|| entry.as_ref().map(|item| item.collection.clone()));
         let effective_site = site.or_else(|| entry.as_ref().map(|item| item.site.clone()));
         let owner_session_hash = owner_session_id
             .map(str::trim)
@@ -639,21 +639,21 @@ impl MediaUrlResolver for SignedMediaUrlResolver {
             return cached_meta.clone();
         }
 
-        let resolved = match read_disk_bytes_sync(&self.disk, &sidecar_rel, MAX_SIDECAR_BYTES as u64)
-        {
-            Ok(Some(buf)) => parse_resolved_sidecar(&buf),
-            Ok(None) => None,
-            Err(err) => {
-                tracing::warn!(
-                    asset_path = %clean,
-                    sidecar_path = %sidecar_rel,
-                    error = %err,
-                    "failed to read remote media sidecar metadata"
-                );
-                // Do not cache transient storage errors.
-                return None;
-            }
-        };
+        let resolved =
+            match read_disk_bytes_sync(&self.disk, &sidecar_rel, MAX_SIDECAR_BYTES as u64) {
+                Ok(Some(buf)) => parse_resolved_sidecar(&buf),
+                Ok(None) => None,
+                Err(err) => {
+                    tracing::warn!(
+                        asset_path = %clean,
+                        sidecar_path = %sidecar_rel,
+                        error = %err,
+                        "failed to read remote media sidecar metadata"
+                    );
+                    // Do not cache transient storage errors.
+                    return None;
+                }
+            };
 
         if let Ok(mut guard) = self.remote_sidecar_cache.write() {
             if guard.len() >= MAX_REMOTE_SIDECAR_CACHE_ENTRIES {
@@ -1528,9 +1528,8 @@ impl AppState {
         config: StokeConfig,
         signing_key: Arc<[u8]>,
     ) -> Self {
-        Self::try_from_config_with_signing_key(root_dir, config, signing_key).unwrap_or_else(
-            |err| panic!("failed to initialize Stoke AppState: {err}"),
-        )
+        Self::try_from_config_with_signing_key(root_dir, config, signing_key)
+            .unwrap_or_else(|err| panic!("failed to initialize Stoke AppState: {err}"))
     }
 
     /// Fallible constructor for [`AppState`] used by `StokeCoreProvider` so initialization errors
@@ -1551,33 +1550,50 @@ impl AppState {
         signing_key: Arc<[u8]>,
         allow_vite_hmr: bool,
     ) -> Result<Self, String> {
+        Self::try_from_config_with_signing_key_hmr_and_asset_url(
+            root_dir,
+            config,
+            signing_key,
+            allow_vite_hmr,
+            None,
+        )
+    }
+
+    /// Fallible constructor for [`AppState`] with explicit Vite HMR and optional CDN `ASSET_URL`
+    /// (`laravel-rust v0.7.0`) settings.
+    pub fn try_from_config_with_signing_key_hmr_and_asset_url(
+        root_dir: impl Into<PathBuf>,
+        config: StokeConfig,
+        signing_key: Arc<[u8]>,
+        allow_vite_hmr: bool,
+        asset_url: Option<String>,
+    ) -> Result<Self, String> {
         let root_dir = root_dir.into();
         let brand_name: Arc<str> = Arc::from(config.brand.name.as_str());
 
         let cache_dir = root_dir.join(&config.storage.image_cache_dir);
         let storage_fallback_context = Arc::new(OnceLock::new());
         let active_disk_settings = config.storage.disks.get(&config.storage.default_disk);
-        let stoke_disk: Arc<dyn StokeDisk> = if let Some(local_root_rel) =
-            config.storage.active_local_asset_root()
-        {
-            let asset_root = if Path::new(local_root_rel).is_absolute() {
-                PathBuf::from(local_root_rel)
+        let stoke_disk: Arc<dyn StokeDisk> =
+            if let Some(local_root_rel) = config.storage.active_local_asset_root() {
+                let asset_root = if Path::new(local_root_rel).is_absolute() {
+                    PathBuf::from(local_root_rel)
+                } else {
+                    root_dir.join(local_root_rel)
+                };
+                let url_prefix = active_disk_settings
+                    .and_then(|d| d.url.clone())
+                    .unwrap_or_else(|| "/assets".to_owned());
+                Arc::new(LocalFsDisk::new(&asset_root).with_url_prefix(url_prefix))
             } else {
-                root_dir.join(local_root_rel)
+                // Non-local disks (e.g. `driver: s3`) resolve lazily through Laravel's configured
+                // storage manager (`LaravelStorageDisk` -> `StokeDiskMediaAdapter`), with a fallback
+                // `Context` cell populated at boot for spawned MCP tasks.
+                Arc::new(LaravelStorageDisk::with_fallback_context(
+                    &config.storage.default_disk,
+                    Arc::clone(&storage_fallback_context),
+                ))
             };
-            let url_prefix = active_disk_settings
-                .and_then(|d| d.url.clone())
-                .unwrap_or_else(|| "/assets".to_owned());
-            Arc::new(LocalFsDisk::new(&asset_root).with_url_prefix(url_prefix))
-        } else {
-            // Non-local disks (e.g. `driver: s3`) resolve lazily through Laravel's configured
-            // storage manager (`LaravelStorageDisk` -> `StokeDiskMediaAdapter`), with a fallback
-            // `Context` cell populated at boot for spawned MCP tasks.
-            Arc::new(LaravelStorageDisk::with_fallback_context(
-                &config.storage.default_disk,
-                Arc::clone(&storage_fallback_context),
-            ))
-        };
 
         let disk = into_media_disk(stoke_disk);
         let media_service = Arc::new(
@@ -1605,7 +1621,8 @@ impl AppState {
             .with_media_resolver(Arc::clone(&media_resolver) as Arc<dyn MediaUrlResolver>)
             .with_translator(Arc::new(LaravelTemplateTranslator::new(root_dir.clone())))
             .with_public_dir(root_dir.join("public"))
-            .with_vite_hmr(allow_vite_hmr);
+            .with_vite_hmr(allow_vite_hmr)
+            .with_asset_url(asset_url);
         let templates = Arc::new(
             TemplateEngine::with_config(root_dir.join("templates"), template_config)
                 .map_err(|err| format!("failed to initialize Stoke template engine: {err}"))?,
@@ -1877,9 +1894,7 @@ impl AppState {
         etag_hex: String,
     ) {
         if let Ok(mut guard) = self.asset_etag_cache.write() {
-            if guard.len() >= MAX_ASSET_ETAG_CACHE_ENTRIES
-                && !guard.contains_key(&canonical_path)
-            {
+            if guard.len() >= MAX_ASSET_ETAG_CACHE_ENTRIES && !guard.contains_key(&canonical_path) {
                 guard.clear();
             }
             guard.insert(canonical_path, (fingerprint, etag_hex));
@@ -2045,7 +2060,10 @@ mod tests {
             rendered.contains("CUSTOM=&#x2f;img&#x2f;custom&#x2f;heroes&#x2f;cover.jpg?"),
             "got: {rendered}"
         );
-        assert!(rendered.contains("&amp;s="), "expected signed URL: {rendered}");
+        assert!(
+            rendered.contains("&amp;s="),
+            "expected signed URL: {rendered}"
+        );
         // Pure preset fallback inside `picture(..., preset='card')` stays `/img/card/...` (not forced to /img/custom),
         // resolves leading `/` metadata cleanly, and emits preset dimensions `800x600` (not source `1600x900`).
         assert!(
@@ -2059,7 +2077,9 @@ mod tests {
         );
         // Single-axis width override on `hero` (1920x1080) scales height proportionally to 360 (not 1080).
         assert!(
-            rendered.contains("SCALED=&#x2f;img&#x2f;custom&#x2f;heroes&#x2f;cover.jpg?w=640&amp;h=360&amp;"),
+            rendered.contains(
+                "SCALED=&#x2f;img&#x2f;custom&#x2f;heroes&#x2f;cover.jpg?w=640&amp;h=360&amp;"
+            ),
             "expected proportional height 360: {rendered}"
         );
     }
@@ -2185,7 +2205,10 @@ mod tests {
         fn metadata<'a>(
             &'a self,
             _path: &'a str,
-        ) -> stoke_media::BoxFuture<'a, Result<Option<stoke_media::StoredObjectMeta>, stoke_media::MediaError>> {
+        ) -> stoke_media::BoxFuture<
+            'a,
+            Result<Option<stoke_media::StoredObjectMeta>, stoke_media::MediaError>,
+        > {
             Box::pin(async { Ok(None) })
         }
 
@@ -2303,7 +2326,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn laravel_template_translator_falls_back_outside_context_restores_locale_and_guards_count_overrides() {
+    async fn laravel_template_translator_falls_back_outside_context_restores_locale_and_guards_count_overrides()
+     {
         let translator = LaravelTemplateTranslator::default();
 
         // Without a workspace root outside a booted `laravel::context::Context`, falls back cleanly.
@@ -2385,10 +2409,7 @@ mod tests {
                 "2",
                 ":count item for :Name",
                 ":count items for :Name",
-                &[
-                    ("count", "2:name".to_owned()),
-                    ("name", "ada".to_owned()),
-                ],
+                &[("count", "2:name".to_owned()), ("name", "ada".to_owned()),],
             ),
             "2:name éléments pour Ada"
         );
@@ -2410,13 +2431,19 @@ mod tests {
 
         app.scope(async || {
             assert_eq!(laravel::lang::locale(), "en");
-            assert_eq!(translator.translate(Some("fr"), "Read more", &[]), "Lire la suite");
+            assert_eq!(
+                translator.translate(Some("fr"), "Read more", &[]),
+                "Lire la suite"
+            );
             assert_eq!(
                 laravel::lang::locale(),
                 "en",
                 "scoped locale override must restore previous ambient locale"
             );
-            assert_eq!(translator.translate(Some("en"), "Read more", &[]), "Read more");
+            assert_eq!(
+                translator.translate(Some("en"), "Read more", &[]),
+                "Read more"
+            );
 
             assert_eq!(
                 translator.choice(
@@ -2434,10 +2461,7 @@ mod tests {
                     "2",
                     ":count item for :Name",
                     ":count items for :Name",
-                    &[
-                        ("count", "2:name".to_owned()),
-                        ("name", "ada".to_owned()),
-                    ],
+                    &[("count", "2:name".to_owned()), ("name", "ada".to_owned()),],
                 ),
                 "2:name éléments pour Ada"
             );
@@ -2458,7 +2482,7 @@ mod tests {
 
     #[test]
     fn laravel_template_translator_out_of_context_handles_case_insensitive_stems_empty_values_plural_translate_and_cldr_rules()
-    {
+     {
         let dir = TempDir::new().unwrap();
         let lang_dir = dir.path().join("lang");
         fs::create_dir_all(&lang_dir).unwrap();
@@ -2515,7 +2539,10 @@ mod tests {
         let translator = LaravelTemplateTranslator::new(dir.path());
 
         // Case-insensitive stem matching (`pt-br` -> `pt_BR.json` even on case-sensitive Linux).
-        assert_eq!(translator.translate(Some("pt-br"), "Read more", &[]), "Ler mais");
+        assert_eq!(
+            translator.translate(Some("pt-br"), "Read more", &[]),
+            "Ler mais"
+        );
 
         // Empty string values in JSON fall back to the key (matching `laravel::lang`).
         assert_eq!(

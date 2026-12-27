@@ -1122,22 +1122,20 @@ pub async fn decide_task(
         ));
     }
 
-    let delivered = match WorkflowController::resume_typed(
-        Token::<Decisions>::new(active_token),
-        decisions,
-    )
-    .await
-    {
-        Ok(true) => true,
-        Ok(false) => {
-            let _ = cache::forget(&claim_key).await;
-            false
-        }
-        Err(err) => {
-            let _ = cache::forget(&claim_key).await;
-            return Err(err);
-        }
-    };
+    let delivered =
+        match WorkflowController::resume_typed(Token::<Decisions>::new(active_token), decisions)
+            .await
+        {
+            Ok(true) => true,
+            Ok(false) => {
+                let _ = cache::forget(&claim_key).await;
+                false
+            }
+            Err(err) => {
+                let _ = cache::forget(&claim_key).await;
+                return Err(err);
+            }
+        };
     if !delivered {
         return Ok(cp_json_error(
             StatusCode::CONFLICT,
@@ -1365,14 +1363,27 @@ fn attach_optional_lock(
     };
 
     // On normal completion `on_finish` disarms empty-conversation cleanup and releases the cache
-    // lock immediately. On client disconnect / abort or error, the lock stays held by the
-    // `StokeEditorialAgent`'s `stream_guard` until `laravel::ai`'s spawned `execute_loop` has
-    // returned or unwound and dropped the final `Arc<ConversationStreamLock>`.
-    stream.on_finish(move |_resp| async move {
-        guard.disarm_empty_cleanup();
-        guard.handle.release_now().await;
-        Ok(())
-    })
+    // lock immediately. On stream failure `on_error` (`laravel-rust v0.6.0`) logs the redacted
+    // failure and releases the lock + cleans up any empty Turn-1 row inline before the error frame
+    // reaches the client. On client disconnect / abort, the lock stays held by
+    // `StokeEditorialAgent`'s `stream_guard` until `execute_loop` finishes unwinding and drops the
+    // final `Arc<ConversationStreamLock>`.
+    let error_guard = Arc::clone(&guard);
+    stream
+        .on_finish(move |_resp| async move {
+            guard.disarm_empty_cleanup();
+            guard.handle.release_now().await;
+            Ok(())
+        })
+        .on_error(move |err| async move {
+            tracing::warn!(
+                target: "stoke::ai::studio",
+                error = %crate::services::ai_audit::sanitize_error(&err.to_string()),
+                "AI Studio stream failed; releasing conversation lock"
+            );
+            error_guard.handle.release_now().await;
+            Ok(())
+        })
 }
 
 fn resolve_stream_protocol(
@@ -1455,9 +1466,11 @@ async fn load_owned_conversation(
         .first()
         .await?;
 
-    Ok(row.filter(|r| {
-        r.participant_type == participant_type && r.participant_id == participant_id
-    }))
+    Ok(
+        row.filter(|r| {
+            r.participant_type == participant_type && r.participant_id == participant_id
+        }),
+    )
 }
 
 /// Computes message counts and pending approval counts for a page of conversations in O(1) SQL
@@ -1541,8 +1554,7 @@ async fn batch_load_conversation_stats(
         let Some(&last_asst_id) = last_assistant_by_conv.get(conv_id) else {
             continue;
         };
-        let cond =
-            db::col("conversation_id").eq(conv_id.as_str()) & db::col("id").gt(last_asst_id);
+        let cond = db::col("conversation_id").eq(conv_id.as_str()) & db::col("id").gt(last_asst_id);
         pair_filter = Some(match pair_filter {
             Some(acc) => acc | cond,
             None => cond,
@@ -1552,14 +1564,13 @@ async fn batch_load_conversation_stats(
         return Ok((message_counts, HashMap::new()));
     };
 
-    let trailing_tool_msgs: Vec<MessageIdConvPayloadRow> =
-        db::table("agent_conversation_messages")
-            .select(["id", "conversation_id", "payload"])
-            .filter(db::col("role").eq("tool"))
-            .filter(pair_filter)
-            .order_by(db::col("id").asc())
-            .get()
-            .await?;
+    let trailing_tool_msgs: Vec<MessageIdConvPayloadRow> = db::table("agent_conversation_messages")
+        .select(["id", "conversation_id", "payload"])
+        .filter(db::col("role").eq("tool"))
+        .filter(pair_filter)
+        .order_by(db::col("id").asc())
+        .get()
+        .await?;
 
     let mut answered_by_conv: HashMap<String, HashSet<String>> = HashMap::new();
     for row in trailing_tool_msgs {
@@ -1594,9 +1605,7 @@ async fn batch_load_conversation_stats(
 
 /// Loads the tool calls of the latest assistant turn that have no stored result, matching
 /// `laravel::ai::loop_runner::resume_from_approvals`, and whether that turn paused for approval.
-async fn load_unanswered_tool_calls(
-    conversation_id: &str,
-) -> laravel::Result<UnansweredToolCalls> {
+async fn load_unanswered_tool_calls(conversation_id: &str) -> laravel::Result<UnansweredToolCalls> {
     let newest_first: Vec<MessageTailRow> = db::table("agent_conversation_messages")
         .select(["id", "status", "payload"])
         .filter(db::col("conversation_id").eq(conversation_id))
@@ -1869,7 +1878,9 @@ fn sanitize_task_error(raw: Option<&str>) -> Option<String> {
         return None;
     }
     let sanitized = crate::services::ai_audit::sanitize_error(raw);
-    let app_debug = laravel::config().section::<laravel::config::app::App>().debug;
+    let app_debug = laravel::config()
+        .section::<laravel::config::app::App>()
+        .debug;
     if app_debug || is_safe_user_facing_task_error(&sanitized) {
         Some(sanitized)
     } else {

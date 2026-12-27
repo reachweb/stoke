@@ -1,11 +1,12 @@
-//! Compile-verified integration smoke tests for `laravel-rust` v0.5.0 APIs and Stoke's
-//! `src/compat/` adapters (`inertia`, `workflow`, `storage`).
+//! Compile-verified integration smoke tests for `laravel-rust` v0.7.0 APIs and Stoke's
+//! `src/compat/` adapters (`inertia`, `workflow`, `storage`, `ai`).
 
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use app::compat::ai::{AiCapability, ai_provider_supports_capability};
 use app::compat::inertia::{
     FieldError, back_with_field_errors, live_on_event, live_on_private, normalize_field_path,
     render_cp, to_inertia_errors, to_invalid_input,
@@ -17,7 +18,9 @@ use app::compat::workflow::{
 use chrono::{TimeZone, Utc};
 use laravel::Application;
 use laravel::ai;
-use laravel::auth::{Auth, Authenticatable, Authenticate, Authenticated, RequestGuard, UserProvider};
+use laravel::auth::{
+    Auth, Authenticatable, Authenticate, Authenticated, RequestGuard, UserProvider,
+};
 use laravel::broadcast::{self, Channel};
 use laravel::console::{Console, clap};
 use laravel::event::Event;
@@ -159,11 +162,7 @@ impl RequestGuard for SmokeBearerGuard {
 }
 
 #[derive(Event)]
-#[event(broadcast(
-    private = "cp.preview.{token}",
-    name = "preview.updated",
-    immediately,
-))]
+#[event(broadcast(private = "cp.preview.{token}", name = "preview.updated", immediately,))]
 struct SmokePreviewUpdated {
     pub token: String,
     pub version: u64,
@@ -196,10 +195,19 @@ struct SmokeValidateCommand {
 impl SmokeValidateCommand {
     async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
         console.info("Validating Stoke workspace...");
-        console.line(format!(
-            "{{\"valid\":true,\"strict\":{}}}",
-            self.strict
-        ));
+        console.line(format!("{{\"valid\":true,\"strict\":{}}}", self.strict));
+        Ok(0)
+    }
+}
+
+#[derive(Debug, clap::Parser)]
+#[command(name = "smoke:isolated")]
+struct SmokeIsolatedCommand;
+
+#[laravel::console::command(isolated, isolated_for = 5.minutes(), isolated_exit_code = 1)]
+impl SmokeIsolatedCommand {
+    async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
+        console.line("isolated-ok");
         Ok(0)
     }
 }
@@ -293,27 +301,38 @@ fn smoke_app() -> Application {
             // Stateless routes (zero session / zero CSRF / zero Inertia overhead):
             // mirrors Stoke's `/mcp`, `/img/{*path}`, and public zero-JS fallback.
             routing.routes(|route| {
-                route.on(&[Method::GET, Method::POST, Method::DELETE], "/mcp", async |req: Request| {
-                    Json(json!({
-                        "transport": "streamable-http",
-                        "method": req.method().as_str(),
-                    }))
-                });
+                route.on(
+                    &[Method::GET, Method::POST, Method::DELETE],
+                    "/mcp",
+                    async |req: Request| {
+                        Json(json!({
+                            "transport": "streamable-http",
+                            "method": req.method().as_str(),
+                        }))
+                    },
+                );
 
                 route.get("/img/{*path}", async |Params(path): Params<String>| {
                     Json(json!({ "asset": path }))
                 });
 
-                route.middleware(Authenticate::via::<SmokeBearerGuard>()).group(|route| {
-                    route.get("/mcp/whoami", async |Authenticated(user): Authenticated<SmokeUser>| {
-                        Json(json!({ "id": user.id, "name": user.name }))
+                route
+                    .middleware(Authenticate::via::<SmokeBearerGuard>())
+                    .group(|route| {
+                        route.get(
+                            "/mcp/whoami",
+                            async |Authenticated(user): Authenticated<SmokeUser>| {
+                                Json(json!({ "id": user.id, "name": user.name }))
+                            },
+                        );
                     });
-                });
 
                 // Stateless `Auth::validate` without session middleware (`laravel-rust v0.5.0`).
                 route.post(
                     "/stateless/validate",
-                    async |auth: Auth<SmokeUser>, Valid(body): Valid<StatelessValidateBody>| -> laravel::Result<Json<serde_json::Value>> {
+                    async |auth: Auth<SmokeUser>,
+                           Valid(body): Valid<StatelessValidateBody>|
+                           -> laravel::Result<Json<serde_json::Value>> {
                         let matched = auth.validate(&body.email, &body.password).await?;
                         Ok(Json(json!({
                             "valid": matched.is_some(),
@@ -332,12 +351,15 @@ fn smoke_app() -> Application {
 
             // Web routes with sessions, CSRF, auth, validation, and CP-scoped Inertia middleware.
             routing.web(|route| {
-                route.post("/entries/valid-extractor", async |Valid(input): Valid<SmokeEntryInput>| {
-                    Json(json!({
-                        "title": input.title,
-                        "author_email": input.author_email,
-                    }))
-                });
+                route.post(
+                    "/entries/valid-extractor",
+                    async |Valid(input): Valid<SmokeEntryInput>| {
+                        Json(json!({
+                            "title": input.title,
+                            "author_email": input.author_email,
+                        }))
+                    },
+                );
 
                 route.post("/entries/request-validate", async |request: Request| {
                     let input = request.validate::<SmokeEntryInput>().await?;
@@ -347,9 +369,12 @@ fn smoke_app() -> Application {
                     })))
                 });
 
-                route.get("/auth/me", async |Authenticated(user): Authenticated<SmokeUser>| {
-                    Json(json!({ "id": user.id, "email": user.email }))
-                });
+                route.get(
+                    "/auth/me",
+                    async |Authenticated(user): Authenticated<SmokeUser>| {
+                        Json(json!({ "id": user.id, "email": user.email }))
+                    },
+                );
 
                 route
                     .prefix("/cp")
@@ -369,13 +394,13 @@ fn smoke_app() -> Application {
                                 "cp.preview.global",
                             )?;
 
-                            let live_preview = live_on_event(
-                                inertia::lazy(async move || "v3"),
-                                &event,
-                            )?;
+                            let live_preview =
+                                live_on_event(inertia::lazy(async move || "v3"), &event)?;
 
-                            let raw_live = inertia::defer(async move || 42_u32)
-                                .live(inertia::on_channel::<SmokePreviewUpdated>(
+                            let raw_live =
+                                inertia::defer(async move || 42_u32).live(inertia::on_channel::<
+                                    SmokePreviewUpdated,
+                                >(
                                     Channel::private("cp.metrics")?,
                                 ));
 
@@ -390,20 +415,30 @@ fn smoke_app() -> Application {
                             ))
                         });
 
-                        route.post("/entries/validate-blueprint", async |inertia: Inertia| -> HttpResponse {
-                            let diagnostics = vec![
-                                FieldError::new("data.blocks[1].cta_url", "Must be a valid URL."),
-                                FieldError::new("slug", "Already exists in collection."),
-                            ];
-                            back_with_field_errors(&inertia, &diagnostics)
-                        });
+                        route.post(
+                            "/entries/validate-blueprint",
+                            async |inertia: Inertia| -> HttpResponse {
+                                let diagnostics = vec![
+                                    FieldError::new(
+                                        "data.blocks[1].cta_url",
+                                        "Must be a valid URL.",
+                                    ),
+                                    FieldError::new("slug", "Already exists in collection."),
+                                ];
+                                back_with_field_errors(&inertia, &diagnostics)
+                            },
+                        );
 
-                        route.post("/entries/invalid-input", async || -> laravel::Result<&'static str> {
-                            let diagnostics = vec![
-                                FieldError::new("data.blocks[0].heading", "Heading is required."),
-                            ];
-                            Err(to_invalid_input(&diagnostics, None).into())
-                        });
+                        route.post(
+                            "/entries/invalid-input",
+                            async || -> laravel::Result<&'static str> {
+                                let diagnostics = vec![FieldError::new(
+                                    "data.blocks[0].heading",
+                                    "Heading is required.",
+                                )];
+                                Err(to_invalid_input(&diagnostics, None).into())
+                            },
+                        );
                     });
             });
         })
@@ -423,21 +458,15 @@ async fn routing_fallback_wildcard_groups_and_stateless_routes(app: Application)
         .assert_json(json!({ "asset": "2026/hero/banner.webp" }));
 
     // Stateless `routing.routes(...)` accepts POST / DELETE with no session/CSRF token.
-    app.post("/mcp")
-        .await
-        .assert_ok()
-        .assert_json(json!({
-            "transport": "streamable-http",
-            "method": "POST",
-        }));
+    app.post("/mcp").await.assert_ok().assert_json(json!({
+        "transport": "streamable-http",
+        "method": "POST",
+    }));
 
-    app.delete("/mcp")
-        .await
-        .assert_ok()
-        .assert_json(json!({
-            "transport": "streamable-http",
-            "method": "DELETE",
-        }));
+    app.delete("/mcp").await.assert_ok().assert_json(json!({
+        "transport": "streamable-http",
+        "method": "DELETE",
+    }));
 
     // Unmatched public paths resolve via `Router::fallback`.
     app.get("/blog/2026/hello-stoke")
@@ -476,7 +505,10 @@ fn inertia_compat_normalizes_bracketed_paths_and_builds_error_bags() {
         normalize_field_path("blocks[\"cta\"].title"),
         "blocks.cta.title"
     );
-    assert_eq!(normalize_field_path("blocks['cta']label"), "blocks.cta.label");
+    assert_eq!(
+        normalize_field_path("blocks['cta']label"),
+        "blocks.cta.label"
+    );
     assert_eq!(normalize_field_path("   "), "");
     assert_eq!(normalize_field_path("[]"), "");
 
@@ -735,7 +767,9 @@ async fn console_command_execution_and_stream_separation(app: Application) {
 // ---------------------------------------------------------------------------
 
 #[laravel::test(app = smoke_app)]
-async fn laravel_storage_disk_adapter_and_large_file_limit(_app: Application) -> laravel::Result<()> {
+async fn laravel_storage_disk_adapter_and_large_file_limit(
+    _app: Application,
+) -> laravel::Result<()> {
     let fake_public = storage::fake("public")?;
     let disk: Arc<dyn StokeDisk> = Arc::new(LaravelStorageDisk::new("public"));
 
@@ -810,10 +844,8 @@ impl TempDirGuard {
     fn new(label: &str) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "stoke-smoke-{label}-{}-{id}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("stoke-smoke-{label}-{}-{id}", std::process::id()));
         fs::create_dir_all(&dir).expect("create temp test dir");
         Self(dir)
     }
@@ -865,10 +897,7 @@ async fn local_fs_disk_works_without_application_context_and_blocks_traversal()
     );
     assert_eq!(
         disk.list_files("docs", true).await?,
-        vec![
-            "docs/readme.md".to_owned(),
-            "docs/sub/hero.webp".to_owned(),
-        ]
+        vec!["docs/readme.md".to_owned(), "docs/sub/hero.webp".to_owned(),]
     );
     assert_eq!(
         disk.public_url("docs/sub/hero.webp").await?,
@@ -899,10 +928,7 @@ async fn local_fs_disk_works_without_application_context_and_blocks_traversal()
     // Root listing (`""`) works and returns sorted relative paths.
     assert_eq!(
         disk.list_files("", true).await?,
-        vec![
-            "docs/readme.md".to_owned(),
-            "docs/sub/hero.webp".to_owned(),
-        ]
+        vec!["docs/readme.md".to_owned(), "docs/sub/hero.webp".to_owned(),]
     );
 
     // Percent-encoding for special characters in `public_url`.
@@ -975,8 +1001,9 @@ async fn local_fs_disk_works_without_application_context_and_blocks_traversal()
 // ---------------------------------------------------------------------------
 
 #[laravel::test(app = smoke_app)]
-async fn broadcast_immediate_private_event_verified_with_fake(_app: Application)
--> laravel::Result<()> {
+async fn broadcast_immediate_private_event_verified_with_fake(
+    _app: Application,
+) -> laravel::Result<()> {
     let broadcasts = broadcast::fake();
 
     broadcast::event(SmokePreviewUpdated {
@@ -1007,12 +1034,30 @@ async fn broadcast_immediate_private_event_verified_with_fake(_app: Application)
 
 #[laravel::test]
 fn workflow_status_mapping_and_chrono_jiff_roundtrip() -> laravel::Result<()> {
-    assert_eq!(WorkflowRunStatus::from(Status::Pending), WorkflowRunStatus::Pending);
-    assert_eq!(WorkflowRunStatus::from(Status::Running), WorkflowRunStatus::Running);
-    assert_eq!(WorkflowRunStatus::from(Status::Waiting), WorkflowRunStatus::Waiting);
-    assert_eq!(WorkflowRunStatus::from(Status::Completed), WorkflowRunStatus::Completed);
-    assert_eq!(WorkflowRunStatus::from(Status::Failed), WorkflowRunStatus::Failed);
-    assert_eq!(WorkflowRunStatus::from(Status::Cancelled), WorkflowRunStatus::Cancelled);
+    assert_eq!(
+        WorkflowRunStatus::from(Status::Pending),
+        WorkflowRunStatus::Pending
+    );
+    assert_eq!(
+        WorkflowRunStatus::from(Status::Running),
+        WorkflowRunStatus::Running
+    );
+    assert_eq!(
+        WorkflowRunStatus::from(Status::Waiting),
+        WorkflowRunStatus::Waiting
+    );
+    assert_eq!(
+        WorkflowRunStatus::from(Status::Completed),
+        WorkflowRunStatus::Completed
+    );
+    assert_eq!(
+        WorkflowRunStatus::from(Status::Failed),
+        WorkflowRunStatus::Failed
+    );
+    assert_eq!(
+        WorkflowRunStatus::from(Status::Cancelled),
+        WorkflowRunStatus::Cancelled
+    );
 
     assert_eq!(
         <WorkflowRunStatus as laravel::Enum>::VARIANTS,
@@ -1087,10 +1132,12 @@ async fn workflow_step_sleep_wait_resume_and_cancel_via_compat_controller(
     let delivered = WorkflowController::resume_typed(token, SmokeDecision::Approved).await?;
     assert!(delivered);
 
-    run.advance().await.assert_completed_with(SmokeApprovalOutcome {
-        review_id: 42,
-        published: true,
-    });
+    run.advance()
+        .await
+        .assert_completed_with(SmokeApprovalOutcome {
+            review_id: 42,
+            published: true,
+        });
     assert_eq!(
         WorkflowController::status(run.id()).await?,
         Some(WorkflowRunStatus::Completed)
@@ -1128,14 +1175,19 @@ async fn workflow_step_sleep_wait_resume_and_cancel_via_compat_controller(
     )
     .await?;
     assert!(
-        completed_runs.iter().any(|item| item.id == run.id().to_string()),
+        completed_runs
+            .iter()
+            .any(|item| item.id == run.id().to_string()),
         "expected completed run in WorkflowController::list_runs: {completed_runs:#?}"
     );
     assert!(
         !WorkflowController::retry(run.id()).await?,
         "completed run must not be retried"
     );
-    assert_eq!(WorkflowController::retry_by_id_str("malformed-id").await?, None);
+    assert_eq!(
+        WorkflowController::retry_by_id_str("malformed-id").await?,
+        None
+    );
 
     Ok(())
 }
@@ -1156,7 +1208,10 @@ async fn unique_job_dispatch_returns_option_job_id_none_when_absorbed(
     }
     .dispatch()
     .await?;
-    assert!(first.is_some(), "first unique dispatch must return Some(JobId)");
+    assert!(
+        first.is_some(),
+        "first unique dispatch must return Some(JobId)"
+    );
 
     let duplicate = SmokeUniqueJob {
         key: "deploy-site-a".to_owned(),
@@ -1303,10 +1358,7 @@ async fn lang_translations_plural_rules_and_lang_publish_command() -> laravel::R
 
         lang::set_locale("fr");
         assert_eq!(lang::locale(), "fr");
-        assert_eq!(
-            lang::get!("Welcome, :name", name = "Ada"),
-            "Bienvenue, Ada"
-        );
+        assert_eq!(lang::get!("Welcome, :name", name = "Ada"), "Bienvenue, Ada");
         assert_eq!(
             lang::choice!(0, ":count article", ":count articles"),
             "Aucun article"
@@ -1348,4 +1400,122 @@ async fn ai_fake_answers_and_records_smoke_prompt(_app: Application) -> laravel:
     fake.assert_prompted::<ai::AnonymousAgent<String>>(|p| p.text() == "Ping Stoke AI SDK");
     fake.assert_prompted_times::<ai::AnonymousAgent<String>>(1);
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 10. `laravel-rust v0.6.0`–`v0.7.0` Smoke Coverage: `Ai::supports`,
+//     `Disk::delete_many`, `Stream::on_error`, `trust_forwarded_headers`,
+//     `App::asset_url`, and `isolated_for`
+// ---------------------------------------------------------------------------
+
+#[laravel::test(app = smoke_app)]
+async fn v0_6_and_v0_7_ai_supports_delete_many_and_stream_on_error(
+    _app: Application,
+) -> laravel::Result<()> {
+    // 1. `Ai::supports(name, Modality)` & `ai_provider_supports_capability` (`v0.6.0`).
+    let ai_cfg = laravel::config::ai::Ai::default();
+    assert!(ai_cfg.supports("openai", ai::Modality::Text));
+    assert!(ai_cfg.supports("openai", ai::Modality::Image));
+    assert!(!ai_cfg.supports("anthropic", ai::Modality::Image));
+    assert!(ai_provider_supports_capability(
+        &ai_cfg,
+        "openai",
+        AiCapability::Images
+    ));
+    assert!(!ai_provider_supports_capability(
+        &ai_cfg,
+        "anthropic",
+        AiCapability::Images
+    ));
+    // Stock Ollama supports Image modality in Laravel (when `.model(...)` is passed) but has no
+    // default `image_model`, so Stoke's readiness check keeps it false until configured.
+    assert!(ai_cfg.supports("ollama", ai::Modality::Image));
+    assert!(!ai_provider_supports_capability(
+        &ai_cfg,
+        "ollama",
+        AiCapability::Images
+    ));
+
+    // 2. `LaravelStorageDisk::delete_many` -> `Disk::delete_many` (`v0.6.0`).
+    let _fake_disk = storage::fake("public")?;
+    let disk = LaravelStorageDisk::new("public");
+    disk.put("batch/one.txt", b"1".to_vec()).await?;
+    disk.put("batch/two.txt", b"2".to_vec()).await?;
+    disk.delete_many(&[
+        "batch/one.txt".to_owned(),
+        "batch/two.txt".to_owned(),
+        "batch/missing.txt".to_owned(),
+    ])
+    .await?;
+    assert!(!disk.exists("batch/one.txt").await?);
+    assert!(!disk.exists("batch/two.txt").await?);
+
+    // 3. `Stream::on_error` fires on failed AI streams (`v0.6.0`).
+    let _fake = ai::fake().prevent_stray_prompts();
+    let saw_error = Arc::new(AtomicBool::new(false));
+    let saw_error_hook = Arc::clone(&saw_error);
+    let stream_res = ai::prompt("Unmatched prompt triggers stray-prompt error")
+        .stream()
+        .on_error(move |_err| async move {
+            saw_error_hook.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .finish()
+        .await;
+    assert!(stream_res.is_err(), "stray prompt stream should fail");
+    assert!(
+        saw_error.load(Ordering::SeqCst),
+        "Stream::on_error hook must run when a stream fails"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn v0_6_and_v0_7_trust_forwarded_headers_asset_url_and_isolated_for() {
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_env("ASSET_URL", "https://cdn.stoke.test")
+        .with_commands(|commands, _| {
+            commands.add::<SmokeIsolatedCommand>();
+        })
+        .with_middleware(|middleware, _| {
+            middleware
+                .try_trust_proxies(["127.0.0.1"])
+                .expect("valid trusted proxy");
+            middleware.trust_forwarded_headers(["X-Forwarded-For", "X-Forwarded-Proto"]);
+        })
+        .with_routing(|routing, _| {
+            routing.routes(|route| {
+                route.get("/proxy-check", async |req: Request| {
+                    Json(json!({
+                        "ip": req.ip().to_string(),
+                        "origin": req.origin(),
+                        "asset_url": laravel::config().app.asset_url.clone(),
+                    }))
+                });
+            });
+        })
+        .create();
+
+    // `X-Forwarded-For` and `X-Forwarded-Proto` are honored, while untrusted `X-Forwarded-Host`
+    // is stripped so the request's real `Host` header stays intact.
+    app.get("/proxy-check")
+        .header("Host", "cms.stoke.test")
+        .header("X-Forwarded-For", "203.0.113.42")
+        .header("X-Forwarded-Proto", "https")
+        .header("X-Forwarded-Host", "evil.example.com")
+        .await
+        .assert_ok()
+        .assert_json(json!({
+            "ip": "203.0.113.42",
+            "origin": "https://cms.stoke.test",
+            "asset_url": "https://cdn.stoke.test",
+        }));
+
+    // `#[laravel::console::command(isolated, isolated_for = 5.minutes(), ...)]` executes cleanly.
+    app.command("smoke:isolated")
+        .await
+        .assert_successful()
+        .assert_output_contains("isolated-ok");
 }

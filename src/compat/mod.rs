@@ -1,6 +1,6 @@
-//! Compatibility adapters isolating Stoke from volatile `laravel-rust` 0.5.x APIs.
+//! Compatibility adapters isolating Stoke from volatile `laravel-rust` 0.7.x APIs.
 //!
-//! `laravel-rust` follows pre-1.0 SemVer (`0.5.x` patch releases are non-breaking; `0.6` may
+//! `laravel-rust` follows pre-1.0 SemVer (`0.7.x` patch releases are non-breaking; `0.8` may
 //! change public APIs). Stoke's Control Panel, Media, AI, and Workflow layers depend on the narrow
 //! contracts in this module rather than binding directly to high-churn framework surfaces:
 //!

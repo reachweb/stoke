@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use laravel::ai::Model;
+use laravel::ai::{Modality, Model};
 use laravel::config::ai::{Ai, ProviderConfig};
 use laravel::config::{Config, Env};
 use laravel::context::Context;
@@ -63,6 +63,41 @@ impl AiCapability {
             Self::Images => "images",
             Self::Audio => "audio",
             Self::Transcription => "transcription",
+        }
+    }
+
+    /// Maps this capability to `laravel-rust v0.6.0`'s native [`Modality`] enum.
+    #[must_use]
+    pub const fn to_modality(self) -> Modality {
+        match self {
+            Self::Text => Modality::Text,
+            Self::Embeddings => Modality::Embeddings,
+            Self::Classification => Modality::Classification,
+            Self::Images => Modality::Image,
+            Self::Audio => Modality::Audio,
+            Self::Transcription => Modality::Transcription,
+        }
+    }
+}
+
+impl From<AiCapability> for Modality {
+    fn from(value: AiCapability) -> Self {
+        value.to_modality()
+    }
+}
+
+impl TryFrom<Modality> for AiCapability {
+    type Error = Modality;
+
+    fn try_from(value: Modality) -> Result<Self, Self::Error> {
+        match value {
+            Modality::Text => Ok(Self::Text),
+            Modality::Embeddings => Ok(Self::Embeddings),
+            Modality::Classification => Ok(Self::Classification),
+            Modality::Image => Ok(Self::Images),
+            Modality::Audio => Ok(Self::Audio),
+            Modality::Transcription => Ok(Self::Transcription),
+            other => Err(other),
         }
     }
 }
@@ -263,10 +298,7 @@ pub fn build_ai_config_from_baseline(
 /// [`AiEnvBaseline`] (when available inside [`Context::current()`]) — or onto a safely sanitized
 /// clone of `base` with `"stoke-default"` stripped in standalone unit tests — without touching
 /// global process state or exposing secrets.
-pub fn build_ai_config_for_workspace(
-    base: &Ai,
-    stoke_config: &StokeConfig,
-) -> Result<Ai, String> {
+pub fn build_ai_config_for_workspace(base: &Ai, stoke_config: &StokeConfig) -> Result<Ai, String> {
     if let Some(baseline) = current_ai_env_baseline() {
         return build_ai_config_from_baseline(&baseline, stoke_config);
     }
@@ -340,10 +372,7 @@ pub fn build_ai_config_for_workspace(
 /// Resolves the live [`Ai`] provider configuration for `stoke_config` against `base` (using the
 /// clean [`AiEnvBaseline`] when available inside [`Context::current()`]), mapping any invalid
 /// workspace provider configuration to a fail-closed `503 ai_not_configured` [`AiUnavailable`].
-pub fn resolve_live_ai_config(
-    base: &Ai,
-    stoke_config: &StokeConfig,
-) -> Result<Ai, AiUnavailable> {
+pub fn resolve_live_ai_config(base: &Ai, stoke_config: &StokeConfig) -> Result<Ai, AiUnavailable> {
     build_ai_config_for_workspace(base, stoke_config).map_err(|message| {
         let provider = stoke_config
             .ai
@@ -500,38 +529,30 @@ fn apply_stoke_ai_overrides(
     }
 
     if let Some(ref primary) = stoke_config.ai.provider
-        && let Some(primary_cfg) = ai.providers.get(primary)
+        && ai.providers.contains_key(primary)
     {
         if capability_uses_default("AI_EMBEDDINGS_PROVIDER")
-            && provider_supports_capability(primary_cfg, AiCapability::Embeddings, &ai.providers)
+            && ai_provider_supports_capability(ai, primary, AiCapability::Embeddings)
         {
             ai.default_embeddings = primary.clone();
         }
         if capability_uses_default("AI_CLASSIFICATION_PROVIDER")
-            && provider_supports_capability(
-                primary_cfg,
-                AiCapability::Classification,
-                &ai.providers,
-            )
+            && ai_provider_supports_capability(ai, primary, AiCapability::Classification)
         {
             ai.default_classification = primary.clone();
         }
         if capability_uses_default("AI_IMAGES_PROVIDER")
-            && provider_supports_capability(primary_cfg, AiCapability::Images, &ai.providers)
+            && ai_provider_supports_capability(ai, primary, AiCapability::Images)
         {
             ai.default_images = primary.clone();
         }
         if capability_uses_default("AI_AUDIO_PROVIDER")
-            && provider_supports_capability(primary_cfg, AiCapability::Audio, &ai.providers)
+            && ai_provider_supports_capability(ai, primary, AiCapability::Audio)
         {
             ai.default_audio = primary.clone();
         }
         if capability_uses_default("AI_TRANSCRIPTION_PROVIDER")
-            && provider_supports_capability(
-                primary_cfg,
-                AiCapability::Transcription,
-                &ai.providers,
-            )
+            && ai_provider_supports_capability(ai, primary, AiCapability::Transcription)
         {
             ai.default_transcription = primary.clone();
         }
@@ -648,9 +669,54 @@ pub const fn capability_policy_enabled(stoke_ai: &AiConfig, capability: AiCapabi
     }
 }
 
-/// Returns `true` if `provider_cfg` supports `capability` by delegating to `laravel-rust`'s
-/// own [`ProviderConfig`] model accessors (preventing capability-matrix drift across upstream
-/// `0.5.x` releases).
+fn provider_has_configured_model(provider_cfg: &ProviderConfig, capability: AiCapability) -> bool {
+    let has_non_empty = |model: Option<&str>| model.is_some_and(|m| !m.trim().is_empty());
+
+    match capability {
+        AiCapability::Text => {
+            has_non_empty(provider_cfg.default_model())
+                || matches!(provider_cfg, ProviderConfig::Custom(_))
+        }
+        AiCapability::Embeddings => has_non_empty(provider_cfg.embedding_model()),
+        AiCapability::Classification => has_non_empty(provider_cfg.classification_model()),
+        AiCapability::Images => has_non_empty(provider_cfg.image_model()),
+        AiCapability::Audio => has_non_empty(provider_cfg.audio_model()),
+        AiCapability::Transcription => has_non_empty(provider_cfg.transcription_model()),
+    }
+}
+
+/// Returns `true` if `provider_name` in `ai_config` supports `capability`, delegating driver
+/// modality checks directly to `laravel-rust v0.6.0`'s [`Ai::supports`] and confirming that a
+/// default model is configured (so stock keyless `OpenAiCompatible` endpoints like Ollama aren't
+/// advertised as ready for images/audio without a configured model).
+#[must_use]
+pub fn ai_provider_supports_capability(
+    ai_config: &Ai,
+    provider_name: &str,
+    capability: AiCapability,
+) -> bool {
+    let Some(provider_cfg) = ai_config.provider(provider_name) else {
+        return false;
+    };
+    if let ProviderConfig::Failover(failover) = provider_cfg {
+        if capability == AiCapability::Embeddings {
+            return false;
+        }
+        return failover.providers.iter().any(|target| {
+            ai_config.provider(target).is_some_and(|cfg| {
+                !matches!(cfg, ProviderConfig::Failover(_))
+                    && ai_provider_supports_capability(ai_config, target, capability)
+            })
+        });
+    }
+
+    ai_config.supports(provider_name, capability.to_modality())
+        && provider_has_configured_model(provider_cfg, capability)
+}
+
+/// Returns `true` if `provider_cfg` supports `capability` by checking `laravel-rust`'s
+/// [`ProviderConfig`] model accessors (prefer [`ai_provider_supports_capability`] when an [`Ai`]
+/// config and provider name are available so [`Ai::supports`] is consulted directly).
 #[must_use]
 pub fn provider_supports_capability(
     provider_cfg: &ProviderConfig,
@@ -671,19 +737,7 @@ pub fn provider_supports_capability(
         });
     }
 
-    let has_non_empty = |model: Option<&str>| model.is_some_and(|m| !m.trim().is_empty());
-
-    match capability {
-        AiCapability::Text => {
-            has_non_empty(provider_cfg.default_model())
-                || matches!(provider_cfg, ProviderConfig::Custom(_))
-        }
-        AiCapability::Embeddings => has_non_empty(provider_cfg.embedding_model()),
-        AiCapability::Classification => has_non_empty(provider_cfg.classification_model()),
-        AiCapability::Images => has_non_empty(provider_cfg.image_model()),
-        AiCapability::Audio => has_non_empty(provider_cfg.audio_model()),
-        AiCapability::Transcription => has_non_empty(provider_cfg.transcription_model()),
-    }
+    provider_has_configured_model(provider_cfg, capability)
 }
 
 fn has_non_empty_key(key: Option<&String>) -> bool {
@@ -762,13 +816,13 @@ pub(super) fn is_capability_provider_ready(
             f.providers.iter().any(|target| {
                 ai_config.provider(target).is_some_and(|target_cfg| {
                     !matches!(target_cfg, ProviderConfig::Failover(_))
-                        && provider_supports_capability(target_cfg, capability, &ai_config.providers)
+                        && ai_provider_supports_capability(ai_config, target, capability)
                         && is_provider_configured(target, target_cfg, ai_config, stoke_ai)
                 })
             })
         }
         other => {
-            provider_supports_capability(other, capability, &ai_config.providers)
+            ai_provider_supports_capability(ai_config, provider_name, capability)
                 && is_provider_configured(provider_name, other, ai_config, stoke_ai)
         }
     }
@@ -890,8 +944,7 @@ mod tests {
 
         ensure_ai_capability(&stoke_cfg, resolved_ai, AiCapability::Text)
             .expect("text ready with openai key");
-        ensure_ai_alt_text_enabled(&stoke_cfg, resolved_ai)
-            .expect("alt-text ready when enabled");
+        ensure_ai_alt_text_enabled(&stoke_cfg, resolved_ai).expect("alt-text ready when enabled");
 
         stoke_cfg.ai.media.alt_text_enabled = false;
         let alt_err = ensure_ai_alt_text_enabled(&stoke_cfg, resolved_ai).unwrap_err();
@@ -943,7 +996,8 @@ mod tests {
         let ai = cfg.section::<Ai>();
 
         assert_eq!(ai.default, INTERNAL_AI_FAILOVER_PROVIDER_NAME);
-        let Some(ProviderConfig::Failover(failover)) = ai.provider(INTERNAL_AI_FAILOVER_PROVIDER_NAME)
+        let Some(ProviderConfig::Failover(failover)) =
+            ai.provider(INTERNAL_AI_FAILOVER_PROVIDER_NAME)
         else {
             panic!("expected stoke-default failover provider");
         };
@@ -1002,8 +1056,15 @@ mod tests {
 
         let derived_standalone =
             build_ai_config_for_workspace(host_ai, &target_no_fallback).expect("standalone derive");
-        assert_ne!(derived_standalone.default, INTERNAL_AI_FAILOVER_PROVIDER_NAME);
-        assert!(derived_standalone.provider(INTERNAL_AI_FAILOVER_PROVIDER_NAME).is_none());
+        assert_ne!(
+            derived_standalone.default,
+            INTERNAL_AI_FAILOVER_PROVIDER_NAME
+        );
+        assert!(
+            derived_standalone
+                .provider(INTERNAL_AI_FAILOVER_PROVIDER_NAME)
+                .is_none()
+        );
 
         // 2. Baseline-driven derivation with `provider: openai` routes `images`, `audio`,
         //    `transcription`, and `embeddings` to `openai` even when the framework env defaults
@@ -1012,14 +1073,18 @@ mod tests {
         openai_stoke.ai.enabled = true;
         openai_stoke.ai.provider = Some("openai".to_owned());
 
-        let derived_openai =
-            build_ai_config_from_baseline(&baseline, &openai_stoke).expect("openai baseline derive");
+        let derived_openai = build_ai_config_from_baseline(&baseline, &openai_stoke)
+            .expect("openai baseline derive");
         assert_eq!(derived_openai.default, "openai");
         assert_eq!(derived_openai.default_embeddings, "openai");
         assert_eq!(derived_openai.default_images, "openai");
         assert_eq!(derived_openai.default_audio, "openai");
         assert_eq!(derived_openai.default_transcription, "openai");
-        assert!(derived_openai.provider(INTERNAL_AI_FAILOVER_PROVIDER_NAME).is_none());
+        assert!(
+            derived_openai
+                .provider(INTERNAL_AI_FAILOVER_PROVIDER_NAME)
+                .is_none()
+        );
 
         // Also works in standalone fallback when given the host's mutated `"stoke-default"` `Ai`.
         let derived_openai_standalone =
@@ -1066,7 +1131,7 @@ mod tests {
 
     #[test]
     fn ambient_custom_ai_provider_does_not_fail_when_ai_disabled_and_resolve_live_ai_config_maps_errors()
-    {
+     {
         let env = Env::from_iter([("AI_PROVIDER", "custom_internal_gateway")]);
         let disabled_cfg = StokeConfig::default();
         assert!(!disabled_cfg.ai.enabled);
@@ -1101,8 +1166,7 @@ mod tests {
         // even while `ai.enabled == false`.
         let mut explicit_bad_primary = StokeConfig::default();
         explicit_bad_primary.ai.provider = Some("unknown_explicit".to_owned());
-        let primary_err =
-            resolve_live_ai_config(&baseline.ai, &explicit_bad_primary).unwrap_err();
+        let primary_err = resolve_live_ai_config(&baseline.ai, &explicit_bad_primary).unwrap_err();
         assert_eq!(primary_err.status_code(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(primary_err.message().contains("unknown primary provider"));
 
@@ -1123,7 +1187,7 @@ mod tests {
 
     #[test]
     fn ambient_unregistered_capability_provider_is_sanitized_when_disabled_and_fails_closed_when_enabled()
-    {
+     {
         let env = Env::from_iter([
             ("OPENAI_API_KEY", "sk-openai-test"),
             ("AI_IMAGES_PROVIDER", "custom"),
@@ -1137,9 +1201,14 @@ mod tests {
         disabled_cfg.ai.media.image_generation_enabled = false;
 
         let mut cfg_disabled = Config::default();
-        let baseline_disabled =
-            configure_laravel_ai_from_stoke(&mut cfg_disabled, &env, &disabled_cfg)
-                .expect("ambient unregistered AI_IMAGES_PROVIDER must be sanitized when ai.enabled is false");
+        let baseline_disabled = configure_laravel_ai_from_stoke(
+            &mut cfg_disabled,
+            &env,
+            &disabled_cfg,
+        )
+        .expect(
+            "ambient unregistered AI_IMAGES_PROVIDER must be sanitized when ai.enabled is false",
+        );
         let resolved_disabled = cfg_disabled.section::<Ai>();
         assert_eq!(resolved_disabled.default, "openai");
         assert!(
@@ -1190,16 +1259,23 @@ mod tests {
         enabled_img_on.ai.media.image_generation_enabled = true;
 
         let baseline_err = build_ai_config_from_baseline(&baseline_enabled, &enabled_img_on)
-            .expect_err("enabling image generation with unregistered AI_IMAGES_PROVIDER must fail closed");
+            .expect_err(
+                "enabling image generation with unregistered AI_IMAGES_PROVIDER must fail closed",
+            );
         assert!(
             baseline_err.contains("unknown images provider 'custom'"),
             "unexpected error: {baseline_err}"
         );
 
-        let live_err = resolve_live_ai_config(&baseline_enabled.ai, &enabled_img_on)
-            .expect_err("resolve_live_ai_config must map unregistered enabled capability provider to 503");
+        let live_err = resolve_live_ai_config(&baseline_enabled.ai, &enabled_img_on).expect_err(
+            "resolve_live_ai_config must map unregistered enabled capability provider to 503",
+        );
         assert_eq!(live_err.status_code(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(live_err.error_code(), "ai_not_configured");
-        assert!(live_err.message().contains("unknown images provider 'custom'"));
+        assert!(
+            live_err
+                .message()
+                .contains("unknown images provider 'custom'")
+        );
     }
 }

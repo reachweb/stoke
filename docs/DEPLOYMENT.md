@@ -1,6 +1,6 @@
 # Deployment Guide
 
-> **Framework status:** Stoke runs on `laravel-rust` `v0.5.0` (public beta). Run `cargo test --workspace` and test upgrades on staging before rolling out.
+> **Framework status:** Stoke runs on `laravel-rust` `v0.7.0` (public beta). Run `cargo test --workspace` and test upgrades on staging before rolling out.
 
 Stoke ships as a single Rust binary (`stoke`) with the Control Panel (`public/vendor/stoke-cp/`) and root Inertia shell embedded at build time. You can override `public/vendor/stoke-cp/` or `resources/views/app.html` on disk if needed; `public/build/` and `public/hot` belong to your public site. Because content lives in Markdown/YAML files and operational state lives in SQLite or PostgreSQL, you can deploy Stoke four ways:
 
@@ -18,6 +18,7 @@ Never commit `.env` or bake secrets into container images. Outside `APP_ENV=loca
 | `APP_ENV` | Yes | Set to `production`. Disables Vite HMR CSP origins and ephemeral fallback keys. |
 | `APP_DEBUG` | Yes | Set to `false`. |
 | `APP_URL` | Yes | Public canonical origin (e.g. `https://cms.example.com`). Used for canonicals, cookies, and MCP `Host`/`Origin` allowlists. |
+| `ASSET_URL` | Optional | Optional CDN base URL (e.g. `https://cdn.example.com`) prepended to production `{{ vite(...) }}` manifest tags (`laravel-rust v0.7.0`). Upload `public/build` to your CDN as `/build` before enabling; ignored during local HMR. |
 | `APP_KEY` | Yes | Encryption and session key (`stoke key:generate`). |
 | `APP_LOCALE` / `APP_FALLBACK_LOCALE` | Optional | Default application locale and fallback locale (default `en`) used by `laravel::lang`, `stoke lang:publish <locale>`, and public template `__(...)` / `trans_choice(...)` helpers. |
 | `STOKE_MEDIA_SIGNING_KEY` | Recommended | Dedicated HMAC-SHA256 key for `/img/custom/*` signed image URLs. Falls back to `APP_KEY` if unset; keeping it separate lets you rotate it without invalidating sessions. |
@@ -28,6 +29,7 @@ Never commit `.env` or bake secrets into container images. Outside `APP_ENV=loca
 | `STOKE_REVERB_PUBLIC_URL` | Optional (Recommended with proxy/Docker) | Browser-facing Reverb origin (`ws://`, `wss://`, `http://`, or `https://`, e.g. `wss://cms.example.com` behind Caddy/Nginx or `ws://localhost:8080` in Compose). Separates browser WebSockets and CP CSP `connect-src` from internal `REVERB_HOST`. Fails closed if malformed. |
 | `STOKE_REVERB_ALLOWED_ORIGINS`, `STOKE_REVERB_UPGRADE_RPM`, `STOKE_REVERB_API_RPM` | Optional | Extra comma-separated RFC 6454 origins for `ReverbHardeningMiddleware` (which ignores bare `*` in `REVERB_APP_ALLOWED_ORIGINS` and checks `Origin` on `/app/{key}`), plus per-IP upgrade (default `60`/min) and `/apps/*` API (default `600`/min) rate limits. |
 | `STOKE_TRUSTED_PROXIES` | Recommended behind Caddy/Nginx/Herd TLS | Fail-closed comma-separated proxy IPs/CIDRs (e.g. `127.0.0.1` or `10.0.0.0/8`) trusted for `X-Forwarded-For` and `X-Forwarded-Proto` across HTTP (`TrustProxies`) and `ReverbHardeningMiddleware`. Unset by default (all `X-Forwarded-*` headers stripped). Required behind a TLS-terminating proxy so `Redirect::back()` keeps `https://` and Control Panel Inertia history encryption enables. |
+| `STOKE_TRUSTED_FORWARDED_HEADERS` | Optional | Comma-separated allowlist of forwarded headers passed to `middleware.trust_forwarded_headers(...)` (`laravel-rust v0.6.0`, e.g. `X-Forwarded-For,X-Forwarded-Proto`). Restricts which `X-Forwarded-*` headers a trusted proxy may set so proxies that pass client `X-Forwarded-Host` verbatim cannot spoof request hosts. Fails closed at boot on unknown header names. |
 | `STOKE_AUTH_REMEMBER_DAYS` | Optional | Override `auth.remember_days` (default `30` days, max `400`). |
 | `STOKE_PRUNE_AUTOSAVES_DAYS`, `STOKE_PRUNE_WEBHOOK_DELIVERIES_DAYS`, `STOKE_PRUNE_AUDIT_LOGS_DAYS`, `STOKE_PRUNE_AI_CONVERSATIONS_DAYS` | Optional | Retention windows in days for daily `stoke maintenance:prune` (`30`, `30`, `90`, `30` by default; `0` disables pruning for that table). |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_DEFAULT_REGION`, `AWS_PREFIX`, `AWS_ENDPOINT`, `AWS_URL`, `AWS_USE_PATH_STYLE_ENDPOINT`, `AWS_CONNECT_TIMEOUT_MS`, `AWS_TIMEOUT_MS` | When `storage.disks.*.driver: s3` | S3/R2/MinIO credentials, prefix, path-style, and timeout fallbacks mapped into `S3Disk` alongside `config/stoke.yaml` (`STOKE_S3_CONNECT_TIMEOUT_MS` and `STOKE_S3_TIMEOUT_MS` also supported). |
@@ -79,14 +81,11 @@ For CI drift checks (exits `1` if a binary update, pending migration, outdated s
 stoke upgrade --check --json
 ```
 
-> **Upgrade notes (`laravel-rust v0.1.5` -> `v0.5.0`):**
-> - Run `stoke migrate --force` on deploy to apply `2026_12_20_000011_add_jobs_queue_id_index` (`jobs(queue, id)`), `2026_12_20_000012_create_webhook_deliveries` (`webhook_deliveries`), and the three `v0.5.0` AI operational migrations: `2026_12_22_000013_create_agent_conversations_tables` (`agent_conversations` and `agent_conversation_messages`), `2026_12_22_000014_create_entry_embeddings` (`entry_embeddings` — uses the optional `pgvector` extension on PostgreSQL when installed, with automatic binary `embedding_blob` cosine similarity fallback on vanilla PostgreSQL and SQLite), and `2026_12_25_000015_create_ai_proposals` (`ai_proposals`).
-> - Outgoing webhooks run on the `webhooks` queue (`DeliverWebhookJob` / `DeliverDeployWebhookJob`), background AI jobs (such as `ReindexEntryEmbeddingJob` and `ReconcileSemanticEmbeddingsJob`) run on the `ai` queue, and durable workflows run on `default`. Update workers to `stoke queue:work --queue=default,workflows,webhooks,ai` so webhooks, AI jobs, and workflows all drain alongside any in-flight `v0.2.0` `workflows`-queue jobs. In `v0.5.0`, `unique_for` deploy-hook absorption returns `Ok(None)` and suppresses phantom `WebhookDispatched` events.
-> - `ReverbHardeningMiddleware` ignores Reverb's `*` default on `REVERB_APP_ALLOWED_ORIGINS` and validates browser upgrade `Origin` against `sites[].url`, `APP_URL`, `STOKE_REVERB_ALLOWED_ORIGINS`, and non-wildcard `REVERB_APP_ALLOWED_ORIGINS`. Make sure Reverb containers/units can read `config/stoke.yaml` and the shared cache store (`storage/stoke.sqlite`, Postgres, or Redis).
-> - Behind Caddy or Nginx, set `STOKE_TRUSTED_PROXIES=127.0.0.1` (or your proxy CIDR) so per-IP rate limits (`cp:login`, Reverb upgrades — both bucketed by IPv6 `/64` in `v0.5.0`) and `Redirect::back()` HTTPS checks see the real client IP and scheme.
-> - `laravel-rust v0.5.0` enables `laravel::lang` (`APP_LOCALE` / `APP_FALLBACK_LOCALE`, `stoke lang:publish <locale>`, multi-site `__(...)` / `trans_choice(...)`) and compiles the `ai` feature lazily (zero AI keys required at boot).
-> - `laravel-rust v0.4.0+` checks an `expires` timestamp on remember-me cookies; pre-`v0.4.0` remember-me cookies require a one-time re-login once the current session expires.
-> - Unattended production runs of `stoke queue:clear` now prompt for confirmation unless you pass `--force`.
+> **Upgrade notes (`laravel-rust v0.5.0` -> `v0.7.0`):**
+> - **CDN `ASSET_URL` (`v0.7.0`):** If `ASSET_URL` is already set in your environment, `laravel-rust v0.7.0` and Stoke's public `{{ vite(...) }}` helper now load built Vite assets from that URL (earlier versions ignored it at runtime). Upload `public/build` to your CDN before deploying or remove `ASSET_URL`.
+> - **Trusted forwarded headers & S3 options (`v0.6.0`):** Set `STOKE_TRUSTED_FORWARDED_HEADERS=X-Forwarded-For,X-Forwarded-Proto` if your reverse proxy forwards client `X-Forwarded-Host` headers verbatim. S3 disks in `config/stoke.yaml` now also support `server_side_encryption`, `kms_key_id`, `bucket_key_enabled`, and `storage_class`, and asset deletions batch object + sidecar removal via `Disk::delete_many`.
+> - **Traditional Chinese & workflow recovery (`v0.6.0`/`v0.7.0`):** `zh_TW`/`zh_HK` visitors no longer fall back to `lang/zh.json` (add `lang/zh_Hant.json` if needed), and `stoke workflow:recover` now waits until a run is 15 minutes overdue before re-queuing it.
+> - **Previous `v0.1.5` -> `v0.5.0` notes:** Run `stoke migrate --force` on deploy to apply operational and AI migrations (`jobs_queue_id_index`, `webhook_deliveries`, `agent_conversations`, `entry_embeddings`, `ai_proposals`), run workers with `stoke queue:work --queue=default,workflows,webhooks,ai`, set `STOKE_TRUSTED_PROXIES` behind Caddy/Nginx, and pass `--force` to unattended `stoke queue:clear` runs.
 
 ## 2. Single-binary VPS deployment (`systemd` + reverse proxy)
 

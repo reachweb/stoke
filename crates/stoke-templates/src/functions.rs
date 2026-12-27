@@ -231,7 +231,15 @@ fn resolve_placeholder_value<'a>(
 fn collect_translation_kwargs(values: &Kwargs) -> Result<Vec<(&str, String)>, Error> {
     values
         .args()
-        .map(|name| Ok((name, values.get::<Value>(name)?.to_string())))
+        .map(|name| {
+            let value = values.get::<Value>(name)?;
+            let text = if value.is_none() || value.is_undefined() {
+                String::new()
+            } else {
+                value.to_string()
+            };
+            Ok((name, text))
+        })
         .collect()
 }
 
@@ -252,19 +260,29 @@ pub(crate) fn register_functions(
     env.add_function("stoke_block", fn_stoke_block);
 
     let translate_impl = Arc::clone(&translator);
-    env.add_function("__", move |text: &str, values: Kwargs| -> Result<String, Error> {
-        let replacements = collect_translation_kwargs(&values)?;
-        let locale = current_render_scope_site_locale();
-        Ok(translate_impl.translate(locale.as_deref(), text, &replacements))
-    });
+    env.add_function(
+        "__",
+        move |text: &str, values: Kwargs| -> Result<String, Error> {
+            let replacements = collect_translation_kwargs(&values)?;
+            let locale = current_render_scope_site_locale();
+            Ok(translate_impl.translate(locale.as_deref(), text, &replacements))
+        },
+    );
 
     env.add_function(
         "trans_choice",
-        move |count: Value, singular: &str, plural: &str, values: Kwargs| -> Result<String, Error> {
+        move |count: Value,
+              singular: &str,
+              plural: &str,
+              values: Kwargs|
+              -> Result<String, Error> {
             if !count.is_number() {
                 return Err(Error::new(
                     ErrorKind::InvalidOperation,
-                    format!("`trans_choice` needs a number to count by, not {}", count.kind()),
+                    format!(
+                        "`trans_choice` needs a number to count by, not {}",
+                        count.kind()
+                    ),
                 ));
             }
             let replacements = collect_translation_kwargs(&values)?;
@@ -280,9 +298,12 @@ pub(crate) fn register_functions(
     );
 
     let pic_resolver = Arc::clone(&media_resolver);
-    env.add_function("picture", move |state: &State<'_, '_>, asset: Value, kwargs: Kwargs| {
-        fn_picture(state, asset, kwargs, pic_resolver.as_ref())
-    });
+    env.add_function(
+        "picture",
+        move |state: &State<'_, '_>, asset: Value, kwargs: Kwargs| {
+            fn_picture(state, asset, kwargs, pic_resolver.as_ref())
+        },
+    );
 
     env.add_function(
         "render_blocks",
@@ -772,36 +793,37 @@ fn compute_picture_intrinsic_dims(
     src_w: Option<u32>,
     src_h: Option<u32>,
 ) -> (Option<u32>, Option<u32>) {
-    let derive_from_aspect = |w_opt: Option<u32>, h_opt: Option<u32>| -> (Option<u32>, Option<u32>) {
-        match (w_opt, h_opt) {
-            (Some(w), Some(h)) => (Some(w), Some(h)),
-            (Some(w), None) => {
-                if let (Some(pw), Some(ph)) = preset_dims.unwrap_or((None, None))
-                    && pw > 0
-                    && ph > 0
-                {
-                    (Some(w), Some(scale_proportional_dim(w, ph, pw)))
-                } else if let (Some(sw), Some(sh)) = (src_w, src_h) {
-                    (Some(w), Some(scale_proportional_dim(w, sh, sw)))
-                } else {
-                    (Some(w), None)
+    let derive_from_aspect =
+        |w_opt: Option<u32>, h_opt: Option<u32>| -> (Option<u32>, Option<u32>) {
+            match (w_opt, h_opt) {
+                (Some(w), Some(h)) => (Some(w), Some(h)),
+                (Some(w), None) => {
+                    if let (Some(pw), Some(ph)) = preset_dims.unwrap_or((None, None))
+                        && pw > 0
+                        && ph > 0
+                    {
+                        (Some(w), Some(scale_proportional_dim(w, ph, pw)))
+                    } else if let (Some(sw), Some(sh)) = (src_w, src_h) {
+                        (Some(w), Some(scale_proportional_dim(w, sh, sw)))
+                    } else {
+                        (Some(w), None)
+                    }
                 }
-            }
-            (None, Some(h)) => {
-                if let (Some(pw), Some(ph)) = preset_dims.unwrap_or((None, None))
-                    && pw > 0
-                    && ph > 0
-                {
-                    (Some(scale_proportional_dim(h, pw, ph)), Some(h))
-                } else if let (Some(sw), Some(sh)) = (src_w, src_h) {
-                    (Some(scale_proportional_dim(h, sw, sh)), Some(h))
-                } else {
-                    (None, Some(h))
+                (None, Some(h)) => {
+                    if let (Some(pw), Some(ph)) = preset_dims.unwrap_or((None, None))
+                        && pw > 0
+                        && ph > 0
+                    {
+                        (Some(scale_proportional_dim(h, pw, ph)), Some(h))
+                    } else if let (Some(sw), Some(sh)) = (src_w, src_h) {
+                        (Some(scale_proportional_dim(h, sw, sh)), Some(h))
+                    } else {
+                        (None, Some(h))
+                    }
                 }
+                (None, None) => (None, None),
             }
-            (None, None) => (None, None),
-        }
-    };
+        };
 
     if explicit_w.is_some() || explicit_h.is_some() {
         return derive_from_aspect(explicit_w, explicit_h);
@@ -1097,11 +1119,8 @@ pub(crate) fn render_blocks_impl(
             && let Some(block_id) = block_id_attr.as_deref()
             && !block_id.is_empty()
         {
-            let marker_attrs = build_block_marker_attrs(
-                block_id,
-                block_type,
-                block_field_attr.as_deref(),
-            )?;
+            let marker_attrs =
+                build_block_marker_attrs(block_id, block_type, block_field_attr.as_deref())?;
             let instrumented = inject_block_markers_into_html(&rendered, block_id, &marker_attrs);
             html.push_str(&instrumented);
         } else {
@@ -1142,7 +1161,9 @@ fn fn_stoke_field(
     }
 
     let label_val = match (positional_label, kw_label) {
-        (Some(pos), Some(kw)) if !pos.is_undefined() && !pos.is_none() && !kw.is_undefined() && !kw.is_none() => {
+        (Some(pos), Some(kw))
+            if !pos.is_undefined() && !pos.is_none() && !kw.is_undefined() && !kw.is_none() =>
+        {
             return Err(Error::new(
                 ErrorKind::InvalidOperation,
                 "stoke_field() received 'label' both positionally and as a keyword argument",
@@ -1235,7 +1256,9 @@ fn fn_stoke_block(
     };
 
     let explicit_field_val = match (positional_field, kw_field) {
-        (Some(pos), Some(kw)) if !pos.is_undefined() && !pos.is_none() && !kw.is_undefined() && !kw.is_none() => {
+        (Some(pos), Some(kw))
+            if !pos.is_undefined() && !pos.is_none() && !kw.is_undefined() && !kw.is_none() =>
+        {
             return Err(Error::new(
                 ErrorKind::InvalidOperation,
                 "stoke_block() received 'field' both positionally and as a keyword argument",
@@ -1303,9 +1326,7 @@ fn build_block_marker_attrs(
         if !is_valid_stoke_field_path(raw_field) {
             return Err(Error::new(
                 ErrorKind::InvalidOperation,
-                format!(
-                    "unsafe stoke_block() field path {raw_field:?}: expected valid field path"
-                ),
+                format!("unsafe stoke_block() field path {raw_field:?}: expected valid field path"),
             ));
         }
         out.push_str(" data-stoke-block-field=\"");
@@ -1331,9 +1352,7 @@ fn inject_block_markers_into_html(rendered: &str, block_id: &str, marker_attrs: 
         }
         let mut out = String::with_capacity(rendered.len() + marker_attrs.len() + 2);
         out.push_str(&rendered[..root.insert_pos]);
-        if root.insert_pos > 0
-            && !rendered.as_bytes()[root.insert_pos - 1].is_ascii_whitespace()
-        {
+        if root.insert_pos > 0 && !rendered.as_bytes()[root.insert_pos - 1].is_ascii_whitespace() {
             out.push(' ');
         }
         out.push_str(marker_attrs);
@@ -1783,9 +1802,12 @@ fn try_apply_operator_map<'a>(
         .collect();
 
     if keys.is_empty()
-        || !keys
-            .iter()
-            .all(|k| matches!(k.as_str(), "eq" | "neq" | "contains" | "in" | "gt" | "gte" | "lt" | "lte"))
+        || !keys.iter().all(|k| {
+            matches!(
+                k.as_str(),
+                "eq" | "neq" | "contains" | "in" | "gt" | "gte" | "lt" | "lte"
+            )
+        })
     {
         return Ok(None);
     }
@@ -1887,7 +1909,13 @@ fn count_visible_entries_by_term(
         let mut matched_slugs: HashSet<String> = HashSet::new();
         for field_handle in handles {
             let val = scope.graph.resolve_entry_field(&entry, &field_handle);
-            collect_term_matches(&val, &scope.graph, taxonomy, &token_to_slug, &mut matched_slugs);
+            collect_term_matches(
+                &val,
+                &scope.graph,
+                taxonomy,
+                &token_to_slug,
+                &mut matched_slugs,
+            );
         }
         for slug in matched_slugs {
             *counts.entry(slug).or_insert(0) += 1;
@@ -2219,36 +2247,34 @@ mod tests {
                 title: Some("Main".to_owned()),
                 site: "en".to_owned(),
                 max_depth: None,
-                tree: vec![
-                    NavNode {
-                        id: Some("n1".to_owned()),
-                        title: "Articles".to_owned(),
-                        url: Some("/articles".to_owned()),
-                        entry_id: None,
-                        target: None,
-                        data: IndexMap::new(),
-                        children: vec![
-                            NavNode {
-                                id: Some("n1a".to_owned()),
-                                title: "Alpha".to_owned(),
-                                url: None,
-                                entry_id: Some("e1".to_owned()),
-                                target: None,
-                                data: IndexMap::new(),
-                                children: Vec::new(),
-                            },
-                            NavNode {
-                                id: Some("n1b".to_owned()),
-                                title: "Hidden Draft".to_owned(),
-                                url: None,
-                                entry_id: Some("e3".to_owned()),
-                                target: None,
-                                data: IndexMap::new(),
-                                children: Vec::new(),
-                            },
-                        ],
-                    },
-                ],
+                tree: vec![NavNode {
+                    id: Some("n1".to_owned()),
+                    title: "Articles".to_owned(),
+                    url: Some("/articles".to_owned()),
+                    entry_id: None,
+                    target: None,
+                    data: IndexMap::new(),
+                    children: vec![
+                        NavNode {
+                            id: Some("n1a".to_owned()),
+                            title: "Alpha".to_owned(),
+                            url: None,
+                            entry_id: Some("e1".to_owned()),
+                            target: None,
+                            data: IndexMap::new(),
+                            children: Vec::new(),
+                        },
+                        NavNode {
+                            id: Some("n1b".to_owned()),
+                            title: "Hidden Draft".to_owned(),
+                            url: None,
+                            entry_id: Some("e3".to_owned()),
+                            target: None,
+                            data: IndexMap::new(),
+                            children: Vec::new(),
+                        },
+                    ],
+                }],
                 source_path: PathBuf::from("content/trees/navigation/main.yaml"),
                 content_hash: "nav_en".to_owned(),
             }),
@@ -2292,10 +2318,13 @@ GLOB:{{ g.tagline }}/{{ g.copyright }}
         let engine = TemplateEngine::new(&tpl_dir).unwrap();
         let now = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
 
-        let scope = RenderScope::new(Arc::clone(&graph), "en", "/articles/alpha")
-            .with_now(now);
+        let scope = RenderScope::new(Arc::clone(&graph), "en", "/articles/alpha").with_now(now);
         let out = engine
-            .render_with_graph("page.html", Value::from(BTreeMap::<String, Value>::new()), scope)
+            .render_with_graph(
+                "page.html",
+                Value::from(BTreeMap::<String, Value>::new()),
+                scope,
+            )
             .unwrap();
 
         assert!(out.contains("ALL:beta,alpha,|"), "got: {out}");
@@ -2305,15 +2334,24 @@ GLOB:{{ g.tagline }}/{{ g.copyright }}
         assert!(out.contains("BYID:Alpha Post/True|"), "got: {out}");
         assert!(out.contains("NAV:Articles:True:1:True|"), "got: {out}");
         assert!(out.contains("TAX:cms=1,rust=2,|"), "got: {out}");
-        assert!(out.contains("GLOB:English Tagline/2026 Stoke"), "got: {out}");
+        assert!(
+            out.contains("GLOB:English Tagline/2026 Stoke"),
+            "got: {out}"
+        );
 
         // Verify French fallback merges globals and inherits nav.
-        let fr_scope = RenderScope::new(Arc::clone(&graph), "fr", "/articles/alpha")
-            .with_now(now);
+        let fr_scope = RenderScope::new(Arc::clone(&graph), "fr", "/articles/alpha").with_now(now);
         let fr_out = engine
-            .render_with_graph("page.html", Value::from(BTreeMap::<String, Value>::new()), fr_scope)
+            .render_with_graph(
+                "page.html",
+                Value::from(BTreeMap::<String, Value>::new()),
+                fr_scope,
+            )
             .unwrap();
-        assert!(fr_out.contains("GLOB:Slogan Français/2026 Stoke"), "got: {fr_out}");
+        assert!(
+            fr_out.contains("GLOB:Slogan Français/2026 Stoke"),
+            "got: {fr_out}"
+        );
 
         // Verify include_drafts exposes draft & future entries.
         let draft_scope = RenderScope::new(Arc::clone(&graph), "en", "/articles/alpha")
@@ -2326,7 +2364,10 @@ GLOB:{{ g.tagline }}/{{ g.copyright }}
                 draft_scope,
             )
             .unwrap();
-        assert!(draft_out.contains("ALL:future-post,beta,secret-draft,alpha,|"), "got: {draft_out}");
+        assert!(
+            draft_out.contains("ALL:future-post,beta,secret-draft,alpha,|"),
+            "got: {draft_out}"
+        );
     }
 
     #[test]
@@ -2351,7 +2392,10 @@ GLOB:{{ g.tagline }}/{{ g.copyright }}
         assert!(html.contains("800w"), "got: {html}");
         assert!(html.contains("width=\"1920\""), "got: {html}");
         assert!(html.contains("height=\"1080\""), "got: {html}");
-        assert!(html.contains("src=\"/img/hero/heroes/meta.jpg\""), "got: {html}");
+        assert!(
+            html.contains("src=\"/img/hero/heroes/meta.jpg\""),
+            "got: {html}"
+        );
         assert!(
             html.contains("alt=\"Meta &quot;quoted&quot; &lt;alt&gt;\""),
             "got: {html}"
@@ -2458,7 +2502,10 @@ GLOB:{{ g.tagline }}/{{ g.copyright }}
             }]);
         }
         let rec_err = engine.render_template("page.html", context! { blocks => nested });
-        assert!(rec_err.is_err(), "expected deep render_blocks recursion to fail");
+        assert!(
+            rec_err.is_err(),
+            "expected deep render_blocks recursion to fail"
+        );
         assert!(
             rec_err
                 .unwrap_err()
@@ -2503,14 +2550,12 @@ GLOB:{{ g.tagline }}/{{ g.copyright }}
 
         // Single-axis w=400 on 1600x900 derives proportional height 225 (not 900).
         assert!(
-            out.contains(r#"SINGLE=<picture>"#)
-                && out.contains(r#"width="400" height="225""#),
+            out.contains(r#"SINGLE=<picture>"#) && out.contains(r#"width="400" height="225""#),
             "expected 400x225 single-axis dims: {out}"
         );
         // Named preset `thumb` (320x320) wins over source 1600x900 dims.
         assert!(
-            out.contains(r#"PRESET=<picture>"#)
-                && out.contains(r#"width="320" height="320""#),
+            out.contains(r#"PRESET=<picture>"#) && out.contains(r#"width="320" height="320""#),
             "expected preset 320x320 dims: {out}"
         );
         // `widths=[400, 800]` on `card` (800x600 -> 4:3) scales height proportionally per candidate (`h=300`, `h=600`).
@@ -2530,8 +2575,8 @@ GLOB:{{ g.tagline }}/{{ g.copyright }}
 
     #[tokio::test]
     async fn visual_edit_markers_emit_strictly_when_enabled_and_zero_bytes_on_public_renders() {
-        use stoke_core::schema::{AesopNode, ReplicatorBlock};
         use crate::lazy_entry::LazyEntry;
+        use stoke_core::schema::{AesopNode, ReplicatorBlock};
 
         let dir = TempDir::new().unwrap();
         let tpl_dir = dir.path().join("templates");
@@ -2618,14 +2663,17 @@ GLOB:{{ g.tagline }}/{{ g.copyright }}
             }]),
         );
         let entry_arc = Arc::new(entry);
-        graph_mut.entries_by_id.insert("e1".to_owned(), Arc::clone(&entry_arc));
+        graph_mut
+            .entries_by_id
+            .insert("e1".to_owned(), Arc::clone(&entry_arc));
         let graph = Arc::new(graph_mut);
 
         let engine = TemplateEngine::new(&tpl_dir).unwrap();
         let now = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
 
         let make_ctx = || {
-            let lazy = Value::from_object(LazyEntry::new(Arc::clone(&graph), Arc::clone(&entry_arc)));
+            let lazy =
+                Value::from_object(LazyEntry::new(Arc::clone(&graph), Arc::clone(&entry_arc)));
             let nested = Value::from(vec![context! {
                 id => "blk_outer",
                 block_type => "container",
@@ -2648,13 +2696,22 @@ GLOB:{{ g.tagline }}/{{ g.copyright }}
             let html = engine
                 .render_with_graph("article.html", make_ctx(), public_scope)
                 .unwrap();
-            assert!(!html.contains("data-stoke-"), "public/non-visual render leaked marker: {html}");
-            assert!(!html.contains("_stoke_field"), "public JSON leaked internal _stoke_field: {html}");
+            assert!(
+                !html.contains("data-stoke-"),
+                "public/non-visual render leaked marker: {html}"
+            );
+            assert!(
+                !html.contains("_stoke_field"),
+                "public JSON leaked internal _stoke_field: {html}"
+            );
         }
 
         // 2. Render without any RenderScope -> ZERO data-stoke-* bytes!
         let bare_html = engine.render_template("article.html", make_ctx()).unwrap();
-        assert!(!bare_html.contains("data-stoke-"), "bare render leaked marker: {bare_html}");
+        assert!(
+            !bare_html.contains("data-stoke-"),
+            "bare render leaked marker: {bare_html}"
+        );
 
         // 3. CP Live Preview RenderScope with `visual_edit_markers = true` -> emits exact safe markers!
         let preview_scope = RenderScope::new(Arc::clone(&graph), "en", "/articles/alpha")
@@ -2665,13 +2722,18 @@ GLOB:{{ g.tagline }}/{{ g.copyright }}
             .render_with_graph("article.html", make_ctx(), preview_scope)
             .unwrap();
 
-        assert!(preview_html.contains(r#"<h1 data-stoke-field="title">Alpha Post</h1>"#), "{preview_html}");
+        assert!(
+            preview_html.contains(r#"<h1 data-stoke-field="title">Alpha Post</h1>"#),
+            "{preview_html}"
+        );
         assert!(
             preview_html.contains(r#"<span data-stoke-field="author" data-stoke-label="By &quot;Hugo&quot; &lt;script&gt;">Hugo</span>"#),
             "{preview_html}"
         );
         assert!(
-            preview_html.contains(r#"<p data-stoke-field="seo.meta_title" data-stoke-label="SEO Title">Meta</p>"#),
+            preview_html.contains(
+                r#"<p data-stoke-field="seo.meta_title" data-stoke-label="SEO Title">Meta</p>"#
+            ),
             "{preview_html}"
         );
         // Single-root callout partial: injected onto <aside> directly with zero wrapper <div>!
@@ -2748,14 +2810,21 @@ GLOB:{{ g.tagline }}/{{ g.copyright }}
         let blocks_dir = tpl_dir.join("blocks");
         fs::create_dir_all(&blocks_dir).unwrap();
         fs::write(blocks_dir.join("hero.html"), "<section>Hi</section>").unwrap();
-        fs::write(tpl_dir.join("field.html"), "<h1 {{ stoke_field(p, label=l) }}>X</h1>").unwrap();
-        fs::write(tpl_dir.join("block.html"), "<div {{ stoke_block(b, field=f) }}>X</div>").unwrap();
+        fs::write(
+            tpl_dir.join("field.html"),
+            "<h1 {{ stoke_field(p, label=l) }}>X</h1>",
+        )
+        .unwrap();
+        fs::write(
+            tpl_dir.join("block.html"),
+            "<div {{ stoke_block(b, field=f) }}>X</div>",
+        )
+        .unwrap();
         fs::write(tpl_dir.join("render.html"), "{{ render_blocks(blocks) }}").unwrap();
 
         let graph = build_fixture_graph(dir.path()).await;
         let engine = TemplateEngine::new(&tpl_dir).unwrap();
-        let scope = RenderScope::new(Arc::clone(&graph), "en", "/")
-            .with_visual_edit_markers(true);
+        let scope = RenderScope::new(Arc::clone(&graph), "en", "/").with_visual_edit_markers(true);
 
         let long_path = "a".repeat(129);
         let bad_paths = [
@@ -2778,7 +2847,10 @@ GLOB:{{ g.tagline }}/{{ g.copyright }}
                 context! { p => bad, l => Value::from(()) },
                 scope.clone(),
             );
-            assert!(err.is_err(), "expected stoke_field path {bad:?} to be rejected");
+            assert!(
+                err.is_err(),
+                "expected stoke_field path {bad:?} to be rejected"
+            );
         }
 
         // Control chars in label rejected.
@@ -2787,7 +2859,10 @@ GLOB:{{ g.tagline }}/{{ g.copyright }}
             context! { p => "title", l => "Line1\nLine2" },
             scope.clone(),
         );
-        assert!(ctrl_err.is_err(), "expected control character in label to be rejected");
+        assert!(
+            ctrl_err.is_err(),
+            "expected control character in label to be rejected"
+        );
 
         // Malicious block IDs rejected in both `stoke_block` and `render_blocks`.
         for bad_id in ["", "blk\" onclick=\"x", "<svg>", "blk id", "blk\0", "../x"] {
@@ -2796,7 +2871,10 @@ GLOB:{{ g.tagline }}/{{ g.copyright }}
                 context! { b => context! { id => bad_id, type => "hero" }, f => Value::from(()) },
                 scope.clone(),
             );
-            assert!(err_direct.is_err(), "expected stoke_block id {bad_id:?} to be rejected");
+            assert!(
+                err_direct.is_err(),
+                "expected stoke_block id {bad_id:?} to be rejected"
+            );
 
             if !bad_id.is_empty() {
                 let err_auto = engine.render_with_graph(
@@ -2804,7 +2882,10 @@ GLOB:{{ g.tagline }}/{{ g.copyright }}
                     context! { blocks => vec![context! { id => bad_id, type => "hero" }] },
                     scope.clone(),
                 );
-                assert!(err_auto.is_err(), "expected render_blocks id {bad_id:?} to be rejected");
+                assert!(
+                    err_auto.is_err(),
+                    "expected render_blocks id {bad_id:?} to be rejected"
+                );
             }
         }
 
@@ -2864,11 +2945,16 @@ GLOB:{{ g.tagline }}/{{ g.copyright }}
         );
         assert!(rendered.contains(":missing at 10:30"), "got: {rendered}");
         assert!(rendered.contains("<p>1 article</p>"), "got: {rendered}");
-        assert!(rendered.contains("<p>1,204 articles</p>"), "got: {rendered}");
+        assert!(
+            rendered.contains("<p>1,204 articles</p>"),
+            "got: {rendered}"
+        );
         assert!(rendered.contains("wrote 0 posts</p>"), "got: {rendered}");
 
         // Non-numeric count fails cleanly.
-        let err = engine.render_template("bad_choice.html", context! {}).unwrap_err();
+        let err = engine
+            .render_template("bad_choice.html", context! {})
+            .unwrap_err();
         assert!(
             err.to_string().contains("needs a number"),
             "expected numeric count error, got: {err}"
@@ -2899,17 +2985,18 @@ GLOB:{{ g.tagline }}/{{ g.copyright }}
                 plural: &str,
                 args: &[(&str, String)],
             ) -> String {
-                let localized = if matches!(locale, Some("fr") | None) && plural == ":count articles" {
-                    if count == "0" || count == "1" {
-                        ":count article"
+                let localized =
+                    if matches!(locale, Some("fr") | None) && plural == ":count articles" {
+                        if count == "0" || count == "1" {
+                            ":count article"
+                        } else {
+                            ":count articles (FR)"
+                        }
+                    } else if count == "1" {
+                        singular
                     } else {
-                        ":count articles (FR)"
-                    }
-                } else if count == "1" {
-                    singular
-                } else {
-                    plural
-                };
+                        plural
+                    };
                 let mut all = args.to_vec();
                 all.push(("count", count.to_owned()));
                 super::replace_translation_placeholders(localized, &all)
@@ -2928,5 +3015,16 @@ GLOB:{{ g.tagline }}/{{ g.copyright }}
         .unwrap();
         let fr_out = fr_engine.render_template("fr.html", context! {}).unwrap();
         assert_eq!(fr_out, "Lire la suite, Ada | 0 article | 3 articles (FR)");
+
+        // 3. `None` / undefined placeholders render empty string (matching `laravel-rust v0.7.0` #1586).
+        fs::write(
+            tpl_dir.join("none_placeholder.html"),
+            r#"{{ __("Hello :name!", name=missing_var) }}|{{ __("By :author.", author=none) }}"#,
+        )
+        .unwrap();
+        let none_out = engine
+            .render_template("none_placeholder.html", context! {})
+            .unwrap();
+        assert_eq!(none_out, "Hello !|By .");
     }
 }
