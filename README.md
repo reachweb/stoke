@@ -6,7 +6,7 @@
 
 **Content as code. Editing as craft.** · [stoke.rs](https://stoke.rs)
 
-The flat-file CMS that agents and editors both understand. Ships as a single Rust binary built on [`laravel-rust`](https://github.com/laravel/rust-framework) (`v0.5.0`, public beta).
+The flat-file CMS that agents and editors both understand. Ships as a single Rust binary built on [`laravel-rust`](https://github.com/laravel/rust-framework) (`v0.7.0`, public beta).
 
 ## Why Stoke
 
@@ -25,7 +25,7 @@ Developers, editors, and coding agents share one content system backed by plain 
 GitHub Releases ships prebuilt `stoke` binaries (with the Control Panel embedded) for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin`, along with multi-arch GHCR container images (`ghcr.io/reachweb/stoke`).
 
 ```bash
-VERSION="v0.3.0"
+VERSION="v0.4.0"
 TARGET="aarch64-apple-darwin" # or x86_64-unknown-linux-gnu / aarch64-unknown-linux-gnu
 
 # 1. Download, verify SHA-256 checksum, and install the binary
@@ -120,7 +120,7 @@ Measured on an Apple M4 Pro (12 cores, 24 GiB RAM, `rustc 1.100.1`, release buil
 | [`docs/DESIGN_SYSTEM.md`](docs/DESIGN_SYSTEM.md) | Control Panel Ink & Coral CSS tokens, white-label accent overrides, status colors, `shadcn/ui` primitives, shortcuts, and custom fieldtypes |
 | [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) | Single-binary VPS (`systemd` + Caddy/Nginx + Reverb + SQLite WAL backups), Docker & Compose, Laravel Cloud, and static export |
 | [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) | Reproducible Criterion benchmarks (`benches/content_engine.rs`) and live HTTP load script (`scripts/bench_http.sh`) |
-| [`docs/LARAVEL_RUST_COMPAT.md`](docs/LARAVEL_RUST_COMPAT.md) | Verified `laravel-rust v0.5.0` contracts and `src/compat/` adapters |
+| [`docs/LARAVEL_RUST_COMPAT.md`](docs/LARAVEL_RUST_COMPAT.md) | Verified `laravel-rust v0.7.0` contracts and `src/compat/` adapters |
 | [`CHANGELOG.md`](CHANGELOG.md) | Release notes and unreleased changes |
 
 ## Development & verification

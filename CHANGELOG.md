@@ -8,16 +8,36 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+---
+
+## [0.4.0] — 2026-12-27
+
+Feature and framework release introducing one-command binary & site upgrades (`stoke upgrade`), upgrading Stoke CMS to `laravel-rust v0.7.0` with adopted `v0.6.0`/`v0.7.0` primitives (S3 encryption & storage classes, batched `Disk::delete_many`, `Ai::supports`, `Stream::on_error`, `STOKE_TRUSTED_FORWARDED_HEADERS`, and CDN `ASSET_URL`), adding public media library delivery and opt-out Git media tracking (`git.track_media`), refreshing the Control Panel AI icon, and hardening routing, Git, and editor edge cases.
+
 ### Added
 
 - **One-Command Binary & Site Upgrade (`stoke upgrade`):**
   - Added `stoke upgrade` (`alias: stoke:upgrade`) to upgrade both the `stoke` binary and a site workspace in one flow: checks GitHub Releases (`reachweb/stoke`) via semver, verifies the release tarball's SHA-256 digest against `SHA256SUMS.txt` in constant time, extracts strictly `stoke-{tag}-{target}/stoke` via a pure-Rust ustar/PAX `.tar.gz` reader, runs a pre-swap `<staged> --version` smoke test, atomically replaces the executable, and re-execs with `--site-only` to finish the site upgrade on the new binary.
   - Added full site upgrade orchestration: pure-Rust `gix` Git dirty working-tree warnings (`GitService::working_tree_status`), consistent owner-only (`0600`) pre-migration SQLite `VACUUM INTO` backups in `storage/backups/` (`--no-backup` to skip), pending operational migration detection & execution (for both cwd and isolated `--path <DIR>` workspaces), automatic `.agents/skills/stoke-*/SKILL.md` synchronization, editable starter companion file drift detection (`AGENTS.md`, `CLAUDE.md`, `.mcp.json`, `herd.yml`, `.env.example`, refreshable with `--sync-scaffold` without ever touching `.env`, `config/stoke.yaml`, content, schemas, or templates), read-only compatibility/override advisories (stale `public/vendor/stoke-cp/` and `resources/views/app.html` overrides, `.env` hygiene, worker queue flags, missing Vite build), FTS5 / `--semantic` search reindexing, and final `stoke validate` verification.
   - Added `--site-only`, `--binary-only`, `--version <vX.Y.Z>`, `--prerelease`, `--dry-run`, `--check`, `--sync-scaffold`, `--no-backup`, `--skip-migrations`, `--skip-reindex`, `--semantic`, `--skip-validate`, `--strict`, `--skip-links`, `--json`, and `--path <DIR>` flags with workspace-scoped isolation locking.
+- **S3 Encryption, Storage Class & Batched Deletes (`laravel-rust v0.6.0`):**
+  - Added optional `server_side_encryption`, `kms_key_id`, `bucket_key_enabled`, and `storage_class` fields on S3 `storage.disks.*` entries in `config/stoke.yaml` with fail-closed validation (requiring a KMS `server_side_encryption` mode whenever `kms_key_id` or `bucket_key_enabled: true` is configured, and rejecting control characters or empty/malformed values), and offloaded ambient `AWS_*` env parsing to `S3Disk::from_env(env)`.
+  - Added `delete_many` to `StokeDisk` / `MediaDisk` delegating `LaravelStorageDisk::delete_many` to `Disk::delete_many` so `MediaService::delete` removes each asset and its `.meta/*.yaml` sidecar in one S3 `DeleteObjects` batch.
+- **Trusted Forwarded Header Allowlist (`STOKE_TRUSTED_FORWARDED_HEADERS`):**
+  - Added fail-closed `STOKE_TRUSTED_FORWARDED_HEADERS` environment support wired into both Laravel's `middleware.trust_forwarded_headers(...)` (`v0.6.0`) and `ReverbHardeningMiddleware`, allowing deployments behind proxies that forward client `X-Forwarded-Host` verbatim to restrict trusted forwarded headers (such as `X-Forwarded-For,X-Forwarded-Proto`) while keeping HTTP and Reverb IP handling aligned.
+- **CDN `ASSET_URL` Support (`laravel-rust v0.7.0`):**
+  - Wired validated `ASSET_URL` (`config.app.asset_url`) through `AppStateOptions` into public `{{ vite(...) }}` manifest tags across `stoke serve`, `stoke build --static`, `stoke validate --path`, and `stoke mcp`, ignoring `ASSET_URL` in local HMR mode and sanitizing invalid URLs fail-closed with a warning.
 - **Git Media Tracking Toggle (`git.track_media`):** Added `git.track_media` in `config/stoke.yaml` (and `STOKE_GIT_TRACK_MEDIA` environment override, defaulting to `true`) to control whether the configured local media folder and its `.meta/*.yaml` sidecars are included in Control Panel Git status, diffs, commits, and auto-commits.
 
 ### Changed
 
+- **Framework Upgrade (`laravel-rust v0.5.0` → `v0.7.0`, `laravel-vite-rust v0.1.1` → `v0.1.2`):**
+  - Migrated `SkillsSyncCommand` from the deprecated `isolation_lock_expires_at` method to `#[laravel::console::command(isolated, isolated_for = 5.minutes(), isolated_exit_code = 1)]`.
+  - Delegated AI driver modality checks in `ai_provider_supports_capability` to `Ai::supports(name, Modality)` (`v0.6.0`) and removed the superseded `provider_supports_capability` helper.
+  - Wired `Stream::on_error` (`v0.6.0`) into AI Studio SSE streaming (`src/http/handlers/cp/ai_studio.rs`) for redacted error logging and immediate inline conversation lock release / empty Turn-1 cleanup before error frames reach the client.
+  - Aligned public `__(...)` and `trans_choice(...)` `None` placeholders to render `""` instead of `"none"` (`v0.7.0`), aligned `LaravelTemplateTranslator`'s out-of-context locale fallback so Traditional Chinese (`zh_TW`, `zh_HK`, `zh_MO`, `zh_Hant_*`) resolves `lang/zh_Hant.json` and never falls back to Simplified Chinese `lang/zh.json` (`v0.6.0`), and clamped `max_connections = 1` on private in-memory SQLite pools (`DATABASE_URL=sqlite::memory:`, `DB_DATABASE=sqlite::memory:`, and `mode=memory` URIs without `cache=shared`).
+  - **Deployment notes:** If `ASSET_URL` is set in your environment, built Vite assets now load from that CDN URL (upload `public/build` as `/build` or unset `ASSET_URL` before deploying). Traditional Chinese sites using `zh_TW` / `zh_HK` should provide `lang/zh_Hant.json`. `stoke workflow:recover` now waits until a run is 15 minutes overdue before re-queuing.
+- **Control Panel AI Marker Icon:** Replaced the generic sparkles icon across the Control Panel (Studio Rail, AI Studio slideout, Entry Editor, Assets, and AI Inbox) with Stoke's custom feather-of-lines AI icon (`AiIcon`).
 - **Automatic Media Commits on Existing `git.auto_commit` Sites:** Existing sites with `git.enabled: true` and `git.auto_commit: true` using a local media disk will now automatically commit uploaded, replaced, metadata-updated, moved/renamed, and deleted media files together with their `.meta/*.yaml` sidecars. Set `git.track_media: false` (or `STOKE_GIT_TRACK_MEDIA=false`) if you prefer to keep media assets out of Git. Non-local storage disks (such as S3) and unsafe or out-of-repo media roots are unaffected.
 
 ### Fixed

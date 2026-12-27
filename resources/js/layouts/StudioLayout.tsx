@@ -218,7 +218,7 @@ export function StudioLayout({
         name: 'Stoke',
         accentHex: '',
         cpPrefix: '/cp',
-        version: '0.3.0',
+        version: '0.4.0',
     };
     const cpPrefix = brand.cpPrefix || '/cp';
     const user = page.props.auth?.user ?? null;
@@ -392,7 +392,7 @@ export function StudioLayout({
 
     const brandInitial = brand.name.trim().charAt(0).toUpperCase() || 'S';
     const useStokeLogo = shouldUseStokeLogo(brand);
-    const version = brand.version ?? '0.3.0';
+    const version = brand.version ?? '0.4.0';
     const currentTitle = breadcrumbs[breadcrumbs.length - 1]?.label ?? 'Home';
 
     const handleSwitchSite = (site: SharedSite): void => {
