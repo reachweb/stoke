@@ -17,9 +17,9 @@ import {
     Languages,
     Loader2,
     Plus,
-    Sparkles,
     X,
 } from 'lucide-react';
+import { AiIcon } from '@/components/icons/AiIcon';
 import { FieldTypeIcon } from '@/components/fields/FieldTypeIcon';
 import {
     formatFieldTypeLabel,
@@ -314,7 +314,7 @@ export function LocalizationPanel({
                             {draftingMissingLocales ? (
                                 <Loader2 className="h-3.5 w-3.5 animate-spin text-ai" aria-hidden="true" />
                             ) : (
-                                <Sparkles className="h-3.5 w-3.5 text-ai" strokeWidth={1.75} aria-hidden="true" />
+                                <AiIcon className="h-3.5 w-3.5 text-ai" strokeWidth={1.75} aria-hidden="true" />
                             )}
                             <span>
                                 {draftingMissingLocales

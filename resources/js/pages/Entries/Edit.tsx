@@ -20,10 +20,10 @@ import {
     PanelRight,
     Search,
     SlidersHorizontal,
-    Sparkles,
     Trash2,
     X,
 } from 'lucide-react';
+import { AiIcon } from '@/components/icons/AiIcon';
 import { Controller, useForm as useRhfForm, useWatch, type Path } from 'react-hook-form';
 import { toast } from 'sonner';
 import {
@@ -2895,7 +2895,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                                             aria-hidden="true"
                                         />
                                     ) : (
-                                        <Sparkles
+                                        <AiIcon
                                             className="h-3 w-3 text-ai"
                                             strokeWidth={1.75}
                                             aria-hidden="true"
@@ -3245,7 +3245,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                                                     aria-hidden="true"
                                                 />
                                             ) : (
-                                                <Sparkles
+                                                <AiIcon
                                                     className="h-3.5 w-3.5 text-ai"
                                                     strokeWidth={1.75}
                                                     aria-hidden="true"
@@ -3354,7 +3354,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                                 onClick={toggleAiStudio}
                                 className="h-8 w-8 px-0"
                             >
-                                <Sparkles className="h-3.5 w-3.5 text-ai" strokeWidth={1.75} aria-hidden="true" />
+                                <AiIcon className="h-3.5 w-3.5 text-ai" strokeWidth={1.75} aria-hidden="true" />
                             </Button>
                         )}
                         <Button
@@ -3498,7 +3498,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                                                         : 'border-border bg-surface text-ink-secondary hover:border-border-strong hover:bg-subtle hover:text-ink',
                                                 )}
                                             >
-                                                <Sparkles
+                                                <AiIcon
                                                     className="h-3.5 w-3.5 text-ai"
                                                     strokeWidth={1.75}
                                                     aria-hidden="true"
@@ -3714,7 +3714,7 @@ function EntryEditorWorkspace(props: EntryEditorPayload) {
                     className="flex flex-wrap items-center justify-between gap-2 border-b border-ai-border bg-ai-soft/60 px-4 py-2 text-xs text-ink"
                 >
                     <div className="flex items-center gap-2">
-                        <Sparkles className="h-3.5 w-3.5 shrink-0 text-ai" aria-hidden="true" />
+                        <AiIcon className="h-3.5 w-3.5 shrink-0 text-ai" aria-hidden="true" />
                         <span>
                             AI Studio updated this entry on disk while you have unsaved edits.
                         </span>

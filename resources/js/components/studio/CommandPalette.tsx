@@ -9,8 +9,8 @@ import {
     LayoutTemplate,
     Plus,
     Search,
-    Sparkles,
 } from 'lucide-react';
+import { AiIcon } from '@/components/icons/AiIcon';
 import { StatusChip } from '@/components/studio/StatusChip';
 import {
     Command,
@@ -195,7 +195,7 @@ function ActionIcon({ icon }: { icon: string }) {
         case 'crosshair':
             return <Crosshair className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />;
         case 'sparkles':
-            return <Sparkles className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />;
+            return <AiIcon className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />;
         case 'layers':
             return <Layers className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />;
         default:

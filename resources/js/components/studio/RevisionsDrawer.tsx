@@ -6,9 +6,9 @@ import {
     FileClock,
     Globe2,
     History,
-    Sparkles,
     X,
 } from 'lucide-react';
+import { AiIcon } from '@/components/icons/AiIcon';
 import { toast } from 'sonner';
 import {
     buildEntryFieldDiffs,
@@ -605,7 +605,7 @@ export function RevisionsDrawer({
                                                         )}
                                                     >
                                                         {rev.origin === 'mcp' ? (
-                                                            <Sparkles
+                                                            <AiIcon
                                                                 className="h-2.5 w-2.5"
                                                                 strokeWidth={1.75}
                                                             />

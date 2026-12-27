@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { Head, Link, usePage } from '@inertiajs/react';
-import { Plus, Search, Sparkles, Tag, Tags, X } from 'lucide-react';
+import { Plus, Search, Tag, Tags, X } from 'lucide-react';
+import { AiIcon } from '@/components/icons/AiIcon';
 import { CreateTaxonomyDialog } from '@/components/taxonomies/CreateTaxonomyDialog';
 import { defaultTaxonomyRoute, pluralize } from '@/components/taxonomies/shared';
 import { Button } from '@/components/ui/button';
@@ -142,7 +143,7 @@ export default function TaxonomiesList({
                             </Button>
                         )}
                         <div className="mt-4 inline-flex items-center gap-1.5 font-mono text-xs text-ink-muted">
-                            <Sparkles
+                            <AiIcon
                                 className="h-3.5 w-3.5 text-ai"
                                 strokeWidth={1.75}
                                 aria-hidden="true"

@@ -12,8 +12,8 @@ import {
     Loader2,
     RefreshCw,
     Rows3,
-    Sparkles,
 } from 'lucide-react';
+import { AiIcon } from '@/components/icons/AiIcon';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
@@ -647,7 +647,7 @@ export default function GitIndexPage() {
                             <div className="flex items-center gap-2">
                                 {commit.isMcp ? (
                                     <span className="grid h-5 w-5 place-items-center rounded-full bg-ai-soft text-ai">
-                                        <Sparkles className="h-3 w-3" strokeWidth={2} />
+                                        <AiIcon className="h-3 w-3" strokeWidth={2} />
                                     </span>
                                 ) : (
                                     <span className="grid h-5 w-5 place-items-center rounded-full bg-subtle text-[10px] font-semibold text-ink-secondary">
@@ -932,7 +932,7 @@ export default function GitIndexPage() {
                                                                                     : 'Modified via MCP'
                                                                             }
                                                                         >
-                                                                            <Sparkles className="h-2.5 w-2.5" />
+                                                                            <AiIcon className="h-2.5 w-2.5" />
                                                                             <span>MCP</span>
                                                                         </span>
                                                                     )}

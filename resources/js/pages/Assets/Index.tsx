@@ -23,11 +23,11 @@ import {
     Loader2,
     RefreshCw,
     Search,
-    Sparkles,
     Trash2,
     Upload,
     X,
 } from 'lucide-react';
+import { AiIcon } from '@/components/icons/AiIcon';
 import { toast } from 'sonner';
 import { AudioTranscriptInspector } from '@/components/media/AudioTranscriptInspector';
 import { FocalPointEditor } from '@/components/media/FocalPointEditor';
@@ -891,7 +891,7 @@ function AssetsIndexContent() {
                                                 onClick={() => setAltTextDialogOpen(true)}
                                                 className="h-8 gap-1.5 text-[12.5px]"
                                             >
-                                                <Sparkles
+                                                <AiIcon
                                                     className="h-3.5 w-3.5 text-ai"
                                                     strokeWidth={1.75}
                                                     aria-hidden="true"
@@ -929,7 +929,7 @@ function AssetsIndexContent() {
                                             onClick={openGenerateImageSlideout}
                                             className="h-8 gap-1.5 text-[12.5px]"
                                         >
-                                            <Sparkles
+                                            <AiIcon
                                                 className="h-3.5 w-3.5 text-ai"
                                                 strokeWidth={1.75}
                                                 aria-hidden="true"
@@ -1592,7 +1592,7 @@ function AssetsIndexContent() {
                                                                         aria-hidden="true"
                                                                     />
                                                                 ) : (
-                                                                    <Sparkles
+                                                                    <AiIcon
                                                                         className="h-3 w-3 text-ai"
                                                                         strokeWidth={1.75}
                                                                         aria-hidden="true"

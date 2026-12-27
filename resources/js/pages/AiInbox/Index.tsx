@@ -12,13 +12,13 @@ import {
     Rows3,
     ShieldAlert,
     ShieldCheck,
-    Sparkles,
     SquarePen,
     Terminal,
     Trash2,
     X,
     XCircle,
 } from 'lucide-react';
+import { AiIcon } from '@/components/icons/AiIcon';
 import { toast } from 'sonner';
 import {
     AiApprovalCard,
@@ -985,7 +985,7 @@ export default function AiInboxPage() {
                                             >
                                                 <div className="flex flex-wrap items-center justify-between gap-2">
                                                     <div className="flex min-w-0 items-center gap-2.5">
-                                                        <Sparkles
+                                                        <AiIcon
                                                             className="h-4 w-4 shrink-0 text-ai"
                                                             strokeWidth={1.75}
                                                             aria-hidden="true"
@@ -1344,7 +1344,7 @@ export default function AiInboxPage() {
                                                 )}
                                             >
                                                 {opt.key === 'builtin_ai' && (
-                                                    <Sparkles
+                                                    <AiIcon
                                                         className="h-3.5 w-3.5 text-ai"
                                                         strokeWidth={1.75}
                                                         aria-hidden="true"
@@ -1459,7 +1459,7 @@ export default function AiInboxPage() {
                                                             <td className="px-4 py-3 align-middle whitespace-nowrap">
                                                                 {isBuiltin ? (
                                                                     <span className="inline-flex items-center gap-1.5 rounded-xs border border-ai-border bg-ai-soft px-2 py-0.5 text-[11.5px] font-medium text-ai">
-                                                                        <Sparkles
+                                                                        <AiIcon
                                                                             className="h-3 w-3"
                                                                             strokeWidth={1.75}
                                                                             aria-hidden="true"
@@ -1700,7 +1700,7 @@ export default function AiInboxPage() {
                                                             )}
                                                         >
                                                             <span className="flex min-w-0 items-center gap-2">
-                                                                <Sparkles className="h-3.5 w-3.5 shrink-0 text-ai" />
+                                                                <AiIcon className="h-3.5 w-3.5 shrink-0 text-ai" />
                                                                 <span className="truncate">
                                                                     {rev.entryTitle}
                                                                 </span>
@@ -1939,7 +1939,7 @@ export default function AiInboxPage() {
                                             <div className="flex items-center gap-2">
                                                 {selectedReview.isAiAuthored && (
                                                     <span className="inline-flex items-center gap-1.5 rounded-sm border border-ai-border bg-ai-soft px-2.5 py-1 text-[11.5px] font-medium text-ai">
-                                                        <Sparkles className="h-3.5 w-3.5" />
+                                                        <AiIcon className="h-3.5 w-3.5" />
                                                         <span>AI-authored</span>
                                                     </span>
                                                 )}
@@ -2134,7 +2134,7 @@ export default function AiInboxPage() {
                                     data-testid="ai-inbox-empty"
                                 >
                                     <span className="grid h-11 w-11 place-items-center rounded-full bg-ai-soft text-ai">
-                                        <Sparkles className="h-5 w-5" strokeWidth={1.75} />
+                                        <AiIcon className="h-5 w-5" strokeWidth={1.75} />
                                     </span>
                                     <h2 className="mt-4 text-[16px] font-semibold text-ink">
                                         Inbox is clear
@@ -2242,7 +2242,7 @@ export default function AiInboxPage() {
                                                                 {proposal.filename}
                                                             </code>
                                                             <span className="inline-flex items-center gap-1 rounded-xs border border-ai-border bg-ai-soft px-1.5 py-0.5 text-[10.5px] font-medium text-ai">
-                                                                <Sparkles
+                                                                <AiIcon
                                                                     className="h-2.5 w-2.5"
                                                                     strokeWidth={1.75}
                                                                     aria-hidden="true"
@@ -2352,7 +2352,7 @@ export default function AiInboxPage() {
                                     data-testid="seo-proposals-empty"
                                 >
                                     <span className="grid h-11 w-11 place-items-center rounded-full bg-ai-soft text-ai">
-                                        <Sparkles className="h-5 w-5" strokeWidth={1.75} />
+                                        <AiIcon className="h-5 w-5" strokeWidth={1.75} />
                                     </span>
                                     <h2 className="mt-4 text-[16px] font-semibold text-ink">
                                         No pending SEO proposals
@@ -2460,7 +2460,7 @@ export default function AiInboxPage() {
 
                                                 {/* Violet-bordered info callout */}
                                                 <div className="flex items-start gap-2.5 rounded-lg border border-ai-border bg-ai-soft px-4 py-3 text-[12.5px] text-ink-secondary">
-                                                    <Sparkles
+                                                    <AiIcon
                                                         className="mt-0.5 h-4 w-4 shrink-0 text-ai"
                                                         strokeWidth={1.75}
                                                         aria-hidden="true"

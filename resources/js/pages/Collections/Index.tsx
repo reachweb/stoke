@@ -7,9 +7,9 @@ import {
     ListTree,
     Plus,
     Search,
-    Sparkles,
     X,
 } from 'lucide-react';
+import { AiIcon } from '@/components/icons/AiIcon';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import {
@@ -429,7 +429,7 @@ export default function CollectionsIndex({
                             </Button>
                         )}
                         <div className="mt-4 inline-flex items-center gap-1.5 font-mono text-xs text-ink-muted">
-                            <Sparkles
+                            <AiIcon
                                 className="h-3.5 w-3.5 text-ai"
                                 strokeWidth={1.75}
                                 aria-hidden="true"

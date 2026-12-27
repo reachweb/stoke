@@ -1,6 +1,6 @@
 # Stoke Brand Guidelines v1.3
 
-> Last updated: 2026-12-19
+> Last updated: 2026-12-27
 > Status: Draft
 > Scope: the Stoke product brand (README, docs, CLI, Control Panel chrome, launch material).
 > Source of truth for color and type values: `resources/css/app.css`. This file explains them.
@@ -361,6 +361,15 @@ Stoke's own material uses almost no photography. When it does (docs examples, th
 - Lucide, 1.5px stroke, outline only, 16px in UI (20px in empty states).
 - One icon per empty state. No custom illustrated icons in the CP, with one exception: full-page "not found" and first-run empty screens may show the [firedog](#the-firedog) in place of the icon. Empty lists and panels inside a page keep the Lucide icon.
 
+#### AI icon
+
+AI and agent activity is marked with a quill whose barbs are two lines of text (`AiIcon`, `resources/js/components/icons/AiIcon.tsx`), not Lucide's sparkles. It says "writing" and nods to the robin without a star, a robot or a face.
+
+- It is drawn on the Lucide 24px grid and takes the same props, so use it like any Lucide icon.
+- Violet (`text-ai`) when it carries color, and always with a text label ("AI / MCP Inbox", "MCP Draft", "Generate alt text").
+- Keep exactly two lines in the vane: a third blurs at 14px.
+- `sparkles` stays available as a fieldset and block icon name for site authors; it no longer means AI in the CP.
+
 ---
 
 ## 6. Design Components
@@ -448,6 +457,7 @@ Square composition on near-black (#0D0D0F): a single coral (#FF6F62) sphere cent
 
 | Version | Date | Changes |
 |---------|------|---------|
+| 1.4 | 2026-12-27 | Replaced the sparkles AI marker with the feather-of-lines `AiIcon` |
 | 1.3 | 2026-12-19 | Coral now marks selected, active and on states in the Control Panel; Danger moved from red to crimson; focus is always Ink or Bone |
 | 1.2 | 2026-12-19 | Replaced the Ember and Warm Stone palette with Ink and Coral. Ember was too close to Claude, Laravel, TinaCMS and Craft, and to our own Draft and Danger colors |
 | 1.1 | 2026-12-19 | Replaced the interim "S" monogram with the robin logo; added files, construction, sizes, colors and the firedog mascot |

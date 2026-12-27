@@ -17,10 +17,10 @@ import {
     RectangleHorizontal,
     RectangleVertical,
     RefreshCw,
-    Sparkles,
     Square,
     X,
 } from 'lucide-react';
+import { AiIcon } from '@/components/icons/AiIcon';
 import { toast } from 'sonner';
 import { MediaPickerModal } from '@/components/media/MediaPickerModal';
 import { Button } from '@/components/ui/button';
@@ -312,7 +312,7 @@ export function GenerateImageSlideout({
             {/* Header (`frame:37uxvq40fm`) */}
             <header className="flex h-[52px] shrink-0 items-center justify-between gap-2 border-b border-border px-5">
                 <div className="flex items-center gap-2">
-                    <Sparkles className="h-4 w-4 text-ai" strokeWidth={1.75} aria-hidden="true" />
+                    <AiIcon className="h-4 w-4 text-ai" strokeWidth={1.75} aria-hidden="true" />
                     <h2 className="text-[15px] font-semibold text-ink">Generate image</h2>
                 </div>
                 <button
@@ -513,7 +513,7 @@ export function GenerateImageSlideout({
                             />
                         ) : (
                             <div className="flex h-full w-full flex-col items-center justify-center gap-1.5 px-4 text-center text-xs text-ink-muted">
-                                <Sparkles className="h-4 w-4 text-ai" strokeWidth={1.75} aria-hidden="true" />
+                                <AiIcon className="h-4 w-4 text-ai" strokeWidth={1.75} aria-hidden="true" />
                                 <span>Preview appears here after generation.</span>
                             </div>
                         )}
@@ -616,7 +616,7 @@ export function GenerateImageSlideout({
                             {generating ? (
                                 <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
                             ) : (
-                                <Sparkles className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                <AiIcon className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
                             )}
                             <span>{generating ? 'Generating…' : 'Generate image'}</span>
                         </Button>

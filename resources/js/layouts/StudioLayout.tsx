@@ -19,11 +19,11 @@ import {
     PanelLeftOpen,
     Search,
     Settings,
-    Sparkles,
     Sun,
     Tags,
     X,
 } from 'lucide-react';
+import { AiIcon } from '@/components/icons/AiIcon';
 import { CommandPalette } from '@/components/studio/CommandPalette';
 import { RailSubmenu, type RailSubmenuItem } from '@/components/studio/RailSubmenu';
 import { StokeLogo, shouldUseStokeLogo } from '@/components/studio/StokeLogo';
@@ -375,7 +375,7 @@ export function StudioLayout({
                 key: 'ai-inbox',
                 label: 'AI / MCP Inbox',
                 href: `${cpPrefix}/ai-inbox`,
-                icon: Sparkles,
+                icon: AiIcon,
                 aiCount: aiPendingCount,
             },
             {

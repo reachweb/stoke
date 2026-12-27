@@ -10,9 +10,9 @@ import {
     Plus,
     RefreshCw,
     ShieldCheck,
-    Sparkles,
     Trash2,
 } from 'lucide-react';
+import { AiIcon } from '@/components/icons/AiIcon';
 import { toast } from 'sonner';
 import {
     SETTINGS_NAV_GROUPS,
@@ -1073,7 +1073,7 @@ export default function SettingsIndexPage() {
                                                 Draft-only Agent Policy
                                             </span>
                                             <span className="inline-flex items-center gap-1 rounded-xs bg-ai-soft px-2 py-0.5 text-[11.5px] font-medium text-ai">
-                                                <Sparkles className="h-3 w-3" />
+                                                <AiIcon className="h-3 w-3" />
                                                 <span>
                                                     {props.mcp.draftOnlyPolicy
                                                         ? 'Enforced (AI Inbox)'

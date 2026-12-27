@@ -1,4 +1,5 @@
-import { Archive, CheckCircle2, CircleDashed, Clock, Eye, Sparkles } from 'lucide-react';
+import { Archive, CheckCircle2, CircleDashed, Clock, Eye } from 'lucide-react';
+import { AiIcon } from '@/components/icons/AiIcon';
 import { cn } from '@/lib/utils';
 
 export type EntryStatusValue = 'published' | 'draft' | 'in_review' | 'scheduled' | 'archived';
@@ -107,7 +108,7 @@ export function McpBadge({ label = 'MCP Draft', className }: McpBadgeProps) {
                 className,
             )}
         >
-            <Sparkles className="h-3 w-3 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+            <AiIcon className="h-3 w-3 shrink-0" strokeWidth={1.75} aria-hidden="true" />
             <span>{label}</span>
         </span>
     );

@@ -19,11 +19,11 @@ import {
     Loader2,
     Lock,
     Plus,
-    Sparkles,
     Square,
     Trash2,
     X,
 } from 'lucide-react';
+import { AiIcon } from '@/components/icons/AiIcon';
 import {
     AiApprovalCard,
     type AiApprovalCardProps,
@@ -202,7 +202,7 @@ export function AiStudioDrawerBody({
             {/* Header (`frame:xe05r5do3d`) */}
             <header className="flex h-[52px] shrink-0 items-center justify-between gap-2 border-b border-border px-4">
                 <div className="flex min-w-0 items-center gap-2">
-                    <Sparkles
+                    <AiIcon
                         className="h-4 w-4 shrink-0 text-ai"
                         strokeWidth={1.75}
                         aria-hidden="true"
@@ -354,7 +354,7 @@ export function AiStudioDrawerBody({
                     <div className="space-y-4 py-6">
                         <div className="space-y-1.5">
                             <div className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-ai-border bg-ai-soft text-ai">
-                                <Sparkles className="h-4 w-4" strokeWidth={1.75} />
+                                <AiIcon className="h-4 w-4" strokeWidth={1.75} />
                             </div>
                             <h3 className="text-[14px] font-semibold text-ink">
                                 Editorial Studio assistant

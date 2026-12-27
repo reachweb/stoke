@@ -7,7 +7,8 @@
 
 import * as React from 'react';
 import { router } from '@inertiajs/react';
-import { Copy, Info, Loader2, Sparkles } from 'lucide-react';
+import { Copy, Info, Loader2 } from 'lucide-react';
+import { AiIcon } from '@/components/icons/AiIcon';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import {
@@ -209,7 +210,7 @@ export function GenerateAltTextDialog({
             >
                 <DialogHeader className="space-y-2">
                     <div className="flex items-center gap-2">
-                        <Sparkles
+                        <AiIcon
                             className="h-4 w-4 shrink-0 text-ai"
                             strokeWidth={1.75}
                             aria-hidden="true"

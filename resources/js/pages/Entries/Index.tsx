@@ -17,11 +17,11 @@ import {
     Search,
     Send,
     SlidersHorizontal,
-    Sparkles,
     Table2,
     Trash2,
     X,
 } from 'lucide-react';
+import { AiIcon } from '@/components/icons/AiIcon';
 import {
     DataTable,
     DataTableColumnsMenu,
@@ -542,7 +542,7 @@ export default function EntriesIndex({
                             </Button>
                         )}
                         <div className="mt-4 inline-flex items-center gap-1.5 font-mono text-xs text-ink-muted">
-                            <Sparkles className="h-3.5 w-3.5 text-ai" strokeWidth={1.75} aria-hidden="true" />
+                            <AiIcon className="h-3.5 w-3.5 text-ai" strokeWidth={1.75} aria-hidden="true" />
                             <span>
                                 or ask an agent:{' '}
                                 <span className="text-ink-secondary">

@@ -5,11 +5,11 @@ import {
     Image as ImageIcon,
     KeyRound,
     Palette,
-    Sparkles,
     Users,
     Webhook,
     Wrench,
 } from 'lucide-react';
+import { AiIcon } from '@/components/icons/AiIcon';
 import { cn } from '@/lib/utils';
 
 export type SettingsNavKey =
@@ -44,7 +44,7 @@ export const SETTINGS_NAV_GROUPS: ReadonlyArray<{
     {
         label: 'Developers',
         items: [
-            { key: 'ai', label: 'AI', icon: Sparkles },
+            { key: 'ai', label: 'AI', icon: AiIcon },
             { key: 'mcp', label: 'MCP tokens', icon: KeyRound },
             { key: 'webhooks', label: 'Webhooks', icon: Webhook },
         ],

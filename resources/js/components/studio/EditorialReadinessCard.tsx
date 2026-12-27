@@ -6,7 +6,7 @@
  * - Three tabular-mono rows: Clarity, SEO readiness, and Placeholders.
  * - Confidence-badged one-click "Suggested tags" pills showing ONLY terms not yet assigned to the
  *   entry (neutral border/surface — never coral, since pills are unselected suggestions).
- * - AI Violet (`text-ai`) reserved exclusively for the Sparkles marker icon.
+ * - AI Violet (`text-ai`) reserved exclusively for the AiIcon marker icon.
  */
 
 import * as React from 'react';
@@ -18,8 +18,8 @@ import {
     Loader2,
     Plus,
     RefreshCw,
-    Sparkles,
 } from 'lucide-react';
+import { AiIcon } from '@/components/icons/AiIcon';
 import { cn } from '@/lib/utils';
 import type {
     EditorialReadinessDto,
@@ -152,7 +152,7 @@ export function EditorialReadinessCard({
                     aria-controls={panelId}
                     className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[13px] font-semibold text-ink cursor-pointer"
                 >
-                    <Sparkles
+                    <AiIcon
                         className="h-3.5 w-3.5 shrink-0 text-ai"
                         strokeWidth={1.75}
                         aria-hidden="true"
@@ -212,7 +212,7 @@ export function EditorialReadinessCard({
                                 onClick={() => void onCheck()}
                                 className="inline-flex h-7 w-full items-center justify-center gap-1.5 rounded-sm border border-border bg-surface px-2.5 text-xs font-medium text-ink transition-colors hover:bg-subtle disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
                             >
-                                <Sparkles className="h-3 w-3 text-ai" strokeWidth={1.75} aria-hidden="true" />
+                                <AiIcon className="h-3 w-3 text-ai" strokeWidth={1.75} aria-hidden="true" />
                                 <span>Check readiness &amp; tags</span>
                             </button>
                         </div>

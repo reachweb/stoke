@@ -17,8 +17,8 @@ import {
     Pause,
     Play,
     Save,
-    Sparkles,
 } from 'lucide-react';
+import { AiIcon } from '@/components/icons/AiIcon';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { updateAssetMeta } from '@/lib/assetApi';
@@ -513,7 +513,7 @@ export function AudioTranscriptInspector({
                 {aiTranscriptionEnabled && canEdit && (
                     <div className="flex items-center justify-between gap-2 rounded-md border border-border bg-surface px-3 py-2.5">
                         <div className="flex min-w-0 items-center gap-2">
-                            <Sparkles
+                            <AiIcon
                                 className="h-4 w-4 shrink-0 text-ai"
                                 strokeWidth={1.75}
                                 aria-hidden="true"
