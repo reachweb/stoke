@@ -1228,10 +1228,8 @@ describe('Settings/Ai.tsx', () => {
         const putCall = fetchMock.mock.calls.find(([u]) => String(u).endsWith('/settings/ai'));
         const putBody = JSON.parse(String(putCall?.[1]?.body ?? '{}'));
         expect(putBody).toEqual({
-            enabled: true,
             draftOnlyPolicy: false,
             modelTier: 'smartest',
-            embeddingsEnabled: true,
         });
     });
 

@@ -1356,3 +1356,411 @@ async fn blueprint_precognition_and_preview_report_field_and_cross_schema_errors
     })
     .await
 }
+
+#[laravel::test]
+async fn cp_settings_preserves_placeholders_env_overrides_and_site_mutations()
+-> laravel::Result<()> {
+    let dir = build_workspace();
+    let config_path = dir.path().join("config/stoke.yaml");
+    fs::write(
+        &config_path,
+        r##"brand:
+  name: "${BRAND_NAME:-Disk Studio}"
+  accent_hex: "${BRAND_ACCENT:-#1B1B1F}"
+  cp_prefix: /cp
+sites:
+  - handle: default
+    name: "${PRIMARY_SITE_NAME:-Default}"
+    locale: en
+    url_prefix: /
+    url: "${APP_URL:-http://127.0.0.1:8000}"
+    default: true
+  - handle: fr
+    name: French
+    locale: "${FR_LOCALE:-fr}"
+    url_prefix: /fr
+    url: "${FR_URL:-http://127.0.0.1:8000}"
+    default: false
+    fallback_site: default
+"##,
+    )
+    .unwrap();
+
+    // Part 1: With STOKE_BRAND_NAME & APP_URL active, sending the full resolved payload while
+    // changing ONLY accentHex must preserve brand.name placeholder (not baking STOKE_BRAND_NAME)
+    // and all site placeholders on disk.
+    let app_with_brand_override = app::app::configure_with_root(dir.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("APP_URL", "http://127.0.0.1:8462"),
+            ("FR_URL", "http://127.0.0.1:8462"),
+            ("BRAND_NAME", "Resolved Studio"),
+            ("BRAND_ACCENT", "#1B1B1F"),
+            ("PRIMARY_SITE_NAME", "Resolved Site"),
+            ("FR_LOCALE", "fr"),
+            ("STOKE_BRAND_NAME", "Env Override Studio"),
+            ("STOKE_AI_MODEL_TIER", "smartest"),
+        ])
+        .refresh_database()
+        .create();
+
+    app_with_brand_override
+        .scope(async || {
+            let admin = create_admin().await?;
+
+            // Client sends every resolved field (just like an older form or direct JSON API call),
+            // changing ONLY accentHex.
+            app_with_brand_override
+                .put("/cp/settings")
+                .header("Accept", "application/json")
+                .json(json!({
+                    "brandName": "Env Override Studio",
+                    "accentHex": "#1D4ED8",
+                    "sites": [
+                        {
+                            "handle": "default",
+                            "name": "Resolved Site",
+                            "locale": "en",
+                            "urlPrefix": "/",
+                            "url": "http://127.0.0.1:8462",
+                            "isDefault": true,
+                            "fallbackSite": null
+                        },
+                        {
+                            "handle": "fr",
+                            "name": "French",
+                            "locale": "fr",
+                            "urlPrefix": "/fr",
+                            "url": "http://127.0.0.1:8462",
+                            "isDefault": false,
+                            "fallbackSite": "default"
+                        }
+                    ]
+                }))
+                .acting_as(&admin)
+                .await
+                .assert_ok();
+
+            let raw = stoke_core::config::StokeConfig::load_from_file_raw(&config_path).unwrap();
+            assert_eq!(raw.brand.accent_hex, "#1D4ED8");
+            assert_eq!(
+                raw.brand.name, "${BRAND_NAME:-Disk Studio}",
+                "untouched STOKE_BRAND_NAME override must not overwrite brand.name placeholder on disk"
+            );
+            assert_eq!(
+                raw.site("default").unwrap().url,
+                "${APP_URL:-http://127.0.0.1:8000}",
+                "untouched site url placeholder must stay intact on disk"
+            );
+            assert_eq!(
+                raw.site("default").unwrap().name,
+                "${PRIMARY_SITE_NAME:-Default}"
+            );
+            assert_eq!(
+                raw.site("fr").unwrap().url,
+                "${FR_URL:-http://127.0.0.1:8000}"
+            );
+            assert_eq!(raw.site("fr").unwrap().locale, "${FR_LOCALE:-fr}");
+
+            // AI settings: sending modelTier matching active STOKE_AI_MODEL_TIER while only
+            // toggling enabled must not bake the env override into config/stoke.yaml.
+            app_with_brand_override
+                .put("/cp/settings/ai")
+                .header("Accept", "application/json")
+                .json(json!({
+                    "enabled": true,
+                    "draftOnlyPolicy": true,
+                    "modelTier": "smartest",
+                    "embeddingsEnabled": false
+                }))
+                .acting_as(&admin)
+                .await
+                .assert_ok();
+
+            let raw_after_ai =
+                stoke_core::config::StokeConfig::load_from_file_raw(&config_path).unwrap();
+            assert!(raw_after_ai.ai.enabled);
+            assert_eq!(
+                raw_after_ai.ai.model_tier,
+                stoke_core::config::AiModelTier::Balanced,
+                "untouched STOKE_AI_MODEL_TIER override must not be baked into config/stoke.yaml"
+            );
+
+            Ok::<(), laravel::Error>(())
+        })
+        .await?;
+
+    // Part 2: Reset accent_hex to placeholder, set STOKE_BRAND_ACCENT_HEX override, and test:
+    // - changing only brandName preserves accent_hex + sites placeholders
+    // - adding a site preserves placeholders on existing sites
+    // - reordering sites preserves placeholders on all moved sites
+    // - renaming a site handle preserves its untouched url placeholder
+    // - removing a site preserves placeholders on remaining sites
+    // - explicitly changing a site's URL saves the new URL
+    fs::write(
+        &config_path,
+        r##"brand:
+  name: "${BRAND_NAME:-Disk Studio}"
+  accent_hex: "${BRAND_ACCENT:-#1B1B1F}"
+  cp_prefix: /cp
+sites:
+  - handle: default
+    name: "${PRIMARY_SITE_NAME:-Default}"
+    locale: en
+    url_prefix: /
+    url: "${APP_URL:-http://127.0.0.1:8000}"
+    default: true
+  - handle: fr
+    name: French
+    locale: "${FR_LOCALE:-fr}"
+    url_prefix: /fr
+    url: "${FR_URL:-http://127.0.0.1:8000}"
+    default: false
+    fallback_site: default
+"##,
+    )
+    .unwrap();
+
+    let app = app::app::configure_with_root(dir.path())
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("APP_URL", "http://127.0.0.1:8462"),
+            ("FR_URL", "http://127.0.0.1:8462"),
+            ("BRAND_NAME", "Resolved Studio"),
+            ("BRAND_ACCENT", "#1B1B1F"),
+            ("PRIMARY_SITE_NAME", "Resolved Site"),
+            ("FR_LOCALE", "fr"),
+            ("STOKE_BRAND_ACCENT_HEX", "#0F766E"),
+        ])
+        .refresh_database()
+        .create();
+
+    app.scope(async || {
+        let admin = create_admin().await?;
+
+        // 1. Change ONLY brandName while sending full resolved payload (including overridden accentHex).
+        app.put("/cp/settings")
+            .header("Accept", "application/json")
+            .json(json!({
+                "brandName": "New Brand Name",
+                "accentHex": "#0F766E",
+                "sites": [
+                    {
+                        "handle": "default",
+                        "name": "Resolved Site",
+                        "locale": "en",
+                        "urlPrefix": "/",
+                        "url": "http://127.0.0.1:8462",
+                        "isDefault": true,
+                        "fallbackSite": null
+                    },
+                    {
+                        "handle": "fr",
+                        "name": "French",
+                        "locale": "fr",
+                        "urlPrefix": "/fr",
+                        "url": "http://127.0.0.1:8462",
+                        "isDefault": false,
+                        "fallbackSite": "default"
+                    }
+                ]
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_ok();
+
+        let raw = stoke_core::config::StokeConfig::load_from_file_raw(&config_path).unwrap();
+        assert_eq!(raw.brand.name, "New Brand Name");
+        assert_eq!(
+            raw.brand.accent_hex, "${BRAND_ACCENT:-#1B1B1F}",
+            "untouched STOKE_BRAND_ACCENT_HEX override must not overwrite accent_hex placeholder"
+        );
+        assert_eq!(
+            raw.site("default").unwrap().url,
+            "${APP_URL:-http://127.0.0.1:8000}"
+        );
+
+        // 2. Add a new site `de` while existing sites still carry resolved URLs.
+        app.put("/cp/settings")
+            .header("Accept", "application/json")
+            .json(json!({
+                "sites": [
+                    {
+                        "handle": "default",
+                        "name": "Resolved Site",
+                        "locale": "en",
+                        "urlPrefix": "/",
+                        "url": "http://127.0.0.1:8462",
+                        "isDefault": true,
+                        "fallbackSite": null
+                    },
+                    {
+                        "handle": "fr",
+                        "name": "French",
+                        "locale": "fr",
+                        "urlPrefix": "/fr",
+                        "url": "http://127.0.0.1:8462",
+                        "isDefault": false,
+                        "fallbackSite": "default"
+                    },
+                    {
+                        "handle": "de",
+                        "name": "German",
+                        "locale": "de",
+                        "urlPrefix": "/de",
+                        "url": "https://de.example.com",
+                        "isDefault": false,
+                        "fallbackSite": "default"
+                    }
+                ]
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_ok();
+
+        let raw = stoke_core::config::StokeConfig::load_from_file_raw(&config_path).unwrap();
+        assert_eq!(raw.sites.len(), 3);
+        assert_eq!(
+            raw.site("default").unwrap().url,
+            "${APP_URL:-http://127.0.0.1:8000}"
+        );
+        assert_eq!(
+            raw.site("fr").unwrap().url,
+            "${FR_URL:-http://127.0.0.1:8000}"
+        );
+        assert_eq!(raw.site("de").unwrap().url, "https://de.example.com");
+
+        // 3. Reorder sites `[fr, de, default]` — placeholders follow their site handles.
+        app.put("/cp/settings")
+            .header("Accept", "application/json")
+            .json(json!({
+                "sites": [
+                    {
+                        "handle": "fr",
+                        "name": "French",
+                        "locale": "fr",
+                        "urlPrefix": "/fr",
+                        "url": "http://127.0.0.1:8462",
+                        "isDefault": false,
+                        "fallbackSite": "default"
+                    },
+                    {
+                        "handle": "de",
+                        "name": "German",
+                        "locale": "de",
+                        "urlPrefix": "/de",
+                        "url": "https://de.example.com",
+                        "isDefault": false,
+                        "fallbackSite": "default"
+                    },
+                    {
+                        "handle": "default",
+                        "name": "Resolved Site",
+                        "locale": "en",
+                        "urlPrefix": "/",
+                        "url": "http://127.0.0.1:8462",
+                        "isDefault": true,
+                        "fallbackSite": null
+                    }
+                ]
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_ok();
+
+        let raw = stoke_core::config::StokeConfig::load_from_file_raw(&config_path).unwrap();
+        let handles: Vec<&str> = raw.sites.iter().map(|s| s.handle.as_str()).collect();
+        assert_eq!(handles, vec!["fr", "de", "default"]);
+        assert_eq!(raw.sites[0].url, "${FR_URL:-http://127.0.0.1:8000}");
+        assert_eq!(raw.sites[0].locale, "${FR_LOCALE:-fr}");
+        assert_eq!(raw.sites[1].url, "https://de.example.com");
+        assert_eq!(raw.sites[2].url, "${APP_URL:-http://127.0.0.1:8000}");
+        assert_eq!(raw.sites[2].name, "${PRIMARY_SITE_NAME:-Default}");
+
+        // 4. Rename `fr` -> `fr_ca` (via originalHandle) and remove `de` simultaneously.
+        app.put("/cp/settings")
+            .header("Accept", "application/json")
+            .json(json!({
+                "sites": [
+                    {
+                        "handle": "default",
+                        "originalHandle": "default",
+                        "name": "Resolved Site",
+                        "locale": "en",
+                        "urlPrefix": "/",
+                        "isDefault": true,
+                        "fallbackSite": null
+                    },
+                    {
+                        "handle": "fr_ca",
+                        "originalHandle": "fr",
+                        "name": "French (CA)",
+                        "locale": "fr",
+                        "urlPrefix": "/fr",
+                        "url": "http://127.0.0.1:8462",
+                        "isDefault": false,
+                        "fallbackSite": "default"
+                    }
+                ]
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_ok();
+
+        let raw = stoke_core::config::StokeConfig::load_from_file_raw(&config_path).unwrap();
+        assert_eq!(raw.sites.len(), 2);
+        assert_eq!(
+            raw.site("default").unwrap().url,
+            "${APP_URL:-http://127.0.0.1:8000}"
+        );
+        assert_eq!(raw.site("fr_ca").unwrap().name, "French (CA)");
+        assert_eq!(
+            raw.site("fr_ca").unwrap().url,
+            "${FR_URL:-http://127.0.0.1:8000}"
+        );
+        assert_eq!(raw.site("fr_ca").unwrap().locale, "${FR_LOCALE:-fr}");
+
+        // 5. Explicitly change default site URL -> new URL is saved, sibling placeholder preserved.
+        app.put("/cp/settings")
+            .header("Accept", "application/json")
+            .json(json!({
+                "sites": [
+                    {
+                        "handle": "default",
+                        "name": "Resolved Site",
+                        "locale": "en",
+                        "urlPrefix": "/",
+                        "url": "https://prod.example.com",
+                        "isDefault": true,
+                        "fallbackSite": null
+                    },
+                    {
+                        "handle": "fr_ca",
+                        "name": "French (CA)",
+                        "locale": "fr",
+                        "urlPrefix": "/fr",
+                        "url": "http://127.0.0.1:8462",
+                        "isDefault": false,
+                        "fallbackSite": "default"
+                    }
+                ]
+            }))
+            .acting_as(&admin)
+            .await
+            .assert_ok();
+
+        let raw = stoke_core::config::StokeConfig::load_from_file_raw(&config_path).unwrap();
+        assert_eq!(raw.site("default").unwrap().url, "https://prod.example.com");
+        assert_eq!(
+            raw.site("fr_ca").unwrap().url,
+            "${FR_URL:-http://127.0.0.1:8000}"
+        );
+
+        Ok(())
+    })
+    .await
+}
