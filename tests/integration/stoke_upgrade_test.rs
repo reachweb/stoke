@@ -1143,3 +1143,180 @@ async fn validate_fails_on_invalid_config_and_upgrade_propagates_dotenv_placehol
     assert_eq!(ver_report.binary.status, BinaryUpgradeStatus::UpdateAvailable);
     assert_eq!(ver_report.binary.target_version.as_deref(), Some("9.9.9"));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unknown_config_key_reports_clean_error_without_panic_across_cli_commands() {
+    let stoke_bin = env!("CARGO_BIN_EXE_stoke");
+    let broken_dir = TempDir::new().expect("broken dir");
+    fs::create_dir_all(broken_dir.path().join("config")).unwrap();
+    fs::write(
+        broken_dir.path().join("config/stoke.yaml"),
+        "brand:\n  name: Future Site\ngit:\n  enabled: false\n  future_key: true\n",
+    )
+    .unwrap();
+    fs::write(
+        broken_dir.path().join(".env"),
+        "APP_ENV=local\nAPP_KEY=base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nDB_CONNECTION=sqlite\nDB_DATABASE=storage/stoke.sqlite\nLOG_CHANNEL=stdout\n",
+    )
+    .unwrap();
+
+    let assert_clean_unknown_key_error = |label: &str, out: &std::process::Output| {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "{label}: expected non-zero exit code, got {:?}\nstdout={stdout}\nstderr={stderr}",
+            out.status.code()
+        );
+        assert!(
+            !stderr.contains("panicked at") && !stderr.contains("RUST_BACKTRACE"),
+            "{label}: must not panic or print RUST_BACKTRACE\nstdout={stdout}\nstderr={stderr}"
+        );
+        assert!(
+            !stdout.contains("panicked at") && !stdout.contains("RUST_BACKTRACE"),
+            "{label}: stdout must not contain panic text\nstdout={stdout}\nstderr={stderr}"
+        );
+        assert!(
+            stderr.contains("config/stoke.yaml"),
+            "{label}: stderr must name config/stoke.yaml\nstderr={stderr}"
+        );
+        assert!(
+            stderr.contains("git.future_key"),
+            "{label}: stderr must name git.future_key\nstderr={stderr}"
+        );
+        assert!(
+            stderr.to_ascii_lowercase().contains("newer"),
+            "{label}: stderr must mention newer Stoke version\nstderr={stderr}"
+        );
+        assert!(
+            stderr.contains("stoke upgrade --binary-only"),
+            "{label}: stderr must suggest `stoke upgrade --binary-only`\nstderr={stderr}"
+        );
+    };
+
+    // 1. `stoke mcp` — ZERO non-JSON-RPC bytes on stdout, clean error on stderr.
+    let mcp_out = std::process::Command::new(stoke_bin)
+        .args(["mcp"])
+        .current_dir(broken_dir.path())
+        .output()
+        .expect("run stoke mcp");
+    assert_clean_unknown_key_error("stoke mcp", &mcp_out);
+    assert!(
+        mcp_out.stdout.is_empty(),
+        "stoke mcp must never write anything to stdout on startup error, got: {:?}",
+        String::from_utf8_lossy(&mcp_out.stdout)
+    );
+
+    // 2. `stoke build --static --out dist` (human stderr + --json stdout).
+    let build_out = std::process::Command::new(stoke_bin)
+        .args(["build", "--static", "--out", "dist"])
+        .current_dir(broken_dir.path())
+        .output()
+        .expect("run stoke build");
+    assert_clean_unknown_key_error("stoke build --static", &build_out);
+
+    let build_json_out = std::process::Command::new(stoke_bin)
+        .args(["build", "--static", "--out", "dist", "--json"])
+        .current_dir(broken_dir.path())
+        .output()
+        .expect("run stoke build --json");
+    assert!(!build_json_out.status.success());
+    let build_json_stdout = String::from_utf8_lossy(&build_json_out.stdout);
+    let build_report: app::console::BuildCommandReport =
+        serde_json::from_str(&build_json_stdout).unwrap_or_else(|err| {
+            panic!("stoke build --json must emit valid JSON ({err}):\n{build_json_stdout}")
+        });
+    assert!(!build_report.ok);
+    let build_err = build_report.error.as_deref().unwrap_or("");
+    assert!(build_err.contains("config/stoke.yaml"), "got: {build_err}");
+    assert!(build_err.contains("git.future_key"), "got: {build_err}");
+    assert!(
+        build_err.contains("stoke upgrade --binary-only"),
+        "got: {build_err}"
+    );
+
+    // 3. `stoke migrate --force`
+    let migrate_out = std::process::Command::new(stoke_bin)
+        .args(["migrate", "--force"])
+        .current_dir(broken_dir.path())
+        .output()
+        .expect("run stoke migrate --force");
+    assert_clean_unknown_key_error("stoke migrate --force", &migrate_out);
+
+    // 4. `stoke serve` (fails before binding a port, no panic).
+    let serve_out = std::process::Command::new(stoke_bin)
+        .args(["serve", "--port", "0"])
+        .current_dir(broken_dir.path())
+        .output()
+        .expect("run stoke serve");
+    assert_clean_unknown_key_error("stoke serve", &serve_out);
+
+    // 5. `stoke upgrade --site-only` (and `--json`) includes the `--binary-only` hint.
+    let upgrade_out = std::process::Command::new(stoke_bin)
+        .args(["upgrade", "--site-only"])
+        .current_dir(broken_dir.path())
+        .output()
+        .expect("run stoke upgrade --site-only");
+    assert_clean_unknown_key_error("stoke upgrade --site-only", &upgrade_out);
+
+    let upgrade_json_out = std::process::Command::new(stoke_bin)
+        .args(["upgrade", "--site-only", "--json"])
+        .current_dir(broken_dir.path())
+        .output()
+        .expect("run stoke upgrade --site-only --json");
+    assert!(!upgrade_json_out.status.success());
+    let upg_report: UpgradeReport =
+        serde_json::from_slice(&upgrade_json_out.stdout).expect("valid upgrade json");
+    let upg_err = upg_report.error.as_deref().unwrap_or("");
+    assert!(upg_err.contains("config/stoke.yaml"), "got: {upg_err}");
+    assert!(upg_err.contains("git.future_key"), "got: {upg_err}");
+    assert!(
+        upg_err.contains("stoke upgrade --binary-only"),
+        "got: {upg_err}"
+    );
+
+    // 6. `stoke validate` reports cleanly with key and hint.
+    let validate_out = std::process::Command::new(stoke_bin)
+        .args(["validate", "--json"])
+        .current_dir(broken_dir.path())
+        .output()
+        .expect("run stoke validate --json");
+    assert_eq!(validate_out.status.code(), Some(1));
+    let val_report: app::console::ValidateCommandReport =
+        serde_json::from_slice(&validate_out.stdout).expect("valid validate json");
+    assert!(!val_report.valid);
+    assert!(val_report.diagnostics.iter().any(|d| {
+        d.file == "config/stoke.yaml"
+            && d.message.contains("git.future_key")
+            && d.fix_hint.contains("stoke upgrade --binary-only")
+    }));
+
+    // 7. `stoke build --static --path <healthy_dir>` works even when invoked from `broken_dir`.
+    let healthy_dir = TempDir::new().expect("healthy dir");
+    let init = std::process::Command::new(stoke_bin)
+        .args(["init", "--name", "Healthy", "--preset", "minimal", "--frontend", "none"])
+        .current_dir(healthy_dir.path())
+        .output()
+        .expect("init healthy dir");
+    assert!(init.status.success());
+
+    let cross_build = std::process::Command::new(stoke_bin)
+        .args([
+            "build",
+            "--static",
+            "--out",
+            "dist",
+            "--path",
+            healthy_dir.path().to_str().unwrap(),
+        ])
+        .current_dir(broken_dir.path())
+        .output()
+        .expect("run cross-dir stoke build");
+    assert!(
+        cross_build.status.success(),
+        "stoke build --path <healthy> should succeed from broken cwd; stdout={} stderr={}",
+        String::from_utf8_lossy(&cross_build.stdout),
+        String::from_utf8_lossy(&cross_build.stderr)
+    );
+}

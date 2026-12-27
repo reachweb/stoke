@@ -93,7 +93,7 @@ pub struct McpCommand {
 
 #[laravel::console::command]
 impl McpCommand {
-    async fn handle(self, _console: &mut Console) -> laravel::Result<u8> {
+    async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
         // Defense-in-depth: ensure tracing writes strictly to stderr even when invoked
         // outside `src/main.rs`. Never write anything to stdout via `console.line` or `println!`.
         init_stderr_tracing();
@@ -115,7 +115,8 @@ impl McpCommand {
         let server = match server_res {
             Ok(server) => server,
             Err(err) => {
-                tracing::error!(target: "stoke::mcp", error = %err, "failed to initialize Stoke MCP server");
+                // `console.error` writes strictly to stderr, keeping stdout pure for JSON-RPC.
+                console.error(err);
                 return Ok(1);
             }
         };

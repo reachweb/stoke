@@ -168,8 +168,11 @@ pub async fn run_static_build(
         }
     };
 
+    let dotenv = crate::console::workspace_db::parse_dotenv_file(&workspace_root.join(".env"));
     let config_path = workspace_root.join("config/stoke.yaml");
-    let config = match StokeConfig::load_from_file_or_default(&config_path) {
+    let config = match StokeConfig::load_from_file_or_default_with_env(&config_path, |key| {
+        std::env::var(key).ok().or_else(|| dotenv.get(key).cloned())
+    }) {
         Ok(cfg) => cfg,
         Err(err) => {
             return BuildCommandReport {

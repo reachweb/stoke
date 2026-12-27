@@ -314,11 +314,37 @@ where
     )
 }
 
+/// Returns `true` when CLI arguments include an explicit `--path` / `--root` workspace override
+/// before `--`, so preflight checks on `cwd/config/stoke.yaml` do not block targeting another
+/// healthy workspace.
+#[must_use]
+pub fn has_explicit_workspace_path_arg<I, T>(args: I) -> bool
+where
+    I: IntoIterator<Item = T>,
+    T: AsRef<std::ffi::OsStr>,
+{
+    for raw in args.into_iter().skip(1) {
+        let Some(arg) = raw.as_ref().to_str() else {
+            continue;
+        };
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg, "--path" | "--root")
+            || arg.starts_with("--path=")
+            || arg.starts_with("--root=")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns `true` when CLI arguments invoke a command that must tolerate a missing, malformed, or
 /// version-incompatible `cwd/config/stoke.yaml` at process bootstrap (`help`, `list`, `init`,
-/// `validate`, `upgrade`, `skills:sync`, `key:generate`, or `--help`/`--version`), deferring any
-/// target workspace config diagnostics to the command handler itself so `--binary-only`,
-/// `--path <OTHER_DIR>`, and `--json` never panic before Clap runs.
+/// `validate`, `build`, `mcp`, `upgrade`, `skills:sync`, `key:generate`, or `--help`/`--version`),
+/// deferring any target workspace config diagnostics to the command handler itself so
+/// `--binary-only`, `--path <OTHER_DIR>`, `--json`, and `stoke mcp` stdout purity never break.
 #[must_use]
 pub fn is_config_tolerant_cli_invocation<I, T>(args: I) -> bool
 where
@@ -359,6 +385,10 @@ where
                 | "stoke:init"
                 | "validate"
                 | "stoke:validate"
+                | "build"
+                | "stoke:build"
+                | "mcp"
+                | "stoke:mcp"
                 | "upgrade"
                 | "stoke:upgrade"
                 | "skills:sync"
@@ -580,9 +610,11 @@ mod tests {
         assert!(is_keyless_cli_invocation(["stoke", "stoke:upgrade", "--site-only"]));
         assert!(is_config_tolerant_cli_invocation(["stoke", "upgrade", "--binary-only"]));
         assert!(is_config_tolerant_cli_invocation(["stoke", "validate", "--json"]));
+        assert!(is_config_tolerant_cli_invocation(["stoke", "build", "--static", "--out", "dist"]));
+        assert!(is_config_tolerant_cli_invocation(["stoke", "mcp"]));
         assert!(is_config_tolerant_cli_invocation(["stoke", "-q", "stoke:upgrade"]));
         assert!(!is_config_tolerant_cli_invocation(["stoke", "serve"]));
-        assert!(!is_config_tolerant_cli_invocation(["stoke", "mcp"]));
+        assert!(!is_config_tolerant_cli_invocation(["stoke", "migrate", "--force"]));
         assert!(!is_config_tolerant_cli_invocation(["stoke", "queue:work"]));
         assert!(is_keyless_cli_invocation(["stoke", "key:generate"]));
         assert!(is_keyless_cli_invocation(["stoke", "lang:publish", "es"]));

@@ -18,7 +18,7 @@ use laravel::http::middleware::TokenMismatch;
 use laravel::http::{IntoResponse, Redirect, Response, StatusCode};
 use laravel::model::Users;
 use laravel::time::ToSpan;
-use stoke_core::config::{ConfigError, MAX_AUTH_REMEMBER_DAYS, StokeConfig};
+use stoke_core::config::{MAX_AUTH_REMEMBER_DAYS, StokeConfig};
 use stoke_core::search::sqlite_file_has_table;
 use stoke_core::store::ContentWatcher;
 use stoke_templates::TemplateWatcher;
@@ -28,7 +28,7 @@ use crate::compat::ai::{
 };
 use crate::console::PruneRetentionConfig;
 use crate::http::errors::{
-    ApiErrorFormat, JsonErrorEnvelope, cp_json_error, format_handled_error,
+    ApiErrorFormat, JsonErrorEnvelope, StartupConfigError, cp_json_error, format_handled_error,
     log_reported_server_error,
 };
 use crate::http::handlers::cp::shared::ReverbPublicUrl;
@@ -521,7 +521,7 @@ impl ServiceProvider for StokeCoreProvider {
         if !config_tolerant_cli
             && let Some(msg) = self.init_error.get()
         {
-            return Err(std::io::Error::other(msg.clone()).into());
+            return Err(StartupConfigError(msg.clone()).into());
         }
         if !keyless_cli
             && !readonly_diag_cli
@@ -612,6 +612,23 @@ impl ServiceProvider for StokeCoreProvider {
 
 laravel::db::migrations!(fn migrations = "database/migrations");
 
+/// Pre-checks `./config/stoke.yaml` before `Application::run()` boots so structural errors
+/// (such as unknown keys written by a newer Stoke version or YAML syntax errors) exit cleanly
+/// with a short message on `stderr` instead of wrapping the failure in framework provider text.
+///
+/// Only runs raw YAML + schema deserialization (no `${ENV_VAR}` expansion or `STOKE_*` overrides),
+/// so `.env`-dependent placeholders continue through normal boot.
+#[must_use]
+pub fn preflight_cwd_config_error() -> Option<String> {
+    let config_path = Path::new("config/stoke.yaml");
+    if !config_path.is_file() {
+        return None;
+    }
+    StokeConfig::load_from_file_raw(config_path)
+        .err()
+        .map(|err| err.to_string())
+}
+
 /// Configure the Stoke Laravel Rust application anchored to the current working directory.
 pub fn configure() -> ApplicationBuilder {
     let root_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -627,17 +644,11 @@ pub fn configure() -> ApplicationBuilder {
 pub fn configure_with_root(root_dir: impl Into<PathBuf>) -> ApplicationBuilder {
     let root_dir = root_dir.into();
     let config_path = root_dir.join("config/stoke.yaml");
-    // Allow missing `${ENV_VAR}` placeholders before `laravel-rust` loads `.env`;
-    // `StokeCoreProvider::config` reloads `config/stoke.yaml` against the full `Env`
-    // and surfaces any still-missing variables cleanly via `boot()`.
-    let stoke_config = match StokeConfig::load_from_file_or_default(&config_path) {
-        Ok(cfg) => cfg,
-        Err(ConfigError::MissingEnvVar { .. }) => StokeConfig::default(),
-        Err(_) if crate::console::is_config_tolerant_cli_invocation(std::env::args_os()) => {
-            StokeConfig::default()
-        }
-        Err(err) => panic!("invalid Stoke configuration: {err}"),
-    };
+    // Never panic before `Application::run()` boots: `StokeCoreProvider::config` reloads
+    // `config/stoke.yaml` against the full `.env` and surfaces any error cleanly via `boot()`
+    // (or defers it to config-tolerant commands like `validate`, `upgrade`, `build`, and `mcp`).
+    let stoke_config = StokeConfig::load_from_file_or_default(&config_path)
+        .unwrap_or_else(|_| StokeConfig::default());
     let fallback_cp_prefix = stoke_config.brand.cp_prefix.clone();
     let fallback_mcp_path = stoke_config.mcp.http_path.clone();
     let fallback_max_upload_bytes = stoke_config.media.max_upload_bytes;
