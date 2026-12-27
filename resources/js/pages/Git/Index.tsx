@@ -696,45 +696,49 @@ export default function GitIndexPage() {
                             <h1 className="text-[24px] font-semibold tracking-[-0.02em] text-ink leading-tight">
                                 Git
                             </h1>
-                            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 pt-0.5 text-[12.5px] text-ink-secondary">
-                                <span className="inline-flex items-center gap-1.5 rounded-sm border border-border bg-surface px-2 py-0.5 font-mono text-[12px] font-medium text-ink">
-                                    <GitBranch
-                                        className="h-3.5 w-3.5 text-signal-strong"
-                                        strokeWidth={1.75}
-                                        aria-hidden="true"
-                                    />
-                                    <span>{summary.branch}</span>
-                                </span>
+                            {(summary.isRepo || summary.autoCommit) && (
+                                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 pt-0.5 text-[12.5px] text-ink-secondary">
+                                    {summary.isRepo && (
+                                        <span className="inline-flex items-center gap-1.5 rounded-sm border border-border bg-surface px-2 py-0.5 font-mono text-[12px] font-medium text-ink">
+                                            <GitBranch
+                                                className="h-3.5 w-3.5 text-signal-strong"
+                                                strokeWidth={1.75}
+                                                aria-hidden="true"
+                                            />
+                                            <span>{summary.branch}</span>
+                                        </span>
+                                    )}
 
-                                {summary.isRepo && summary.ahead > 0 && (
-                                    <span className="inline-flex items-center gap-1 tabular-nums text-ink-secondary">
-                                        <ArrowUp className="h-3.5 w-3.5 text-ink-muted" />
-                                        <span>{summary.ahead} ahead of origin</span>
-                                    </span>
-                                )}
+                                    {summary.isRepo && summary.ahead > 0 && (
+                                        <span className="inline-flex items-center gap-1 tabular-nums text-ink-secondary">
+                                            <ArrowUp className="h-3.5 w-3.5 text-ink-muted" />
+                                            <span>{summary.ahead} ahead of origin</span>
+                                        </span>
+                                    )}
 
-                                {summary.isRepo && summary.behind > 0 && (
-                                    <span className="inline-flex items-center gap-1 tabular-nums text-ink-secondary">
-                                        <ArrowDown className="h-3.5 w-3.5 text-ink-muted" />
-                                        <span>{summary.behind} behind origin</span>
-                                    </span>
-                                )}
+                                    {summary.isRepo && summary.behind > 0 && (
+                                        <span className="inline-flex items-center gap-1 tabular-nums text-ink-secondary">
+                                            <ArrowDown className="h-3.5 w-3.5 text-ink-muted" />
+                                            <span>{summary.behind} behind origin</span>
+                                        </span>
+                                    )}
 
-                                {summary.isRepo && summary.lastCommitRelative && (
-                                    <span className="text-ink-muted">
-                                        · Last committed {summary.lastCommitRelative}
-                                        {summary.lastCommitAuthor
-                                            ? ` by ${summary.lastCommitAuthor}`
-                                            : ''}
-                                    </span>
-                                )}
+                                    {summary.isRepo && summary.lastCommitRelative && (
+                                        <span className="text-ink-muted">
+                                            · Last committed {summary.lastCommitRelative}
+                                            {summary.lastCommitAuthor
+                                                ? ` by ${summary.lastCommitAuthor}`
+                                                : ''}
+                                        </span>
+                                    )}
 
-                                {summary.autoCommit && (
-                                    <span className="inline-flex items-center rounded-sm border border-border bg-subtle px-1.5 py-0.5 text-[11px] font-medium text-ink-secondary">
-                                        Auto-commit enabled
-                                    </span>
-                                )}
-                            </div>
+                                    {summary.autoCommit && (
+                                        <span className="inline-flex items-center rounded-sm border border-border bg-subtle px-1.5 py-0.5 text-[11px] font-medium text-ink-secondary">
+                                            Auto-commit enabled
+                                        </span>
+                                    )}
+                                </div>
+                            )}
                         </div>
 
                         <div className="flex items-center gap-2">
