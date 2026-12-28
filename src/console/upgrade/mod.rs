@@ -864,7 +864,12 @@ fn load_workspace_config(root: &Path) -> Result<StokeConfig, String> {
     StokeConfig::load_from_file_or_default_with_env(&config_path, |key| {
         std::env::var(key).ok().or_else(|| dotenv.get(key).cloned())
     })
-    .map_err(|err| format!("invalid Stoke config at '{}': {err}", config_path.display()))
+    .map_err(|err| match err {
+        stoke_core::config::ConfigError::UnknownKey { .. } => {
+            format!("invalid Stoke config: {err}")
+        }
+        other => format!("invalid Stoke config at '{}': {other}", config_path.display()),
+    })
 }
 
 fn elapsed_ms(started: Instant) -> u64 {

@@ -41,5 +41,13 @@ fn main() -> ExitCode {
         app::console::init_stderr_tracing();
     }
 
+    if !app::console::is_config_tolerant_cli_invocation(std::env::args_os())
+        && !app::console::has_explicit_workspace_path_arg(std::env::args_os())
+        && let Some(err) = app::app::preflight_cwd_config_error()
+    {
+        eprintln!("error: {err}");
+        return ExitCode::FAILURE;
+    }
+
     app::app::configure().run()
 }

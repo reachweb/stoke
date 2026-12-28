@@ -384,6 +384,45 @@ describe('Git/Index.tsx (T5.6)', () => {
         expect(screen.queryByRole('group', { name: 'Diff view layout' })).not.toBeInTheDocument();
         expect(screen.getByTestId('git-commit-submit')).toHaveTextContent('Commit 2 changes');
     });
+
+    it('hides the branch badge when the workspace is not a Git repository', () => {
+        const shared = baseSharedProps();
+        mockPageProps = {
+            ...shared,
+            nav: {
+                ...(shared.nav as Record<string, unknown>),
+                git: { enabled: false, branch: '', ahead: 0, syncedLabel: 'local files' },
+            },
+            ...sampleGitPayload,
+            summary: {
+                ...sampleGitPayload.summary,
+                isRepo: false,
+                enabled: false,
+                autoCommit: false,
+                branch: 'main',
+                ahead: 0,
+                behind: 0,
+                hasUpstream: false,
+                changedCount: 0,
+                lastCommitAt: null,
+                lastCommitRelative: null,
+                lastCommitAuthor: null,
+                syncedLabel: 'local files',
+            },
+            changes: [],
+            initialDiff: null,
+            commits: [],
+            suggestedCommitMessage: '',
+        };
+
+        renderWithProviders(<GitIndexPage />);
+
+        expect(screen.getByTestId('git-not-repo-state')).toHaveTextContent('Not a Git repository');
+        const heading = screen.getByRole('heading', { name: 'Git', level: 1 });
+        const header = heading.closest('header');
+        expect(header).not.toBeNull();
+        expect(header).not.toHaveTextContent('main');
+    });
 });
 
 // ===========================================================================

@@ -9,7 +9,7 @@
 //! - `POST /cp/settings/validate` — Runs `ProjectValidator::validate_all` on demand
 //! - `POST /cp/settings/reindex` — Rebuilds the SQLite FTS5 search index on demand
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
 use std::time::Instant;
@@ -30,6 +30,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use stoke_core::config::{
     AiModelTier, ConfigError, GitAuthMethod, GitConflictStrategy, GitPushMode, SiteConfig,
+    StokeConfig,
 };
 use stoke_core::search::{SearchError, SearchIndex, SemanticSearchIndex};
 use stoke_core::store::StoreError;
@@ -131,6 +132,8 @@ pub struct ValidationDiagnosticDto {
 #[serde(rename_all = "camelCase")]
 struct UpdateSiteInput {
     handle: String,
+    #[serde(default, alias = "original_handle")]
+    original_handle: Option<String>,
     name: String,
     locale: String,
     url_prefix: String,
@@ -140,6 +143,134 @@ struct UpdateSiteInput {
     is_default: bool,
     #[serde(default)]
     fallback_site: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct IncomingSiteUpdate {
+    handle: String,
+    original_handle: Option<String>,
+    name: String,
+    locale: String,
+    url_prefix: String,
+    /// `None` means the client omitted `url` (untouched); `Some(s)` is the trimmed submitted URL.
+    url: Option<String>,
+    is_default: bool,
+    fallback_site: Option<String>,
+}
+
+/// Matches incoming site rows to existing effective/raw site indices by explicit `original_handle`,
+/// then by `handle`, and finally by position for same-length in-place handle renames.
+fn match_incoming_sites_to_existing(
+    incoming: &[IncomingSiteUpdate],
+    effective_sites: &[SiteConfig],
+) -> Vec<Option<usize>> {
+    let mut matched: Vec<Option<usize>> = vec![None; incoming.len()];
+    let mut used: HashSet<usize> = HashSet::with_capacity(effective_sites.len());
+
+    // Pass 1: explicit `originalHandle` match (preserves identity across renames + add/remove/reorder).
+    for (idx, inc) in incoming.iter().enumerate() {
+        if let Some(ref orig) = inc.original_handle
+            && let Some(e_idx) = effective_sites
+                .iter()
+                .enumerate()
+                .position(|(i, s)| !used.contains(&i) && s.handle.eq_ignore_ascii_case(orig))
+        {
+            matched[idx] = Some(e_idx);
+            used.insert(e_idx);
+        }
+    }
+
+    // Pass 2: exact `handle` match (covers unchanged handles, reordering, adding, and removing).
+    for (idx, inc) in incoming.iter().enumerate() {
+        if matched[idx].is_some() {
+            continue;
+        }
+        if let Some(e_idx) = effective_sites
+            .iter()
+            .enumerate()
+            .position(|(i, s)| !used.contains(&i) && s.handle.eq_ignore_ascii_case(&inc.handle))
+        {
+            matched[idx] = Some(e_idx);
+            used.insert(e_idx);
+        }
+    }
+
+    // Pass 3: positional fallback for same-length in-place handle renames without `originalHandle`.
+    if incoming.len() == effective_sites.len() {
+        for (idx, slot) in matched.iter_mut().enumerate() {
+            if slot.is_none() && !used.contains(&idx) {
+                *slot = Some(idx);
+                used.insert(idx);
+            }
+        }
+    }
+
+    matched
+}
+
+/// Merges incoming site updates over the raw (unexpanded) on-disk `sites`, preserving any literal
+/// `${...}` placeholders on fields the caller did not change relative to `effective_sites`.
+fn merge_sites_preserving_raw(
+    incoming: &[IncomingSiteUpdate],
+    effective_sites: &[SiteConfig],
+    raw_sites: &[SiteConfig],
+) -> Vec<SiteConfig> {
+    let matches = match_incoming_sites_to_existing(incoming, effective_sites);
+    incoming
+        .iter()
+        .zip(matches)
+        .map(|(inc, matched_idx)| {
+            if let Some(e_idx) = matched_idx
+                && let Some(eff) = effective_sites.get(e_idx)
+                && let Some(raw) = raw_sites.get(e_idx)
+            {
+                let url = match inc.url.as_deref() {
+                    None => raw.url.clone(),
+                    Some(submitted) if submitted == eff.url.trim() => raw.url.clone(),
+                    Some(submitted) => submitted.to_owned(),
+                };
+                SiteConfig {
+                    handle: if inc.handle == eff.handle {
+                        raw.handle.clone()
+                    } else {
+                        inc.handle.clone()
+                    },
+                    name: if inc.name == eff.name {
+                        raw.name.clone()
+                    } else {
+                        inc.name.clone()
+                    },
+                    locale: if inc.locale == eff.locale {
+                        raw.locale.clone()
+                    } else {
+                        inc.locale.clone()
+                    },
+                    url_prefix: if inc.url_prefix == eff.url_prefix {
+                        raw.url_prefix.clone()
+                    } else {
+                        inc.url_prefix.clone()
+                    },
+                    url,
+                    default: inc.is_default,
+                    fallback_site: if inc.fallback_site == eff.fallback_site {
+                        raw.fallback_site.clone()
+                    } else {
+                        inc.fallback_site.clone()
+                    },
+                }
+            } else {
+                SiteConfig {
+                    handle: inc.handle.clone(),
+                    name: inc.name.clone(),
+                    locale: inc.locale.clone(),
+                    url_prefix: inc.url_prefix.clone(),
+                    url: inc.url.clone().unwrap_or_default(),
+                    default: inc.is_default,
+                    fallback_site: inc.fallback_site.clone(),
+                }
+            }
+        })
+        .collect()
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -157,7 +288,8 @@ struct UpdateSettingsPayload {
 pub struct ValidatedSettingsUpdate {
     brand_name: Option<String>,
     accent_hex: Option<String>,
-    sites: Option<Vec<SiteConfig>>,
+    sites: Option<Vec<IncomingSiteUpdate>>,
+    effective_baseline: Arc<StokeConfig>,
     original_cp_prefix: String,
     request: Request,
 }
@@ -179,13 +311,14 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedSettingsUpdate {
         let payload: UpdateSettingsPayload = read_json_payload(&mut request)
             .await
             .map_err(error_to_axum_response)?;
-        let mut updated = (*app_state.content_store.config()).clone();
+        let effective = app_state.content_store.config();
+        let mut updated = (*effective).clone();
         let original_cp_prefix = updated.brand.cp_prefix.clone();
         let mut errors = Vec::new();
 
         let mut brand_name_patch: Option<String> = None;
         let mut accent_hex_patch: Option<String> = None;
-        let mut sites_patch: Option<Vec<SiteConfig>> = None;
+        let mut sites_patch: Option<Vec<IncomingSiteUpdate>> = None;
 
         if let Some(name) = payload.brand_name {
             let trimmed = name.trim();
@@ -197,7 +330,7 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedSettingsUpdate {
                     "brandName",
                     "Brand name must be 1–120 printable characters.",
                 ));
-            } else {
+            } else if trimmed != effective.brand.name {
                 updated.brand.name = trimmed.to_owned();
                 brand_name_patch = Some(trimmed.to_owned());
             }
@@ -205,8 +338,10 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedSettingsUpdate {
 
         if let Some(hex) = payload.accent_hex {
             let trimmed = hex.trim().to_owned();
-            updated.brand.accent_hex = trimmed.clone();
-            accent_hex_patch = Some(trimmed);
+            if !trimmed.eq_ignore_ascii_case(&effective.brand.accent_hex) {
+                updated.brand.accent_hex = trimmed.clone();
+                accent_hex_patch = Some(trimmed);
+            }
         }
 
         if let Some(incoming_sites) = payload.sites {
@@ -216,34 +351,57 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedSettingsUpdate {
                     "Between 1 and 50 sites must be configured.",
                 ));
             } else {
-                let mut next_sites = Vec::with_capacity(incoming_sites.len());
-                for s in incoming_sites {
-                    let handle = s.handle.trim().to_ascii_lowercase();
-                    let name = s.name.trim().to_owned();
-                    let locale = s.locale.trim().to_owned();
-                    let url_prefix = s.url_prefix.trim().to_owned();
-                    next_sites.push(SiteConfig {
-                        handle,
-                        name,
-                        locale,
-                        url_prefix,
-                        url: s
-                            .url
+                let normalized: Vec<IncomingSiteUpdate> = incoming_sites
+                    .into_iter()
+                    .map(|s| IncomingSiteUpdate {
+                        handle: s.handle.trim().to_ascii_lowercase(),
+                        original_handle: s
+                            .original_handle
                             .as_deref()
                             .map(str::trim)
-                            .unwrap_or_default()
-                            .to_owned(),
-                        default: s.is_default,
+                            .filter(|v| !v.is_empty())
+                            .map(str::to_ascii_lowercase),
+                        name: s.name.trim().to_owned(),
+                        locale: s.locale.trim().to_owned(),
+                        url_prefix: s.url_prefix.trim().to_owned(),
+                        url: s.url.as_deref().map(str::trim).map(str::to_owned),
+                        is_default: s.is_default,
                         fallback_site: s
                             .fallback_site
                             .as_deref()
                             .map(str::trim)
                             .filter(|v| !v.is_empty())
                             .map(str::to_owned),
-                    });
+                    })
+                    .collect();
+
+                let matches = match_incoming_sites_to_existing(&normalized, &effective.sites);
+                let effective_next_sites: Vec<SiteConfig> = normalized
+                    .iter()
+                    .zip(matches)
+                    .map(|(inc, matched_idx)| {
+                        let resolved_url = inc.url.clone().unwrap_or_else(|| {
+                            matched_idx
+                                .and_then(|i| effective.sites.get(i))
+                                .map(|s| s.url.clone())
+                                .unwrap_or_default()
+                        });
+                        SiteConfig {
+                            handle: inc.handle.clone(),
+                            name: inc.name.clone(),
+                            locale: inc.locale.clone(),
+                            url_prefix: inc.url_prefix.clone(),
+                            url: resolved_url,
+                            default: inc.is_default,
+                            fallback_site: inc.fallback_site.clone(),
+                        }
+                    })
+                    .collect();
+
+                if effective_next_sites != effective.sites {
+                    updated.sites = effective_next_sites;
+                    sites_patch = Some(normalized);
                 }
-                updated.sites = next_sites.clone();
-                sites_patch = Some(next_sites);
             }
         }
 
@@ -265,6 +423,7 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedSettingsUpdate {
                 brand_name: brand_name_patch,
                 accent_hex: accent_hex_patch,
                 sites: sites_patch,
+                effective_baseline: effective,
                 original_cp_prefix,
                 request,
             });
@@ -280,6 +439,7 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedSettingsUpdate {
             brand_name: brand_name_patch,
             accent_hex: accent_hex_patch,
             sites: sites_patch,
+            effective_baseline: effective,
             original_cp_prefix,
             request,
         })
@@ -525,11 +685,15 @@ pub async fn update(
         brand_name,
         accent_hex,
         sites,
+        effective_baseline,
         original_cp_prefix,
         request,
     } = validated;
 
-    let (updated, digest, _generation) = state
+    let requested_brand_name = brand_name.clone();
+    let requested_accent_hex = accent_hex.clone();
+
+    let (updated, digest, _generation) = match state
         .content_store
         .update_config(|cfg| {
             if let Some(name) = brand_name {
@@ -538,13 +702,39 @@ pub async fn update(
             if let Some(hex) = accent_hex {
                 cfg.brand.accent_hex = hex;
             }
-            if let Some(next_sites) = sites {
-                cfg.sites = next_sites;
+            if let Some(incoming_sites) = sites {
+                cfg.sites = merge_sites_preserving_raw(
+                    &incoming_sites,
+                    &effective_baseline.sites,
+                    &cfg.sites,
+                );
             }
             Ok(())
         })
         .await
-        .map_err(|err| io::Error::other(format!("Failed to update config/stoke.yaml: {err}")))?;
+    {
+        Ok(res) => res,
+        Err(StoreError::Config(err)) => {
+            return handle_settings_validation_error(&request, vec![map_config_error(&err)]);
+        }
+        Err(err) => {
+            return Err(
+                io::Error::other(format!("Failed to update config/stoke.yaml: {err}")).into(),
+            );
+        }
+    };
+
+    let mut env_overrides: Vec<&'static str> = Vec::new();
+    if let Some(ref req_name) = requested_brand_name
+        && updated.brand.name != *req_name
+    {
+        env_overrides.push("STOKE_BRAND_NAME");
+    }
+    if let Some(ref req_hex) = requested_accent_hex
+        && !updated.brand.accent_hex.eq_ignore_ascii_case(req_hex)
+    {
+        env_overrides.push("STOKE_BRAND_ACCENT_HEX");
+    }
 
     record_cp_audit(
         &user,
@@ -570,7 +760,14 @@ pub async fn update(
         .await;
 
     let cp_prefix = original_cp_prefix.trim_end_matches('/');
-    let message = "Settings saved and reloaded.";
+    let message = if env_overrides.is_empty() {
+        "Settings saved and reloaded.".to_owned()
+    } else {
+        format!(
+            "Saved to config/stoke.yaml, but environment override(s) remain active: {}.",
+            env_overrides.join(", ")
+        )
+    };
     if wants_json_api(&request) {
         return Ok(json_no_store(
             StatusCode::OK,
@@ -581,12 +778,13 @@ pub async fn update(
                     "accentHex": updated.brand.accent_hex,
                     "cpPrefix": updated.brand.cp_prefix,
                 },
+                "envOverrides": env_overrides,
                 "message": message,
             }),
         ));
     }
 
-    inertia.flash("success", message);
+    inertia.flash("success", &message);
     Ok(Redirect::to(format!("{cp_prefix}/settings")).into_response())
 }
 
@@ -750,30 +948,46 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedAiSettingsUpdate {
             .await
             .map_err(error_to_axum_response)?;
 
-        let mut updated = (*app_state.content_store.config()).clone();
+        let effective = app_state.content_store.config();
+        let mut updated = (*effective).clone();
         let original_cp_prefix = updated.brand.cp_prefix.clone();
         let mut errors = Vec::new();
+        let mut enabled_patch: Option<bool> = None;
+        let mut draft_only_patch: Option<bool> = None;
         let mut parsed_tier: Option<AiModelTier> = None;
+        let mut embeddings_patch: Option<bool> = None;
 
-        if let Some(enabled) = payload.enabled {
+        if let Some(enabled) = payload.enabled
+            && enabled != effective.ai.enabled
+        {
             updated.ai.enabled = enabled;
+            enabled_patch = Some(enabled);
         }
-        if let Some(draft_only) = payload.draft_only_policy {
+        if let Some(draft_only) = payload.draft_only_policy
+            && draft_only != effective.ai.draft_only_policy
+        {
             updated.ai.draft_only_policy = draft_only;
+            draft_only_patch = Some(draft_only);
         }
         if let Some(ref raw_tier) = payload.model_tier {
             match raw_tier.trim().to_ascii_lowercase().as_str() {
                 "cheapest" => {
-                    updated.ai.model_tier = AiModelTier::Cheapest;
-                    parsed_tier = Some(AiModelTier::Cheapest);
+                    if effective.ai.model_tier != AiModelTier::Cheapest {
+                        updated.ai.model_tier = AiModelTier::Cheapest;
+                        parsed_tier = Some(AiModelTier::Cheapest);
+                    }
                 }
                 "balanced" => {
-                    updated.ai.model_tier = AiModelTier::Balanced;
-                    parsed_tier = Some(AiModelTier::Balanced);
+                    if effective.ai.model_tier != AiModelTier::Balanced {
+                        updated.ai.model_tier = AiModelTier::Balanced;
+                        parsed_tier = Some(AiModelTier::Balanced);
+                    }
                 }
                 "smartest" => {
-                    updated.ai.model_tier = AiModelTier::Smartest;
-                    parsed_tier = Some(AiModelTier::Smartest);
+                    if effective.ai.model_tier != AiModelTier::Smartest {
+                        updated.ai.model_tier = AiModelTier::Smartest;
+                        parsed_tier = Some(AiModelTier::Smartest);
+                    }
                 }
                 other => {
                     errors.push(FieldError::new(
@@ -785,8 +999,11 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedAiSettingsUpdate {
                 }
             }
         }
-        if let Some(embeddings_enabled) = payload.embeddings_enabled {
+        if let Some(embeddings_enabled) = payload.embeddings_enabled
+            && embeddings_enabled != effective.ai.embeddings.enabled
+        {
             updated.ai.embeddings.enabled = embeddings_enabled;
+            embeddings_patch = Some(embeddings_enabled);
         }
 
         updated.brand.cp_prefix = original_cp_prefix.clone();
@@ -803,10 +1020,10 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedAiSettingsUpdate {
                 return Err(rejection);
             }
             return Ok(Self {
-                enabled: payload.enabled,
-                draft_only_policy: payload.draft_only_policy,
+                enabled: enabled_patch,
+                draft_only_policy: draft_only_patch,
                 model_tier: parsed_tier,
-                embeddings_enabled: payload.embeddings_enabled,
+                embeddings_enabled: embeddings_patch,
                 original_cp_prefix,
                 request,
             });
@@ -819,10 +1036,10 @@ impl<S: Send + Sync> FromRequest<S> for ValidatedAiSettingsUpdate {
         }
 
         Ok(Self {
-            enabled: payload.enabled,
-            draft_only_policy: payload.draft_only_policy,
+            enabled: enabled_patch,
+            draft_only_policy: draft_only_patch,
             model_tier: parsed_tier,
-            embeddings_enabled: payload.embeddings_enabled,
+            embeddings_enabled: embeddings_patch,
             original_cp_prefix,
             request,
         })

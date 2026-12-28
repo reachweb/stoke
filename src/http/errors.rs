@@ -263,12 +263,31 @@ where
     message
 }
 
+/// User-facing startup configuration error returned from [`ServiceProvider::boot`] when
+/// `config/stoke.yaml` (or related startup config) cannot be loaded.
+///
+/// Handled cleanly by `Application::run` via `Console::error` on `stderr` without printing a
+/// server stack trace in [`log_reported_server_error`].
+#[derive(Debug)]
+pub struct StartupConfigError(pub String);
+
+impl std::fmt::Display for StartupConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StartupConfigError {}
+
 /// Structured `5xx` error reporter registered with `errors.report_all(...)` alongside
 /// `errors.capture_backtraces(true)` in `src/app.rs`.
 ///
 /// Resolves structured [`Frame`]s lazily and logs up to 12 in-app frames via `tracing::error!`
 /// for operational debugging without ever exposing stack traces to HTTP clients.
 pub fn log_reported_server_error(error: &laravel::Error) {
+    if error.is::<StartupConfigError>() {
+        return;
+    }
     let frames = error.frames();
     let app_frames: Vec<String> = frames
         .iter()

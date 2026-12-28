@@ -138,6 +138,21 @@ export default function SettingsAiPage() {
 
     const handleSave = React.useCallback(async () => {
         if (saving || !isDirty) return;
+        const payload: Record<string, unknown> = {};
+        if (enabled !== aiSettings.enabled) {
+            payload.enabled = enabled;
+        }
+        if (draftOnlyPolicy !== aiSettings.draftOnlyPolicy) {
+            payload.draftOnlyPolicy = draftOnlyPolicy;
+        }
+        if (modelTier !== (aiSettings.modelTier || 'cheapest')) {
+            payload.modelTier = modelTier;
+        }
+        if (embeddingsEnabled !== semanticSearch.enabled) {
+            payload.embeddingsEnabled = embeddingsEnabled;
+        }
+        if (Object.keys(payload).length === 0) return;
+
         setSaving(true);
         setFieldErrors({});
         try {
@@ -147,12 +162,7 @@ export default function SettingsAiPage() {
                     method: 'PUT',
                     credentials: 'same-origin',
                     headers: buildJsonHeaders(),
-                    body: JSON.stringify({
-                        enabled,
-                        draftOnlyPolicy,
-                        modelTier,
-                        embeddingsEnabled,
-                    }),
+                    body: JSON.stringify(payload),
                 },
                 { cpPrefix },
             );
@@ -206,7 +216,20 @@ export default function SettingsAiPage() {
                 setSaving(false);
             }
         }
-    }, [cpPrefix, draftOnlyPolicy, embeddingsEnabled, enabled, isDirty, modelTier, saveUrl, saving]);
+    }, [
+        aiSettings.draftOnlyPolicy,
+        aiSettings.enabled,
+        aiSettings.modelTier,
+        cpPrefix,
+        draftOnlyPolicy,
+        embeddingsEnabled,
+        enabled,
+        isDirty,
+        modelTier,
+        saveUrl,
+        saving,
+        semanticSearch.enabled,
+    ]);
 
     useSaveScope({
         scopeId: 'settings-ai',

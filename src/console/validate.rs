@@ -227,16 +227,32 @@ pub async fn run_workspace_validation(
                 .iter()
                 .any(|d| d.file == "config/stoke.yaml" && d.rule == "yaml_syntax");
             if !config_yaml_syntax_covered {
+                let (field_path, rule, message, fix_hint) = match &store_err {
+                    stoke_core::store::StoreError::Config(
+                        stoke_core::config::ConfigError::UnknownKey { key, .. },
+                    ) => (
+                        Some(key.clone()),
+                        "unknown_config_key".to_owned(),
+                        format!("Unknown configuration key '{key}' in config/stoke.yaml."),
+                        "This file may have been written by a newer version of Stoke. Run `stoke upgrade --binary-only` to update Stoke, or remove the key if it is a typo.".to_owned(),
+                    ),
+                    _ => (
+                        None,
+                        "workspace_load".to_owned(),
+                        format!("Failed to load Stoke workspace: {err_text}"),
+                        "Fix the reported configuration, blueprint, or content error and re-run `stoke validate`.".to_owned(),
+                    ),
+                };
                 diagnostics.push(ValidationDiagnostic {
                     severity: DiagnosticSeverity::Error,
                     category: DiagnosticCategory::Schema,
                     file: "config/stoke.yaml".to_owned(),
-                    field_path: None,
-                    rule: "workspace_load".to_owned(),
+                    field_path,
+                    rule,
                     expected: "Valid Stoke workspace configuration, schemas, and content".to_owned(),
                     actual: truncate_actual(&err_text),
-                    message: format!("Failed to load Stoke workspace: {err_text}"),
-                    fix_hint: "Fix the reported configuration, blueprint, or content error and re-run `stoke validate`.".to_owned(),
+                    message,
+                    fix_hint,
                 });
             }
 

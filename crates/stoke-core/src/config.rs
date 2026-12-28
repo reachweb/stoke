@@ -123,6 +123,17 @@ pub enum ConfigError {
     #[error("invalid configuration structure: {0}")]
     Deserialize(#[from] serde_json::Error),
 
+    /// An unrecognized key appeared in `config/stoke.yaml` (typo or newer Stoke version).
+    #[error("{}", format_unknown_key_error(.key, .path.as_deref()))]
+    UnknownKey {
+        /// Dotted key path (for example `"git.future_key"` or `"unknown_top_level"`).
+        key: String,
+        /// Configuration file path when loaded from disk.
+        path: Option<PathBuf>,
+        /// Underlying serde deserialization error text.
+        detail: String,
+    },
+
     /// The root YAML document was neither empty/null nor a mapping.
     #[error("configuration root must be a YAML mapping")]
     InvalidRootType,
@@ -173,6 +184,31 @@ pub enum ConfigError {
         field: &'static str,
         message: String,
     },
+}
+
+impl ConfigError {
+    /// Attaches the source file `path` to errors that report a configuration filename.
+    #[must_use]
+    pub fn with_path(self, file_path: &Path) -> Self {
+        match self {
+            Self::UnknownKey { key, detail, .. } => Self::UnknownKey {
+                key,
+                path: Some(file_path.to_path_buf()),
+                detail,
+            },
+            other => other,
+        }
+    }
+}
+
+fn format_unknown_key_error(key: &str, path: Option<&Path>) -> String {
+    let file = path.map_or_else(
+        || "config/stoke.yaml".to_owned(),
+        |p| p.display().to_string(),
+    );
+    format!(
+        "unknown key '{key}' in '{file}'. This file may have been written by a newer version of Stoke; run `stoke upgrade --binary-only` to update Stoke, or remove the key if it is a typo."
+    )
 }
 
 /// Top-level Stoke CMS configuration (`config/stoke.yaml`).
@@ -988,8 +1024,37 @@ impl StokeConfig {
             serde_json::Value::Null => Ok(Self::default()),
             serde_json::Value::Object(_) => {
                 expand_env_in_value(&mut value, env)?;
-                Ok(serde_json::from_value(value)?)
+                deserialize_stoke_config(value)
             }
+            _ => Err(ConfigError::InvalidRootType),
+        }
+    }
+
+    /// Reads a raw `config/stoke.yaml` file from disk under the [`MAX_CONFIG_BYTES`] cap.
+    pub fn read_raw_file(path: impl AsRef<Path>) -> Result<String, ConfigError> {
+        read_capped_file(path.as_ref(), MAX_CONFIG_BYTES)
+    }
+
+    /// Parses configuration from a YAML 1.2 string under [`config_yaml_options()`] directly into
+    /// [`StokeConfig`] without expanding `${ENV_VAR}` placeholders, without applying
+    /// `STOKE_*` environment overrides, and without running semantic validation on
+    /// unexpanded placeholders.
+    pub fn load_from_str_raw(raw: &str) -> Result<Self, ConfigError> {
+        if raw.len() > MAX_CONFIG_BYTES {
+            return Err(ConfigError::FileTooLarge {
+                size: raw.len(),
+                max_bytes: MAX_CONFIG_BYTES,
+            });
+        }
+        if is_effectively_empty_yaml(raw) {
+            return Ok(Self::default());
+        }
+
+        let options = config_yaml_options();
+        let value: serde_json::Value = serde_saphyr::from_str_with_options(raw, options)?;
+        match value {
+            serde_json::Value::Null => Ok(Self::default()),
+            serde_json::Value::Object(_) => deserialize_stoke_config(value),
             _ => Err(ConfigError::InvalidRootType),
         }
     }
@@ -1003,18 +1068,8 @@ impl StokeConfig {
     /// verbatim for safe read-modify-write config updates.
     pub fn load_from_file_raw(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let path = path.as_ref();
-        let raw = read_capped_file(path, MAX_CONFIG_BYTES)?;
-        if is_effectively_empty_yaml(&raw) {
-            return Ok(Self::default());
-        }
-
-        let options = config_yaml_options();
-        let value: serde_json::Value = serde_saphyr::from_str_with_options(&raw, options)?;
-        match value {
-            serde_json::Value::Null => Ok(Self::default()),
-            serde_json::Value::Object(_) => Ok(serde_json::from_value(value)?),
-            _ => Err(ConfigError::InvalidRootType),
-        }
+        let raw = Self::read_raw_file(path)?;
+        Self::load_from_str_raw(&raw).map_err(|err| err.with_path(path))
     }
 
     /// Loads configuration from `path` using the process environment.
@@ -1029,7 +1084,7 @@ impl StokeConfig {
     {
         let path = path.as_ref();
         let raw = read_capped_file(path, MAX_CONFIG_BYTES)?;
-        Self::load_from_str_with_env(&raw, env)
+        Self::load_from_str_with_env(&raw, env).map_err(|err| err.with_path(path))
     }
 
     /// Loads configuration from `path`, or returns validated zero-config defaults
@@ -1050,7 +1105,7 @@ impl StokeConfig {
     {
         let path = path.as_ref();
         match read_capped_file(path, MAX_CONFIG_BYTES) {
-            Ok(raw) => Self::load_from_str_with_env(&raw, env),
+            Ok(raw) => Self::load_from_str_with_env(&raw, env).map_err(|err| err.with_path(path)),
             Err(ConfigError::Io { source, .. })
                 if source.kind() == std::io::ErrorKind::NotFound =>
             {
@@ -2070,6 +2125,265 @@ fn is_effectively_empty_yaml(yaml: &str) -> bool {
     })
 }
 
+fn deserialize_stoke_config(value: serde_json::Value) -> Result<StokeConfig, ConfigError> {
+    match serde_json::from_value::<StokeConfig>(value.clone()) {
+        Ok(cfg) => Ok(cfg),
+        Err(err) => {
+            let detail = err.to_string();
+            if let Some(key) = extract_unknown_config_key(&value, &detail) {
+                Err(ConfigError::UnknownKey {
+                    key,
+                    path: None,
+                    detail,
+                })
+            } else {
+                Err(ConfigError::Deserialize(err))
+            }
+        }
+    }
+}
+
+fn extract_unknown_config_key(value: &serde_json::Value, detail: &str) -> Option<String> {
+    let bare = parse_serde_unknown_field_name(detail)?;
+    find_unknown_config_key(value).or_else(|| Some(bare.to_owned()))
+}
+
+fn parse_serde_unknown_field_name(detail: &str) -> Option<&str> {
+    let rest = detail.strip_prefix("unknown field `")?;
+    let end = rest.find('`')?;
+    Some(&rest[..end])
+}
+
+fn find_unknown_in_object(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    prefix: &str,
+    allowed: &[&str],
+) -> Option<String> {
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Some(if prefix.is_empty() {
+                key.clone()
+            } else {
+                format!("{prefix}.{key}")
+            });
+        }
+    }
+    None
+}
+
+fn find_unknown_config_key(value: &serde_json::Value) -> Option<String> {
+    const ROOT_KEYS: &[&str] = &[
+        "brand", "sites", "storage", "media", "git", "cache", "auth", "mcp", "ai",
+    ];
+    const BRAND_KEYS: &[&str] = &["name", "logo_svg", "accent_hex", "cp_prefix"];
+    const SITE_KEYS: &[&str] = &[
+        "handle",
+        "name",
+        "locale",
+        "url_prefix",
+        "url",
+        "default",
+        "fallback_site",
+    ];
+    const STORAGE_KEYS: &[&str] = &[
+        "default_disk",
+        "asset_root",
+        "image_cache_dir",
+        "html_cache_dir",
+        "disks",
+    ];
+    const DISK_KEYS: &[&str] = &[
+        "driver",
+        "root",
+        "url",
+        "bucket",
+        "region",
+        "prefix",
+        "endpoint",
+        "path_style",
+        "connect_timeout_ms",
+        "timeout_ms",
+        "server_side_encryption",
+        "kms_key_id",
+        "bucket_key_enabled",
+        "storage_class",
+        "visibility",
+    ];
+    const MEDIA_KEYS: &[&str] = &[
+        "presets",
+        "max_width",
+        "max_height",
+        "max_upload_bytes",
+        "allowed_mime_types",
+    ];
+    const MEDIA_PRESET_KEYS: &[&str] = &["width", "height", "fit", "quality", "format"];
+    const GIT_KEYS: &[&str] = &[
+        "enabled",
+        "branch",
+        "remote",
+        "auto_commit",
+        "auto_push",
+        "track_media",
+        "commit_template",
+        "batch_commit_template",
+        "queue",
+        "push_mode",
+        "pr_branch",
+        "pr_branch_prefix",
+        "pr_draft",
+        "conflict_strategy",
+        "commit_ci_skip",
+        "auth",
+    ];
+    const GIT_QUEUE_KEYS: &[&str] = &["enabled", "dispatch_delay_seconds", "in_process_fallback"];
+    const GIT_AUTH_KEYS: &[&str] = &[
+        "method",
+        "github_app_id",
+        "github_installation_id",
+        "github_api_base_url",
+        "username",
+        "bot_name",
+        "bot_email",
+        "ssh_known_hosts_path",
+    ];
+    const CACHE_KEYS: &[&str] = &["enabled", "ttl_seconds"];
+    const AUTH_KEYS: &[&str] = &["remember_days"];
+    const MCP_KEYS: &[&str] = &[
+        "enabled",
+        "http_path",
+        "allowed_origins",
+        "draft_only_policy",
+        "rate_limit_rpm",
+    ];
+    const AI_KEYS: &[&str] = &[
+        "enabled",
+        "provider",
+        "fallback_providers",
+        "model_tier",
+        "draft_only_policy",
+        "max_steps",
+        "max_tokens_per_request",
+        "daily_token_budget",
+        "rate_limit_rpm",
+        "embeddings",
+        "media",
+    ];
+    const AI_EMBEDDINGS_KEYS: &[&str] = &[
+        "enabled",
+        "dimensions",
+        "cache_ttl_days",
+        "auto_index_on_save",
+    ];
+    const AI_MEDIA_KEYS: &[&str] = &[
+        "alt_text_enabled",
+        "image_generation_enabled",
+        "audio_narration_enabled",
+        "transcription_enabled",
+        "max_attachment_bytes",
+    ];
+
+    let root = value.as_object()?;
+    if let Some(k) = find_unknown_in_object(root, "", ROOT_KEYS) {
+        return Some(k);
+    }
+    if let Some(brand) = root.get("brand").and_then(serde_json::Value::as_object)
+        && let Some(k) = find_unknown_in_object(brand, "brand", BRAND_KEYS)
+    {
+        return Some(k);
+    }
+    if let Some(sites) = root.get("sites").and_then(serde_json::Value::as_array) {
+        for (idx, site) in sites.iter().enumerate() {
+            if let Some(obj) = site.as_object()
+                && let Some(k) = find_unknown_in_object(obj, &format!("sites[{idx}]"), SITE_KEYS)
+            {
+                return Some(k);
+            }
+        }
+    }
+    if let Some(storage) = root.get("storage").and_then(serde_json::Value::as_object) {
+        if let Some(k) = find_unknown_in_object(storage, "storage", STORAGE_KEYS) {
+            return Some(k);
+        }
+        if let Some(disks) = storage.get("disks").and_then(serde_json::Value::as_object) {
+            for (disk_name, disk_val) in disks {
+                if let Some(obj) = disk_val.as_object()
+                    && let Some(k) = find_unknown_in_object(
+                        obj,
+                        &format!("storage.disks.{disk_name}"),
+                        DISK_KEYS,
+                    )
+                {
+                    return Some(k);
+                }
+            }
+        }
+    }
+    if let Some(media) = root.get("media").and_then(serde_json::Value::as_object) {
+        if let Some(k) = find_unknown_in_object(media, "media", MEDIA_KEYS) {
+            return Some(k);
+        }
+        if let Some(presets) = media.get("presets").and_then(serde_json::Value::as_object) {
+            for (preset_name, preset_val) in presets {
+                if let Some(obj) = preset_val.as_object()
+                    && let Some(k) = find_unknown_in_object(
+                        obj,
+                        &format!("media.presets.{preset_name}"),
+                        MEDIA_PRESET_KEYS,
+                    )
+                {
+                    return Some(k);
+                }
+            }
+        }
+    }
+    if let Some(git) = root.get("git").and_then(serde_json::Value::as_object) {
+        if let Some(k) = find_unknown_in_object(git, "git", GIT_KEYS) {
+            return Some(k);
+        }
+        if let Some(queue) = git.get("queue").and_then(serde_json::Value::as_object)
+            && let Some(k) = find_unknown_in_object(queue, "git.queue", GIT_QUEUE_KEYS)
+        {
+            return Some(k);
+        }
+        if let Some(git_auth) = git.get("auth").and_then(serde_json::Value::as_object)
+            && let Some(k) = find_unknown_in_object(git_auth, "git.auth", GIT_AUTH_KEYS)
+        {
+            return Some(k);
+        }
+    }
+    if let Some(cache) = root.get("cache").and_then(serde_json::Value::as_object)
+        && let Some(k) = find_unknown_in_object(cache, "cache", CACHE_KEYS)
+    {
+        return Some(k);
+    }
+    if let Some(auth) = root.get("auth").and_then(serde_json::Value::as_object)
+        && let Some(k) = find_unknown_in_object(auth, "auth", AUTH_KEYS)
+    {
+        return Some(k);
+    }
+    if let Some(mcp) = root.get("mcp").and_then(serde_json::Value::as_object)
+        && let Some(k) = find_unknown_in_object(mcp, "mcp", MCP_KEYS)
+    {
+        return Some(k);
+    }
+    if let Some(ai) = root.get("ai").and_then(serde_json::Value::as_object) {
+        if let Some(k) = find_unknown_in_object(ai, "ai", AI_KEYS) {
+            return Some(k);
+        }
+        if let Some(emb) = ai.get("embeddings").and_then(serde_json::Value::as_object)
+            && let Some(k) = find_unknown_in_object(emb, "ai.embeddings", AI_EMBEDDINGS_KEYS)
+        {
+            return Some(k);
+        }
+        if let Some(ai_media) = ai.get("media").and_then(serde_json::Value::as_object)
+            && let Some(k) = find_unknown_in_object(ai_media, "ai.media", AI_MEDIA_KEYS)
+        {
+            return Some(k);
+        }
+    }
+    None
+}
+
 fn is_valid_hex_color(value: &str) -> bool {
     let Some(hex) = value.strip_prefix('#') else {
         return false;
@@ -2988,27 +3302,73 @@ sites:
 
     #[test]
     fn denies_unknown_fields_in_top_level_and_nested_sections() {
+        // Guard: every key serialized by `StokeConfig::default()` must be recognized by the
+        // unknown-key walker so newly added config fields are never misclassified.
+        let default_json = serde_json::to_value(StokeConfig::default()).expect("serialize default");
+        assert_eq!(find_unknown_config_key(&default_json), None);
+
         let cases = [
-            "unknown_top_level: true\n",
-            "brand:\n  typo_field: 1\n",
-            "sites:\n  - handle: default\n    default: true\n    extra: 1\n",
-            "storage:\n  extra_storage: 1\n",
-            "storage:\n  disks:\n    public:\n      driver: local\n      root: storage/a\n      unknown_disk: 1\n",
-            "media:\n  unknown_media: 1\n",
-            "media:\n  presets:\n    thumb:\n      width: 100\n      unknown_preset: 1\n",
-            "git:\n  unknown_git: true\n",
-            "cache:\n  unknown_cache: true\n",
-            "mcp:\n  unknown_mcp: true\n",
+            ("unknown_top_level: true\n", "unknown_top_level"),
+            ("brand:\n  typo_field: 1\n", "brand.typo_field"),
+            (
+                "sites:\n  - handle: default\n    default: true\n    extra: 1\n",
+                "sites[0].extra",
+            ),
+            ("storage:\n  extra_storage: 1\n", "storage.extra_storage"),
+            (
+                "storage:\n  disks:\n    public:\n      driver: local\n      root: storage/a\n      unknown_disk: 1\n",
+                "storage.disks.public.unknown_disk",
+            ),
+            ("media:\n  unknown_media: 1\n", "media.unknown_media"),
+            (
+                "media:\n  presets:\n    thumb:\n      width: 100\n      unknown_preset: 1\n",
+                "media.presets.thumb.unknown_preset",
+            ),
+            ("git:\n  unknown_git: true\n", "git.unknown_git"),
+            ("cache:\n  unknown_cache: true\n", "cache.unknown_cache"),
+            ("auth:\n  unknown_auth: true\n", "auth.unknown_auth"),
+            ("mcp:\n  unknown_mcp: true\n", "mcp.unknown_mcp"),
+            ("ai:\n  unknown_ai: true\n", "ai.unknown_ai"),
+            (
+                "ai:\n  embeddings:\n    unknown_emb: true\n",
+                "ai.embeddings.unknown_emb",
+            ),
+            (
+                "ai:\n  media:\n    unknown_ai_media: true\n",
+                "ai.media.unknown_ai_media",
+            ),
         ];
 
-        for yaml in cases {
+        for (yaml, expected_key) in cases {
             let err = StokeConfig::load_from_str_with_env(yaml, no_env())
                 .expect_err("unknown field must be rejected");
+            match &err {
+                ConfigError::UnknownKey { key, .. } => {
+                    assert_eq!(key, expected_key, "wrong dotted key for {yaml:?}");
+                }
+                other => panic!("expected UnknownKey error for {yaml:?}, got: {other:?}"),
+            }
+            let rendered = err.to_string();
+            assert!(rendered.contains(expected_key), "got: {rendered}");
+            assert!(rendered.contains("config/stoke.yaml"), "got: {rendered}");
+            assert!(rendered.contains("newer version"), "got: {rendered}");
             assert!(
-                matches!(err, ConfigError::Deserialize(_)),
-                "expected Deserialize error for {yaml:?}, got: {err:?}"
+                rendered.contains("stoke upgrade --binary-only"),
+                "got: {rendered}"
             );
         }
+
+        // Loading from a real file attaches the path to the UnknownKey error.
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let cfg_path = dir.path().join("config/stoke.yaml");
+        std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+        std::fs::write(&cfg_path, "git:\n  future_key: true\n").unwrap();
+        let file_err = StokeConfig::load_from_file_with_env(&cfg_path, no_env())
+            .expect_err("unknown key in file must fail");
+        let msg = file_err.to_string();
+        assert!(msg.contains("git.future_key"), "got: {msg}");
+        assert!(msg.contains(&cfg_path.display().to_string()), "got: {msg}");
+        assert!(msg.contains("stoke upgrade --binary-only"), "got: {msg}");
     }
 
     #[test]

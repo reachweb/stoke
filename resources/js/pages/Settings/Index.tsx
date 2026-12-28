@@ -57,6 +57,31 @@ interface ReindexRunResult {
     message: string;
 }
 
+interface EditableSiteRow extends SettingsSiteDto {
+    originalHandle: string | null;
+    initialUrl: string;
+}
+
+function toEditableSites(list: SettingsSiteDto[]): EditableSiteRow[] {
+    return list.map((s) => ({
+        ...s,
+        originalHandle: s.handle,
+        initialUrl: s.url ?? '',
+    }));
+}
+
+function serializeComparableSite(s: SettingsSiteDto) {
+    return {
+        handle: s.handle,
+        name: s.name,
+        locale: s.locale,
+        urlPrefix: s.urlPrefix,
+        url: s.url ?? '',
+        isDefault: s.isDefault,
+        fallbackSite: s.fallbackSite ?? null,
+    };
+}
+
 /**
  * Control Panel Brand Settings, Multi-Site, Image Presets & On-Demand Maintenance UI
  * (`T4.11`, Paraframe `frame:sct0gptdt2`).
@@ -87,7 +112,7 @@ export default function SettingsIndexPage() {
     });
     const [brandName, setBrandName] = React.useState(props.brand.name);
     const [accentHex, setAccentHex] = React.useState(props.brand.accentHex);
-    const [sites, setSites] = React.useState<SettingsSiteDto[]>(() => structuredClone(props.sites));
+    const [sites, setSites] = React.useState<EditableSiteRow[]>(() => toEditableSites(props.sites));
     const [saving, setSaving] = React.useState(false);
     const [fieldErrors, setFieldErrors] = React.useState<Record<string, string>>({});
 
@@ -100,21 +125,26 @@ export default function SettingsIndexPage() {
     React.useEffect(() => {
         setBrandName(props.brand.name);
         setAccentHex(props.brand.accentHex);
-        setSites(structuredClone(props.sites));
+        setSites(toEditableSites(props.sites));
     }, [props.brand.accentHex, props.brand.name, props.sites]);
 
-    const isDirty = React.useMemo(() => {
-        if (brandName !== props.brand.name) return true;
-        if (accentHex.toUpperCase() !== props.brand.accentHex.toUpperCase()) return true;
-        return JSON.stringify(sites) !== JSON.stringify(props.sites);
-    }, [accentHex, brandName, props.brand.accentHex, props.brand.name, props.sites, sites]);
+    const brandNameDirty = brandName.trim() !== props.brand.name.trim();
+    const accentHexDirty =
+        accentHex.trim().toUpperCase() !== props.brand.accentHex.trim().toUpperCase();
+    const sitesDirty = React.useMemo(
+        () =>
+            JSON.stringify(sites.map(serializeComparableSite)) !==
+            JSON.stringify(props.sites.map(serializeComparableSite)),
+        [props.sites, sites],
+    );
+    const isDirty = brandNameDirty || accentHexDirty || sitesDirty;
 
     const contrast = React.useMemo(() => evaluateAccentContrast(accentHex), [accentHex]);
 
     const handleDiscard = () => {
         setBrandName(props.brand.name);
         setAccentHex(props.brand.accentHex);
-        setSites(structuredClone(props.sites));
+        setSites(toEditableSites(props.sites));
         setFieldErrors({});
         applyBrandAccent(props.brand.accentHex);
         toast('Discarded unsaved settings changes.');
@@ -122,6 +152,34 @@ export default function SettingsIndexPage() {
 
     const handleSave = React.useCallback(async () => {
         if (saving || !isDirty) return;
+        const payload: Record<string, unknown> = {};
+        if (brandNameDirty) {
+            payload.brandName = brandName.trim();
+        }
+        if (accentHexDirty) {
+            payload.accentHex = accentHex.trim();
+        }
+        if (sitesDirty) {
+            payload.sites = sites.map((s) => {
+                const entry: Record<string, unknown> = {
+                    handle: s.handle,
+                    name: s.name,
+                    locale: s.locale,
+                    urlPrefix: s.urlPrefix,
+                    isDefault: s.isDefault,
+                    fallbackSite: s.fallbackSite ?? null,
+                };
+                if (s.originalHandle !== null) {
+                    entry.originalHandle = s.originalHandle;
+                }
+                if (s.originalHandle === null || (s.url ?? '') !== s.initialUrl) {
+                    entry.url = s.url ?? '';
+                }
+                return entry;
+            });
+        }
+        if (Object.keys(payload).length === 0) return;
+
         setSaving(true);
         setFieldErrors({});
         try {
@@ -129,23 +187,12 @@ export default function SettingsIndexPage() {
                 method: 'PUT',
                 credentials: 'same-origin',
                 headers: buildJsonHeaders(),
-                body: JSON.stringify({
-                    brandName: brandName.trim(),
-                    accentHex: accentHex.trim(),
-                    sites: sites.map((s) => ({
-                        handle: s.handle,
-                        name: s.name,
-                        locale: s.locale,
-                        urlPrefix: s.urlPrefix,
-                        url: s.url ?? '',
-                        isDefault: s.isDefault,
-                        fallbackSite: s.fallbackSite ?? null,
-                    })),
-                }),
+                body: JSON.stringify(payload),
             });
             const body = (await resp.json().catch(() => ({}))) as {
                 ok?: boolean;
                 message?: string;
+                envOverrides?: string[];
                 errors?: Record<string, unknown>;
             };
             if (!resp.ok) {
@@ -155,15 +202,31 @@ export default function SettingsIndexPage() {
                 toast.error(body.message || `Failed to save settings (${resp.status}).`);
                 return;
             }
-            applyBrandAccent(accentHex.trim());
-            toast.success(body.message || 'Settings saved and reloaded.');
+            if (accentHexDirty) {
+                applyBrandAccent(accentHex.trim());
+            }
+            if (Array.isArray(body.envOverrides) && body.envOverrides.length > 0) {
+                toast.warning(body.message || 'Saved, but environment overrides remain active.');
+            } else {
+                toast.success(body.message || 'Settings saved and reloaded.');
+            }
             router.reload();
         } catch {
             toast.error('Network error while saving settings.');
         } finally {
             setSaving(false);
         }
-    }, [accentHex, brandName, isDirty, props.saveUrl, saving, sites]);
+    }, [
+        accentHex,
+        accentHexDirty,
+        brandName,
+        brandNameDirty,
+        isDirty,
+        props.saveUrl,
+        saving,
+        sites,
+        sitesDirty,
+    ]);
 
     useSaveScope({
         scopeId: 'settings-index',
@@ -726,6 +789,8 @@ export default function SettingsIndexPage() {
                                                     ...prev,
                                                     {
                                                         handle: `site_${prev.length + 1}`,
+                                                        originalHandle: null,
+                                                        initialUrl: '',
                                                         name: `Site ${prev.length + 1}`,
                                                         locale: 'en',
                                                         urlPrefix: `/site-${prev.length + 1}`,

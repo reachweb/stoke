@@ -58,7 +58,7 @@ Stoke is a compiled Rust flat-file CMS built on `laravel-rust`. Content, schemas
 
 ## `config/stoke.yaml` Reference
 
-String values support `${ENV_VAR}` and `${ENV_VAR:-default}` interpolation. Environment overrides (`STOKE_*`) apply after YAML load. Every section uses `deny_unknown_fields`.
+String values support `${ENV_VAR}` and `${ENV_VAR:-default}` interpolation. Environment overrides (`STOKE_*`) apply after YAML load. Control Panel settings saves (`/cp/settings`, `/cp/settings/ai`, `/cp/settings/tokens/policy`) only submit and patch keys that changed in `config/stoke.yaml` — preserving untouched `${...}` placeholders, active `STOKE_*` overrides, existing key order, quoting, and comments without writing omitted defaults. Every section uses `deny_unknown_fields`; unrecognized keys exit cleanly on `stderr` (never panicking or polluting `stoke mcp` `stdout`) naming the file and key and suggesting `stoke upgrade --binary-only` when a config came from a newer Stoke release.
 
 ```yaml
 brand:

@@ -574,4 +574,139 @@ describe('Globals/Edit & Settings/Index (T4.11)', () => {
             expect(screen.getByTestId('reindex-result')).toHaveTextContent('16 indexed');
         });
     });
+
+    it('sends only changed fields from Settings/Index so untouched placeholders and sites are never overwritten', async () => {
+        const settingsPayload: SettingsIndexPayload = {
+            brand: {
+                name: 'Fieldnotes Studio',
+                accentHex: '#1B1B1F',
+                cpPrefix: '/cp',
+                accentPresets: ['#1B1B1F', '#1D4ED8'],
+            },
+            sites: [
+                {
+                    handle: 'default',
+                    name: 'Fieldnotes Journal',
+                    locale: 'en',
+                    urlPrefix: '/',
+                    url: 'http://127.0.0.1:8462',
+                    domain: '127.0.0.1:8462',
+                    isDefault: true,
+                    fallbackSite: null,
+                },
+            ],
+            media: {
+                maxUploadBytes: 5242880,
+                maxUploadLabel: '5.0 MB',
+                maxWidth: 4096,
+                maxHeight: 4096,
+                allowedMimeTypes: ['image/png', 'image/jpeg'],
+                presets: [],
+            },
+            git: { enabled: false, branch: 'main', autoCommit: false, commitTemplate: '' },
+            mcp: {
+                enabled: true,
+                httpPath: '/mcp',
+                draftOnlyPolicy: true,
+                rateLimitPerMinute: 120,
+                activeTokenCount: 0,
+            },
+            users: [],
+            roles: [],
+            maintenance: {
+                entriesCount: 1,
+                termsCount: 0,
+                blueprintsCount: 1,
+                globalsCount: 1,
+                assetsCount: 0,
+                configPath: 'config/stoke.yaml',
+                validateUrl: '/cp/settings/validate',
+                reindexUrl: '/cp/settings/reindex',
+            },
+            saveUrl: '/cp/settings',
+        };
+        mockPageProps = { ...sharedBase, ...settingsPayload };
+
+        const fetchMock = vi.fn().mockResolvedValue(
+            new Response(JSON.stringify({ ok: true, message: 'Settings saved and reloaded.' }), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+            }),
+        );
+        globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+        const { unmount } = render(
+            <TooltipProvider>
+                <SettingsIndexPage />
+            </TooltipProvider>,
+        );
+
+        // 1. Change ONLY brand name -> payload must contain ONLY brandName (no accentHex, no sites)
+        fireEvent.change(screen.getByLabelText(/brand name/i), {
+            target: { value: 'Renamed Studio' },
+        });
+        await act(async () => {
+            fireEvent.click(screen.getByRole('button', { name: /save changes/i }));
+        });
+        await waitFor(() => {
+            expect(fetchMock).toHaveBeenCalledTimes(1);
+        });
+        const firstBody = JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body));
+        expect(firstBody).toEqual({ brandName: 'Renamed Studio' });
+
+        unmount();
+        fetchMock.mockClear();
+
+        // 2. Change ONLY accent color -> payload must contain ONLY accentHex (no brandName, no sites)
+        const { unmount: unmount2 } = render(
+            <TooltipProvider>
+                <SettingsIndexPage />
+            </TooltipProvider>,
+        );
+        fireEvent.change(screen.getByLabelText(/accent color/i), {
+            target: { value: '#1D4ED8' },
+        });
+        await act(async () => {
+            fireEvent.click(screen.getByRole('button', { name: /save changes/i }));
+        });
+        await waitFor(() => {
+            expect(fetchMock).toHaveBeenCalledTimes(1);
+        });
+        const secondBody = JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body));
+        expect(secondBody).toEqual({ accentHex: '#1D4ED8' });
+
+        unmount2();
+        fetchMock.mockClear();
+
+        // 3. Edit ONLY a site name -> payload must contain ONLY sites (no brandName/accentHex) and
+        //    must omit the untouched resolved site URL while sending originalHandle.
+        render(
+            <TooltipProvider>
+                <SettingsIndexPage />
+            </TooltipProvider>,
+        );
+        fireEvent.click(screen.getByRole('button', { name: /manage sites/i }));
+        const siteNameInput = screen.getByDisplayValue('Fieldnotes Journal');
+        fireEvent.change(siteNameInput, { target: { value: 'Fieldnotes UK' } });
+        await act(async () => {
+            fireEvent.click(screen.getByRole('button', { name: /save changes/i }));
+        });
+        await waitFor(() => {
+            expect(fetchMock).toHaveBeenCalledTimes(1);
+        });
+        const thirdBody = JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body));
+        expect(thirdBody.brandName).toBeUndefined();
+        expect(thirdBody.accentHex).toBeUndefined();
+        expect(thirdBody.sites).toEqual([
+            {
+                handle: 'default',
+                originalHandle: 'default',
+                name: 'Fieldnotes UK',
+                locale: 'en',
+                urlPrefix: '/',
+                isDefault: true,
+                fallbackSite: null,
+            },
+        ]);
+    });
 });

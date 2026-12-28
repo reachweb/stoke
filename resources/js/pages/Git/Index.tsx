@@ -1128,103 +1128,125 @@ export default function GitIndexPage() {
                             <h1 className="text-[24px] font-semibold tracking-[-0.02em] text-ink leading-tight">
                                 Git
                             </h1>
-                            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 pt-0.5 text-[12.5px] text-ink-secondary">
-                                <span className="inline-flex items-center gap-1.5 rounded-sm border border-border bg-surface px-2 py-0.5 font-mono text-[12px] font-medium text-ink">
-                                    <GitBranch
-                                        className="h-3.5 w-3.5 text-signal-strong"
-                                        strokeWidth={1.75}
-                                        aria-hidden="true"
-                                    />
-                                    <span>{summary.branch}</span>
-                                </span>
-
-                                {summary.isRepo && remote && (
-                                    <span
-                                        data-testid="git-remote-badge"
-                                        className="inline-flex items-center gap-1.5 rounded-sm border border-border bg-subtle px-2 py-0.5 font-mono text-[12px] text-ink-secondary"
-                                    >
-                                        {remote.githubRepo || remote.isGithubCom ? (
-                                            <GitHubIcon
-                                                className="h-3.5 w-3.5 shrink-0 text-ink-muted"
+                            {(summary.isRepo ||
+                                Boolean(autoSyncPillLabel) ||
+                                pendingMutationsCount > 0) && (
+                                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 pt-0.5 text-[12.5px] text-ink-secondary">
+                                    {summary.isRepo && (
+                                        <span className="inline-flex items-center gap-1.5 rounded-sm border border-border bg-surface px-2 py-0.5 font-mono text-[12px] font-medium text-ink">
+                                            <GitBranch
+                                                className="h-3.5 w-3.5 text-signal-strong"
                                                 strokeWidth={1.75}
                                                 aria-hidden="true"
                                             />
-                                        ) : (
-                                            <Globe2
-                                                className="h-3.5 w-3.5 shrink-0 text-ink-muted"
+                                            <span>{summary.branch}</span>
+                                        </span>
+                                    )}
+
+                                    {summary.isRepo && remote && (
+                                        <span
+                                            data-testid="git-remote-badge"
+                                            className="inline-flex items-center gap-1.5 rounded-sm border border-border bg-subtle px-2 py-0.5 font-mono text-[12px] text-ink-secondary"
+                                        >
+                                            {remote.githubRepo || remote.isGithubCom ? (
+                                                <GitHubIcon
+                                                    className="h-3.5 w-3.5 shrink-0 text-ink-muted"
+                                                    strokeWidth={1.75}
+                                                    aria-hidden="true"
+                                                />
+                                            ) : (
+                                                <Globe2
+                                                    className="h-3.5 w-3.5 shrink-0 text-ink-muted"
+                                                    strokeWidth={1.75}
+                                                    aria-hidden="true"
+                                                />
+                                            )}
+                                            <span>{formatRemoteLabel(remote)}</span>
+                                        </span>
+                                    )}
+
+                                    {summary.isRepo && remote?.hasEmbeddedCredentials && (
+                                        <span
+                                            data-testid="git-embedded-creds-warning"
+                                            className="inline-flex items-center gap-1 rounded-sm border border-danger-border bg-danger-soft px-2 py-0.5 text-[11.5px] font-medium text-danger"
+                                        >
+                                            <AlertTriangle
+                                                className="h-3 w-3 shrink-0"
+                                                aria-hidden="true"
+                                            />
+                                            <span>Remove credentials from remote URL</span>
+                                        </span>
+                                    )}
+
+                                    {summary.isRepo && summary.ahead > 0 && (
+                                        <span className="inline-flex items-center gap-1 tabular-nums text-ink-secondary">
+                                            <ArrowUp
+                                                className="h-3.5 w-3.5 text-ink-muted"
+                                                aria-hidden="true"
+                                            />
+                                            <span>
+                                                {summary.ahead} ahead of {remoteName}
+                                                {summary.behind > 0
+                                                    ? ` · ${summary.behind} behind`
+                                                    : ''}
+                                            </span>
+                                        </span>
+                                    )}
+
+                                    {summary.isRepo && summary.ahead === 0 && summary.behind > 0 && (
+                                        <span className="inline-flex items-center gap-1 tabular-nums text-ink-secondary">
+                                            <ArrowDown
+                                                className="h-3.5 w-3.5 text-ink-muted"
+                                                aria-hidden="true"
+                                            />
+                                            <span>
+                                                {summary.behind} behind {remoteName}
+                                            </span>
+                                        </span>
+                                    )}
+
+                                    {summary.isRepo && summary.lastCommitRelative && (
+                                        <span className="text-ink-muted">
+                                            · Last committed {summary.lastCommitRelative}
+                                            {summary.lastCommitAuthor
+                                                ? ` by ${summary.lastCommitAuthor}`
+                                                : ''}
+                                        </span>
+                                    )}
+
+                                    {autoSyncPillLabel && (
+                                        <span
+                                            data-testid="git-autosync-pill"
+                                            className="inline-flex items-center gap-1.5 rounded-sm border border-border bg-subtle px-2 py-0.5 text-[11.5px] font-medium text-ink-secondary"
+                                        >
+                                            <Timer
+                                                className="h-3 w-3 text-ink-muted"
                                                 strokeWidth={1.75}
                                                 aria-hidden="true"
                                             />
-                                        )}
-                                        <span>{formatRemoteLabel(remote)}</span>
-                                    </span>
-                                )}
-
-                                {summary.isRepo && remote?.hasEmbeddedCredentials && (
-                                    <span
-                                        data-testid="git-embedded-creds-warning"
-                                        className="inline-flex items-center gap-1 rounded-sm border border-danger-border bg-danger-soft px-2 py-0.5 text-[11.5px] font-medium text-danger"
-                                    >
-                                        <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
-                                        <span>Remove credentials from remote URL</span>
-                                    </span>
-                                )}
-
-                                {summary.isRepo && summary.ahead > 0 && (
-                                    <span className="inline-flex items-center gap-1 tabular-nums text-ink-secondary">
-                                        <ArrowUp className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
-                                        <span>
-                                            {summary.ahead} ahead of {remoteName}
-                                            {summary.behind > 0 ? ` · ${summary.behind} behind` : ''}
+                                            <span>{autoSyncPillLabel}</span>
                                         </span>
-                                    </span>
-                                )}
+                                    )}
 
-                                {summary.isRepo && summary.ahead === 0 && summary.behind > 0 && (
-                                    <span className="inline-flex items-center gap-1 tabular-nums text-ink-secondary">
-                                        <ArrowDown className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
-                                        <span>
-                                            {summary.behind} behind {remoteName}
+                                    {pendingMutationsCount > 0 && (
+                                        <span
+                                            data-testid="git-pending-mutations-pill"
+                                            className="inline-flex items-center gap-1 rounded-sm border border-scheduled/25 bg-scheduled-soft px-2 py-0.5 font-mono text-[11.5px] font-medium text-scheduled tabular-nums"
+                                        >
+                                            <Clock
+                                                className="h-3 w-3"
+                                                strokeWidth={1.75}
+                                                aria-hidden="true"
+                                            />
+                                            <span>
+                                                {pendingMutationsCount}{' '}
+                                                {pendingMutationsCount === 1 ? 'edit' : 'edits'}{' '}
+                                                queued
+                                            </span>
                                         </span>
-                                    </span>
-                                )}
-
-                                {summary.isRepo && summary.lastCommitRelative && (
-                                    <span className="text-ink-muted">
-                                        · Last committed {summary.lastCommitRelative}
-                                        {summary.lastCommitAuthor
-                                            ? ` by ${summary.lastCommitAuthor}`
-                                            : ''}
-                                    </span>
-                                )}
-
-                                {autoSyncPillLabel && (
-                                    <span
-                                        data-testid="git-autosync-pill"
-                                        className="inline-flex items-center gap-1.5 rounded-sm border border-border bg-subtle px-2 py-0.5 text-[11.5px] font-medium text-ink-secondary"
-                                    >
-                                        <Timer
-                                            className="h-3 w-3 text-ink-muted"
-                                            strokeWidth={1.75}
-                                            aria-hidden="true"
-                                        />
-                                        <span>{autoSyncPillLabel}</span>
-                                    </span>
-                                )}
-
-                                {pendingMutationsCount > 0 && (
-                                    <span
-                                        data-testid="git-pending-mutations-pill"
-                                        className="inline-flex items-center gap-1 rounded-sm border border-scheduled/25 bg-scheduled-soft px-2 py-0.5 font-mono text-[11.5px] font-medium text-scheduled tabular-nums"
-                                    >
-                                        <Clock className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
-                                        <span>
-                                            {pendingMutationsCount}{' '}
-                                            {pendingMutationsCount === 1 ? 'edit' : 'edits'} queued
-                                        </span>
-                                    </span>
-                                )}
-                            </div>
+                                    )}
+                                </div>
+                            )}
                         </div>
 
                         <div className="flex flex-wrap items-center gap-2">
