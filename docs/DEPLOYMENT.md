@@ -31,10 +31,11 @@ Never commit `.env` or bake secrets into container images. Outside `APP_ENV=loca
 | `STOKE_TRUSTED_PROXIES` | Recommended behind Caddy/Nginx/Herd TLS | Fail-closed comma-separated proxy IPs/CIDRs (e.g. `127.0.0.1` or `10.0.0.0/8`) trusted for `X-Forwarded-For` and `X-Forwarded-Proto` across HTTP (`TrustProxies`) and `ReverbHardeningMiddleware`. Unset by default (all `X-Forwarded-*` headers stripped). Required behind a TLS-terminating proxy so `Redirect::back()` keeps `https://` and Control Panel Inertia history encryption enables. |
 | `STOKE_TRUSTED_FORWARDED_HEADERS` | Optional | Comma-separated allowlist of forwarded headers passed to `middleware.trust_forwarded_headers(...)` (`laravel-rust v0.6.0`, e.g. `X-Forwarded-For,X-Forwarded-Proto`). Restricts which `X-Forwarded-*` headers a trusted proxy may set so proxies that pass client `X-Forwarded-Host` verbatim cannot spoof request hosts. Fails closed at boot on unknown header names. |
 | `STOKE_AUTH_REMEMBER_DAYS` | Optional | Override `auth.remember_days` (default `30` days, max `400`). |
-| `STOKE_PRUNE_AUTOSAVES_DAYS`, `STOKE_PRUNE_WEBHOOK_DELIVERIES_DAYS`, `STOKE_PRUNE_AUDIT_LOGS_DAYS`, `STOKE_PRUNE_AI_CONVERSATIONS_DAYS` | Optional | Retention windows in days for daily `stoke maintenance:prune` (`30`, `30`, `90`, `30` by default; `0` disables pruning for that table). |
+| `STOKE_PRUNE_AUTOSAVES_DAYS`, `STOKE_PRUNE_WEBHOOK_DELIVERIES_DAYS`, `STOKE_PRUNE_AUDIT_LOGS_DAYS`, `STOKE_PRUNE_AI_CONVERSATIONS_DAYS`, `STOKE_PRUNE_GIT_SYNCS_DAYS` | Optional | Retention windows in days for daily `stoke maintenance:prune` (`30`, `30`, `90`, `30`, `30` by default; `0` disables pruning for that table). |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_DEFAULT_REGION`, `AWS_PREFIX`, `AWS_ENDPOINT`, `AWS_URL`, `AWS_USE_PATH_STYLE_ENDPOINT`, `AWS_CONNECT_TIMEOUT_MS`, `AWS_TIMEOUT_MS` | When `storage.disks.*.driver: s3` | S3/R2/MinIO credentials, prefix, path-style, and timeout fallbacks mapped into `S3Disk` alongside `config/stoke.yaml` (`STOKE_S3_CONNECT_TIMEOUT_MS` and `STOKE_S3_TIMEOUT_MS` also supported). |
 | `STOKE_CACHE_ENABLED` / `STOKE_CACHE_TTL_SECONDS` | Optional | In-memory tag-invalidated static HTML cache (`true`, default TTL `3600` seconds). |
-| `STOKE_GIT_ENABLED`, `STOKE_GIT_AUTO_COMMIT`, `STOKE_GIT_TRACK_MEDIA`, `STOKE_GIT_BRANCH` | Optional | Override `git.*` settings from `config/stoke.yaml`. `git.track_media` defaults to `true` (tracks the configured local media folder and `.meta/*.yaml` sidecars in CP Git status, diffs, commits, and auto-commits; set `false` to exclude media files from Git). Has no effect for non-local disks such as S3. |
+| `STOKE_GIT_ENABLED`, `STOKE_GIT_BRANCH`, `STOKE_GIT_REMOTE`, `STOKE_GIT_AUTO_COMMIT`, `STOKE_GIT_AUTO_PUSH`, `STOKE_GIT_TRACK_MEDIA`, `STOKE_GIT_QUEUE_ENABLED`, `STOKE_GIT_DISPATCH_DELAY_SECONDS`, `STOKE_GIT_IN_PROCESS_FALLBACK`, `STOKE_GIT_PUSH_MODE`, `STOKE_GIT_PR_BRANCH`, `STOKE_GIT_PR_BRANCH_PREFIX`, `STOKE_GIT_PR_DRAFT`, `STOKE_GIT_CONFLICT_STRATEGY`, `STOKE_GIT_COMMIT_CI_SKIP`, `STOKE_GIT_AUTH_METHOD`, `STOKE_GIT_GITHUB_APP_ID`, `STOKE_GIT_GITHUB_INSTALLATION_ID`, `STOKE_GIT_GITHUB_API_BASE_URL`, `STOKE_GIT_USERNAME`, `STOKE_GIT_BOT_NAME`, `STOKE_GIT_BOT_EMAIL`, `STOKE_GIT_SSH_KNOWN_HOSTS_PATH` | Optional | Override non-secret `git.*` settings from `config/stoke.yaml`. `git.track_media` defaults to `true` for local disks (no effect on S3). `git.auth.github_api_base_url` and `git.auth.ssh_known_hosts_path` are config/env-only (read-only in Control Panel Settings). |
+| `STOKE_GIT_GITHUB_APP_PRIVATE_KEY`, `STOKE_GIT_GITHUB_APP_PRIVATE_KEY_PATH`, `STOKE_GIT_TOKEN`, `STOKE_GIT_SSH_PRIVATE_KEY`, `STOKE_GIT_SSH_PRIVATE_KEY_PATH` | When pushing to a Git remote | `.env`-only credentials for GitHub App, fine-grained PAT, or SSH deploy key authentication. Read lazily at push time and never serialized to `config/stoke.yaml`, `.git/config`, SQL, queue payloads, or CP responses. |
 | `STOKE_MCP_ENABLED` | Optional | Enable or disable the embedded MCP server (`true` / `false`). |
 | `STOKE_MCP_HTTP_PATH` | Optional | Streamable HTTP mount path (default `/mcp`). |
 | `STOKE_MCP_ALLOWED_ORIGINS` | When remote `/mcp` is used | Comma-separated explicit `Origin` allowlist (`https://cms.example.com,https://studio.example.com`). Never use `*`. |
@@ -85,7 +86,7 @@ stoke upgrade --check --json
 > - **CDN `ASSET_URL` (`v0.7.0`):** If `ASSET_URL` is already set in your environment, `laravel-rust v0.7.0` and Stoke's public `{{ vite(...) }}` helper now load built Vite assets from that URL (earlier versions ignored it at runtime). Upload `public/build` to your CDN before deploying or remove `ASSET_URL`.
 > - **Trusted forwarded headers & S3 options (`v0.6.0`):** Set `STOKE_TRUSTED_FORWARDED_HEADERS=X-Forwarded-For,X-Forwarded-Proto` if your reverse proxy forwards client `X-Forwarded-Host` headers verbatim. S3 disks in `config/stoke.yaml` now also support `server_side_encryption`, `kms_key_id`, `bucket_key_enabled`, and `storage_class`, and asset deletions batch object + sidecar removal via `Disk::delete_many`.
 > - **Traditional Chinese & workflow recovery (`v0.6.0`/`v0.7.0`):** `zh_TW`/`zh_HK` visitors no longer fall back to `lang/zh.json` (add `lang/zh_Hant.json` if needed), and `stoke workflow:recover` now waits until a run is 15 minutes overdue before re-queuing it.
-> - **Previous `v0.1.5` -> `v0.5.0` notes:** Run `stoke migrate --force` on deploy to apply operational and AI migrations (`jobs_queue_id_index`, `webhook_deliveries`, `agent_conversations`, `entry_embeddings`, `ai_proposals`), run workers with `stoke queue:work --queue=default,workflows,webhooks,ai`, set `STOKE_TRUSTED_PROXIES` behind Caddy/Nginx, and pass `--force` to unattended `stoke queue:clear` runs.
+> - **Previous `v0.1.5` -> `v0.5.0` notes:** Run `stoke migrate --force` on deploy to apply operational, AI, and Git sync migrations (`jobs_queue_id_index`, `webhook_deliveries`, `agent_conversations`, `entry_embeddings`, `ai_proposals`, `git_pending_mutations`, `git_sync_runs`), run workers with `stoke queue:work --queue=default,workflows,webhooks,ai,git`, set `STOKE_TRUSTED_PROXIES` behind Caddy/Nginx, and pass `--force` to unattended `stoke queue:clear` runs.
 
 ## 2. Single-binary VPS deployment (`systemd` + reverse proxy)
 
@@ -204,13 +205,13 @@ PrivateTmp=true
 WantedBy=multi-user.target
 ```
 
-For scheduled publishing, editorial workflows, outgoing webhooks, or background AI indexing, run a worker unit alongside `stoke.service`:
+For scheduled publishing, editorial workflows, outgoing webhooks, background AI indexing, or queued Git automation, run a worker unit alongside `stoke.service`:
 
 ```ini
-ExecStart=/srv/stoke/bin/stoke queue:work --queue=default,workflows,webhooks,ai
+ExecStart=/srv/stoke/bin/stoke queue:work --queue=default,workflows,webhooks,ai,git
 ```
 
-To run the daily `maintenance:prune` schedule (pruning expired `draft_autosaves`, old `webhook_deliveries`, and aged `audit_logs` per `STOKE_PRUNE_*_DAYS`), either run `stoke schedule:work` as a sidecar unit or invoke `stoke schedule:run` every minute via cron or a systemd timer:
+To run the daily `maintenance:prune` schedule (pruning expired `draft_autosaves`, old `webhook_deliveries`, `audit_logs`, `agent_conversations`, and `git_sync_runs` per `STOKE_PRUNE_*_DAYS`), either run `stoke schedule:work` as a sidecar unit or invoke `stoke schedule:run` every minute via cron or a systemd timer:
 
 ```cron
 * * * * * stoke cd /srv/stoke && /srv/stoke/bin/stoke schedule:run >> /srv/stoke/storage/logs/schedule.log 2>&1
@@ -353,7 +354,7 @@ To use the GHCR image with `docker-compose.yml` instead of building locally, poi
 
 The `rust-builder` stage (`rust:1.99-bookworm`) installs `nasm` (for `ravif` x86_64 SIMD) and `cmake` so `aws-lc-rs` (with `OPENSSL_SMALL` under `opt-level=s`) and bundled `rusqlite` build for `linux/amd64` and `linux/arm64` without leaking build tools into the runtime images.
 
-- **`runtime` (default, `debian:bookworm-slim`):** Runs as non-root `stoke` (UID `10001`) with `ca-certificates` and `curl` for the `/up` `HEALTHCHECK`. Pass `--build-arg INCLUDE_GIT=true` only if you need in-CP Git commits (`git.enabled: true`); `git` adds about 35–40 MB to the image.
+- **`runtime` (default, `debian:bookworm-slim`):** Runs as non-root `stoke` (UID `10001`) with `ca-certificates` and `curl` for the `/up` `HEALTHCHECK`. Pass `--build-arg INCLUDE_GIT=true` if you need in-CP Git commits or remote pushes (`git.enabled: true`); this installs `git` and `openssh-client` (~40 MB overhead).
 - **`runtime-distroless` (`gcr.io/distroless/cc-debian12:nonroot`):** Runs as UID `65532` with no shell or package manager, compiled with `LTO=thin`, `opt-level=s`, and stripped symbols (~45–60 MB depending on architecture, including SQLite, PostgreSQL, S3, WebP/AVIF, `gix`, and `rmcp`). Pair with orchestrator HTTP health probes against `GET /up`.
 
 ```bash
@@ -440,5 +441,58 @@ What `stoke build --static` does:
 
 Point `config/webhooks.yaml` (`entry.published`, `entry.updated`, `entry.deleted`) from a private CP instance at your CI deploy hook (Cloudflare Pages Deploy Hook, Netlify Build Hook, or GitHub Actions `repository_dispatch`) so publishes run `stoke validate --strict && stoke build --static --clean --out dist --base-url https://example.com`.
 
-- Run a queue worker polling `default`, `workflows`, `webhooks`, and `ai` (`stoke queue:work --queue=default,workflows,webhooks,ai` or `docker compose --profile worker up -d`) so `DeliverWebhookJob`, `DeliverDeployWebhookJob`, and background AI jobs drain and log delivery history to `webhook_deliveries`.
+- Run a queue worker polling `default`, `workflows`, `webhooks`, `ai`, and `git` (`stoke queue:work --queue=default,workflows,webhooks,ai,git` or `docker compose --profile worker up -d`) so `DeliverWebhookJob`, `DeliverDeployWebhookJob`, background AI jobs, and `GitSyncJob` / `GitManualPushJob` all drain cleanly.
 - Set `coalesce_seconds` (e.g. `30`–`300`) on deploy hooks in `config/webhooks.yaml` to batch rapid multi-entry editorial or MCP edits into one deploy trigger, scheduling a follow-up rebuild if another edit arrives mid-delivery.
+
+## 6. Git automation & GitHub push
+
+Stoke supports both manual Control Panel pushes (`/cp/git`) and queued, debounced background Git sync (`git.queue.enabled: true`). Rapid editorial or MCP saves record attribution in `git_pending_mutations` and coalesce into a single commit after `git.queue.dispatch_delay_seconds` (default `60`s), preserving the primary editor as `GIT_AUTHOR_*`, adding GitHub `Co-authored-by:` trailers when multiple people or MCP agents contributed, and setting the GitHub App bot (or configured bot) as `GIT_COMMITTER_*`.
+
+### Queue worker requirement
+
+In production (`QUEUE_CONNECTION=database`), include `git` in your queue worker subscription:
+
+```bash
+stoke queue:work --queue=default,workflows,webhooks,ai,git
+```
+
+Locally, pass `--worker` to `stoke dev`:
+
+```bash
+stoke dev --worker
+```
+
+If you run a single-process VPS without a dedicated `queue:work` unit (`QUEUE_CONNECTION=sync`), you can opt into `git.queue.in_process_fallback: true` (single-node only — never enable across multi-replica deployments). For cron/CI operators, Stoke also provides `stoke git:status [--json]`, `stoke git:sync [--commit-only | --push-only] [--json]`, and `stoke git:push [--remote <name>] [--branch <name>] [--json]`.
+
+### Authentication methods (`.env`-only secrets)
+
+Never store tokens or private keys in `config/stoke.yaml` or `.git/config` remote URLs (Stoke fails closed if a remote URL contains embedded credentials). Configure non-secret metadata in `config/stoke.yaml` (or `/cp/settings/git`) and secrets exclusively in `.env`:
+
+1. **GitHub App (recommended for teams & production):**
+   - Create a GitHub App with repository permissions **Contents: Read and write** and (when using `push_mode: pull_request` or `conflict_strategy: rebase_then_pr`) **Pull requests: Read and write**. Never grant **Workflows: write**.
+   - Install the app on your repository, then set `git.auth.method: github_app`, `git.auth.github_app_id`, and `git.auth.github_installation_id` in `config/stoke.yaml` (or `/cp/settings/git`).
+   - Provide the RSA PEM private key in `.env` via `STOKE_GIT_GITHUB_APP_PRIVATE_KEY` (inline PEM, double-quoted `\n`-escaped string, or base64 PEM) or `STOKE_GIT_GITHUB_APP_PRIVATE_KEY_PATH` (mode `0600`).
+   - Stoke signs 10-minute RS256 JWTs in pure Rust, caches 1-hour installation access tokens in memory, and injects them via a host- and path-pinned ephemeral `credential.helper` (`stoke __git-cred`, mode `0600` temp file wiped on drop).
+
+2. **Fine-grained Personal Access Token (`pat`):**
+   - Create a repository-scoped fine-grained PAT with **Contents: Read and write** (and **Pull requests: Read and write** if using PR mode or conflict-PR recovery).
+   - Set `git.auth.method: pat` (and `git.auth.username: x-access-token`, or `oauth2` for GitLab/Gitea/Forgejo HTTPS remotes) in `config/stoke.yaml`, and set `STOKE_GIT_TOKEN` in `.env`.
+
+3. **SSH Deploy Key (`ssh_deploy_key`):**
+   - Add a write-enabled Ed25519 deploy key on your repository and point the `origin` remote at `git@github.com:<owner>/<repo>.git`.
+   - Set `git.auth.method: ssh_deploy_key` in `config/stoke.yaml`, and set `STOKE_GIT_SSH_PRIVATE_KEY` or `STOKE_GIT_SSH_PRIVATE_KEY_PATH` (`chmod 600`) in `.env`.
+   - Stoke runs OpenSSH isolated from ambient config (`-F /dev/null`, `GlobalKnownHostsFile=/dev/null`, `IdentitiesOnly=yes`, `StrictHostKeyChecking=yes`, `BatchMode=yes`, `ForwardAgent=no`) against embedded official GitHub SSH host keys (`Ed25519`/`ECDSA`/`RSA`). For non-GitHub SSH hosts, configure `git.auth.ssh_known_hosts_path` in `config/stoke.yaml` or `STOKE_GIT_SSH_KNOWN_HOSTS_PATH` in `.env` (read-only from HTTP; `none` and `/dev/null` are rejected). Note that SSH deploy keys cannot call the GitHub Pull Requests API.
+
+4. **GitHub Enterprise Server (`github_api_base_url`):**
+   - Configure `git.auth.github_api_base_url` in `config/stoke.yaml` or `STOKE_GIT_GITHUB_API_BASE_URL` in `.env` (must be `https://`, SSRF-checked and DNS-pinned). This setting is read-only in the Control Panel so `.env` credentials can never be redirected over HTTP.
+
+### Protected branches, conflicts & CI loop safety
+
+- **No force-push:** Stoke pushes strictly with `git push --atomic --porcelain` and never uses `--force` or `--force-with-lease`.
+- **Protected branches (`GH006` / `GH013`):** Set `git.push_mode: pull_request` (`git.pr_branch: stoke/content`, optional `git.pr_draft: true`) so editorial updates push to a CMS branch and open or update a Pull Request against `git.branch` without relaxing branch protection rules.
+- **Conflict recovery (`conflict_strategy`):** Choose `fail_fast`, `rebase_or_fail`, or `rebase_then_pr`. Any rebase conflict immediately runs `git rebase --abort` so conflict markers are never left in Markdown/YAML; with `rebase_then_pr` (or the one-click **Push to branch & open PR** button in `/cp/git`), Stoke pushes `HEAD` to `<pr_branch_prefix>conflict-<ulid>` and opens a PR listing conflicted files.
+- **CI loop prevention:** `git.commit_ci_skip` defaults to `false` because GitHub Actions skips required status checks on `[skip ci]` commits, leaving Pull Requests permanently stuck in `"Pending"`. Enable `commit_ci_skip: true` only for direct-push workflows without required PR checks; otherwise filter workflows in `.github/workflows/*.yml` with `if: github.actor != 'stoke-cms[bot]'` (matching your App slug) or `paths-ignore: ['content/**']`.
+
+### Persistent working-tree & multi-node caveats
+
+Local working-tree Git automation requires a persistent `.git` directory writable by both `stoke serve` and `stoke queue:work` on a single writer node. On zero-downtime symlinked deploy setups (timestamped `releases/` folders), keep the Git working tree in a persistent directory outside ephemeral release snapshots. On multi-replica or ephemeral-disk PaaS environments (such as Laravel Cloud or horizontally scaled containers), run Git sync only from a single persistent editorial node rather than ephemeral web replicas.

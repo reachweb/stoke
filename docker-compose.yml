@@ -12,7 +12,7 @@
 #      REVERB_HOST=reverb for internal publishing and STOKE_REVERB_PUBLIC_URL=ws://127.0.0.1:8080
 #      or wss://cms.example.com for browser WebSockets):
 #        BROADCAST_CONNECTION=reverb docker compose --profile reverb up -d --build
-#   4. With background queue worker (required for durable webhooks & scheduled publishing):
+#   4. With background queue worker (required for durable webhooks, scheduled publishing, AI & Git sync):
 #        docker compose --profile worker up -d --build
 #   5. With PostgreSQL operational database (and Reverb / worker):
 #        DB_CONNECTION=pgsql DATABASE_URL=postgres://stoke:change-me@postgres:5432/stoke \
@@ -121,7 +121,7 @@ services:
     depends_on:
       stoke:
         condition: service_healthy
-    command: ["queue:work", "--queue=default,workflows,webhooks,ai"]
+    command: ["queue:work", "--queue=default,workflows,webhooks,ai,git"]
     environment:
       APP_NAME: "${APP_NAME:-Stoke}"
       APP_ENV: "${APP_ENV:-production}"

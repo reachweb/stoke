@@ -14,7 +14,7 @@ Developers, editors, and coding agents share one content system backed by plain 
 
 - **Plain Markdown and YAML in Git:** Entries, Blueprints, Fieldsets, Blocks, Taxonomies, Globals, Navigations, and `.meta/*.yaml` sidecars write in fixed `IndexMap` key order via atomic temp-file/`fsync`/`rename`. Unchanged round-trips leave a zero-byte Git diff.
 - **Server-rendered public sites:** MiniJinja templates render with a 7-layer Data Cascade, on-the-fly WebP/AVIF/JPEG image resizing (`fast_image_resize`), and built-in SEO (`seo_head()`, JSON-LD `@graph`, `hreflang`, `/sitemap.xml`, `/robots.txt`, `/rss/*.xml`). `stoke init` scaffolds Vite+ (`vp`) and Tailwind CSS v4 with a pre-compiled starter bundle, or static CSS with `--frontend none`. React and Inertia load only under `/cp/*` from `/vendor/stoke-cp/`.
-- **Control Panel (`/cp`):** Built with React 19, TypeScript, Tailwind CSS v4, `shadcn/ui`, TipTap v3, and Inertia v3. Editors get the Aesop rich-text and block editor, drag-and-drop Replicator and nav trees (`@dnd-kit`), focal-point cropping, and split-screen `Idiomorph` Live Preview with click-to-edit overlays over Reverb. Teams get presence, ETag conflict handling, editorial approvals, scheduled publishing, Git diffs/commits, and an AI / MCP Approval Inbox.
+- **Control Panel (`/cp`):** Built with React 19, TypeScript, Tailwind CSS v4, `shadcn/ui`, TipTap v3, and Inertia v3. Editors get the Aesop rich-text and block editor, drag-and-drop Replicator and nav trees (`@dnd-kit`), focal-point cropping, and split-screen `Idiomorph` Live Preview with click-to-edit overlays over Reverb. Teams get presence, ETag conflict handling, editorial approvals, scheduled publishing, Git diffs/commits/GitHub push & Pull Request automation, and an AI / MCP Approval Inbox.
 - **Built-in MCP server:** YAML Blueprints compile to JSON Schema Draft 2020-12 at runtime. The binary embeds an `rmcp` server (24 tools, 6 `stoke://` resources) over local `stdio` (`stoke mcp`) or Streamable HTTP (`/mcp`) with scoped Personal Access Tokens, draft-only approval policies, and structured self-healing errors.
 - **Static export:** `stoke build --static` renders published routes, writes `/sitemap.xml`, `/robots.txt`, `/rss/*.xml`, and resized `/img/*` images, copies `public/` assets, and checks for broken links before deploying to Cloudflare Pages, Netlify, or S3.
 
@@ -90,7 +90,7 @@ See [`docs/QUICKSTART.md`](docs/QUICKSTART.md) for the full walkthrough, includi
 - `crates/stoke-templates/`: Public rendering: multi-site `SiteRouter`, 7-layer `DataCascade`, MiniJinja `TemplateEngine` (`LazyEntry`), filters and functions, SEO/sitemap/RSS, `ProjectValidator`, `html5ever` `LinkChecker`, and `StaticExporter`.
 - `crates/stoke-media/`: `MediaDisk`, `.meta/*.yaml` sidecars, allowlist SVG sanitizer, HMAC URL signer, and `fast_image_resize` WebP/AVIF/JPEG/PNG pipeline with decompression-bomb guards.
 - `crates/stoke-mcp/`: Embedded `rmcp` MCP server (`stdio` and Streamable HTTP), 24 annotated tools, 6 `stoke://` resources, scope/policy checks, and `McpToolError` envelopes.
-- `crates/stoke-git/`: `gix` (Gitoxide) status/diff/log reads paired with allowlisted non-interactive `git` commits.
+- `crates/stoke-git/`: `gix` (Gitoxide) status/diff/log/remote reads paired with allowlisted non-interactive `git` commits, secret-safe GitHub App / PAT / SSH deploy-key push, non-destructive `rebase --abort`, and Pull Request publishing.
 - `resources/`: React 19, TypeScript, Tailwind CSS v4, and `shadcn/ui` Control Panel SPA.
 
 ## Performance baselines

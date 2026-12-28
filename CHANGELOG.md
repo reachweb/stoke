@@ -8,6 +8,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- **Control Panel GitHub Push & Queued Git Automation (`R9.1`, `T9.1`–`T9.7`):**
+  - Extended `git:` in `config/stoke.yaml` (and `STOKE_GIT_*` environment overrides) with `remote`, `auto_push`, `batch_commit_template`, `queue` (`enabled`, `dispatch_delay_seconds`, `in_process_fallback`), `push_mode` (`direct` | `pull_request`), `pr_branch`, `pr_branch_prefix`, `pr_draft`, `conflict_strategy` (`fail_fast` | `rebase_or_fail` | `rebase_then_pr`), `commit_ci_skip`, and non-secret `auth` metadata (`none` | `github_app` | `pat` | `ssh_deploy_key`). All credentials (`STOKE_GIT_GITHUB_APP_PRIVATE_KEY*`, `STOKE_GIT_TOKEN`, `STOKE_GIT_SSH_PRIVATE_KEY*`) remain strictly `.env`-only.
+  - Added pure-Rust GitHub App RS256 JWT signing (`aws-lc-rs`) with 55-minute cached Installation Access Tokens, scoped `0600` ephemeral `credential.helper` (`stoke __git-cred`) with strict `protocol`/`host`/`path` pinning, isolated OpenSSH deploy-key execution (`-F /dev/null`, `GlobalKnownHostsFile=/dev/null`, embedded pinned GitHub host keys), SSRF-hardened DNS-pinned `GitHubClient`, strict no-force-push `--atomic --porcelain` pushes, guaranteed `git rebase --abort` on conflict, `GH006`/`GH013` protected-branch classification, and automatic conflict-branch Pull Request creation.
+  - Added operational SQL tables (`2026_12_28_000016_create_git_sync_tables`: `git_pending_mutations` and `git_sync_runs`), durable queued `GitSyncJob` / `GitManualPushJob` on `queue = "git"` with cross-process `stoke:git:sync` locking, debounced multi-author `Co-authored-by:` batching, trailing-edge follow-up dispatch, optional single-node in-process worker fallback, Reverb `private-cp.git` live updates (`GitSyncUpdated`), `git_sync_runs` pruning (`STOKE_PRUNE_GIT_SYNCS_DAYS`), `stoke dev --worker`, and CLI commands (`stoke git:status`, `stoke git:sync`, `stoke git:push`).
+  - Added RBAC-gated Control Panel push/fetch/recovery/settings endpoints (`git.push` permission, `POST /cp/git/push`, `POST /cp/git/fetch`, `POST /cp/git/conflict/push-branch`, `POST /cp/git/sync/{run_id}/retry`, `POST /cp/git/test-connection`, Precognition-enabled `GET`/`PUT /cp/settings/git`), upgraded `/cp/git` with remote badges, `Commit & push`, live sync activity table, conflict/protected-branch PR recovery banner, and idle queue-worker advisory, added secret-free **Settings → Git** (`/cp/settings/git`), and surfaced live `syncing` / `conflict` indicators in the Studio Rail footer.
+  - Updated `Dockerfile` (`INCLUDE_GIT=true` installs `git` and `openssh-client`), `docker-compose.yml` (`--queue=default,workflows,webhooks,ai,git`), `.env.example`, `docs/DEPLOYMENT.md`, `README.md`, and embedded Agent Skills.
+
 ---
 
 ## [0.4.0] — 2026-12-27

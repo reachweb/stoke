@@ -49,6 +49,7 @@ Isolate CP handlers and services from `0.x` beta framework churn by routing thro
 | `cp.ai.inbox` | Private | Broadcasts `McpActionLogged` (`mcp.action.logged`, `immediately`) on MCP tool/resource calls and `EditorialReviewUpdated` (`editorial.review.updated`, `immediately`) on editorial/AI review changes, powering `.live()` AI/MCP Inbox props. |
 | `cp.ai.task.{task_id}` | Private | Streams durable `AiEditorialTaskWorkflow` events (tool calls, approval requests, step finishes, final output) to the owning CP user or AI/super administrators (`GET/POST /cp/api/ai/tasks/{task_id}*`). |
 | `cp.collection.{handle}` | Private | Broadcasts `EntrySaved` (`entry.saved`) whenever an entry is created, updated, or deleted, powering `live_on_private::<EntrySaved>` real-time collection tables on `Entries/Index`. |
+| `cp.git` | Private | Broadcasts `GitSyncUpdated` (`git.sync.updated`, `immediately`) whenever a Git commit, push, Pull Request, or conflict state changes, powering `.live()` sync activity on `/cp/git`. |
 | `cp.preview.{token}` | Private | Pushes instant split-screen Live Preview HTML/reload notifications from editor drafts without writing to disk. |
 | `cp.entry.{collection}.{id}` | Presence | Tracks active editors and soft-lock indicators on open entries. |
 
@@ -56,7 +57,7 @@ Authorize private and presence channels in `src/routes/channels.rs` checking aut
 
 ## Precognition & CSRF Recovery
 
-- Mutating CP forms (`/cp/setup`, `/cp/settings`, `/cp/settings/ai`, `/cp/settings/tokens`, `/cp/assets/folders`, `/cp/blueprints`, `/cp/api/taxonomies/{handle}/terms`, `/cp/collections/{handle}` store/update) support Laravel Precognition (`.precognitive()`), executing validation inside `FromRequest` extractors with zero disk/DB/broadcast side effects.
+- Mutating CP forms (`/cp/setup`, `/cp/settings`, `/cp/settings/ai`, `/cp/settings/git`, `/cp/settings/tokens`, `/cp/assets/folders`, `/cp/blueprints`, `/cp/api/taxonomies/{handle}/terms`, `/cp/collections/{handle}` store/update) support Laravel Precognition (`.precognitive()`), executing validation inside `FromRequest` extractors with zero disk/DB/broadcast side effects.
 - Frontend fetch helpers (`resources/js/lib/csrf.ts` `cpFetch`, `resources/js/lib/precognition.ts`) handle `403` + `X-CSRF-Error: token-mismatch` via single-flight `GET {cpPrefix}/csrf` refresh and graceful retry without clearing unsaved editor state.
 
 ## Durable Editorial Workflows
