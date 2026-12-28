@@ -1,122 +1,74 @@
 import * as React from 'react';
-import { Deferred, Head, router, usePage } from '@inertiajs/react';
+import { Deferred, Head, Link, router, usePage } from '@inertiajs/react';
 import {
     AlertCircle,
+    AlertTriangle,
     ArrowDown,
     ArrowUp,
+    ArrowUpFromLine,
     CheckCircle2,
+    ChevronDown,
+    Clock,
     Columns2,
     FileCode2,
     GitBranch,
     GitCommitHorizontal,
+    GitPullRequest,
+    Globe2,
     Loader2,
     RefreshCw,
     Rows3,
+    Settings,
+    Timer,
 } from 'lucide-react';
 import { AiIcon } from '@/components/icons/AiIcon';
+import { GitHubIcon } from '@/components/icons/GitHubIcon';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
+import {
+    DropdownMenu,
+    DropdownMenuContent,
+    DropdownMenuItem,
+    DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
 import { Kbd } from '@/components/ui/kbd';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { StudioLayout } from '@/layouts/StudioLayout';
 import { buildJsonHeaders, cpFetch } from '@/lib/csrf';
 import { cn } from '@/lib/utils';
+import type {
+    DiffHunkDto,
+    DiffLineDto,
+    FileDiffDto,
+    GitActiveConflictDto,
+    GitChangedFileDto,
+    GitCommitRowDto,
+    GitCommitterDto,
+    GitIndexPayload,
+    GitPushConfigDto,
+    GitRemoteInfo,
+    GitSummaryDto,
+    GitSyncRunRowDto,
+    GitWorkerHealth,
+} from '@/types/git';
 import type { SharedPageProps } from '@/types/inertia';
 
-export interface GitSummaryDto {
-    isRepo: boolean;
-    enabled: boolean;
-    autoCommit: boolean;
-    branch: string;
-    detached: boolean;
-    unborn: boolean;
-    ahead: number;
-    behind: number;
-    hasUpstream: boolean;
-    changedCount: number;
-    lastCommitAt: string | null;
-    lastCommitRelative: string | null;
-    lastCommitAuthor: string | null;
-    syncedLabel: string;
-}
-
-export interface GitChangedFileDto {
-    path: string;
-    dirPath: string;
-    fileName: string;
-    status: 'added' | 'modified' | 'deleted' | 'renamed';
-    statusCode: string;
-    category: string;
-    categoryLabel: string;
-    staged: boolean;
-    unstaged: boolean;
-    additions: number;
-    deletions: number;
-    isBinary: boolean;
-    byMcp: boolean;
-    mcpActor: string | null;
-}
-
-export interface DiffLineDto {
-    kind: 'context' | 'added' | 'removed';
-    oldLine: number | null;
-    newLine: number | null;
-    content: string;
-}
-
-export interface DiffHunkDto {
-    header: string;
-    oldStart: number;
-    oldLines: number;
-    newStart: number;
-    newLines: number;
-    lines: DiffLineDto[];
-}
-
-export interface FileDiffDto {
-    path: string;
-    status: 'added' | 'modified' | 'deleted' | 'renamed';
-    statusCode: string;
-    isBinary: boolean;
-    truncated: boolean;
-    additions: number;
-    deletions: number;
-    hunks: DiffHunkDto[];
-    unified: string;
-}
-
-export interface GitCommitRowDto {
-    hash: string;
-    shortHash: string;
-    summary: string;
-    body: string | null;
-    authorName: string;
-    authorEmail: string;
-    authorInitials: string;
-    committedAt: string;
-    committedRelative: string;
-    isUnpushed: boolean;
-    isMcp: boolean;
-    changedFiles: string[];
-}
-
-export interface GitCommitterDto {
-    name: string;
-    email: string;
-    initials: string;
-}
-
-export interface GitIndexPayload {
-    summary: GitSummaryDto;
-    changes: GitChangedFileDto[];
-    initialDiff?: FileDiffDto | null;
-    commits?: GitCommitRowDto[];
-    suggestedCommitMessage: string;
-    committer: GitCommitterDto;
-    canCommit: boolean;
-    commitUrl: string;
-    diffUrl: string;
-}
+export type {
+    DiffHunkDto,
+    DiffLineDto,
+    FileDiffDto,
+    GitActiveConflictDto,
+    GitChangedFileDto,
+    GitCommitRowDto,
+    GitCommitterDto,
+    GitIndexPayload,
+    GitPushConfigDto,
+    GitRemoteInfo,
+    GitSummaryDto,
+    GitSyncRunRowDto,
+    GitWorkerHealth,
+};
 
 type GitPageProps = SharedPageProps & GitIndexPayload;
 type DiffLayoutMode = 'unified' | 'split';
@@ -148,6 +100,47 @@ function formatCompactDir(dirPath: string): string {
         return dirPath;
     }
     return `…/${segments.slice(-1)[0]}/`;
+}
+
+function safeExternalHttpUrl(raw: string | null | undefined): string | null {
+    if (!raw) return null;
+    const trimmed = raw.trim();
+    if (/^https?:\/\//i.test(trimmed)) {
+        return trimmed;
+    }
+    return null;
+}
+
+function formatRemoteLabel(remote: GitRemoteInfo): string {
+    if (remote.githubRepo) {
+        return `${remote.name} · ${remote.githubRepo.owner}/${remote.githubRepo.repo}`;
+    }
+    if (remote.host && remote.path) {
+        const cleanedPath = remote.path.replace(/^\/+/, '').replace(/\.git$/i, '');
+        return `${remote.name} · ${remote.host}/${cleanedPath}`;
+    }
+    return `${remote.name} · ${remote.host || remote.url}`;
+}
+
+function formatSyncTrigger(trigger: string, mode: string): string {
+    switch (trigger) {
+        case 'auto_debounced':
+            if (mode === 'commit_only') return 'Auto-commit';
+            if (mode === 'pull_request') return 'Auto PR sync';
+            return 'Auto-sync';
+        case 'manual':
+            if (mode === 'pull_request') return 'Pull request';
+            if (mode === 'commit_and_push') return 'Commit & push';
+            if (mode === 'commit_only') return 'Manual commit';
+            return 'Manual push';
+        case 'cli':
+            return 'CLI sync';
+        case 'scheduled':
+            return 'Scheduled';
+        default:
+            if (mode === 'pull_request') return 'Pull request';
+            return trigger.replace(/_/g, ' ');
+    }
 }
 
 function buildSplitRows(lines: readonly DiffLineDto[]): SplitRow[] {
@@ -209,13 +202,106 @@ function CommitsSkeleton() {
     );
 }
 
+function SyncRunsSkeleton() {
+    return (
+        <div className="divide-y divide-border-row" data-testid="git-sync-runs-loading">
+            {[0, 1, 2].map((i) => (
+                <div key={i} className="flex items-center justify-between gap-4 px-5 py-2.5">
+                    <div className="flex items-center gap-3">
+                        <div className="h-5 w-20 animate-pulse rounded-sm bg-subtle" />
+                        <div className="h-3.5 w-28 animate-pulse rounded-xs bg-subtle" />
+                        <div className="h-3.5 w-40 animate-pulse rounded-xs bg-subtle" />
+                    </div>
+                    <div className="h-3.5 w-16 animate-pulse rounded-xs bg-subtle" />
+                </div>
+            ))}
+        </div>
+    );
+}
+
+function SyncStatusChip({ run }: { run: GitSyncRunRowDto }) {
+    const safePrUrl = safeExternalHttpUrl(run.prUrl);
+
+    if (run.status === 'pr_opened') {
+        const prLabel = run.prNumber ? `PR #${run.prNumber} open` : 'PR open';
+        return (
+            <span className="inline-flex h-6 items-center gap-1.5 rounded-sm border border-scheduled/25 bg-scheduled-soft px-2 text-[12px] font-medium text-scheduled">
+                <GitPullRequest className="h-3 w-3 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                {safePrUrl ? (
+                    <a
+                        href={safePrUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-ink underline decoration-signal-strong underline-offset-2 hover:text-ink"
+                    >
+                        {prLabel}
+                    </a>
+                ) : (
+                    <span>{prLabel}</span>
+                )}
+            </span>
+        );
+    }
+
+    if (run.status === 'queued') {
+        return (
+            <span className="inline-flex h-6 items-center gap-1.5 rounded-sm border border-scheduled/25 bg-scheduled-soft px-2 text-[12px] font-medium text-scheduled">
+                <Clock className="h-3 w-3 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                <span>Queued</span>
+            </span>
+        );
+    }
+
+    if (run.status === 'running') {
+        return (
+            <span className="inline-flex h-6 items-center gap-1.5 rounded-sm border border-scheduled/25 bg-scheduled-soft px-2 text-[12px] font-medium text-scheduled">
+                <Loader2 className="h-3 w-3 shrink-0 animate-spin" strokeWidth={1.75} aria-hidden="true" />
+                <span>Syncing</span>
+            </span>
+        );
+    }
+
+    if (run.status === 'conflict') {
+        return (
+            <span className="inline-flex h-6 items-center gap-1.5 rounded-sm border border-danger-border bg-danger-soft px-2 text-[12px] font-medium text-danger">
+                <AlertTriangle className="h-3 w-3 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                <span>Conflict</span>
+            </span>
+        );
+    }
+
+    if (run.status === 'failed') {
+        return (
+            <span className="inline-flex h-6 items-center gap-1.5 rounded-sm border border-danger-border bg-danger-soft px-2 text-[12px] font-medium text-danger">
+                <AlertCircle className="h-3 w-3 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                <span>Failed</span>
+            </span>
+        );
+    }
+
+    const okLabel =
+        run.status === 'up_to_date'
+            ? 'Up to date'
+            : run.status === 'committed'
+              ? 'Committed'
+              : 'Pushed';
+
+    return (
+        <span className="inline-flex h-6 items-center gap-1.5 rounded-sm border border-published/25 bg-published-soft px-2 text-[12px] font-medium text-published">
+            <CheckCircle2 className="h-3 w-3 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+            <span>{okLabel}</span>
+        </span>
+    );
+}
+
 /**
- * Control Panel Git Status, Diff & Safe Commit Viewer (`T5.6`, Paraframe `frame:up1fxjped7`).
+ * Control Panel Git Status, Diff, Safe Commit, GitHub Push, Live Sync Activity & Conflict
+ * Recovery Workspace (`T5.6`, `T9.6`; Paraframe `frame:up1fxjped7`, `frame:90bfqweucb`,
+ * `frame:sd4lldpdzn`).
  *
- * Uses pure-Rust `gix` reads and hardened non-interactive `git` CLI commits scoped strictly to
- * allowlisted flat-file directories (`content/`, `blueprints/`, `fieldsets/`, `blocks/`,
- * `templates/`, `config/`, plus the configured local media folder when `git.track_media` is on).
- * Heavy initial diff and commit history use Inertia deferred props.
+ * Uses pure-Rust `gix` reads and hardened non-interactive `git` CLI commits/pushes scoped strictly
+ * to allowlisted flat-file directories. Heavy initial diff, commit history, and sync activity
+ * use Inertia deferred/live props backed by Reverb `private-cp.git`.
  */
 export default function GitIndexPage() {
     const props = usePage<GitPageProps>().props;
@@ -227,9 +313,22 @@ export default function GitIndexPage() {
         suggestedCommitMessage,
         committer,
         canCommit,
+        canPush = false,
+        canManageGit = false,
+        remote = null,
+        pushConfig,
+        workerHealth,
+        pendingMutationsCount = 0,
+        activeConflict = null,
+        syncRuns,
         commitUrl,
         diffUrl,
+        pushUrl,
+        fetchUrl,
+        gitSettingsUrl,
     } = props;
+
+    const cpPrefix = props.brand?.cpPrefix?.replace(/\/+$/, '') || '/cp';
 
     const [selectedPaths, setSelectedPaths] = React.useState<string[]>(() =>
         changes.map((c) => c.path),
@@ -240,8 +339,14 @@ export default function GitIndexPage() {
     const [diffMode, setDiffMode] = React.useState<DiffLayoutMode>('unified');
     const [commitSummary, setCommitSummary] = React.useState<string>(suggestedCommitMessage);
     const [commitDescription, setCommitDescription] = React.useState<string>('');
+    const [pushAfterCommit, setPushAfterCommit] = React.useState(false);
+
     const [committing, setCommitting] = React.useState(false);
     const [refreshing, setRefreshing] = React.useState(false);
+    const [fetching, setFetching] = React.useState(false);
+    const [pushing, setPushing] = React.useState(false);
+    const [recoveringPr, setRecoveringPr] = React.useState(false);
+    const [retryingRunId, setRetryingRunId] = React.useState<string | null>(null);
     const [commitError, setCommitError] = React.useState<string | null>(null);
 
     const [diffCache, setDiffCache] = React.useState<Record<string, FileDiffDto>>(() =>
@@ -249,6 +354,14 @@ export default function GitIndexPage() {
     );
     const [diffLoadingPath, setDiffLoadingPath] = React.useState<string | null>(null);
     const [diffError, setDiffError] = React.useState<string | null>(null);
+    const mountedRef = React.useRef(true);
+
+    React.useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+            mountedRef.current = false;
+        };
+    }, []);
 
     // Sync selection and initial commit summary whenever server changes refresh.
     const changesSignature = React.useMemo(
@@ -373,12 +486,27 @@ export default function GitIndexPage() {
         (activePath ? diffCache[activePath] : null) ??
         (activePath && initialDiff?.path === activePath ? initialDiff : null);
 
+    const hasRemote = Boolean(remote);
+    const authReady = pushConfig ? pushConfig.authReady : true;
+    const isPullRequestMode = pushConfig?.pushMode === 'pull_request';
+    const remoteName = remote?.name || pushConfig?.remote || 'origin';
+    const canShowRemoteActions = summary.isRepo && canPush && hasRemote && Boolean(pushUrl);
+
     const canSubmitCommit =
         summary.isRepo &&
         canCommit &&
         !committing &&
         selectedPaths.length > 0 &&
         commitSummary.trim().length > 0;
+
+    const canPushNow =
+        canShowRemoteActions &&
+        authReady &&
+        !pushing &&
+        !committing &&
+        !fetching &&
+        !summary.unborn &&
+        (summary.ahead > 0 || !summary.hasUpstream || isPullRequestMode);
 
     const handleRefresh = () => {
         if (refreshing) return;
@@ -388,71 +516,249 @@ export default function GitIndexPage() {
         });
     };
 
-    const handleCommit = React.useCallback(async () => {
-        if (committing) return;
-        if (!canCommit) {
-            setCommitError('Your account does not have permission to commit changes.');
-            return;
-        }
-        if (selectedPaths.length === 0) {
-            setCommitError('Select at least one changed file to commit.');
-            return;
-        }
-        if (commitSummary.trim().length === 0) {
-            setCommitError('Enter a commit message before committing.');
-            return;
-        }
-
-        setCommitting(true);
-        setCommitError(null);
-
+    const handleFetch = React.useCallback(async () => {
+        if (!fetchUrl || fetching) return;
+        setFetching(true);
         try {
-            const resp = await cpFetch(commitUrl, {
-                method: 'POST',
-                credentials: 'same-origin',
-                headers: buildJsonHeaders(),
-                body: JSON.stringify({
-                    paths: selectedPaths,
-                    message: commitSummary.trim(),
-                    description: commitDescription.trim() || null,
-                }),
-            });
-
+            const resp = await cpFetch(
+                fetchUrl,
+                {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: buildJsonHeaders(),
+                    body: JSON.stringify({}),
+                },
+                { cpPrefix },
+            );
+            if (!mountedRef.current) return;
             const body = (await resp.json().catch(() => ({}))) as {
                 ok?: boolean;
                 message?: string;
-                errors?: Record<string, string>;
             };
-
+            if (!mountedRef.current) return;
             if (!resp.ok || !body.ok) {
-                const errMsg =
-                    body.message ||
-                    Object.values(body.errors ?? {})[0] ||
-                    `Commit failed (HTTP ${resp.status}).`;
-                setCommitError(errMsg);
-                toast.error(errMsg);
+                toast.error(body.message || `Fetch failed (HTTP ${resp.status}).`);
+                return;
+            }
+            toast.success(body.message || `Fetched ${remoteName}.`);
+            router.reload();
+        } catch {
+            if (mountedRef.current) {
+                toast.error('Network error while fetching remote.');
+            }
+        } finally {
+            if (mountedRef.current) {
+                setFetching(false);
+            }
+        }
+    }, [cpPrefix, fetchUrl, fetching, remoteName]);
+
+    const handlePush = React.useCallback(async () => {
+        if (!pushUrl || pushing) return;
+        setPushing(true);
+        try {
+            const mode = isPullRequestMode ? 'pull_request' : 'push_only';
+            const resp = await cpFetch(
+                pushUrl,
+                {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: buildJsonHeaders(),
+                    body: JSON.stringify({ mode }),
+                },
+                { cpPrefix },
+            );
+            if (!mountedRef.current) return;
+            const body = (await resp.json().catch(() => ({}))) as {
+                ok?: boolean;
+                message?: string;
+                queued?: boolean;
+            };
+            if (!mountedRef.current) return;
+            if (!resp.ok || !body.ok) {
+                toast.error(body.message || `Push failed (HTTP ${resp.status}).`);
+                router.reload();
+                return;
+            }
+            toast.success(body.message || 'Pushed commits to remote.');
+            router.reload();
+        } catch {
+            if (mountedRef.current) {
+                toast.error('Network error while pushing commits.');
+            }
+        } finally {
+            if (mountedRef.current) {
+                setPushing(false);
+            }
+        }
+    }, [cpPrefix, isPullRequestMode, pushUrl, pushing]);
+
+    const handleCommit = React.useCallback(
+        async (shouldPush = false) => {
+            if (committing) return;
+            if (!canCommit) {
+                setCommitError('Your account does not have permission to commit changes.');
+                return;
+            }
+            if (selectedPaths.length === 0) {
+                setCommitError('Select at least one changed file to commit.');
+                return;
+            }
+            if (commitSummary.trim().length === 0) {
+                setCommitError('Enter a commit message before committing.');
                 return;
             }
 
-            toast.success(body.message || 'Committed changes cleanly.');
-            setCommitSummary('');
-            setCommitDescription('');
+            setCommitting(true);
             setCommitError(null);
+
+            const payload: Record<string, unknown> = {
+                paths: selectedPaths,
+                message: commitSummary.trim(),
+                description: commitDescription.trim() || null,
+            };
+            if (shouldPush) {
+                payload.push = true;
+            }
+
+            try {
+                const resp = await cpFetch(
+                    commitUrl,
+                    {
+                        method: 'POST',
+                        credentials: 'same-origin',
+                        headers: buildJsonHeaders(),
+                        body: JSON.stringify(payload),
+                    },
+                    { cpPrefix },
+                );
+                if (!mountedRef.current) return;
+
+                const body = (await resp.json().catch(() => ({}))) as {
+                    ok?: boolean;
+                    pushed?: boolean;
+                    message?: string;
+                    errors?: Record<string, string>;
+                };
+                if (!mountedRef.current) return;
+
+                if (!resp.ok || !body.ok) {
+                    const errMsg =
+                        body.message ||
+                        Object.values(body.errors ?? {})[0] ||
+                        `Commit failed (HTTP ${resp.status}).`;
+                    setCommitError(errMsg);
+                    toast.error(errMsg);
+                    return;
+                }
+
+                if (shouldPush && body.pushed === false) {
+                    toast.warning(body.message || 'Committed locally, but push failed.');
+                } else {
+                    toast.success(body.message || 'Committed changes cleanly.');
+                }
+                setCommitSummary('');
+                setCommitDescription('');
+                setCommitError(null);
+                router.reload();
+            } catch {
+                if (mountedRef.current) {
+                    const msg = 'Network error while committing changes.';
+                    setCommitError(msg);
+                    toast.error(msg);
+                }
+            } finally {
+                if (mountedRef.current) {
+                    setCommitting(false);
+                }
+            }
+        },
+        [canCommit, commitDescription, commitSummary, commitUrl, committing, cpPrefix, selectedPaths],
+    );
+
+    const handleConflictPushBranch = React.useCallback(async () => {
+        if (!activeConflict || recoveringPr) return;
+        setRecoveringPr(true);
+        try {
+            const resp = await cpFetch(
+                activeConflict.pushBranchUrl,
+                {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: buildJsonHeaders(),
+                    body: JSON.stringify({ runId: activeConflict.runId }),
+                },
+                { cpPrefix },
+            );
+            if (!mountedRef.current) return;
+            const body = (await resp.json().catch(() => ({}))) as {
+                ok?: boolean;
+                message?: string;
+            };
+            if (!mountedRef.current) return;
+            if (!resp.ok || !body.ok) {
+                toast.error(body.message || `Recovery branch push failed (HTTP ${resp.status}).`);
+                return;
+            }
+            toast.success(body.message || 'Pushed recovery branch and opened Pull Request.');
             router.reload();
         } catch {
-            const msg = 'Network error while committing changes.';
-            setCommitError(msg);
-            toast.error(msg);
+            if (mountedRef.current) {
+                toast.error('Network error while pushing recovery branch.');
+            }
         } finally {
-            setCommitting(false);
+            if (mountedRef.current) {
+                setRecoveringPr(false);
+            }
         }
-    }, [canCommit, commitDescription, commitSummary, commitUrl, committing, selectedPaths]);
+    }, [activeConflict, cpPrefix, recoveringPr]);
+
+    const handleRetryRun = React.useCallback(
+        async (runId: string, retryUrl: string) => {
+            if (retryingRunId) return;
+            setRetryingRunId(runId);
+            try {
+                const resp = await cpFetch(
+                    retryUrl,
+                    {
+                        method: 'POST',
+                        credentials: 'same-origin',
+                        headers: buildJsonHeaders(),
+                        body: JSON.stringify({}),
+                    },
+                    { cpPrefix },
+                );
+                if (!mountedRef.current) return;
+                const body = (await resp.json().catch(() => ({}))) as {
+                    ok?: boolean;
+                    message?: string;
+                };
+                if (!mountedRef.current) return;
+                if (!resp.ok || !body.ok) {
+                    toast.error(body.message || `Retry failed (HTTP ${resp.status}).`);
+                    router.reload();
+                    return;
+                }
+                toast.success(body.message || 'Retry dispatched.');
+                router.reload();
+            } catch {
+                if (mountedRef.current) {
+                    toast.error('Network error while retrying sync run.');
+                }
+            } finally {
+                if (mountedRef.current) {
+                    setRetryingRunId(null);
+                }
+            }
+        },
+        [cpPrefix, retryingRunId],
+    );
 
     const handleCommitKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
         if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
             event.preventDefault();
             if (canSubmitCommit) {
-                void handleCommit();
+                void handleCommit(pushAfterCommit && canPush && hasRemote && authReady);
             }
         }
     };
@@ -676,10 +982,136 @@ export default function GitIndexPage() {
         );
     };
 
+    const renderSyncRunsTable = (rows: readonly GitSyncRunRowDto[]) => {
+        if (rows.length === 0) {
+            return (
+                <div className="px-5 py-6 text-[13px] text-ink-muted" data-testid="git-sync-runs-empty">
+                    No remote sync runs recorded yet.
+                </div>
+            );
+        }
+
+        return (
+            <ul className="divide-y divide-border-row" data-testid="git-sync-runs-list">
+                {rows.map((run) => {
+                    const branchRef =
+                        run.targetBranch && run.targetBranch !== run.branch
+                            ? `${run.branch} → ${run.targetBranch}`
+                            : run.branch;
+                    const isErrorRow = run.status === 'failed' || run.status === 'conflict';
+                    const timeLabel = run.completedRelative || run.dispatchedRelative;
+                    const isRetrying = retryingRunId === run.runId;
+
+                    return (
+                        <li
+                            key={run.runId}
+                            data-testid={`git-sync-run-${run.runId}`}
+                            className="grid grid-cols-1 items-center gap-2 px-5 py-2.5 text-[13px] text-ink-secondary transition-colors hover:bg-subtle/40 md:grid-cols-[136px_132px_minmax(120px,180px)_minmax(0,1fr)_136px] md:gap-3"
+                        >
+                            <div className="flex items-center">
+                                <SyncStatusChip run={run} />
+                            </div>
+
+                            <div className="truncate font-medium text-ink">
+                                {formatSyncTrigger(run.trigger, run.mode)}
+                            </div>
+
+                            <div className="truncate font-mono text-[12px] text-ink-secondary">
+                                {branchRef}
+                            </div>
+
+                            <div className="flex min-w-0 items-center gap-2 truncate text-[12.5px] text-ink-secondary">
+                                {isErrorRow ? (
+                                    <span
+                                        className="truncate text-ink-secondary"
+                                        title={run.errorMessage || undefined}
+                                    >
+                                        {run.conflictedFiles.length > 0
+                                            ? `Rebase aborted cleanly (${run.conflictedFiles.length} ${run.conflictedFiles.length === 1 ? 'file' : 'files'})`
+                                            : run.errorMessage ||
+                                              (run.status === 'conflict'
+                                                  ? 'Push blocked by remote conflict'
+                                                  : 'Sync failed')}
+                                    </span>
+                                ) : run.shortHash ? (
+                                    <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
+                                        <code className="font-mono text-[12px] font-medium text-ink tabular-nums">
+                                            {run.shortHash}
+                                        </code>
+                                        {run.commitsPushed > 0 && (
+                                            <span className="text-ink-muted tabular-nums">
+                                                · {run.commitsPushed}{' '}
+                                                {run.commitsPushed === 1 ? 'commit' : 'commits'}
+                                            </span>
+                                        )}
+                                    </span>
+                                ) : run.triggeredByName ? (
+                                    <span className="truncate text-ink-muted">
+                                        by {run.triggeredByName}
+                                    </span>
+                                ) : null}
+                            </div>
+
+                            <div className="flex items-center justify-between gap-2 font-mono text-[12px] text-ink-muted tabular-nums md:justify-end">
+                                <span title={run.completedAt || run.dispatchedAt}>{timeLabel}</span>
+                                {run.canRetry && canPush && (
+                                    <button
+                                        type="button"
+                                        disabled={Boolean(retryingRunId)}
+                                        data-testid={`git-sync-retry-${run.runId}`}
+                                        onClick={() => void handleRetryRun(run.runId, run.retryUrl)}
+                                        className="font-sans text-[12.5px] font-medium text-ink underline decoration-signal-strong underline-offset-2 transition-opacity hover:opacity-80 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
+                                    >
+                                        {isRetrying ? 'Retrying…' : 'Retry'}
+                                    </button>
+                                )}
+                            </div>
+                        </li>
+                    );
+                })}
+            </ul>
+        );
+    };
+
     const commitCountLabel =
         selectedPaths.length === 1
             ? 'Commit 1 change'
             : `Commit ${selectedPaths.length} changes`;
+    const commitAndPushCountLabel =
+        selectedPaths.length === 1
+            ? 'Commit & push 1 change'
+            : `Commit & push ${selectedPaths.length} changes`;
+    const pushCountLabel =
+        summary.ahead > 0
+            ? `Push ${summary.ahead} ${summary.ahead === 1 ? 'commit' : 'commits'}`
+            : isPullRequestMode
+              ? 'Push PR'
+              : 'Push';
+
+    const autoSyncPillLabel = React.useMemo(() => {
+        if (pushConfig?.autoPush && pushConfig.queueEnabled) {
+            return `Auto-sync · ${pushConfig.dispatchDelaySeconds}s queue`;
+        }
+        if (pushConfig?.autoPush) {
+            return 'Auto-push enabled';
+        }
+        if (summary.autoCommit && pushConfig?.queueEnabled) {
+            return `Auto-commit · ${pushConfig.dispatchDelaySeconds}s queue`;
+        }
+        if (summary.autoCommit) {
+            return 'Auto-commit enabled';
+        }
+        return null;
+    }, [pushConfig, summary.autoCommit]);
+
+    const showSyncActivityCard =
+        summary.isRepo &&
+        (syncRuns !== undefined ||
+            Boolean(workerHealth?.workerLikelyIdle) ||
+            pendingMutationsCount > 0 ||
+            hasRemote);
+
+    const conflictPrefix = pushConfig?.prBranchPrefix || 'stoke/';
 
     return (
         <>
@@ -687,7 +1119,7 @@ export default function GitIndexPage() {
 
             <StudioLayout activeSection="git" breadcrumbs={[{ label: 'Git' }]}>
                 <div className="mx-auto max-w-[1280px] space-y-5">
-                    {/* Header (`frame:up1fxjped7`) */}
+                    {/* Header (`frame:up1fxjped7`, `frame:90bfqweucb`, `frame:sd4lldpdzn`) */}
                     <header className="flex flex-wrap items-end justify-between gap-4">
                         <div className="space-y-1.5">
                             <div className="text-[11px] font-medium uppercase tracking-[0.08em] text-ink-muted">
@@ -696,7 +1128,7 @@ export default function GitIndexPage() {
                             <h1 className="text-[24px] font-semibold tracking-[-0.02em] text-ink leading-tight">
                                 Git
                             </h1>
-                            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 pt-0.5 text-[12.5px] text-ink-secondary">
+                            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 pt-0.5 text-[12.5px] text-ink-secondary">
                                 <span className="inline-flex items-center gap-1.5 rounded-sm border border-border bg-surface px-2 py-0.5 font-mono text-[12px] font-medium text-ink">
                                     <GitBranch
                                         className="h-3.5 w-3.5 text-signal-strong"
@@ -706,17 +1138,54 @@ export default function GitIndexPage() {
                                     <span>{summary.branch}</span>
                                 </span>
 
-                                {summary.isRepo && summary.ahead > 0 && (
-                                    <span className="inline-flex items-center gap-1 tabular-nums text-ink-secondary">
-                                        <ArrowUp className="h-3.5 w-3.5 text-ink-muted" />
-                                        <span>{summary.ahead} ahead of origin</span>
+                                {summary.isRepo && remote && (
+                                    <span
+                                        data-testid="git-remote-badge"
+                                        className="inline-flex items-center gap-1.5 rounded-sm border border-border bg-subtle px-2 py-0.5 font-mono text-[12px] text-ink-secondary"
+                                    >
+                                        {remote.githubRepo || remote.isGithubCom ? (
+                                            <GitHubIcon
+                                                className="h-3.5 w-3.5 shrink-0 text-ink-muted"
+                                                strokeWidth={1.75}
+                                                aria-hidden="true"
+                                            />
+                                        ) : (
+                                            <Globe2
+                                                className="h-3.5 w-3.5 shrink-0 text-ink-muted"
+                                                strokeWidth={1.75}
+                                                aria-hidden="true"
+                                            />
+                                        )}
+                                        <span>{formatRemoteLabel(remote)}</span>
                                     </span>
                                 )}
 
-                                {summary.isRepo && summary.behind > 0 && (
+                                {summary.isRepo && remote?.hasEmbeddedCredentials && (
+                                    <span
+                                        data-testid="git-embedded-creds-warning"
+                                        className="inline-flex items-center gap-1 rounded-sm border border-danger-border bg-danger-soft px-2 py-0.5 text-[11.5px] font-medium text-danger"
+                                    >
+                                        <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                        <span>Remove credentials from remote URL</span>
+                                    </span>
+                                )}
+
+                                {summary.isRepo && summary.ahead > 0 && (
                                     <span className="inline-flex items-center gap-1 tabular-nums text-ink-secondary">
-                                        <ArrowDown className="h-3.5 w-3.5 text-ink-muted" />
-                                        <span>{summary.behind} behind origin</span>
+                                        <ArrowUp className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
+                                        <span>
+                                            {summary.ahead} ahead of {remoteName}
+                                            {summary.behind > 0 ? ` · ${summary.behind} behind` : ''}
+                                        </span>
+                                    </span>
+                                )}
+
+                                {summary.isRepo && summary.ahead === 0 && summary.behind > 0 && (
+                                    <span className="inline-flex items-center gap-1 tabular-nums text-ink-secondary">
+                                        <ArrowDown className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
+                                        <span>
+                                            {summary.behind} behind {remoteName}
+                                        </span>
                                     </span>
                                 )}
 
@@ -729,52 +1198,327 @@ export default function GitIndexPage() {
                                     </span>
                                 )}
 
-                                {summary.autoCommit && (
-                                    <span className="inline-flex items-center rounded-sm border border-border bg-subtle px-1.5 py-0.5 text-[11px] font-medium text-ink-secondary">
-                                        Auto-commit enabled
+                                {autoSyncPillLabel && (
+                                    <span
+                                        data-testid="git-autosync-pill"
+                                        className="inline-flex items-center gap-1.5 rounded-sm border border-border bg-subtle px-2 py-0.5 text-[11.5px] font-medium text-ink-secondary"
+                                    >
+                                        <Timer
+                                            className="h-3 w-3 text-ink-muted"
+                                            strokeWidth={1.75}
+                                            aria-hidden="true"
+                                        />
+                                        <span>{autoSyncPillLabel}</span>
+                                    </span>
+                                )}
+
+                                {pendingMutationsCount > 0 && (
+                                    <span
+                                        data-testid="git-pending-mutations-pill"
+                                        className="inline-flex items-center gap-1 rounded-sm border border-scheduled/25 bg-scheduled-soft px-2 py-0.5 font-mono text-[11.5px] font-medium text-scheduled tabular-nums"
+                                    >
+                                        <Clock className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
+                                        <span>
+                                            {pendingMutationsCount}{' '}
+                                            {pendingMutationsCount === 1 ? 'edit' : 'edits'} queued
+                                        </span>
                                     </span>
                                 )}
                             </div>
                         </div>
 
-                        <div className="flex items-center gap-2">
-                            <Button
-                                type="button"
-                                variant="outline"
-                                size="sm"
-                                disabled={refreshing}
-                                onClick={handleRefresh}
-                                className="h-9 gap-1.5 px-3 text-[13px]"
-                            >
-                                <RefreshCw
-                                    className={cn('h-3.5 w-3.5', refreshing && 'animate-spin')}
-                                    strokeWidth={1.75}
-                                />
-                                <span>Refresh</span>
-                            </Button>
+                        <div className="flex flex-wrap items-center gap-2">
+                            {summary.isRepo && !hasRemote && canManageGit && gitSettingsUrl && (
+                                <Button
+                                    asChild
+                                    variant="outline"
+                                    size="sm"
+                                    className="h-9 gap-1.5 px-3 text-[13px]"
+                                >
+                                    <Link href={gitSettingsUrl} data-testid="git-configure-remote-link">
+                                        <Settings className="h-3.5 w-3.5" strokeWidth={1.75} />
+                                        <span>Git settings</span>
+                                    </Link>
+                                </Button>
+                            )}
 
-                            {summary.isRepo && changes.length > 0 && (
+                            {canShowRemoteActions && fetchUrl ? (
                                 <Button
                                     type="button"
+                                    variant="outline"
                                     size="sm"
-                                    disabled={!canSubmitCommit}
-                                    onClick={() => void handleCommit()}
-                                    data-testid="git-commit-submit"
-                                    className="h-9 gap-2 px-3.5 text-[13px]"
+                                    disabled={fetching || pushing}
+                                    onClick={() => void handleFetch()}
+                                    data-testid="git-fetch-btn"
+                                    className="h-9 gap-1.5 px-3 text-[13px]"
                                 >
-                                    {committing ? (
-                                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                    ) : (
-                                        <GitCommitHorizontal
-                                            className="h-4 w-4"
-                                            strokeWidth={1.75}
-                                        />
-                                    )}
-                                    <span>{committing ? 'Committing…' : commitCountLabel}</span>
+                                    <RefreshCw
+                                        className={cn('h-3.5 w-3.5', fetching && 'animate-spin')}
+                                        strokeWidth={1.75}
+                                    />
+                                    <span>{fetching ? 'Fetching…' : 'Fetch'}</span>
                                 </Button>
+                            ) : (
+                                <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    disabled={refreshing}
+                                    onClick={handleRefresh}
+                                    className="h-9 gap-1.5 px-3 text-[13px]"
+                                >
+                                    <RefreshCw
+                                        className={cn('h-3.5 w-3.5', refreshing && 'animate-spin')}
+                                        strokeWidth={1.75}
+                                    />
+                                    <span>Refresh</span>
+                                </Button>
+                            )}
+
+                            {canShowRemoteActions && (
+                                <Tooltip>
+                                    <TooltipTrigger asChild>
+                                        <span className="inline-flex">
+                                            <Button
+                                                type="button"
+                                                variant="outline"
+                                                size="sm"
+                                                disabled={!canPushNow}
+                                                onClick={() => void handlePush()}
+                                                data-testid="git-push-btn"
+                                                className="h-9 gap-1.5 px-3 text-[13px] tabular-nums"
+                                            >
+                                                {pushing ? (
+                                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                                ) : (
+                                                    <ArrowUpFromLine
+                                                        className="h-3.5 w-3.5"
+                                                        strokeWidth={1.75}
+                                                    />
+                                                )}
+                                                <span>{pushing ? 'Pushing…' : pushCountLabel}</span>
+                                            </Button>
+                                        </span>
+                                    </TooltipTrigger>
+                                    {!authReady && (
+                                        <TooltipContent>
+                                            Configure Git credentials in .env (Settings → Git) to push.
+                                        </TooltipContent>
+                                    )}
+                                </Tooltip>
+                            )}
+
+                            {summary.isRepo && changes.length > 0 && (
+                                canCommit && canShowRemoteActions ? (
+                                    <div className="inline-flex items-stretch">
+                                        <Button
+                                            type="button"
+                                            size="sm"
+                                            disabled={
+                                                !canSubmitCommit ||
+                                                (pushAfterCommit && !authReady)
+                                            }
+                                            onClick={() =>
+                                                void handleCommit(
+                                                    pushAfterCommit && authReady,
+                                                )
+                                            }
+                                            data-testid="git-commit-submit"
+                                            className="h-9 gap-2 rounded-r-none px-3.5 text-[13px]"
+                                        >
+                                            {committing ? (
+                                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                            ) : (
+                                                <GitCommitHorizontal
+                                                    className="h-4 w-4"
+                                                    strokeWidth={1.75}
+                                                />
+                                            )}
+                                            <span>
+                                                {committing
+                                                    ? 'Committing…'
+                                                    : pushAfterCommit
+                                                      ? commitAndPushCountLabel
+                                                      : commitCountLabel}
+                                            </span>
+                                        </Button>
+                                        <DropdownMenu>
+                                            <DropdownMenuTrigger asChild>
+                                                <Button
+                                                    type="button"
+                                                    size="sm"
+                                                    disabled={!canSubmitCommit}
+                                                    aria-label="More commit options"
+                                                    data-testid="git-commit-split-trigger"
+                                                    className="h-9 rounded-l-none border-l border-on-accent/20 px-2"
+                                                >
+                                                    <ChevronDown
+                                                        className="h-3.5 w-3.5"
+                                                        strokeWidth={1.75}
+                                                    />
+                                                </Button>
+                                            </DropdownMenuTrigger>
+                                            <DropdownMenuContent align="end" className="w-48">
+                                                <DropdownMenuItem
+                                                    disabled={!canSubmitCommit}
+                                                    onSelect={() => void handleCommit(false)}
+                                                >
+                                                    <GitCommitHorizontal className="mr-2 h-3.5 w-3.5" />
+                                                    <span>Commit only</span>
+                                                </DropdownMenuItem>
+                                                <DropdownMenuItem
+                                                    disabled={!canSubmitCommit || !authReady}
+                                                    data-testid="git-menu-commit-and-push"
+                                                    onSelect={() => void handleCommit(true)}
+                                                >
+                                                    <ArrowUpFromLine className="mr-2 h-3.5 w-3.5" />
+                                                    <span>Commit &amp; push</span>
+                                                </DropdownMenuItem>
+                                            </DropdownMenuContent>
+                                        </DropdownMenu>
+                                    </div>
+                                ) : (
+                                    <Button
+                                        type="button"
+                                        size="sm"
+                                        disabled={!canSubmitCommit}
+                                        onClick={() => void handleCommit(false)}
+                                        data-testid="git-commit-submit"
+                                        className="h-9 gap-2 px-3.5 text-[13px]"
+                                    >
+                                        {committing ? (
+                                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                        ) : (
+                                            <GitCommitHorizontal
+                                                className="h-4 w-4"
+                                                strokeWidth={1.75}
+                                            />
+                                        )}
+                                        <span>{committing ? 'Committing…' : commitCountLabel}</span>
+                                    </Button>
+                                )
                             )}
                         </div>
                     </header>
+
+                    {/* Conflict & Protected-Branch Recovery Banner (`frame:sd4lldpdzn`) */}
+                    {summary.isRepo && activeConflict && (
+                        <section
+                            role="alert"
+                            data-testid="git-recovery-banner"
+                            className="flex flex-col gap-4 rounded-lg border border-danger-border bg-danger-soft px-4 py-3.5 lg:flex-row lg:items-start lg:justify-between"
+                        >
+                            <div className="flex min-w-0 flex-1 items-start gap-3">
+                                <AlertTriangle
+                                    className="mt-0.5 h-4 w-4 shrink-0 text-danger"
+                                    strokeWidth={1.75}
+                                    aria-hidden="true"
+                                />
+                                <div className="min-w-0 space-y-2">
+                                    <h2 className="text-[14px] font-semibold leading-snug text-danger">
+                                        {activeConflict.kind === 'protected_branch'
+                                            ? `Push to ${activeConflict.branch} blocked — branch is protected`
+                                            : `Push to ${activeConflict.branch} blocked — remote diverged`}
+                                    </h2>
+                                    <p className="text-[13px] leading-relaxed text-ink">
+                                        {activeConflict.message}
+                                    </p>
+
+                                    {activeConflict.conflictedFiles.length > 0 && (
+                                        <div
+                                            className="flex flex-wrap gap-1.5 pt-0.5"
+                                            data-testid="git-conflict-files"
+                                        >
+                                            {activeConflict.conflictedFiles.map((filePath) => (
+                                                <code
+                                                    key={filePath}
+                                                    className="rounded-sm border border-border bg-surface px-2 py-0.5 font-mono text-[12px] text-ink"
+                                                >
+                                                    {filePath}
+                                                </code>
+                                            ))}
+                                        </div>
+                                    )}
+
+                                    {canManageGit &&
+                                        activeConflict.kind === 'protected_branch' &&
+                                        gitSettingsUrl && (
+                                            <p className="text-[12px] text-ink-secondary">
+                                                Prefer automatic Pull Requests?{' '}
+                                                <Link
+                                                    href={gitSettingsUrl}
+                                                    className="font-medium text-ink underline decoration-signal-strong underline-offset-2"
+                                                >
+                                                    Switch to Pull Request mode in Settings
+                                                </Link>
+                                            </p>
+                                        )}
+                                </div>
+                            </div>
+
+                            {canPush && (
+                                <div className="flex shrink-0 flex-col items-start gap-1.5 lg:items-end">
+                                    <div className="flex flex-wrap items-center gap-2">
+                                        <Button
+                                            type="button"
+                                            variant="outline"
+                                            size="sm"
+                                            disabled={
+                                                Boolean(retryingRunId) || recoveringPr || !authReady
+                                            }
+                                            data-testid="git-conflict-retry-btn"
+                                            onClick={() =>
+                                                void handleRetryRun(
+                                                    activeConflict.runId,
+                                                    activeConflict.retryUrl,
+                                                )
+                                            }
+                                            className="h-9 border-border-strong bg-surface px-3 text-[13px] text-ink hover:bg-subtle"
+                                        >
+                                            {retryingRunId === activeConflict.runId ? (
+                                                <>
+                                                    <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                                                    <span>Retrying…</span>
+                                                </>
+                                            ) : (
+                                                'Retry push'
+                                            )}
+                                        </Button>
+
+                                        <Button
+                                            type="button"
+                                            size="sm"
+                                            disabled={
+                                                recoveringPr || Boolean(retryingRunId) || !authReady
+                                            }
+                                            data-testid="git-conflict-open-pr-btn"
+                                            onClick={() => void handleConflictPushBranch()}
+                                            className="h-9 gap-1.5 px-3.5 text-[13px]"
+                                        >
+                                            {recoveringPr ? (
+                                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                            ) : (
+                                                <GitPullRequest
+                                                    className="h-3.5 w-3.5"
+                                                    strokeWidth={1.75}
+                                                />
+                                            )}
+                                            <span>
+                                                {recoveringPr
+                                                    ? 'Creating branch…'
+                                                    : activeConflict.canOpenPr
+                                                      ? 'Push to branch & open PR'
+                                                      : 'Push to recovery branch'}
+                                            </span>
+                                        </Button>
+                                    </div>
+                                    <span className="font-mono text-[11px] text-ink-muted">
+                                        Creates {conflictPrefix}conflict-… → {activeConflict.branch}
+                                    </span>
+                                </div>
+                            )}
+                        </section>
+                    )}
 
                     {/* Non-Git Workspace Empty State */}
                     {!summary.isRepo && (
@@ -946,8 +1690,8 @@ export default function GitIndexPage() {
                                     </div>
                                 </section>
 
-                                {/* Commit Message Composer (`frame:up1fxjped7`) */}
-                                <section className="rounded-xl border border-border bg-surface p-4 space-y-3">
+                                {/* Commit Message Composer (`frame:up1fxjped7`, `frame:90bfqweucb`) */}
+                                <section className="space-y-3 rounded-xl border border-border bg-surface p-4">
                                     <div className="flex items-center justify-between">
                                         <h2 className="text-[13.5px] font-semibold text-ink">
                                             Commit message
@@ -1003,8 +1747,8 @@ export default function GitIndexPage() {
                                         </div>
                                     )}
 
-                                    <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-ink-muted">
-                                        <span className="truncate">
+                                    <div className="space-y-2 text-[12px] text-ink-muted">
+                                        <div className="truncate">
                                             Committing as{' '}
                                             <span className="text-ink-secondary">
                                                 {committer.name}
@@ -1013,11 +1757,41 @@ export default function GitIndexPage() {
                                             <code className="font-mono text-[11.5px] font-medium text-ink">
                                                 {summary.branch}
                                             </code>
-                                        </span>
-                                        <span className="inline-flex items-center gap-1.5 shrink-0">
-                                            <Kbd>⌘↵</Kbd>
-                                            <span>to commit</span>
-                                        </span>
+                                        </div>
+
+                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                            {canCommit && canShowRemoteActions ? (
+                                                <label
+                                                    htmlFor="git-push-after-commit"
+                                                    className={cn(
+                                                        'inline-flex items-center gap-2 text-[12.5px] text-ink-secondary select-none',
+                                                        authReady
+                                                            ? 'cursor-pointer'
+                                                            : 'cursor-not-allowed opacity-60',
+                                                    )}
+                                                >
+                                                    <Checkbox
+                                                        id="git-push-after-commit"
+                                                        data-testid="git-push-after-commit"
+                                                        checked={pushAfterCommit}
+                                                        disabled={
+                                                            !canCommit || committing || !authReady
+                                                        }
+                                                        onCheckedChange={(checked) =>
+                                                            setPushAfterCommit(Boolean(checked))
+                                                        }
+                                                    />
+                                                    <span>Push after commit</span>
+                                                </label>
+                                            ) : (
+                                                <span />
+                                            )}
+
+                                            <span className="inline-flex shrink-0 items-center gap-1.5">
+                                                <Kbd>⌘↵</Kbd>
+                                                <span>to commit</span>
+                                            </span>
+                                        </div>
                                     </div>
                                 </section>
                             </div>
@@ -1141,7 +1915,7 @@ export default function GitIndexPage() {
                         </div>
                     )}
 
-                    {/* Recent Commits Log (Inertia Deferred Prop) */}
+                    {/* Recent Commits Log (Inertia Deferred + Live Prop) */}
                     {summary.isRepo && (
                         <section className="overflow-hidden rounded-xl border border-border bg-surface">
                             <div className="flex items-center justify-between border-b border-border px-5 py-3">
@@ -1166,6 +1940,82 @@ export default function GitIndexPage() {
                             ) : (
                                 <Deferred data="commits" fallback={<CommitsSkeleton />}>
                                     {renderCommitsTable(commits ?? [])}
+                                </Deferred>
+                            )}
+                        </section>
+                    )}
+
+                    {/* Live Background Sync Activity (`frame:90bfqweucb`, `frame:sd4lldpdzn`) */}
+                    {showSyncActivityCard && (
+                        <section
+                            data-testid="git-sync-activity-card"
+                            className="overflow-hidden rounded-xl border border-border bg-surface"
+                        >
+                            <div className="flex items-center justify-between border-b border-border px-5 py-3">
+                                <div className="flex items-baseline gap-2">
+                                    <h2 className="text-[13.5px] font-semibold text-ink">
+                                        Sync activity
+                                    </h2>
+                                    {syncRuns && syncRuns.length > 0 && (
+                                        <span className="text-[12px] text-ink-muted tabular-nums">
+                                            {syncRuns.length}{' '}
+                                            {syncRuns.length === 1 ? 'run' : 'runs'}
+                                        </span>
+                                    )}
+                                </div>
+
+                                <div className="flex items-center gap-3">
+                                    {canManageGit && gitSettingsUrl && (
+                                        <Link
+                                            href={gitSettingsUrl}
+                                            data-testid="git-sync-settings-link"
+                                            className="inline-flex items-center gap-1 text-[12px] font-medium text-ink-secondary transition-colors hover:text-ink"
+                                        >
+                                            <Settings className="h-3.5 w-3.5" strokeWidth={1.75} />
+                                            <span>Settings</span>
+                                        </Link>
+                                    )}
+                                    <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-ink-secondary">
+                                        <span
+                                            className="h-1.5 w-1.5 rounded-full bg-published"
+                                            aria-hidden="true"
+                                        />
+                                        <span>Live</span>
+                                    </span>
+                                </div>
+                            </div>
+
+                            {workerHealth?.workerLikelyIdle && (
+                                <div
+                                    data-testid="git-worker-idle-banner"
+                                    className="flex flex-wrap items-center gap-2 border-b border-border-row bg-canvas px-5 py-2.5 text-[12px] text-ink-muted"
+                                >
+                                    <span
+                                        className="h-1.5 w-1.5 shrink-0 rounded-full bg-draft"
+                                        aria-hidden="true"
+                                    />
+                                    <span>
+                                        {workerHealth.hint ? (
+                                            workerHealth.hint
+                                        ) : (
+                                            <>
+                                                Queue worker idle? {workerHealth.queuedCount} sync{' '}
+                                                {workerHealth.queuedCount === 1 ? 'job' : 'jobs'}{' '}
+                                                queued — verify{' '}
+                                                <code className="font-mono text-[11.5px] text-ink-secondary">
+                                                    stoke queue:work --queue=default,workflows,webhooks,ai,git
+                                                </code>
+                                            </>
+                                        )}
+                                    </span>
+                                </div>
+                            )}
+
+                            {syncRuns !== undefined ? (
+                                renderSyncRunsTable(syncRuns)
+                            ) : (
+                                <Deferred data="syncRuns" fallback={<SyncRunsSkeleton />}>
+                                    {renderSyncRunsTable(syncRuns ?? [])}
                                 </Deferred>
                             )}
                         </section>

@@ -185,6 +185,8 @@ interface NavItemDef {
     icon: typeof Layers;
     count?: number;
     ahead?: number;
+    gitConflict?: boolean;
+    gitSyncing?: boolean;
     aiCount?: number;
     locked?: boolean;
     lockedTitle?: string;
@@ -234,13 +236,21 @@ export function StudioLayout({
     const hasGitRepo =
         (typeof nav.git?.isRepo === 'boolean' ? nav.git.isRepo : Boolean(nav.git?.enabled)) &&
         gitBranch.length > 0;
+    const gitSyncing = hasGitRepo && Boolean(nav.git?.syncing);
+    const gitHasConflict = hasGitRepo && Boolean(nav.git?.hasConflict);
     const rawGitLabel = (nav.git?.syncedLabel ?? '').trim();
     const gitStatusText = hasGitRepo
         ? `${gitBranch} · ${rawGitLabel || 'clean'}`
         : rawGitLabel && !rawGitLabel.toLowerCase().startsWith('synced')
           ? rawGitLabel
           : 'local files';
-    const gitDotClass = hasGitRepo ? 'bg-published' : 'bg-ink-disabled';
+    const gitDotClass = gitHasConflict
+        ? 'bg-danger'
+        : gitSyncing
+          ? 'bg-scheduled animate-pulse'
+          : hasGitRepo
+            ? 'bg-published'
+            : 'bg-ink-disabled';
     const sites: SharedSite[] = page.props.sites ?? [];
     const activeSite: SharedSite = page.props.activeSite ??
         sites[0] ?? {
@@ -370,6 +380,8 @@ export function StudioLayout({
                 href: `${cpPrefix}/git`,
                 icon: GitBranch,
                 ahead: hasGitRepo ? nav.git.ahead : 0,
+                gitConflict: gitHasConflict,
+                gitSyncing,
             },
             {
                 key: 'ai-inbox',
@@ -387,7 +399,7 @@ export function StudioLayout({
                 lockedTitle: 'Requires the settings.manage permission',
             },
         ],
-        [aiPendingCount, cpPrefix, hasGitRepo, isLocked, nav.git.ahead],
+        [aiPendingCount, cpPrefix, gitHasConflict, gitSyncing, hasGitRepo, isLocked, nav.git.ahead],
     );
 
     const brandInitial = brand.name.trim().charAt(0).toUpperCase() || 'S';
@@ -569,6 +581,25 @@ export function StudioLayout({
                                     item.ahead > 0 && (
                                         <span className="ml-auto rounded-sm border border-border bg-subtle px-1.5 font-mono text-[11px] leading-[18px] text-ink-secondary tabular-nums">
                                             {item.ahead} ahead
+                                        </span>
+                                    )}
+
+                                {!collapsed &&
+                                    !item.locked &&
+                                    (!item.ahead || item.ahead === 0) &&
+                                    item.gitConflict && (
+                                        <span className="ml-auto rounded-sm border border-danger-border bg-danger-soft px-1.5 font-mono text-[11px] leading-[18px] text-danger">
+                                            conflict
+                                        </span>
+                                    )}
+
+                                {!collapsed &&
+                                    !item.locked &&
+                                    (!item.ahead || item.ahead === 0) &&
+                                    !item.gitConflict &&
+                                    item.gitSyncing && (
+                                        <span className="ml-auto rounded-sm border border-scheduled/25 bg-scheduled-soft px-1.5 font-mono text-[11px] leading-[18px] text-scheduled">
+                                            syncing
                                         </span>
                                     )}
 
